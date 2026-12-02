@@ -31,29 +31,35 @@ def _load(path, name):
     return module
 
 
-def _text_config(config):
-    """The decoder's config: a multimodal checkpoint nests it under text_config."""
-    return config.get("text_config") or config
-
-
 def expert_shape(config):
     """(layers with routed experts, experts per layer, experts per token, hidden, expert intermediate), or None for a
-    model without routed experts."""
-    text = _text_config(config)
-    experts = text.get("num_experts") or text.get("n_routed_experts") or text.get("num_local_experts")
-    top = text.get("num_experts_per_tok") or text.get("moe_top_k")
-    inter = text.get("moe_intermediate_size") or text.get("expert_intermediate_size")
-    hidden, layers = text.get("hidden_size"), text.get("num_hidden_layers")
+    model without routed experts: the checkpoint's view (crit_models.checkpoint), whatever the nesting of its text
+    config; hidden is the experts' input width (a latent width they run in, else the hidden size)."""
+    from crit_models.checkpoint import CheckpointView
+    view = CheckpointView(config)
+    moe = view.config.moe
+    experts, top, inter, hidden = moe.experts if moe else 0, view.experts_per_token, view.expert_width, view.expert_hidden
+    layers = len(view.routed_layers) if experts else 0   # the routed layers (a config's layer types may name them)
     if not (experts and top and inter and hidden and layers):
         return None
-    from crit_models.config import routed_layers
-    return len(routed_layers(text)), int(experts), int(top), int(hidden), int(inter)
+    return layers, int(experts), int(top), int(hidden), int(inter)
+
+
+def expert_gated(config):
+    """Whether the routed experts have gate rows (an ungated relu^2 block has none: its bundles are the up rows)."""
+    from crit_models.checkpoint import CheckpointView
+    from crit_plugins import primitives
+    name = primitives.of_config(CheckpointView(config).activation or "silu")
+    return name is None or primitives.gated(name)
 
 
 def expert_format(config):
     """The routed experts' stored format as the experts plugins name it: nvfp4, int4 (AWQ/GPTQ 4-bit), fp8:block,
-    fp8:channel or bf16, from config.json's quantization_config."""
-    quant = config.get("quantization_config") or _text_config(config).get("quantization_config") or {}
+    fp8:channel or bf16, from config.json's quantization_config (the root's, else the text section's)."""
+    from crit_models.checkpoint import CheckpointView
+    view = CheckpointView(config)
+    raw = view.config.to_dict()
+    quant = raw.get("quantization_config") or (raw.get(view.text_key) or {}).get("quantization_config") or {}
     text = json.dumps(quant).lower()
     method = str(quant.get("quant_method", "")).lower()
     if "nvfp4" in text or "fp4" in str(quant.get("quant_algo", "")).lower():
@@ -65,10 +71,10 @@ def expert_format(config):
     return "bf16"
 
 
-def bundle_bytes(format, hidden, inter):
+def bundle_bytes(format, hidden, inter, gated=True):
     """One expert's bundle in the experts:bundles layout (grouped-experts' bundles, the CPU tier's for its formats)."""
     bundles = _load(INFERENCE / "experts" / "grouped-experts" / "code" / "bundles.py", "crit_offload_bundles")
-    return int(bundles.layout(format, hidden, inter)["bundle_bytes"])
+    return int(bundles.layout(format, hidden, inter, gated)["bundle_bytes"])
 
 
 def _trace_replay():
@@ -155,7 +161,8 @@ def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom
         raise ValueError("the model routes no experts: there is nothing to offload")
     layers, experts, top, hidden, inter = shape
     format = expert_format(config)
-    size = bundle_bytes(format, hidden, inter)
+    gated = expert_gated(config)
+    size = bundle_bytes(format, hidden, inter, gated)
     if vram_headroom_bytes is None:   # the machine's setting, else Core's default (crit_plugins.memory.HEADROOM)
         from crit.settings import vram_headroom_bytes as headroom_of
         from crit_eval import machine_settings

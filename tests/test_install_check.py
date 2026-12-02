@@ -87,5 +87,77 @@ class StepLibraryTests(unittest.TestCase):
             self.assertTrue(Path(result.stdout.strip()).is_file())
 
 
+class StepSourceTests(unittest.TestCase):
+    """A crit_core_steps library carries the digest of the Core source it was built from (crit_core_steps_source);
+    Core refuses one built from other source, or from source before the stamp, with what to rebuild."""
+
+    CORE = ROOT / "inference" / "core"
+
+    def library(self, stamp=None):
+        """A stand-in for a loaded library: the stamp export returning `stamp`, or no export where stamp is None."""
+        lib = type("Library", (), {})()
+        if stamp is not None:
+            def export():
+                return stamp.encode("ascii")
+            lib.crit_core_steps_source = export   # restype and argtypes are set on it as on a ctypes function
+        return lib
+
+    def test_a_library_built_from_this_source_loads(self):
+        native.check_source(self.library(native.source_digest(self.CORE)), "/built/libcrit_core_steps.so", self.CORE)
+
+    def test_a_library_built_from_other_source_is_refused_with_the_rebuild(self):
+        expected = native.source_digest(self.CORE)
+        with self.assertRaises(native.NativeError) as refused:
+            native.check_source(self.library("0" * 64), "/elsewhere/libcrit_core_steps.so", self.CORE)
+        message = str(refused.exception)
+        for part in ("/elsewhere/libcrit_core_steps.so", "source stamp " + "0" * 64, expected, str(self.CORE),
+                     "crit core build", "--target crit_core_steps"):
+            self.assertIn(part, message)
+
+    def test_a_library_without_the_stamp_is_refused(self):
+        with self.assertRaisesRegex(native.NativeError, "no source stamp .*crit core build"):
+            native.check_source(self.library(), "/old/libcrit_core_steps.so", self.CORE)
+
+    def test_the_variable_naming_a_refused_library_is_named(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / native.STEP_LIBRARY_FILE)
+            with patch.dict(os.environ, {native.STEP_LIBRARY: path}), \
+                    self.assertRaisesRegex(native.NativeError, native.STEP_LIBRARY + " names this library"):
+                native.check_source(self.library("1" * 64), path, self.CORE)
+
+    def test_the_digest_follows_every_source_file(self):
+        # A changed, added or removed file under include/ or src/, or a changed step_settings.json, is other source.
+        import shutil
+        with tempfile.TemporaryDirectory() as folder:
+            core = Path(folder) / "core"
+            for part in native.STEP_SOURCE_FOLDERS:
+                shutil.copytree(self.CORE / part, core / part)
+            for part in native.STEP_SOURCE_FILES:
+                (core / part).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.CORE / part, core / part)
+            seen = {native.source_digest(core)}
+            self.assertEqual(seen, {native.source_digest(self.CORE)})   # the bytes alone, wherever they are
+            header = core / "include" / "crit" / "core.h"
+            header.write_bytes(header.read_bytes() + b"\n")
+            seen.add(native.source_digest(core))
+            (core / "src" / "added.cpp").write_bytes(b"")
+            seen.add(native.source_digest(core))
+            (core / "src" / "added.cpp").unlink()
+            settings = core / native.STEP_SOURCE_FILES[0]
+            settings.write_bytes(settings.read_bytes() + b" ")
+            seen.add(native.source_digest(core))
+            self.assertEqual(len(seen), 4)
+
+    def test_the_checkouts_built_library_carries_its_source(self):
+        # CMakeLists.txt computes the stamp the way source_digest does: a library built from this checkout matches.
+        import ctypes
+        built = [ROOT / folder / native.STEP_LIBRARY_FILE for folder in native.STEP_LIBRARY_FOLDERS] + \
+            ([Path(os.environ[native.STEP_LIBRARY])] if os.environ.get(native.STEP_LIBRARY) else [])
+        built = [path for path in built if path.is_file()]
+        if not built:
+            self.skipTest("no crit_core_steps library is built from this checkout")
+        native.check_source(ctypes.CDLL(str(built[-1])), built[-1], self.CORE)
+
+
 if __name__ == "__main__":
     unittest.main()

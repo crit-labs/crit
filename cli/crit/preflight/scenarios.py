@@ -144,12 +144,14 @@ class Report:
 
 
 # -- the scenarios inside a load -----------------------------------------------------------------------------------------
-def in_load(report, prefix, served, port, extras, sizes, cut=True, budget=None, companion=None):
+def in_load(report, prefix, served, port, extras, sizes, cut=True, budget=None, companion=None, published=None):
     """The scenarios that run inside a load, on the engine crit run serve serves (its ready hook). cut: the model is
     a layer cut, whose text is nonsense (CUT_MODEL_GATES). budget: a crit.preflight.plan.Budget whose time a
     scenario must fit in to run (None: every planned scenario runs). companion: the folder of the run's companion
     drafter that the model plugin's layout reads as its draft block (drafting_companion drafts through the model's
-    draft head from it), None where the run names none it reads."""
+    draft head from it), None where the run names none it reads. published: the folder of the run's published
+    hidden-state drafter (EAGLE-3, DFlash, ...: Core's read_drafter describes it), which any model plugin drafts from
+    through its option draft_folder (the models core's companion.py), None where the run names none."""
     from crit_plugins.steps import GRACE as grace   # Core's cancel grace, crit serve's (crit_api.residency)
     chat = Chat(port)
     per = chat.per_copy() if sizes.calibrate else FILLER_TOKENS
@@ -359,6 +361,9 @@ def in_load(report, prefix, served, port, extras, sizes, cut=True, budget=None, 
                 drafter = DEVICE_DEFAULTS["drafter"]
                 own = variant["plugins"].setdefault("options", {}).setdefault(variant["plugins"]["use"]["model"], {})
                 own.update({"mtp": True, "draft_folder": str(companion)})
+            elif published is not None:   # the library's drafter technique of its format, from its folder
+                own = variant["plugins"].setdefault("options", {}).setdefault(variant["plugins"]["use"]["model"], {})
+                own["draft_folder"] = str(published)
             variant["plugins"]["use"]["drafter"] = drafter
             try:
                 _, _, port2 = served.open(configuration=variant)
@@ -462,13 +467,13 @@ def environment(**values):
 
 # -- one load ------------------------------------------------------------------------------------------------------------
 def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, plugin_tests=False, cut=True,
-         leave=None, plugin_cache=None, refusal=None, budget=None, smoke=None, companion=None):
+         leave=None, plugin_cache=None, refusal=None, budget=None, smoke=None, companion=None, published=None):
     """One load: crit run serve --check of the run's candidate, the in-load scenarios in its ready hook. Its serving
     checks join the report, named PREFIX/ITEM. leave: the device bytes a VRAM ballast leaves free (None: no ballast);
     plugin_cache: the plugin cache's folder ('' for none, None for the run's own); refusal: a text a refused load
     names where refusing it is the right outcome (a pressure too tight for any cache). budget: in_load's; smoke:
-    whether serve --check runs crit smoke (default: unless the load runs it itself, "smoke" in extras); companion:
-    in_load's. Returns the checks' result."""
+    whether serve --check runs crit smoke (default: unless the load runs it itself, "smoke" in extras); companion,
+    published: in_load's. Returns the checks' result."""
     from ..run import external
     from ..run.served import serve
     captured = {}
@@ -482,7 +487,7 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
         served = captured["served"]
         report.add(prefix + "ready", "info", time.perf_counter() - began,
                    "the engine answered this long after crit run serve --check began (its plugin tests, then the load)")
-        port = in_load(report, prefix, served, port, extras, sizes, cut, budget, companion)
+        port = in_load(report, prefix, served, port, extras, sizes, cut, budget, companion, published)
         if "spread" in extras and data is not None:
             captured["prechecks"] = precheck_spread(report, prefix, served, store, run_id, data, port,
                                                     PRECHECKS - 1)[1]

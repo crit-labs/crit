@@ -11,6 +11,7 @@ A layer part no model technique computes is the plugin's own technique, a class 
 (models/techniques) in the plugin's code: model_plugin(folder, blocks={"my-mixer": MyMixer}), or
 residuals={"my-residual": MyResidual} for a way blocks join the residual stream."""
 import json
+import re
 from pathlib import Path
 
 from crit_plugins.steps import CORE
@@ -23,7 +24,7 @@ SCHEMA = "crit-model-layout-v1"
 LAYOUT = "layout.json"   # a model plugin's layout, beside its plugin.json
 KEYS = {"schema", "norm_offset", "mixers", "ffn", "draft", "pre_norm",
         "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "routed_if", "requires",
-        "names", "expert_caps", "head_rows", "gguf"}
+        "names", "expert_caps", "head_rows", "gguf", "companions", "expert_hidden", "unread"}
 
 # The options every composed model reads, with their defaults: this core's plugin.json declares the same
 # (tests/test_plugin.py holds them equal), and a model plugin takes them by extending it.
@@ -32,7 +33,8 @@ DEFAULTS = {
     "concurrency": CORE, "pending": CORE, "context": 4096, "kv_margin": 8192, "kv": "auto",
     "prefill_chunk": 512, "span_seconds": float(CORE), "passes": "auto", "pass_mib": 1024,
     "activations_mib": CORE, "release_below_mib": 640,   # release_below_mib: no longer read (Core's Steps.threshold)
-    "prompt_cache": 1, "rounds": True, "prompt_buckets": "", "mtp": False, "width": 3, "widths": "",
+    "prompt_cache": 1, "prompt_cache_host_share": 0.1, "prompt_cache_disk": "", "prompt_cache_disk_gib": 0.0,
+    "rounds": True, "prompt_buckets": "", "mtp": False, "width": 3, "widths": "",
     "width_policy": "fixed", "mtp_encode": "auto", "mtp_kv": "auto", "draft_head": "shared", "draft_head_slices": 8,
     "kernel_tuning": "", "draft_folder": "",
 }
@@ -74,6 +76,13 @@ def check(layout, where="layout", blocks=None, residuals=None):
                         f"{', '.join(sorted(drafts)) or 'none mounted'}) for a draft block stored in the checkpoint, "
                         "or {block, companion} for a drafter technique's companion folder (companion: its config's "
                         "model_type, companion.py)")
+    companions = layout.get("companions", {})
+    if not isinstance(companions, dict) or not all(
+            isinstance(spec, dict) and set(spec) <= {"names"} and isinstance(spec.get("names", []), list)
+            for spec in companions.values()):
+        problems.append(f"{where}: companions maps a published drafter format (eagle3, dflash, ...) to "
+                        "{names: [[pattern, replacement], ...]}, the rules that rename a release's tensors to the "
+                        "names its drafter technique reads")
     if not isinstance(layout.get("norm_offset", 0.0), (int, float)):
         problems.append(f"{where}: norm_offset is a number")
     residual = layout.get("residual", {"block": DEFAULT})
@@ -91,13 +100,25 @@ def check(layout, where="layout", blocks=None, residuals=None):
         problems.append(f"{where}: names lists [pattern, replacement] rules that rename the checkpoint's tensors to the "
                         "names the blocks read ([pattern, replacement, shift]: the first group's number shifted)")
     else:
-        import re
         for rule in names:
             pattern = rule[0]
             try:
                 re.compile(pattern)
             except re.error as error:
                 problems.append(f"{where}: names pattern {pattern!r}: {error}")
+    unread = layout.get("unread", [])
+    if not isinstance(unread, list) or not all(
+            isinstance(spec, dict) and set(spec) <= {"names", "beside", "reason"} and {"names", "reason"} <= set(spec)
+            and all(isinstance(v, str) and v for v in spec.values()) for spec in unread):
+        problems.append(f"{where}: unread lists the checkpoint's tensors the layout knowingly leaves unread, each "
+                        "{names: a pattern over the renamed names, beside: the dtype its matrix's weight is stored "
+                        "in (optional), reason}")
+    else:
+        for spec in unread:
+            try:
+                re.compile(spec["names"])
+            except re.error as error:
+                problems.append(f"{where}: unread pattern {spec['names']!r}: {error}")
     gguf = layout.get("gguf", {})
     if not isinstance(gguf, dict):
         problems.append(f"{where}: gguf maps each GGUF general.architecture the plugin reads to its entry (its parts, "
@@ -151,7 +172,11 @@ def resolve(context, options, dry, layout=LAYOUT, blocks=None, folder=None, resi
     """The model plugin's dry answer (Core's resolve(): crit_plugins.assemble.resolve), compose()'s twin: the
     checkpoint's Shape over its headers alone (shape.py), its KV pools priced by the kv_cache plugin's position_bytes
     (`dry`: the selection before any plugin exists). {"kv_bytes_per_token": ...}, or {} where the kv_cache plugin
-    prices no position: with the layout and techniques compose() takes."""
+    prices no position: with the layout and techniques compose() takes, and the model's layer_kinds and state_kinds,
+    which Core holds each selected plugin's declared supports to (a drafter of trees over recurrent states or
+    convolution windows is refused there). A selection that drafts trees the model cannot verify for its own
+    reasons (Shape.check_trees: a mixer without ancestor masks, a chain-only head) is refused here, with the load's
+    text, before an engine is built on it."""
     from crit_core.model import parse_model_config
     from .checkpoint import open_checkpoint
     from .shape import Shape
@@ -162,8 +187,15 @@ def resolve(context, options, dry, layout=LAYOUT, blocks=None, folder=None, resi
     shape = Shape(parse_model_config(context.config), options, chosen, blocks, checkpoint, residuals=residuals,
                   context_tokens=context.context_tokens, drafter=dry.plugin("drafter") is not None,
                   steps=getattr(context, "steps", None), facts=dry.facts)
+    drafter = dry.plugin("drafter")
+    if (drafter is not None and "draft:tree" in dry.facts("drafter") and options["rounds"]
+            and (shape.mtp or shape.draft_block is not None)):
+        shape.check_trees(drafter, dry.plugin("attention"), dry.facts("attention"))
     price = getattr(dry.module("kv_cache"), "position_bytes", None)
-    return shape.kv_facts(price) if callable(price) else {}
+    # The model's layer and state kinds, which every selected plugin that declares the kinds it supports is held to
+    # (crit_plugins.assemble.resolve: manifest supports)
+    kinds = {"layer_kinds": sorted(set(shape.kinds)), "state_kinds": shape.state_kinds()}
+    return {**(shape.kv_facts(price) if callable(price) else {}), **kinds}
 
 
 def tuning(options, folder):

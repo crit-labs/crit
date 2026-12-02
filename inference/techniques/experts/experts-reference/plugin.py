@@ -5,6 +5,8 @@ each call, no global flag read or set) through batched matrix products over chun
 added in route order in FP32, so a token's result does not depend on the rows beside it; no host synchronization, so a
 call at a fixed token count captures in a CUDA graph (rounds:experts, and prompts:experts: a captured prompt chunk's
 padding, ids -1 as the model masks them, adds exactly nothing, whatever its rows hold)."""
+from crit_plugins.primitives import check_activation, gate_product, gated
+
 from .prefill import reference
 
 
@@ -26,8 +28,8 @@ def check_routes(x, ids, weights):
 class Matrices:
     """An expert_source's matrices for one call, read once per expert."""
 
-    def __init__(self, source, layer):
-        self.source, self.layer, self.cache = source, layer, {}
+    def __init__(self, source, layer, gated=True):
+        self.source, self.layer, self.cache, self.gated = source, layer, {}, gated
 
     def __call__(self, expert):
         if expert not in self.cache:
@@ -41,7 +43,7 @@ class Matrices:
         return self(expert)[1]
 
     def inter(self, expert):
-        return len(self(expert)[0]) // 2
+        return len(self(expert)[0]) // (2 if self.gated else 1)
 
 
 class ReferenceExperts:
@@ -51,13 +53,9 @@ class ReferenceExperts:
 
     def activate(self, name, caps=None):
         """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh, or softcapped_silu
-        with caps (gate, up): cap_g * tanh(gate / cap_g) * sigmoid(gate) * cap_u * tanh(up / cap_u)
-        (experts:activations)."""
-        if name not in reference.ACTIVATIONS:
-            raise ValueError(f"experts-reference gates a block by {' or '.join(reference.ACTIVATIONS)}, not {name!r}")
-        if (name == "softcapped_silu") != (caps is not None) or (caps is not None and (len(caps) != 2
-                                                                                         or min(caps) <= 0)):
-            raise ValueError("softcapped_silu, and only it, takes two positive caps: (gate, up)")
+        with caps (gate, up): cap_g * tanh(gate / cap_g) * sigmoid(gate) * cap_u * tanh(up / cap_u); relu2, an
+        ungated block's relu(up)^2 over its up rows alone (experts:activations). Before the loads."""
+        check_activation(name, caps, "experts-reference", tier="reference")
         self.activation, self.caps = name, None if caps is None else (float(caps[0]), float(caps[1]))
 
     def run(self, layer, x, ids, weights):
@@ -65,7 +63,7 @@ class ReferenceExperts:
         used = [e for row in ids for e in row if e >= 0]
         if not used:
             return [[0.0] * len(row) for row in x]
-        matrices = Matrices(self.source, layer)
+        matrices = Matrices(self.source, layer, gated(self.activation))
         return reference.moe_block(x, ids, weights, matrices.gate_up, matrices.down, matrices.inter(used[0]),
                                    activation=self.activation, caps=self.caps)
 
@@ -75,8 +73,9 @@ class ReferenceExperts:
         stacked matrices in place."""
         if format != "bf16" or isinstance(gate_up, dict) or isinstance(down, dict):
             raise ValueError(f"experts-reference takes dense matrices, not {format!r} stored tensors")
-        if gate_up.shape[0] != 2 * down.shape[1] or gate_up.shape[1] != down.shape[0]:
-            raise ValueError("gate_up is [2 * inter][hidden] and down [hidden][inter]")
+        rows = 2 if gated(self.activation) else 1   # an ungated block (relu2): gate_up is its up rows alone
+        if gate_up.shape[0] != rows * down.shape[1] or gate_up.shape[1] != down.shape[0]:
+            raise ValueError(f"gate_up is [{rows} * inter][hidden] and down [hidden][inter]")
         expert = int(expert)
         stacked = self.stacked.get(layer)
         if stacked is not None and expert < stacked[0].shape[0]:
@@ -134,14 +133,9 @@ class ReferenceExperts:
         for c0 in range(0, padded, chunk):
             e, t = expert[c0:c0 + chunk], token[c0:c0 + chunk]
             both = torch.bmm(gate_up.index_select(0, e).double(), xd.index_select(0, t)[:, :, None])[..., 0]
-            g, u = both[:, :inter], both[:, inter:]
-            if self.activation == "softcapped_silu":
-                gate = self.caps[0] * torch.tanh(g / self.caps[0]) * torch.sigmoid(g)
-                u = self.caps[1] * torch.tanh(u / self.caps[1])
-            else:
-                gate = (torch.nn.functional.silu(g) if self.activation == "silu"
-                        else torch.nn.functional.gelu(g, approximate="tanh"))
-            h = gate * u
+            # the table's formula in FP64 (an ungated block: gate_up is its up rows alone)
+            h = (gate_product(self.activation, both[:, :inter], both[:, inter:], self.caps) if gated(self.activation)
+                 else gate_product(self.activation, None, both))
             rows[c0:c0 + chunk] = torch.bmm(down.index_select(0, e).double(), h[:, :, None])[..., 0].float()
         w = weights.reshape(-1).float()
         contributions = torch.where(valid[:, None], rows[:n] * w[:, None], torch.zeros_like(rows[:n]))   # a skipped route

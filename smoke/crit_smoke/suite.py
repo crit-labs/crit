@@ -14,7 +14,7 @@ import time
 from crit_plugins.exactness import LEVELS, PHASES
 
 from .client import CONCURRENT, LOGPROBS, PLAIN, SCORE, TOKENIZE, Unsupported
-from .compare import DECODE, TOLERANCES, compare, is_choice, nll, same_tokens
+from .compare import DECODE, TOLERANCES, compare, is_choice, measure, nll, same_tokens, summary, within
 from .reference import ABSOLUTE_PERPLEXITY, LIMITS, judge, validate
 from .texts import PROMPTS, PROSE, recall_words
 
@@ -56,8 +56,10 @@ def test(*needs):
 
 
 class Context:
-    def __init__(self, client, profile="loose", long=4096, reference=None):
-        self.client, self.profile, self.reference = client, profile, reference
+    def __init__(self, client, profile="loose", long=4096, reference=None, quality_mode=None):
+        # quality_mode: the engine's (speed, preserve; None where the caller does not know it): in speed a decode gap
+        # that is rounding is priced by Eval's drift budget (priced_by_drift)
+        self.client, self.profile, self.reference, self.quality_mode = client, profile, reference, quality_mode
         self.tolerance, self.decode_tolerance = TOLERANCES[profile], DECODE[profile]
         # An engine that states the exactness it asks of its rows (its facts' exactness.asked, from its
         # configuration) is judged by it where the level promises bits: prompt rows that are row-exact or higher never
@@ -217,14 +219,18 @@ def causal(ctx):
 DECODE_BITS = ("exact", "declared")
 
 
-def rounding_suspects(facts):
-    """For a decode gap that is rounding: the plugins whose prompt rows run another arithmetic than their decode rows
-    (the engine's facts' exactness.plugins, prompt below exact), the only places decode can round otherwise than
-    prefill. Each is served in turn with its prompt rows on its decode arithmetic, or its decode on its prompt's, to
-    find the one ("" when the facts name none)."""
+def suspect_plugins(facts):
+    """The plugins whose prompt rows run another arithmetic than their decode rows (the engine's facts'
+    exactness.plugins, prompt below exact), the only places decode can round otherwise than prefill."""
     plugins = ((facts.get("exactness") or {}).get("plugins") or {})
-    found = sorted(plugin for plugin, levels in plugins.items()
-                   if isinstance(levels, dict) and levels.get("prompt") not in DECODE_BITS)
+    return sorted(plugin for plugin, levels in plugins.items()
+                  if isinstance(levels, dict) and levels.get("prompt") not in DECODE_BITS)
+
+
+def rounding_suspects(facts):
+    """For a decode gap that is rounding: the suspect plugins (suspect_plugins), each served in turn with its prompt
+    rows on its decode arithmetic, or its decode on its prompt's, to find the one."""
+    found = suspect_plugins(facts)
     if not found:
         return "; " + LOCALISER
     return ("; the plugins whose prompt rows run another arithmetic than their decode rows (prompt below exact): "
@@ -239,45 +245,74 @@ LOCALISER = ("crit diff --package PACKAGE --model MODEL names the first layer wh
 
 
 def rounding_or_fault(ctx, prompt, continuation, expected):
-    """Why a decode comparison failed, for its item: on an engine whose facts say decode_via_prompt, the same tokens
-    decoded again with the decode rows through the model's prompt arithmetic (each a one-token prompt chunk, the same
-    KV and positions). Rows that then match prefill within the drift a prompt's chunking may round by say the gap was
-    rounding between the decode and prompt arithmetic; rows that still move say a fault the paths share: KV writes or
-    reads, positions, masking."""
+    """Why a decode comparison failed: (verdict, text for its item). On an engine whose facts say decode_via_prompt,
+    the same tokens decoded again with the decode rows through the model's prompt arithmetic (each a one-token prompt
+    chunk, the same KV and positions). Rows that then match prefill within the drift a prompt's chunking may round by
+    say the gap was rounding between the decode and prompt arithmetic (verdict "rounding"); rows that still move say
+    a fault the paths share: KV writes or reads, positions, masking ("fault"). None: no verdict."""
     if not ctx.client.facts().get("decode_via_prompt"):
-        return "; the engine offers no decode_via_prompt to tell rounding from a fault"
+        return None, "; the engine offers no decode_via_prompt to tell rounding from a fault"
     try:
         _, rows = ctx.client.score(prompt, continuation, prompt_rows=False, decode_via_prompt=True)
     except Exception as error:   # the failed comparison stands; the item says why it has no verdict
-        return f"; decoding through the prompt path failed ({type(error).__name__}: {error})"[:600]
-    ok, summary = compare(rows, expected, ctx.prompt_tolerance)
+        return None, f"; decoding through the prompt path failed ({type(error).__name__}: {error})"[:600]
+    ok, said = compare(rows, expected, ctx.prompt_tolerance)
     if ok:
-        return (f"; rounding: decoded through the prompt path the rows match prefill ({summary}), so the gap is the "
-                "decode arithmetic's (GEMV against GEMM, another reader), not the KV cache, positions or masking"
-                + rounding_suspects(ctx.client.facts()))
-    return (f"; fault: decoded through the prompt path the rows still move ({summary}): KV cache writes or reads, "
-            "positions or masking, which decode shares with it")
+        return "rounding", (f"; rounding: decoded through the prompt path the rows match prefill ({said}), so the "
+                            "gap is the decode arithmetic's (GEMV against GEMM, another reader), not the KV cache, "
+                            "positions or masking" + rounding_suspects(ctx.client.facts()))
+    return "fault", (f"; fault: decoded through the prompt path the rows still move ({said}): KV cache writes or "
+                     "reads, positions or masking, which decode shares with it")
+
+
+def priced_by_drift(ctx):
+    """Whether a decode gap that is rounding passes, priced by crit Eval's drift budget: in quality mode speed, where
+    Eval's drift budget prices the arithmetic's drift on the rows it serves, and only where the comparison is judged
+    by the profile's loose limit (an engine that asks bits of its decode rows, or --strict, keeps its limit)."""
+    return ctx.quality_mode == "speed" and ctx.decode_tolerance is DECODE["loose"]
+
+
+def decoded_against_prefill(ctx, ids, split, steps, expected):
+    """One comparison of decode_matches_prefill and decode_long: `steps` tokens decoded after `split` against
+    prefill's rows. Returns (failure, None) or (None, what passed). Over the limit, the rounding diagnosis
+    (rounding_or_fault) decides: a fault, no verdict, or top-1 disagreements beyond the limit fail in every mode; in
+    quality mode speed (priced_by_drift) a gap that is rounding passes, the measured gap, the limit and the suspect
+    plugins stated."""
+    _, rows = ctx.client.score(ids[:split], ids[split:split + steps], prompt_rows=False)
+    problem = check_rows(rows, "continuation")
+    if problem:
+        return f"after {split}: {problem}", None
+    limit = ctx.decode_tolerance
+    measured = measure(rows, expected, limit)
+    if "problem" in measured:
+        return f"{steps} tokens decoded after {split}: {measured['problem']}", None
+    said = summary(measured)
+    if within(measured, limit):
+        return None, said
+    verdict, why = rounding_or_fault(ctx, ids[:split], ids[split:split + steps], expected)
+    if verdict == "rounding" and priced_by_drift(ctx) and within(measured, limit, ("disagree",)):
+        suspects = suspect_plugins(ctx.client.facts())
+        return None, (f"{said}, over the decode limit (mean {limit['mean']} nats, {limit['big_share']:.0%} large); "
+                      "passed as rounding priced by crit Eval's drift budget in quality mode speed: decoded through "
+                      "the prompt path the rows match prefill, so KV, positions and masking are right and the gap is "
+                      "the decode arithmetic's; suspect plugins: " + (", ".join(suspects) or "none the facts name"))
+    return f"{steps} tokens decoded after {split}: {said}" + asked_note(ctx, decode=True) + why, None
 
 
 @test(SCORE, TOKENIZE)
 def decode_matches_prefill(ctx):
     """Decoding a text after a prefill scores it as prefilling all of it does: KV cache writes and reads, positions
-    and the decode kernels agree with the prefill path."""
+    and the decode kernels agree with the prefill path (decoded_against_prefill: in quality mode speed a gap that is
+    rounding is priced by Eval's drift budget)."""
     ids, full = ctx.prose(), ctx.prose_rows()
     steps, details = 48, []
     for split in (16, 200):
         if split + steps > len(ids):
             continue
-        _, rows = ctx.client.score(ids[:split], ids[split:split + steps], prompt_rows=False)
-        problem = check_rows(rows, "continuation")
-        if problem:
-            return "failed", problem
-        expected = full[split - 1:split - 1 + steps]
-        ok, summary = compare(rows, expected, ctx.decode_tolerance)
-        if not ok:
-            return "failed", f"{steps} tokens decoded after {split}: {summary}" + asked_note(ctx, decode=True) \
-                + rounding_or_fault(ctx, ids[:split], ids[split:split + steps], expected)
-        details.append(f"after {split}: {summary}")
+        failed, said = decoded_against_prefill(ctx, ids, split, steps, full[split - 1:split - 1 + steps])
+        if failed:
+            return "failed", failed
+        details.append(f"after {split}: {said}")
     return "passed", "; ".join(details)
 
 
@@ -314,16 +349,11 @@ def decode_long(ctx):
         return "skipped", f"the longest prompt is {len(ids)} tokens (--long, the context)"
     details = []
     for split in splits:
-        _, rows = ctx.client.score(ids[:split], ids[split:split + steps], prompt_rows=False)
-        problem = check_rows(rows, "continuation")
-        if problem:
-            return "failed", f"after {split}: {problem}"
-        expected = full[split - 1:split - 1 + steps]
-        ok, summary = compare(rows, expected, ctx.decode_tolerance)
-        if not ok:
-            return "failed", f"{steps} tokens decoded after {split}: {summary}" + asked_note(ctx, decode=True) \
-                + rounding_or_fault(ctx, ids[:split], ids[split:split + steps], expected)
-        details.append(f"after {split}: mean delta {summary.split('mean delta ')[1].split(',')[0]}")
+        failed, said = decoded_against_prefill(ctx, ids, split, steps, full[split - 1:split - 1 + steps])
+        if failed:
+            return "failed", failed
+        details.append(f"after {split}: " + (said if "priced" in said else
+                                              "mean delta " + said.split("mean delta ")[1].split(",")[0]))
     return "passed", "; ".join(details)
 
 
@@ -445,14 +475,15 @@ def recall(ctx):
     return "passed", "; ".join(details)
 
 
-def run(client, only=None, profile="loose", long=4096, log=print, budget=300, reference=None):
+def run(client, only=None, profile="loose", long=4096, log=print, budget=300, reference=None, quality_mode=None):
     """Run the smoke tests against `client`'s engine. Returns items {name, state, detail, seconds}, the shape of
     crit run serve --check's report: state passed, failed or skipped. A suite still running after `budget` seconds
     stops with a failed `budget` item: a working engine answers these requests in a minute or two, so one that
     cannot is too slow, or slows down as it serves, and the rest would only hold the machine. `reference`: the
     checkpoint's smoke reference (crit_smoke.reference.load), which fluent is judged against; None judges it by an
-    absolute perplexity."""
-    ctx = Context(client, profile, long, reference)
+    absolute perplexity. quality_mode: the engine's (speed, preserve): in speed a decode gap that is rounding passes,
+    priced by Eval's drift budget (priced_by_drift); None keeps every decode limit."""
+    ctx = Context(client, profile, long, reference, quality_mode)
     items, begun = [], time.perf_counter()
     for name, needs, function in TESTS:
         if only and name not in only:

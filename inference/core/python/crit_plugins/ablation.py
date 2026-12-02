@@ -388,4 +388,6 @@ def describe(row):
     line = f"{row['plugin']}: {row['verdict']}; in the engine {engine}; alone {alone}"
     if row["breaks"]:
         line += "; fails " + ", ".join(row["breaks"]) + " with it and passes without it"
+    if row.get("not_run"):
+        line += "; not served: " + ", ".join(row["not_run"])
     return line

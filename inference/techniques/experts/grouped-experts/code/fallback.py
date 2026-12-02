@@ -65,6 +65,22 @@ def swiglu(gate, up):
     return gate / (1.0 + exp_declared(-gate)) * up
 
 
+# The activations this fallback computes (the fallback tier of crit_plugins.primitives' table): SwiGLU in the declared
+# order's bits (swiglu), every other one by the table's formula
+COMPUTES = ("silu", "gelu_tanh", "softcapped_silu", "relu2")
+
+
+def gate_product(activation, gate, up, caps=None):
+    """A block's intermediate in FP32: act(gate) * up, or for an ungated block (gate None) its formula over the up
+    rows alone (crit_plugins.primitives.gate_product)."""
+    if activation not in COMPUTES:
+        raise ValueError(f"grouped-experts' fallback computes {', '.join(COMPUTES)} blocks, not {activation!r}")
+    if activation == "silu":
+        return swiglu(gate, up)
+    from crit_plugins.primitives import gate_product as formula
+    return formula(activation, gate, up, caps)
+
+
 def _quantized(v, g):
     """The declared NVFP4 quantizer (host_int quantize_e2m1x2) per row at each row's global g ([rows] FP32): (signed
     E2M1 magnitudes [rows][blocks][16], decoded block scales [rows][blocks]), each step rounded to FP32."""
@@ -136,8 +152,8 @@ def _matrix(operand, vectors, split=False):
 def route_outputs(x, ids, store, slots, found, a4, y, activation="silu", caps=None):
     """Each route's unweighted output into y [tokens * top][hidden] FP32 (skipped routes keep y's rows): x [tokens]
     [hidden], ids [tokens][top], store uint8 [S][bytes], slots int32 [experts] or None (expert e in slot e). a4: NVFP4
-    inputs and intermediate (W4A4). activation: the block's gate, silu (crit's declared SwiGLU), gelu_tanh or
-    softcapped_silu with caps (gate, up)."""
+    inputs and intermediate (W4A4). activation: the block's gate (gate_product), silu (crit's declared SwiGLU),
+    gelu_tanh, softcapped_silu with caps (gate, up), or relu2 over an ungated bundle's up rows."""
     import torch
     tokens, top = ids.shape
     n = tokens * top
@@ -167,13 +183,8 @@ def route_outputs(x, ids, store, slots, found, a4, y, activation="silu", caps=No
             xin = quantize(xin, scales[:, 0])
             gu_f, dn_f = gu_f * scales[:, 2:3], dn_f * scales[:, 3:4]
         both = _matrix((gu, gu_f, gu_b), xin, split)
-        g, u = both[:, :inter], both[:, inter:]
-        if activation == "silu":
-            h = swiglu(g, u)
-        elif activation == "softcapped_silu":
-            h = caps[0] * torch.tanh(g / caps[0]) * torch.sigmoid(g) * (caps[1] * torch.tanh(u / caps[1]))
-        else:
-            h = torch.nn.functional.gelu(g, approximate="tanh") * u
+        h = (gate_product(activation, both[:, :inter], both[:, inter:], caps) if found.get("gated", True)
+             else gate_product(activation, None, both))   # an ungated block's bundle: the up rows alone
         h = quantize(h, scales[:, 1]) if a4 else h.to(torch.bfloat16).float()
         out = _matrix((dn, dn_f, dn_b), h, split)
         count = min(C, n - c0)

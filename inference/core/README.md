@@ -113,8 +113,11 @@ false positive).
 `crit core build` builds just the runtime engines load, `crit_core_steps`, into `build/core-steps/<sys.platform>`
 (one folder an OS, so a checkout Windows and WSL share keeps a build of each; from a crit
 installed without a checkout: into Core's cache, `CRIT_CORE_CACHE`, default `core/VERSION` under `CRIT_CACHE_HOME` (`~/.cache/crit`), from the
-release's tag), where `crit_core.native.step_library()` finds it when `CRIT_CORE_STEP_LIBRARY` names none. The full
-build with its tests:
+release's tag), where `crit_core.native.step_library()` finds it when `CRIT_CORE_STEP_LIBRARY` names none. The
+library carries a stamp of the source it was built from (`crit_core_steps_source`: SHA-256 over `include/`, `src/` and
+`step_settings.json`, computed by CMakeLists.txt), and Core refuses at load a library whose stamp is not that of the
+source it runs with (another checkout's build, an older build, one from before the stamp), naming the library, both
+stamps and the rebuild, instead of failing later on a missing export. The full build with its tests:
 
 ```sh
 cmake -S core -B build/core -DBUILD_TESTING=ON
@@ -135,10 +138,10 @@ cmake --build build/consumer
 ctest --test-dir build/consumer --output-on-failure
 ```
 
-The SDK is version 0.25.0. Include `<crit/core.h>` and link the installed target:
+The SDK is version 0.26.0. Include `<crit/core.h>` and link the installed target:
 
 ```cmake
-find_package(critCore 0.25.0 EXACT CONFIG REQUIRED)
+find_package(critCore 0.26.0 EXACT CONFIG REQUIRED)
 target_link_libraries(your_engine PRIVATE crit::core)
 ```
 

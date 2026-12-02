@@ -29,6 +29,9 @@ declared_rows, the kernel's splits on the device), the bits a slot gives it, in 
 outside a capture."""
 
 ALIGN = 64
+# The activations GGUF experts compute (the gguf tier of crit_plugins.primitives' table): gguf-rows on the device and
+# the CPU tier's GGUF rows, each a gated product
+COMPUTES = ("silu", "gelu_tanh")
 DECODE_ROUTES = 128   # a call of up to this many routes (or a captured one) runs the gathered gemv; the same bits
 OUTSIZED = 1 / 16     # the most of every expert's bytes the layers past the slot size may hold (kept whole on the device)
 
@@ -126,8 +129,8 @@ class GgufRoutes:
 
     def __init__(self, kernel, found, activation="silu"):
         from crit_core.model.gguf_blocks import TYPES
-        if activation not in ("silu", "gelu_tanh"):
-            raise ValueError(f"GGUF experts are gated by silu or gelu_tanh, not {activation!r}")
+        if activation not in COMPUTES:
+            raise ValueError(f"GGUF experts are gated by {' or '.join(COMPUTES)}, not {activation!r}")
         self.kernel, self.found, self.activation = kernel, found, activation
         self.hidden, self.inter = found["hidden"], found["inter"]
         self.types = {layer: (TYPES[g], TYPES[d]) for layer, (g, d) in found["formats"].items()}
@@ -226,8 +229,8 @@ class GgufCpuTier:
 
     def __init__(self, found, experts, splits, activation="silu"):
         from crit_core.model.gguf_blocks import TYPES
-        if activation not in ("silu", "gelu_tanh"):
-            raise ValueError(f"GGUF experts are gated by silu or gelu_tanh, not {activation!r}")
+        if activation not in COMPUTES:
+            raise ValueError(f"GGUF experts are gated by {' or '.join(COMPUTES)}, not {activation!r}")
         self.found, self.experts, self.splits, self.activation = found, int(experts), dict(splits), activation
         self.hidden, self.inter = found["hidden"], found["inter"]
         self.types = {int(layer): (TYPES[g], TYPES[d]) for layer, (g, d) in found["formats"].items()}

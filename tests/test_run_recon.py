@@ -73,6 +73,14 @@ class ReconTests(unittest.TestCase):
             "strategy": "Fixture", "configuration": {"plugins": selection(), **configuration}, "store_decisions": {},
             "plan_id": plan_id, "lever_fates": {}})
 
+    def test_the_architecture_reads_the_text_section_over_the_root_as_core_does(self):
+        # a multimodal wrapper's root names the wrapper; its text model's keys win, nulls left out, under either key
+        for key in ("text_config", "llm_config"):
+            found = recon._architecture({"model_type": "wrapper", "hidden_size": 8, "vocab_size": 9,
+                                         key: {"model_type": "text", "hidden_size": 64, "vocab_size": None}})
+            self.assertEqual((found["model_type"], found["hidden_size"]), ("text", 64))
+            self.assertNotIn("vocab_size", found)
+
     def test_gathers_sampling_stops_template_and_architecture_with_sources(self):
         value = self.store.recon(self.run_id)
         gathered, frozen = value["gathered"], value["frozen"]
@@ -152,9 +160,17 @@ class ReconTests(unittest.TestCase):
         self.assertEqual({(p["kind"], p["id"]) for p in own["pieces"]},
                          {("technique", "shared-kv-attention"), ("technique", "assistant-drafter"),
                           ("tool_format", "tools.py:TOOL_FORMAT"), ("reasoning_format", "tools.py:REASONING_FORMAT")})
-        (row,) = recon._drafters([assistant], {"hidden_size": 128, "num_hidden_layers": 2}, model)
+        (row,) = recon._drafters([assistant], (2, 128), model)
         self.assertEqual((row["kind"], row["read_by"], row["block"], row["drafts_per_pass"]),
                          ("companion draft block", "gemma4-model", "gemma4-assistant", 1))
+
+    def test_a_drafters_target_is_read_through_the_checkpoints_view(self):
+        # a text config under llm_config whose layers only their kinds count: the drafter's target layers still known
+        nested = {"model_type": "wrapper", "llm_config": {"hidden_size": 64,
+                                                          "layers_block_type": ["mamba", "moe", "attention"]}}
+        self.assertEqual(recon._target(nested), (3, 64))
+        self.assertEqual(recon._target({"num_hidden_layers": 2, "hidden_size": 8}), (2, 8))
+        self.assertEqual(recon._target({}), (None, None))
 
     def test_template_switches_are_listed_and_rerun_needs_force_but_keeps_notes(self):
         (self.model / "chat_template.jinja").write_text(THINKING, encoding="utf-8")

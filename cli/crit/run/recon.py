@@ -71,8 +71,8 @@ LOOKUP_TABLES = ("Lookup tables (gathered embedding and n-gram rows) go to {tier
                  "the rows a token needs, with random access and no read-ahead (Inference: lookup-table-rows); a cold "
                  "row costs milliseconds, not the hundreds a read-ahead window costs.")
 FROZEN = ("sampling", "chat_template", "template_variables", "stop_token_ids", "stop_strings")
-# config.json fields that shape the engine, read at the top level and in the text section (crit_core.model's
-# TEXT_SECTION_KEYS: text_config, else llm_config).
+# config.json fields that shape the engine, read as Core reads them: the text section's (text_config, else llm_config)
+# over the root's.
 ARCHITECTURE_KEYS = (
     "architectures", "model_type", "torch_dtype", "dtype", "vocab_size", "hidden_size", "intermediate_size",
     "moe_intermediate_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim",
@@ -116,14 +116,12 @@ def _quantization(value):
 
 
 def _architecture(config):
-    found = {}
-    from crit_core.model.config import TEXT_SECTION_KEYS
-    text = next((config.get(key) for key in TEXT_SECTION_KEYS if key in config), None)
-    for section in (config, text if isinstance(text, dict) else {}):
-        for key in ARCHITECTURE_KEYS:
-            if key in section and section[key] is not None and key not in found:
-                found[key] = _quantization(section[key]) if key == "quantization_config" else section[key]
-    return found
+    """ARCHITECTURE_KEYS as Core reads the config (crit_core.model.config.text_section: the text section's keys over
+    the root's), null values left out."""
+    from crit_core.model.config import text_section
+    merged = text_section(config)
+    return {key: _quantization(merged[key]) if key == "quantization_config" else merged[key]
+            for key in ARCHITECTURE_KEYS if merged.get(key) is not None}
 
 
 def _template_variables(source):
@@ -158,14 +156,27 @@ def eval_sampling(generation, run):
     return {"settings": sampled_settings(generation), "source": sampling_source(generation)}
 
 
-def _drafters(paths, architecture, model=None):
+def _target(config):
+    """(decoder layers, hidden size) of the model a drafter drafts for, through the checkpoint's view
+    (crit_models.checkpoint): its text section whatever the nesting, the layer count where only the layers' kinds
+    give it. (None, None) where the config does not give them."""
+    from crit_core.model.config import ConfigError
+    from crit_models.checkpoint import CheckpointView
+    try:
+        view = CheckpointView(config)
+        return view.layers, view.config.hidden_size
+    except ConfigError:
+        return None, None
+
+
+def _drafters(paths, target, model=None):
     """Each companion drafter as Core's reader describes it, with its config.json's digest and what it costs beside
     the model (crit-eval's companion_drafter_bytes: weight_bytes held, pass_bytes one drafter pass reads; None where
-    Eval or the weight headers are missing)."""
+    Eval or the weight headers are missing). target: the model's (decoder layers, hidden size), _target's."""
     from crit_core.model.config import ConfigError
     from crit_core.model.drafters import read_drafter_file
     out = []
-    layers = architecture.get("num_hidden_layers")
+    layers, hidden = target
     for path in paths:
         path = Path(path).expanduser().resolve()
         config = path / "config.json" if path.is_dir() else path
@@ -184,7 +195,6 @@ def _drafters(paths, architecture, model=None):
                         "taps": [], "drafts_per_pass": 1, "draft_vocab_size": None, "block_size": None,
                         "speculative_tokens": None, **_drafter_bytes(path, model)})
             continue
-        hidden = architecture.get("hidden_size")
         if drafter.target_hidden_size and isinstance(hidden, int) and drafter.target_hidden_size != hidden:
             raise ValueError(f"Drafter {path}: its taps are {drafter.target_hidden_size} wide; the target's hidden size is {hidden}")
         out.append({"path": str(path), "config_sha256": file_sha(config), "kind": drafter.kind, "taps": list(drafter.taps),
@@ -308,7 +318,7 @@ def gather(model, run=None, drafters=()):
         "model_card": MODEL_CARD if card is not None else None,
         # Files the weights' own metadata supplied (a GGUF without the base model's files beside it).
         "derived_files": list(source.derived_names),
-        "drafters": _drafters(drafters, architecture, model),
+        "drafters": _drafters(drafters, _target(config), model),
         "family": family(model),   # the model plugin's own pieces (models/cache/README.md)
     }
     if run is not None:
@@ -336,7 +346,7 @@ def _sha_text(source):
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
-FINGERPRINT_VERSION = "crit-fingerprint-v1"
+FINGERPRINT_VERSION = "crit-fingerprint-v2"   # v2: the architecture read text section over root
 # config.json keys about how the weights are stored rather than what the model computes; they belong to the
 # fingerprint's weights section, read from the weight headers themselves.
 STORAGE_KEYS = ("torch_dtype", "dtype", "quantization_config")
@@ -720,7 +730,9 @@ def scaffold(value):
                        f"- `{d['path']}`: {d['kind']} ({d['format']}), taps {d['taps']}, {d['drafts_per_pass']} draft(s) per "
                        f"pass" + (f", block {d['block_size']}, mask token {d['mask_token_id']}" if d["block_size"] else "")
                        + (f", draft vocabulary {d['draft_vocab_size']} (map through d2t)" if d["draft_vocab_size"] else "")
-                       + (f", publisher width {d['speculative_tokens']}" if d["speculative_tokens"] else "") + "\n"
+                       + (f", publisher width {d['speculative_tokens']}" if d["speculative_tokens"] else "")
+                       + " (any model plugin drafts from it through the library's drafter technique of its format: "
+                       "the selection's drafter hidden-state-drafters, option draft_folder)\n"
                        for d in found) or ("- none given: `crit run ... recon --force --drafter PATH` records a published "
                                          "EAGLE-3, DFlash or DSpark drafter, or a companion drafter the model plugin's "
                                          "layout reads\n")

@@ -27,8 +27,8 @@ tensors under `base.` and the model's quantization config (quantization_config, 
 
 stored(tensors, base, quantization) gives the scheme's name, its GEMM rate key for the prefill floor and the
 matrix's element count. crit-eval decodes every scheme for its reference (crit_eval.limits.schemes); matrix_parts names the
-tensors and scale conventions of the schemes an engine runs as stored (nvfp4, fp8, plain), and layer_prefix finds
-the decoder layers. A new scheme is one entry in RECOGNISERS.
+tensors and scale conventions of the schemes an engine runs as stored (nvfp4, fp8, plain). A new scheme is one entry
+in RECOGNISERS.
 """
 import math
 import re
@@ -246,33 +246,6 @@ def stored(tensors, base, quantization=None):
             return (name,) + tuple(found)
     return None
 
-
-
-LAYER_ANCHOR = "layers.0.input_layernorm.weight"
-# A decoder layer's tensor: the prefix before `layers.<index>.` at a name boundary.
-LAYER_TENSOR = re.compile(r"(?:^|(?<=\.))layers\.(\d+)\.")
-
-
-def layer_prefix(names):
-    """The decoder-layer prefix (for example `model.` before `layers.`) the reference also uses: the one of its layer
-    0's input norm, else, for layers without one (such as hyper-connection layers, which norm their streams), of the
-    prefixes under which a layer 0 is stored (draft and vision layers have their own), the one holding the most layer
-    tensors."""
-    names = list(names)
-    for name in names:
-        if name.endswith(LAYER_ANCHOR):
-            return name[: -len(LAYER_ANCHOR)]
-    counts, zero = {}, set()
-    for name in names:
-        found = LAYER_TENSOR.search(name)
-        if found:
-            prefix = name[: found.start()]
-            counts[prefix] = counts.get(prefix, 0) + 1
-            if found.group(1) == "0":
-                zero.add(prefix)
-    if not zero:
-        raise ValueError(f"cannot find the decoder layers: no tensor ends with {LAYER_ANCHOR} or holds layers.0.")
-    return max(sorted(zero), key=lambda prefix: counts[prefix])
 
 
 @dataclass(frozen=True)

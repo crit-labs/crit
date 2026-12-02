@@ -1,5 +1,5 @@
 {
-  "about": "Which config.json keys spell each mechanism field, in the order they are tried (crit_models.config loads it). A family that spells a field its own way adds its key here, never a branch in a reader. sliding_layer_ids: the layers that attend a sliding window (the layer kinds of a config without layer_types). sliding_window: the window's size. routed_scaling_factor: the factor the routed experts' weights are scaled by. layer_passes: objects naming a span of layers [start, end) that runs `passes` times in a row with the same weights, each pass with its own state (a looped decoder): the object's key (null: the keys are the config's own) and its keys of the three numbers. layer_type_names: a family's own names of the layer types in layer_types, read as the names they stand for. full_attention_*: the geometry of full-attention layers where it differs from the other attention layers' (num_key_value_heads, head_dim), and a flag that their keys and values are one cached tensor.",
+  "about": "Which config.json keys spell each mechanism field, in the order they are tried (crit_models.config loads it). A family that spells a field its own way adds its key here, never a branch in a reader. sliding_layer_ids: the layers that attend a sliding window (the layer kinds of a config without layer_types). sliding_window: the window's size. routed_scaling_factor: the factor the routed experts' weights are scaled by. layer_passes: objects naming a span of layers [start, end) that runs `passes` times in a row with the same weights, each pass with its own state (a looped decoder): the object's key (null: the keys are the config's own) and its keys of the three numbers. layer_type_names: a family's own names of the layer types in layer_types, read as the names they stand for. full_attention_*: the geometry of full-attention layers where it differs from the other attention layers' (num_key_value_heads, head_dim), and a flag that their keys and values are one cached tensor. draft_layers: the draft (MTP, next-n) layers a checkpoint declares beside its decoder. activation: the blocks' activation. expert_hidden: a latent width the routed experts run in, between a down and an up projection of the hidden row. moe_intermediate_size: a routed expert's MLP width.",
   "experts": [
     "num_experts",
     "num_local_experts",
@@ -7,7 +7,12 @@
   ],
   "experts_per_token": [
     "num_experts_per_tok",
-    "top_k_experts"
+    "top_k_experts",
+    "moe_top_k"
+  ],
+  "moe_intermediate_size": [
+    "moe_intermediate_size",
+    "expert_intermediate_size"
   ],
   "full_attention_kv_heads": [
     "num_global_key_value_heads"
@@ -50,5 +55,17 @@
   "layer_type_names": {
     "hybrid": "full_attention",
     "hybrid_sliding": "sliding_attention"
-  }
+  },
+  "draft_layers": [
+    "num_nextn_predict_layers",
+    "mtp_num_hidden_layers"
+  ],
+  "activation": [
+    "hidden_act",
+    "hidden_activation",
+    "mlp_hidden_act"
+  ],
+  "expert_hidden": [
+    "moe_latent_size"
+  ]
 }

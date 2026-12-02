@@ -6,7 +6,6 @@ blocks, as an NVFP4 checkpoint keeps its MTP layer's experts): it is re-encoded 
 the stored target verifies every draft."""
 import json
 import os
-import re
 from pathlib import Path
 
 
@@ -68,25 +67,13 @@ class Checkpoint:
             raise ValueError(f"model-template: no safetensors files in {model}")
         self.stored_names = {}   # the names the rules changed: {the blocks' name: the checkpoint's}
         if names:
-            def rule(entry):
-                pattern, replacement = re.compile(entry[0]), entry[1]
-                if len(entry) < 3:
-                    return pattern, replacement
-                shift = int(entry[2])
-                return pattern, lambda m: m.expand(replacement.replace("\\1", str(int(m.group(1)) + shift)))
-            rules = [rule(entry) for entry in names]
-            renamed = {}
-            for name, info in self.headers.items():
-                new = name
-                for pattern, replacement in rules:
-                    new = pattern.sub(replacement, new)
-                if new in renamed:
-                    raise ValueError(f"model-template: the layout's names give {self.stored_names.get(new, new)} and "
-                                     f"{name} one name, {new}")
-                renamed[new] = info
-                if new != name:
-                    self.stored_names[new] = name
-            self.headers = renamed
+            from crit_models.names import renamed
+            try:
+                found = renamed(self.headers, names)
+            except ValueError as error:
+                raise ValueError(f"model-template: {error}") from None
+            self.stored_names = {new: old for new, old in found.items() if new != old}
+            self.headers = {new: self.headers[old] for new, old in found.items()}
         for path in sorted({str(info.shard) for info in self.headers.values()}):
             self.files[path] = safe_open(path, "pt", device="cpu")
 
@@ -198,7 +185,8 @@ def stop_tokens(model, config):
     if eos is None and is_gguf(model):
         eos = generation_ends(model)
     if eos is None:
-        eos = (config.get("text_config") or {}).get("eos_token_id", config.get("eos_token_id"))
+        from crit_core.model.config import parse_model_config
+        return sorted(set(parse_model_config(config).eos_token_ids))   # the text section's, else the root's
     return sorted(set(eos if isinstance(eos, list) else [eos])) if eos is not None else []
 
 

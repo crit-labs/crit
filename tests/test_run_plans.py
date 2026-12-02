@@ -1607,7 +1607,15 @@ class PlanKvResolutionTests(PlanFixture, unittest.TestCase):
         patched, asked = self.answering(29952)
         with patched:
             self.assertIsNone(plans.check_kv({"plan_id": "plan-0001"}, "package", "model", {"plugins": {}}))
-        self.assertEqual(asked, [])   # nothing asked of the plugins
+        self.assertEqual(len(asked), 1)   # the plugins are asked all the same: a refusal there is the load's
+        # A selection the plugins refuse before a load (draft trees over recurrent layers) is refused as the candidate
+        # is created, whatever the plan budgets
+        patched, _ = self.answering(error=ValueError("model-template verifies draft trees (draft-trees) over "
+                                                    "attention layers alone: its recurrent states"))
+        with patched:
+            with self.assertRaisesRegex(ValueError, "refuse its engine before a load, as its load would: ValueError: "
+                                                    "model-template verifies draft trees"):
+                plans.check_kv({"plan_id": "plan-0001"}, "package", "model", {"plugins": {}})
         patched, _ = self.answering(None)
         with patched:
             self.assertIsNone(plans.check_kv({"plan_id": "plan-0001", "kv_bytes_per_token": 12288}, "package",

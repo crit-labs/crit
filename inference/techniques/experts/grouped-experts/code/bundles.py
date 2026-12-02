@@ -37,6 +37,8 @@ int8) or in its own dtype (float8_e4m3fn, float4_e2m1fn_x2, float8_e8m0fnu).
 """
 import math
 
+from crit_plugins import primitives
+
 FORMATS = ("bf16", "fp8:channel", "fp8:block", "nvfp4", "int4", "mxfp4", "int4_zp", "mxfp8")   # int4_zp:<group>
 KERNEL_FORMATS = {"bf16": 0, "fp8:channel": 1, "fp8:block": 2, "nvfp4": 3, "int4": 4, "mxfp4": 5, "int4_zp": 6,
                   "mxfp8": 7}
@@ -78,30 +80,31 @@ def _check(format, hidden, inter):
                          f"{hidden} and {inter}")
 
 
-def _components(format, hidden, inter):
+def _components(format, hidden, inter, gated=True):
     H, I = hidden, inter
+    U = 2 * I if gated else I   # gate_up's rows: gate then up, or an ungated block's up rows alone
     if format == "bf16":
-        return [("gate_up", "bfloat16", (2 * I, H)), ("down", "bfloat16", (H, I))]
+        return [("gate_up", "bfloat16", (U, H)), ("down", "bfloat16", (H, I))]
     if format == "mxfp8":
-        return [("gate_up", "float8_e4m3fn", (2 * I, H)), ("gate_up_scale", "uint8", (2 * I, H // 32)),
+        return [("gate_up", "float8_e4m3fn", (U, H)), ("gate_up_scale", "uint8", (U, H // 32)),
                 ("down", "float8_e4m3fn", (H, I)), ("down_scale", "uint8", (H, I // 32))]
     if format.startswith("fp8"):
         if format == "fp8:channel":
-            gs, ds = (2 * I,), (H,)
+            gs, ds = (U,), (H,)
         else:   # gate's grid, then up's
-            gs, ds = (2 * math.ceil(I / BLOCK), math.ceil(H / BLOCK)), (math.ceil(H / BLOCK), math.ceil(I / BLOCK))
-        return [("gate_up", "float8_e4m3fn", (2 * I, H)), ("gate_up_scale", "float32", gs),
+            gs, ds = ((U // I) * math.ceil(I / BLOCK), math.ceil(H / BLOCK)), (math.ceil(H / BLOCK), math.ceil(I / BLOCK))
+        return [("gate_up", "float8_e4m3fn", (U, H)), ("gate_up_scale", "float32", gs),
                 ("down", "float8_e4m3fn", (H, I)), ("down_scale", "float32", ds)]
     base, G = parse_format(format)
     if base == "int4_zp":
-        return [("gate_up", "uint8", (2 * I, H // 2)), ("gate_up_scale", "float16", (2 * I, H // G)),
-                ("gate_up_inverse", "uint8", (2 * I, H // G)), ("down", "uint8", (H, I // 2)),
+        return [("gate_up", "uint8", (U, H // 2)), ("gate_up_scale", "float16", (U, H // G)),
+                ("gate_up_inverse", "uint8", (U, H // G)), ("down", "uint8", (H, I // 2)),
                 ("down_scale", "float16", (H, I // G)), ("down_inverse", "uint8", (H, I // G))]
     if format in ("nvfp4", "int4"):
-        return [("gate_up", "uint8", (2 * I, H // 2)), ("gate_up_scale", "uint8", (2 * I, H // 16)),
-                ("gate_up_inverse", "float32", (2 * I,)), ("down", "uint8", (H, I // 2)),
+        return [("gate_up", "uint8", (U, H // 2)), ("gate_up_scale", "uint8", (U, H // 16)),
+                ("gate_up_inverse", "float32", (U,)), ("down", "uint8", (H, I // 2)),
                 ("down_scale", "uint8", (H, I // 16)), ("down_inverse", "float32", (H,)), ("input", "float32", (4,))]
-    return [("gate_up", "uint8", (2 * I, H // 2)), ("gate_up_scale", "uint8", (2 * I, H // 32)),
+    return [("gate_up", "uint8", (U, H // 2)), ("gate_up_scale", "uint8", (U, H // 32)),
             ("down", "uint8", (H, I // 2)), ("down_scale", "uint8", (H, I // 32))]
 
 
@@ -117,23 +120,26 @@ _LAYOUTS = {}
 _INTERS = {}
 
 
-def layout(format, hidden, inter):
+def layout(format, hidden, inter, gated=True):
     """{bundle_bytes, format, hidden, inter, components: {name: (offset, dtype, shape)}} of one expert's bundle: the
-    experts:bundles layout (the module docstring gives each component's meaning)."""
-    key = (format, hidden, inter)
+    experts:bundles layout (the module docstring gives each component's meaning). gated False: an ungated block's
+    bundle (relu2), its gate_up components the inter up rows alone ("gated": False in the layout)."""
+    key = (format, hidden, inter, bool(gated))
     if key not in _LAYOUTS:
         _check(format, hidden, inter)
         components, at = {}, 0
-        for name, dtype, shape in _components(format, hidden, inter):
+        for name, dtype, shape in _components(format, hidden, inter, gated):
             components[name] = (at, dtype, shape)
             at += math.ceil(math.prod(shape) * _SIZES[dtype] / ALIGN) * ALIGN
         _LAYOUTS[key] = {"bundle_bytes": at, "format": format, "hidden": hidden, "inter": inter,
-                         "components": components}
+                         "components": components, **({} if gated else {"gated": False})}
     found = _LAYOUTS[key]
     return {**found, "components": dict(found["components"])}
 
 
-ACTIVATIONS = {"silu": 0, "gelu_tanh": 1, "softcapped_silu": 2}   # a block's gate, as the kernel numbers it
+# A block's gate as the kernel numbers it, and whether its bundles have gate rows: crit_plugins.primitives' table
+# (relu2's bundles hold the up rows alone, layout gated=False)
+ACTIVATIONS = primitives.kernel_ids()
 
 
 def kernel_layout(found, activation="silu", caps=None):
@@ -141,6 +147,9 @@ def kernel_layout(found, activation="silu", caps=None):
     an int4_zp group after them, and for a block not gated by SiLU the group (0 for none) and then the activation;
     softcapped_silu's two caps after it, each an FP32's bits."""
     components = found["components"]
+    if primitives.gated(activation) != found.get("gated", True):
+        raise ValueError(f"a {activation} block's bundles are " + ("gated" if primitives.gated(activation)
+                                                                   else "ungated"))
     base, group = parse_format(found["format"])
     plain = ([KERNEL_FORMATS[base], found["bundle_bytes"]]
              + [components[k][0] if k in components else -1 for k in _KEYS] + [found["hidden"], found["inter"]])
@@ -153,13 +162,14 @@ def kernel_layout(found, activation="silu", caps=None):
     return plain + ([group] if group is not None else [])
 
 
-def inter_of(format, hidden, bundle_bytes):
-    """The inter width whose bundles of `format` at `hidden` are bundle_bytes long (a store's row), or ValueError."""
-    key = (format, hidden, bundle_bytes)
+def inter_of(format, hidden, bundle_bytes, gated=True):
+    """The inter width whose bundles of `format` at `hidden` are bundle_bytes long (a store's row), or ValueError.
+    gated False: an ungated block's bundles (layout's)."""
+    key = (format, hidden, bundle_bytes, bool(gated))
     if key not in _INTERS:
         inter = 64
         while True:
-            size = layout(format, hidden, inter)["bundle_bytes"]
+            size = layout(format, hidden, inter, gated)["bundle_bytes"]
             if size == bundle_bytes:
                 break
             if size > bundle_bytes:
@@ -282,7 +292,7 @@ def bundle_format(gate_up, down, format):
     return f"int4_zp:{groups.pop()}"
 
 
-def pack(gate_up, down, format, device=None):
+def pack(gate_up, down, format, device=None, gated=True):
     """One expert's bundle: uint8 [bundle_bytes] on `device` (the weight's own by default) from load()'s arguments.
     Bytes are copied as they are, nothing cast: a bf16 matrix must be bfloat16, a byte component raw bytes or its own
     dtype. Input scales are optional (0 in the bundle: W4A16 only); an experts plugin running W4A4 refuses their
@@ -296,11 +306,12 @@ def pack(gate_up, down, format, device=None):
     gu, dn = _stored(gate_up), _stored(down)
     weight = torch.as_tensor(gu["weight"])
     device = torch.device(device) if device is not None else weight.device
+    per = 2 if gated else 1   # gate_up's rows an inter column: gate and up, or an ungated block's up alone
     if base in ("nvfp4", "int4", "mxfp4", "int4_zp"):
-        hidden, inter = weight.shape[1] * 2, weight.shape[0] // 2
+        hidden, inter = weight.shape[1] * 2, weight.shape[0] // per
     else:
-        hidden, inter = weight.shape[1], weight.shape[0] // 2
-    found = layout(format, hidden, inter)
+        hidden, inter = weight.shape[1], weight.shape[0] // per
+    found = layout(format, hidden, inter, gated)
     out = torch.zeros(found["bundle_bytes"], dtype=torch.uint8, device=device)
 
     def put(name, value):
@@ -332,7 +343,7 @@ def pack(gate_up, down, format, device=None):
         raw = raw.reshape(-1).to(device)
         out[offset:offset + raw.numel()] = raw
 
-    for prefix, stored, rows in (("gate_up", gu, 2 * inter), ("down", dn, hidden)):
+    for prefix, stored, rows in (("gate_up", gu, per * inter), ("down", dn, hidden)):
         put(prefix, stored["weight"])
         if format.startswith("fp8"):
             scale = torch.as_tensor(stored["scale"])

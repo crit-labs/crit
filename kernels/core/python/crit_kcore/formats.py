@@ -91,6 +91,34 @@ def e4m3_to(x, OUT: tl.constexpr, HW_FP8: tl.constexpr):
 
 
 @triton.jit
+def e4m3_nearest_f64(x):
+    """FP64 values within [0, 448] to the nearest E4M3 value, as FP64, ties to the even code (NVFP4's block-scale
+    rounding as crit_plugins.encodings.nvfp4_blocks does it in FP64, exactly): x over its binade's quantum (2^(e - 3),
+    2^-9 below 2^-6: the subnormals), rounded half to even in integers (the quotient is at most 16), times the
+    quantum, every step exact."""
+    bits = x.to(tl.int64, bitcast=True)
+    ex = tl.maximum(((bits >> 52) & 0x7FF) - 1023, -6)
+    quantum = ((ex - 3 + 1023) << 52).to(tl.float64, bitcast=True)
+    n = x / quantum
+    whole = n.to(tl.int64)                 # x >= 0: the floor
+    rest = n - whole.to(tl.float64)
+    up = (rest > 0.5) | ((rest == 0.5) & ((whole & 1) == 1))
+    return (whole + up.to(tl.int64)).to(tl.float64) * quantum
+
+
+@triton.jit
+def e2m1_codes_f64(q):
+    """FP64 values to 4-bit E2M1 codes (int32; bit 3 the sign, none for a zero code): the nearest magnitude of 0, 0.5,
+    1, 1.5, 2, 3, 4, 6 (saturating at 6), ties to the even code, as crit_plugins.encodings.nearest picks it."""
+    m = tl.minimum(tl.abs(q), 6.0)
+    code = ((m > 0.25).to(tl.int32) + (m > 0.75).to(tl.int32) + (m > 1.25).to(tl.int32) + (m > 1.75).to(tl.int32)
+            + (m > 2.5).to(tl.int32) + (m > 3.5).to(tl.int32) + (m > 5.0).to(tl.int32))
+    # A tie lands on the even code: at 0.75, 1.75 and 3.5 the count above stops at an odd code, one short.
+    code = code + (m == 0.75).to(tl.int32) + (m == 1.75).to(tl.int32) + (m == 3.5).to(tl.int32)
+    return code | (((q < 0) & (code > 0)).to(tl.int32) << 3)
+
+
+@triton.jit
 def e8m0_values(e):
     """E8M0 scale bytes as FP32 scales 2^(e - 127): byte 0 is 2^-127 (an FP32 subnormal), byte 255 NaN."""
     b = e.to(tl.int32)

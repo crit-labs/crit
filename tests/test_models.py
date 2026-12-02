@@ -180,6 +180,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((small["num_hidden_layers"], small["loop_layer_index_start"]), (4, 2))
         self.assertEqual(small["text_config"]["hidden_size"], 64)
         self.assertIs(small["tie_word_embeddings"], False)
+        # a multimodal release's text config under llm_config, its layers counted by their kinds' list alone
+        nested = models.tiny_config({"model_type": "x", "llm_config": {
+            "hidden_size": 4096, "layers_block_type": ["mamba", "moe", "attention"] * 4}})
+        self.assertEqual(nested["llm_config"]["layers_block_type"], ["mamba", "moe", "attention", "mamba"])
+        self.assertEqual(nested["llm_config"]["hidden_size"], 64)
+        self.assertNotIn("num_hidden_layers", nested["llm_config"])
 
     def test_a_tensor_pattern_numbers_layers_and_experts_alike(self):
         self.assertEqual(models.pattern("model.layers.12.mlp.experts.3.up_proj.weight"),

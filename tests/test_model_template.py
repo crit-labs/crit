@@ -36,6 +36,67 @@ q4, gemma, inkling = (_plugin_tests(name) for name in ("qwen4-exp-model", "gemma
 torch, transformers, GREEDY = t.torch, t.transformers, t.GREEDY
 
 
+class TransformersFallbackTests(llama.DecoderTests):
+    """The slow-but-correct fallback (model-template's transformers block, code/fallback.py): every layer's MLP run
+    through the checkpoint's own transformers module inside the crit engine, which keeps the reference."""
+
+    @classmethod
+    def served_layout(cls, layout):
+        return {**super().served_layout(layout), "ffn": {"block": "transformers"}}
+
+    def test_each_block_checked_its_parity_at_load(self):
+        blocks = [layer.ffn for layer in self.engine.model.decoder]
+        self.assertEqual({type(b).__name__ for b in blocks}, {"TransformersBlock"})
+        self.assertTrue(all(0 <= b.parity < 3e-2 for b in blocks), [b.parity for b in blocks])
+
+
+@unittest.skipIf(torch is None or transformers is None, "torch and transformers")
+class TransformersFallbackRefusalTests(unittest.TestCase):
+    """A module whose tensors the checkpoint stores otherwise is refused at load, naming them: transformers fuses a
+    Qwen3-MoE layer's experts where its checkpoint (save_pretrained's too) keeps them per expert, which needs
+    transformers' conversion mapping (fallback-design.md: next steps)."""
+
+    def test_an_moe_block_stored_per_expert_is_refused_naming_its_tensors(self):
+        if not hasattr(transformers, "Qwen3MoeForCausalLM"):
+            self.skipTest("Qwen3-MoE")
+        import importlib.util
+        from types import SimpleNamespace
+        spec = importlib.util.spec_from_file_location(
+            "model_template_fallback", ROOT / "models/core/model-template/code/fallback.py")
+        fallback = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fallback)
+        # Windows refuses to delete the checkpoint file while its loaded tensors still map it
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            config = transformers.Qwen3MoeConfig(vocab_size=64, hidden_size=32, intermediate_size=64,
+                                                 moe_intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                                                 num_key_value_heads=1, num_experts=4, num_experts_per_tok=2)
+            transformers.Qwen3MoeForCausalLM(config).save_pretrained(folder, safe_serialization=True)
+            from safetensors.torch import load_file
+            stored = load_file(str(Path(folder) / "model.safetensors"))
+
+            where = Path(folder)
+
+            class Checkpoint:
+                folder = where
+
+                def __contains__(self, name):
+                    return name in stored
+
+                def get(self, name, device):
+                    return stored[name].to(device)
+            model = SimpleNamespace(ck=Checkpoint(), torch=torch, sources=[0], hidden=32, device=torch.device("cpu"))
+            with self.assertRaisesRegex(ValueError, "layer 0's mlp through transformers declares tensors the checkpoint "
+                                                    "does not store under its names: model.layers.0.mlp.experts"):
+                fallback.TransformersBlock(model, 0, "model.layers.0.mlp.", {})
+
+
+class HeadBesideTheDecoderTests(t.Respelled, llama.DecoderTests):
+    """A multimodal release's spelling with no names rules: the decoder under language_model.model. and the output head
+    beside it as language_model.lm_head. The models core finds both through the checkpoint view, so the engine keeps
+    the reference (a head read as missing would tie it to the embeddings)."""
+    spelling, found = [["^model\\.", "language_model.model."], ["^lm_head\\.", "language_model.lm_head."]], True
+
+
 @unittest.skipIf(torch is None, "torch")
 class PromptBucketTests(t.Engines):
     """The decoder layout over quantized-projections, whose prompt form runs inside a captured graph."""
@@ -61,6 +122,52 @@ class PromptBucketTests(t.Engines):
             found, _ = graphed.generate(prompt, 8, stop_tokens=[], sampling=GREEDY)
             self.assertEqual(found, expected)
         self.assertGreater(graphed.model.prompts.counts["graph_chunks"], 0)
+
+
+@unittest.skipIf(torch is None, "torch")
+class PromptTierEngineTests(t.Engines):
+    """The prompt cache's host tier at the model plugin's default (on, a tenth of the available host memory): its facts
+    say so, a follow-up whose device copy was evicted is found in it (and answers as without it), and closing the
+    engine gives its arena back, so engines loaded one after another hold one arena."""
+    plugin = llama.HERE
+    devices = ("cuda",)
+    prompt_tiers = True
+
+    @classmethod
+    def checkpoint(cls, root):
+        return llama.DecoderTests.checkpoint.__func__(cls, root)
+
+    def test_the_host_tier_is_on_by_default_finds_an_evicted_turn_and_closes_its_arena(self):
+        import threading
+        self.assertEqual(self.engine.facts["prompt_tiers"], {"on": True, "reason": None})
+        off = self.load(prompt_cache_host_share=0.0)
+        self.assertEqual(off.facts["prompt_tiers"], {"on": False, "reason": None})
+        off.close()
+        (first, other) = self.prompts(2, 300)   # requests that may be served from the cache, as crit serve's are
+        tokens, _ = self.engine.generate(first, 8, stop_tokens=[], sampling=GREEDY, prompt_cache=True)
+        # one entry: the first leaves the device
+        self.engine.generate(other, 8, stop_tokens=[], sampling=GREEDY, prompt_cache=True)
+        turn = first + tokens + [5, 6, 7]
+        again, _ = self.engine.generate(turn, 8, stop_tokens=[], sampling=GREEDY, prompt_cache=True)
+        found = self.engine.model.cache.tiers.telemetry()
+        self.assertGreater(found["spilled_blocks"], 0, "copied behind its request")
+        # restored from the host, or prefilled where the cost choice found that cheaper (a model this small)
+        self.assertEqual(found["restored_host"] + found["recomputed"], 1, found)
+        fresh = self.load(prompt_cache=0)
+        self.assertEqual(fresh.facts["prompt_tiers"]["reason"].split(":")[0], "the prompt cache is off (prompt_cache 0)")
+        self.assertEqual(fresh.generate(turn, 8, stop_tokens=[], sampling=GREEDY, prompt_cache=True)[0], again,
+                         "as without the tiers")
+        fresh.close()
+        def threads():
+            return sorted(x.name for x in threading.enumerate() if x.name.startswith("prompt-tiers") and x.is_alive())
+        before = threads()   # the class's own engine's
+        for _ in range(3):   # engines one after another: each closes its arena before the next pins one
+            engine = self.load()
+            arena = engine.model.cache.tiers.arena
+            self.assertGreater(arena.allocated, 0)
+            engine.close()
+            self.assertEqual((arena.allocated, arena.slabs), (0, []))
+            self.assertEqual(threads(), before, "its threads ended with it")
 
 
 @unittest.skipIf(torch is None, "torch")
@@ -455,6 +562,110 @@ class HybridDraftTests(t.Layout):
                 self.assertEqual([engine.generate(p, 20, stop_tokens=[], sampling=GREEDY)[0] for p in prompts], plain)
                 engine.close()
                 self.engines.remove(engine)
+
+
+@unittest.skipIf(torch is None, "torch")
+class TreeDraftTests(t.Layout):
+    """A decoder of attention layers alone with an MTP layer beside it (a Qwen3 checkpoint, its MTP layer a copy of
+    its last decoder layer with random fc and norms, served under a layout whose draft is that MTP layer and whose
+    plugin provides draft:head-tree as the MTP families' do), drafting trees from the MTP head (draft-trees): greedy
+    drafted replies are the plain engine's, a tree a round."""
+    plugin = llama.HERE
+    library = t.BASE + ["draft-trees"]
+    reference_fp32 = True
+    devices = ("cuda",)   # drafting runs in captured rounds
+
+    @classmethod
+    def checkpoint(cls, root):
+        config = transformers.Qwen3Config(vocab_size=256, hidden_size=128, intermediate_size=256, num_hidden_layers=3,
+                                          num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+                                          max_position_embeddings=2048, rms_norm_eps=1e-6, tie_word_embeddings=False)
+        path = cls.save(transformers.Qwen3ForCausalLM(config), root)
+        from safetensors.torch import load_file, save_file
+        (shard,) = sorted(path.glob("*.safetensors"))
+        tensors = load_file(str(shard))
+        g = torch.Generator().manual_seed(3)
+        for name in [n for n in tensors if n.startswith("model.layers.2.")]:
+            tensors["mtp.layers.0." + name[len("model.layers.2."):]] = tensors[name].clone()
+        hidden = config.hidden_size
+        tensors["mtp.fc.weight"] = (torch.randn(hidden, 2 * hidden, generator=g) * 0.05).to(torch.bfloat16)
+        for name in ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"):
+            tensors[f"mtp.{name}.weight"] = (1.0 + torch.randn(hidden, generator=g) * 0.1).to(torch.bfloat16)
+        save_file(tensors, str(shard), metadata={"format": "pt"})
+        return path
+
+    @classmethod
+    def served_layout(cls, layout):
+        return {**layout, "draft": {"block": "mtp", "prefix": "mtp."}}
+
+    @classmethod
+    def _serve_layout(cls):
+        super()._serve_layout()
+        from crit_plugins.assemble import Registry
+        manifest = Path(Registry.discover(cls.package / "plugins")[cls.model_id]["folder"]) / "plugin.json"
+        found = json.loads(manifest.read_text(encoding="utf-8"))
+        found["provides"] = sorted(set(found.get("provides", [])) | {"draft:head-tree"})
+        manifest.write_text(json.dumps(found, indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.drafting = cls.load(use={"drafter": "draft-trees", "verifier": "draft-trees"}, mtp=True, width=6,
+                                plugins={"draft-trees": {"depth": 3, "branch": 2, "beam": 2}})
+
+    def test_drafted_greedy_replies_are_the_plain_ones(self):
+        self.assertEqual(self.drafting.model.facts()["rounds"]["problems"], [])
+        prompts = self.prompts(3, 13)
+        plain = [self.engine.generate(p, 20, stop_tokens=[], sampling=GREEDY)[0] for p in prompts]
+        found = [self.drafting.generate(p, 20, stop_tokens=[], sampling=GREEDY) for p in prompts]
+        self.assertEqual([tokens for tokens, _ in found], plain)
+        for tokens, result in found:
+            self.assertEqual(sum(result["accepted"]) + result["rounds"], len(tokens) - 1)
+        with ThreadPoolExecutor(2) as pool:   # two round slots: each row's tree its own
+            together = list(pool.map(lambda p: self.drafting.generate(p, 20, stop_tokens=[], sampling=GREEDY)[0],
+                                     prompts[:2]))
+        self.assertEqual(together, plain[:2])
+
+
+@unittest.skipIf(torch is None, "torch")
+class TreeRefusalTests(HybridDraftTests):
+    """The hybrid checkpoint asked to draft trees: refused at load, naming the recurrent states that follow one chain."""
+    library = HybridDraftTests.library + ["draft-trees"]
+    devices = ("cuda", "cpu")
+
+    @classmethod
+    def setUpClass(cls):
+        super(HybridDraftTests, cls).setUpClass()
+
+    def test_trees_are_refused_naming_the_recurrence(self):
+        import threading
+        with self.assertRaisesRegex(Exception, "the model has linear_attention layers and recurrent states"):
+            self.load(use={"drafter": "draft-trees", "verifier": "draft-trees"}, mtp=True, width=6, rounds=True)
+        # The refused load closed its prompt cache: no tiers' threads (nor their pinned arena) are left behind.
+        self.assertEqual([t.name for t in threading.enumerate() if t.name.startswith("prompt-tiers")], [])
+
+    def test_trees_are_refused_before_a_load_with_the_loads_text(self):
+        # The plugins' resolve() refuses the selection from the layout and the config alone, so crit run refuses the
+        # candidate as it is created (plans.check_kv), not after a build and a load.
+        from crit_core.engine import resolve_package
+        selection = {"plugins": self.selection({"drafter": "draft-trees", "verifier": "draft-trees"}, mtp=True,
+                                               width=6, rounds=True)}
+        with self.assertRaises(ValueError) as dry:
+            resolve_package(self.package, self.model, selection, device=self.device)
+        with self.assertRaises(Exception) as loaded:
+            self.load(use={"drafter": "draft-trees", "verifier": "draft-trees"}, mtp=True, width=6, rounds=True)
+        # draft-trees' declared supports (its manifest), held to the model's kinds (model-template's resolve()):
+        # the plugin, the kinds it serves, the model's other kinds and the alternative
+        self.assertIn("draft-trees (drafter, verifier) serves layers of full_attention and states of kv; the model has "
+                      "linear_attention layers and recurrent states. Otherwise: greedy-head-drafter with chain-verifier",
+                      str(dry.exception))
+        self.assertIn(str(dry.exception), str(loaded.exception))
+        # Without trees the same checkpoint resolves
+        plain = {"plugins": self.selection({"drafter": "greedy-head-drafter"}, mtp=True, width=2)}
+        self.assertIn("kv_bytes_per_token", resolve_package(self.package, self.model, plain, device=self.device)["facts"])
+
+    test_drafted_greedy_replies_are_the_plain_ones = None
+    test_every_commit_of_the_recurrence_loads_in_rounds_and_drafts_the_plain_replies = None
 
 
 @unittest.skipIf(torch is None, "torch")

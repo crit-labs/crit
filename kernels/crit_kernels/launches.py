@@ -1,19 +1,22 @@
 """Which of crit's kernels a kernel trace's time went to: each kernel.json's `launches` names the kernels it launches
 as a trace shows them, so a sweep starts where the engine spends its time and skips a kernel that launches nothing.
 
-A trace (crit eval kernels, crit run ... profile) names each launch by its demangled name. A name is read without its
-template arguments and without anonymous namespaces (crit::kernels::mma_rows::(anonymous namespace)::mma_kernel<2, 0>
+A trace (crit eval kernels, crit run ... profile, crit profile) names each launch by its demangled name. A name is read
+without its return type, its template arguments and anonymous namespaces (crit::kernels::mma_rows::(anonymous namespace)::mma_kernel<2, 0>
 is crit::kernels::mma_rows::mma_kernel). An entry of `launches` ending in "::" takes every name under that
 namespace; any other entry is a name as written (a Triton kernel's function, a CUDA kernel outside crit's
-namespaces). A name two kernels declare is ambiguous, and a name none declares is a library's or a plugin's own."""
+namespaces). A name two kernels declare is ambiguous, and a name none declares is a library's or a plugin's own.
+A kernel.json's `launch_families` ({entry of launches: profile family}) files one launch under a family other than
+its template's (an expert cache's fill, a copy of bundles from mapped host memory, under copies): declared_family."""
 import re
 
 ANONYMOUS = "(anonymous namespace)::"
 
 
 def plain(name):
-    """A traced kernel name without anonymous namespaces and without template arguments (from the first '<' or '(')."""
-    name = name.replace(ANONYMOUS, "")
+    """A traced kernel name without its return type (torch's profiler writes "void ..."), anonymous namespaces and
+    template arguments (from the first '<' or '(')."""
+    name = re.sub(r"^\s*void\s+", "", name.replace(ANONYMOUS, ""))
     cut = re.search(r"[<(]", name)
     return (name[:cut.start()] if cut else name).strip()
 
@@ -24,11 +27,34 @@ def declared():
     return {kernel: list(manifest.get("launches") or []) for kernel, (_, manifest) in manifests().items()}
 
 
+def _takes(found, entry):
+    """Whether launches entry `entry` takes the plain traced name `found`."""
+    return found.startswith(entry) if entry.endswith("::") else found == entry
+
+
 def owners(name, launches):
     """The kernel ids whose launches take `name` (a traced name)."""
     found = plain(name)
-    return sorted(kernel for kernel, entries in launches.items()
-                  if any(found.startswith(e) if e.endswith("::") else found == e for e in entries))
+    return sorted(kernel for kernel, entries in launches.items() if any(_takes(found, e) for e in entries))
+
+
+def launch_families(manifests=None):
+    """{kernel id: {entry of its launches: profile family}} of the kernels whose kernel.json states
+    `launch_families` (over `manifests`, default crit_kernels.build.manifests())."""
+    if manifests is None:
+        from .build import manifests as read
+        manifests = read()
+    return {kernel: dict(manifest["launch_families"]) for kernel, (_, manifest) in manifests.items()
+            if manifest.get("launch_families")}
+
+
+def declared_family(name, launches, families):
+    """The profile family the kernel launching `name` (a traced name) declares for that launch in its kernel.json's
+    launch_families, or None: no kernel launches it, or the kernels that do declare no one family for it."""
+    found = plain(name)
+    declared = {families.get(kernel, {}).get(entry) for kernel, entries in launches.items() for entry in entries
+                if _takes(found, entry)}
+    return declared.pop() if len(declared) == 1 else None
 
 
 def rank(trace, launches=None):

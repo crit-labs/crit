@@ -51,8 +51,9 @@ class Model:
                                     "give the folder that holds them")
         quant = self.config.get("quantization_config") or {}
         self.quantization = quant
-        # A multimodal checkpoint keeps its language model's config under text_config or llm_config.
-        self.text = self.config.get("text_config") or self.config.get("llm_config") or self.config
+        # The text section by Core's rules: a multimodal checkpoint's text_config (else llm_config) over the root.
+        from crit_core.model.config import text_section
+        self.text = text_section(self.config)
 
     def matrices(self):
         """Every linear weight as {name, N, K, format}: NVFP4 (packed E2M1 codes beside E4M3 block scales), FP8 (E4M3

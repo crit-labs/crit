@@ -16,7 +16,8 @@ take and refuse the rest as they would:
 A tensor comes back with the manifest's bytes where it keeps them (a hash's multipliers), a scalar (a global scale)
 as ones, and any other as a meta tensor of its dtype and shape (no bytes). The report lists each tensor the model read, the formats each
 slot was given, every tensor of the checkpoint no part of the model read (outside the parts a text model never reads,
-UNREAD_OK), and the error that stopped the load, if any.
+UNREAD_OK, and those the model plugin's layout declares it leaves unread, each with its reason: `unread`), and the
+error that stopped the load, if any.
 """
 import importlib
 import importlib.util
@@ -37,8 +38,8 @@ from support import manifests  # noqa: E402
 
 # Parts of a checkpoint a text decoder never reads: vision and audio towers and their projectors.
 UNREAD_OK = re.compile(r"^(model\.)?(visual|vision_tower|vision_model|audio_tower|audio_model|multi_modal_projector|"
-                       r"embed_vision|embed_audio|mm_projector|vision_embed)\.|^(model\.)?language_model\.(visual|"
-                       r"vision_tower)\.")
+                       r"embed_vision|embed_audio|mm_projector|vision_embed|vision_projector|mlp1)\.|"
+                       r"^(model\.)?language_model\.(visual|vision_tower)\.")
 SCALAR = 16              # bytes: a tensor up to this size comes back with values (the manifest's, else ones)
 TORCH = {"BF16": "bfloat16", "F16": "float16", "F32": "float32", "F64": "float64", "I64": "int64", "I32": "int32",
          "I16": "int16", "I8": "int8", "U8": "uint8", "BOOL": "bool", "F8_E4M3": "float8_e4m3fn",
@@ -88,10 +89,13 @@ TABLE_FORMATS = _constants(ROOT / "inference/techniques/memory/lookup-table-rows
 class ManifestCheckpoint:
     """The models core's Checkpoint over a manifest: its headers, and tensors without bytes."""
 
-    def __init__(self, manifest, folder):
+    def __init__(self, manifest, folder, names=None):
         import torch
+        from crit_models.names import renamed
         self.torch, self.folder = torch, Path(folder)
-        self.headers = manifests.tensors(manifest, root=self.folder)
+        stored = manifests.tensors(manifest, root=self.folder)
+        # the layout's names rules, as the models core's Checkpoint applies them
+        self.headers = {new: stored[old] for new, old in renamed(stored, names).items()}
         self.read, self.opened = set(), set()
         self.at = {(str(t.shard), t.data_begin): name for name, t in self.headers.items()}
 
@@ -337,8 +341,28 @@ def _csf_shapes_only(real):
     return decode
 
 
+def unread(dtypes, seen, declared=()):
+    """(unread, declared) of a load: the tensors of `dtypes` ({renamed name: stored dtype}) outside `seen` and
+    UNREAD_OK, and {reason: count} of those a declaration of the layout's `unread` covers. A declaration covers a
+    tensor its `names` pattern matches whose matrix's weight (the name with its last part `weight`) is stored in its
+    `beside` dtype, where it names one; any other tensor left unread is listed."""
+    rules = [(re.compile(d["names"]), d.get("beside"), d["reason"]) for d in declared]
+    left, known = [], {}
+    for name in sorted(dtypes):
+        if name in seen or UNREAD_OK.match(name):
+            continue
+        weight = dtypes.get(name.rsplit(".", 1)[0] + ".weight")
+        reason = next((r for pattern, beside, r in rules
+                       if pattern.match(name) and (beside is None or weight == beside)), None)
+        if reason is None:
+            left.append(name)
+        else:
+            known[reason] = known.get(reason, 0) + 1
+    return left, known
+
+
 def plan(manifest, placement="tables-on", options=None):
-    """{model_type, plugin, read, unread, formats, error, experts} of the load of the model plugin that serves
+    """{model_type, plugin, read, unread, declared_unread, formats, error, experts} of the load of the model plugin that serves
     `manifest` (plugin: its id, None where no finished model plugin serves the model_type; experts:
     what expert-offload's begin() was given and each layer's W4A4 or not), with the first
     attention plugin of ATTENTION whose facts the layout's blocks accept."""
@@ -360,7 +384,7 @@ def _plan(manifest, placement, options, attention):
     torch.set_default_device(None)
     config = manifest["configs"].get("config.json") or {}
     report = {"name": manifest["name"], "model_type": config.get("model_type"), "placement": placement,
-              "plugin": None, "error": None, "formats": {}, "read": 0, "unread": []}
+              "plugin": None, "error": None, "formats": {}, "read": 0, "unread": [], "declared_unread": {}}
     from crit.models import plugin_for
     types = [t for t in ((config.get("text_config") or {}).get("model_type"), config.get("model_type")) if t]
     found = plugin_for(types)
@@ -375,7 +399,7 @@ def _plan(manifest, placement, options, attention):
     with tempfile.TemporaryDirectory() as folder:
         for name, data in manifest["configs"].items():
             Path(folder, name).write_text(json.dumps(data), encoding="utf-8")
-        ck = ManifestCheckpoint(manifest, folder)
+        ck = ManifestCheckpoint(manifest, folder, layout.get("names"))
         # a draft layer in the checkpoint (a companion drafter's folder lies beside it, which a manifest has not)
         has_draft = bool((layout.get("draft") or {}).get("prefix")) and any(
             n.startswith(layout["draft"]["prefix"]) for n in ck.names())
@@ -410,7 +434,8 @@ def _plan(manifest, placement, options, attention):
         seen = ck.read | ck.opened
         report["read"] = len(seen)
         if report["error"] is None:
-            report["unread"] = sorted(n for n in ck.names() if n not in seen and not UNREAD_OK.match(n))
+            report["unread"], report["declared_unread"] = unread(
+                {n: t.dtype for n, t in ck.headers.items()}, seen, layout.get("unread", ()))
     return report
 
 

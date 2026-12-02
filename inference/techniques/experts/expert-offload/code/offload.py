@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 
+from crit_plugins import primitives
 from crit_plugins.memory import COPIES   # the cache's rank in the device's eviction order: copies, whose loss costs speed
 
 GIB = 1 << 30
@@ -357,21 +358,25 @@ class ExpertOffload:
                 cache[expert] = self.source.matrices(layer, expert)
             return cache[expert]
         return reference.moe_block(x, ids, weights, lambda e: matrices(e)[0], lambda e: matrices(e)[1],
-                                   len(matrices(used[0])[0]) // 2, activation=self.activation, caps=self.caps)
+                                   len(matrices(used[0])[0]) // (2 if self.gated else 1),
+                                   activation=self.activation, caps=self.caps)
+
+    @property
+    def gated(self):
+        """Whether the blocks have gate rows (every activation but an ungated block's: crit_plugins.primitives)."""
+        return primitives.gated(self.activation)
 
     def activate(self, name, caps=None):
         """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh or softcapped_silu
         with caps (gate, up) (experts:activations), before open(). The CPU tier computes SwiGLU blocks alone, so a
         block gated otherwise has its misses copied over the link and every row in the kernel's tensor arithmetic
         (GGUF experts: silu and gelu_tanh)."""
-        known = self.code["grouped_bundles"].ACTIVATIONS
-        if name not in known:
-            raise ValueError(f"expert-offload gates a block by {' or '.join(known)}, not {name!r}")
-        if (name == "softcapped_silu") != (caps is not None) or (caps is not None and (len(caps) != 2
-                                                                                         or min(caps) <= 0)):
-            raise ValueError("expert-offload: softcapped_silu, and only it, takes two positive caps: (gate, up)")
+        primitives.check_activation(name, caps, "expert-offload")
         if self.part is not None:
             raise ValueError("the blocks' activation is set before open()")
+        if self.shape is not None and primitives.gated(name) != self.gated:
+            raise ValueError(f"an ungated block's activation ({name}) is set before begin(): its bundles have no gate "
+                             "rows")
         self.activation, self.caps = name, None if caps is None else (float(caps[0]), float(caps[1]))
 
     # -- sizes and the tier -----------------------------------------------------------------------------------------
@@ -397,6 +402,8 @@ class ExpertOffload:
     def layout_of(self, format, hidden, inter):
         if format == "gguf":
             return self.code["gguf"].layout(self.formats, hidden, inter)
+        if not self.gated:   # an ungated block (relu2): its bundles hold the up rows alone
+            return self.bundles(format).layout(format, hidden, inter, gated=False)
         return self.bundles(format).layout(format, hidden, inter)
 
     def begin(self, layers, experts, format, hidden, inter, device_bytes=0, identity=None, device="cuda",
@@ -607,6 +614,8 @@ class ExpertOffload:
     def pack(self, gate_up, down, format, layer=None):
         if format == "gguf":
             return self.code["gguf"].pack(gate_up, down, self.bundle_layout, layer)
+        if not self.gated:
+            return self.bundles(format).pack(gate_up, down, format, gated=False)
         return self.bundles(format).pack(gate_up, down, format)
 
     @property
@@ -1025,7 +1034,7 @@ class ExpertOffload:
         the link, a store it reads bundles of in place (mapped, in the slot layout)."""
         return (format in MISS_FORMATS and self._option("misses") != "link" and getattr(self.store, "mapped", False)
                 and not getattr(self.store, "compressed", ())
-                and (self.activation == "silu" or format == "gguf" and self.activation == "gelu_tanh"))
+                and self.activation in primitives.computes("gguf" if format == "gguf" else "cpu"))
 
     def _cpu(self, format, hidden, inter):
         """Whether the CPU tier and its in-stream join are built here (then self.dispatch holds them)."""
@@ -1036,8 +1045,8 @@ class ExpertOffload:
         if not self._cpu_possible(format):
             self.reasons["misses"] = (
                 "the CPU tier computes nvfp4, int4 and GGUF experts" if format not in MISS_FORMATS
-                else f"the CPU tier computes SwiGLU blocks, and these are gated by {self.activation}"
-                if self.activation != "silu"
+                else (f"the CPU tier computes {' and '.join(primitives.computes('cpu'))} blocks, and these are "
+                      f"{self.activation}'s") if self.activation not in primitives.computes("cpu")
                 else "misses pinned to the link" if self._option("misses") == "link"
                 else "a file tier's misses are read on the host" if not getattr(self.store, "mapped", False)
                 else "the store keeps scale components compressed (the expert source's csf_scales), which the CPU "
@@ -1055,7 +1064,7 @@ class ExpertOffload:
                                         activation=self.activation)
             else:
                 tier = c["cpu_tier"].CpuTier(hidden, inter, format, c["arithmetic"], c["quantized"], native=True,
-                                             workers=o["workers"], pin=o["pin"])
+                                             workers=o["workers"], pin=o["pin"], gated=self.gated)
         except Exception as error:   # no native tier here: misses over the link
             self.reasons["misses"] = f"the native CPU tier does not build: {str(error).splitlines()[0]}"
             return False

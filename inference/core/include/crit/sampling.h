@@ -14,7 +14,7 @@ namespace crit::core {
 // Every draw is a pure function of (seed, position, stream, purpose): rollback, stop/budget trimming,
 // cancellation and speculative redo need no generator state. Position = committed outputs before the
 // draw plus the verify column.
-enum class DrawPurpose : std::uint32_t { sample = 0, draft = 1, accept = 2, residual = 3, block = 4, user = 16 };
+enum class DrawPurpose : std::uint32_t { sample = 0, draft = 1, accept = 2, residual = 3, block = 4, race = 5, user = 16 };
 // The four 32-bit output words of one Philox4x32 block, in Random123 order (a plain array is device-safe).
 struct PhiloxBlock { std::uint32_t word[4] = {}; };
 // Philox4x32-10 with the Random123 constants. Key = {seed low, seed high};
@@ -39,5 +39,12 @@ CRIT_HOST_DEVICE constexpr double uniform(std::uint64_t seed, std::uint64_t posi
     const PhiloxBlock block = philox4x32(seed, position, stream, static_cast<std::uint32_t>(purpose));
     const std::uint64_t bits = (std::uint64_t{block.word[0]} << 32 | block.word[1]) >> 11;
     return static_cast<double>(bits) * 0x1.0p-53;
+}
+// The exponential race's uniform of `token` at `position` (the race draw, core/src/sampling/README.md): Philox4x32-10
+// with counter {position low, position high + token, stream, race}, 53 bits as uniform().
+CRIT_HOST_DEVICE constexpr double race_uniform(std::uint64_t seed, std::uint64_t position, std::uint32_t stream,
+                                               std::uint32_t token) noexcept {
+    const std::uint64_t high = static_cast<std::uint32_t>((position >> 32) + token);
+    return uniform(seed, (position & 0xffffffffull) | (high << 32), stream, DrawPurpose::race);
 }
 }

@@ -18,6 +18,9 @@ E2M1_X2 = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 INT4 = (0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1)
 E2M1_MIDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 LANES = 16
+# The activations the declared order computes (the declared tier of crit_plugins.primitives' table): expert_rows'
+# SwiGLU (gated) and relu2 (gated False)
+COMPUTES = ("silu", "relu2")
 
 
 def f32_literal(text):
@@ -259,14 +262,18 @@ def quantize(x, kind, global_scale=1.0, block=32):
 
 
 def expert_rows(x, gate_up, down, weights="e2m1x2", factor=0.25, input_kind="e2m1x2", input_global=1.0,
-                inter_kind="e2m1x2", inter_global=1.0, block=32):
+                inter_kind="e2m1x2", inter_global=1.0, block=32, gated=True):
     """One expert's unweighted outputs for token rows x [T][H] FP32: gate_up / down are (codes, scales, inverse) as a
     bundle stores them; host-expert-tier's composition (inputs quantized, gate/up rows, declared SwiGLU, the intermediate
-    quantized, down rows), each row's post factor * inverse."""
-    inter = gate_up[0].shape[0] // 2
+    quantized, down rows), each row's post factor * inverse. gated False: an ungated relu2 block, gate_up its up rows
+    alone and the intermediate relu(u) * u (one rounding)."""
+    inter = gate_up[0].shape[0] // (2 if gated else 1)
     v, s = quantize(x.float(), input_kind, input_global, block)
     gu = int_rows(gate_up[0], gate_up[1], gate_up[2], v, s, 16 if input_kind == "e2m1x2" else block, weights, factor)
-    h = swiglu_declared(gu[:, :inter], gu[:, inter:])
+    if gated:
+        h = swiglu_declared(gu[:, :inter], gu[:, inter:])
+    else:
+        h = gu.clamp(min=0.0) * gu
     hv, hs = quantize(h, inter_kind, inter_global, block)
     return int_rows(down[0], down[1], down[2], hv, hs, 16 if inter_kind == "e2m1x2" else block, weights, factor)
 

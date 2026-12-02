@@ -2,6 +2,7 @@
 // (crit/native_engine.h) around its step engine (crit/step_engine.h): crit_core.native.StepEngine opens one with the
 // model plugin's step callbacks, and every request, score and fact of the engine goes through these exports.
 #include "crit/step_engine.h"
+#include "crit_source_digest.inc"
 #include <stdexcept>
 #include <string_view>
 
@@ -23,6 +24,7 @@ crit::core::NativeEngine bound_rounds(std::string_view configuration, const void
 
 namespace api = crit::core::native_api;
 CRIT_ENGINE_EXPORT int crit_engine_abi() { return api::abi_version; }
+CRIT_ENGINE_EXPORT const char* crit_core_steps_source() { return crit_source_digest; }
 CRIT_ENGINE_EXPORT void crit_engine_close(void* engine) { api::close(engine); }
 CRIT_ENGINE_EXPORT int crit_engine_info(void* engine, char* out, int capacity) { return api::info(engine, out, capacity); }
 CRIT_ENGINE_EXPORT void* crit_engine_request_open(void* engine, const std::int32_t* prompt, int count, int output,

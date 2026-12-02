@@ -58,13 +58,25 @@ void uniform_draws() {
     }
     require(equal == 0, "seed, position, stream and purpose select independent draws");
 }
+void race_draws() {
+    static_assert(race_uniform(0, 0, 0, 0) == uniform(0, 0, 0, DrawPurpose::race), "token 0 is the race purpose's uniform");
+    static_assert(race_uniform(3, 7, 1, 5) == uniform(3, 7 | (5ull << 32), 1, DrawPurpose::race),
+                  "the token rides the position's high word");
+    std::size_t equal = 0;
+    for(std::uint32_t token = 0; token < 1000; ++token) {
+        const double u = race_uniform(9, 4, 0, token);
+        equal += u == race_uniform(9, 4, 0, token + 1) || u == race_uniform(9, 5, 0, token) ||
+                 u == uniform(9, 4) || u == race_uniform(9, 4, 1, token);
+    }
+    require(equal == 0, "every token, position and stream has a race uniform of its own");
+}
 }
 
 int main(int argc, char** argv) {
     try {
         const std::string_view name = argc > 1 ? argv[1] : "all";
         const std::vector<std::pair<std::string_view, std::function<void()>>> cases{
-            {"sampling_philox", philox}, {"sampling_uniform", uniform_draws}};
+            {"sampling_philox", philox}, {"sampling_uniform", uniform_draws}, {"sampling_race", race_draws}};
         bool found = false;
         for(const auto& [case_name, run]:cases) if(name == "all" || name == case_name) {
             run();

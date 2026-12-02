@@ -16,7 +16,16 @@ The drafter technique reads the companion through `model.draft_companion` (Compa
 tensors' headers and reads under the names' rules) and states which of the target's state it reads (its taps, and in
 its own words the KV it reads), as any drafter technique does; the models core loads it as the model's device draft
 head through the same facts as a draft layer stored in the checkpoint (draft:head-device, drafter_kind,
-draft_bytes_per_step, draft_width)."""
+draft_bytes_per_step, draft_width).
+
+A published hidden-state drafter (EAGLE-3, DFlash and the other formats Core's reader describes:
+crit_core.model.drafters.read_drafter) is a companion any model plugin drafts from, whatever its layout's draft names:
+the folder the option draft_folder names, whose config Core's reader describes, drafts through the drafter technique
+registered under its published format (`Drafter.format`: DRAFTERS["dflash"], ...). Its tensors are read under the
+layout's `companions` names for that format (`"companions": {FORMAT: {"names": [[pattern, replacement], ...]}}`: a
+release's own spelling mapped back). Its taps are Core's residual-stream indices (tap k: the hidden state after k
+decoder layers), which the models core reads as the row on entry to layer application k (entry_taps), so the
+target's verify writes the residual stream at the drafter's taps (taps:hidden-states)."""
 import json
 from pathlib import Path
 
@@ -59,6 +68,39 @@ class Companion:
         if self._ck is not None:
             self._ck.close()
             self._ck = None
+
+
+def published(folder, names=None, target_layers=None):
+    """The Companion of the published hidden-state drafter in `folder` (Core's read_drafter describes its config), its
+    description as `drafter`; None where the folder's config is no such drafter. ValueError where Core's reader
+    refuses the config (a hidden-state drafter's config that misses what its format needs)."""
+    from crit_core.model.config import ConfigError
+    from crit_core.model.drafters import read_drafter_file
+    folder = Path(folder).expanduser()
+    if not (folder / "config.json").is_file():
+        return None
+    try:
+        found = read_drafter_file(folder, target_layers)
+    except ConfigError as error:
+        raise ValueError(f"model-template: the draft folder {folder}: {error}") from None
+    if found is None:
+        return None
+    companion = Companion(folder, names)
+    companion.drafter = found
+    return companion
+
+
+def entry_taps(drafter, applications):
+    """The layer applications whose entry rows are a published drafter's taps (Core's residual-stream indices: tap k
+    is the hidden state after k decoder layers, the row on entry to application k). A tap at the last layer's output
+    (k == applications) is refused: the models core's last row is the final-normed one, which transformers' last
+    hidden state is in some families and not in others."""
+    taps = tuple(int(k) for k in drafter.taps)
+    if any(not 0 <= k < applications for k in taps):
+        raise ValueError(f"model-template: the drafter's taps {list(taps)} are the hidden states after 0 .. "
+                         f"{applications - 1} of the target's {applications} layers (a tap at the last layer's "
+                         "output reads no row the models core keeps)")
+    return taps
 
 
 def _folders(base):

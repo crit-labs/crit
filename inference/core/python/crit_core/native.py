@@ -9,6 +9,7 @@ other way to hand Core an engine.
 import array
 import ctypes
 import gc
+import hashlib
 import json
 import os
 import struct
@@ -83,6 +84,7 @@ class _Runtime(_Requests):
     def _load(self, library):
         self.path = Path(library).resolve()
         lib = ctypes.CDLL(str(self.path))
+        check_source(lib, self.path)
         lib.crit_engine_abi.restype = ctypes.c_int
         if lib.crit_engine_abi() != ABI:
             raise NativeError(f"{self.path} exports engine ABI {lib.crit_engine_abi()}, this crit_core reads {ABI}")
@@ -520,6 +522,58 @@ def step_library():
         if (folder / STEP_LIBRARY_FILE).is_file():
             return str(folder / STEP_LIBRARY_FILE)
     return None
+# The library's source stamp (CMakeLists.txt): the Core source files it is built from, under Core's source folder
+# (inference/core), and the export that returns their digest.
+STEP_SOURCE_FOLDERS = ("include", "src")
+STEP_SOURCE_FILES = ("python/crit_core/step_settings.json",)
+STEP_SOURCE_EXPORT = "crit_core_steps_source"
+
+
+def core_source():
+    """Core's source folder (inference/core) of the C++ this Core's library is built from: the crit checkout's this
+    Core runs from, else the release's that `crit core build` fetched (step_cache's source), else None (a wheel's Core
+    before any build: its library's stamp is not checked)."""
+    root = Path(__file__).resolve().parents[4]
+    for core in (root / "inference" / "core", step_cache() / "source" / "inference" / "core"):
+        if (core / "include" / "crit" / "core.h").is_file():
+            return core
+    return None
+
+
+def source_digest(core):
+    """The source stamp of Core's source folder `core`, as CMakeLists.txt computes it into the library: SHA-256 of the
+    lines "PATH SHA256" (each ending in a newline) of every file under STEP_SOURCE_FOLDERS and of STEP_SOURCE_FILES,
+    by relative path, sorted."""
+    core = Path(core)
+    paths = [f.relative_to(core).as_posix() for folder in STEP_SOURCE_FOLDERS for f in (core / folder).rglob("*")
+             if f.is_file()] + list(STEP_SOURCE_FILES)
+    lines = "".join(f"{path} {hashlib.sha256((core / path).read_bytes()).hexdigest()}\n" for path in sorted(paths))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def check_source(lib, path, core=None):
+    """Refuses a crit_core_steps library (ctypes `lib`, loaded from `path`) built from other Core source than this
+    Core's (core_source(), or `core`), or built before libraries carried a stamp: such a library may lack an export
+    this Core calls or lay out its structures otherwise, and would fail later (an undefined symbol) or worse."""
+    core = core or core_source()
+    if core is None:
+        return
+    expected = source_digest(core)
+    stamp = getattr(lib, STEP_SOURCE_EXPORT, None)   # ctypes: AttributeError (None) where it is not exported
+    if stamp is not None:
+        stamp.restype, stamp.argtypes = ctypes.c_char_p, []
+        found = (stamp() or b"").decode("ascii", "replace")
+    if stamp is not None and found == expected:
+        return
+    found = f"source stamp {found}" if stamp is not None else "no source stamp (built before Core stamped its library)"
+    named = (f"; {STEP_LIBRARY} names this library, so point it at the rebuilt one or unset it"
+             if os.environ.get(STEP_LIBRARY) and Path(os.environ[STEP_LIBRARY]).resolve() == Path(path).resolve() else "")
+    raise NativeError(f"{path} was not built from this Core's source: it carries {found}, and this Core's source "
+                      f"({core}) is {expected}. Rebuild the library from it: `crit core build`, or "
+                      f"`cmake --build <folder> --target crit_core_steps` in a build folder configured from {core}"
+                      f"{named}")
+
+
 # The settings of a step model's info that configure Core (crit/step_engine.h's "engine" object), from the table Core's
 # step engine reads too (step_settings.json); the rest are facts.
 STEP_SETTINGS = tuple(jsonfile.read(Path(__file__).with_name("step_settings.json"))["settings"])

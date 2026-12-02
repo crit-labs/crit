@@ -137,7 +137,21 @@ the layer's key and value scales (`fp8`), FP8 E4M3 with an FP32 scale per
 position and KV head (`fp8:row`: the row's absolute maximum over 448, the
 quotient rounded to the nearest E4M3 value) and INT8 with an FP32 scale per
 position and KV head (`int8`: over 127, rounded to the nearest code, ties to
-even). `fp8_rows` and `int8_rows` are the encoding rules; crit's kernel
+even), and NVFP4 with an FP32 scale per position and KV head (`nvfp4`, quality
+mode speed's: a row of `dim` values in `dim / 2 + dim / 16` bytes, E2M1 codes two
+a byte and an E4M3 scale per 16 values, the NVFP4 host codec's block rule at a
+global scale of the row's own, `crit_plugins.encodings.nvfp4_kv_rows`; `dim` a
+multiple of 16; `stored_width` gives a row's bytes, `position_bytes` prices it).
+nvfp4 is a long-context option (model-template's `kv: nvfp4`, opt-in): about
+1.45x the context and 41% less KV memory than fp8:row; decode at par with
+fp8:row (the 27B hybrid at 60K: 155.6 against 154.3 tok/s); prompts slower from
+30K up (the 27B's TTFT +17% at 30K, +27% at 60K, +35% at 100K; a dense 33B's
++14% at 15K, +23% at 30K); drift within the speed gate, the dense model's
+long-prompt p99 near its limit (4.1 against 4.0) on an RTX 5090.
+An nvfp4 pool reads through the kernel's CUDA tile where reader `auto` or `cuda`
+takes it (as the other kinds), and through the split reader under reader `flash`
+(the Triton flash structures read byte-wide codes) or `split`. `fp8_rows`,
+`int8_rows` and `nvfp4_rows` are the encoding rules; crit's kernel
 `paged-kv-attention` (built for the engine's device, with the engine's tuned knobs
 or its defaults) writes a step's keys and values in one launch with the same
 codes and scales, and torch writes them where it does not build.

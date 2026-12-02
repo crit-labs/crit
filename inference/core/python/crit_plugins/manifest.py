@@ -268,7 +268,7 @@ def load_manifest(folder, _through=()):
     required = {"schema", "id", "title", "fills"}
     optional = {"entry", "provides", "needs", "needs_when", "conflicts", "options", "reference", "test_with", "sources",
                 "tests", "description", "requires", "requires_when", "devices", "kernels", "tool_format",
-                "reasoning_format", "extends", "defines", "steps"}
+                "reasoning_format", "extends", "defines", "steps", "supports"}
     missing, unknown = required - set(data), set(data) - required - optional
     if missing or unknown:
         raise PluginError(f"{where}: " + "; ".join(
@@ -291,6 +291,7 @@ def load_manifest(folder, _through=()):
         "requires_when": _requires_when(data.get("requires_when", {}), where),
         "devices": _strings(data.get("devices", []), "devices", SLOT, where),
         "defines": _defines(data.get("defines", {}), where),
+        "supports": _supports(data.get("supports"), where),
         "folder": folder,
     }
     if "model" in manifest["fills"] and manifest["fills"] != ["model"]:
@@ -334,6 +335,55 @@ def load_manifest(folder, _through=()):
         if fact in manifest["conflicts"]:
             raise PluginError(f"{where}: {fact} is both provided and in conflicts")
     return manifest
+
+
+def _supports(value, where):
+    """supports: the model's layer kinds and state kinds a plugin can serve beside, {"layers": [kind], "states":
+    [kind], "otherwise": the alternative to name}, each list optional (none: every kind). An engine's selection is
+    refused where the model has a kind a selected plugin does not list (crit_plugins.assemble.resolve). None where
+    the plugin declares nothing."""
+    if value is None:
+        return None
+    from crit_core.model.config import LAYER_KIND_NAMES, STATE_KINDS
+    if not isinstance(value, dict) or not value or set(value) - {"layers", "states", "otherwise"}:
+        raise PluginError(f"{where}: supports is {{layers, states, otherwise}}")
+    out = {"otherwise": value.get("otherwise")}
+    if not isinstance(out["otherwise"], str) or not out["otherwise"].strip():
+        raise PluginError(f"{where}: supports.otherwise names the alternative a model it refuses takes")
+    for key, known in (("layers", LAYER_KIND_NAMES), ("states", STATE_KINDS)):
+        kinds = value.get(key)
+        if kinds is None:
+            out[key] = None
+            continue
+        if not isinstance(kinds, list) or not kinds or any(kind not in known for kind in kinds):
+            raise PluginError(f"{where}: supports.{key} lists kinds of {', '.join(known)}")
+        out[key] = tuple(kinds)
+    if out["layers"] is None and out["states"] is None:
+        raise PluginError(f"{where}: supports lists layers, states or both")
+    return out
+
+
+def _listed(items):
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def unsupported(manifest, layer_kinds=(), state_kinds=()):
+    """Why the plugin of `manifest` cannot serve a model of these layer and state kinds (its supports), or None."""
+    supports = manifest.get("supports")
+    if not supports:
+        return None
+    found = []
+    for key, kinds, what in (("layers", layer_kinds, "layers"), ("states", state_kinds, "states")):
+        if supports[key] is not None:
+            found += [(kind, what) for kind in kinds if kind not in supports[key]]
+    if not found:
+        return None
+    return (f"{manifest['id']} ({', '.join(manifest['fills'])}) serves "
+            + " and ".join(f"{what} of {', '.join(supports[key])}" for key, what in (("layers", "layers"),
+                                                                                     ("states", "states"))
+                           if supports[key] is not None)
+            + f"; the model has {_listed([f'{kind} {what}' for kind, what in found])}. Otherwise: "
+            + supports["otherwise"])
 
 
 TEXT_FORMATS = {"tool_format": ("ToolFormat", "tool calls"), "reasoning_format": ("ReasoningFormat", "reasoning")}

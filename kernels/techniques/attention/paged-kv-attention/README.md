@@ -7,8 +7,29 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
 - **`write`**: a step's keys and values into their page slots in one launch, encoded for the page kind: BF16 or FP16,
   FP8 E4M3 with one multiplier per layer (`fp8`), FP8 E4M3 with an FP32 scale per position and KV head (`fp8:row`,
   scale = max |x| / 448, codes rounded to the nearest E4M3 value) or INT8 with an FP32 scale per position and KV head
-  (`int8`, scale = max |x| / 127, codes rounded to nearest, ties to even). Slots below 0 are skipped. The codes and
+  (`int8`, scale = max |x| / 127, codes rounded to nearest, ties to even), or NVFP4 with an FP32 scale per position
+  and KV head (`nvfp4`: a row of `dim` values, a multiple of 16, in `dim / 2 + dim / 16` bytes, its E2M1 codes two a
+  byte and an E4M3 scale per 16 values; scale = 1 / g, g = FP32(2688 / max |x|), computed in FP64 as the NVFP4 host
+  codec computes it, `crit_plugins.encodings.nvfp4_kv_rows`, code for code). Slots below 0 are skipped. The codes and
   scales equal torch's encoding of the same rule bit for bit (IEEE divisions).
+- **nvfp4 pages** are read by the split and fused launches (`attend`, block lists and fresh rows included) and the
+  Triton prompt chunk (`prefill`, `prefill_rows`): a tile's codes and block scales are decoded in registers to the
+  queries' 16-bit type (e2m1 * e4m3, exact), the row scale multiplying the scores and probabilities as for `fp8:row`
+  and `int8`, so the products run on the BF16 tensor cores of any GPU from sm_80 on (no FP4 instruction). The CUDA
+  tile reads them too (`flash="cuda"`, the window, fused and prompt structures; `cuda_prompt` takes them): it stages a
+  block's packed rows as they are stored (a stage row padded to 16 bytes, copied 16, 8 or 4 bytes at a time as the
+  row's bytes allow: d 256, 128, 64) and decodes them (e2m1 x e4m3, exact) as its fragments take them, in registers
+  (window and fused launches, the rule), or once a block into its 16-bit buffer (prompt chunks, whose many row groups
+  would each decode every fragment again; a launch with fresh rows; the `convert` knob's 1): the same operands either
+  way, the same bits. The row scale is a position's factor, as for `fp8:row`. A prompt chunk over nvfp4 pages
+  (`prefill(..., flash="cuda")`) first decodes the rows it reads once (`decode_nvfp4`: e2m1 x e4m3 in the queries'
+  type, the scales as stored, into a `DecodeBuffer` an engine keeps where it passes one) and runs the tile over them as
+  kind `nvfp4:decoded` (5: 16-bit values with a scale per position): the very operands and factors of the nvfp4 form,
+  so the same bits, without decoding every block again in every query tile. Where the decoded rows do not fit the
+  buffer, or under a CUDA graph capture, or with `decoded=False`, the chunk reads through the nvfp4 form. The Triton flash structures refuse them (`flash=True`: a ValueError), and `int8_qk` reads INT8 pages only.
+  Their knobs are the structures' own: a sweep tunes nvfp4 shapes by the key's `KIND` 4. The block-scaled FP4 MMA
+  (sm_120a's `kind::mxf4nvf4`) is not used: it takes E2M1 on both operands, so the queries and the probabilities would
+  be quantized to 4 bits, which is a change of arithmetic, not a reader.
 - **`attend`**: decode tokens and speculative-verify windows (up to 64 columns a row, causal inside the window) over the
   pages through per-row page tables, split over KV partitions: piece `i` (16 to 128 positions, set by the head width
   and the page kind) goes to partition `i mod P`, each partition walks only up to its row's last position (read on

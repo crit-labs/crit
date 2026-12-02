@@ -26,6 +26,44 @@ class KVPoolTests(PluginTestCase):
         pool.write(layer, slots, keys, values)
         return batch, keys, values
 
+    def test_rows_copied_through_the_tier_stores_restore_bit_for_bit_in_every_format(self):
+        # The prompt cache's host and disk tiers: they gather a sequence's stored rows (codes and scales) from
+        # tier_stores() at its tier_slots(), and scatter them into the slots of an empty sequence of another pool of
+        # the same storage format that took pages for them (tier_take), which then gathers the same keys and values.
+        import torch
+        for dtype in ("fp32", "bf16", "fp8:row", "int8", "nvfp4"):
+            dim = 64 if dtype == "nvfp4" else 4   # nvfp4 rows are a multiple of 16 values
+            pool, device = self.pool(dtype, dim=dim)
+            pool.open("a")
+            self.step(pool, device, [("a", 0, 37)], layer=0, seed=1)
+            self.step(pool, device, [("a", 0, 37)], layer=3, seed=3)
+            pool.keep("a", 37)
+            index = pool.tier_slots("a", 0, 30).to(device)
+            rows = [store.index_select(1, index).cpu() for store in pool.tier_stores()]
+            again, _ = self.pool(dtype, dim=dim)
+            self.assertEqual(again.export_identity(), pool.export_identity())
+            again.open("b")
+            again.tier_take("b", 30)
+            index = again.tier_slots("b", 0, 30).to(device)
+            for store, found in zip(again.tier_stores(), rows):
+                store.index_copy_(1, index, found.to(device))
+            with self.subTest(dtype=dtype):
+                self.assertEqual(again.length("b"), 30)
+                self.assertEqual(len(rows), 4 if dtype in ("fp8:row", "int8", "nvfp4") else 2)   # codes, scales
+                for layer in (0, 3):
+                    for mine, theirs in zip(pool.gather(layer, "a", 30), again.gather(layer, "b", 30)):
+                        self.assertTrue(torch.equal(mine, theirs))
+                with self.assertRaises(ValueError):
+                    again.tier_take("b", 30)   # only into an empty sequence
+                with self.assertRaises(ValueError):
+                    pool.tier_slots("a", 0, 49)   # past its pages
+                # an elastic pool's freed pages may give their backing back: a copy still reading them is waited on
+                # on the host; a pool of one allocation reuses them only through work on the engine's stream
+                self.assertEqual((pool.tier_rows(16, 30), pool.tier_reuse()),
+                                 ((16, 30), "host" if pool.elastic is not None else "device"))
+        other, _ = self.pool("bf16", page=8)
+        self.assertNotEqual(other.export_identity(), self.pool("bf16")[0].export_identity())
+
     def test_a_wrapped_ring_says_where_a_fork_of_it_may_resume(self):
         # A sliding window's ring holds its last pages: once it wraps, a fork kept to an earlier length would read
         # positions later ones wrote over (keep() frees nothing of a wrapped ring), so the prompt cache asks first.
@@ -123,7 +161,7 @@ class KVPoolTests(PluginTestCase):
         # codes and scales as int8_rows and fp8_rows compute.
         from crit_plugins.assemble import load_module
         pages = load_module(self.registry()["attention-state"]).pages
-        for dtype, rule in (("int8", pages.int8_rows), ("fp8:row", pages.fp8_rows)):
+        for dtype, rule in (("int8", pages.int8_rows), ("fp8:row", pages.fp8_rows), ("nvfp4", pages.nvfp4_rows)):
             for kernels in ("auto", "torch"):
                 pool, device = self.pool(dtype, page=16, layers=(0, 3), kernels=kernels, dim=64)
                 pool.open("a")
@@ -131,12 +169,40 @@ class KVPoolTests(PluginTestCase):
                 table = self.torch.tensor(pool.table("a"), device=device)
                 for store, scales, wrote in ((pool.k[1], pool.k_scales[1], keys), (pool.v[1], pool.v_scales[1], values)):
                     codes, scale = rule(wrote)
-                    found = store.index_select(0, table).reshape(-1, 2, 64)[:37]
+                    found = store.index_select(0, table).reshape(-1, 2, pool.k_width)[:37]
                     if dtype == "fp8:row":
                         found, codes = found.view(self.torch.uint8), codes.view(self.torch.uint8)
                     self.assertTrue(self.torch.equal(found.cpu(), codes.cpu()), (dtype, kernels))
                     self.assertTrue(self.torch.equal(scales.index_select(0, table).reshape(-1, 2)[:37].cpu(),
                                                      scale.cpu()), (dtype, kernels))
+
+    def test_an_nvfp4_pool_stores_the_host_codecs_rows_and_reads_them_back_decoded(self):
+        # nvfp4 pages (quality mode speed's): a row of 64 values in 36 bytes, its codes and block scales the NVFP4 host
+        # codec's at the row's own global scale (crit_plugins.encodings.nvfp4_kv_rows) with its FP32 scale beside them;
+        # gather and rows_at decode e2m1 * e4m3 * scale; forks and the pricing follow the packed width (the tiers' copies:
+        # test_rows_copied_through_the_tier_stores_restore_bit_for_bit_in_every_format).
+        from crit_plugins import encodings
+        from crit_plugins.assemble import load_module
+        pages = load_module(self.registry()["attention-state"]).pages
+        pool, device = self.pool("nvfp4", dim=64)
+        self.assertEqual((pool.k_width, pool.v_width, tuple(pool.k.shape[-1:])), (36, 36, (36,)))
+        self.assertEqual(pages.position_bytes(2, 2, 64, "nvfp4"), 2 * 2 * (36 + 36) + 2 * 2 * 2 * 4)
+        pool.open("a")
+        _, keys, values = self.step(pool, device, [("a", 0, 20)])
+        k, v = pool.gather(3, "a", 20)
+        for found, wrote in ((k, keys), (v, values)):
+            packed, scale = encodings.nvfp4_kv_rows(wrote)
+            want = encodings.nvfp4_kv_values(packed, 64) * scale[..., None]
+            self.assertTrue(self.torch.equal(found.cpu(), want.to(found.dtype).cpu()))
+        slots = self.torch.tensor([pool.table("a")[0] * 16 + 3], device=device)
+        at_k, _ = pool.rows_at(3, slots)
+        self.assertTrue(self.torch.equal(at_k[0].to(k.dtype).cpu(), k[3].cpu()))   # FP32 there, the compute dtype here
+        pool.keep("a", 20)
+        pool.fork("a", "b")
+        self.step(pool, device, [("b", 20, 3)], seed=9)
+        self.assertTrue(self.torch.equal(pool.gather(3, "b", 20)[0].cpu(), k.cpu()))
+        with self.assertRaises(ValueError):
+            self.pool("nvfp4", dim=40)   # rows of a multiple of 16 values
 
     def test_a_full_pool_is_refused(self):
         pool, device = self.pool(tokens=32)

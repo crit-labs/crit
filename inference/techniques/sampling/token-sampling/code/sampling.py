@@ -17,11 +17,20 @@ emitted text equals plain sampling. Sampled drafts (draft_laws): draft d at colu
 with u_accept * q_c(d) < p_c(d), otherwise column c draws from max(p_c - q_c, 0) with
 u_residual; the last column draws the bonus with u_sample, and a cut column (draft -1) takes the
 target's own draw like the bonus.
+
+The race draw (draw="race", the sampler's option beside Core's inverse-CDF walk) picks the kept token with the least
+log E_t - log w_t, E_t = -log(1 - race_uniform(seed, position, stream, t)) an exponential per token (Gumbel-max as an
+exponential race, keyed by the token as well as the position): the same law, since each kept token wins with
+probability w_t / S_kept, and a draw a drafter makes from its own law q with the target's keys equals the target's
+draw exactly when the race has the same winner. So under the race a sampled draft is verified as a greedy draft is
+(it stands exactly when it equals the target's own draw) and the drafted text is plain race sampling's for the same
+seed, while the draft lands more often than an independent draw from q would (at least (1 - TV) / (1 + TV)).
 """
 import math
 
 _WORD = 0xFFFFFFFF
-SAMPLE, DRAFT, ACCEPT, RESIDUAL, BLOCK = 0, 1, 2, 3, 4   # crit::core::DrawPurpose
+SAMPLE, DRAFT, ACCEPT, RESIDUAL, BLOCK, RACE = 0, 1, 2, 3, 4, 5   # crit::core::DrawPurpose
+DRAWS = ("inverse", "race")   # the draw rules: Core's inverse-CDF walk (step 12) and the exponential race
 
 
 def philox4x32(seed, position, stream=0, purpose=SAMPLE):
@@ -42,6 +51,26 @@ def uniform(seed, position, stream=0, purpose=SAMPLE):
     """Core's draw in [0, 1) with 53 random bits (bit-identical to crit::core::uniform)."""
     word = philox4x32(seed, position, stream, purpose)
     return ((word[0] << 32 | word[1]) >> 11) * 2.0 ** -53
+
+
+def race_uniform(seed, position, stream, token):
+    """The race's uniform of `token` at `position` (crit::core::race_uniform): Philox4x32-10 with key = seed and
+    counter = (position low, position high + token, stream, RACE), 53 bits as uniform()."""
+    if not 0 <= token <= _WORD:
+        raise ValueError("a token id is unsigned 32-bit")
+    high = ((position >> 32) + token) & _WORD
+    return uniform(seed, (position & _WORD) | (high << 32), stream, RACE)
+
+
+def race_score(seed, position, stream, token, weight):
+    """log E_t - log w_t of a kept token (weight > 0): the race picks the least, the lower id on a tie."""
+    return math.log(-math.log1p(-race_uniform(seed, position, stream, token))) - math.log(weight)
+
+
+def race(pairs, seed, position, stream=0):
+    """The race's pick among kept (token, weight) pairs (weights > 0)."""
+    scored = [(race_score(seed, position, stream, t, w), t) for t, w in pairs if w > 0]
+    return min(scored)[1] if scored else None
 
 
 def candidates(logits, k):
@@ -124,21 +153,34 @@ def walk(pairs, target):
     return pairs[-1][0] if pairs else None
 
 
-def select(logits, temperature=0.0, top_p=1.0, top_k=0, seed=0, position=0, stream=0, min_p=0.0):
-    """Selected token index for one values row at draw `position` (committed outputs before it)."""
+def _checked_draw(draw):
+    if draw not in DRAWS:
+        raise ValueError(f"draws are {', '.join(DRAWS)}, not {draw!r}")
+    return draw
+
+
+def select(logits, temperature=0.0, top_p=1.0, top_k=0, seed=0, position=0, stream=0, min_p=0.0, draw="inverse"):
+    """Selected token index for one values row at draw `position` (committed outputs before it), by `draw`."""
     kept = law(logits, temperature, top_p, top_k, min_p)
     if not temperature > 0:
         return kept[0][0]
+    if _checked_draw(draw) == "race":
+        return race(kept, seed, position, stream)
     return walk(kept, uniform(seed, position, stream) * math.fsum(x for _, x in kept))
 
 
-def verify(rows, drafts, temperature, top_p=1.0, top_k=0, min_p=0.0, seed=0, position=0, stream=0, draft_laws=None):
+def verify(rows, drafts, temperature, top_p=1.0, top_k=0, min_p=0.0, seed=0, position=0, stream=0, draft_laws=None,
+           draw="inverse"):
     """enqueue_verify's predictions for K drafts over K + 1 processed rows (column c already counts drafts[:c]).
 
-    draft_laws, when given, holds K dicts token -> q probability the drafts were drawn from, or None for a draft drawn
+    Under the race draw every column predicts the target's own race draw (a draft drawn with the target's keys stands
+    exactly when it equals it; draft_laws are not read). draft_laws, when given, holds K dicts token -> q probability the drafts were drawn from, or None for a draft drawn
     from no law (a copy); a draft its law gives no mass (q(d) = 0) or no law takes the target's own draw, as a greedy
     draft does."""
     out = []
+    if _checked_draw(draw) == "race":
+        return [select(values, temperature, top_p, top_k, seed, position + c, stream, min_p, "race")
+                for c, values in enumerate(rows)]
     for c, values in enumerate(rows):
         kept = law(values, temperature, top_p, top_k, min_p)
         total = math.fsum(x for _, x in kept)

@@ -636,6 +636,46 @@ __device__ std::int32_t draw(const float* values, int vocab, const Law& L, doubl
     return walk(values, vocab, [&L](std::int32_t t, float v) { return kept_weight(L, t, v); }, u * L.total, g);
 }
 
+// The race's score of kept token t of weight w at `position` (sampling.py's race_score): log E_t - log w_t with
+// E_t = -log(1 - race_uniform).
+__device__ __forceinline__ double race_score(const Request& q, std::uint64_t position, std::int32_t t, double w) {
+    const double u = crit::core::race_uniform(q.seed, position, q.stream, std::uint32_t(t));
+    return log(-log1p(-u)) - log(w);
+}
+
+// A double as a key that orders as the double (larger key: larger value).
+__device__ __forceinline__ u64 ordered(double x) {
+    const u64 b = u64(__double_as_longlong(x));
+    return (b >> 63) ? ~b : (b | (1ull << 63));
+}
+
+// The race draw over the whole row's kept law (Request::draw): every kept token's score on its virtual thread, the
+// least by two rank passes over the score's ordered key (its high word, then the low word among the threads that hold
+// the best high word), the lower id on a tie.
+template<class G>
+__device__ std::int32_t race_draw(const float* values, int vocab, const Law& L, const Request& q,
+                                  std::uint64_t position, G& g) {
+    if(L.argmax < 0) return -1;
+    if(L.greedy) return L.argmax;
+    double best = 0.;
+    std::int32_t id = -1;
+    for(int t = g.tid; t < vocab; t += kLaw) {
+        const float w = kept_weight(L, t, values[t]);
+        if(!(w > 0.f)) continue;
+        const double s = race_score(q, position, t, double(w));
+        if(id < 0 || s < best) { best = s; id = t; }   // ascending ids: the lower one keeps a tie
+    }
+    const u64 key = id >= 0 ? ordered(-best) : 0ull;
+    std::uint32_t high = std::uint32_t(key >> 32);
+    std::int32_t at = id;
+    rank_block(false, high, at, g);
+    const bool holds = id >= 0 && std::uint32_t(key >> 32) == high;
+    std::uint32_t low = holds ? std::uint32_t(key) : 0u;
+    std::int32_t chosen = holds ? id : -1;
+    rank_block(false, low, chosen, g);
+    return chosen;
+}
+
 // Processed values of one row (Core's steps 2 to 5), rounded for the FP32 law, virtual thread tid's ids. Block-wide;
 // ends with a barrier (the group's later exchanges order them for the other blocks of a spread row).
 __device__ void process_row(const float* logits, float* out, int vocab, const Proc& P, int tid) {
@@ -1529,6 +1569,26 @@ __device__ bool settle(const Rows& rows, const RowPlan& p, std::uint32_t row, bo
         }
     }
     token = settled ? ls.token : -1;
+    // The race draw (Request::draw): the kept candidate with the least log E_t - log w_t, the lower id on a tie; a row
+    // whose kept law runs past the candidates (a whole-row law) goes to the full law, which races every kept token.
+    if(settled && q.draw && q.temperature > 0. && n > 0) {
+        if(ls.kept <= 0) {
+            settled = false;
+        } else {
+            if(tid == 0) {
+                double best = 0.;
+                std::int32_t chosen = -1;
+                for(int i = 0; i < ls.kept; ++i) {
+                    if(!(ls.w[i] > 0.)) continue;
+                    const double s = race_score(q, p.position, ls.id[i], ls.w[i]);
+                    if(chosen < 0 || s < best || (s == best && ls.id[i] < chosen)) { best = s; chosen = ls.id[i]; }
+                }
+                ls.token = chosen;
+            }
+            __syncthreads();
+        }
+        token = settled ? ls.token : -1;
+    }
     if constexpr(kVerify) {
         const std::uint32_t K = rows.columns - 1;
         if(settled && p.c < K && q.temperature > 0. && n > 0) {
@@ -1788,7 +1848,7 @@ sample_kernel(Rows rows, std::uint32_t purpose, std::int32_t* out, float* probab
     full_process(r, q, vocab, lists, g.tid);
     const Law law = compute_law(r.values, vocab, q.temperature, q.top_k, q.top_p, q.min_p, g);
     const double u = crit::core::uniform(q.seed, r.position, q.stream, crit::core::DrawPurpose(purpose));
-    const std::int32_t token = draw(r.values, vocab, law, u, g);
+    const std::int32_t token = q.draw ? race_draw(r.values, vocab, law, q, r.position, g) : draw(r.values, vocab, law, u, g);
     if(g.tid == 0) {
         out[r.row] = token;
         if(sparse) sparse[r.row].count = -1;
@@ -1831,7 +1891,8 @@ __global__ void __launch_bounds__(kLaw / (Parts ? Parts : 1)) verify_kernel(Veri
     const int mode = c < K && law.argmax >= 0 && !law.greedy ? draft_mode(v, col, d, vocab) : 0;
     if(mode == 0) {
         // The target's own draw: a greedy draft is accepted exactly when it equals it; the bonus and cut columns too.
-        token = draw(r.values, vocab, law, crit::core::uniform(q.seed, r.position, q.stream, crit::core::DrawPurpose::sample), g);
+        token = q.draw ? race_draw(r.values, vocab, law, q, r.position, g)
+                       : draw(r.values, vocab, law, crit::core::uniform(q.seed, r.position, q.stream, crit::core::DrawPurpose::sample), g);
     } else {
         const float* qrow = mode == 2 ? v.draft_probabilities + col * rows.vocab : nullptr;
         if(mode == 1) load_sparse(v.draft_laws[col], sq);

@@ -42,6 +42,9 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
+from ..template import draft_cache
+from ..template.draft_cache import FeatureCache, columns, ring, spots, span   # noqa: F401 - the ring's helpers
+
 # The tensors of the drafter under its prefix (its config names the shapes): each layer's, and the recurrent head's.
 LAYER = ("tap_norm.weight", "input_layernorm.weight", "post_attention_layernorm.weight", "mlp.gate_proj.weight",
          "mlp.up_proj.weight", "mlp.down_proj.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
@@ -111,41 +114,16 @@ def nbytes(ck, prefix, vocabulary, rank):
 def rings(cfg, tokens):
     """Per layer, the ring a local layer keeps (R = sliding window + block: the positions a block pass reads) where
     its doubled ring is smaller than `tokens` positions, else 0 (the layer keeps every position)."""
-    window = int(cfg.get("sliding_window") or 0)
-    r = window + int(cfg["block_size"]) if window else 0
-    local = set(int(i) for i in cfg.get("local_layers") or ())
-    return [r if i in local and 2 * r + 1 < tokens else 0 for i in range(int(cfg["num_hidden_layers"]))]
-
-
-def columns(r, tokens):
-    """A layer's cache columns a round slot: its ring twice and one no read reaches (r), else `tokens` positions."""
-    return 2 * r + 1 if r else tokens
-
-
-def spots(torch, r, tokens, positions):
-    """The columns a layer keeps positions [n] at: its own (r == 0); in a ring p % r and p % r + r, the slot's last
-    position (tokens - 1: catch-up's unused columns) the column no read reaches."""
-    if not r:
-        return (positions,)
-    unused, at = positions == tokens - 1, positions % r
-    return tuple(torch.where(unused, torch.full_like(at, 2 * r), at + o) for o in (0, r))
-
-
-def span(r, first, last):
-    """Positions first .. last (last - first < r) as the columns they are read at (a ring's: one contiguous span)."""
-    if not r:
-        return first, last
-    shift = first - first % r
-    return first - shift, last - shift
+    window, local = int(cfg.get("sliding_window") or 0), set(int(i) for i in cfg.get("local_layers") or ())
+    return [ring(window, cfg["block_size"], tokens) if i in local else 0 for i in range(int(cfg["num_hidden_layers"]))]
 
 
 def cache_bytes(cfg, rows, tokens):
     """The drafter's cache: every layer's keys and values, a round slot's columns each (rings), BF16."""
-    per = sum(columns(r, tokens) for r in rings(cfg, tokens))
-    return int(per * 2 * rows * cfg["num_key_value_heads"] * cfg["head_dim"] * 2)
+    return draft_cache.cache_bytes(rings(cfg, tokens), rows, tokens, cfg["num_key_value_heads"], cfg["head_dim"])
 
 
-class BlockHead:
+class BlockHead(FeatureCache):
     """The block drafter as the model's draft head over round slots 0 .. rows - 1, at up to `widest` drafts a round
     (at most block_size - 1)."""
 
@@ -210,16 +188,12 @@ class BlockHead:
         self.embed_norm = getattr(model.residual, "embed_norm", None)   # the residual's embedding norm, if any
         inv = self.theta ** (-torch.arange(0, self.head_dim, 2, device=dev, dtype=torch.float64) / self.head_dim)
         self.inv_freq = inv.float()
-        # Device state, allocated once (captured rounds read and write it in place).
-        self.features = torch.zeros(rows, self.cols, self.width, dtype=bf16, device=dev)
-        self.rings = rings(cfg, tokens)
-        shapes = [(rows, self.kv_heads, columns(r, tokens), self.head_dim) for r in self.rings]
-        self.k = [torch.zeros(shape, dtype=bf16, device=dev) for shape in shapes]
-        self.v = [torch.zeros(shape, dtype=bf16, device=dev) for shape in shapes]
+        # Device state, allocated once (captured rounds read and write it in place): the feature rows and the cache.
+        FeatureCache.__init__(self, torch, dev, rows, self.cols, self.width, self.kv_heads, self.head_dim,
+                              rings(cfg, tokens), tokens)
         self.base = torch.zeros(rows, self.block - 1, self.vocabulary, dtype=torch.float32, device=dev)
         self.context = torch.zeros(rows, self.block - 1, 3 * self.rank, dtype=torch.float32, device=dev)
         self.state = torch.zeros(rows, self.rank, dtype=torch.float32, device=dev)
-        self.slots = torch.arange(rows, device=dev)
         self.offsets = torch.arange(self.block, device=dev)
         self.cap = float(model.softcap or 0.0)
         self.query_rows = max(16, 1 << (self.heads // self.kv_heads * self.block - 1).bit_length())
@@ -227,12 +201,9 @@ class BlockHead:
 
     # -- arithmetic ----------------------------------------------------------------------------------------------------
     def _mm(self, x, matrix, prompt=False):
-        """x [n][in] times a held matrix: FP32 [n][out]. prompt: a prompt chunk's rows, one prompt call however few
-        (a short chunk's rows the bits of the same rows in a longer one); else a round's draft rows, in decode calls
-        up to the decode rows and one call past them (the drafter's own rows: their bits change no verified token)."""
-        rows, n = self.m.rows, x.shape[0]
-        groups = [(0, n, True)] if prompt or n > rows.decode_rows else rows.rows(n)
-        return rows.matmul(x.to(self.torch.bfloat16).contiguous(), matrix, groups).float()
+        """x [n][in] times a held matrix: FP32 [n][out] (draft_cache.matmul: a prompt chunk's rows one prompt call, a
+        round's draft rows in decode calls)."""
+        return draft_cache.matmul(self.m, x, matrix, prompt)
 
     def _rms(self, x, weight=None):
         x = x.float()
@@ -258,7 +229,7 @@ class BlockHead:
         copy of the taps: a prompt chunk's taps are its widest tensor)."""
         return self.torch.matmul(self.layer_alpha, taps.reshape(taps.shape[0], -1, self.hidden))
 
-    def _context(self, taps, positions, prompt=False):
+    def cache_rows(self, taps, positions, prompt=False, tokens=None):
         """The cache rows of taps [n][width] at positions [n]: per layer (k [n][kv][dim] roped and normed, v); prompt:
         a prompt chunk's (_mm)."""
         found = []
@@ -269,17 +240,6 @@ class BlockHead:
             k = self._rope(self._rms(kv[:, 0], w["self_attn.context_k_norm.weight"]), positions)
             found.append((k.to(self.torch.bfloat16), kv[:, 1].to(self.torch.bfloat16)))
         return found
-
-    def _put(self, i, slots, positions, k, v):
-        """Layer i's rows k, v [n][kv][dim] into the slots' cache at positions (both [n])."""
-        for at in spots(self.torch, self.rings[i], self.tokens, positions):
-            self.k[i][slots, :, at] = k
-            self.v[i][slots, :, at] = v
-
-    def _write(self, slots, positions, rows):
-        """rows (from _context) into the slots' cache at positions (both [n])."""
-        for i, (k, v) in enumerate(rows):
-            self._put(i, slots, positions, k, v)
 
     def _attend(self, i, q, frontier, rows):
         """q [rows][block][heads][dim] over slot r's cache positions up to frontier + block - 1 (local layers: the
@@ -322,7 +282,7 @@ class BlockHead:
                            positions)
             k = self._rope(self._rms(qkv[:, qd:qd + kd].view(-1, self.kv_heads, self.head_dim),
                                      w["self_attn.k_norm.weight"]), positions)
-            self._put(i, slots, positions, k.to(bf16),   # the block's own rows, rewritten at the catch-up
+            self.put(i, slots, positions, k.to(bf16),   # the block's own rows, rewritten at the catch-up
                       qkv[:, qd + kd:].view(-1, self.kv_heads, self.head_dim).to(bf16))
             a = self._attend(i, q.view(rows, self.block, self.heads, self.head_dim), frontier, rows)
             x = x + self._mm(a, w["self_attn.o_proj.weight"])
@@ -333,64 +293,6 @@ class BlockHead:
         return self._rms(x, self.norm).view(rows, self.block, self.hidden)[:, 1:]
 
     # -- the draft head (draft:head-device) ------------------------------------------------------------------------------
-    def seed_feature(self, slot, hidden):
-        self.features[slot, 0].copy_(hidden)
-
-    def seed_session(self, slot, session):
-        """The prompt's cache rows (prompt) into round slot `slot`."""
-        found = getattr(session, "draft_rows", None)
-        if found is not None:
-            for i in range(self.layers):   # a ring layer's whole ring, a full layer's prompt positions
-                n = found[0][i].shape[1]
-                self.k[i][slot, :, :n] = found[0][i]
-                self.v[i][slot, :, :n] = found[1][i]
-        session.draft_rows = None
-
-    def prompt(self, rows, hidden):
-        """The cache rows of prompt positions (`rows`: (session, first position, count, first row of `hidden`)), kept
-        in the session until it takes a round slot."""
-        torch = self.torch
-        for s, first, count, at in rows:
-            if getattr(s, "draft_rows", None) is None:   # per layer [kv][columns][dim], a ring layer's as in a slot
-                shapes = [(self.kv_heads, columns(r, len(s.prompt)), self.head_dim)
-                          for r in self.rings]
-                s.draft_rows = tuple([torch.zeros(shape, dtype=torch.bfloat16, device=self.m.device)
-                                      for shape in shapes] for _ in range(2))
-            positions = torch.arange(first, first + count, device=self.m.device)
-            for i, (k, v) in enumerate(self._context(hidden[at:at + count], positions, prompt=True)):
-                r = self.rings[i]
-                if not r:
-                    s.draft_rows[0][i][:, first:first + count] = k.transpose(0, 1)
-                    s.draft_rows[1][i][:, first:first + count] = v.transpose(0, 1)
-                    continue
-                keep = max(0, count - r)   # a ring holds the chunk's last r positions (distinct columns)
-                for spot in spots(torch, r, self.tokens, positions[keep:]):
-                    s.draft_rows[0][i][:, spot] = k[keep:].transpose(0, 1)
-                    s.draft_rows[1][i][:, spot] = v[keep:].transpose(0, 1)
-
-    def move(self, source, target):
-        self.features[target].copy_(self.features[source])
-        for k, v in zip(self.k, self.v):
-            k[target].copy_(k[source])
-            v[target].copy_(v[source])
-
-    def keep_features(self, view, hidden):
-        rows, cols = view.rows, view.width + 1
-        held = (view.hold[:rows] > 0)[:, None, None]
-        self.features[:rows, :cols] = self.torch.where(held, self.features[:rows, :cols], hidden)
-
-    def catch_up(self, view):
-        """The cache rows of the positions the last round committed: column c of row r at frontier - count + c, for
-        c < count (the others land on the slot's last position, never read)."""
-        torch = self.torch
-        rows, cols = view.rows, self.cols
-        count = view.catch_up_count[:rows]
-        c = torch.arange(cols, device=count.device)[None, :]
-        positions = torch.where(c < count[:, None], view.frontier[:rows, None] - count[:, None] + c, self.tokens - 1)
-        slots = self.slots[:rows, None].expand(rows, cols).reshape(-1)
-        self._write(slots, positions.reshape(-1), self._context(self.features[:rows].reshape(rows * cols, -1),
-                                                                positions.reshape(-1)))
-
     def logits(self, depth, tokens, view, parents=None):
         torch = self.torch
         rows = view.rows

@@ -24,8 +24,9 @@ namespace {
 struct Tier {
     ht::HostExpertTier tier;
     hi::Layout layout = hi::Layout::rows;   // the codes layout of the experts set from now on (crit_tier_set_layout)
-    Tier(std::size_t hidden, std::size_t inter, ht::PoolRef pool, hi::Isa isa, std::size_t rows_per_task)
-        : tier(hidden, inter, pool, isa, rows_per_task) {}
+    Tier(std::size_t hidden, std::size_t inter, ht::PoolRef pool, hi::Isa isa, std::size_t rows_per_task,
+         bool gated = true)
+        : tier(hidden, inter, pool, isa, rows_per_task, gated) {}
 };
 
 const float* e4m3_table() {
@@ -74,6 +75,18 @@ void* crit_tier_create(std::size_t hidden, std::size_t inter, void* pool_run, vo
     return out;
 }
 
+// The same for ungated relu2 experts where gated is 0: gate_up codes [inter][hidden / 2] (the up rows alone), the
+// intermediate relu(u) * u.
+void* crit_tier_create_gated(std::size_t hidden, std::size_t inter, int gated, void* pool_run, void* pool,
+                             std::size_t rows_per_task, int isa, char* error, std::size_t error_bytes) {
+    void* out = nullptr;
+    guarded(error, error_bytes, [&] {
+        const ht::PoolRef ref(reinterpret_cast<ht::PoolRef::Entry>(pool_run), pool);
+        out = new Tier(hidden, inter, ref, isa < 0 ? hi::best_int_isa() : hi::Isa(isa), rows_per_task, gated != 0);
+    });
+    return out;
+}
+
 void crit_tier_destroy(void* tier) { delete static_cast<Tier*>(tier); }
 
 const char* crit_tier_isa(void* tier) { return hn::isa_name(static_cast<Tier*>(tier)->tier.isa()); }
@@ -93,7 +106,7 @@ int crit_tier_set_expert(void* tier, std::size_t index, const std::uint8_t* gu_c
         hn::ScaleDecoder decoder;
         decoder.byte_table = e4m3_table();
         ht::TierExpert e;
-        e.gate_up = {gu_codes, gu_scales, 2 * inter, hidden, 0, 0, kind, t->layout};
+        e.gate_up = {gu_codes, gu_scales, (t->tier.gated() ? 2 : 1) * inter, hidden, 0, 0, kind, t->layout};
         e.down = {dn_codes, dn_scales, hidden, inter, 0, 0, kind, t->layout};
         e.gate_up_scales = decoder;
         e.down_scales = decoder;

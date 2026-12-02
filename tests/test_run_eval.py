@@ -96,6 +96,9 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         super().setUp()
         for patcher in (patch.dict(os.environ, {"CRIT_ENGINE_LOCK": "off",
                                                 "CRIT_RUNTIME_DIRECTORY": str(self.root / "runtime")}),
+                        # No published reference package: the tests reach no network (a fetch took the 2 s deadline
+                        # test's whole reservation before the reference scored).
+                        patch("crit_eval.quality.packages.source", lambda given=None: None),
                         patch.object(chat, "load_text", lambda model, chat_template=None: Text()),
                         patch.object(chat, "ids_by_bytes",
                                      lambda tokenizer: {chr(i).encode(): i for i in range(1, 0xD800) if i != 0xFFFD})):

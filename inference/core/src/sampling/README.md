@@ -15,7 +15,7 @@ trimming, cancellation and speculative redo need no generator state. Sampling
 uses position = committed outputs plus the verify column, the request's stream
 (for example the choice index when n > 1) and purpose `DrawPurpose::sample` (0). `draft` (1),
 `accept` (2), `residual` (3) and `block` (4, block verification's acceptance draws)
-are reserved for speculative sampling; adapters may use 16 (`user`) and above.
+are reserved for speculative sampling, `race` (5) for the race draw's per-token uniforms; adapters may use 16 (`user`) and above.
 
 `philox4x32` is Philox4x32-10 exactly as in Random123, on unsigned 32-bit words:
 
@@ -78,6 +78,14 @@ verify column c:
 12. Draw: `u = uniform(seed, outputs + c, stream)`; the token is the first kept
     token in rank order whose cumulative weight exceeds `u * S_kept`, else the
     last kept token.
+
+    A sampler may be configured to draw by the **race** instead (token-sampling's `draw` option; the default is the
+    walk above): each kept token t gets `E_t = -log(1 - race_uniform(seed, outputs + c, stream, t))`, an exponential
+    keyed by the token (`race_uniform`: counter `{position low, position high + t, stream, race (5)}`), and the token is
+    the kept one with the least `log E_t - log w_t`, the lower id on a tie. Each kept token wins with probability
+    `w_t / S_kept`, so the law is the same; the text for a seed is not. Because every token's key is fixed by the
+    position alone, a drafter that races its own law with the same keys picks the target's token exactly when the two
+    races share a winner, so its draft is verified as a greedy draft is and drafted text is plain race sampling's.
 
 The kept set is always a rank prefix. Without top_k, S and S_kept are summed in id
 order; with top_k, in rank order. The law of the draw is the kept tokens in rank

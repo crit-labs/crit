@@ -29,6 +29,7 @@ FAMILIES = (
     ("kernels", "crit_kernels", "Inspect kernel applicability and retain verified dependency bytes"),
     ("models", "crit.models", "Build a model's support: inspect a checkpoint, tiny checkpoints, diff, cache; use crit models --help"),
     ("diff", "crit.diff", "Where an engine leaves the reference, layer by layer, beside the 16-bit baseline; use crit diff --help"),
+    ("profile", "crit.profile", "Where a served token's time goes on the device, by kernel family; use crit profile --help"),
     ("mcp", "crit_mcp.server", "Serve these commands to an agent as MCP tools over stdio; use crit mcp --help"),
 )
 

@@ -119,7 +119,7 @@ void pool_delta(torch::Tensor& out, torch::Tensor& states, torch::Tensor& stash,
                 const std::optional<torch::Tensor>& meta, const std::optional<torch::Tensor>& starts,
                 const std::optional<torch::Tensor>& slots, const std::optional<torch::Tensor>& table, int64_t rows,
                 int64_t kind, int64_t layer, int64_t capacity, double epsilon, double scale, bool normalize_keys,
-                bool normalize_queries, bool pipelined) {
+                bool normalize_queries, bool pipelined, bool linear) {
     const c10::cuda::CUDAGuard guard(states.device());
     TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3, "q, k [T][key heads][dk], v [T][value heads][dv]");
     const rk::DeltaShape d = shape_of(states, q.size(1));
@@ -172,6 +172,7 @@ void pool_delta(torch::Tensor& out, torch::Tensor& states, torch::Tensor& stash,
     in.scale = static_cast<float>(scale);
     in.normalize_keys = normalize_keys;
     in.normalize_queries = normalize_queries;
+    in.linear = linear;
     in.out = out.data_ptr<float>();
     in.out_row = out.stride(0);
     const rk::RowSource s = source_of(meta, starts, slots, table, rows, kind);

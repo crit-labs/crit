@@ -2,7 +2,10 @@
 
 Page kinds (KIND): 0 16-bit pages (BF16 or FP16), 1 FP8 E4M3 codes with one multiplier per layer for the keys and one
 for the values, 2 FP8 E4M3 codes with an FP32 scale per position and KV head, 3 INT8 codes with an FP32 scale per
-position and KV head. A position's slot is page * PAGE + offset, its keys at (slot * kv_heads + head) * dim.
+position and KV head, 4 NVFP4 with an FP32 scale per position and KV head: a row of dim values in dim / 2 + dim / 16
+bytes, its E2M1 codes two a byte (the low nibble first) and then an E4M3 scale per 16 values (_nvfp4_tile decodes a
+tile in registers, e2m1 * e4m3 exactly). A position's slot is page * PAGE + offset, its keys at (slot * kv_heads +
+head) times a row's stored width (_row).
 
 DERIVE (attend's and prefill's derive=): the keys are not read from key pages but derived from the value rows on read,
 k = rope(rms_norm(r) * w, position) in FP32 (_derived_keys), multiplied as two 16-bit parts (_split_dot); the derived tables (ROT / 2 inverse frequencies, then the weight's D values where DW) come in ks_ptr and eps
@@ -30,12 +33,63 @@ def _values(x, KIND: tl.constexpr, HW_FP8: tl.constexpr, OUT: tl.constexpr):
 
 
 @triton.jit
-def _row_values(rows, frows, onp, isf, cols, KIND: tl.constexpr, HW_FP8: tl.constexpr):
-    """Columns `cols` of cached rows in FP32 before their scale (codes or 16-bit values, exactly): from the pages where
-    onp, from the fresh 16-bit rows where isf."""
-    pg = tl.load(rows[:, None] + cols[None, :], mask=onp[:, None], other=0)
+def _row(ptr, slot, HKV: tl.constexpr, kvh, N: tl.constexpr, KIND: tl.constexpr):
+    """The first element of a page row of N values (slot, KV head): rows are N elements wide, nvfp4's N / 2 + N / 16
+    bytes."""
+    if KIND == 4:
+        y = ptr + (slot * HKV + kvh) * (N // 2 + N // 16)
+    else:
+        y = ptr + (slot * HKV + kvh) * N
+    return y
+
+
+@triton.jit
+def _nvfp4_tile(rows, cols, mask, N: tl.constexpr, OUT: tl.constexpr, HW_FP8: tl.constexpr):
+    """Columns `cols` of nvfp4 page rows (rows: each row's first byte) as OUT values e2m1 * e4m3 before the row's
+    scale, exactly (at most 6 significant bits, within FP16's range): the code's nibble of byte col / 2 and the block
+    scale at byte N / 2 + col / 16."""
+    byte = tl.load(rows[:, None] + (cols // 2)[None, :], mask=mask[:, None], other=0).to(tl.int32)
+    code = (byte >> ((cols % 2) * 4)[None, :]) & 15
+    scale = tl.load(rows[:, None] + (N // 2 + cols // 16)[None, :], mask=mask[:, None], other=0)
+    return (formats.e2m1(code) * 16384.0 * formats.e4m3_to(scale, tl.float32, HW_FP8)).to(OUT)
+
+
+@triton.jit(do_not_specialize=["rows_total", "first_page"])
+def _decode_nvfp4_kernel(src_ptr, ss_ptr, table_ptr, out_ptr, os_ptr, rows_total, first_page,
+                         PAGE: tl.constexpr, HKV: tl.constexpr, N: tl.constexpr, W: tl.constexpr,
+                         BLOCK_R: tl.constexpr, OUT: tl.constexpr, HW_FP8: tl.constexpr):
+    """nvfp4 page rows to "nvfp4:decoded" rows (decode_nvfp4): output row r = (j PAGE + o) HKV + h, page j of the
+    range (table entry first_page + j), its N values e2m1 x e4m3 in OUT (_nvfp4_tile: exact) and its FP32 scale as
+    stored. Each program BLOCK_R rows; nothing besides the outputs is written."""
+    r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    live = r < rows_total
+    j = r // (PAGE * HKV)
+    page = tl.load(table_ptr + first_page + j, mask=live, other=0).to(tl.int64)
+    src = page * (PAGE * HKV) + r % (PAGE * HKV)
+    cols = tl.arange(0, N)
+    y = _nvfp4_tile(src_ptr + src * W, cols, live, N, OUT, HW_FP8)
+    tl.store(out_ptr + r.to(tl.int64)[:, None] * N + cols[None, :], y, mask=live[:, None])
+    tl.store(os_ptr + r, tl.load(ss_ptr + src, mask=live, other=0.0), mask=live)
+
+
+@triton.jit
+def _page_tile(rows, cols, mask, N: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr, OUT: tl.constexpr):
+    """Columns `cols` of page rows of N values (rows: each row's first element, _row) in OUT before their scale,
+    exactly: codes or 16-bit values converted, nvfp4 decoded; masked rows zero."""
+    if KIND == 4:
+        y = _nvfp4_tile(rows, cols, mask, N, OUT, HW_FP8)
+    else:
+        y = _values(tl.load(rows[:, None] + cols[None, :], mask=mask[:, None], other=0), KIND, HW_FP8, OUT)
+    return y
+
+
+@triton.jit
+def _row_values(rows, frows, onp, isf, cols, N: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr):
+    """Columns `cols` of cached rows of N values in FP32 before their scale (codes or 16-bit values, exactly): from the
+    pages where onp, from the fresh 16-bit rows where isf."""
+    pg = _page_tile(rows, cols, onp, N, KIND, HW_FP8, tl.float32)
     fr = tl.load(frows[:, None] + cols[None, :], mask=isf[:, None], other=0.0)
-    return tl.where(isf[:, None], fr.to(tl.float32), _values(pg, KIND, HW_FP8, tl.float32))
+    return tl.where(isf[:, None], fr.to(tl.float32), pg)
 
 
 @triton.jit
@@ -49,7 +103,7 @@ def _derive_inv(rows, frows, onp, isf, rsc, eps, D: tl.constexpr, DC: tl.constex
     ones = tl.full([16, DC], 1.0, tl.bfloat16)
     acc = tl.zeros([16, rsc.shape[0]], tl.float32)
     for ci in tl.static_range(D // DC):
-        x = _row_values(rows, frows, onp, isf, ci * DC + dc, KIND, HW_FP8) * rsc[:, None]
+        x = _row_values(rows, frows, onp, isf, ci * DC + dc, D, KIND, HW_FP8) * rsc[:, None]
         x2 = x * x
         hi = x2.to(tl.bfloat16)
         lo = (x2 - hi.to(tl.float32)).to(tl.bfloat16)
@@ -61,7 +115,7 @@ def _derive_inv(rows, frows, onp, isf, rsc, eps, D: tl.constexpr, DC: tl.constex
 
 @triton.jit
 def _derived_keys(rows, frows, onp, isf, rsc, inv, pos, cols, dt_ptr, DW: tl.constexpr, ROT: tl.constexpr,
-                  KIND: tl.constexpr, HW_FP8: tl.constexpr):
+                  N: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr):
     """Columns `cols` of the keys derived from cached rows at positions `pos`: k = rope(r * inv * w, pos) in FP32, the
     "half" rotation over the first ROT columns (column i < ROT / 2 with column i + ROT / 2: a cos - b sin and
     b cos + a sin, the angle fp32(pos) * freq[i]), as fused-norms' rms_norm_rope computes it."""
@@ -70,8 +124,8 @@ def _derived_keys(rows, frows, onp, isf, rsc, inv, pos, cols, dt_ptr, DW: tl.con
     low = cols < H
     part = tl.where(low, cols + H, tl.where(turn, cols - H, cols))
     f = (rsc * inv)[:, None]
-    x = _row_values(rows, frows, onp, isf, cols, KIND, HW_FP8) * f
-    xp = _row_values(rows, frows, onp, isf, part, KIND, HW_FP8) * f
+    x = _row_values(rows, frows, onp, isf, cols, N, KIND, HW_FP8) * f
+    xp = _row_values(rows, frows, onp, isf, part, N, KIND, HW_FP8) * f
     if DW:
         x = x * tl.load(dt_ptr + H + cols)[None, :]
         xp = xp * tl.load(dt_ptr + H + part)[None, :]
@@ -103,7 +157,7 @@ def _derived_scores(qrow, live, vrow, frow, onp, isf, rsc, pos, dt_ptr, eps, BLO
     s = tl.zeros([BLOCK_M, PIECE], tl.float32)
     for ci in tl.static_range(D // DC):
         qc = tl.load(qrow[:, None] + (ci * DC + dc)[None, :], mask=live[:, None], other=0.0)
-        kc = _derived_keys(vrow, frow, onp, isf, rsc, inv, pos, ci * DC + dc, dt_ptr, DW, ROT, KIND, HW_FP8)
+        kc = _derived_keys(vrow, frow, onp, isf, rsc, inv, pos, ci * DC + dc, dt_ptr, DW, ROT, D, KIND, HW_FP8)
         s = _split_dot(qc, kc, s)
     return s
 
@@ -121,18 +175,21 @@ def _write_kernel(k_ptr, v_ptr, slot_ptr, kp_ptr, vp_ptr, ks_ptr, vs_ptr, stride
     if slot >= 0:
         if head < HKV:
             h = head
+            n = head * 0 + D
             dm = d < D
             x = tl.load(k_ptr + t * stride_kt + h * stride_kh + d, mask=dm, other=0.0).to(tl.float32)
-            dst = kp_ptr + (slot * HKV + h) * D + d
+            row = _row(kp_ptr, slot, HKV, h, D, KIND)
             sdst = ks_ptr + slot * HKV + h
             div = k_div
         else:
             h = head - HKV
+            n = head * 0 + DV
             dm = d < DV
             x = tl.load(v_ptr + t * stride_vt + h * stride_vh + d, mask=dm, other=0.0).to(tl.float32)
-            dst = vp_ptr + (slot * HKV + h) * DV + d
+            row = _row(vp_ptr, slot, HKV, h, DV, KIND)
             sdst = vs_ptr + slot * HKV + h
             div = v_div
+        dst = row + d
         if KIND == 0:
             tl.store(dst, x.to(dst.dtype.element_ty), mask=dm)
         elif KIND == 1:
@@ -143,11 +200,36 @@ def _write_kernel(k_ptr, v_ptr, slot_ptr, kp_ptr, vp_ptr, ks_ptr, vs_ptr, stride
             q = tl.minimum(tl.maximum(tl.div_rn(x, scale), -448.0), 448.0)
             tl.store(dst, formats.e4m3_codes(q), mask=dm)
             tl.store(sdst, scale)
-        else:
+        elif KIND == 3:
             scale = tl.maximum(tl.div_rn(tl.max(tl.abs(x), axis=0), 127.0), 1e-30)
             code = tl.minimum(tl.maximum(libdevice.rint(tl.div_rn(x, scale)), -127.0), 127.0)
             tl.store(dst, code.to(tl.int8), mask=dm)
             tl.store(sdst, scale)
+        else:
+            _write_nvfp4(x, row, sdst, n, BD)
+
+
+@triton.jit
+def _write_nvfp4(x, row, sdst, n, BD: tl.constexpr):
+    """One nvfp4 row of n values (x [BD] FP32, zeros past n; n a multiple of 16) at `row` and its FP32 scale at `sdst`,
+    code for code the host codec's (crit_plugins.encodings.nvfp4_kv_rows), in FP64 as it computes: g = FP32(2688 /
+    amax) (1 at or below 2^-100), each block of 16 its scale e4m3(amax(block) * g / 6) and its codes e2m1(x * g /
+    scale), the row's scale the FP32 quotient 1 / g."""
+    x64 = x.to(tl.float64)
+    amax = tl.max(tl.abs(x64), axis=0)
+    g = tl.where(amax > 7.888609052210118e-31, 2688.0 / tl.maximum(amax, 7.888609052210118e-31), 1.0).to(tl.float32)
+    g64 = g.to(tl.float64)
+    blocks = tl.reshape(x64, [BD // 16, 16])
+    s = formats.e4m3_nearest_f64(tl.minimum(tl.max(tl.abs(blocks), axis=1) * g64 / 6.0, 448.0))
+    q = tl.where(s[:, None] > 0, blocks * g64 / tl.maximum(s, 0.001953125)[:, None], 0.0)
+    codes = tl.reshape(formats.e2m1_codes_f64(q), [BD // 2, 2])
+    nibble = tl.arange(0, 2)
+    packed = tl.sum(codes << (nibble * 4)[None, :], axis=1)
+    half = tl.arange(0, BD // 2)
+    tl.store(row + half, packed.to(tl.uint8), mask=half < n // 2)
+    sixteenth = tl.arange(0, BD // 16)
+    tl.store(row + n // 2 + sixteenth, formats.e4m3_codes(s.to(tl.float32)), mask=sixteenth < n // 16)
+    tl.store(sdst, tl.div_rn(1.0, g))
 
 
 # -- decode and verify windows, split over KV partitions -------------------------------------------------------------
@@ -174,28 +256,28 @@ def _piece_scores(qrow, live, krow, nm, BLOCK_M: tl.constexpr, PIECE: tl.constex
     s = tl.zeros([BLOCK_M, PIECE], tl.float32)
     for ci in tl.static_range(D // DC):
         qc = tl.load(qrow[:, None] + (ci * DC + dc)[None, :], mask=live[:, None], other=0.0)
-        kc = tl.load(krow[:, None] + (ci * DC + dc)[None, :], mask=nm[:, None], other=0)
-        s = tl.dot(qc, tl.trans(_values(kc, KIND, HW_FP8, qc.dtype)), s)
+        kc = _page_tile(krow, ci * DC + dc, nm, D, KIND, HW_FP8, qc.dtype)
+        s = tl.dot(qc, tl.trans(kc), s)
     return s
 
 
 @triton.jit
-def _piece_values(acc0, acc1, acc2, acc3, alpha, pv, vrow, nm, DV: tl.constexpr, DC: tl.constexpr,
-                  KIND: tl.constexpr, HW_FP8: tl.constexpr):
-    """The value accumulators (up to four chunks of DC of the value dimension) rescaled by alpha and given a piece's
-    probabilities times its values."""
+def _piece_values(acc0, acc1, acc2, acc3, alpha, pv, vrow, nm, c0, N: tl.constexpr, DV: tl.constexpr,
+                  DC: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr):
+    """The value accumulators (up to four chunks of DC of the DV value columns from c0 of rows of N values; vrow: each
+    row's first element) rescaled by alpha and given a piece's probabilities times its values."""
     dc = tl.arange(0, DC)
-    v0 = tl.load(vrow[:, None] + dc[None, :], mask=nm[:, None], other=0)
-    acc0 = acc0 * alpha[:, None] + tl.dot(pv, _values(v0, KIND, HW_FP8, pv.dtype))
+    v0 = _page_tile(vrow, c0 + dc, nm, N, KIND, HW_FP8, pv.dtype)
+    acc0 = acc0 * alpha[:, None] + tl.dot(pv, v0)
     if DV // DC > 1:
-        v1 = tl.load(vrow[:, None] + (DC + dc)[None, :], mask=nm[:, None], other=0)
-        acc1 = acc1 * alpha[:, None] + tl.dot(pv, _values(v1, KIND, HW_FP8, pv.dtype))
+        v1 = _page_tile(vrow, c0 + DC + dc, nm, N, KIND, HW_FP8, pv.dtype)
+        acc1 = acc1 * alpha[:, None] + tl.dot(pv, v1)
     if DV // DC > 2:
-        v2 = tl.load(vrow[:, None] + (2 * DC + dc)[None, :], mask=nm[:, None], other=0)
-        acc2 = acc2 * alpha[:, None] + tl.dot(pv, _values(v2, KIND, HW_FP8, pv.dtype))
+        v2 = _page_tile(vrow, c0 + 2 * DC + dc, nm, N, KIND, HW_FP8, pv.dtype)
+        acc2 = acc2 * alpha[:, None] + tl.dot(pv, v2)
     if DV // DC > 3:
-        v3 = tl.load(vrow[:, None] + (3 * DC + dc)[None, :], mask=nm[:, None], other=0)
-        acc3 = acc3 * alpha[:, None] + tl.dot(pv, _values(v3, KIND, HW_FP8, pv.dtype))
+        v3 = _page_tile(vrow, c0 + 3 * DC + dc, nm, N, KIND, HW_FP8, pv.dtype)
+        acc3 = acc3 * alpha[:, None] + tl.dot(pv, v3)
     return acc0, acc1, acc2, acc3
 
 
@@ -222,12 +304,13 @@ def _store_partials(po_ptr, idx, live, acc0, acc1, acc2, acc3, DV: tl.constexpr,
 
 
 @triton.jit
-def _piece_rows(rows, frows, onp, isf, cols, KIND: tl.constexpr, HW_FP8: tl.constexpr, OUT: tl.constexpr):
-    """Columns `cols` of a piece's key or value rows in the dot product's dtype: from the pages where onp (codes or
-    16-bit values, exactly), from the fresh 16-bit rows where isf."""
-    pg = tl.load(rows[:, None] + cols[None, :], mask=onp[:, None], other=0)
+def _piece_rows(rows, frows, onp, isf, cols, N: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr,
+                OUT: tl.constexpr):
+    """Columns `cols` of a piece's key or value rows of N values in the dot product's dtype: from the pages where onp
+    (codes or 16-bit values, exactly; nvfp4 decoded), from the fresh 16-bit rows where isf."""
+    pg = _page_tile(rows, cols, onp, N, KIND, HW_FP8, OUT)
     fr = tl.load(frows[:, None] + cols[None, :], mask=isf[:, None], other=0.0)
-    return tl.where(isf[:, None], fr.to(OUT), _values(pg, KIND, HW_FP8, OUT))
+    return tl.where(isf[:, None], fr.to(OUT), pg)
 
 
 @triton.jit
@@ -239,24 +322,25 @@ def _fresh_scores(qrow, live, krow, frow, onp, isf, BLOCK_M: tl.constexpr, PIECE
     s = tl.zeros([BLOCK_M, PIECE], tl.float32)
     for ci in tl.static_range(D // DC):
         qc = tl.load(qrow[:, None] + (ci * DC + dc)[None, :], mask=live[:, None], other=0.0)
-        s = tl.dot(qc, tl.trans(_piece_rows(krow, frow, onp, isf, ci * DC + dc, KIND, HW_FP8, qc.dtype)), s)
+        s = tl.dot(qc, tl.trans(_piece_rows(krow, frow, onp, isf, ci * DC + dc, D, KIND, HW_FP8, qc.dtype)), s)
     return s
 
 
 @triton.jit
-def _fresh_values(acc0, acc1, acc2, acc3, alpha, pv, vrow, frow, onp, isf, DV: tl.constexpr, DC: tl.constexpr,
-                  KIND: tl.constexpr, HW_FP8: tl.constexpr):
-    """_piece_values with some of the piece's values from fresh rows."""
+def _fresh_values(acc0, acc1, acc2, acc3, alpha, pv, vrow, frow, onp, isf, c0, N: tl.constexpr, DV: tl.constexpr,
+                  DC: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr):
+    """_piece_values with some of the piece's values from fresh rows (vrow, frow: each row's first element)."""
     dc = tl.arange(0, DC)
-    acc0 = acc0 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, dc, KIND, HW_FP8, pv.dtype))
+    acc0 = acc0 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, c0 + dc, N, KIND, HW_FP8, pv.dtype))
     if DV // DC > 1:
-        acc1 = acc1 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, DC + dc, KIND, HW_FP8, pv.dtype))
+        acc1 = acc1 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, c0 + DC + dc, N, KIND, HW_FP8,
+                                                              pv.dtype))
     if DV // DC > 2:
-        acc2 = acc2 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, 2 * DC + dc, KIND, HW_FP8,
-                                                              pv.dtype))
+        acc2 = acc2 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, c0 + 2 * DC + dc, N, KIND,
+                                                              HW_FP8, pv.dtype))
     if DV // DC > 3:
-        acc3 = acc3 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, 3 * DC + dc, KIND, HW_FP8,
-                                                              pv.dtype))
+        acc3 = acc3 * alpha[:, None] + tl.dot(pv, _piece_rows(vrow, frow, onp, isf, c0 + 3 * DC + dc, N, KIND,
+                                                              HW_FP8, pv.dtype))
     return acc0, acc1, acc2, acc3
 
 
@@ -301,7 +385,7 @@ def _partition(b, n_pieces, n_parts, n_keys, qrow, live, lim, anc, first, count,
                 rsc = tl.load(vs_ptr + slot * HKV + kvh, mask=nm, other=0.0)
             else:
                 rsc = tl.zeros([PIECE], tl.float32) + (v_mult if KIND == 1 else 1.0)
-            vrow = v_ptr + (slot * HKV + kvh) * DV
+            vrow = _row(v_ptr, slot, HKV, kvh, DV, KIND)
             if FRESH:
                 s = _derived_scores(qrow, live, vrow, fv_ptr + t * stride_fv + kvh * DV, onp, isf,
                                     tl.where(isf, 1.0, rsc), n, ks_ptr, k_mult, BLOCK_M, PIECE, D, DC, KIND, HW_FP8,
@@ -311,10 +395,10 @@ def _partition(b, n_pieces, n_parts, n_keys, qrow, live, lim, anc, first, count,
                                     KIND, HW_FP8, DW, ROT)
             s = s * sm_scale
         elif FRESH:
-            s = _fresh_scores(qrow, live, k_ptr + (slot * HKV + kvh) * D, fk_ptr + t * stride_fk + kvh * D, onp, isf,
-                              BLOCK_M, PIECE, D, DC, KIND, HW_FP8)
+            s = _fresh_scores(qrow, live, _row(k_ptr, slot, HKV, kvh, D, KIND), fk_ptr + t * stride_fk + kvh * D, onp,
+                              isf, BLOCK_M, PIECE, D, DC, KIND, HW_FP8)
         else:
-            s = _piece_scores(qrow, live, k_ptr + (slot * HKV + kvh) * D, nm, BLOCK_M, PIECE, D, DC, KIND, HW_FP8)
+            s = _piece_scores(qrow, live, _row(k_ptr, slot, HKV, kvh, D, KIND), nm, BLOCK_M, PIECE, D, DC, KIND, HW_FP8)
         if DERIVE:
             pass
         elif KIND >= 2:
@@ -352,12 +436,13 @@ def _partition(b, n_pieces, n_parts, n_keys, qrow, live, lim, anc, first, count,
             pv = (p * v_mult).to(ones.dtype)
         if FRESH:
             acc0, acc1, acc2, acc3 = _fresh_values(acc0, acc1, acc2, acc3, alpha, pv,
-                                                   v_ptr + (slot * HKV + kvh) * DV + vofs,
-                                                   fv_ptr + t * stride_fv + kvh * DV + vofs, onp, isf, DVP, DC, KIND,
-                                                   HW_FP8)
+                                                   _row(v_ptr, slot, HKV, kvh, DV, KIND),
+                                                   fv_ptr + t * stride_fv + kvh * DV, onp, isf, vofs, DV, DVP, DC,
+                                                   KIND, HW_FP8)
         else:
             acc0, acc1, acc2, acc3 = _piece_values(acc0, acc1, acc2, acc3, alpha, pv,
-                                                   v_ptr + (slot * HKV + kvh) * DV + vofs, nm, DVP, DC, KIND, HW_FP8)
+                                                   _row(v_ptr, slot, HKV, kvh, DV, KIND), nm, vofs, DV, DVP, DC, KIND,
+                                                   HW_FP8)
         # The row sums on the tensor cores too: a fixed summation order, whatever the tile's layout.
         l_i = l_i * alpha + asm.row_sum(p, ones, True)
         m_i = m_new
@@ -542,7 +627,8 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
             nm = (blk >= 0) & (n < first + count) & seen
             pg = tl.load(tab_ptr + trow * tab_stride + tl.minimum(n // PAGE, tab_width - 1), mask=nm, other=0)
             slot = pg.to(tl.int64) * PAGE + n % PAGE
-            s = _piece_scores(qrow, live, k_ptr + (slot * HKV + kvh) * D, nm, BLOCK_M, PIECE, D, DC, KIND, HW_FP8)
+            s = _piece_scores(qrow, live, _row(k_ptr, slot, HKV, kvh, D, KIND), nm, BLOCK_M, PIECE, D, DC, KIND,
+                              HW_FP8)
             if KIND >= 2:
                 ksc = tl.load(ks_ptr + slot * HKV + kvh, mask=nm, other=0.0)
                 s = s * (ksc * sm_scale)[None, :]
@@ -555,8 +641,9 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
                 pv = (p * vsc[None, :]).to(ones.dtype)
             else:
                 pv = (p * v_mult).to(ones.dtype)
-            acc0, acc1, acc2, acc3 = _piece_values(acc0, acc1, acc2, acc3, alpha, pv, v_ptr + (slot * HKV + kvh) * DV,
-                                                   nm, DV, DC, KIND, HW_FP8)
+            acc0, acc1, acc2, acc3 = _piece_values(acc0, acc1, acc2, acc3, alpha, pv,
+                                                   _row(v_ptr, slot, HKV, kvh, DV, KIND), nm, 0, DV, DV, DC, KIND,
+                                                   HW_FP8)
             l_i = l_i * alpha + asm.row_sum(p, ones, True)
             m_i = m_new
         idx = ((_partial_row(off_ptr, r, COLS, OFFSETS) + c) * HQ + kvh * G + g) * n_parts + b
@@ -688,35 +775,35 @@ def _prefill_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, out_ptr, lse_p
                 rsc = tl.load(vs_ptr + slot * HKV + kvh, mask=nm, other=0.0)
             else:
                 rsc = tl.zeros([BLOCK_N], tl.float32) + (v_mult if KIND == 1 else 1.0)
-            vrow = v_ptr + (slot * HKV + kvh) * D
+            vrow = _row(v_ptr, slot, HKV, kvh, D, KIND)
             never = n < 0
             inv = _derive_inv(vrow, vrow, nm, never, rsc, k_mult, D, D, KIND, HW_FP8)
-            kd = _derived_keys(vrow, vrow, nm, never, rsc, inv, n, d, ks_ptr, DW, ROT, KIND, HW_FP8)
+            kd = _derived_keys(vrow, vrow, nm, never, rsc, inv, n, d, ks_ptr, DW, ROT, D, KIND, HW_FP8)
             s = _split_dot(q, kd, tl.zeros([BLOCK_M, BLOCK_N], tl.float32)) * sm_scale
         elif INT8_QK:
             kc = tl.load(k_ptr + (slot * HKV + kvh)[:, None] * D + d[None, :], mask=nm[:, None], other=0)
             ksc = tl.load(ks_ptr + slot * HKV + kvh, mask=nm, other=0.0)
             s = tl.dot(qi, tl.trans(kc)).to(tl.float32) * qs[:, None] * ksc[None, :]
         elif KIND >= 2:
-            kc = tl.load(k_ptr + (slot * HKV + kvh)[:, None] * D + d[None, :], mask=nm[:, None], other=0)
+            kc = _page_tile(_row(k_ptr, slot, HKV, kvh, D, KIND), d, nm, D, KIND, HW_FP8, q.dtype)
             ksc = tl.load(ks_ptr + slot * HKV + kvh, mask=nm, other=0.0)
-            s = tl.dot(q, tl.trans(_values(kc, KIND, HW_FP8, q.dtype))) * (ksc * sm_scale)[None, :]
+            s = tl.dot(q, tl.trans(kc)) * (ksc * sm_scale)[None, :]
         else:
-            kc = tl.load(k_ptr + (slot * HKV + kvh)[:, None] * D + d[None, :], mask=nm[:, None], other=0)
-            s = tl.dot(q, tl.trans(_values(kc, KIND, HW_FP8, q.dtype))) * (k_mult * sm_scale)
+            kc = _page_tile(_row(k_ptr, slot, HKV, kvh, D, KIND), d, nm, D, KIND, HW_FP8, q.dtype)
+            s = tl.dot(q, tl.trans(kc)) * (k_mult * sm_scale)
         vis = (n[None, :] <= qpos[:, None]) & nm[None, :]
         if win > 0:
             vis = vis & (n[None, :] > (qpos - win)[:, None])
         s = tl.where(vis, s, float("-inf"))
         p, alpha, m_new = asm.step(s, m_i, False)
         l_i = l_i * alpha + asm.row_sum(p, p, False)
-        vc = tl.load(v_ptr + (slot * HKV + kvh)[:, None] * D + d[None, :], mask=nm[:, None], other=0)
+        vc = _page_tile(_row(v_ptr, slot, HKV, kvh, D, KIND), d, nm, D, KIND, HW_FP8, q.dtype)
         if KIND >= 2:
             vsc = tl.load(vs_ptr + slot * HKV + kvh, mask=nm, other=0.0)
             pv = (p * vsc[None, :]).to(q.dtype)
         else:
             pv = (p * v_mult).to(q.dtype)
-        acc = acc * alpha[:, None] + tl.dot(pv, _values(vc, KIND, HW_FP8, q.dtype))
+        acc = acc * alpha[:, None] + tl.dot(pv, vc)
         m_i = m_new
     if FRESH:
         # The chunk's own positions from `first` on from its fresh 16-bit keys and values, no page scales.
@@ -730,7 +817,7 @@ def _prefill_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, out_ptr, lse_p
                 one = tl.full([BLOCK_N], 1.0, tl.float32)
                 # Fresh rows are 16-bit (KIND 0), whatever the pages hold.
                 inv = _derive_inv(frow, frow, never, nm, one, k_mult, D, D, 0, HW_FP8)
-                kd = _derived_keys(frow, frow, never, nm, one, inv, n, d, ks_ptr, DW, ROT, 0, HW_FP8)
+                kd = _derived_keys(frow, frow, never, nm, one, inv, n, d, ks_ptr, DW, ROT, D, 0, HW_FP8)
                 s = _split_dot(q, kd, tl.zeros([BLOCK_M, BLOCK_N], tl.float32)) * sm_scale
             else:
                 kc = tl.load(fk_ptr + t[:, None] * stride_fk + kvh * D + d[None, :], mask=nm[:, None], other=0.0)

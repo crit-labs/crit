@@ -291,14 +291,19 @@ def _is_gguf(model):
 
 def architecture_facts(model):
     """What the checkpoint's config.json (model_config: a GGUF's derived one) says of it, as facts plugins need:
-    model_type:<type> (top level and text_config), architecture:<class> for each of its architectures, and the
-    formats its matrices are stored in (stored_facts; stored:gguf for a GGUF's block formats)."""
+    model_type:<type> (top level and the text section: text_config, else llm_config), architecture:<class> for each
+    of its architectures, and the formats its matrices are stored in (stored_facts; stored:gguf for a GGUF's block formats)."""
     config = model_config(model)
     if not config:
         return []
     facts = ["stored:gguf"] if _is_gguf(model) else stored_facts(config)
-    for section in (config, config.get("text_config") or {}):
-        if isinstance(section, dict) and isinstance(section.get("model_type"), str) and section["model_type"]:
+    from crit_core.model.config import ConfigError, text_section
+    try:   # the text section by Core's rules: text_config, else a multimodal release's llm_config, over the root
+        text = text_section(config)
+    except ConfigError:
+        text = {}
+    for section in (config, text):
+        if isinstance(section.get("model_type"), str) and section["model_type"]:
             facts.append("model_type:" + section["model_type"])
     for name in config.get("architectures") or []:
         if isinstance(name, str) and name:
@@ -628,6 +633,13 @@ class LoadContext:
         # The engine's step plan: what Core decides of its steps (lanes, waiting places, spans, the release threshold)
         # and its prompt-step budgets, which Core's step engine tells each step's time.
         self.steps = Steps(max_concurrent_requests, release_override(self.configuration), self.memory)
+
+    def fingerprint(self):
+        """The engine fingerprint (crit_plugins.fingerprint.engine_fingerprint over this load's checkpoint and
+        configuration, its kernels and decisions as they stand when asked): the one copy every reader of state kept
+        beyond the process uses. Ask once the engine has loaded (a callable reader, as PromptTiers takes)."""
+        from crit_plugins.fingerprint import engine_fingerprint
+        return engine_fingerprint(self.model, self.configuration, self.device)
 
     @property
     def graphs(self):

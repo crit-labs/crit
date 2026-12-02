@@ -45,6 +45,16 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual(offload.expert_format({"quantization_config": {"quant_method": "awq", "bits": 4}}), "int4")
         self.assertEqual(offload.expert_format({}), "bf16")
         self.assertIsNone(offload.expert_shape({"hidden_size": 8}))
+        # A multimodal release's text config under llm_config, its layers listed by block type, ungated relu2 experts
+        # in a latent width, its quantization at the root: read through the checkpoint's view
+        nested = {"model_type": "wrapper", "quantization_config": {"quant_algo": "NVFP4"},
+                  "llm_config": {"hidden_size": 64, "moe_latent_size": 32, "n_routed_experts": 8,
+                                 "num_experts_per_tok": 2, "moe_intermediate_size": 48, "mlp_hidden_act": "relu2",
+                                 "layers_block_type": ["mamba", "moe", "attention", "moe"]}}
+        self.assertEqual(offload.expert_shape(nested), (2, 8, 2, 32, 48))
+        self.assertFalse(offload.expert_gated(nested))
+        self.assertTrue(offload.expert_gated(CONFIG))
+        self.assertEqual(offload.expert_format(nested), "nvfp4")
 
     def test_the_plugin_times_the_miss_path_where_the_cpus_floor_wins(self):
         value = self.plan(placement(cache_bytes=100 * self.size + 5, floors={"link": 30.0, "cpu": 17.0, "split": 15.0}),
