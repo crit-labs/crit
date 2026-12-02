@@ -57,7 +57,8 @@ namespace {
 #define CRIT_VARIANT_T 0          // 0: BF16 queries (and 16-bit pages), 1: FP16
 #endif
 #ifndef CRIT_VARIANT_KIND
-#define CRIT_VARIANT_KIND 0       // 0 16-bit pages, 1 fp8 (a multiplier per layer), 2 fp8:row, 3 int8
+#define CRIT_VARIANT_KIND 0       // 0 16-bit pages, 1 fp8 (a multiplier per layer), 2 fp8:row, 3 int8, 4 nvfp4,
+                                  // 5 16-bit values with a scale per position (decoded nvfp4 rows)
 #endif
 #ifndef CRIT_VARIANT_D
 #define CRIT_VARIANT_D 128
@@ -82,12 +83,35 @@ namespace {
 #endif
 
 constexpr int TQ = CRIT_VARIANT_T, KIND = CRIT_VARIANT_KIND, D = CRIT_VARIANT_D, DV = CRIT_VARIANT_DV;
-constexpr bool BYTE_PAGES = KIND != 0;
+constexpr bool BYTE_PAGES = KIND != 0 && KIND != 5;
+// KIND 5: 16-bit values (the queries' type) with an FP32 scale per position and KV head beside them: staged and read as
+// 16-bit pages are, the scales a position's key factor (times the softmax scale) and value factor as an 8-bit page
+// kind's. nvfp4 pages decoded once ahead of a prompt chunk (e2m1 x e4m3, exact) give this tile the very operands and
+// factors its nvfp4 form builds, so the same bits, without converting every block in every query tile.
+constexpr bool SCALED16 = KIND == 5;
+// The kind a variant's tuning is looked up by: kind 5 takes kind 4's (the same knobs, so the same bits as the nvfp4 form).
+constexpr int TUNED_KIND = SCALED16 ? 4 : KIND;
+// nvfp4 (KIND 4): a page row of W values is W / 2 bytes of E2M1 codes (two a byte, low nibble first) then W / 16 E4M3
+// block scales (one a 16 values), with an FP32 scale per position and head beside it (ks, vs) as fp8:row's. Its rows
+// are staged as they are stored, a stage row padded to 16 bytes, and converted once a block into the 16-bit buffer
+// or, IREG, in registers as each fragment takes them (nvfp4_pair), each value e2m1 x e4m3 exactly (at most 6
+// significant bits, 2^-10 to 2688: exact in BF16 and FP16): the same operands either way, so the same bits. The FP32
+// scale is a position's factor as fp8:row's.
+constexpr bool PACKED = KIND == 4;
+static_assert(!PACKED || (D % 16 == 0 && DV % 16 == 0), "nvfp4 rows hold a multiple of 16 values");
+// A stored page row's bytes (W values), the bytes a stage row of it takes (16-byte aligned) and the widest copy its
+// rows' addresses allow (a row starts at a multiple of its own bytes).
+__host__ __device__ constexpr int row_bytes(int w) { return PACKED ? w / 2 + w / 16 : (BYTE_PAGES ? w : 2 * w); }
+__host__ __device__ constexpr int stage_row(int w) { return (row_bytes(w) + 15) / 16 * 16; }
+__host__ __device__ constexpr int copy_bytes(int w) {
+    return row_bytes(w) % 16 == 0 ? 16 : row_bytes(w) % 8 == 0 ? 8 : 4;
+}
 constexpr bool BIAS = CRIT_VARIANT_B != 0;
 static_assert(D % 64 == 0 && DV % 64 == 0 && D <= 256 && DV <= 256, "head widths of 64, 128 or 256");
 
 enum : int {
     F_COUNTS = 1, F_OFFSETS = 2, F_TREE = 4, F_LSE = 8, F_FRESH = 16, F_ONE_ROW = 32, F_POS_T = 64, F_FIRST_T = 128,
+    F_SEGMENT = 32768,
     F_DEV_CHUNK = 256, F_ONE_SPLIT = 512, F_PAR64 = 1024, F_SINKS = 2048, F_STATE_OUT = 4096, F_STATE_IN = 8192,
     F_BIAS = 16384
 };
@@ -129,8 +153,10 @@ struct Params {
     int stride_fr, tab_stride, tab_width, hq, hkv, g, page, n_parts, chunk, cols, flags, page_shift;
     int block, group, tiles, merge, ring, ramp, ramp_k;
     int window;             // a sliding window: positions a token sees, its own included (0: all)
-    int state_part;         // F_STATE_*: the pass's positions (0: below the cut, 1: the cut's block, 2: past it)
-    int extent;             // F_BIAS: the positions behind a row its bias reaches
+    int state_part;         // F_STATE_*: the pass's positions (0: below the cut, 1: the cut's block, 2: past it);
+                            // F_SEGMENT: the pass's first position
+    int extent;             // F_BIAS: the positions behind a row its bias reaches; F_SEGMENT: the position the pass
+                            // ends before (0: the range's end)
     float qk_scale, k_mult, v_mult, pad2;
 };
 
@@ -236,12 +262,57 @@ __device__ __forceinline__ uint4 codes_to_16(uint2 w) {
     return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
+// 8 E2M1 codes (a word, low nibble first) times their block's E4M3 scale as 8 16-bit values, exactly (nvfp4 pages):
+// BF16 by the kernel core's conversion with its FP16 scaling, FP16 from the exact FP32 products.
+__device__ __forceinline__ uint4 nvfp4_to_16(uint32_t word, uint32_t scale_code) {
+    uint32_t o[4];
+    const float scale = kc::e4m3_value(scale_code);
+    if constexpr(TQ == 1) {
+        float w[8];
+        kc::e2m1x8_to_float(word, scale / kc::e2m1_half2_unit(), w);
+#pragma unroll
+        for(int i = 0; i < 4; ++i) o[i] = kc::u32_of(__floats2half2_rn(w[2 * i], w[2 * i + 1]));
+    } else {
+        const __half hs = __float2half_rn(scale);   // exact: an E4M3 value
+        kc::e2m1x8_to_bf16x2_scaled(word, scale, kc::u32_of(__halves2half2(hs, hs)), o);
+    }
+    return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+// Two nvfp4 values (E2M1 codes lo and hi, each 0..15) times their blocks' E4M3 scales as a 16-bit pair, exactly: the
+// values nvfp4_to_16 gives the same codes.
+__device__ __forceinline__ uint32_t nvfp4_pair(uint32_t lo, uint32_t lo_scale, uint32_t hi, uint32_t hi_scale) {
+    const float a = kc::e2m1_value(lo) * kc::e4m3_value(lo_scale), b = kc::e2m1_value(hi) * kc::e4m3_value(hi_scale);
+    if constexpr(TQ == 1) return kc::u32_of(__floats2half2_rn(a, b));
+    else return kc::pack_bf16x2(a, b);
+}
+
+// A byte's two E2M1 codes (low nibble first) times two E4M3 scales (the low byte of `scales` for the low code) as a
+// 16-bit pair, exactly: where the target converts E2M1 and E4M3 pairs (cvt.rn.f16x2.e2m1x2, cvt.rn.f16x2.e4m3x2), one
+// conversion each and one FP16 product (exact: at most 6 significant bits, 2^-10 to 2688), else nvfp4_pair's FP32.
+__device__ __forceinline__ uint32_t nvfp4_byte(uint32_t codes, uint32_t scales) {
+#if CRIT_KCORE_HAS_E2M1_CVT && CRIT_KCORE_HAS_FP8_MMA
+    uint32_t h;
+    asm("{\n\t.reg .b8 t0, t1, t2, t3;\n\tmov.b32 {t0, t1, t2, t3}, %1;\n\tcvt.rn.f16x2.e2m1x2 %0, t0;\n\t}"
+        : "=r"(h) : "r"(codes));
+    const __half2 v = __hmul2(kc::half2_of(h), kc::e4m3x2_to_half2(scales));
+    if constexpr(TQ == 1) return kc::u32_of(v);
+    else {
+        const float2 f = __half22float2(v);
+        return kc::pack_bf16x2(f.x, f.y);
+    }
+#else
+    return nvfp4_pair(codes & 15u, scales & 0xffu, (codes >> 4) & 15u, (scales >> 8) & 0xffu);
+#endif
+}
+
 // Shared memory of a tile configuration: the queries, the stages' codes (and raw scales), 8-bit pages' 16-bit block
 // (where their codes are converted in shared memory, not in registers: IREG), and with VW warps a row group the
 // block's scores they share (each warp computes some of the block's positions).
 __host__ __device__ constexpr int smem_bytes(int dvp, int bn, int warps, int stages, int vw = 1, bool ireg = false) {
     const int cb = BYTE_PAGES ? 1 : 2;
-    const int stage = bn * D * cb + bn * dvp * cb + (BYTE_PAGES ? bn * 8 : 0);
+    const int stage = PACKED ? bn * stage_row(D) + bn * stage_row(dvp) + bn * 8
+                             : bn * D * cb + bn * dvp * cb + (BYTE_PAGES || SCALED16 ? bn * 8 : 0);
     const int conv = BYTE_PAGES && !ireg ? bn * (D + dvp) * 2 + bn * 8 : 0;
     const int scores = vw > 1 ? warps * (bn / 8) * 32 * 16 : 0;
     return 16 * warps * D * 2 + stages * stage + conv + scores;
@@ -273,7 +344,7 @@ __host__ __device__ constexpr bool run_in_registers(int dvp) { return dvp <= 128
 // same bits, no 16-bit block and no pass converting it.
 template <int DVP, int BN, int WARPS, int VW, int STAGES, bool IREG, int FORM>
 struct Tile {
-    static_assert(!IREG || BYTE_PAGES, "in-register conversion takes 8-bit pages");
+    static_assert(!IREG || BYTE_PAGES, "in-register conversion takes byte pages (8-bit codes or nvfp4)");
     static_assert(DVP % 64 == 0, "value columns a program: a multiple of 64");
     static_assert(BN % 16 == 0 && BN <= 64, "blocks of 16, 32 or 64 positions");
     static_assert(STAGES >= 1 && STAGES <= 6, "one to six stages");
@@ -282,8 +353,9 @@ struct Tile {
     static_assert(NV % VW == 0 && NVW % 4 == 0, "a row group's warps hold 4 value n8 tiles or more each");
     static constexpr int CB = BYTE_PAGES ? 1 : 2;                    // bytes a staged code
     static constexpr int Q_BYTES = ROWS * D * 2;
-    static constexpr int STAGE_K = BN * D * CB, STAGE_V = BN * DVP * CB;
-    static constexpr int STAGE_S = BYTE_PAGES ? BN * 2 * 4 : 0;      // a block's raw scales (fp8:row, int8)
+    static constexpr int STAGE_K = PACKED ? BN * stage_row(D) : BN * D * CB;
+    static constexpr int STAGE_V = PACKED ? BN * stage_row(DVP) : BN * DVP * CB;
+    static constexpr int STAGE_S = BYTE_PAGES || SCALED16 ? BN * 2 * 4 : 0;   // a block's raw scales (row kinds)
     static constexpr int STAGE_BYTES = STAGE_K + STAGE_V + STAGE_S;
     static constexpr int CONV_BYTES = BYTE_PAGES && !IREG ? BN * (D + DVP) * 2 + BN * 2 * 4 : 0;
     static constexpr int SC_BYTES = VW > 1 ? WARPS * NT * 32 * 16 : 0;   // the groups' block scores (fragment order)
@@ -358,7 +430,13 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
         lo = sp.lo, hi = n_keys, s_end = sp.lo + sp.size;
     } else if(one_split) {
         lo = 0, hi = n_keys;
-        if(flags & (F_STATE_OUT | F_STATE_IN)) {
+        if(flags & F_SEGMENT) {
+            // A pass over positions [state_part, extent) of one range (a decoded segment of nvfp4 rows), continuing the
+            // state the pass before it left (F_STATE_IN) and leaving its own (F_STATE_OUT): whole blocks, so the
+            // passes run the one range's blocks in its order.
+            if(p.extent > 0) hi = min(hi, p.extent);
+            lo = min(p.state_part, hi);
+        } else if(flags & (F_STATE_OUT | F_STATE_IN)) {
             // A chunk in passes over one range, each continuing the state the one before it left (F_STATE_IN) and
             // leaving its own (F_STATE_OUT): the blocks below its first fresh position's block (part 0), that block
             // (part 1), the blocks past it (part 2). The cut is a whole block: the passes run the one range's blocks
@@ -493,6 +571,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                 const bool ok = n < hi;
                 const T* krow = reinterpret_cast<const T*>(p.kp);
                 const T* vrow = reinterpret_cast<const T*>(p.vp);
+                long long srow = 0;
                 if(ok) {
                     if(n >= ffirst) {
                         const long long t = n - fshift;
@@ -502,6 +581,15 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                         const long long row = slot_of(n) * p.hkv + kvh;
                         krow += row * D;
                         vrow += row * DV + vofs;
+                        srow = row;
+                    }
+                }
+                if constexpr(SCALED16) {   // a position's scales (none for fresh rows: their factors are the plain ones)
+                    float* ss = reinterpret_cast<float*>(st + STAGE_K + STAGE_V);
+                    const bool scaled = ok && n < ffirst;
+                    if(sub == 0) {
+                        if(parts & 1) kc::cp_async_ca<4>(ss + pos, scaled ? p.ks + srow : p.ks, scaled);
+                        if(parts & 2) kc::cp_async_ca<4>(ss + BN + pos, scaled ? p.vs + srow : p.vs, scaled);
                     }
                 }
                 if(parts & 1) {
@@ -513,6 +601,43 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
 #pragma unroll
                     for(int ch = sub; ch < DVP / 8; ch += TPP)
                         kc::cp_async16(sv + sw<DVP>(pos, ch), vrow + (ok ? ch * 8 : 0), ok);
+                }
+            } else if constexpr(PACKED) {
+                // A row's codes then block scales as stored, a stage row of stage_row bytes (a program's value
+                // slice: its codes from vofs / 2, its scales from DV / 2 + vofs / 16).
+                unsigned char* sk = st + pos * stage_row(D);
+                unsigned char* sv = st + STAGE_K + pos * stage_row(DVP);
+                float* ss = reinterpret_cast<float*>(st + STAGE_K + STAGE_V);
+                const bool ok = n < hi && n < ffirst;
+                const unsigned char* krow = reinterpret_cast<const unsigned char*>(p.kp);
+                const unsigned char* vrow = reinterpret_cast<const unsigned char*>(p.vp);
+                long long row = 0;
+                if(ok) {
+                    row = slot_of(n) * p.hkv + kvh;
+                    krow += row * row_bytes(D);
+                    vrow += row * row_bytes(DV);
+                }
+                constexpr int KCB = copy_bytes(D), VCB = copy_bytes(DV);
+                if(parts & 1) {
+#pragma unroll
+                    for(int c = sub; c < row_bytes(D) / KCB; c += TPP)
+                        kc::cp_async_ca<KCB>(sk + c * KCB, krow + (ok ? c * KCB : 0), ok);
+                }
+                if(parts & 2) {
+                    if constexpr(DVP == DV) {
+#pragma unroll
+                        for(int c = sub; c < row_bytes(DV) / VCB; c += TPP)
+                            kc::cp_async_ca<VCB>(sv + c * VCB, vrow + (ok ? c * VCB : 0), ok);
+                    } else {   // a slice: its codes (DVP / 2 bytes) and its scales (DVP / 16), 4 bytes a copy
+                        for(int c = sub; c < DVP / 8; c += TPP)
+                            kc::cp_async_ca<4>(sv + c * 4, vrow + (ok ? vofs / 2 + c * 4 : 0), ok);
+                        for(int c = sub; c < DVP / 64; c += TPP)
+                            kc::cp_async_ca<4>(sv + DVP / 2 + c * 4, vrow + (ok ? DV / 2 + vofs / 16 + c * 4 : 0), ok);
+                    }
+                }
+                if(sub == 0) {
+                    if(parts & 1) kc::cp_async_ca<4>(ss + pos, ok ? p.ks + row : p.ks, ok);
+                    if(parts & 2) kc::cp_async_ca<4>(ss + BN + pos, ok ? p.vs + row : p.vs, ok);
                 }
             } else {
                 unsigned char* sk = st;
@@ -566,6 +691,10 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                     const T* src = is_k ? fk + t * p.stride_fk + (long long)kvh * D + ch * 8
                                         : fv + t * p.stride_fv + (long long)kvh * DV + vofs + ch * 8;
                     v = *reinterpret_cast<const uint4*>(src);
+                } else if constexpr(PACKED) {   // 8 values: 4 code bytes and their 16 values' E4M3 scale
+                    const int width = is_k ? D : DVP;
+                    const unsigned char* src = is_k ? st + pos * stage_row(D) : st + STAGE_K + pos * stage_row(DVP);
+                    v = nvfp4_to_16(*reinterpret_cast<const uint32_t*>(src + ch * 4), src[width / 2 + ch / 2]);
                 } else {
                     const unsigned char* src = is_k ? st + pos * D + ch * 8 : st + STAGE_K + pos * DVP + ch * 8;
                     v = codes_to_16(*reinterpret_cast<const uint2*>(src));
@@ -761,6 +890,12 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
         const unsigned char* vb8 = kb8 + STAGE_K;
         const float* ss8 = reinterpret_cast<const float*>(kb8 + STAGE_K + STAGE_V);
         float sc[NT][4];
+        // KIND 5: a position's key factor (its scale times the softmax scale; a fresh row's the softmax scale) and value
+        // factor (its scale; a fresh row's 1), as the 8-bit kinds' converted factors are made
+        auto key_factor = [&](int pos) {
+            return n0 + pos >= ffirst ? p.qk_scale : __fmul_rn(ss8[pos], p.qk_scale);
+        };
+        auto value_factor = [&](int pos) { return n0 + pos >= ffirst ? 1.0f : ss8[BN + pos]; };
         // F_BIAS: the lane's scores' bias values for this block (0 past the extent), read ahead of the products so
         // their latency hides under them
         float bz[BIAS ? NT : 1][4];
@@ -787,7 +922,18 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
             for(int kk = 0; kk < KSTEPS; ++kk) {
                 uint32_t a[4];
                 kc::ldmatrix_x4(a[0], a[1], a[2], a[3], sq + qoff[kk & 3] + (kk >> 2) * 64);
-                if constexpr(IREG) {
+                if constexpr(IREG && PACKED) {
+                    // B: position 8 t + gid's values d = 16 kk + 2 tig, + 1 (b0: code byte 8 kk + tig) and + 8, + 9
+                    // (b1: byte 8 kk + tig + 4), all of the block of 16 whose E4M3 scale is the row's byte D / 2 + kk
+#pragma unroll
+                    for(int t = 0; t < NT; ++t) {
+                        if(VW > 1 && C::owner(t) != vw) continue;
+                        const unsigned char* row = kb8 + (8 * t + gid) * stage_row(D);
+                        const uint32_t sb = row[D / 2 + kk] * 0x101u;   // the block's scale on both halves
+                        const uint32_t c0 = row[8 * kk + tig], c1 = row[8 * kk + tig + 4];
+                        mma16(sc[t], a, nvfp4_byte(c0, sb), nvfp4_byte(c1, sb));
+                    }
+                } else if constexpr(IREG) {
                     // B: position 8 t + gid's codes d = 16 kk + 2 tig, + 1 (b0) and + 8, + 9 (b1)
 #pragma unroll
                     for(int t = 0; t < NT; ++t) {
@@ -842,7 +988,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
 #pragma unroll
                 for(int i = 0; i < 4; ++i) {
                     sc[t][i] = __fmul_rn(sc[t][i], IREG ? kf[t][i & 1] : BYTE_PAGES ? cks[8 * t + 2 * tig + (i & 1)]
-                                                                                   : p.qk_scale);
+                                                   : SCALED16 ? key_factor(8 * t + 2 * tig + (i & 1)) : p.qk_scale);
                     if(biased) add_bias(t, i);
                 }
                 return;
@@ -852,7 +998,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                 const int h = i >> 1;
                 const int pos = 8 * t + 2 * tig + (i & 1);
                 const int n = n0 + pos;
-                const float f = IREG ? kf[t][i & 1] : BYTE_PAGES ? cks[pos] : p.qk_scale;
+                const float f = IREG ? kf[t][i & 1] : BYTE_PAGES ? cks[pos] : SCALED16 ? key_factor(pos) : p.qk_scale;
                 bool vis = live[h] && n < hi;
                 if(tree) {
                     const int wd = n - first;
@@ -918,6 +1064,13 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
             __syncthreads();
         }
         if(active) {
+            if constexpr(SCALED16) {   // the probabilities times the positions' value factors (their stage landed)
+#pragma unroll
+                for(int t = 0; t < NT; ++t) {
+#pragma unroll
+                    for(int i = 0; i < 4; ++i) sc[t][i] = __fmul_rn(sc[t][i], value_factor(8 * t + 2 * tig + (i & 1)));
+                }
+            }
             if constexpr(IREG) {   // the probabilities times the positions' value factors (their stage landed)
 #pragma unroll
                 for(int t = 0; t < NT; ++t) {
@@ -933,6 +1086,26 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
             for(int kp = 0; kp < BN / 16; ++kp) {
                 uint32_t a[4];
                 kc::probabilities_to_a<T>(sc[2 * kp], sc[2 * kp + 1], a);
+                if constexpr(IREG && PACKED) {
+                    // B: value column c = 8 (tv0 + v) + gid at positions 16 kp + 2 tig, + 1 (b0) and + 8, + 9 (b1):
+                    // the nibble c % 2 of each row's code byte c / 2, times its row's block scale (byte
+                    // DVP / 2 + c / 16 of the stage row)
+#pragma unroll
+                    for(int v = 0; v < NVW; ++v) {
+                        const int c = 8 * (tv0 + v) + gid, sh = 4 * (c & 1);
+                        uint32_t code[4], scale[4];
+#pragma unroll
+                        for(int j = 0; j < 4; ++j) {
+                            const int pos = 16 * kp + 2 * tig + (j & 1) + 8 * (j >> 1);
+                            const unsigned char* row = vb8 + pos * stage_row(DVP);
+                            code[j] = (row[c >> 1] >> sh) & 15u;
+                            scale[j] = row[DVP / 2 + (c >> 4)];
+                        }
+                        mma16(acc[v], a, nvfp4_byte(code[0] | (code[1] << 4), scale[0] | (scale[1] << 8)),
+                              nvfp4_byte(code[2] | (code[3] << 4), scale[2] | (scale[3] << 8)));
+                    }
+                    continue;
+                }
                 if constexpr(IREG) {
                     // 32 value columns (chunks 2 q, 2 q + 1) x 16 positions by one ldmatrix .trans of 16-bit pairs:
                     // a lane gets positions 2 tig, + 1 (and + 8, + 9) of columns 2 gid, + 1 of each chunk; the
@@ -1496,8 +1669,11 @@ constexpr Resolved resolve(int bn, int warps, int stages, int vsplit, bool fused
     }
     const int dvp = DV / split;
     // 8-bit pages' codes converted in registers (convert 2, the rule) or in a shared 16-bit block (1, and every launch
-    // with fresh rows: those positions come as 16-bit rows)
-    const bool ireg = BYTE_PAGES && !fresh && convert != 1;
+    // with fresh rows: those positions come as 16-bit rows). nvfp4 prompt chunks take the shared block: their row
+    // groups each decode every fragment again in registers (four rows' nibbles and scales a value fragment), which
+    // the block does once a block for all of them (the prompt's many query rows); window and fused launches, with few
+    // row groups, take the registers.
+    const bool ireg = BYTE_PAGES && !fresh && convert != 1 && !(PACKED && prefill);
     while(vw > 1 && (dvp / 8 % vw || dvp / 8 / vw < 4)) vw /= 2;
     while(vw > 1 && warps * vw > 16) vw /= 2;
     if(CRIT_VARIANT_S) stages = CRIT_VARIANT_S;
@@ -1688,8 +1864,8 @@ extern "C" int crit_cw_plan(int structure, long long hq, long long hkv, long lon
     const Resolved* info;
     const int variant = rule_shape((long long)rows * (hq / hkv)) * 2 + (fresh ? 1 : 0);
     if(structure == S_WINDOW) {
-        const int i = crit_lookup_cuda_window(D, DV, hq, hkv, page, KIND, rows, length);
-        const int j = crit_lookup_cuda_window(D, DV, hq, hkv, page, KIND, 1, length);
+        const int i = crit_lookup_cuda_window(D, DV, hq, hkv, page, TUNED_KIND, rows, length);
+        const int j = crit_lookup_cuda_window(D, DV, hq, hkv, page, TUNED_KIND, 1, length);
         if(SWEEP && i != j) {   // a pair a sweep build does not hold: its resolved tile, and 1 (or 2: does not fit)
             const Resolved r = resolve(kWindow[j].bn, kWindow[i].warps, kWindow[i].stages, 0, false, false,
                                        kWindow[i].vwarps, variant / 2, kWindow[i].convert, variant % 2);
@@ -1701,12 +1877,12 @@ extern "C" int crit_cw_plan(int structure, long long hq, long long hkv, long lon
         entry = (SWEEP ? i : i * NW + j) * VARIANTS + variant;
         info = window_info(std::make_integer_sequence<int, WINDOW_PAIRS * VARIANTS>{});
     } else if(structure == S_FUSED || structure == S_SERIAL) {
-        const int i = crit_lookup_cuda_fused(D, DV, hq, hkv, page, KIND, rows, length);
-        const int j = crit_lookup_cuda_window(D, DV, hq, hkv, page, KIND, 1, length);
+        const int i = crit_lookup_cuda_fused(D, DV, hq, hkv, page, TUNED_KIND, rows, length);
+        const int j = crit_lookup_cuda_window(D, DV, hq, hkv, page, TUNED_KIND, 1, length);
         entry = (i * NW + j) * VARIANTS + variant;
         info = fused_info(std::make_integer_sequence<int, NF * NW * VARIANTS>{});
     } else {
-        entry = crit_lookup_cuda_prefill(D, hq, hkv, page, KIND, 0, rows) * 2 + (fresh ? 1 : 0);
+        entry = crit_lookup_cuda_prefill(D, hq, hkv, page, TUNED_KIND, 0, rows) * 2 + (fresh ? 1 : 0);
         info = prefill_info(std::make_integer_sequence<int, NP * 2>{});
     }
     const Resolved r = info[entry];

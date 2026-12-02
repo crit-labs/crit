@@ -29,6 +29,11 @@
       "experts"
     ]
   },
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "taps:hidden-states"
+  ],
   "devices": [
     "cuda",
     "cpu"
@@ -44,6 +49,7 @@
     "experts-reference",
     "fused-norms",
     "gguf-projections",
+    "hidden-state-drafters",
     "lookup-table-rows",
     "memory-table-rows",
     "projections-dense",

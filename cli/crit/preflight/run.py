@@ -5,7 +5,8 @@
 On a created run it cuts the run's checkpoint (cut's default cut: the first layer of every kind, the draft layer, the
 lookup tables; hard links where a shard is kept whole) into the run's cache (RUN/.plugin-cache/preflight/REVISION/),
 prepares crit-eval's data for the cut, packages a candidate of the library's plugins at their defaults for it
-(candidate.library_selection: what a build starts from) in a run of its own beside it, and serves it in one load per
+(candidate.library_selection: what a build starts from) in a run of its own beside it (REVISION/builds/KEY/, KEY
+crit's code and the selection: build_folder), and serves it in one load per
 quality mode the run asks, the scenarios plan.plan_loads finds meaningful for the checkpoint running inside, every size
 from the run. A load takes the machine's GPU lock (gpu_lock: --gpu-lock, else CRIT_GPU_LOCK, else settings.toml's
 gpu_lock; empty for none) and crit's engine lock, and gives them back after. Each load prints its ETA, and a scenario
@@ -51,6 +52,16 @@ def companion_drafters(root, run):
     if path.is_file():
         found += [row.get("path") for row in (read_json(path).get("gathered") or {}).get("drafters") or []]
     return [path for path in dict.fromkeys(found) if path]
+
+
+def _published(path):
+    """Whether the folder holds a published hidden-state drafter Core's reader describes (EAGLE-3, DFlash, ...)."""
+    from crit_core.model.config import ConfigError
+    from crit_core.model.drafters import read_drafter_file
+    try:
+        return read_drafter_file(path) is not None
+    except ConfigError:
+        return False
 
 
 def placement_of(root, run):
@@ -101,8 +112,21 @@ def _request(run):
     return request
 
 
+def build_folder(cache, selection, plugins, crit=None):
+    """Where the cut's runs, their candidates' sources and the plugin cache are kept (CACHE/builds/KEY/): KEY a digest
+    of crit's code (records.crit_key: the commit's trees an engine is built from and their uncommitted changes) and the
+    library selection and plugins the candidate packages, so a preflight after a new crit commit or of another
+    selection packages and caches its own, never another code's candidate (a plugin that code lacked, a cache it
+    built)."""
+    import hashlib
+    crit = records.crit_key() if crit is None else crit
+    text = json.dumps({"crit": crit, "selection": selection, "plugins": plugins}, sort_keys=True, default=str)
+    return cache / "builds" / hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
 def _built(cache, project, model, run, mode, selection, plugins, log):
-    """The cut's run in `mode` with its library candidate, made once per cache (runs.json): (store, run_id, id)."""
+    """The cut's run in `mode` with its library candidate, made once per build folder (`cache`, build_folder's:
+    runs.json): (store, run_id, id)."""
     from ..run.store import RunStore
     index = cache / "runs.json"
     found = json.loads(index.read_text(encoding="utf-8")) if index.is_file() else {}
@@ -164,6 +188,8 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
         companions = companion_drafters(root, run)
         from ..models import companion_draft
         read = next((path for path in companions if companion_draft(plugin, path)), None)   # the plugin's own
+        published = None if read is not None else next(   # a published hidden-state drafter any model drafts from
+            (path for path in companions if _published(path)), None)
         tables_off = ((placement or {}).get("lookup_tables") or {}).get("tier") not in (None, "device")
         selection = plugins = None
         with report.scenario("candidate") as item:
@@ -205,14 +231,16 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
                 report.add(prefix + "ballast", "info", 0.0, f"the ballast leaves {leave / GIB:.1f} GiB free: the "
                            f"cut beside {load.share:.0%} of its {basis[0]['expert_bytes'] / GIB:.1f} GiB of routed "
                            "experts, the whole model's share on the device at the run's context")
-            store_, cut_run, candidate_id = _built(cache, store.project, cut_folder, run, load.mode, selection, plugins, log)
+            built = build_folder(cache, selection, plugins, extra["crit_key"])
+            store_, cut_run, candidate_id = _built(built, store.project, cut_folder, run, load.mode, selection, plugins,
+                                                   log)
             log(f"crit run preflight: load {load.name}, ETA about {eta / 60:.1f} min "
                 f"({max(0.0, budget.left()) / 60:.1f} min left of {budget_minutes} min)")
             with scenarios.gpu(lock, f"crit run preflight {run_id} {load.name}", log=log):
                 scenarios.load(report, store_, cut_run, candidate_id, prefix, load.extras, load.sizes,
                                data if load.precheck else None, plugin_tests, cut=True, leave=leave,
-                               plugin_cache=str(cache / "plugin-cache"), budget=budget, smoke=load.smoke,
-                               companion=read)
+                               plugin_cache=str(built / "plugin-cache"), budget=budget, smoke=load.smoke,
+                               companion=read, published=published)
     except StopPreflight:
         pass
     except Exception as error:   # what stopped the preflight is its report's last item

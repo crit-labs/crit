@@ -3,10 +3,14 @@
   "layouts": {
     "safetensors (transformers names)": [
       "models/cache/llama-qwen3-model/tests/test_device.py::DecoderTests",
-      "models/cache/llama-qwen3-model/tests/test_device.py::MoeTests"
+      "models/cache/llama-qwen3-model/tests/test_device.py::MoeTests",
+      "models/cache/llama-qwen3-model/tests/test_dflash_drafter.py::EngineTests",
+      "models/cache/llama-qwen3-model/tests/test_eagle_drafter.py::EngineTests"
     ],
     "safetensors (a release's own tensor names, which names rules map back)": [
-      "models/cache/llama-qwen3-model/tests/test_device.py::RespelledMoeTests"
+      "models/cache/llama-qwen3-model/tests/test_device.py::RespelledMoeTests",
+      "models/cache/llama-qwen3-model/tests/test_dflash_drafter.py::RespelledEngineTests",
+      "models/cache/llama-qwen3-model/tests/test_eagle_drafter.py::RespelledEngineTests"
     ],
     "GGUF": [
       "models/cache/llama-qwen3-model/tests/test_device.py::GgufDecoderTests",

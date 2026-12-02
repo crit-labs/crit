@@ -24,6 +24,13 @@ CONFIG_NAME = "config.json"
 MAX_CONFIG_BYTES = jsonfile.MAX_CONFIG_BYTES   # 16 MiB, shared with crit_core.text
 MAX_CONFIG_DEPTH = 128   # nested objects and arrays, the root included (the native JSON reader's default)
 MAX_LAYERS = 1 << 16
+# A layer's kind as Core and the plugins name it (crit_models.config maps a config's layer types onto them), and the
+# states a model keeps across steps: KV a position, a recurrent state a sequence, a convolution's window a sequence.
+# A plugin's manifest declares the kinds it supports (supports), which an engine's selection is checked against.
+FULL_ATTENTION, SLIDING_ATTENTION, LINEAR_ATTENTION, OTHER_LAYER = (
+    "full_attention", "sliding_attention", "linear_attention", "other")
+LAYER_KIND_NAMES = (FULL_ATTENTION, SLIDING_ATTENTION, LINEAR_ATTENTION, OTHER_LAYER)
+STATE_KINDS = ("kv", "recurrent", "window")
 MAX_PATH_SHOWN = 200   # characters of a nested key path named in an error
 U32_MAX = (1 << 32) - 1
 TOKEN_MIN, TOKEN_MAX = -(1 << 31), (1 << 31) - 1

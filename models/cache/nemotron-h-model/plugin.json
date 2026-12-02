@@ -1,0 +1,54 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "nemotron-h-model",
+  "title": "The model plugin of Nemotron-H checkpoints: Mamba-2, latent experts and attention layers, one block a layer",
+  "description": "A hybrid decoder whose every layer is one block behind one RMSNorm: Mamba-2 mixers (the recurrence slot's linear rule, a gated group RMSNorm), attention without rotary positions, and mixtures of ungated relu^2 experts in a latent width (fc1_latent_proj, fc2_latent_proj) with a shared relu^2 MLP, routed by sigmoid scores with a correction bias; its multi-token-prediction layer (an attention sublayer then an experts sublayer) drafts. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques, the family's own (techniques/nemotron-h) among them.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:nemotron_h",
+      "model_type:nemotron_h_omni"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings",
+    "recurrence",
+    "router",
+    "experts"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "taps:hidden-states",
+    "draft:head-tree"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "sources": {
+    "core": "../../core/model-template",
+    "nemotron_h": "techniques/nemotron-h/code"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "expert-offload",
+    "expert-tensors",
+    "experts-reference",
+    "fused-norms",
+    "greedy-head-drafter",
+    "memory-table-rows",
+    "projections-dense",
+    "sequential-recurrence",
+    "softmax-attention",
+    "token-sampling",
+    "topk-router",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create"
+}

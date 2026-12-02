@@ -95,8 +95,12 @@ def main():
                 self.wfile.write(b"data: " + json.dumps(value).encode() + b"\n\n")
                 self.wfile.flush()
             try:
-                for piece in reply:
-                    time.sleep(delay)
+                # One absolute schedule from the request's start: a wake that comes late on a loaded host (a starved
+                # Windows runner's come tens of milliseconds late) delays no token after it, so a reply takes its
+                # tokens' delays and --fast's halving shows in the decode rate.
+                start = time.perf_counter()
+                for i, piece in enumerate(reply, 1):
+                    time.sleep(max(0.0, start + delay * i - time.perf_counter()))
                     event({"id": "toy", "object": "chat.completion.chunk", "model": "toy",
                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
                 event({"id": "toy", "object": "chat.completion.chunk", "model": "toy",

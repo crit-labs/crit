@@ -52,10 +52,10 @@ class CpuTier:
     False runs the torch fallback, None tries native and falls back."""
 
     def __init__(self, hidden, inter, format, arithmetic, quantized, native=None, workers=-1, pin=True,
-                 rows_per_task=128, isa="best"):
+                 rows_per_task=128, isa="best", gated=True):
         from crit_plugins.host import current
-        self.hidden, self.inter, self.format = int(hidden), int(inter), format
-        self.plan = bundles.layout(format, self.hidden, self.inter)
+        self.hidden, self.inter, self.format, self.gated = int(hidden), int(inter), format, bool(gated)
+        self.plan = bundles.layout(format, self.hidden, self.inter, self.gated)
         self.math = bundles.arithmetic(format)
         native_module, rows_module, self.declared = arithmetic_modules(arithmetic)
         self.handle, self.lib, self.rows, self.reason, self.pool = None, None, None, None, None
@@ -73,8 +73,9 @@ class CpuTier:
             self.rows = rows_module.HostRows(self.lib)
             error = ctypes.create_string_buffer(ERROR_BYTES)
             entry, pool = self.pool.native
-            self.handle = self.lib.crit_tier_create(self.hidden, self.inter, c_ptr(entry), c_ptr(pool),
-                                                    int(rows_per_task), rows_module.ISA[isa], error, ERROR_BYTES)
+            self.handle = self.lib.crit_tier_create_gated(self.hidden, self.inter, int(self.gated), c_ptr(entry),
+                                                          c_ptr(pool), int(rows_per_task), rows_module.ISA[isa], error,
+                                                          ERROR_BYTES)
             if not self.handle:
                 raise ValueError(error.value.decode() or "the CPU tier did not start")
 
@@ -86,6 +87,8 @@ class CpuTier:
         lib = self.lib
         lib.crit_tier_create.restype = c_ptr
         lib.crit_tier_create.argtypes = [c_size, c_size, c_ptr, c_ptr, c_size, c_int, c_ptr, c_size]
+        lib.crit_tier_create_gated.restype = c_ptr
+        lib.crit_tier_create_gated.argtypes = [c_size, c_size, c_int, c_ptr, c_ptr, c_size, c_int, c_ptr, c_size]
         lib.crit_tier_destroy.argtypes = [c_ptr]
         lib.crit_tier_destroy.restype = None
         lib.crit_tier_isa.argtypes, lib.crit_tier_isa.restype = [c_ptr], c_char_p
@@ -171,7 +174,8 @@ class CpuTier:
         m = self.math
         return self.declared.expert_rows(x, (v("gate_up"), v("gate_up_scale"), v("gate_up_inverse")),
                                          (v("down"), v("down_scale"), v("down_inverse")), m["weights"], m["factor"],
-                                         m["input_kind"], gu_global, m["inter_kind"], dn_global, 32)
+                                         m["input_kind"], gu_global, m["inter_kind"], dn_global, 32,
+                                         gated=self.gated)
 
     def combine(self, y, ids, weights):
         """The route-order FMA sum of each token's rows (y [tokens * top][hidden])."""

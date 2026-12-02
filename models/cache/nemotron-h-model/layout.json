@@ -1,0 +1,60 @@
+{
+  "schema": "crit-model-layout-v1",
+  "names": [
+    [
+      "^language_model\\.(backbone|lm_head|mtp)\\.",
+      "\\1."
+    ],
+    [
+      "^backbone\\.embeddings\\.",
+      "backbone.embed_tokens."
+    ]
+  ],
+  "defaults": {
+    "scoring_func": "sigmoid",
+    "norm_topk_prob": true
+  },
+  "residual": {
+    "block": "nemotron-h"
+  },
+  "mixers": {
+    "mamba": {
+      "block": "mamba2",
+      "prefix": "mixer."
+    },
+    "linear_attention": {
+      "block": "mamba2",
+      "prefix": "mixer."
+    },
+    "full_attention": {
+      "block": "nope-attention",
+      "prefix": "mixer."
+    },
+    "moe": {
+      "block": "none"
+    }
+  },
+  "ffn": {
+    "block": "auto",
+    "routed": "latent-moe",
+    "dense": "none",
+    "prefix": "mixer."
+  },
+  "expert_hidden": "moe_latent_size",
+  "draft": {
+    "block": "mtp",
+    "prefix": "mtp.",
+    "ffn_at": "layers.1."
+  },
+  "unread": [
+    {
+      "names": "^(backbone\\.layers\\.\\d+\\.mixer\\.(in|out|q|k|v|o)_proj|lm_head)\\.input_scale$",
+      "beside": "F8_E4M3",
+      "reason": "a static FP8 activation scale: the projections slot scales an FP8 matrix's activations per row at run time, and model-template reads a matrix's input scale for NVFP4 alone"
+    },
+    {
+      "names": "^mtp\\.layers\\.\\d+\\.mixer\\.(k_proj\\.k|v_proj\\.v)_scale$",
+      "reason": "the draft layer's static KV scales: its pool (option mtp_kv) is fp8:row, which scales each row it writes, or BF16, and takes no static scale"
+    }
+  ]
+}

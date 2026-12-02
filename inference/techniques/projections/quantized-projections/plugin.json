@@ -8,7 +8,9 @@
   ],
   "provides": [
     "prompts:projections",
-    "rounds:projections"
+    "rounds:projections",
+    "projections:draft-nvfp4",
+    "projections:draft-fp8"
   ],
   "devices": [
     "cuda"

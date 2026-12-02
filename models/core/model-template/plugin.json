@@ -7,7 +7,7 @@
   "kernels": [
     {
       "name": "row-ops",
-      "fallback": "the model techniques' own torch forms of the row operations (relative-attention's clips, bias, sink and gate, convolution joins; block-attention's mixes and message gates; block-drafter's span attention), which are its references' arithmetic"
+      "fallback": "the model techniques' own torch forms of the row operations (relative-attention's clips, bias, sink and gate, convolution joins; block-attention's mixes and message gates; block-drafter's span attention, dflash-drafter's span attention over full non-causal layers), which are its references' arithmetic"
     }
   ],
   "sources": {
@@ -25,7 +25,10 @@
     "sandwich": "../../techniques/residuals/sandwich/code",
     "streams": "../../techniques/residuals/streams/code",
     "block_drafter": "../../techniques/drafters/block-drafter/code",
-    "rope": "../../../inference/techniques/attention/attention-state/code"
+    "dflash_drafter": "../../techniques/drafters/dflash-drafter/code",
+    "eagle_drafter": "../../techniques/drafters/eagle-drafter/code",
+    "rope": "../../../inference/techniques/attention/attention-state/code",
+    "checkpoint_storage": "../../../inference/techniques/memory/checkpoint-storage/code"
   },
   "options": {
     "concurrency": {
@@ -63,16 +66,17 @@
         "auto",
         "bf16",
         "fp8",
-        "fp8:row"
+        "fp8:row",
+        "nvfp4"
       ],
-      "description": "KV page precision: auto takes fp8 with the checkpoint's static k_scale / v_scale where it stores them, else by the quality mode the engine's configuration states (docs/PLUGINS.md#precision): fp8:row in speed (half the bytes every attention read moves), bf16 in preserve and where no mode is stated",
+      "description": "KV page precision: auto takes fp8 with the checkpoint's static k_scale / v_scale where it stores them, else by the quality mode the engine's configuration states (docs/PLUGINS.md#precision): fp8:row in speed (half the bytes every attention read moves), bf16 in preserve and where no mode is stated. nvfp4 (quality mode speed only, never auto's): 9/32 of BF16's bytes, 4-bit codes with an E4M3 scale per 16 values and an FP32 scale per position and KV head, read through crit's CUDA tile (attention-state's nvfp4 pages); heads of a multiple of 16. Opt-in for long context: about 1.45x the context and 41% less KV memory than fp8:row; decode at par with fp8:row (the 27B hybrid at 60K: 155.6 against 154.3 tok/s); prompts slower from 30K up (the 27B's TTFT +17% at 30K, +27% at 60K, +35% at 100K; a dense 33B's +14% at 15K, +23% at 30K); drift within the speed gate, the dense model's long-prompt p99 near its limit (4.1 against 4.0) on an RTX 5090",
       "approximates": {
         "exact": [
           "auto",
           "bf16",
           "fp8"
         ],
-        "what": "fp8:row quantizes keys and values to FP8 with a scale per position and KV head at runtime, where the checkpoint stores no static KV scales: every attention read changes"
+        "what": "fp8:row quantizes keys and values to FP8 with a scale per position and KV head at runtime, where the checkpoint stores no static KV scales, nvfp4 to E2M1 codes with block and row scales: every attention read changes"
       }
     },
     "prefill_chunk": {
@@ -127,6 +131,24 @@
       "max": 64,
       "description": "ended requests' sequences kept in Core's prompt cache (0: none): a prompt that begins as one of them did prefills only the rest"
     },
+    "prompt_cache_host_share": {
+      "type": "float",
+      "default": 0.1,
+      "min": 0.0,
+      "max": 0.9,
+      "description": "the prompt cache's host tier (crit_plugins.prompt_tiers.PromptTiers): every kept sequence is copied behind its request, as blocks of its tokens' rows (with its state pools' places), into pinned host memory up to this share of the host memory Core reports available at load (pinned as the engine loads), and a later prompt the device no longer holds restores from the copy instead of prefilling where that costs less. 0.1 (the default): a tenth of the available memory, none where that holds no block; 0: no host tier. Copies are keyed by Core's engine fingerprint (LoadContext.fingerprint). Off, the facts' prompt_tiers saying why, with a sliding window's ring among the KV pools, a load without a fingerprint, a device other than CUDA, or prompt_cache 0"
+    },
+    "prompt_cache_disk": {
+      "type": "str",
+      "default": "",
+      "description": "a folder for the prompt cache's disk tier: every copy is also written behind to raw files there (checkpoint-storage's RawStore, direct I/O where the OS has it), found again by the next engine of the same fingerprint. Empty (the default): no disk tier"
+    },
+    "prompt_cache_disk_gib": {
+      "type": "float",
+      "default": 0.0,
+      "min": 0.0,
+      "description": "the disk tier's budget in GiB, the least recently used files dropped past it; 0 (the default): half the folder's free space at load"
+    },
     "rounds": {
       "type": "bool",
       "default": true,
@@ -160,7 +182,8 @@
       "choices": [
         "fixed",
         "step",
-        "rate"
+        "rate",
+        "load"
       ],
       "description": "crit_plugins.rounds width policy"
     },
@@ -173,7 +196,7 @@
         "fp8",
         "nvfp4"
       ],
-      "description": "draft-only re-encoding of the MTP layer's matrices (bf16: as stored); auto by the quality mode the engine's configuration states: nvfp4 in speed (a quarter of a 16-bit layer's bytes every draft step), as stored in preserve and where no mode is stated. The target verifies every draft, so it changes no published token"
+      "description": "draft-only re-encoding of the MTP layer's matrices (bf16: as stored); auto by the quality mode the engine's configuration states: in speed the smallest the projections plugin re-encodes to (its facts projections:draft-nvfp4, projections:draft-fp8; nvfp4 is a quarter of a 16-bit layer's bytes every draft step), as stored where it re-encodes none, in preserve and where no mode is stated. The target verifies every draft, so it changes no published token"
     },
     "mtp_kv": {
       "type": "choice",
@@ -210,7 +233,7 @@
     "draft_folder": {
       "type": "str",
       "default": "",
-      "description": "the folder of the companion drafter the layout's draft names (a draft model published in a folder of its own, its config.json the layout's companion model_type; a run's --drafter); empty: the one beside the checkpoint that fits the model (code/companion.py), if any"
+      "description": "the folder of the companion drafter the layout's draft names (a draft model published in a folder of its own, its config.json the layout's companion model_type; a run's --drafter), or of a published hidden-state drafter any model plugin drafts from whatever its layout's draft names (EAGLE-3, DFlash and the other formats Core's read_drafter describes: the library's drafter technique of its format, its taps the residual stream the target's verify writes, taps:hidden-states); empty: the one beside the checkpoint that fits the model (code/companion.py), if any"
     }
   },
   "steps": {

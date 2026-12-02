@@ -71,7 +71,7 @@ def silu(v):
 
 # a routed block's gate: silu(gate) * up (SwiGLU), GELU's tanh form, or SwiGLU whose linear gate factor and up are
 # capped by a tanh each (softcapped_silu: caps (gate, up), cap * tanh(v / cap); the sigmoid sees the raw gate)
-ACTIVATIONS = ("silu", "gelu_tanh", "softcapped_silu")
+ACTIVATIONS = ("silu", "gelu_tanh", "softcapped_silu", "relu2")
 
 
 def gelu_tanh(v):
@@ -114,8 +114,11 @@ def moe_block(x, ids, weights, gate_up, down, inter, tokens=None, activation="si
                 continue
             gu = cache_gu.get(e) or cache_gu.setdefault(e, gate_up(e))
             dn = cache_dn.get(e) or cache_dn.setdefault(e, down(e))
-            act = [silu(math.fsum(a * b for a, b in zip(gu[i], x[t])))
-                   * up(math.fsum(a * b for a, b in zip(gu[inter + i], x[t]))) for i in range(inter)]
+            if activation == "relu2":   # ungated: gate_up is the inter up rows, relu(u)^2
+                act = [max(0.0, math.fsum(a * b for a, b in zip(gu[i], x[t]))) ** 2 for i in range(inter)]
+            else:
+                act = [silu(math.fsum(a * b for a, b in zip(gu[i], x[t])))
+                       * up(math.fsum(a * b for a, b in zip(gu[inter + i], x[t]))) for i in range(inter)]
             for h in range(len(acc)):
                 acc[h] += w * math.fsum(a * b for a, b in zip(dn[h], act))
         out[t] = acc

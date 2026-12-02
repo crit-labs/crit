@@ -33,8 +33,8 @@ from crit_plugins import Registry, assemble
 ROUND = 0.006
 # The prefill: long against the serving jitter of a loaded machine. crit serve's request path took up to 30 ms more
 # while other suites ran beside it, which at a 0.1 s prefill moved a variant's unchanged first token by 12-14% and its
-# verdict from pays to trades; at PREFILL it stays near 6%, inside the tests' noise.
-PREFILL = 0.5
+# verdict from pays to trades; a Windows CI runner's moved by 14% at a 0.5 s prefill and 19% at 1 s (JITTER).
+PREFILL = 1.0
 SPIN = False   # wait by spinning, not sleeping: a sub-millisecond schedule
 
 
@@ -97,6 +97,10 @@ class Engine:
 def create_engine(context):
     return Engine(context)
 '''
+
+# The noise the tests that judge a verdict allow: wider than the first-token jitter of a loaded Windows runner (19%),
+# while every effect they judge (decode 34% and more) stands well beyond it.
+JITTER = 0.25
 
 PLUGIN = '''
 class Plugin:
@@ -181,9 +185,9 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
         candidate = self.plugin_package()
         items = run_tests(self.folder / "package" / "plugins", log=lambda line: None)
         self.assertEqual({i["state"] for i in items}, {"passed"}, items)
-        # Wider than ablation.NOISE (3%): the toy's effects are 14% and more (attn-slow's prefill), while a loaded
-        # machine's serving jitter reaches about 6% (a prefill of the same fixed sleep measured 5.8% apart).
-        result = ablate(self.store, self.run_id, candidate, repetitions=2, noise=0.10)
+        # Wider than ablation.NOISE (3%): the toy's decode effects are 34% and more, while a loaded machine's serving
+        # jitter moves a first token by up to 19% (JITTER).
+        result = ablate(self.store, self.run_id, candidate, repetitions=2, noise=JITTER)
         self.assertEqual(result["attempt"]["outcome"], "completed")
         variants = {row["name"]: row for row in result["variants"]}
         # With two toggles, base plus one plugin is the engine without the other one.
@@ -217,7 +221,7 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
                 "sampling": {"temperature": 1.0, "top_p": 0.95},
                 "speed": [{"id": "chat", "messages": prompt, "output_tokens": 32}],
                 "heldout": [{"id": "de", "messages": prompt, "output_tokens": 16}]}), encoding="utf-8")
-            result = ablate(self.store, self.run_id, candidate, repetitions=2, smoke=False, noise=0.10, data=data,
+            result = ablate(self.store, self.run_id, candidate, repetitions=2, smoke=False, noise=JITTER, data=data,
                             seeds=2, sets=["draft-three.width=1"])
         self.assertEqual([row["name"] for row in result["variants"]], ["full", "set:draft-three.width=1"])
         report = read_json(self.directory / result["report"])
@@ -253,7 +257,7 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
         candidate = self.plugin_package(engine=engine, selection=selection)
         exact = {"decode": "row-exact", "prompt": "row-exact"}   # the speed run's levels
         self.assertEqual(read_json(self.folder / "candidate.json")["configuration"]["exactness"], exact)
-        result = ablate(self.store, self.run_id, candidate, repetitions=2, smoke=False, noise=0.10,
+        result = ablate(self.store, self.run_id, candidate, repetitions=2, smoke=False, noise=JITTER,
                         sets=["exactness.prompt=repeatable"])
         self.assertEqual([row["name"] for row in result["variants"]], ["full", "set:exactness.prompt=repeatable"])
         report = read_json(self.directory / result["report"])
@@ -426,6 +430,69 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
         attempt = report.stem.removeprefix("ablation-")
         result = read_json(self.folder / "attempts" / attempt / "result.json")
         self.assertEqual((result["outcome"], result["cleanup_settled"]), ("interrupted", True))
+
+    def test_variants_the_deadline_left_unserved_are_named_with_the_command_that_serves_them(self):
+        # An ablation whose reserved deadline passes while its second variant is served: the variants never served
+        # are listed by name in the result, the report, the blame table and stderr, with a follow-up command.
+        import contextlib
+        import io
+        import crit.run.ablate as ablate_module
+        from crit.run.attempt import Expired
+        candidate = self.plugin_package()
+        served = ablate_module._variant
+        calls = []
+
+        def second_expires(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise Expired("The ablation passed its reserved deadline")
+            return served(*args, **kwargs)
+
+        ablate_module._variant = second_expires
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr), self.assertRaisesRegex(ValueError, "timed_out") as raised:
+                ablate(self.store, self.run_id, candidate, repetitions=1, smoke=False)
+        finally:
+            ablate_module._variant = served
+        (report,) = (self.folder / "logs").glob("ablation-*.json")
+        found = read_json(report)
+        left = ["base", "without:attn-slow", "without:draft-three"]
+        self.assertEqual([row["name"] for row in found["variants"]], ["full"])
+        self.assertEqual([row["name"] for row in found["not_run"]], left)
+        self.assertIn("deadline", found["not_run"][0]["reason"])
+        (command,) = found["follow_up"]
+        self.assertEqual(command, f"crit run --id {self.run_id} ablate --candidate {candidate} --variant full "
+                         "--variant base --variant without:attn-slow --variant without:draft-three --repetitions 1 "
+                         "--no-smoke --seconds " + command.rsplit(" ", 1)[1])
+        blamed = {row["plugin"]: row for row in found["blame"]}
+        self.assertEqual(blamed["attn-slow"]["not_run"], ["base", "without:attn-slow"])
+        self.assertEqual(blamed["draft-three"]["not_run"], ["base", "without:draft-three"])
+        # The attempt's error, what the command prints last, names them too
+        self.assertIn("not served: base, without:attn-slow, without:draft-three; serve them with: " + command,
+                      str(raised.exception))
+        said = stderr.getvalue()
+        self.assertIn("3 variants were not served", said)
+        self.assertIn("serve them with: " + command, said)
+        self.assertIn("not served: base, without:attn-slow", said)
+
+    def test_a_follow_up_too_long_for_one_attempt_is_split(self):
+        from crit.run.ablate import follow_up
+        again = {"run_id": "r", "candidate_id": "c", "repetitions": 3, "data": None, "seeds": None, "rounds": 2,
+                 "quality": False, "smoke": True, "smoke_tests": None, "cap": 3600}
+        names = ["set:a.width=1", "set:a.width=2", "only:x", "full"]
+        # 600 s a variant over 2 rounds: 3600 / 1440 = 2 variants an attempt, full and base among them
+        commands = follow_up(names, 600.0, **again)
+        self.assertEqual(len(commands), 3)
+        for command in commands:
+            self.assertIn("--variant full --variant base", command)
+            self.assertIn("--rounds 2", command)
+            self.assertTrue(command.endswith("--seconds 3600"), command)
+        self.assertIn("--set a.width=1", commands[0])
+        self.assertIn("--variant only:x", commands[2])
+        # without a served variant to size it by: one command, no --seconds
+        (one,) = follow_up(names, None, **again)
+        self.assertNotIn("--seconds", one)
 
     def test_quality_scores_each_variant_on_evals_quality_texts_and_needs_the_data(self):
         candidate = self.plugin_package()

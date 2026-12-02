@@ -135,6 +135,22 @@ class CoreItemsTests(unittest.TestCase):
                            steps(most={"prompt": 1200 << 20, "score": 300 << 20}))["step_memory"]["detail"]
         self.assertIn("the most a step took, by kind: prompt 1,200 MiB, score 300 MiB, decode 100 MiB", kinds)
         self.assertNotIn("by kind", clean["detail"])
+        # It names what sizes the arena (the warm requests' steps, the model's step_bytes: prefill_chunk rows), and
+        # that activations_mib does not
+        self.assertIn("Steps past the arena are larger than any step of the load's warm requests", kinds)
+        self.assertIn("prefill_chunk rows", kinds)
+        self.assertIn("activations_mib is the device memory the load plans for activations before Core measures",
+                      kinds)
+
+    def test_a_shortfall_with_every_step_within_the_arena_is_named_outside_it(self):
+        # A build raised activations_mib 512 -> 1024: the arena stayed 572 MiB and the least free memory fell 245 ->
+        # 126 MiB with no step past the arena. The failure says the memory short is outside the arena.
+        outside = self.items({"steps": {"arena": 572 << 20, "steps": 779, "refused": 0, "overflows": 0,
+                                        "breaches": 3, "least_free": 185 << 20, "retired": 96 << 20}})["step_memory"]
+        self.assertEqual(outside["state"], "failed")
+        self.assertIn("Every step stayed within the arena, so the shortfall is outside it", outside["detail"])
+        self.assertIn("pools retired with tensors still alive: 96 MiB", outside["detail"])
+        self.assertNotIn("Steps past the arena", outside["detail"])
 
     def test_step_memory_sets_aside_memory_other_programs_took(self):
         # Another program took 200 MiB of the card while the engine served: the device read 237 MiB left after a

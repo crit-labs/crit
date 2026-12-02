@@ -50,12 +50,40 @@ OTHER = 8   # the largest names classed other, listed per phase
 BACKENDS = {"cuda": "CUPTI", "hip": "rocprofiler-sdk"}
 
 
-def classify(name, rules=()):
-    """(family, "rules" or "names") of a kernel name: the first rule ({match, family}) whose `match` the name holds,
-    else the first of FAMILIES with a part the lower-cased name holds, else other."""
+_DECLARED = None
+
+
+def declared_families():
+    """({kernel id: its launches}, {kernel id: {launch: profile family}}) of crit's kernels whose kernel.json files a
+    launch under a family of its own (launch_families: an expert cache's fill, which copies bundles from mapped host
+    memory, under copies); empty where crit's kernel library is not installed."""
+    global _DECLARED
+    if _DECLARED is None:
+        try:
+            from crit_kernels.build import manifests
+            from crit_kernels.launches import launch_families
+            found = manifests()
+            _DECLARED = ({kid: list(m.get("launches") or []) for kid, (_, m) in found.items()},
+                         launch_families(found))
+        except (ImportError, FileNotFoundError, ValueError):
+            _DECLARED = ({}, {})
+    return _DECLARED
+
+
+def classify(name, rules=(), declared=None):
+    """(family, "rules", "declared" or "names") of a kernel name: the first rule ({match, family}) whose `match` the
+    name holds, else the family the launching kernel's kernel.json declares for it (`declared`, default
+    declared_families(): crit_kernels.launches.declared_family), else the first of FAMILIES with a part the
+    lower-cased name holds, else other."""
     for rule in rules:
         if rule["match"].lower() in name.lower():
             return rule["family"], "rules"
+    launches, roles = declared_families() if declared is None else declared
+    if roles:
+        from crit_kernels.launches import declared_family
+        found = declared_family(name, launches, roles)
+        if found is not None:
+            return found, "declared"
     lowered = name.lower()
     for family, parts in FAMILIES:
         if any(part in lowered for part in parts):

@@ -9,7 +9,8 @@ The law is device_law's, with every rule applied to every row (a neutral rule le
 sample serves any mix of greedy and sampled rows: candidates rank by (value descending, index ascending), greedy takes
 the first, a sampled row keeps exp((value - best) / temperature) through top_k, top_p and min_p, and Core's draw
 u = uniform(seed, position, stream) (Philox4x32-10, computed on the device bit for bit as sampling.py's) picks the
-first kept token whose cumulative weight exceeds u times the kept weight. A constrained row (an allowed set) is
+first kept token whose cumulative weight exceeds u times the kept weight (or, built with draw "race", sampling.race's
+pick: device_rounds.race_tokens over the kept prefix). A constrained row (an allowed set) is
 device_law's: it is never staged."""
 import torch
 import triton
@@ -49,7 +50,10 @@ def _uniform_kernel(key_ptr, counter_ptr, out_ptr, n):
 class Staged:
     """Static buffers of a step's sampling rules for up to `rows` rows on `device`."""
 
-    def __init__(self, rows, device):
+    def __init__(self, rows, device, draw="inverse"):
+        if draw not in ("inverse", "race"):
+            raise ValueError(f"draws are inverse and race, not {draw!r}")
+        self.race = draw == "race"   # every staged row draws by the race (sampling.race), the sampler's option
         self.rows, self.device, self.count = int(rows), torch.device(device), 0
         self.h_rules = torch.zeros(self.rows, 4, dtype=torch.float64, pin_memory=True)   # temperature, top_k, top_p, min_p
         self.h_ints = torch.zeros(self.rows, 5, dtype=torch.int64, pin_memory=True)      # seed lo, hi, position lo, hi, stream
@@ -115,4 +119,11 @@ class Staged:
         total = cumulative.gather(1, (length - 1).clamp(min=0)[:, None])
         pick = torch.minimum(torch.searchsorted(cumulative, u * total, right=True),
                              (length - 1).clamp(min=0)[:, None])
-        return torch.where(sampled, order.gather(1, pick)[:, 0], greedy)
+        chosen = torch.where(sampled, order.gather(1, pick)[:, 0], greedy)
+        if self.race:   # the race draw (sampling.race) over the kept prefix, from the staged words
+            from .device_rounds import race_tokens
+            ints = self.ints[:rows]
+            raced = race_tokens(order, weights, ints[:, 0] | (ints[:, 1] << 32), ints[:, 2] | (ints[:, 3] << 32),
+                                ints[:, 4])
+            chosen = torch.where(sampled & (raced >= 0), raced, chosen)
+        return chosen

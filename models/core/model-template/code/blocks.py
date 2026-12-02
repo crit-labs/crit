@@ -33,7 +33,11 @@ class Context:
         self.model, self.batch, self.groups, self.slots = model, batch, groups, slots
         self.ids, self.windows, self.shared = ids, windows, {}
         self.residual = None   # the stream a layer's FFN output is added to (a residual that gives it: sandwich)
-        self.positions = batch.positions_t
+        # A draft tree's rows (a tree verify, the MTP head's own tree): each node's rotary position and its parent
+        # column, which attention reads as ancestor masks; else the batch's positions and no tree
+        tree = getattr(batch, "tree_positions_t", None)
+        self.positions = batch.positions_t if tree is None else tree
+        self.parents = getattr(batch, "tree_parents_t", None)
         self.prompt = bool(getattr(batch, "prompt", False)) or (not batch.round and any(p for _, _, p in groups))
 
     def mm(self, x, matrix, out_dtype=None):
@@ -128,14 +132,17 @@ def library():
     model-template, or an engine's own model plugin over compose() whose manifest mounts the techniques it composes
     the same way (README: an engine's own model plugin). The model plugin that extends the core mounts its own
     techniques the same way, from its own folder (own_sources: a family's techniques in its finished model plugin,
-    models/cache/<family>/techniques), beside the core's; a name two techniques give is refused."""
+    models/cache/<family>/techniques), beside the core's; a name two techniques give is refused. The core's own
+    block, transformers (fallback.py: a stateless block through the checkpoint's transformers module), is among
+    them."""
     import importlib
     parent = __package__.rsplit(".", 1)[0]
     mounted = [(parent, key) for key, folder in sources().items()
                if key != __package__.rsplit(".", 1)[1] and (folder / f"{key}.py").is_file()]
     package, own = own_sources()
     mounted += [(package, key) for key, folder in own.items() if (folder / f"{key}.py").is_file()]
-    blocks, residuals, drafters = {}, {}, {}
+    from .fallback import BLOCKS as CORE_BLOCKS   # the core's own: the transformers fallback (fallback.py)
+    blocks, residuals, drafters = dict(CORE_BLOCKS), {}, {}
     for where, key in mounted:
         module = importlib.import_module(f"{where}.{key}.{key}")
         for found, kind in ((blocks, "BLOCKS"), (residuals, "RESIDUALS"), (drafters, "DRAFTERS")):

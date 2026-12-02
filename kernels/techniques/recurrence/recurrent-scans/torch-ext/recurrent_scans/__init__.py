@@ -41,6 +41,9 @@ def gated_delta_prefill(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, log_d
     return out
 
 
+# The pool rows' update rules as the kernels number them (pool_delta's linear flag): crit_plugins.primitives' kernel_id,
+# the one table (tests/test_primitives.py holds them to it); this package imports nothing of crit's.
+RULES = {"delta": 0, "linear": 1}
 CHUNK = 64   # delta-prefill-tc's chunk: the chunk-aligned exact form aligns rows to multiples of it
 
 
@@ -120,7 +123,7 @@ def pool_conv_blocks(channels: int) -> int:
 
 def pool_delta(out, states, stash, control, scratch, q, k, v, log_decay, beta, meta=None, starts=None, slots=None,
                table=None, rows=0, kind=STASH, layer=0, capacity=1, epsilon=1e-6, scale=1.0, normalize_keys=True,
-               normalize_queries=True, pipelined=False):
+               normalize_queries=True, pipelined=False, linear=False):
     """One layer's rows: each row continues its sequence's state (states[layer][sequence], after its pending count)
     over its tokens; out [T][v_heads][dv] FP32. q, k [T][k_heads][dk] and v [T][v_heads][dv] in FP32, BF16 or FP16
     (rows contiguous), log_decay and beta [T][v_heads] FP32. Rows from meta ([rows][5] int32: first token, tokens,
@@ -129,9 +132,10 @@ def pool_delta(out, states, stash, control, scratch, q, k, v, log_decay, beta, m
     or the start or final state, by the meta row's scratch slot or the round slot; a FINAL, CHECKPOINTS or RECOMPUTE row
     without scratch, and a row of no sequence, write zero outputs and touch no state. pipelined: the pool-delta-pipe
     structure (the same bits on another schedule: state tiles staged ahead in shared memory, a block running several
-    slots one after another). Capture-safe."""
+    slots one after another). linear: the decayed linear recurrence (Mamba-2's state-space scan), delta = beta v
+    without the delta rule's correction by k . S; everything else (stash, checkpoints, replay) the same. Capture-safe."""
     ops.pool_delta(out, states, stash, control, scratch, q, k, v, log_decay, beta, meta, starts, slots, table, rows, kind,
-                   layer, capacity, epsilon, scale, normalize_keys, normalize_queries, pipelined)
+                   layer, capacity, epsilon, scale, normalize_keys, normalize_queries, pipelined, linear)
     return out
 
 

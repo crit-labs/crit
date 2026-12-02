@@ -9,7 +9,7 @@ import sys
 import types
 
 from .manifest import (HOST, ID, MANIFEST, REQUIRED_SLOTS, SLOT, PluginError, load_manifest, options_for,
-                       source_plugin)
+                       source_plugin, unsupported)
 from .contracts import Contracts
 from .memory import device_bytes, device_memory, release_cached   # noqa: F401 - the loader reads them from here too
 from .observe import PLUGIN_MODULES, Observed, unobserve
@@ -321,6 +321,9 @@ ADDITIVE_FACTS = ("kv_bytes_per_token",)
 # target matrices in against their stored bytes. A loaded engine is not held to a price (resolution_problems skips
 # them): the plan that sizes the load is (crit_core.engine.plan_problems, against the bytes the load measured).
 PRICES = ("kv_elements_per_token", "kv_ring_bytes", "held_matrix_bytes", "stored_matrix_bytes")
+# What a model plugin's resolve() states of the model's shape for the selection's check (manifest supports): its
+# layer kinds and state kinds. They are no engine facts: resolve() takes them out.
+KINDS = ("layer_kinds", "state_kinds")
 
 
 def resolve(registry, use, order, options, context):
@@ -332,7 +335,7 @@ def resolve(registry, use, order, options, context):
     value}, "by": {key: "plugin" or "plugin + plugin"}}. Core's loader runs it before it creates the plugins and
     holds the loaded engine to it (resolution_problems); crit run checks a plan against it before any load
     (crit_core.engine.resolve_package)."""
-    dry, facts, by = Dry(use, registry), {}, {}
+    dry, facts, by, kinds = Dry(use, registry), {}, {}, {}
     for plugin_id in order:
         function = getattr(load_module(registry[plugin_id]), "resolve", None)
         if not callable(function):
@@ -343,6 +346,11 @@ def resolve(registry, use, order, options, context):
         if not isinstance(found, dict) or not all(isinstance(key, str) for key in found):
             raise PluginError(f"{plugin_id}: resolve() returns a dict of engine facts")
         for key, value in found.items():
+            if key in KINDS:
+                if not isinstance(value, (list, tuple)) or not all(isinstance(kind, str) for kind in value):
+                    raise PluginError(f"{plugin_id}: resolve() states {key} as a list of kinds")
+                kinds[key] = tuple(value)
+                continue
             if key in ADDITIVE_FACTS or key in PRICES:
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                     raise PluginError(f"{plugin_id}: resolve() states {key} as "
@@ -355,6 +363,13 @@ def resolve(registry, use, order, options, context):
                                   f"{facts[key]!r}")
             facts.setdefault(key, value)
             by.setdefault(key, plugin_id)
+    # Where the model plugin states the model's kinds, every selected plugin that declares the kinds it supports is
+    # held to them (manifest unsupported): naming the plugin, the kind and the alternative, before any plugin exists.
+    if kinds:
+        refused = [why for plugin_id in order for why in [unsupported(registry[plugin_id], kinds.get("layer_kinds", ()),
+                                                                       kinds.get("state_kinds", ()))] if why]
+        if refused:
+            raise PluginError("; ".join(refused))
     return {"facts": facts, "by": by}
 
 

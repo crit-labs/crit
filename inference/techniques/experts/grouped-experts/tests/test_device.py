@@ -326,6 +326,30 @@ class DeviceExpertsTests(PluginTestCase):
                         eager = experts.forward(3, x.clone(), ids.clone(), w.clone())
                         self.assertTrue(torch.equal(out, eager))
 
+    def test_an_ungated_relu2_block_matches_the_fp64_reference_on_every_path(self):
+        # relu2 blocks hold the up rows alone (crit_plugins.primitives: gated false); the torch fallback took them
+        # through the gated split before the table's tier test named it
+        torch = self.torch
+        for kernel in self.paths():
+            with self.subTest(kernel=kernel):
+                experts = self.assemble(USE, {"kernel": kernel})["experts"]
+                experts.activate("relu2")
+                g = torch.Generator().manual_seed(5)
+                ups = {e: torch.randn(I, H, generator=g).bfloat16() for e in range(4)}
+                downs = {e: torch.randn(H, I, generator=g).bfloat16() for e in range(4)}
+                for e in range(4):
+                    experts.load(3, e, on(ups[e], self.device()), on(downs[e], self.device()), "bf16")
+                x, ids, w = self.routes(5, 2, 4, 9, holes=False)
+                found = experts.forward(3, x, ids, w).double().cpu()
+                expected = torch.zeros(5, H, dtype=torch.float64)
+                for t in range(5):
+                    for j in range(2):
+                        e = int(ids[t, j])
+                        u = ups[e].double() @ x[t].double().cpu()
+                        h = (torch.relu(u) ** 2).float().bfloat16().double()
+                        expected[t] += float(w[t, j]) * (downs[e].double() @ h)
+                self.assertLess(float((found - expected).abs().max() / expected.abs().max()), 2e-2)
+
     def test_the_kernel_and_the_fallback_agree_within_their_sums(self):
         if self.device() != "cuda":
             self.skipTest("the kernel runs on CUDA")

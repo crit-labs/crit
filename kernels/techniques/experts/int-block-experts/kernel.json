@@ -2,6 +2,7 @@
   "schema": "crit-kernel-v1",
   "id": "int-block-experts",
   "family": "experts",
+  "profile_family": "gemm",
   "title": "Integer block expert projections in crit's declared order: 4-bit weights against per-block quantized activations, decode rows and a prompt GEMM with the CPU rows' bits",
   "package": "int_block_experts",
   "language": "cuda",

@@ -52,6 +52,28 @@ class LayoutTests(PluginTestCase):
                 set_ = shape.precision({**compose.DEFAULTS, "mtp_encode": "fp8", "mtp_kv": "bf16"})
                 self.assertEqual((set_["mtp_encode"], set_["mtp_kv"]), ("fp8", "bf16"))   # an option set is that way
 
+    def test_the_draft_encodings_auto_takes_only_what_the_projections_plugin_makes(self):
+        # A BF16 checkpoint served by a projections plugin that re-encodes nothing (projections-dense) in speed: auto
+        # keeps the drafter's matrices as stored rather than asking a re-encoding the plugin refuses (the load used to
+        # fail). It asks the slot's facts (projections:draft-<encoding>, each projections plugin's own tests hold its
+        # declaration to its load()), never a plugin's or a checkpoint's name.
+        from crit_plugins import kernels
+        shape, compose = template("shape"), template("compose")
+        self.addCleanup(kernels.use_quality_mode, None)
+        both = ("rounds:projections", "projections:draft-nvfp4", "projections:draft-fp8")
+        for mode in ("speed", "preserve", None):
+            kernels.use_quality_mode(mode)
+            for made, want in (((), "bf16"), (("rounds:projections",), "bf16"), (both, "nvfp4"),
+                               (("projections:draft-fp8",), "fp8")):
+                with self.subTest(mode=mode, made=made):
+                    facts = lambda slot, made=made: made if slot == "projections" else ("projections:draft-nvfp4",)
+                    found = shape.precision(compose.DEFAULTS, facts)
+                    self.assertEqual(found["mtp_encode"], want if mode == "speed" else "bf16")
+                    self.assertEqual(found["mtp_kv"], "fp8:row" if mode == "speed" else "bf16")   # its own rule
+                    for asked in ("nvfp4", "bf16"):   # an option set is passed on (a plugin that cannot refuses it)
+                        self.assertEqual(shape.precision({**compose.DEFAULTS, "mtp_encode": asked}, facts)
+                                         ["mtp_encode"], asked)
+
     def test_a_layout_naming_an_unknown_block_or_key_is_refused(self):
         compose = template("compose")
         layout = {"schema": compose.SCHEMA, "mixers": {"full_attention": {"block": "lstm"}}, "colour": 1,
@@ -181,6 +203,99 @@ class CompanionTests(PluginTestCase):
         self.assertEqual(compose.check({**base, "draft": {"block": "block-drafter", "prefix": "mtp."}}), [])
         self.assertEqual(compose.check({**base, "draft": {"block": "block-drafter", "companion": "own_assistant"}}), [])
 
+    def test_a_published_hidden_state_drafter_is_described_by_cores_reader_with_its_format(self):
+        import tempfile
+        from types import SimpleNamespace
+        companion = template("companion")
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            dflash = self.folder(root / "dflash", "qwen3")
+            config = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "num_hidden_layers": 2,
+                      "dflash_config": {"block_size": 4, "mask_token_id": 7, "target_layer_ids": [0, 2]}}
+            (dflash / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            found = companion.published(dflash, [["^x\\.", ""]], target_layers=4)
+            self.assertEqual((found.drafter.format, found.drafter.taps, found.names), ("dflash2", (1, 3), [["^x\\.", ""]]))
+            self.assertIsNone(companion.published(self.folder(root / "assistant")))   # no hidden-state drafter
+            self.assertIsNone(companion.published(root / "missing"))
+            with self.assertRaisesRegex(ValueError, "reach past"):                    # Core's reader's bound
+                companion.published(dflash, target_layers=2)
+        # tap k is the row on entry to layer application k; the last layer's output is no row the core keeps
+        self.assertEqual(companion.entry_taps(SimpleNamespace(taps=(0, 1, 3)), 4), (0, 1, 3))
+        with self.assertRaisesRegex(ValueError, "last layer's output"):
+            companion.entry_taps(SimpleNamespace(taps=(1, 4)), 4)
+
+    def test_a_layouts_companions_name_a_releases_spelling_per_format(self):
+        compose = template("compose")
+        base = {"schema": compose.SCHEMA, "mixers": {"full_attention": {"block": "attention"}}}
+        self.assertEqual(compose.check({**base, "companions": {"dflash": {"names": [["^a\\.", "b."]]}}}), [])
+        self.assertTrue(compose.check({**base, "companions": {"dflash": {"rules": []}}}))
+        self.assertTrue(compose.check({**base, "companions": [["^a\\.", "b."]]}))
+
+    def test_a_layouts_unread_declarations_name_a_pattern_and_a_reason(self):
+        compose = template("compose")
+        base = {"schema": compose.SCHEMA, "mixers": {"full_attention": {"block": "attention"}}}
+        scale = {"names": "^layers\\.\\d+\\.q_proj\\.input_scale$", "beside": "F8_E4M3", "reason": "per-row scaling"}
+        self.assertEqual(compose.check({**base, "unread": [scale]}), [])
+        self.assertEqual(compose.check({**base, "unread": [{"names": "^lm_head\\.input_scale$", "reason": "r"}]}), [])
+        for bad in ({"names": "^a\\."}, {"names": "^a\\.", "reason": ""}, {"names": "(", "reason": "r"},
+                    {**scale, "when": "always"}):
+            self.assertTrue(any("unread" in p for p in compose.check({**base, "unread": [bad]})), bad)
+        self.assertTrue(compose.check({**base, "unread": scale}))   # a list of declarations, not one
+
+
+class DraftCacheTests(PluginTestCase):
+    """A drafter technique's cache (draft_cache.FeatureCache): a prompt's chunks into its session, the session into a
+    round slot, then each round's committed columns from the kept feature rows; every layer reads each position's row
+    back, a ring layer any window of up to its ring as one span."""
+
+    def test_prompt_chunks_seeding_and_catch_up_keep_every_position(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        from types import SimpleNamespace
+        d = template("draft_cache")
+
+        class Cache(d.FeatureCache):
+            def cache_rows(self, taps, positions, prompt=False, tokens=None):   # its feature, then its position
+                k = (taps[:, :1] + 0 * positions[:, None]).to(torch.bfloat16)[:, None, :].expand(-1, 1, 2)
+                v = positions.to(torch.bfloat16)[:, None, None].expand(-1, 1, 2)
+                return [(k, v), (k, v)]
+
+        tokens, r = 64, 9
+        cache = Cache(torch, torch.device("cpu"), 2, 4, 3, 1, 2, [0, r], tokens)
+        session = SimpleNamespace(prompt=list(range(30)))
+        hidden = torch.arange(30, dtype=torch.float32)[:, None].expand(30, 3)
+        for first in range(0, 30, 8):   # the prompt's chunks, its feature rows the positions
+            count = min(8, 30 - first)
+            cache.prompt([(session, first, count, 0)], hidden[first:first + count])
+        cache.seed_session(1, session)
+        self.assertIsNone(session.draft_rows)
+
+        def window_reads_back(frontier):   # a ring holds its last r positions: any window of them, as one span
+            for first in range(frontier - r, frontier):
+                last = torch.tensor([frontier - 1])
+                a, b = d.span(r, torch.tensor([first]), last)
+                self.assertTrue(torch.equal(cache.v[1][1, 0, int(a):int(b) + 1, 0].float(),
+                                            torch.arange(first, frontier, dtype=torch.float32)), (first, frontier))
+                found = d.positions_of(torch, r, torch.tensor([first]), last, 2 * r + 1)[0]
+                inside = found >= 0
+                self.assertEqual(int(inside.sum()), frontier - first)
+                self.assertTrue(torch.equal(cache.v[1][1, 0, inside, 0].float(), found[inside].float()))
+        frontier = 30
+        window_reads_back(frontier)
+        for count in (3, 1, 4, 2):   # rounds: their committed columns' feature rows are their positions
+            cache.features[1, :, 0] = torch.arange(frontier, frontier + 4, dtype=torch.bfloat16)
+            frontier += count
+            view = SimpleNamespace(rows=2, frontier=torch.tensor([0, frontier]), catch_up_count=torch.tensor([0, count]))
+            cache.catch_up(view)
+            window_reads_back(frontier)
+        positions = torch.arange(frontier, dtype=torch.float32)
+        self.assertTrue(torch.equal(cache.v[0][1, 0, :frontier, 0].float(), positions))     # a full layer's
+        self.assertTrue(torch.equal(cache.k[0][1, 0, :frontier, 0].float(), positions))
+        self.assertEqual(d.ring(8, 4, 100), 12)
+        self.assertEqual(d.ring(80, 4, 100), 0)   # a doubled ring past the context keeps every position
+
 
 class SpanTests(PluginTestCase):
     def test_the_calibration_fits_a_steps_seconds_and_a_rows_bytes(self):
@@ -189,6 +304,72 @@ class SpanTests(PluginTestCase):
         costs = rows.fit({(16, 0): 0.001, (64, 0): 0.002, (64, 1000): 0.003}, {16: 16 << 20, 64: 64 << 20})
         self.assertEqual(costs["m"], float(f"{1 << 20:.4g}"))
         self.assertEqual(set(costs), {"c", "a", "b", "m"})
+
+class PromptTierTests(PluginTestCase):
+    def composed(self, pools, device="cuda"):
+        import torch
+        from types import SimpleNamespace
+        model = template("model")
+        spans = SimpleNamespace(prefill_seconds=lambda start, stop: (stop - start) * 1e-3)
+        found = SimpleNamespace(pools=pools, kv_keys=list(pools), tiers_reason=None, spans=spans,
+                                device=torch.device(device))
+        return model, found
+
+    def test_the_options_turn_the_host_and_disk_tiers_on_keyed_by_the_engine_fingerprint(self):
+        import tempfile
+        from types import SimpleNamespace
+        from crit_plugins.prompt_tiers import PromptTiers
+        model, found = self.composed({"kv": SimpleNamespace(sliding=0)})
+        context = SimpleNamespace(fingerprint=lambda: "engine:1")
+        tiers = model.ComposedModel._tiers
+        self.assertIsNone(tiers(found, context, {"prompt_cache_host_share": 0.0, "prompt_cache_disk": ""}))
+        made = tiers(found, context, {"prompt_cache_host_share": 0.25, "prompt_cache_disk": ""})
+        self.assertIsInstance(made, PromptTiers)
+        self.assertEqual((made.fingerprint, made.disk), ("engine:1", None))
+        self.assertEqual(made.prefill(0, 1000), 1.0, "a restore is weighed against the prefill the spans predict")
+        with tempfile.TemporaryDirectory() as root:
+            made = tiers(found, context, {"prompt_cache_host_share": 0.0, "prompt_cache_disk": root,
+                                          "prompt_cache_disk_gib": 2.0})
+            self.assertEqual((type(made.disk).__name__, str(made.disk.root), made.disk.max_bytes),
+                             ("RawStore", root, 2 << 30))
+            made = tiers(found, context, {"prompt_cache_host_share": 0.0, "prompt_cache_disk": root})
+            self.assertGreater(made.disk.max_bytes, 0, "without a budget, half the folder's free space")
+        self.assertIsNone(found.tiers_reason)
+        # Off with the reason: a sliding window's ring, or no fingerprint to key copies by.
+        model, ring = self.composed({"local": SimpleNamespace(sliding=128)})
+        self.assertIsNone(tiers(ring, context, {"prompt_cache_host_share": 0.25, "prompt_cache_disk": ""}))
+        self.assertIn("ring", ring.tiers_reason)
+        model, bare = self.composed({"kv": SimpleNamespace(sliding=0)})
+        self.assertIsNone(tiers(bare, SimpleNamespace(), {"prompt_cache_host_share": 0.25, "prompt_cache_disk": ""}))
+        self.assertIn("fingerprint", bare.tiers_reason)
+
+    def test_the_host_tier_is_on_by_default_at_a_tenth_and_the_disk_tier_off(self):
+        options = json.loads((HERE / "plugin.json").read_text(encoding="utf-8"))["options"]
+        self.assertEqual((options["prompt_cache_host_share"]["default"], options["prompt_cache_disk"]["default"],
+                          options["prompt_cache_disk_gib"]["default"]), (0.1, "", 0.0))
+        from types import SimpleNamespace
+        from crit_plugins.prompt_tiers import PromptTiers
+        model, found = self.composed({"kv": SimpleNamespace(sliding=0)})
+        made = model.ComposedModel._tiers(found, SimpleNamespace(fingerprint=lambda: "engine:1"),
+                                          dict(template("compose").DEFAULTS))
+        self.assertIsInstance(made, PromptTiers, "the default options make a host tier")
+        self.assertIsNone(made.disk)
+
+    def test_off_a_cuda_device_only_a_disk_tier_asked_runs(self):
+        import tempfile
+        from types import SimpleNamespace
+        model, found = self.composed({"kv": SimpleNamespace(sliding=0)}, device="cpu")
+        context = SimpleNamespace(fingerprint=lambda: "engine:1")
+        tiers = model.ComposedModel._tiers
+        self.assertIsNone(tiers(found, context, {"prompt_cache_host_share": 0.1, "prompt_cache_disk": ""}))
+        self.assertIn("CUDA", found.tiers_reason)
+        model, found = self.composed({"kv": SimpleNamespace(sliding=0)}, device="cpu")
+        with tempfile.TemporaryDirectory() as root:
+            made = tiers(found, context, {"prompt_cache_host_share": 0.1, "prompt_cache_disk": root,
+                                          "prompt_cache_disk_gib": 1.0})
+            self.assertEqual((made.host_bytes, type(made.disk).__name__), (0, "RawStore"))
+        self.assertIsNone(found.tiers_reason)
+
 
 class CheckpointTests(PluginTestCase):
     def test_the_index_names_the_shards_wherever_the_checkpoint_keeps_them(self):

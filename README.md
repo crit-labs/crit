@@ -81,8 +81,9 @@ Use github.com/crit-labs/crit to optimize my own inference engine in <engine_ref
 > 0.18.0, and are on [`crit-hub`](https://github.com/crit-labs/crit-hub) as
 > [`crit-labs/mtp5-nvfp4-drafts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp5-nvfp4-drafts),
 > [`crit-labs/mtp3-exact-prompt-rows`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp3-exact-prompt-rows),
-> [`crit-labs/block-drafter-fp4-experts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/block-drafter-fp4-experts) and
-> [`crit-labs/ranked-expert-cache-mtp3`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/ranked-expert-cache-mtp3).
+> [`crit-labs/block-drafter-fp4-experts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/block-drafter-fp4-experts),
+> [`crit-labs/ranked-expert-cache-mtp3`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/ranked-expert-cache-mtp3) and
+> [`crit-labs/cpu-split-keep12`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/cpu-split-keep12).
 
 We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let it cook autonomously.
 
@@ -95,7 +96,8 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | **Every step is evidence** | Each candidate is sealed with its exact source and its Eval result, so the tables below are a record, not a recollection |
 | **Honest about what is left** | Decode runs at 65% of the ceiling Eval measures for it, prefill at 43%; Eval reports each gap next to the score |
 | **Larger than VRAM** | Qwen3.8-Flash-Next's 117 GB checkpoint on the 32 GB GPU: 108.3 tok/s sampled decode at 200,000 tokens, its 65 GB of routed experts in host memory behind a device cache, from crit's library as released |
-| **Next** | Gemma 4 31B (dense) and Nemotron 3.5 Super 120B, a mixture-of-experts model larger than VRAM |
+| **A holdout** | Nemotron 3.5 Super VL 120B, an architecture crit had never seen (Mamba-2, relu² latent experts): the agent wrote its model plugin and kernel support into crit's library and reached 43.0 tok/s sampled decode at 200,000 tokens, certified |
+| **Next** | Gemma 4 31B (dense) |
 
 > [!CAUTION]
 > These engines were built with a limited candidate budget and a limited time budget. They show what crit reaches on
@@ -515,6 +517,108 @@ settings (temperature 1.0, top_p 0.95, top_k 20), the geometric mean over Eval's
 - **Quality:** the worst path (a 32,768-token text's prompt rows) uses 62% of the drift budget; drafted greedy replies match plain greedy decoding token for token
 - **Concurrency:** 62 tok/s with one client, 77 tok/s with two, 83 tok/s with four: every client's rows add expert misses over the same link
 - **What is left:** a model pass takes 25.7 ms against a 5.1 ms floor priced from host memory at a 91% cache hit rate; a freshly opened engine needs its first requests to settle (decode rises 18% to 103%); Eval projects +48% decode from a drafter whose later drafts hold their acceptance
+
+</details>
+
+---
+
+<details>
+<summary><strong>📋 [Nemotron architecture] Hybrid Mamba MoE larger than VRAM, a holdout</strong></summary>
+
+<br />
+
+**Goal:** Build an engine for an architecture crit had never seen, a holdout, from crit and crit-eval alone.
+**Limit:** A fixed candidate budget of five, crit's own defaults for every term but the quality mode.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="16%">
+      <strong>
+
+12h 48m</strong>
+
+Development time
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+43.0 tok/s</strong>
+
+Sampled decode
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+2,109 tok/s</strong>
+
+Prefill
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+1.99 s</strong>
+
+TTFT
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
++1.5%</strong>
+
+Perplexity vs reference
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+0.07</strong>
+
+Mean KL divergence
+    </td>
+  </tr>
+</table>
+</div>
+
+<br />
+
+`cpu-split-keep12`
+runs Nemotron 3.5 Super VL 120B-A12B on one 32 GB RTX 5090 with 200,000 tokens of context, in the `speed` quality
+mode, from NVIDIA's NVFP4 checkpoint (the text path). Its 88 layers are each a single block: 40 Mamba-2 layers, 40
+latent mixture-of-experts layers with 512 ungated relu² experts of which 22 a token, and 8 attention layers without
+positions, plus an MTP layer.
+
+crit had none of it. The agent wrote the model plugin `nemotron-h-model` and put what any model can use into crit's
+library, each piece with its tests: a linear rule in the recurrent-scans kernel and its pool rows, which runs
+Mamba-2's state-space scan; ungated relu² experts in the grouped-experts kernels, expert-offload and the CPU tier; and
+hybrids whose layers are a single block in `model-template`. Its model plugin is checked against transformers on tiny
+Nemotron-H checkpoints in two spellings. The 61 GB of routed experts live in host memory behind an elastic device
+cache, and a decode miss is computed on the CPU or copied over the PCIe link, the two splitting the misses.
+
+The ablations decided the rest. The checkpoint's MTP drafter made decode 8% slower here, since every verify column
+pays its own expert misses, so the engine decodes plain. Splitting misses between the CPU and the link paid 11.5%.
+Keeping 12 of each token's 22 routes paid 51% at 32% of the drift budget; 8 routes decode faster still and fit the
+budget, but fail crit smoke's decode-against-prefill check, so 12 is the floor. 1,024-token prompt spans paid 16%
+prefill; 2,048-token spans paid more but failed the step-memory check.
+
+| Candidate | What changed | Sampled decode | Prefill | TTFT | Eval |
+| --- | --- | ---: | ---: | ---: | --- |
+| 1 | The new model plugin and library pieces, experts in host memory behind the device cache, MTP drafts | | | | serve check |
+| 2 | The plugin round: the CPU tier for relu² misses, fused norms, elastic states | 26.0 | 1,774 | 2,577 | small |
+| 3 | Plain decode, misses split between the CPU and the link | 29.4 | 1,770 | 2,520 | medium |
+| 4 | 12 of 22 routes | 44.5 | 1,816 | 2,053 | medium |
+| 5 | 1,024-token prompt spans | 43.0 | 2,109 | 1,990 | certified, all gates pass |
+
+The run took 12h 48m from its first command to the selected engine, thirteen sealed candidates for the five rungs
+(rebuilds after fixes), $69 at API list prices. Its result qualifies for the closed track: the mode's protocol
+budget, one engine load and no drafter beyond the checkpoint's own.
+
+Measured with `crit-eval` (`crit-eval-v0.9.0`) at 200,000 tokens of context. Decode is sampled at the model's own
+settings (temperature 1.0, top_p 0.95), the geometric mean over Eval's speed cases; Eval decodes each engine's own output.
+
+- **Long context:** 41 tok/s decode at 32K and 29 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first token in 81 s; held-out prompts in other languages and code decode at 44 tok/s
+- **Quality:** the worst path (a 32,768-token text's prompt rows) uses 32% of the drift budget
+- **Concurrency:** 35 tok/s with one client, 37 tok/s with two, 35 tok/s with four: the CPU tier bounds every client's misses
+- **What is left:** a model pass takes 22.2 ms against a 12.1 ms floor priced from host memory at an 81% cache hit rate, the misses' CPU and link time; prompts sweep their layers' experts over the PCIe 4.0 link, which the compute ceiling does not price
 
 </details>
 

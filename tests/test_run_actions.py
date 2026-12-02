@@ -186,6 +186,20 @@ class FromEvalTests(RunFixture, unittest.TestCase):
         checks = {c["gate"]: c["status"] for c in from_eval(self.store, self.run_id, candidate)}
         self.assertEqual(checks, {"arithmetic": "failed", "functional": "unverified", "resources": "failed"})
 
+    def test_host_quiet_is_judged_with_resources_where_the_result_has_it(self):
+        # crit-eval-v0.9.1's host_quiet gate: a result of an earlier protocol has none and stays verified
+        busy = gates() + [{"name": "host_quiet", "state": "fail", "detail": "speed a 5.8 CPU cores (limit 1)"}]
+        for gate_list, state in ((busy, "failed"), (gates(), "passed")):
+            with self.subTest(state=state):
+                # Each in a run of its own: every candidate's first plan starts a run without a candidate on the ladder.
+                self.run_id = self.store.create(self.data)["run"]["run_id"]
+                self.directory = self.store.directory(self.run_id)
+                candidate, _ = self.evaluated(gate_list)
+                checks = {c["gate"]: c for c in from_eval(self.store, self.run_id, candidate)}
+                self.assertEqual(checks["resources"]["status"], state)
+                if state == "failed":
+                    self.assertIn("speed a 5.8 CPU cores", checks["resources"]["rationale"])
+
     def test_a_result_under_other_quality_terms_is_refused(self):
         candidate, _ = self.evaluated(gates(), requirements={"quality_budget": {"ppl_ratio_max": 1.5}, "exactness": "reported"})
         with self.assertRaisesRegex(ValueError, "ran under quality terms .* evaluate the candidate again"):
@@ -300,6 +314,50 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
         self.assertIn('"mxfp8": "bf16"', found["detail"])
         self.assertEqual(run("stored", None)["state"], "passed")   # no quantized format's prompt GEMMs
         self.assertIsNone(run(None, {"mxfp8": "bf16"}))            # no plan declared any: nothing to hold it to
+
+    def test_the_tool_call_check_warns_when_every_call_of_a_reply_is_the_same(self):
+        from crit.run import checks
+
+        def run(calls):
+            lines, asked = [], []
+
+            class Client:
+                def __init__(self, port, timeout, defaults=None):
+                    pass
+
+                def chat(self, body):
+                    asked.append(body)
+                    if body.get("tools") and body["messages"][-1]["role"] == "user":
+                        return {"choices": [{"message": {"content": None, "tool_calls": calls},
+                                             "finish_reason": "tool_calls"}], "usage": {"completion_tokens": 9}}
+                    return {"choices": [{"message": {"content": "18 degrees"}, "finish_reason": "stop"}],
+                            "usage": {"completion_tokens": 3}}
+
+                def stream(self, body, cancel_after_first=False):
+                    return "18 degrees", "stop"
+
+                def models(self):
+                    return [{"id": "m"}]
+            with patch.object(checks, "Client", Client):
+                items = checks.serve_checks(0, [checks.TOOLS_CAPABILITY], {}, 60, lines.append)
+            follow = [b for b in asked if b.get("tools") and b["messages"][-1]["role"] == "tool"]
+            return {i["name"]: i for i in items}["tool_call"], lines, follow
+
+        def call(i, city="Lisbon"):
+            return {"id": f"c{i}", "type": "function",
+                    "function": {"name": "get_weather", "arguments": json.dumps({"city": city})}}
+        # Ten identical calls still pass, every call answered, with a warning in the detail and the log.
+        item, lines, follow = run([call(i) for i in range(10)])
+        self.assertEqual(item["state"], "passed")
+        self.assertIn("10 identical calls", item["detail"])
+        self.assertTrue(any(line.startswith("serve check tool_call: warning:") for line in lines), lines)
+        self.assertEqual(sum(m["role"] == "tool" for m in follow[0]["messages"]), 10)
+        # Two identical calls, or several different ones, pass without a warning.
+        for calls in ([call(0), call(1)], [call(0), call(1, "Porto"), call(2)]):
+            item, lines, _ = run(calls)
+            self.assertEqual(item["state"], "passed")
+            self.assertNotIn("warning", item["detail"])
+            self.assertFalse(any("warning" in line for line in lines))
 
     def test_the_full_context_pass_judges_the_slowest_prompt_step_and_the_least_free_memory(self):
         from crit.run import checks
@@ -499,8 +557,11 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
         candidate = self.served()
         calls = []
 
-        def smoke(served_, port, log, reference=None, full=True, lower=True):
+        modes = []
+
+        def smoke(served_, port, log, reference=None, full=True, lower=True, mode=None):
             calls.append(("run" if full else "") + ("lower" if lower else ""))
+            modes.append(mode)   # the run's quality mode, in which smoke judges a decode gap
             return ([{"name": "smoke_causal", "state": "passed", "detail": "13 prefixes"}] if full else []) + (
                 [{"name": "smoke_causal@49152", "state": "failed", "detail": "prefix of 17 tokens"}] if lower else [])
 
@@ -516,6 +577,7 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
             result = served.serve(self.store, self.run_id, candidate, port=0, check=True, data=self.directory)
         (check,) = result["checks"]
         self.assertEqual(calls, ["run", "full context", "precheck", "lower"])
+        self.assertEqual(modes, ["speed", "speed"])   # the run's request names no mode: speed
         self.assertEqual(check["status"], "failed")
         self.assertIn("smoke_causal@49152 failed", check["rationale"])
         calls.clear()
@@ -529,21 +591,21 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
         fake = SimpleNamespace(kv_tokens=262144, opened_at=65536, timeout=60,
                                open=lambda tokens=None: opened.append(tokens) or (None, None, 9))
         ran = []
-        with patch("crit_smoke.run", lambda client, log=None, reference=None: ran.append(reference) or
+        with patch("crit_smoke.run", lambda client, log=None, reference=None, quality_mode=None: ran.append(reference) or
                    [{"name": "causal", "state": "passed", "detail": ""}]):
             items = served._smoke(fake, 9, lambda line: None, {"texts": "recon's"})
         self.assertEqual([item["name"] for item in items], ["smoke_causal@65536", "smoke_causal"])
         self.assertEqual(ran, [{"texts": "recon's"}] * 2)   # recon's smoke reference judges both passes
         self.assertEqual(opened, [262144])                 # once, to the run's context; not back to the lower one
         fake.opened_at, opened[:] = 262144, []
-        with patch("crit_smoke.run", lambda client, log=None, reference=None: [{"name": "causal", "state": "passed",
+        with patch("crit_smoke.run", lambda client, log=None, reference=None, quality_mode=None: [{"name": "causal", "state": "passed",
                                                                                "detail": ""}]):
             items = served._smoke(fake, 9, lambda line: None)
         self.assertEqual([item["name"] for item in items], ["smoke_causal", "smoke_causal@65536"])
         self.assertEqual(opened, [65536])
         # serve --check's two passes: the run's context where the engine is, then the lower one, opened once
         fake.opened_at, opened[:] = 262144, []
-        with patch("crit_smoke.run", lambda client, log=None, reference=None: [{"name": "causal", "state": "passed",
+        with patch("crit_smoke.run", lambda client, log=None, reference=None, quality_mode=None: [{"name": "causal", "state": "passed",
                                                                                "detail": ""}]):
             first = served._smoke(fake, 9, lambda line: None, lower=False)
             self.assertEqual(opened, [])

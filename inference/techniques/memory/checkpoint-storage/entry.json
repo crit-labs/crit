@@ -84,6 +84,10 @@
       "purpose": "Bounded caller-paced live prefetch, deadline/cost choices, generation-checked ready leases and retained cancellation"
     },
     {
+      "path": "inference/techniques/memory/checkpoint-storage/code/raw_files.py",
+      "purpose": "Raw extent files (a CRC-checked JSON header and 4 KiB-aligned raw bytes) written and read with direct I/O where the OS has it, atomically published, in a budgeted folder that drops the least recently used first"
+    },
+    {
       "path": "inference/techniques/memory/checkpoint-storage/code/prefetch_example.py",
       "purpose": "Runnable tier copy through wait, complete publication and owned prefix reuse"
     }
@@ -106,6 +110,7 @@
   "symbols": [
     "CheckpointStore",
     "Checkpoint",
+    "RawStore",
     "ComponentSpec",
     "BundleSpec",
     "BundleStore",

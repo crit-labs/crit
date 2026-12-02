@@ -2,10 +2,10 @@
   "schema": "crit-kernel-v1",
   "id": "paged-kv-attention",
   "family": "attention",
-  "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, and a CUDA flash tile (queries in shared memory, 16 rows a warp) for both",
+  "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8, NVFP4), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, and a CUDA flash tile (queries in shared memory, 16 rows a warp) for both",
   "package": "paged_kv_attention",
   "language": "triton",
-  "launches": ["_flash_kernel", "_flash_merge_kernel", "_merge_kernel", "_prefill_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_merge", "cw_merge2", "cw_window"],
+  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_merge_kernel", "_prefill_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_merge", "cw_merge2", "cw_window"],
   "capabilities": [
     "8.0",
     "8.6",
@@ -38,7 +38,9 @@
         0,
         1,
         2,
-        3
+        3,
+        4,
+        5
       ],
       "D": [
         64,
@@ -81,6 +83,26 @@
       "SMEM": "shared_memory_per_block_optin"
     },
     "check": [
+      {
+        "T": 0,
+        "KIND": 4,
+        "D": 128,
+        "DV": 128,
+        "W": 0,
+        "S": 0,
+        "VS": 0,
+        "B": 0
+      },
+      {
+        "T": 1,
+        "KIND": 4,
+        "D": 256,
+        "DV": 256,
+        "W": 0,
+        "S": 0,
+        "VS": 0,
+        "B": 0
+      },
       {
         "T": 0,
         "KIND": 0,

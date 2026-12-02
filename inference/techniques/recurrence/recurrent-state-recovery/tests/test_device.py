@@ -149,6 +149,31 @@ class DeviceTests(PluginTestCase):
             torch.testing.assert_close(found[name][1].double(), S, **PROMPT)
         torch.testing.assert_close(found["mine"][0], found["base"][0], **PROMPT)
 
+    def test_a_state_copied_through_its_tier_views_continues_with_the_same_bits(self):
+        # The prompt cache's tiers copy a kept place's tier_views() out (a flush first applies the deferred commit)
+        # and into an opened sequence of another pool of the same storage format.
+        torch = self.torch
+        plugin = self.assemble()["recurrence"]
+        pool = self.pool(plugin, widest=2)
+        for t in range(3):
+            self.step(plugin, pool, t, 1)
+        self.step(plugin, pool, 3, 5)                       # a prompt chunk, then a deferred decode token
+        self.step(plugin, pool, 8, 1)
+        saved = [view.cpu().clone() for view in pool.tier_views("a")]
+        other = self.pool(plugin, widest=2)
+        self.assertEqual(other.export_identity(), pool.export_identity())
+        other.close("a")
+        other.open("a")
+        views = other.tier_views("a")
+        self.assertEqual([tuple(v.shape) for v in views], [tuple(v.shape) for v in saved])
+        for view, found in zip(views, saved):
+            view.copy_(found.to(view.device))
+        self.assertTrue(torch.equal(other.state(0, "a"), pool.state(0, "a")))
+        self.assertTrue(torch.equal(other.window(0, "a"), pool.window(0, "a")))
+        for t in range(9, 12):
+            mine, theirs = self.step(plugin, pool, t, 1), self.step(plugin, other, t, 1)
+            self.assertTrue(torch.equal(mine[0], theirs[0]) and torch.equal(mine[1], theirs[1]))
+
     def test_every_strategy_keeps_the_accepted_prefix_with_the_same_bits(self):
         torch = self.torch
         width = 3

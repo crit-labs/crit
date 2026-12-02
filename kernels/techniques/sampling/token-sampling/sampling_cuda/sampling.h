@@ -76,6 +76,8 @@ struct Request {
     std::uint32_t suppress_count = 0;
     std::int32_t* counts = nullptr;           // [vocab] committed output counts n(t); null counts nothing
     const std::uint8_t* prompt_seen = nullptr; // [vocab] nonzero for prompt tokens the repetition penalty counts
+    std::uint32_t draw = 0;                   // 0: Core's inverse-CDF walk; 1: the exponential race (race_uniform),
+                                              // every draw of the row whatever its purpose
 };
 
 // Logit rows of one or more requests, `columns` per request: row (r, c) starts at

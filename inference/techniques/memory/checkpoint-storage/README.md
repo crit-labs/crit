@@ -73,6 +73,20 @@ last lease closes. `TierMove` copies through `BoundedTransfer` and
 `publish(evict_source=True)` installs the destination only if both generations
 are unchanged; a stale generation means discard and replan.
 
+**Raw extents.** `RawStore(root, max_bytes)` keeps state that is already laid out
+as bytes (pinned host buffers) in files of one small header and one raw extent:
+an 8-byte magic, the header's length and CRC-32, the data's length, a JSON
+header, then the data at the next 4 KiB boundary, padded to 4 KiB. `put(name,
+header, buffer, nbytes)` writes it to a temporary file, fsyncs it and replaces
+the target; `read(name, buffer)` reads the data straight into the caller's buffer.
+Both use direct I/O (O_DIRECT) where the OS and the file system take it and the
+buffer is aligned, buffered I/O otherwise: on a fast NVMe disk large direct reads
+run several times faster than buffered ones from a cold page cache. The data has
+no checksum (the header's CRC names it, the atomic replace covers a cut write);
+the budget drops the least recently used files first, and `put` returns their
+names so the caller's index forgets them. Core's prompt cache keeps its disk tier
+here.
+
 **Source selection.** `choose_prefix` gates each `PrefixSource` on exact prefix,
 fingerprint, codec, complete component set and readiness, then compares restore
 cost (`bytes/bandwidth + batches*latency` per declared edge, no assumed overlap)
@@ -93,6 +107,7 @@ tail, geometric history ladder) that avoid indivisible regions such as image spa
 | [tiers.py](code/tiers.py) | `MemoryTier`, `TierLease`, `TierMove` with real host copies |
 | [planning.py](code/planning.py) | `choose_prefix`, `plan_captures` |
 | [prefetch.py](code/prefetch.py) | `PrefetchController`, `tier_prefetch`, `tier_prefix` |
+| [raw_files.py](code/raw_files.py) | `RawStore`: raw extents behind a small header, direct I/O, a least-recently-used budget |
 
 No code interprets KV or recurrent state, copies on a device, evicts
 automatically or coordinates writers. Planning results are not leases.

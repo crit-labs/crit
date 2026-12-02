@@ -219,7 +219,8 @@ Each round:
    against the slot's base or the technique's reference; a lever inside one plugin is its new version or option;
    two techniques that only pay fused become one plugin filling both slots, tested against the separate pair. Start
    a slot's lever from its Inference technique (`crit plugins add`), then replace its host Python with device code
-   and keep its tests passing. A lever still in development when the rest is ready is deferred, not waited for.
+   and keep its tests passing. The library's own speed options, each with its default, are listed in
+   [speed levers](docs/BUILDING_ENGINES.md#speed-levers). A lever still in development when the rest is ready is deferred, not waited for.
 3. **Check and ablate.** `serve --check --data EVAL_DATA`, then `ablate --candidate ID --data EVAL_DATA`, which
    serves the candidate with each plugin switched off and alone on Eval's speed cases and held-out prompts: fix or
    drop what slows or breaks the engine, drop what is neutral, and measure every option a plugin is given (a

@@ -24,12 +24,14 @@ class StagedSamplerTests(PluginTestCase):
         self.logits = self.torch.tensor(rows, dtype=self.torch.float32, device="cuda")
 
     def test_a_staged_step_draws_what_sample_draws(self):
-        staged = self.sampler.staged(8, "cuda")
-        for position in range(40):
-            params = [dict(rule, position=position + 1000 * r) for r, rule in enumerate(RULES)]
-            staged.set(params)
-            self.assertEqual(staged.sample(self.logits).tolist(), self.sampler.sample(self.logits, params).tolist(),
-                             position)
+        for draw in ("inverse", "race"):
+            sampler = self.assemble(options={"draw": draw})["sampler"]
+            staged = sampler.staged(8, "cuda")
+            for position in range(40):
+                params = [dict(rule, position=position + 1000 * r) for r, rule in enumerate(RULES)]
+                staged.set(params)
+                self.assertEqual(staged.sample(self.logits).tolist(), sampler.sample(self.logits, params).tolist(),
+                                 (draw, position))
 
     def test_a_captured_step_replays_with_the_rules_set_before_it(self):
         torch = self.torch

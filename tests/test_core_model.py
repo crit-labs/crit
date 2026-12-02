@@ -329,7 +329,9 @@ class ConfigRuleParityTests(unittest.TestCase):
         self.assertEqual(parsed.layer_types, tuple(types))
         self.assertEqual(parsed.num_hidden_layers, 4)   # derived from layers_block_type, as NemotronHConfig does
         self.assertEqual(parsed.num_attention_heads, 32)
-        self.assertEqual(mc.layer_kinds(section), (mc.OTHER, mc.OTHER, mc.OTHER, mc.FULL_ATTENTION))
+        # Mamba-2's state-space scan is a decayed linear recurrence: linear attention; "moe" names no mixer
+        self.assertEqual(mc.layer_kinds(section), (mc.LINEAR_ATTENTION, mc.OTHER, mc.LINEAR_ATTENTION,
+                                                   mc.FULL_ATTENTION))
         # An explicit text_config (even null) wins over llm_config.
         self.assertEqual(mc.text_section({"llm_config": text, "text_config": None}).get("layers_block_type"), None)
 
@@ -481,6 +483,10 @@ class ModelConfigTests(unittest.TestCase):
         self.assertEqual(model.kv_elements_per_token(), 2 * 512)
         self.assertEqual(model.fixed_state_bytes(1), 5 * 2 * 8 * 256 * 1024)
         self.assertEqual(model.moe.experts_per_token, 8)
+        # Other spellings of the experts a token routes to and of an expert's width (config_keys.json)
+        moe = mc.parse_model_config({"num_hidden_layers": 2, "hidden_size": 8, "num_experts": 4, "moe_top_k": 2,
+                                     "expert_intermediate_size": 16}).moe
+        self.assertEqual((moe.experts_per_token, moe.moe_intermediate_size), (2, 16))
         # Without the flag, full layers cache K and V apart; without their own keys, they take the others'.
         self.assertEqual(mc.kv_elements_per_token({**config, "attention_k_eq_v": False}), 2 * 2 * 512)
         plain = {k: v for k, v in config.items() if k not in ("num_global_key_value_heads", "global_head_dim",
@@ -558,7 +564,7 @@ class ModelConfigTests(unittest.TestCase):
     def test_layer_kinds_cover_types_intervals_and_defaults(self):
         self.assertEqual(mc.layer_kinds({"num_hidden_layers": 4, "layer_types": [
             "attention", "mamba", "chunked_attention", "linear_attention"]}),
-            (mc.FULL_ATTENTION, mc.OTHER, mc.OTHER, mc.LINEAR_ATTENTION))
+            (mc.FULL_ATTENTION, mc.LINEAR_ATTENTION, mc.OTHER, mc.LINEAR_ATTENTION))   # mamba: a linear recurrence
         self.assertEqual(mc.layer_kinds({"num_hidden_layers": 6, "full_attention_interval": 3}),
                          (mc.LINEAR_ATTENTION, mc.LINEAR_ATTENTION, mc.FULL_ATTENTION) * 2)
         self.assertEqual(mc.layer_kinds({"num_hidden_layers": 2}), (mc.FULL_ATTENTION,) * 2)
@@ -2210,15 +2216,6 @@ class StoredSchemeTests(unittest.TestCase):
         self.assertEqual(stored(awq, "m", {"quant_method": "awq"})[0], "awq")
         with self.assertRaisesRegex(ValueError, "stored as awq"):
             matrix_parts(awq, "m", {"quant_method": "awq"})
-
-    def test_layer_prefix(self):
-        from crit_core.model import layer_prefix
-        self.assertEqual(layer_prefix(["mtp.layers.0.mlp.weight", "model.language_model.layers.0.input_layernorm.weight"]),
-                         "model.language_model.")
-        self.assertEqual(layer_prefix(["model.layers.0.hc.weight", "model.layers.1.hc.weight",
-                                       "mtp.layers.0.x.weight"]), "model.")
-        with self.assertRaisesRegex(ValueError, "cannot find the decoder layers"):
-            layer_prefix(["lm_head.weight"])
 
 
 if __name__ == "__main__":

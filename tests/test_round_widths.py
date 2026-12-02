@@ -112,9 +112,106 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(rounds.width_facts(), {"draft_widths": list(WIDTHS), "width_policy": "step"})
 
 
+def loaded(rows, policy, frontier=10):
+    """A driver whose first `rows` rows decode (allowance left) at `frontier`, as the load policy reads them."""
+    rounds = driver(rows, policy)
+    rounds.allowance[:rows] = 100
+    rounds.frontier[:rows] = frontier
+    rounds.start["frontier"][:rows] = frontier
+    return rounds
+
+
+@unittest.skipIf(torch is None, "torch is not installed")
+class LoadPolicyTests(unittest.TestCase):
+    def test_each_row_is_judged_by_its_own_acceptance(self):
+        # Two rows, one whose drafts always land and one whose drafts never do: each gets its own width, and the
+        # round's width is the one that pays for both (the landing row's tokens beat the failing row's columns).
+        from crit_plugins.rounds import LoadWidth, RateWidth
+        policy = LoadWidth(decay=0.9, column_cost=0.02)
+        rounds = loaded(2, policy)
+        for _ in range(40):
+            table = judge(rounds, 6, [6, 0])
+        self.assertEqual(policy.row_widths(), [6, 1])
+        rates = policy.row_rates()
+        self.assertGreater(float(rates[0, -1]), 0.9)
+        self.assertLess(float(rates[1, 0]), 0.2)
+        self.assertEqual(table[1], 6, "one row's six tokens a round outweigh the other's wasted columns")
+        # The pooled policy sees half its drafts land and settles lower for one row than the landing row asks.
+        pooled = RateWidth(decay=0.9, column_cost=0.02)
+        other = loaded(2, pooled)
+        for _ in range(40):
+            judge(other, 6, [6, 0])
+        self.assertEqual(policy.row_widths()[0], 6)
+        self.assertLess(float(pooled.rates()[-1]), float(rates[0, -1]))
+
+    def test_a_new_request_in_a_slot_starts_from_the_pooled_rate_and_moves_follow_the_row(self):
+        from crit_plugins.rounds import LoadWidth
+        policy = LoadWidth(decay=0.9, column_cost=0.02)
+        rounds = loaded(2, policy)
+        for _ in range(40):
+            judge(rounds, 6, [6, 0])
+        failing = policy.row_rates()[1].clone()
+        rounds.move(1, 0)
+        self.assertTrue(torch.equal(policy.row_rates()[0], failing))
+        self.assertTrue(torch.equal(policy.row_reached[1], torch.zeros_like(policy.row_reached[1])))
+        rounds.start_row(0, 10, 3, 50)
+        fresh = policy.row_rates()[0]
+        self.assertTrue(torch.allclose(fresh, policy.rates()[:1].expand_as(fresh)), "the pooled first-draft rate")
+
+    def test_round_times_learned_online_narrow_the_rounds_of_a_deep_context_only(self):
+        # Rounds at a deep context take three times their table cost past width 2: the policy learns it in that
+        # context bucket and narrows there, while a short context keeps the width its acceptance earns.
+        from crit_plugins.rounds import LoadWidth, context_bucket
+        policy = LoadWidth(decay=0.9, column_cost=0.02, cost_decay=0.8)
+        deep = 1 << 17
+        rounds = loaded(1, policy, frontier=deep)
+        for _ in range(30):
+            judge(rounds, 6, [4])
+        start = list(rounds.width_table.tolist())
+        self.assertIn(start[0], (4, 6))
+        for width in WIDTHS:
+            rounds.round_ms = torch.tensor([3.0 if width > 2 else 1.0], dtype=torch.float64, device=DEVICE) \
+                * policy.costs[0, WIDTHS.index(width)]
+            for _ in range(6):
+                judge(rounds, width, [min(4, width)])
+        self.assertEqual(rounds.width_table.tolist(), [2])
+        corrections = policy.corrections()
+        here, short = int(context_bucket(torch.tensor([deep]))), int(context_bucket(torch.tensor([10])))
+        self.assertGreater(float(corrections[here, 0, -1]), 2.0)
+        # A bucket never timed inherits one overall factor, the same at every width: its choice is its acceptance's.
+        self.assertTrue(torch.allclose(corrections[short, 0], corrections[short, 0, :1].expand(len(WIDTHS))))
+        rounds.round_ms = None
+        rounds.frontier[:1] = 10
+        rounds.start["frontier"][:1] = 10
+        self.assertEqual(judge(rounds, 6, [4]), start)
+
+    def test_corrections_are_one_until_rounds_are_timed_and_shrink_toward_their_neighbours(self):
+        from crit_plugins.rounds import LoadWidth
+        policy = LoadWidth()
+        rounds = loaded(2, policy)
+        self.assertTrue(torch.equal(policy.corrections(), torch.ones_like(policy.corrections())))
+        policy.correct(2, 6, 5, float(policy.costs[1, -1]) * 2.0)
+        factors = policy.corrections()
+        self.assertGreater(float(factors[5, 1, -1]), float(factors[5, 1, 0]))
+        self.assertGreater(float(factors[5, 1, 0]), float(factors[5, 0, 0]))
+        self.assertGreater(float(factors[5, 0, 0]), float(factors[9, 0, 0]))
+        self.assertGreater(float(factors[9, 0, 0]), 1.0)
+        policy.correct(2, 5, 5, 99.0)   # a width the driver never captured: nothing learned
+        self.assertTrue(torch.equal(policy.corrections(), factors))
+        self.assertEqual(rounds.width_facts()["width_policy"], "load")
+
+    def test_without_a_device_clock_no_round_is_timed(self):
+        from crit_plugins.rounds import LoadWidth, RoundClock
+        rounds = driver(1, LoadWidth())
+        if not RoundClock.available(DEVICE):
+            self.assertIsNone(rounds.round_ms)
+        self.assertFalse(RoundClock.available("cpu"))
+
+
 def policies():
-    from crit_plugins.rounds import FixedWidth, RateWidth, StepWidth
-    return {"fixed": FixedWidth(3), "step": StepWidth(start=2), "rate": RateWidth(column_cost=0.02)}
+    from crit_plugins.rounds import FixedWidth, LoadWidth, RateWidth, StepWidth
+    return {"fixed": FixedWidth(3), "step": StepWidth(start=2), "rate": RateWidth(column_cost=0.02),
+            "load": LoadWidth(column_cost=0.02)}
 
 
 @unittest.skipIf(torch is None, "torch is not installed")

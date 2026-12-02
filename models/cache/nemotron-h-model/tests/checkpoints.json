@@ -1,0 +1,15 @@
+{
+  "schema": "crit-model-checkpoints-v1",
+  "layouts": {
+    "safetensors (transformers names)": [
+      "models/cache/nemotron-h-model/tests/test_device.py::NemotronHTests",
+      "models/cache/nemotron-h-model/tests/test_device.py::NemotronHOffloadTests",
+      "models/cache/nemotron-h-model/tests/test_device.py::NemotronHHostTierTests",
+      "models/cache/nemotron-h-model/tests/test_device.py::NemotronHCpuTierTests",
+      "models/cache/nemotron-h-model/tests/test_device.py::NemotronHDraftTests"
+    ],
+    "safetensors (a release's own tensor names, which names rules map back)": [
+      "models/cache/nemotron-h-model/tests/test_device.py::RespelledNemotronHTests"
+    ]
+  }
+}

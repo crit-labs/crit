@@ -47,7 +47,9 @@ class RandomGeometryTests(unittest.TestCase):
             for family in geometry.FAMILIES:
                 config = geometry.sample(seed, family)
                 with self.subTest(geometry.geometry(config)), tempfile.TemporaryDirectory() as temp:
-                    folder = geometry.write(config, Path(temp) / "model", seed=seed)
+                    # Two levels inside its own folder: model-template looks for a companion drafter beside the
+                    # checkpoint and one level up, which is the shared temporary folder where other tests write theirs
+                    folder = geometry.write(config, Path(temp) / "geometry" / "model", seed=seed)
                     if folder is None:
                         self.skipTest(f"this transformers lacks {config['model_type']}")
                     self.assertIsNotNone(spec.library_spec(folder))   # the library-default engine resolves

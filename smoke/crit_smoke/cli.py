@@ -3,6 +3,8 @@ import argparse
 import json
 from pathlib import Path
 
+from crit_plugins.exactness import QUALITY_MODES
+
 from .client import Client
 from .reference import load
 from .suite import TESTS, run
@@ -23,6 +25,10 @@ def main(argv=None):
                         help="Tolerances for an engine that keeps one arithmetic on every path (preserve); the "
                              "default fits engines in quality mode speed. An engine that states the exactness it "
                              "asks of its rows is judged strictly where that level promises bits, either way")
+    parser.add_argument("--quality-mode", choices=QUALITY_MODES,
+                        help="The engine's quality mode. In speed a decode gap over the limit that the rounding "
+                             "diagnosis shows is the decode arithmetic's passes, priced by crit Eval's drift budget; "
+                             "unset, every decode limit holds (crit run passes the run's mode)")
     parser.add_argument("--long", type=int, default=4096,
                         help="Longest prompt the recall test sends, capped by the context (default %(default)s)")
     parser.add_argument("--timeout", type=float, default=120, help="Seconds per request (default %(default)s)")
@@ -37,7 +43,7 @@ def main(argv=None):
     reference = load(args.reference) if args.reference else None
     client = Client(args.url, args.model, args.api_key, args.timeout)
     items = run(client, set(args.only or ()), "strict" if args.strict else "loose", args.long, budget=args.budget,
-                reference=reference)
+                reference=reference, quality_mode=args.quality_mode)
     total = sum(i["seconds"] for i in items)
     counts = {s: sum(i["state"] == s for i in items) for s in ("passed", "failed", "skipped")}
     print(f"{counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} skipped in {total:.1f}s")

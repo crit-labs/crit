@@ -39,6 +39,14 @@
       },
       "prompts:projections": {
         "methods": {}
+      },
+      "projections:draft-nvfp4": {
+        "about": "load(..., encode='nvfp4') re-encodes a matrix only a drafter reads to NVFP4 (a model plugin's draft-precision auto takes it in quality mode speed only where the plugin says so)",
+        "methods": {}
+      },
+      "projections:draft-fp8": {
+        "about": "load(..., encode='fp8') re-encodes a matrix only a drafter reads to FP8 rows",
+        "methods": {}
       }
     }
   }

@@ -3,8 +3,9 @@ and the standard serving checks against the packaged candidate (crit run serve -
 
 From Eval, each of the run's fixed gates is judged by the Eval gates its criteria name: arithmetic by quality and
 sampling; functional by coverage, repeatable, request_history, prompt_cache, retrieval, lower_context and concurrency
-(and exactness when the run requires it); resources by capacity and the device memory left free at the required
-context against the run's VRAM headroom. One check per case and gate cites the retained result.
+(and exactness when the run requires it); resources by capacity, the device memory left free at the required
+context against the run's VRAM headroom, and host_quiet where the result has it (crit-eval-v0.9.1 on: an engine that
+computes on the host was measured on a quiet one). One check per case and gate cites the retained result.
 """
 import http.client
 import json
@@ -20,6 +21,8 @@ from .records import digest, file_sha, ident, load_run, now, quality_mode, quali
 GATES = {"arithmetic": ("quality", "sampling"),
          "functional": ("coverage", "repeatable", "request_history", "prompt_cache", "retrieval", "lower_context",
                         "concurrency")}
+# Eval gates a result of an earlier protocol does not have, judged where it has them (crit-eval-v0.9.1's host_quiet)
+OPTIONAL = {"resources": ("host_quiet",)}
 
 
 def eval_results(folder):
@@ -81,7 +84,8 @@ def from_eval(store, run_id, candidate_id, attempt=None):
                "detail": f"{free / 2**30:.2f} GiB free at the required context, the run's VRAM headroom is "
                          f"{headroom / 2**30:.2f} GiB (host memory: crit run measure)"})
     verdicts["resources"] = _judge([gates.get("capacity") or {"name": "capacity", "state": "unmeasured",
-                                                              "detail": "not in the result"}, memory])
+                                                              "detail": "not in the result"}, memory]
+                                   + [gates[name] for name in OPTIONAL["resources"] if name in gates])
     evidence = [{"path": path.relative_to(root).as_posix(), "sha256": file_sha(path)}]
     recorded = []
     for case in run["spec"]["cases"]:
@@ -617,11 +621,47 @@ def step_memory_item(counts):
                 f"{kind} {took / 2**20:,.0f} MiB" for kind, took in sorted(most.items(), key=lambda kv: -kv[1]))
     if wrong:
         return {"name": "step_memory", "state": "failed",
-                "detail": "; ".join(wrong) + f" over the check's requests ({said}). Core's arena is what the load's "
-                          "largest steps took (crit_plugins.memory size_arena): a step past it is a kind no warm "
-                          "request reaches, or a temporary that grows with the request"}
+                "detail": "; ".join(wrong) + f" over the check's requests ({said}). " + step_memory_cure(total, seen)}
     return {"name": "step_memory", "state": "passed",
             "detail": f"every step's segments within the arena and the headroom ({said})"}
+
+
+# What sizes the memory a step_memory failure is short of: the arena (crit_plugins.memory size_arena) and what is
+# beside it, as Core's code sizes them. A failure names what this check's counts point at, nothing measured elsewhere.
+ARENA_SIZED = ("Core's arena is the most a step took over the load's warm requests, or the model's step_bytes where "
+               "that is more (a model-template plugin's: a full prompt chunk, prefill_chunk rows, at the bytes a row "
+               "its calibration measured), with ARENA_SLACK beyond (crit_plugins.memory size_arena); activations_mib "
+               "is the device memory the load plans for activations before Core measures any step and sizes neither "
+               "the arena nor what the givers leave free once the engine serves (crit_plugins.steps Steps.activations)")
+
+
+def step_memory_cure(total, seen):
+    """What a step_memory failure's counts say is short, and what sizes it: steps past the arena (overflows) are steps
+    larger than the load measured (a kind no warm request reaches, or a temporary that grows with the request: the
+    arena follows the warm requests' steps and the model's step_bytes, a prompt chunk); segments under the headroom
+    with every step within the arena are short of memory outside the arena, which the givers (an expert cache, a
+    prompt cache) leave as the headroom and the arena's unused part, so memory held beside the step pool took it
+    (the givers' regrowth, a pool retired with tensors still alive: `retired`, a plugin's own device memory made
+    outside Core's steps), not a step; the counts do not tell which."""
+    retired = max(int(s.get("retired") or 0) for s in seen)
+    parts = []
+    if total["overflows"]:
+        parts.append("Steps past the arena are larger than any step of the load's warm requests: " + ARENA_SIZED
+                     + ". A prompt step past it is a prompt chunk deeper or wider than the warm requests and the "
+                     "calibration measured")
+    if total["breaches"] and not total["overflows"]:
+        parts.append("Every step stayed within the arena, so the shortfall is outside it: the givers leave the "
+                     "headroom and the arena's unused part free, and memory held beside the step pool took from that "
+                     "(what the givers grew into, pools retired with tensors still alive"
+                     + (f": {retired / 2**20:,.0f} MiB" if retired else "")
+                     + ", or device memory a plugin made outside Core's steps; these counts do not say which). "
+                     + ARENA_SIZED)
+    elif total["breaches"]:
+        parts.append("Segments under the headroom came with steps past the arena, which the device lent from the "
+                     "memory the givers leave free")
+    if total["refused"] and not parts:
+        parts.append(ARENA_SIZED)
+    return ". ".join(parts)
 
 
 def plan_kv(planned, facts):
@@ -638,6 +678,20 @@ def plan_kv(planned, facts):
                           "plugin's resolution of its KV options: an auto precision, indexer keys, a draft layer's "
                           "pool), or set the KV options that serve what the plan budgets")
     return "passed", f"the engine's KV pools take the {int(served):,} bytes a token its plan budgeted"
+
+
+def repeated_calls(calls, most=2):
+    """A warning when a reply made more than `most` tool calls and every one is the same (name and arguments): a
+    model that repeats one call instead of stopping, which the tool_call check still passes; else None."""
+    if len(calls) <= most:
+        return None
+    made = {(c["function"]["name"], json.dumps(json.loads(c["function"]["arguments"] or "{}"), sort_keys=True))
+            for c in calls}
+    if len(made) != 1:
+        return None
+    name, arguments = made.pop()
+    return (f"the reply made {len(calls)} identical calls {name}({arguments}): a model that repeats one call instead "
+            "of answering may be looping; look at the reply")
 
 
 def serve_checks(port, capabilities, variables, timeout, log, planned_activations=None, planned_kv=None):
@@ -717,10 +771,19 @@ def serve_checks(port, capabilities, variables, timeout, log, planned_activation
             arguments = json.loads(call["function"]["arguments"])
             if call["function"]["name"] != "get_weather" or not isinstance(arguments, dict):
                 return "failed", f"unexpected call {call['function']}"
-            follow = question + [{"role": "assistant", "content": None, "tool_calls": calls},
-                                 {"role": "tool", "tool_call_id": call["id"], "content": '{"temperature_c": 18}'}]
+            # every call the reply made gets its result (a model may call the tool more than once in one reply), so
+            # the follow-up is a complete conversation
+            follow = question + [{"role": "assistant", "content": None, "tool_calls": calls}] + [
+                {"role": "tool", "tool_call_id": each["id"], "content": '{"temperature_c": 18}'} for each in calls]
             reply, _ = _reply(client.chat({"messages": follow, "tools": TOOLS, "max_tokens": 64}))
-            return "passed", f"called get_weather({arguments}); answered the result with {len(reply)} characters"
+            detail = (f"called get_weather({arguments})" + (f" and {len(calls) - 1} more call(s)"
+                                                            if len(calls) > 1 else "")
+                      + f"; answered the results with {len(reply)} characters")
+            warning = repeated_calls(calls)
+            if warning:
+                log(f"serve check tool_call: warning: {warning}")
+                detail += f"; warning: {warning}"
+            return "passed", detail
         check("tool_call", tool_call)
 
     if LOGPROBS_CAPABILITY in capabilities:

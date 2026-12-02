@@ -295,7 +295,8 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
                 if smoke:
                     from .recon import smoke_reference_of
                     reference = smoke_reference_of(root)
-                    report += _smoke(served, bound, log, reference, lower=False)
+                    mode = quality_mode(run["spec"]["correctness"])
+                    report += _smoke(served, bound, log, reference, lower=False, mode=mode)
                 if not external:
                     from crit_api.residency import CANCEL_GRACE_SECONDS
                     report += full_context_checks(bound, engine, kv_tokens,
@@ -305,7 +306,7 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
                 if data is not None:
                     report += _precheck(served, run, root, data, bound, log)
                 if smoke and not _smoke_skipped(report):
-                    report += _smoke(served, bound, log, reference, full=False)
+                    report += _smoke(served, bound, log, reference, full=False, mode=mode)
                 if not external:   # what Core counted over every load the check served (checks.core_items)
                     from .checks import core_counts, core_items
                     report += core_items(served.counted + [core_counts(engine)], log)
@@ -399,13 +400,14 @@ def _smoke_skipped(report):
     return bool(found) and all(item["state"] == "skipped" for item in found)
 
 
-def _smoke(served, port, log, reference=None, full=True, lower=True):
+def _smoke(served, port, log, reference=None, full=True, lower=True, mode=None):
     """crit smoke (smoke/README.md) on the served engine at the run's context (`full`) and at the lower context
     (`lower`, smoke_lower()), reopened in the same resident host, its items in the serving checks' shape: smoke_TEST,
     and smoke_TEST@TOKENS at the lower context. It starts at the context the engine is open at and leaves the engine at
     the last context it ran at (it is not opened again only to go back). A package that offers none of what the suite
     reads skips it at once, without reopening. `reference`: the checkpoint's smoke reference recon recorded
-    (recon.smoke_reference_of), which fluent is judged against; None judges it by smoke's absolute limit."""
+    (recon.smoke_reference_of), which fluent is judged against; None judges it by smoke's absolute limit. `mode`:
+    the run's quality mode, in which smoke judges a decode gap (crit_smoke.run's quality_mode)."""
     try:
         from crit_smoke import Client, run
     except ImportError:   # a checkout installed before smoke/ existed
@@ -427,7 +429,8 @@ def _smoke(served, port, log, reference=None, full=True, lower=True):
                 _, _, port = served.open(tokens)
                 at = tokens
             found = run(Client(f"http://127.0.0.1:{port}", timeout=min(served.timeout, 120)),
-                        log=lambda line: log("crit smoke" + suffix + ": " + line.strip()), reference=reference)
+                        log=lambda line: log("crit smoke" + suffix + ": " + line.strip()), reference=reference,
+                        quality_mode=mode)
         except Exception as error:   # an engine that cannot open or answer fails the suite, the item says why
             found = [{"name": "open", "state": "failed",
                       "detail": f"at {tokens:,} tokens: {type(error).__name__}: {error}"[:2000]}]

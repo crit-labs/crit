@@ -38,18 +38,19 @@ void interleave_matrix(const hi::IntMatrix& m, std::uint8_t* out) {
 }
 
 HostExpertTier::HostExpertTier(std::vector<TierExpert> experts, PoolRef pool, hi::Isa isa,
-                               std::size_t rows_per_task)
-    : pool_(pool), isa_(isa), rows_per_task_(std::max<std::size_t>(64, rows_per_task)) {
+                               std::size_t rows_per_task, bool gated)
+    : pool_(pool), isa_(isa), rows_per_task_(std::max<std::size_t>(64, rows_per_task)), gated_(gated) {
     if(experts.empty()) throw std::invalid_argument("host_tier: no experts");
     hidden_ = experts[0].gate_up.cols;
-    inter_ = experts[0].gate_up.rows / 2;
+    inter_ = experts[0].gate_up.rows / (gated_ ? 2 : 1);
     if(!hi::int_supported(isa_)) throw std::invalid_argument("host_tier: the integer path is not supported here");
     for(std::size_t i = 0; i < experts.size(); ++i) set_expert(i, experts[i]);
 }
 
 HostExpertTier::HostExpertTier(std::size_t hidden, std::size_t inter, PoolRef pool, hi::Isa isa,
-                               std::size_t rows_per_task)
-    : pool_(pool), isa_(isa), rows_per_task_(std::max<std::size_t>(64, rows_per_task)), hidden_(hidden), inter_(inter) {
+                               std::size_t rows_per_task, bool gated)
+    : pool_(pool), isa_(isa), rows_per_task_(std::max<std::size_t>(64, rows_per_task)), hidden_(hidden), inter_(inter),
+      gated_(gated) {
     if(!hidden_ || !inter_ || hidden_ % 64 || inter_ % 64)
         throw std::invalid_argument("host_tier: hidden and inter are multiples of 64");
     if(!hi::int_supported(isa_)) throw std::invalid_argument("host_tier: the integer path is not supported here");
@@ -59,13 +60,14 @@ void HostExpertTier::check(const TierExpert& e) const {
     auto block_ok = [](Intermediate kind, int block, float global) {
         return kind == Intermediate::e2m1x2 ? global > 0.0f : (block == 16 || block == 32);
     };
-    if(e.gate_up.cols != hidden_ || e.gate_up.rows != 2 * inter_ || e.down.rows != hidden_ || e.down.cols != inter_ ||
+    if(e.gate_up.cols != hidden_ || e.gate_up.rows != (gated_ ? 2 : 1) * inter_ || e.down.rows != hidden_ ||
+       e.down.cols != inter_ ||
        !e.gate_up.codes || !e.down.codes || hidden_ % 64 || inter_ % 64 ||
        !block_ok(e.intermediate, e.intermediate_block, e.intermediate_global) ||
        !block_ok(e.input, e.input_block, e.input_global) ||
        (!e.gate_up_scales.decode && !e.gate_up_scales.byte_table) || (!e.down_scales.decode && !e.down_scales.byte_table))
-        throw std::invalid_argument("host_tier: every expert shares [2 * inter][hidden] and [hidden][inter] (multiples of "
-                                    "64), with scale decoders and declared quantizers");
+        throw std::invalid_argument("host_tier: every expert shares [2 * inter][hidden] (ungated: [inter][hidden]) and "
+                                    "[hidden][inter] (multiples of 64), with scale decoders and declared quantizers");
 }
 
 void HostExpertTier::set_expert(std::size_t index, const TierExpert& expert) {
@@ -168,7 +170,7 @@ void HostExpertTier::add_stats(const TierStats& c) {
 
 void HostExpertTier::run_chunks(float* out, std::size_t ldo) {
     const std::size_t ldx = up64(hidden_), ldh = up64(inter_), sblocks = hidden_ / 16, hs_ld = inter_ / 16;
-    const std::size_t gu_rows = 2 * inter_;
+    const std::size_t gu_rows = (gated_ ? 2 : 1) * inter_;
     // Gate/up and the intermediate in one phase: a task takes gate rows [k0, k1) and the up rows beside them, so it
     // has both halves of h[k0..k1) and quantizes them itself (k0, k1 multiples of 32: whole quantizer blocks).
     const std::size_t half = std::max<std::size_t>(32, rows_per_task_ / 2 / 32 * 32);
@@ -187,13 +189,21 @@ void HostExpertTier::run_chunks(float* out, std::size_t ldo) {
         float* gu = &gate_up_out_[c * hi::kMaxTokens * gu_rows];
         rows(isa_, e.gate_up, e.gate_up_scales, acts, tokens, k0, k1, e.gate_up_post, e.gate_up_row_post,
              e.row_post_factor, gu, gu_rows);
-        rows(isa_, e.gate_up, e.gate_up_scales, acts, tokens, inter_ + k0, inter_ + k1, e.gate_up_post,
-             e.gate_up_row_post, e.row_post_factor, gu, gu_rows);
+        if(gated_)
+            rows(isa_, e.gate_up, e.gate_up_scales, acts, tokens, inter_ + k0, inter_ + k1, e.gate_up_post,
+                 e.gate_up_row_post, e.row_post_factor, gu, gu_rows);
         thread_local std::vector<float> h;
         h.resize(k1 - k0);
         for(int t = 0; t < tokens; ++t) {
             const float* g = gu + std::size_t(t) * gu_rows;
-            hi::swiglu_rows(g + k0, g + inter_ + k0, k1 - k0, h.data());
+            if(gated_) {
+                hi::swiglu_rows(g + k0, g + inter_ + k0, k1 - k0, h.data());
+            } else {   // relu(u) * u, each product rounded once: the device's relu_mul of the up row with itself
+                for(std::size_t k = k0; k < k1; ++k) {
+                    const float u = g[k];
+                    h[k - k0] = (u > 0.0f ? u : 0.0f) * u;
+                }
+            }
             std::int8_t* values = &h_values_[(c * hi::kMaxTokens + std::size_t(t)) * ldh];
             float* scales = &h_scales_[(c * hi::kMaxTokens + std::size_t(t)) * hs_ld];
             if(e.intermediate == Intermediate::e2m1x2)

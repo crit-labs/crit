@@ -2005,25 +2005,29 @@ KV_TOLERANCE = 0.01   # a plan's kv_bytes_per_token against the engine's, as ser
 
 
 def check_kv(plan, package, model, configuration, context_tokens=None, device_file=None):
-    """The KV a plan budgets the device by (its kv_bytes_per_token) against what the candidate's engine will take,
-    answered before any load by its plugins (their resolve(): crit plugins resolve), at the context its serve checks
-    load it at: a plan whose figure is not its engine's (by more than KV_TOLERANCE) is refused as the candidate is
-    created, before an engine is built on it. Returns the engine's figure, or None where the plan states none or no
-    plugin resolves it (then the first serve check holds the engine to the plan: plan_kv)."""
+    """The candidate's engine as its plugins answer for it before any load (their resolve(): crit plugins resolve), at
+    the context its serve checks load it at: a selection its plugins refuse there (an option the checkpoint cannot
+    serve, draft trees over layers that cannot verify them) is refused as the candidate is created, before an engine
+    is built on it, and so is a plan whose KV budget (its kv_bytes_per_token) is not the engine's (by more than
+    KV_TOLERANCE). Returns the engine's figure, or None where the plan states none or no plugin resolves it (then the
+    first serve check holds the engine to the plan: plan_kv)."""
     from .external import spec_of
     planned = plan.get("kv_bytes_per_token")
-    if planned is None or spec_of(configuration) is not None:   # an external engine has no plugins to ask
+    if spec_of(configuration) is not None:   # an external engine has no plugins to ask
         return None
     from crit_core.engine import resolve_package
     probe = read_json(Path(device_file)) if device_file and Path(device_file).is_file() else None
     try:
         found = resolve_package(package, model, configuration, context_tokens=context_tokens, probe=probe)
     except Exception as error:   # noqa: BLE001 - a plugin's own refusal (an option the checkpoint cannot serve), said
+        if planned is None:
+            raise ValueError(f"The candidate's plugins refuse its engine before a load, as its load would: "
+                             f"{type(error).__name__}: {error} (crit plugins resolve shows their answer)") from error
         raise ValueError(f"{plan['plan_id']} budgets {planned:,} KV bytes a token, and the candidate's plugins do not "
                          f"say what their engine takes before a load: {type(error).__name__}: {error} (crit plugins "
                          "resolve shows their answer)") from error
     resolved = found["facts"].get("kv_bytes_per_token")
-    if resolved is None:
+    if planned is None or resolved is None:
         return None
     if abs(int(resolved) - int(planned)) > KV_TOLERANCE * int(resolved):
         raise ValueError(f"{plan['plan_id']} budgets {planned:,} KV bytes a token, and the candidate's engine takes "

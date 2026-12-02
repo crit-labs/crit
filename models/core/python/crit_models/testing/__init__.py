@@ -99,11 +99,20 @@ class Manifest(PluginTestCase):
         from crit_models.plugin import layout
         self.assertIn("mixers", layout(self.plugin))   # checked: a problem raises with its name
 
-    def test_it_provides_the_draft_head_exactly_where_its_layout_has_a_draft_layer(self):
-        from crit_models.plugin import layout
+    def test_it_provides_the_draft_head_exactly_where_it_can_draft(self):
+        # A draft layer of its layout, or a published hidden-state drafter's taps (companion.py: any residual that
+        # gives its running row writes the residual stream at the drafter's taps, taps:hidden-states)
+        from crit_models.plugin import composing, layout
         provides = self.registry()[self.plugin_id()]["provides"]
-        drafts = "draft" in layout(self.plugin)
+        found, compose = layout(self.plugin), composing(self.plugin)
+        _, residuals, _ = compose.library()
+        taps = callable(getattr(residuals[(found.get("residual") or {"block": compose.DEFAULT})["block"]], "row", None))
+        drafts = "draft" in found or taps
         self.assertEqual(("draft:head" in provides, "draft:head-device" in provides), (drafts, drafts))
+        self.assertEqual("taps:hidden-states" in provides, taps)
+        # the models core's MTP head drafts trees (draft:head-tree) where the layout's draft layer is an MTP layer
+        mtp = (found.get("draft") or {}).get("block", "mtp" if "draft" in found else None) == "mtp"
+        self.assertEqual("draft:head-tree" in provides, mtp)
 
 
 class Engines(PluginTestCase):
@@ -127,6 +136,10 @@ class Engines(PluginTestCase):
     # between two blocks that score alike, a rounding picks the other block and the position reads other KV.
     flips = 0.0
     mean_limit = 0.15   # on_average: the most the positions' log-probabilities may differ from the reference's, mean
+    # The prompt cache's host tier, on by default in an engine (model-template's prompt_cache_host_share), pins a share
+    # of the host's memory at every load: a class's engines stay open together until it ends, so they load without it
+    # (share 0) unless the class tests the tiers (True: the model plugin's default) or an engine's options set it.
+    prompt_tiers = False
 
     @classmethod
     def checkpoint(cls, root):
@@ -174,6 +187,7 @@ class Engines(PluginTestCase):
             lacking = sorted(wanted - {held["id"] for held in Registry.discover(cls.package / "plugins")})
             if lacking:
                 add(cls.package / "plugins", lacking)
+        cls.declared = set(Registry.discover(cls.package / "plugins")[cls.model_id].get("options") or {})
         (cls.package / "configuration.json").write_text(json.dumps({"plugins": cls.selection()}), encoding="utf-8")
         cls._serve_layout()
         cls.engines = []
@@ -205,8 +219,10 @@ class Engines(PluginTestCase):
             chosen["norms"] = "torch-norms"   # fused-norms is a GPU's kernel: the base plugin's arithmetic on the CPU
         others = {name: {**cls.plugin_options.get(name, {}), **(plugins or {}).get(name, {})}
                   for name in {**cls.plugin_options, **(plugins or {})}}
-        return {"use": chosen, "base": {"norms": "torch-norms"},
-                "options": {cls.model_id: {**cls.options, **options}, **others}}
+        own = {**cls.options, **options}
+        if not cls.prompt_tiers and "prompt_cache_host_share" in getattr(cls, "declared", ()):
+            own.setdefault("prompt_cache_host_share", 0.0)
+        return {"use": chosen, "base": {"norms": "torch-norms"}, "options": {cls.model_id: own, **others}}
 
     @classmethod
     def load(cls, use=None, plugins=None, **options):
@@ -464,11 +480,14 @@ class Respelled:
     rules, as the name it reads under in the checkpoint as saved. Put it before the plugin's class:
     class X(Respelled, XTests). `files`: the safetensors files respelled (a glob in the checkpoint's folder). Every
     rule must rename some tensor (a respelling that misses is no second spelling), or with every_rule False some rule
-    must (a spelling that is the layout's own rules, some of which another file's tensors meet)."""
+    must (a spelling that is the layout's own rules, some of which another file's tensors meet). `found`: a spelling
+    the models core finds without rules (another decoder prefix, the head beside it: crit_models.checkpoint), which no
+    rules map back; the engine is held to the reference all the same."""
     spelling = ()
     names = ()
     files = "*.safetensors"
     every_rule = True
+    found = False
 
     @classmethod
     def served_layout(cls, layout):
@@ -508,6 +527,6 @@ class Respelled:
         unused = [cls.spelling[i][0] for i in range(len(rules)) if i not in used]
         if not used or (unused and cls.every_rule):
             raise ValueError(f"spelling rules that rename no tensor: {unused}")
-        if wrong:
+        if wrong and not cls.found:
             raise ValueError(f"the layout's names rules do not map the spelling back: {'; '.join(wrong[:4])}")
         return path

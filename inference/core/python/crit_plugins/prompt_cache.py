@@ -69,6 +69,20 @@ would take more): a long prompt kept past its use no longer holds gigabytes an e
 others give last (rank WORK), after the expert cache, when the device is short of memory a request needs. Each gives
 whole sequences, least recently used first, until the pools' backed bytes fell by what was asked. close() leaves the
 device's givers (a model calls it as it closes).
+
+Host and disk tiers (tiers=, crit_plugins.prompt_tiers.PromptTiers; off without one): a sequence the cache keeps is
+copied behind its request, off every request's path, into pinned host memory and on to disk, as blocks of its
+tokens' rows keyed by a hash chain of the tokens (the tiers' description), and for a cache that resumes at marks
+with a stand at each place its states stood (each mark's state copy and payload, and the end's where the states
+stand there). Before a kept sequence or a mark's state copy closes, the tiers make the reuse of its memory wait for
+the copies still reading it. A later prompt that shares more with the tiers than with anything the device holds opens
+its sequence from the copy instead of prefilling it, where the copy is predicted to cost less than the prefill it
+saves (the tiers' cost choice): at the longest prefix the blocks share (KV only) or at the deepest stand within it,
+where the state pools take the stand's states, the model its payload (resumed() gives it back, on the device it came
+from), and the restored sequence holds that place as a mark, as one resumed from a kept mark does. Copies are keyed
+by the model's fingerprint and each pool's storage format (export_identity), so a copy is restored only into an
+engine that computes the same rows. Every row pool must give its rows (tier_rows, tier_stores, tier_slots,
+tier_take), every state pool its states (tier_views), and none may be a sliding window's ring.
 """
 from collections import OrderedDict
 import time
@@ -114,7 +128,7 @@ class PromptCache:
     with a kept sequence this many tokens past where it resumes is stopped at and kept as a shared mark (0: none)."""
 
     def __init__(self, pools, states=(), entries=8, tokens=None, least=1, marks=2, at_marks=False, marking=None,
-                 tail=0, tail_least=0, spread=0, shared_least=0):
+                 tail=0, tail_least=0, spread=0, shared_least=0, tiers=None):
         self.pools, self.states = list(pools), list(states)
         if not self.pools and not self.states:
             raise ValueError("a prompt cache keeps sequences of one pool or more")
@@ -130,6 +144,7 @@ class PromptCache:
         self.cuts = {}                       # an open sequence -> the place it shares with a kept one, not yet marked
         self.kept = OrderedDict()            # sequence -> _Entry, least recently used first
         self.live = {}                       # an open sequence that may be kept: its marks so far, {position: _Mark}
+        self.running = set()                 # every open sequence (the tiers pace their copies beside them)
         self.making = set()                  # the open sequences that made a mark (`marking` bounds them)
         self.lengths = {}                    # an open sequence that may be kept -> its prompt's length
         self.whole = set()                   # the open sequences that resumed at a kept prompt's end
@@ -140,7 +155,12 @@ class PromptCache:
             if callable(getattr(pool, "on_exhausted", None)):
                 pool.on_exhausted(self.evict)   # a kept sequence goes before a request is refused a page
         self.counted = {"hits": 0, "misses": 0, "reused_tokens": 0, "kept": 0, "evicted": 0, "shared_marks": 0,
-                        "given": 0}
+                        "given": 0, "restored_tokens": 0}
+        self.tiers, self.tiers_off = tiers, None   # tiers_off: why tiers given hold nothing (PromptTiers.off)
+        if tiers is not None:
+            tiers.attach(self.pools, self.states)
+            if tiers.off:
+                self.tiers, self.tiers_off = None, tiers.off
         self.clock = time.monotonic
         # The device's memory, where the pools' pages are an elastic range of it: the kept sequences are its givers.
         self._ranges = [r for r in (getattr(pool, "elastic", None) for pool in self.pools + self.states)
@@ -158,7 +178,23 @@ class PromptCache:
         """Opens `sequence` in every pool, from the kept sequence that shares the longest reusable prefix with `prompt`
         when the request allows it. Returns the prefix reused: the positions the pools already hold for it."""
         prompt = list(prompt)
+        self.running.add(sequence)
+        if self.tiers is not None:
+            self.tiers.tick()
+            self.tiers.beside(True)
         found, common = self._match(prompt) if allow else (None, 0)
+        if allow and self.tiers is not None:
+            device = found[1] if found else 0
+            for _ in range(2):   # a copy the plan named may go before the restore reads it (a disk budget): again
+                plan = self.tiers.match(prompt, max(self.least, device + 1), self.at_marks)
+                if plan is None or not self.tiers.worth(plan, device):
+                    break
+                try:
+                    return self._restore(sequence, prompt, plan)
+                except (ValueError, MemoryError, OSError) as error:   # a copy gone, no room to read one: prefilled
+                    self.tiers.failed(error)
+                    for pool in self.pools + self.states:
+                        pool.close(sequence)
         # A place this prompt shares with a kept sequence well past where it resumes: worth a mark of its own.
         if (self.shared_least and self.at_marks and self.marks
                 and common - (found[1] if found else 0) >= self.shared_least):
@@ -267,6 +303,10 @@ class PromptCache:
         cannot vouch for). payload: the model's own state at the sequence's end. stands False: the state pools do not
         stand at the end of `tokens` (the model kept the pools to the tokens it knows), so later prompts resume at
         its marks only. A sequence whose request did not allow the cache is closed either way."""
+        self.running.discard(sequence)
+        if self.tiers is not None:
+            self.tiers.tick()
+            self.tiers.beside(bool(self.running))
         marks = self.live.pop(sequence, None)
         self.making.discard(sequence)
         self.whole.discard(sequence)
@@ -304,6 +344,7 @@ class PromptCache:
                 pool.close(sequence)
         self.kept[sequence] = _Entry(sequence, tokens, marks, (payload,) if stands else None, self.clock())
         self.counted["kept"] += 1
+        self._spill(self.kept[sequence])
         while len(self.kept) > self.entries or (self.tokens is not None and self.held() > self.tokens
                                                  and len(self.kept) > 1):
             self.evict()
@@ -319,7 +360,8 @@ class PromptCache:
         until its pool has room or it answers False."""
         if not self.kept:
             return False
-        self._close(next(iter(self.kept.values())))
+        entry = next(iter(self.kept.values()))
+        self._close(entry)
         self.counted["evicted"] += 1
         return True
 
@@ -341,7 +383,11 @@ class PromptCache:
             pass
 
     def close(self):
-        """The cache leaves the device's givers (its model closes): what it keeps is its pools' to close."""
+        """The cache leaves the device's givers (its model closes), and its tiers close (their copies in
+        flight done, their threads and host memory gone; what is on disk stays): what it keeps is its pools' to
+        close."""
+        if self.tiers is not None:
+            self.tiers.close()
         if self.memory is not None:
             for name in self._names:
                 self.memory.ungive(name)
@@ -365,7 +411,65 @@ class PromptCache:
         return max(0, before - sum(r.bytes for r in self._ranges))
 
     def telemetry(self):
-        return {"prompt_cache": {**self.counted, "entries": len(self.kept), "tokens": self.held()}}
+        found = {**self.counted, "entries": len(self.kept), "tokens": self.held()}
+        if self.tiers is not None:
+            found["tiers"] = self.tiers.telemetry()
+        return {"prompt_cache": found}
+
+    def _spill(self, entry):
+        """A kept sequence's copy, behind its request (the tiers copy it on a side stream): its rows, or for a cache
+        that resumes at marks each place its states stood (its marks, and its end where they stand there) with the
+        state pools' copy and the model's payload there, and its rows up to the deepest place."""
+        if self.tiers is None or len(entry.tokens) < self.least:
+            return
+        if not self.at_marks:
+            self.tiers.spill(entry.sequence, entry.tokens)
+            return
+        places = {p: (mark.name, mark.payload, mark.end) for p, mark in entry.marks.items()
+                  if p >= self.least and (mark.name is not None or not self.states)}
+        if entry.end is not None:
+            places[len(entry.tokens)] = (entry.sequence, entry.end[0], True)
+        if places:
+            self.tiers.spill(entry.sequence, entry.tokens, [(p, [name] * len(self.states), payload, end)
+                                                            for p, (name, payload, end) in places.items()])
+
+    def _restore(self, sequence, prompt, plan):
+        """open() from the tiers' copy: every pool opens the sequence with the copy's first rows; at a stand, the
+        state pools take its states, the model its payload (resumed()), and the sequence holds the place as a mark."""
+        for pool in self.pools + self.states:
+            pool.open(sequence)
+        payload, end = self.tiers.restore(sequence, plan)
+        length = plan["length"]
+        self.live[sequence], self.lengths[sequence] = {}, len(prompt)
+        if plan["stand"] is not None:
+            self.payloads[sequence] = payload
+            if end:
+                self.whole.add(sequence)
+            if self.marks:
+                self._hold(sequence, length, payload, end)
+        self.counted["hits"] += 1
+        self.counted["reused_tokens"] += length
+        self.counted["restored_tokens"] += length
+        return length
+
+    def _hold(self, sequence, position, payload, end):
+        """A restored sequence holds the place it resumed from as a mark (with the state pools' copy of it), as one
+        resumed from a kept mark does; none where the state pools have no room for the copy."""
+        name = None
+        if self.states:
+            self._marks += 1
+            name = ("prompt-cache-mark", self._marks)
+            copied = []
+            try:
+                for pool in self.states:
+                    pool.fork(sequence, name)
+                    copied.append(pool)
+            except MemoryError:
+                for pool in copied:
+                    pool.close(name)
+                return
+        self.live[sequence][position] = _Mark(name, payload, end)
+        self.origin[sequence] = position
 
     # -- inside ----------------------------------------------------------------------------------------------------------
     def _may_mark(self, sequence):
@@ -423,12 +527,16 @@ class PromptCache:
         self.kept.pop(entry.sequence, None)
         for mark in entry.marks.values():
             self._drop_mark(mark)
+        if self.tiers is not None:   # its memory's next use waits for the copies still reading it
+            self.tiers.release(entry.sequence)
         for pool in self.pools + (self.states if entry.end is not None else []):
             pool.close(entry.sequence)
 
     def _drop_mark(self, mark):
         mark.holders -= 1
         if not mark.holders and mark.name is not None:
+            if self.tiers is not None:
+                self.tiers.release(mark.name)
             for pool in self.states:
                 pool.close(mark.name)
 

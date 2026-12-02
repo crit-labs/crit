@@ -144,33 +144,121 @@ def ablate(store, run_id, candidate_id, seconds=None, names=None, repetitions=RE
                 _rounds(found, rounds, measured, log, lambda variant, first: _variant(
                     store, run_id, served, variant, cases, smoke and first, smoke_tests, log, judge if first else None))
     report = folder / "logs" / f"ablation-{attempt.id}.json"
-    rows, blamed = [], []
+    rows, blamed, missing = [], [], {}
+    again = _again(run, run_id, candidate_id, repetitions, data, seeds, rounds, quality, smoke, smoke_tests)
 
     def write():
-        nonlocal rows, blamed, noise
+        nonlocal rows, blamed, noise, missing
         rows = [ablation.combine(measured[variant["name"]]) for variant in found if measured.get(variant["name"])]
         noise = _noise(ablation, measured, noise)
         # Option variants alone (--set without --variant) serve no plugin variant, so no plugin is blamed.
         plugins_blamed = ablation.blame(rows, selection, noise) if rows and (names or not sets) else []
         blamed = plugins_blamed + (ablation.settings(rows, noise) if rows else [])
+        missing = not_run(found, measured, attempt.outcome, again)
+        blamed = blame_not_run(blamed, missing)
         write_json(report, {"attempt_id": attempt.id, "plugins": selection, "repetitions": repetitions,
                             "noise": noise, "rounds": rounds,
                             **({"eval_data": str(data), "seeds": seeds or SEEDS} if data is not None else {}),
-                            "variants": rows, "blame": blamed}, immutable=True)
+                            "variants": rows, "blame": blamed, **missing}, immutable=True)
         for row in blamed:
             print("crit run ablate: " + ablation.describe(row), file=sys.stderr)
+        _say_not_run(missing)
         _one_pass(rounds, blamed)
 
-    result = _settled(attempt, write, report)
+    result = _settled(attempt, write, report, lambda: missing)
     return {"attempt": result, "report": report.relative_to(root).as_posix(),
             "variants": [{k: row.get(k) for k in ("name", "state", "kpis", "detail")} for row in rows],
-            "blame": blamed}
+            "blame": blamed, **missing}
 
 
-def _settled(attempt, write, report):
+def _again(run, run_id, candidate_id, repetitions, data, seeds, rounds, quality, smoke, smoke_tests):
+    """What a follow-up ablate of this one repeats (follow_up's arguments)."""
+    return {"run_id": run_id, "candidate_id": candidate_id, "repetitions": repetitions, "data": data, "seeds": seeds,
+            "rounds": rounds, "quality": quality, "smoke": smoke, "smoke_tests": smoke_tests,
+            "cap": run["spec"]["resource_limits"]["process_seconds"]["check"]}
+
+
+def not_run(found, measured, outcome, again):
+    """The variants the attempt never served (its reserved deadline passed first, or it was stopped), in the order
+    listed, with why and the commands that serve them in a follow-up ablate (follow_up): {"not_run": [{name, reason}],
+    "follow_up": [command]}, or {} when every variant was served. No variant is dropped silently."""
+    left = [variant for variant in found if not measured.get(variant["name"])]
+    if not left:
+        return {}
+    why = ("the attempt's reserved deadline passed before it was served" if outcome == "timed_out"
+           else f"the attempt ended ({outcome}) before it was served")
+    seconds = [row["seconds"] for rows in measured.values() for row in rows if row.get("seconds")]
+    per = statistics.median(seconds) if seconds else None
+    return {"not_run": [{"name": variant["name"], "reason": why} for variant in left],
+            "follow_up": follow_up([variant["name"] for variant in left], per, **again)}
+
+
+def follow_up(names, per, run_id, candidate_id, repetitions, data, seeds, rounds, quality, smoke, smoke_tests, cap):
+    """The crit run ablate commands that serve the variants `names` with this attempt's other arguments, each with the
+    full selection served again (and base where an only:ID variant is among them), which their comparisons read: the
+    verdicts compare variants of one attempt. `per`: the median seconds a variant took to serve here; where the
+    variants would not fit in one attempt of the check cap (`cap` seconds), they are split over several, each with its
+    --seconds."""
+    import shlex
+    against = ["full"] + (["base"] if any(name.startswith("only:") for name in names) else [])
+    names = [name for name in names if name not in against]
+    if per is None:
+        groups = [names]
+    else:   # as many variants as fit in the cap beside the ones every attempt serves again
+        fits = max(1, int(cap / (1.2 * per * rounds)) - len(against))
+        groups = [names[i:i + fits] for i in range(0, len(names), fits)] or [[]]
+    tail = ([] if repetitions == REPETITIONS else ["--repetitions", str(repetitions)])
+    if data is not None:
+        tail += ["--data", str(data)] + ([] if seeds in (None, SEEDS) else ["--seeds", str(seeds)])
+    tail += ([] if rounds == 1 else ["--rounds", str(rounds)]) + (["--quality"] if quality else [])
+    tail += ([] if smoke else ["--no-smoke"]) + [part for test in smoke_tests or () for part in ("--smoke-test", test)]
+    commands = []
+    for group in groups:
+        words = ["crit", "run", "--id", run_id, "ablate", "--candidate", candidate_id]
+        for name in [*against, *group]:
+            words += ["--set", name[len("set:"):]] if name.startswith("set:") else ["--variant", name]
+        words += tail
+        if per is not None:
+            words += ["--seconds", str(min(int(cap), int(1.2 * per * rounds * (len(against) + len(group))) + 60))]
+        commands.append(" ".join(shlex.quote(word) for word in words))
+    return commands
+
+
+def blame_not_run(blamed, missing):
+    """The blame table with the variants never served: a row whose comparisons read one names it (`not_run`), and a
+    variant no row reads gets a row of its own, verdict not_run."""
+    if not missing:
+        return blamed
+    reasons = {row["name"]: row["reason"] for row in missing["not_run"]}
+    out, read = [], set()
+    for row in blamed:
+        own = [name for name in reasons
+               if name in (f"without:{row['plugin']}", f"only:{row['plugin']}", "full", "base", row["plugin"])]
+        read.update(own)
+        out.append({**row, "not_run": own} if own else row)
+    for name, reason in reasons.items():
+        if name not in read:
+            out.append({"plugin": name, "in_engine": {}, "alone": {}, "breaks": [], "verdict": "not_run",
+                        "not_run": [name], "detail": reason})
+    return out
+
+
+def _say_not_run(missing):
+    """The variants never served and the follow-up commands that serve them, on stderr."""
+    if not missing:
+        return
+    print(f"crit run ablate: {len(missing['not_run'])} variants were not served "
+          f"({missing['not_run'][0]['reason']}): " + ", ".join(row["name"] for row in missing["not_run"]),
+          file=sys.stderr)
+    for command in missing["follow_up"]:
+        print(f"crit run ablate: serve them with: {command}", file=sys.stderr)
+
+
+def _settled(attempt, write, report, missing=lambda: {}):
     """Write the report (write()), then settle the attempt and finish it, whatever the writing raises: an attempt left
     unsettled holds the run, and every later serve of it is refused until it settles. A report that could not be
-    written fails the attempt with its error and keeps no evidence of it."""
+    written fails the attempt with its error and keeps no evidence of it. An attempt that did not complete names the
+    variants it left unserved (missing(), not_run's) and the commands that serve them in its error."""
     try:
         write()
     except BaseException as exc:   # recorded and settled, then raised
@@ -180,7 +268,9 @@ def _settled(attempt, write, report):
         attempt.finish()
         raise
     result = attempt.settle(evidence=(report,))
-    attempt.finish()
+    left = missing()
+    attempt.finish("; not served: " + ", ".join(row["name"] for row in left["not_run"]) + "; serve them with: "
+                   + " and ".join(left["follow_up"]) if left else "")
     return result
 
 
@@ -224,7 +314,9 @@ def _rounds(found, rounds, measured, log, serve):
                 continue
             # The row goes in once served: a variant interrupted while served (Ctrl+C, SIGTERM) leaves no empty
             # entry, which the report could not combine into a row.
+            started = time.monotonic()
             row = serve(variant, index == 0)
+            row["seconds"] = round(time.monotonic() - started, 1)   # what a follow-up attempt is sized by
             measured.setdefault(variant["name"], []).append(row)
 
 
@@ -281,7 +373,8 @@ def _external(store, run_id, candidate_id, spec, seconds, names, repetitions, sm
     head = {"attempt_id": attempt.id, "engine": "external", "options": spec["options"], "repetitions": repetitions,
             "noise": noise, "rounds": rounds,
             **({"eval_data": str(data), "seeds": seeds or SEEDS} if data is not None else {})}
-    measured, found, blamed = {}, [], []
+    measured, found, blamed, missing = {}, [], [], {}
+    again = _again(run, run_id, candidate_id, repetitions, data, seeds, rounds, False, smoke, smoke_tests)
     with attempt.running() as log:
         if not spec["options"]:
             reason = ("the external engine declares no option (configuration.engine.options), so crit cannot switch "
@@ -307,21 +400,24 @@ def _external(store, run_id, candidate_id, spec, seconds, names, repetitions, sm
     rows = []
 
     def write():
-        nonlocal rows, blamed, noise
+        nonlocal rows, blamed, noise, missing
         rows = [ablation.combine(measured[variant["name"]]) for variant in found if measured.get(variant["name"])]
         noise = _noise(ablation, measured, noise)
         if rows:
             blamed = ablation.settings(rows, noise)
-        write_json(report, {**head, "noise": noise, "variants": rows, "blame": blamed}, immutable=True)
+        missing = not_run(found, measured, attempt.outcome, again)
+        blamed = blame_not_run(blamed, missing)
+        write_json(report, {**head, "noise": noise, "variants": rows, "blame": blamed, **missing}, immutable=True)
         for row in blamed:
             print("crit run ablate: " + ablation.describe(row), file=sys.stderr)
+        _say_not_run(missing)
         _one_pass(rounds, blamed)
 
-    result = _settled(attempt, write, report)
+    result = _settled(attempt, write, report, lambda: missing)
     return {"attempt": result, "report": report.relative_to(root).as_posix(),
             **({"ablation": "unavailable", "reason": head["reason"]} if "reason" in head else {}),
             "variants": [{k: row.get(k) for k in ("name", "state", "kpis", "detail")} for row in rows],
-            "blame": blamed}
+            "blame": blamed, **missing}
 
 
 def _external_variant(store, run_id, served, variant, cases, smoke, smoke_tests, log):
@@ -523,8 +619,10 @@ def _bench(store, run_id, served, engine, port, load_ms, cases, smoke, smoke_tes
     row.update(state="measured", load_ms=round(load_ms, 1), cases=per_case, kpis=kpis)
     if smoke:
         from .recon import smoke_reference_of
+        from .records import quality_mode
         items = smoke_module.run(client, set(smoke_tests or ()), log=lambda line: log("crit smoke: " + line.strip()),
-                                 reference=smoke_reference_of(store.directory(run_id)))
+                                 reference=smoke_reference_of(store.directory(run_id)),
+                                 quality_mode=quality_mode(load_run(store.directory(run_id))["spec"]["correctness"]))
         row["smoke"] = {"passed": sum(i["state"] == "passed" for i in items),
                         "failed": [i["name"] for i in items if i["state"] == "failed"],
                         "skipped": sum(i["state"] == "skipped" for i in items),

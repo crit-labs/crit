@@ -76,6 +76,14 @@ technique's algorithm does stays in that technique. A change to the core rebuild
   launched nothing: a crit namespace with `::` (every kernel under it), or a name as written (a Triton kernel's
   function, a CUDA kernel outside crit's namespaces), read without template arguments and anonymous namespaces.
   `crit_kernels/tests/test_launches.py` holds it to the sources.
+- `profile_family` (optional): the family `crit profile` files its kernels under where its folder's family does not
+  say what they compute (an experts template's matrix products, which dense projections run too, are `gemm`; its
+  routing kernels stay `routing`), one of `crit.profile.PROFILE_FAMILIES`.
+- `launch_families` (optional): `{entry of launches: family}` for a launch that does other work than the template's
+  family says, which `crit profile` and `crit run ... profile` both file under that family (an expert cache's fills,
+  copies of bundles read from mapped host memory over the link, are `copies`, beside its plan, which is `routing`).
+  A family both profiles have: `copies`, `attention`, `recurrence`, `norms` or `routing`
+  (`crit_kernels.launches.declared_family`).
 - `language`: `cuda` (compiled with torch's extension builder for the current GPU) or `triton` (no compile step;
   CUDA sources beside the Triton modules: `cuda` below).
   CUDA is the backend built today; another backend adds its language and capability names.

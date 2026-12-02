@@ -15,7 +15,9 @@ while native DFlash/DSpark ``target_layer_ids`` name the decoder layer whose out
 Formats read: speculators (``speculators_model_type`` eagle3, peagle, dflash, dflash2, dspark, with
 ``transformer_layer_config`` and ``speculators_config``), native EAGLE-3 (an ``Eagle3`` architecture, ``eagle_config``
 or top-level keys; default taps (2, L // 2, L - 3) for an L-layer target), native DFlash (``dflash_config``) and native
-DSpark (a ``DSpark`` architecture). Anything else is not a hidden-state
+DSpark (a ``DSpark`` architecture); a ``DFlash2`` architecture with ``dflash_config`` is DFlash 2, a ``DSpine`` one
+DSpine (DFlash layers with a code bridge). ``Drafter.format`` names the published format, the key the library's
+drafter technique of it is registered under. Anything else is not a hidden-state
 drafter (read_drafter returns None).
 """
 from collections.abc import Mapping
@@ -45,6 +47,12 @@ class Drafter:
     speculative_tokens: int | None  # the publisher's recommended draft width
     verifier: str | None            # the target the drafter was trained for
     source: str                     # which format described it
+
+    @property
+    def format(self):
+        """The published format (eagle3, peagle, dflash, dflash2, dspark, dspine): the name the library's drafter technique of
+        its arithmetic is registered under (models/techniques/drafters, DRAFTERS)."""
+        return self.source.split(":", 1)[-1]
 
     @property
     def drafts_per_pass(self):
@@ -128,6 +136,14 @@ def _speculators(config, source, target_layers):
                    verifier if isinstance(verifier, str) else None, "speculators:" + config["speculators_model_type"])
 
 
+def _native_block_format(architectures):
+    """The published format of a native block drafter with a dflash_config: DSpine (a DSpine architecture: DFlash
+    layers with a code bridge), DFlash 2 (a DFlash2 architecture), else DFlash."""
+    if any("DSpine" in a for a in architectures):
+        return "dspine"
+    return "dflash2" if any("DFlash2" in a for a in architectures) else "dflash"
+
+
 def read_drafter(config, source=CONFIG_NAME, target_layers=None):
     """The Drafter a parsed drafter config.json describes, or None when it is not a hidden-state drafter.
 
@@ -154,7 +170,7 @@ def read_drafter(config, source=CONFIG_NAME, target_layers=None):
                           None if mask is None else _int(mask, source, "mask_token_id"),
                           _bool(section, "sample_from_anchor", source, _bool(config, "sample_from_anchor", source, False)),
                           _bool(section, "causal", source, False), _bool(config, "enable_confidence_head", source, False),
-                          None, None, "dflash" if isinstance(dflash, Mapping) else "dspark")
+                          None, None, _native_block_format(arch) if isinstance(dflash, Mapping) else "dspark")
         return _checked(drafter, target_layers, source)
     if any("EAGLE3" in a.upper() for a in arch):
         section = config.get("eagle_config") if isinstance(config.get("eagle_config"), Mapping) else {}

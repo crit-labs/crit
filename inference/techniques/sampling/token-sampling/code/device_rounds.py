@@ -51,13 +51,13 @@ import warnings
 import torch
 
 HERE = Path(__file__).resolve().parent
-SAMPLE, DRAFT, ACCEPT, RESIDUAL = 0, 1, 2, 3     # crit::core::DrawPurpose
+SAMPLE, DRAFT, ACCEPT, RESIDUAL, RACE = 0, 1, 2, 3, 5     # crit::core::DrawPurpose
 MAX_TOP_K = 64
 WORD = 0xFFFFFFFF
 ONE = 0x3F800000                                 # the bits of FP32 1.0
 KERNELS = ("native", "torch")                    # sampling.cu built at load, or the torch law
 
-_NATIVE = {}   # device -> the extension module built for it (None where it did not build), once a process
+_WARNED = set()   # devices whose kernel did not build, said once a process
 KERNEL = "token-sampling"   # crit's kernel of the sampling law (plugin.json "kernels")
 
 
@@ -81,9 +81,9 @@ class Native:
     def layout(self):
         return self.module.layout()
 
-    def pack_request(self, temperature=0.0, top_p=1.0, min_p=0.0, top_k=0, seed=0, stream=0, position=0):
+    def pack_request(self, temperature=0.0, top_p=1.0, min_p=0.0, top_k=0, seed=0, stream=0, position=0, race=False):
         return self.module.pack_request(float(temperature), float(top_p), float(min_p), int(top_k),
-                                        int(seed) & ((1 << 64) - 1), int(stream), int(position))
+                                        int(seed) & ((1 << 64) - 1), int(stream), int(position), bool(race))
 
     def scratch_bytes(self, vocab, rows):
         return self.module.scratch_bytes(int(vocab), int(rows))
@@ -118,20 +118,20 @@ def native(device):
     """crit's kernel token-sampling (the sampling law, built for `device` by crit's kernel build with the engine's
     tuning or its default knobs, crit_plugins.kernels.load_kernel; recorded in the engine's facts; built once a
     process) as a Native of the caller's own; None on a CPU device or where it does not build here (no CUDA
-    compiler, no crit_kernels: recorded as the kernel's fallback with its reason), and the torch law serves."""
+    compiler, no crit_kernels: recorded as the kernel's fallback with its reason), and the torch law serves. Asked of
+    Core for every engine (Core keeps the build once a process): each engine's record then names the kernel, so
+    its facts and its fingerprint (crit_plugins.fingerprint) are the same for every engine of the package."""
     device = torch.device(device)
     if device.type != "cuda":
         return None
-    key = str(device)
-    if key not in _NATIVE:
-        from crit_plugins.kernels import load_kernel, plugin_folder
-        # the plugin whose package imports this code: token-sampling, or token-constraints over it as a source
-        module = load_kernel(KERNEL, folder=plugin_folder(__name__, HERE.parent))
-        if module is None:
-            warnings.warn("token-sampling: crit's kernel token-sampling did not build here; rounds sample with the "
-                          "torch law instead")
-        _NATIVE[key] = module
-    return Native(_NATIVE[key]) if _NATIVE[key] is not None else None
+    from crit_plugins.kernels import load_kernel, plugin_folder
+    # the plugin whose package imports this code: token-sampling, or token-constraints over it as a source
+    module = load_kernel(KERNEL, folder=plugin_folder(__name__, HERE.parent))
+    if module is None and str(device) not in _WARNED:
+        _WARNED.add(str(device))
+        warnings.warn("token-sampling: crit's kernel token-sampling did not build here; rounds sample with the "
+                      "torch law instead")
+    return Native(module) if module is not None else None
 
 
 # --- Core's Philox draw in torch (int64 arithmetic, exact): the torch law's uniforms -------------------------------
@@ -167,6 +167,23 @@ def uniforms(seed, position, stream, purpose):
     streams (broadcast together), FP64; bit-identical to crit::core::uniform and sampling.uniform."""
     seed, position = torch.as_tensor(seed), torch.as_tensor(position)
     return uniform_words(seed & WORD, (seed >> 32) & WORD, position & WORD, (position >> 32) & WORD, stream, purpose)
+
+
+def race_tokens(order, weights, seed, position, stream):
+    """The race draw (sampling.race) of rows of candidates: order [n][m] token ids, weights [n][m] FP64 (0 outside the
+    kept set), seed, position and stream [n] int64: per row the kept token with the least log E_t - log w_t (the
+    lower id on a tie), -1 where nothing is kept; capture-safe, every candidate's uniform bit-identical to
+    sampling.race_uniform."""
+    seed, position = seed[:, None], position[:, None]
+    high = ((position >> 32) + order) & WORD
+    u = uniform_words(seed & WORD, (seed >> 32) & WORD, position & WORD, high, stream[:, None], RACE)
+    kept = weights > 0
+    score = torch.where(kept, torch.log(-torch.log1p(-u)) - torch.log(torch.where(kept, weights, 1.0)),
+                        torch.full_like(weights, float("inf")))
+    best = score.min(-1, keepdim=True).values
+    ties = torch.where((score == best) & kept, order, torch.full_like(order, 1 << 62))
+    found = ties.min(-1).values
+    return torch.where(found < 1 << 62, found, torch.full_like(found, -1))
 
 
 def _signed(seed):
@@ -251,8 +268,11 @@ class RoundState:
     rows, its partial sums) is scratch: every launch takes it from `scratch`, the engine's (crit_plugins.memory's
     Scratch; one of the state's own without)."""
 
-    def __init__(self, rows, widest, vocab, device, logprobs=0, kernel="native", scratch=None):
+    def __init__(self, rows, widest, vocab, device, logprobs=0, kernel="native", scratch=None, draw="inverse"):
         self.rows, self.widest, self.vocab, self.device = rows, widest, vocab, torch.device(device)
+        if draw not in ("inverse", "race"):
+            raise ValueError(f"draws are inverse and race, not {draw!r}")
+        self.draw = draw   # the sampler's draw option: every request the rounds stage draws by it
         self.top, self.kernel = int(logprobs), kernel
         if not 0 <= self.top <= MAX_TOP_K:
             raise ValueError(f"rounds report up to {MAX_TOP_K} alternatives, not {logprobs}")
@@ -261,11 +281,12 @@ class RoundState:
         self.native = native(self.device) if kernel == "native" else None
         cols = widest + 1
         dev = dict(device=self.device)
-        # The rules of each slot for the torch law: temperature, top_p, min_p, top_k (FP64); seed, stream (int64).
+        # The rules of each slot for the torch law: temperature, top_p, min_p, top_k (FP64); seed, stream, race (int64:
+        # 1 where the slot draws by the race, sampling.race).
         self.h_rules = torch.zeros(rows, 4, dtype=torch.float64)
-        self.h_ints = torch.zeros(rows, 2, dtype=torch.int64)
+        self.h_ints = torch.zeros(rows, 3, dtype=torch.int64)
         self.rules = torch.zeros(rows, 4, dtype=torch.float64, **dev)
-        self.ints = torch.zeros(rows, 2, dtype=torch.int64, **dev)
+        self.ints = torch.zeros(rows, 3, dtype=torch.int64, **dev)
         self.drafts = torch.zeros(rows * max(widest, 1), dtype=torch.int32, **dev)
         self.predictions = torch.zeros(rows * cols, dtype=torch.int32, **dev)
         self.tokens = torch.zeros(rows, dtype=torch.int32, **dev)
@@ -301,7 +322,8 @@ class RoundState:
 
     def _request(self, slot, rule):
         packed = self.native.pack_request(rule.get("temperature", 0.0), rule.get("top_p", 1.0), rule.get("min_p", 0.0),
-                                          rule.get("top_k", 0), rule.get("seed", 0), rule.get("stream", 0), 0)
+                                          rule.get("top_k", 0), rule.get("seed", 0), rule.get("stream", 0), 0,
+                                          rule.get("draw", self.draw) == "race")
         b = self.request_bytes
         self.requests[slot * b:(slot + 1) * b].copy_(packed)
 
@@ -330,10 +352,13 @@ class RoundState:
         seed, stream = int(params.get("seed", 0)), int(params.get("stream", 0))
         if not 0 <= seed < 1 << 64 or not 0 <= stream <= WORD:
             raise ValueError("seed is unsigned 64-bit and stream unsigned 32-bit")
+        draw = params.get("draw", self.draw)
+        if draw not in ("inverse", "race") or (draw == "race") != (self.draw == "race"):
+            raise ValueError(f"the rounds draw by {self.draw} (the sampler's draw option), not {draw!r}")
         rule = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "min_p": min_p, "seed": seed,
-                "stream": stream}
+                "stream": stream, "draw": draw}
         self.h_rules[slot] = torch.tensor([temperature, top_p, min_p, float(top_k)], dtype=torch.float64)
-        self.h_ints[slot] = torch.tensor([_signed(seed), stream], dtype=torch.int64)
+        self.h_ints[slot] = torch.tensor([_signed(seed), stream, int(draw == "race")], dtype=torch.int64)
         self.rules[slot].copy_(self.h_rules[slot])
         self.ints[slot].copy_(self.h_ints[slot])
         if self.native is not None:
@@ -370,6 +395,7 @@ class RoundSampling:
     """The sampler's rounds:sampler extension over a RoundState; CoreSampler mixes it in."""
 
     _round, kernel, scratch = None, "native", None   # scratch: the engine's (the plugin's context.scratch)
+    draw = "inverse"   # the sampler's draw option (sampling.DRAWS)
 
     def __init__(self):
         self._staged = {}   # slot -> the params staged there, kept across a reserve() of other buffers
@@ -379,11 +405,12 @@ class RoundSampling:
         `logprobs` ranked alternatives per emitted column (0: the chosen token's only); call it once before capturing
         rounds. Returns the round state."""
         found = self._round
-        if found is None or (found.rows, found.widest, found.vocab, found.device, found.top, found.kernel) != (
-                rows, widest, vocab, torch.device(device), int(logprobs), self.kernel):
+        if found is None or (found.rows, found.widest, found.vocab, found.device, found.top, found.kernel,
+                             found.draw) != (rows, widest, vocab, torch.device(device), int(logprobs), self.kernel,
+                                             self.draw):
             if found is not None:
                 found.close()
-            self._round = RoundState(rows, widest, vocab, device, logprobs, self.kernel, self.scratch)
+            self._round = RoundState(rows, widest, vocab, device, logprobs, self.kernel, self.scratch, self.draw)
             for slot, params in sorted(self._staged.items()):   # the rules staged before, in the new buffers
                 if slot < rows:
                     self._round.stage(slot, params)
@@ -445,9 +472,13 @@ class RoundSampling:
                 ids = column[:, 1:1 + MAX_TOP_K].long().clamp(0, x.shape[-1] - 1)
                 column[:, 1:1 + MAX_TOP_K] = targets[ids].to(torch.int32)
                 tokens = torch.where(tokens >= 0, targets[tokens.clamp(min=0)], tokens)   # -1: nothing selectable
+            # A race row's draft is drawn with the target's own keys: it keeps no law, so verify takes the target's
+            # own draw for it (the greedy-draft rule), and it stands exactly when the two races agree.
+            column[:, 0] = torch.where(state.ints[:rows, 2] > 0, torch.zeros_like(column[:, 0]), column[:, 0])
             laws[:, depth].copy_(column)
             return tokens
         tokens, law = _torch_sample(x, state, rows, _out_count(view)[:rows] + depth, DRAFT)
+        law = torch.where(state.ints[:rows, 2:3] > 0, torch.zeros_like(law), law)
         if targets is not None:
             mapped = torch.zeros(rows, state.vocab, dtype=law.dtype, device=law.device)
             law = mapped.scatter_add_(1, targets[None, :].expand(rows, -1), law)
@@ -603,16 +634,27 @@ def _walk(weights, target):
 def _row_rules(state, rows, repeat):
     rules = state.rules[:rows].repeat_interleave(repeat, 0)
     ints = state.ints[:rows].repeat_interleave(repeat, 0)
-    return rules[:, 0], rules[:, 1], rules[:, 2], rules[:, 3], ints[:, 0], ints[:, 1]
+    return rules[:, 0], rules[:, 1], rules[:, 2], rules[:, 3], ints[:, 0], ints[:, 1], ints[:, 2] > 0
+
+
+def _draw(order, weights, total, seed, positions, stream, race, purpose, races):
+    """Each row's pick in rank order (index into order): Core's walk with the `purpose` uniform, or the race's for race
+    rows (whatever the purpose: the race is keyed by position and token); `races`: whether any row may race (the
+    sampler's draw option), so a capture holds the race whenever a later request may take it."""
+    pick = _walk(weights, uniforms(seed, positions, stream, purpose) * total)
+    if races:
+        tokens = race_tokens(order, weights, seed, positions, stream)
+        at = (order == tokens[:, None]).long().argmax(-1)
+        pick = torch.where(race & (tokens >= 0), at, pick)
+    return pick
 
 
 def _torch_sample(x, state, rows, positions, purpose, repeat=1):
     """One draw per row of x ([rows * repeat][vocab], `repeat` rows per request) at positions [rows * repeat]:
     (tokens int64, dense laws [rows * repeat][vocab])."""
-    temperature, top_p, min_p, top_k, seed, stream = _row_rules(state, rows, repeat)
+    temperature, top_p, min_p, top_k, seed, stream, race = _row_rules(state, rows, repeat)
     order, weights, total, greedy = _law(x, temperature, top_p, min_p, top_k)
-    u = uniforms(seed, positions, stream, purpose)
-    pick = _walk(weights, u * total)
+    pick = _draw(order, weights, total, seed, positions, stream, race & ~greedy, purpose, state.draw == "race")
     tokens = order.gather(1, pick[:, None])[:, 0]
     law = torch.zeros_like(weights).scatter_(1, order, weights / total[:, None]).float()
     return tokens, law
@@ -623,11 +665,12 @@ def _torch_verify(x, state, rows, width, drafts, out_count, dense):
     cols = width + 1
     vocab = x.shape[-1]
     flat = x.reshape(rows * cols, vocab)
-    temperature, top_p, min_p, top_k, seed, stream = _row_rules(state, rows, cols)
+    temperature, top_p, min_p, top_k, seed, stream, race = _row_rules(state, rows, cols)
     column = torch.arange(cols, device=x.device).repeat(rows)
     positions = out_count.repeat_interleave(cols) + column
     order, weights, total, greedy = _law(flat, temperature, top_p, min_p, top_k)
-    own = order.gather(1, _walk(weights, uniforms(seed, positions, stream, SAMPLE) * total)[:, None])[:, 0]
+    own = order.gather(1, _draw(order, weights, total, seed, positions, stream, race & ~greedy, SAMPLE,
+                                state.draw == "race")[:, None])[:, 0]
     if not width or dense is None:
         return own.view(rows, cols)
     d = torch.cat([drafts, torch.full_like(drafts[:, :1], -1)], dim=1).reshape(-1)
@@ -638,7 +681,7 @@ def _torch_verify(x, state, rows, width, drafts, out_count, dense):
     pd = p_full.gather(1, dd[:, None])[:, 0]
     qd = q_rows.gather(1, dd[:, None])[:, 0]
     # A draft its law gives no mass (no law: a copy) takes the target's own draw, as a greedy draft does.
-    valid = (d >= 0) & (d < vocab) & (column < width) & ~greedy & (qd > 0)
+    valid = (d >= 0) & (d < vocab) & (column < width) & ~greedy & (qd > 0) & ~race
     accept = uniforms(seed, positions, stream, ACCEPT) * qd < pd
     residual = (p_sorted - q_rows.gather(1, order)).clamp(min=0) * (weights > 0)
     mass = residual.sum(-1)

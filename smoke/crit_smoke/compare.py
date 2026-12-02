@@ -63,18 +63,16 @@ def delta(x, y):
     return largest
 
 
-def compare(a, b, tolerance):
-    """Compare rows of the same positions from two paths. Returns (ok, summary) with the mean and largest delta
-    (`delta`) of the rows, the share of large deltas and of top-1 disagreements outside a tie, and
-    the first row outside the tolerance."""
+def measure(a, b, tolerance):
+    """The rows of the same positions from two paths, measured: {rows, mean, max, big, disagree, first} (the mean and
+    largest delta, the rows over the tolerance's large delta, the top-1 disagreements outside its tie, the first row
+    with either), or {"problem": why they cannot be compared}."""
     if len(a) != len(b):
-        return False, f"{len(a)} rows against {len(b)}"
-    if not a:
-        return True, "no rows"
+        return {"problem": f"{len(a)} rows against {len(b)}"}
     deltas, big, disagree, first = [], 0, 0, None
     for index, (x, y) in enumerate(zip(a, b)):
         if x[0] != y[0]:
-            return False, f"row {index} scores token {x[0]} on one path and {y[0]} on the other"
+            return {"problem": f"row {index} scores token {x[0]} on one path and {y[0]} on the other"}
         apart = delta(x, y)
         deltas.append(apart)
         large = apart > tolerance["big"]
@@ -84,15 +82,39 @@ def compare(a, b, tolerance):
         disagree += differs
         if first is None and (large or differs):
             first = index
-    mean = sum(deltas) / len(deltas)
-    free = tolerance["free"]
-    ok = (mean <= tolerance["mean"] and big <= tolerance["big_share"] * len(a) + free
-          and disagree <= tolerance["disagree_share"] * len(a) + free)
-    summary = (f"{len(a)} rows, mean delta {mean:.4f}, max {max(deltas):.3f}, {big} large, "
-               f"{disagree} top-1 disagreements")
-    if first is not None:
-        summary += f", first at row {first}"
-    return ok, summary
+    return {"rows": len(a), "mean": sum(deltas) / len(deltas) if deltas else 0.0, "max": max(deltas, default=0.0),
+            "big": big, "disagree": disagree, "first": first}
+
+
+def within(measured, tolerance, what=("mean", "big", "disagree")):
+    """Whether measured rows (measure) keep the tolerance's limits on `what`: the mean delta, the share of large
+    rows, the share of top-1 disagreements (each beyond the tolerance's `free` rows)."""
+    if "problem" in measured:
+        return False
+    n, free = measured["rows"], tolerance["free"]
+    limits = {"mean": measured["mean"] <= tolerance["mean"],
+              "big": measured["big"] <= tolerance["big_share"] * n + free,
+              "disagree": measured["disagree"] <= tolerance["disagree_share"] * n + free}
+    return all(limits[key] for key in what)
+
+
+def compare(a, b, tolerance):
+    """Compare rows of the same positions from two paths. Returns (ok, summary) with the mean and largest delta
+    (`delta`) of the rows, the share of large deltas and of top-1 disagreements outside a tie, and
+    the first row outside the tolerance."""
+    measured = measure(a, b, tolerance)
+    if "problem" in measured:
+        return False, measured["problem"]
+    if not measured["rows"]:
+        return True, "no rows"
+    return within(measured, tolerance), summary(measured)
+
+
+def summary(measured):
+    """measure's rows in words."""
+    text = (f"{measured['rows']} rows, mean delta {measured['mean']:.4f}, max {measured['max']:.3f}, "
+            f"{measured['big']} large, {measured['disagree']} top-1 disagreements")
+    return text + (f", first at row {measured['first']}" if measured["first"] is not None else "")
 
 
 def same_tokens(first, rows, second, tie):

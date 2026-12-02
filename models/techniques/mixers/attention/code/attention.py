@@ -16,6 +16,7 @@ class Attention:
     heads (a config's own per-layer entry first, the model's by default), `scale` is the attention's scale where it is not head_dim ** -0.5, and
     `value_norm: true` norms each value head (an RMSNorm without a weight). A layer that stores no v_proj takes its
     values from the key projection's rows, before the keys' norm and rotation."""
+    trees = True   # it reads a draft tree's ancestor masks (the models core's tree verify)
 
     def __init__(self, model, layer, prefix, spec):
         m = self.m = model
@@ -103,6 +104,8 @@ class Attention:
     def attend(self, q, gate, pool, batch, ctx, t, dtype, **extra):
         if self.window:
             extra["sliding"] = self.window
+        if getattr(ctx, "parents", None) is not None:   # a draft tree's columns: each sees its ancestors and itself
+            extra["parents"] = ctx.parents
         if self.sinks is not None:
             extra["sinks"] = self.sinks
         a = self.m.attention.forward(self.layer, q, pool, batch, scale=self.scale, **extra)

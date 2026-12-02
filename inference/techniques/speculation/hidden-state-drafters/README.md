@@ -90,13 +90,18 @@ round's draft before its threshold, all on the device, so the cut learns without
 | [drafting.py](code/drafting.py) | Host reference: `eagle_inputs`, `block_input`, `block_drafts`, `map_tokens`, `scatter_law`, `truncate` |
 
 
-## What the engine supplies
+## What the library supplies, and what the engine supplies
 
-The drafter's arithmetic as published (EAGLE-3's fc over the fused taps, its decoder layer
-and head; DFlash's layers with target-context injection), the target's tap writes in verify
-and prefill, the drafter's KV, and the argmax over the drafter's head (for example
-[draft-vocabulary-subset](../draft-vocabulary-subset/README.md)'s gather-argmax). A round
-with an EAGLE-3 drafter:
+The models core supplies the target's side for any model plugin whose residual gives its running row: the folder its
+option `draft_folder` names, when Core's reader describes it, is the model's device draft head, its taps the residual
+stream the target's verify and prompt chunks keep (`taps:hidden-states`,
+[model-template](../../../../models/core/model-template/README.md)). The drafter's arithmetic as published is a model
+technique registered under the drafter's format: [dflash-drafter](../../../../models/techniques/drafters/dflash-drafter/README.md)
+(`dflash`, `dflash2`, `dspine`) and [eagle-drafter](../../../../models/techniques/drafters/eagle-drafter/README.md) (`eagle3`),
+each engine-tested against its publisher's implementation. A format no technique covers is
+refused at load, naming it; an engine may still write its own (EAGLE-3's fc over the fused taps, its decoder layer and
+head, the drafter's KV and the argmax over its head, for example
+[draft-vocabulary-subset](../draft-vocabulary-subset/README.md)'s gather-argmax). A round with an EAGLE-3 drafter:
 
 ```text
 draft:  enqueue_eagle_ingest(control, result) -> catch-up tokens/positions; drafter over them (taps of those columns)

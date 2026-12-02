@@ -74,6 +74,12 @@ class ChunkState:
         self.boundary[:, target] = self.boundary[:, source]
         self.held[target] = self.held[source]
 
+    def views(self, i):
+        """The held tokens of sequence index i as device views (the pool's tier_views: its states are the boundary):
+        their count, then [q, k, v, g, b] of every layer over the sequence's whole room."""
+        lo = i * self.room
+        return [self.held[i:i + 1]] + [buf[:, lo:lo + self.room] for buf in (self.q, self.k, self.v, self.g, self.b)]
+
     def live_state(self, li, i, scale):
         """The state after the held tokens: the chunk's prefill from the boundary (a new tensor)."""
         state = self.boundary[li, i].clone()

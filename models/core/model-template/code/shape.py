@@ -26,27 +26,34 @@ PAGE = 16             # KV page tokens where the kv_cache plugin states none (it
 # in speed the 8- or 4-bit one the mode's arithmetic starts from, otherwise the stored one. kv's auto is resolved
 # with the checkpoint (its static scales: Shape), the others here.
 SPEED_PRECISION = {"mtp_encode": ("nvfp4", "bf16"), "mtp_kv": ("fp8:row", "bf16")}
+# The draft-only re-encodings mtp_encode's auto takes in speed, smallest first: the first one the projections slot's
+# plugin says it makes (its fact projections:draft-<encoding>), else the matrices as stored.
+DRAFT_ENCODINGS = ("nvfp4", "fp8")
 
 
-def precision(options):
+def precision(options, facts=None):
     """options with the draft layer's precision options left on auto resolved by the quality mode (SPEED_PRECISION:
     (speed's, the others')): its matrices NVFP4 and its KV pages fp8:row in speed, as stored and BF16 otherwise. The
     drafter's precision changes no published token, since the target verifies every draft: in speed the smaller
-    reads only cost acceptance where they cost any."""
+    reads only cost acceptance where they cost any. facts: the selection's facts of a slot (Shape's), whose
+    projections facts name the re-encodings its plugin makes; mtp_encode's auto in speed takes the smallest of them
+    (DRAFT_ENCODINGS), and stays as stored where the plugin makes none (projections-dense). Without facts every
+    re-encoding counts as made."""
     speed = quality_mode() == "speed"
-    return {**options, **{name: chosen[0] if speed else chosen[1] for name, chosen in SPEED_PRECISION.items()
+    chosen = dict(SPEED_PRECISION)
+    if speed and facts is not None:
+        made = set(facts("projections"))
+        chosen["mtp_encode"] = (next((e for e in DRAFT_ENCODINGS if f"projections:draft-{e}" in made), "bf16"), "bf16")
+    return {**options, **{name: pick[0] if speed else pick[1] for name, pick in chosen.items()
                           if options.get(name) == "auto"}}
 
 
 def _own_price(layers, kv_heads, head_dim, dtype="bf16", value_dim=None):
-    """A position's bytes in a pool as the model counts them where the kv_cache plugin prices none: keys and values at
-    the page type's width, a row-scaled type's FP32 scales beside them."""
-    element = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "fp8:row": 1, "int8": 1}[dtype]
-    values = head_dim if value_dim is None else int(value_dim)
-    found = layers * kv_heads * (head_dim + values) * element
-    if dtype in ("fp8:row", "int8"):
-        found += 2 * layers * kv_heads * 4
-    return found
+    """A position's bytes in a pool as the model counts them where the kv_cache plugin prices none: attention-state's
+    own pricing of its page types (keys and values at the page type's width, a row-scaled type's FP32 scales beside
+    them), the one table of them."""
+    from ..rope.pages import position_bytes
+    return position_bytes(layers, kv_heads, head_dim, dtype, value_dim)
 
 
 class Shape:
@@ -62,8 +69,8 @@ class Shape:
         block that serves a layer only beside some slot's fact reads (serves: a mixer's `otherwise`)."""
         from crit_models.config import architecture
         config = architecture(config)   # the generic fields and the mechanisms' sections and rules (crit_models)
-        self.options, self.layout = precision(options), layout
         self.slot_facts = facts or (lambda slot: ())
+        self.options, self.layout = precision(options, facts), layout
         self.instead = {}   # {layer kind: why its mixer runs the layout's `otherwise` block} (_spec)
         options = self.options
         found, joins, drafts = library()   # the model techniques the core mounts, then the model plugin's own
@@ -110,6 +117,23 @@ class Shape:
         # in the checkpoint under the draft prefix or in a companion folder of its own (companion.py)
         self.draft_block = self.draft_companion = None
         self.taps = ()   # the layer applications whose entry rows a drafter technique reads (residual.py)
+        # A published hidden-state drafter in the folder option draft_folder names drafts whatever the layout's draft
+        # names, through the drafter technique of its format (companion.py: published)
+        published = None
+        if drafter and options["draft_folder"]:
+            from .companion import published as published_in
+            formats = layout.get("companions") or {}
+            published = published_in(options["draft_folder"], target_layers=len(self.sources))
+            if published is not None:
+                published.names = (formats.get(published.drafter.format) or {}).get("names")
+                if published.drafter.format not in self.drafters:
+                    raise ValueError(f"model-template: the draft folder {options['draft_folder']} holds a "
+                                     f"{published.drafter.format} drafter, whose arithmetic no mounted drafter "
+                                     f"technique gives ({', '.join(sorted(self.drafters)) or 'none'})")
+                wanted, self.mtp = False, False
+                self.draft_companion = published
+                self.draft_block = self.drafters[published.drafter.format](
+                    self, None, {"block": published.drafter.format, "companion": published.drafter.format})
         if wanted and kind != "mtp":
             if kind not in self.drafters:
                 raise ValueError(f"model-template: the layout drafts from {kind!r}, which no mounted drafter "
@@ -123,13 +147,14 @@ class Shape:
             elif self.drafters[kind].stored(checkpoint, self.draft_prefix):
                 self.draft_block = self.drafters[kind](self, self.draft_prefix, draft)
         self.width = int(options["width"]) if self.mtp or self.draft_block is not None else 0
-        # The decoder's tensor prefix: where layer 0's anchor tensor is, outside the draft layer.
-        anchor = "layers.0." + self.residual.anchor()
-        prefixes = [n[:-len(anchor)] for n in ck.names() if n.endswith(anchor)
-                    and not (self.draft_prefix and n.startswith(self.draft_prefix))]
-        if not prefixes:
-            raise ValueError("model-template: no decoder layer 0 in the checkpoint")
-        self.prefix = sorted(prefixes, key=len)[0]   # "model.language_model." or "model."
+        # The decoder's tensor prefix ("model.language_model.", "model."): where layer 0's anchor tensor is, outside
+        # the draft layer, as the checkpoint's view finds it (crit_models.checkpoint; the names are the rules' already)
+        from crit_models.checkpoint import CheckpointView
+        self.view = CheckpointView(config, ck.names(), draft_prefixes=(self.draft_prefix,))
+        try:
+            self.prefix = self.view.decoder_prefix(self.residual.anchor())
+        except ValueError:
+            raise ValueError("model-template: no decoder layer 0 in the checkpoint") from None
         # The attention layers whose keys and values the model's KV pools hold (a mixer may keep its own: keeps_kv),
         # and the pages' type.
         self.full = [i for i, k in enumerate(self.kinds) if k != "linear_attention"
@@ -138,6 +163,9 @@ class Shape:
         self.kv_dtype = options["kv"]
         if self.kv_dtype == "auto":
             self.kv_dtype = "fp8" if scales else "fp8:row" if quality_mode() == "speed" else "bf16"
+        if self.kv_dtype == "nvfp4" and quality_mode() != "speed":
+            raise ValueError("model-template: nvfp4 KV pages are quality mode speed's (every attention read changes "
+                             "more than fp8:row's): state quality speed, or choose kv bf16 or fp8:row")
         if self.kv_dtype == "fp8" and not scales:
             raise ValueError("model-template: fp8 KV pages take the checkpoint's static k_scale and v_scale, which it "
                              "does not store: choose kv bf16 or fp8:row")
@@ -212,6 +240,43 @@ class Shape:
     def layer_prefix(self, layer):
         """The tensor prefix of the checkpoint layer that layer `layer` runs (its source)."""
         return f"{self.prefix}layers.{self.sources[layer]}."
+
+    # -- draft trees -----------------------------------------------------------------------------------------------------
+    def state_kinds(self):
+        """The states the model keeps across steps (crit_core.model.config STATE_KINDS): kv where a layer keeps keys
+        and values, recurrent where a layer is linear attention, window where a block keeps a convolution's window."""
+        kinds = ["kv"] if self.full else []
+        if "linear_attention" in self.kinds:
+            kinds.append("recurrent")
+        if any(d["kind"] == "window" for d in self.declared):
+            kinds.append("window")
+        return kinds
+
+    def check_trees(self, drafter, attention, attention_facts, head=None, token_window=None, mixers=None):
+        """Refuse draft trees (the drafter plugin `drafter`) where the model cannot verify them: ValueError naming every
+        reason, the one text at load (ComposedModel._check_trees, over the blocks made) and before it (the plugin's
+        resolve(), from the layout and the config alone: the reasons the blocks' classes and the layer kinds give).
+        head: why the draft head drafts one chain (known at load). Recurrent states and convolution windows, which
+        follow one chain a row, are the drafter's declared supports (draft-trees' manifest), which Core holds the
+        model's state kinds to (state_kinds) before this runs; token_window:
+        whether a block reads each token's window of ids (known at load); mixers: [(mixer class, sliding window)] a
+        layer (default: each layer's block class and window from the layout)."""
+        if mixers is None:
+            mixers = [(self._block(self._layer_spec(i)["block"]), self._window(i)) for i in range(self.layers)]
+        # A linear-attention layer's mixer is the drafter's declared supports' to refuse (its layer kind)
+        mixers = [mixer for mixer, kind in zip(mixers, self.kinds) if kind != "linear_attention"]
+        found = [head] if head else []
+        if "attention:tree" not in attention_facts:
+            found.append(f"the attention plugin {attention} provides no attention:tree")
+        if token_window:
+            found.append("its blocks read each token's window of ids, which follows one chain a row")
+        chain = sorted({cls.__name__ for cls, window in mixers if not cls.__dict__.get("trees", False) or window})
+        if chain:
+            found.append(f"its layers' mixers ({', '.join(chain)}) read no ancestor masks (attention without a "
+                         "sliding window does)")
+        if found:
+            raise ValueError(f"model-template verifies draft trees ({drafter}) over attention layers alone: "
+                             f"{'; '.join(found)}")
 
     # -- the layout ------------------------------------------------------------------------------------------------------
     def _spec(self, kind, name=None):

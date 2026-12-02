@@ -7,6 +7,8 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+for _folder in ("inference/core/python", "cli"):   # crit.models mounts the model techniques (TreeHeadTests)
+    sys.path.insert(0, str(ROOT / _folder))
 
 
 def load():
@@ -30,24 +32,130 @@ def random_drafter(seed, vocab=12):
     return rows
 
 
-class ChainHeadTests(unittest.TestCase):
-    def test_a_model_plugin_s_chain_head_does_not_claim_a_tree_head(self):
-        # The models core's MTP head drafts one chain a row: a model plugin whose layout has a draft layer provides
-        # draft:head-device and not draft:head-tree, which draft-trees needs, so the pair is refused at resolve
-        # (draft-trees' own tests show the refusal).
+class TreeHeadTests(unittest.TestCase):
+    """The models core's MTP head drafts trees (draft:head-tree): a model plugin whose layout has an MTP draft layer
+    provides it, and the head's frontier entries, run as one pass of the MTP layer's own tree under ancestor masks,
+    give each entry the logits of the chain along its path; a tree round's commit lays the accepted path's features
+    where the next catch-up reads them."""
+
+    def test_model_plugins_with_an_mtp_layer_provide_the_tree_head(self):
         import json
-        manifest = lambda folder: json.loads((folder / "plugin.json").read_text(encoding="utf-8"))
+        manifest = lambda folder: json.loads((folder / "plugin.json").read_text(encoding="utf-8"))   # noqa: E731
         trees = manifest(ROOT / "inference" / "techniques" / "speculation" / "draft-trees")
         self.assertIn("draft:head-tree", trees["needs"])
         drafting = 0
         for folder in sorted((ROOT / "models" / "cache").glob("*/plugin.json")):
             plugin = manifest(folder.parent)
             layout = json.loads((folder.parent / "layout.json").read_text(encoding="utf-8"))
+            mtp = (layout.get("draft") or {}).get("block", "mtp" if "draft" in layout else None) == "mtp"
             with self.subTest(plugin=plugin["id"]):
-                self.assertEqual("draft:head-device" in plugin.get("provides", []), "draft" in layout)
-                self.assertNotIn("draft:head-tree", plugin.get("provides", []))
-                drafting += "draft" in layout
+                self.assertTrue("draft:head-device" in plugin.get("provides", []) or "draft" not in layout)
+                self.assertEqual("draft:head-tree" in plugin.get("provides", []), mtp)
+                drafting += mtp
         self.assertTrue(drafting)
+
+    def setUp(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        from crit.models import mounted
+        import importlib
+        package = mounted("eagle_drafter").__name__.rsplit(".", 2)[0]
+        self.torch, self.model_module = torch, importlib.import_module(package + ".template.model")
+
+    def fake(self, width=4, vocab=9):
+        """A model whose MTP layer's rows read their ancestors as attention would: a row's hidden state is its input
+        feature plus the terms of the positions before its batch (the pool: written by catch-ups and chains) and of
+        its own column and the columns it may read (a chain's earlier ones, a tree's ancestors), each term its token's
+        row turned by its rotary position."""
+        torch = self.torch
+        from types import SimpleNamespace
+        g = torch.Generator().manual_seed(2)
+        embed, phase = torch.randn(vocab, width, generator=g), torch.randn(11, width, generator=g)
+        out_matrix = torch.randn(width, vocab, generator=g)
+        pool = torch.zeros(1, 64, width)
+
+        def mtp(tokens, features, batch):
+            rows, cols = batch.rows, batch.width + 1
+            writes = batch.positions_t.view(rows, cols)
+            rope = getattr(batch, "tree_positions_t", None)
+            rope = writes if rope is None else rope.view(rows, cols)
+            parents = getattr(batch, "tree_parents_t", None)
+            terms = embed[tokens.view(rows, cols)] * phase[rope % 11]
+            for r in range(rows):
+                pool[r, writes[r]] = terms[r]
+            hidden = features.view(rows, cols, width).float().clone()
+            for r in range(rows):
+                start = int(batch.frontier_t[r])
+                for c in range(cols):
+                    seen = [c]
+                    if parents is None:
+                        seen = list(range(c + 1))
+                    else:
+                        a = c
+                        while int(parents.view(rows, cols)[r, a]) >= 0:
+                            a = int(parents.view(rows, cols)[r, a])
+                            seen.append(a)
+                    hidden[r, c] += pool[r, :start].sum(0) + terms[r, seen].sum(0)
+            hidden = hidden.view(rows * cols, width)
+            return hidden.to(torch.bfloat16), torch.tanh(hidden).to(torch.bfloat16)
+
+        model = SimpleNamespace(torch=torch, device=torch.device("cpu"), hidden=width,
+                                residual=SimpleNamespace(width=width), _mtp=mtp,
+                                _logits_rows=lambda h, draft=False: h.float() @ out_matrix)
+        return model
+
+    def round(self, head, frontier, pending):
+        torch = self.torch
+        tokens = torch.zeros(1, head.cols, dtype=torch.int64)
+        tokens[0, 0] = pending
+        from types import SimpleNamespace
+        view = SimpleNamespace(rows=1, frontier=torch.tensor([frontier]), catch_up_count=torch.tensor([1]),
+                               catch_up_tokens=tokens, hold=torch.zeros(1, dtype=torch.int64))
+        head.catch_up(view)
+        return view
+
+    def test_each_frontier_entry_drafts_the_chain_along_its_path(self):
+        torch = self.torch
+        model = self.fake()
+        tree = self.model_module.MtpHead(model, 1, 6, trees=True)
+        chain = self.model_module.MtpHead(model, 1, 6)
+        for head in (tree, chain):
+            head.features[0, 0] = torch.linspace(-1, 1, 4).to(torch.bfloat16)
+        frontier, pending = 20, 3
+        view = self.round(tree, frontier, pending)
+        root = tree.logits(0, torch.tensor([[pending]]), view, parents=torch.tensor([[-1]]))
+        first = tree.logits(1, torch.tensor([[5, 7]]), view, parents=torch.tensor([[0, 0]]))
+        second = tree.logits(2, torch.tensor([[1, 2, 8]]), view, parents=torch.tensor([[0, 1, 1]]))
+        paths = {(): root[0, 0], (5,): first[0, 0], (7,): first[0, 1], (5, 1): second[0, 0], (7, 2): second[0, 1],
+                 (7, 8): second[0, 2]}
+        for path, logits in paths.items():
+            with self.subTest(path=path):
+                view = self.round(chain, frontier, pending)
+                found = chain.logits(0, torch.tensor([pending]), view)
+                for depth, token in enumerate(path, 1):
+                    found = chain.logits(depth, torch.tensor([token]), view)
+                self.assertTrue(torch.allclose(found[0], logits, atol=1e-5), path)
+        with self.assertRaisesRegex(ValueError, "at most the width"):
+            tree.logits(3, torch.tensor([[1, 2, 3, 4]]), view, parents=torch.tensor([[0, 1, 2, 2]]))
+        with self.assertRaisesRegex(ValueError, "drafts trees where"):
+            chain.logits(1, torch.tensor([[5]]), view, parents=torch.tensor([[0]]))
+
+    def test_a_tree_rounds_commit_lays_the_accepted_path_where_the_catch_up_reads(self):
+        torch = self.torch
+        from types import SimpleNamespace
+        head = self.model_module.MtpHead(self.fake(), 2, 4, trees=True)
+        hidden = torch.arange(2 * 5 * 4, dtype=torch.float32).view(2, 5, 4).to(torch.bfloat16)
+        view = SimpleNamespace(rows=2, width=4, hold=torch.tensor([0, 1]),
+                               tree_path=torch.tensor([[0, 3, 4, -1, -1], [0, -1, -1, -1, -1]]))
+        before = head.features.clone()
+        head.keep_features(view, hidden)
+        self.assertTrue(torch.equal(head.features, before))   # the verify keeps them aside
+        for _ in range(2):                                     # idempotent: a truncation commits again
+            head.commit_round(view)
+            self.assertTrue(torch.equal(head.features[0, :3], hidden[0, [0, 3, 4]]))
+            self.assertTrue(torch.equal(head.features[1], before[1]))   # a held row keeps its features
 
 
 class DraftTreeTests(unittest.TestCase):

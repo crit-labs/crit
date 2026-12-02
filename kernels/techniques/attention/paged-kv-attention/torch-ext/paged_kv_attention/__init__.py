@@ -9,7 +9,14 @@ a sequence lives at slot table[p // page] * page + p % page. Page kinds:
 - "fp8:row": E4M3 codes with an FP32 scale per position and KV head ([pages][page][kv_heads]): scale = max |x| / 448
   (at least 1e-30), code = x / scale rounded to the nearest E4M3 value, ties to even;
 - "int8": INT8 codes with an FP32 scale per position and KV head: scale = max |x| / 127 (at least 1e-30), code = x / scale
-  rounded to the nearest integer, ties to even.
+  rounded to the nearest integer, ties to even;
+- "nvfp4": NVFP4 with an FP32 scale per position and KV head: a row of dim values (a multiple of 16) is dim / 2 + dim /
+  16 bytes ([pages][page][kv_heads][dim / 2 + dim / 16] uint8), its E2M1 codes two a byte (the low nibble first) and
+  an E4M3 scale per 16 values; scale = 1 / g with g = FP32(6 * 448 / max |x|) (1 at or below 2^-100), each block's
+  E4M3 scale its max |x| * g / 6 and each code x * g over it, nearest, ties to the even code: the NVFP4 host codec's
+  rule (crit_plugins.encodings.nvfp4_kv_rows, which write() matches code for code). The split and fused launches,
+  block lists and the Triton prompt chunk read it, decoding in registers (value = e2m1 * e4m3 * scale; the products in
+  the queries' 16-bit type, so no FP4 tensor cores are needed); the flash structures and the CUDA tile do not.
 
 Codes convert exactly to BF16 (or FP16) for the tensor cores; the keys' scale multiplies the scores and the values'
 the probabilities. Softmax in FP32.
@@ -76,7 +83,12 @@ __all__ = ["KINDS", "PIECE", "MAX_COLUMNS", "Derive", "attend", "derive", "cuda_
            "owner", "partitions", "piece_size", "prefill", "prefill_rows", "release", "tile_for", "workspace_floats",
            "write"]
 
-KINDS = {"bf16": 0, "fp16": 0, "fp8": 1, "fp8:row": 2, "int8": 3}
+KINDS = {"bf16": 0, "fp16": 0, "fp8": 1, "fp8:row": 2, "int8": 3, "nvfp4": 4, "nvfp4:decoded": 5}
+# "nvfp4:decoded" (5): nvfp4 rows decoded to the queries' 16-bit type (e2m1 x e4m3, exact) beside their FP32 scales per
+# position and KV head: what an nvfp4 prompt chunk reads on the CUDA tile (decode_nvfp4 makes it once a chunk), the
+# operands and factors the tile's nvfp4 form builds block by block, so the same bits.
+DECODED = 5
+PACKED = 4   # the page kind whose rows pack two values a byte with block scales beside them (nvfp4)
 PIECE = 32          # positions per piece of FP8 or INT8 pages at a 256-wide head (piece_size)
 MAX_COLUMNS = 64    # columns of one row a launch reads (a tree's ancestor masks are 64-bit)
 
@@ -220,6 +232,23 @@ def _check_sinks(sinks, q):
         raise ValueError(f"sinks are contiguous FP32 [{q.shape[1]}] (one a query head) on q's device")
 
 
+def _width(stored, k_kind):
+    """The values a page row holds from its stored width (its last dimension): nvfp4's dim / 2 + dim / 16 bytes hold
+    dim values."""
+    stored = int(stored)
+    if k_kind == PACKED:
+        if stored % 9:
+            raise ValueError(f"nvfp4 page rows are dim / 2 + dim / 16 bytes (a multiple of 9), not {stored}")
+        return stored // 9 * 16
+    return stored
+
+
+def _refuse_packed_flash(k_kind, flash):
+    if k_kind == PACKED and flash and flash != "cuda":
+        raise ValueError("nvfp4 pages read through the split and fused launches, the Triton prompt chunk (flash False) "
+                         "and the CUDA tile (flash \"cuda\"), not the Triton flash structures")
+
+
 def _check_kind(kind, key_scales):
     if kind not in KINDS:
         raise ValueError(f"page kinds are {', '.join(KINDS)}, not {kind!r}")
@@ -314,6 +343,8 @@ def write(keys, values, slots, key_pages, value_pages, kind, key_scales=None, va
                      multipliers=(multipliers[1], multipliers[1]))
     k_kind = _check_kind(kind, key_scales)
     T, hkv, d = keys.shape
+    if k_kind == PACKED and (d % 16 or (values is not None and values.shape[-1] % 16)):
+        raise ValueError("nvfp4 pages hold rows of a multiple of 16 values")
     if T == 0:
         return
     if keys.stride(-1) != 1:
@@ -479,7 +510,8 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
         if blocks is not None or flash:
             raise ValueError("a bias reads the split and fused launches, without block lists or flash structures")
     sliding = _check_sliding(sliding, blocks)
-    hkv, dv = key_pages.shape[-2], value_pages.shape[-1]
+    _refuse_packed_flash(k_kind, flash)
+    hkv, dv = key_pages.shape[-2], _width(value_pages.shape[-1], k_kind)
     R = int(starts.shape[0])
     if flash == "cuda" and blocks is None:
         return _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, firsts, columns, page,
@@ -805,7 +837,7 @@ CUDA_RAMP_SPLITS = 16     # splits a band of a ramp (cuda_ramp)
 CUDA_WIDTHS = (64, 128, 256)
 CUDA_FLAGS = {"counts": 1, "offsets": 2, "tree": 4, "lse": 8, "fresh": 16, "one_row": 32, "pos_t": 64, "first_t": 128,
               "dev_chunk": 256, "one_split": 512, "par64": 1024, "sinks": 2048, "state_out": 4096, "state_in": 8192,
-              "bias": 16384}
+              "bias": 16384, "segment": 32768}
 FUSED_GROUP = 16                  # splits a fused tile's program folds at once at most (scheduling only, never a bit)
 FUSED_WORKSPACE = 64 << 20        # bytes a fused launch's ring of states may take before its groups shrink
 FUSED_PARTIALS = 128 << 20        # workspace bytes (workspace_floats) a fused launch may take as a window launch
@@ -940,11 +972,122 @@ def _cuda_split_knobs(head_dim, value_dim, heads, kv_heads, page, kind):
     return _knobs("cuda-window", _flash_key(head_dim, value_dim, heads, kv_heads, page, KINDS[kind]), 1)
 
 
+def _reads(position, tokens, first, fresh, held):
+    """The positions a prompt chunk reads from its pages: up to its last token's (position + tokens), or before its
+    fresh rows (first); the page table's span where the position lives on the device (not known on the host)."""
+    if torch.is_tensor(position) or (fresh and torch.is_tensor(first)):
+        return int(held)
+    return min(int(held), int(first) if fresh else int(position) + int(tokens))
+
+
+class DecodeBuffer:
+    """Where decode_nvfp4 decodes: at most `nbytes` (keys and values of a range together), taken by take(kbytes,
+    vbytes) -> (keys, values) uint8 buffers, e.g. an engine's planned scratch (crit_plugins.memory's Scratch.take), or
+    by default tensors of the buffer's own, kept and grown to the largest range. A range past it reads in segments."""
+
+    def __init__(self, nbytes, take=None):
+        self.nbytes, self._take, self.held = int(nbytes), take, None
+
+    def positions(self, kv_heads, dim, value_dim, dtype, page):
+        """The most positions (whole pages) a decode into it holds."""
+        per = kv_heads * (dim + value_dim) * torch.empty(0, dtype=dtype).element_size() + 2 * kv_heads * 4
+        return self.nbytes // per // int(page) * int(page)
+
+    def take(self, kbytes, vbytes, device):
+        if self._take is not None:
+            return self._take(kbytes, vbytes)
+        if self.held is None or self.held.numel() < kbytes + vbytes:
+            self.held = torch.empty(kbytes + vbytes, dtype=torch.uint8, device=device)
+        return self.held[:kbytes], self.held[kbytes:kbytes + vbytes]
+
+
+def decode_nvfp4(key_pages, value_pages, key_scales, value_scales, table, page, positions, dim, dtype, buffer=None,
+                 start=0):
+    """A sequence's nvfp4 pages (its page `table`), positions start .. start + positions - 1 (start a multiple of
+    `page`), as "nvfp4:decoded" pages: (keys, values, key scales, value scales, table), the rows e2m1 x e4m3 in `dtype`
+    (exact: the operands the CUDA tile's nvfp4 form builds), the scales as stored, in pages of `page` positions in
+    table order (the new table 0, 1, ...). One Triton launch a page kind, nothing written but the outputs: into
+    `buffer` (a DecodeBuffer) where given, else fresh tensors. None where the rows do not fit the buffer."""
+    page, hkv = int(page), key_pages.shape[-2]
+    count = max(1, -(-int(positions) // page))
+    device = key_pages.device
+    element = torch.empty(0, dtype=dtype).element_size()
+    rows = count * page * hkv
+    kbytes = vbytes = -(-(rows * dim * element + rows * 4) // 64) * 64   # each part 64-byte aligned
+    if buffer is not None:
+        if kbytes + vbytes > buffer.nbytes:
+            return None
+        kb, vb = buffer.take(kbytes, vbytes, device)
+    else:
+        kb = torch.empty(kbytes, dtype=torch.uint8, device=device)
+        vb = torch.empty(vbytes, dtype=torch.uint8, device=device)
+    out = []
+    for stored, scales, held in ((key_pages, key_scales, kb), (value_pages, value_scales, vb)):
+        values = held[:rows * dim * element].view(dtype).view(count, page, hkv, dim)
+        found = held[rows * dim * element:rows * dim * element + rows * 4].view(torch.float32).view(count, page, hkv)
+        width = stored.shape[-1]
+        _kernels._decode_nvfp4_kernel[(-(-rows // 16),)](
+            stored, scales, table, values, found, rows, int(start) // page, PAGE=page, HKV=hkv, N=dim, W=width,
+            BLOCK_R=16, OUT=tl_dtype(dtype), HW_FP8=_hardware_fp8(device))
+        out.append((values, found))
+    (k, ks), (v, vs) = out
+    return k, v, ks, vs, torch.arange(count, dtype=torch.int32, device=device)
+
+
+def tl_dtype(dtype):
+    import triton.language as tl
+    return tl.float16 if dtype == torch.float16 else tl.bfloat16
+
+
+def _prefill_decoded(q, key_pages, value_pages, key_scales, value_scales, table, position, page, reads, d, buffer,
+                     multipliers, scale, out, lse, fresh, first, sinks, sliding, splits, workspace, bias):
+    """prefill(..., flash="cuda") over nvfp4 pages through decoded rows: one decode and one tile launch where the rows
+    fit the buffer, else segments of whole blocks and pages, each decoded in turn into the buffer and read as a pass
+    over one range that continues the state the pass before it left (the tile's F_SEGMENT): the nvfp4 form's bits
+    either way. None where it does not apply (then the nvfp4 form reads)."""
+    hkv = key_pages.shape[-2]
+    cap = buffer.positions(hkv, d, d, q.dtype, page) if buffer is not None else int(reads)
+    if cap <= 0:
+        return None
+    if reads <= cap:
+        found = decode_nvfp4(key_pages, value_pages, key_scales, value_scales, table, page, reads, d, q.dtype, buffer)
+        if found is None:
+            return None
+        dk, dv, dks, dvs, dtable = found
+        return _prefill_cuda(q, dk, dv, "nvfp4:decoded", DECODED, dtable, position, page, dks, dvs, multipliers, scale,
+                             out, lse, fresh, first, sinks, sliding, splits, workspace, bias)
+    if bias is not None or torch.is_tensor(position) or torch.is_tensor(first) or (splits or 1) != 1:
+        return None   # a bias spans the range; positions on the device give the host no segments
+    whole = math.lcm(64, int(page))   # segments of whole blocks (of every block size the tile takes) and pages
+    cap = cap // whole * whole
+    if cap <= 0:
+        return None
+    held = table.shape[0]
+
+    def segment(lo, n):
+        def make():
+            dk, dv, dks, dvs, _ = decode_nvfp4(key_pages, value_pages, key_scales, value_scales, table, page, n, d,
+                                               q.dtype, buffer, start=lo)
+            tab = torch.zeros(held, dtype=torch.int32, device=q.device)   # the range's pages: this segment's own
+            first_page, count = lo // int(page), -(-n // int(page))
+            tab[first_page:first_page + count] = torch.arange(count, dtype=torch.int32, device=q.device)
+            return dk, dv, dks, dvs, tab
+        return make
+    bounds = list(range(0, int(reads), cap))
+    segments = [(lo, (lo + cap) if i + 1 < len(bounds) else 0, segment(lo, min(cap, int(reads) - lo)))
+                for i, lo in enumerate(bounds)]
+    dk, dv, dks, dvs, tab = segments[0][2]()   # the first pass's, which the launch's parameters start from
+    segments[0] = (segments[0][0], segments[0][1], lambda: (dk, dv, dks, dvs, tab))
+    return _prefill_cuda(q, dk, dv, "nvfp4:decoded", DECODED, tab, position, page, dks, dvs, multipliers, scale, out,
+                         lse, fresh, first, sinks, sliding, 1, workspace, None, segments=segments)
+
+
 def cuda_prompt(head_dim, value_dim, dtype, kind, device):
     """Whether prompt chunks of these heads, query dtype and page kind run on the CUDA flash tile on `device`
     (prefill(..., flash="cuda", splits=1): one range a tile, row-invariant, faster than the Triton prompt chunk on the
     GPUs measured): 64-, 128- or 256-wide heads, keys and values of one width, BF16 queries (FP16 over fp16 pages),
-    and a GPU of compute capability 8.0 or newer."""
+    and a GPU of compute capability 8.0 or newer. nvfp4 pages too: the tile stages their packed rows and converts them
+    a block at a time to 16-bit values, exactly."""
     import torch as _t
     want = _t.float16 if kind == "fp16" else _t.bfloat16
     ok = dtype == want if kind in ("bf16", "fp16") else dtype in (_t.bfloat16, _t.float16)
@@ -1127,7 +1270,7 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
                  vsplit, chunk, num_warps, num_stages, ramp=None, sinks=None, sliding=0):
     """attend(..., flash="cuda"): windows through the CUDA flash tile (split launch and merge, or fused)."""
     T, hq, d = q.shape
-    hkv, dv = key_pages.shape[-2], value_pages.shape[-1]
+    hkv, dv = key_pages.shape[-2], _width(value_pages.shape[-1], k_kind)
     R = int(starts.shape[0])
     if hq % hkv or not 1 <= columns <= MAX_COLUMNS or R == 0:
         raise ValueError("query heads a multiple of the KV heads, 1..64 columns a row, one row or more")
@@ -1241,7 +1384,7 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
 
 
 def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multipliers, scale, out, lse, fresh, first,
-                  sinks=None, sliding=0, splits=None, workspace=None, bias=None):
+                  sinks=None, sliding=0, splits=None, workspace=None, bias=None, segments=None):
     """prefill(..., flash="cuda"): the chunk as one row of T columns through the CUDA flash tile, its positions split on
     the device over SPLITS programs a tile (merged), or with one split read in one range and written directly."""
     T, hq, d = q.shape
@@ -1255,7 +1398,8 @@ def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multip
     first = _as(first, torch.int64) if torch.is_tensor(first) else first
     t_kind = _cuda_dtype(q, kind)
     _cuda_rows_ok(q, out)
-    tuned = _knobs("cuda-prefill", {"D": d, "HQ": hq, "HKV": hkv, "PAGE": int(page), "KIND": k_kind, "INT8": 0}, T)
+    tuned = _knobs("cuda-prefill", {"D": d, "HQ": hq, "HKV": hkv, "PAGE": int(page),
+                                    "KIND": PACKED if k_kind == DECODED else k_kind, "INT8": 0}, T)
     sms = ORDER_MULTIPROCESSORS
     biased = int(bias is not None)
     lib = _cuda_lib(device, T=t_kind, KIND=k_kind, D=d, DV=d, W=0, S=0, VS=0, B=biased)
@@ -1331,6 +1475,21 @@ def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multip
             P.flags, P.state_part = flags | CUDA_FLAGS["state_in"], 2
             _cuda_launch(lib16, _CUDA_PREFILL, c_entry, P, device, (tiles, 1, hkv))
             return out
+    if segments is not None:
+        # One range in passes (F_SEGMENT), each over its own segment's pages: [(lo, hi or 0, make)], make() giving
+        # the pass's (keys, values, key scales, value scales, table), the state carried from pass to pass.
+        if not one or bias is not None:
+            raise ValueError("segments read one range (splits 1), without a bias")
+        P.state = _state(device, tiles * hkv * warps * 32 * (4 * (d // 8) + 4)).data_ptr()
+        for i, (lo, hi, make) in enumerate(segments):
+            skp, svp, sks, svs, stab = make()
+            P.kp, P.vp, P.ks, P.vs = skp.data_ptr(), svp.data_ptr(), sks.data_ptr(), svs.data_ptr()
+            P.tables, P.tab_width = stab.data_ptr(), stab.shape[0]
+            P.flags = flags | CUDA_FLAGS["segment"] | (CUDA_FLAGS["state_in"] if i else 0) | \
+                (CUDA_FLAGS["state_out"] if i + 1 < len(segments) else 0)
+            P.state_part, P.extent = int(lo), int(hi)
+            _cuda_launch(lib, _CUDA_PREFILL, entry, P, device, (tiles, 1, hkv))
+        return out
     _cuda_launch(lib, _CUDA_PREFILL, entry, P, device, (tiles, 1 if one else splits, hkv))
     if not one:
         _cuda_merge(lib, P, device, (T, hq, 1))
@@ -1339,6 +1498,7 @@ def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multip
 
 def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scales=None, value_scales=None,
             multipliers=(1.0, 1.0), scale=None, out=None, lse=None, int8_qk=False, fresh=None, flash=False,
+            decoded=None,
             sinks=None, sliding=0, splits=None, workspace=None, derive=None, bias=None):
     """A prompt chunk of one sequence: q [T][heads][dim] at positions position.. (their keys and values written),
     table [pages] int32 -> out [T][heads][dim] in q's dtype (and lse [T][heads] FP32 when given), causal. position: an
@@ -1390,7 +1550,8 @@ def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scale
         raise ValueError("int8_qk multiplies INT8 queries with INT8 keys: int8 pages only")
     T, hq, d = q.shape
     hkv = key_pages.shape[-2]
-    if value_pages.shape[-1] != d:
+    _refuse_packed_flash(k_kind, flash)
+    if _width(value_pages.shape[-1], k_kind) != d:
         raise ValueError("prompt chunks read keys and values of one width")
     device = q.device
     out = torch.empty_like(q) if out is None else out
@@ -1412,6 +1573,15 @@ def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scale
     else:
         fk = fv = q
     if flash == "cuda" and not int8_qk:
+        if k_kind == PACKED and decoded is not False and not torch.cuda.is_current_stream_capturing():
+            # The rows the chunk reads decoded once (in segments past the buffer), then the 16-bit tile over them:
+            # within a segment the bits of the tile's nvfp4 form, which decodes every block again in every query tile.
+            reads = _reads(position, T, first, fresh is not None, table.shape[0] * page)
+            found = _prefill_decoded(q, key_pages, value_pages, key_scales, value_scales, table, position, page,
+                                     reads, d, decoded, multipliers, scale, out, lse, fresh, first, sinks, sliding,
+                                     splits, workspace, bias)
+            if found is not None:
+                return found
         return _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multipliers, scale, out, lse,
                              fresh, first, sinks, sliding, splits, workspace, bias)
     if flash:
@@ -1476,7 +1646,7 @@ def prefill_rows(q, key_pages, value_pages, kind, tables, starts, counts, positi
         raise ValueError("int8_qk multiplies INT8 queries with INT8 keys: int8 pages only")
     T, hq, d = q.shape
     hkv = key_pages.shape[-2]
-    if value_pages.shape[-1] != d:
+    if _width(value_pages.shape[-1], k_kind) != d:
         raise ValueError("prompt chunks read keys and values of one width")
     starts, counts, positions = [int(s) for s in starts], [int(c) for c in counts], [int(p) for p in positions]
     if not (len(starts) == len(counts) == len(positions) == tables.shape[0]) or tables.dim() != 2 or \

@@ -166,6 +166,26 @@ comes after `check --from-eval`: a benchmark qualifies only on the checks record
 ([measured benchmarks](RUN_RECORDS.md#measured-benchmarks)). A `benchmark --record` payload remains for workloads
 `measure` does not cover (cold mode).
 
+### Speed levers
+
+The library's options that change an engine's speed, each with its default and where it is described: a plugin's
+option, set in `configuration.plugins.options`, which `crit run ... ablate --set PLUGIN.OPTION=VALUE` serves beside
+the engine as built on the same cases ([ablation](PLUGINS.md#ablation)).
+
+| Lever | Default | What it changes |
+| --- | --- | --- |
+| Draft width policy: the model plugin's `width_policy` (`fixed`, `step`, `rate`, `load`) over `widths` | `fixed` at `width` | How each round picks its draft width among the captured ones: never, a step after each round, by acceptance and the rounds' measured times, or per stream, context and load ([captured rounds](PLUGINS.md#captured-rounds)) |
+| Sampled drafting's draw: token-sampling's `draw` (`inverse`, `race`) | `inverse` | Under `race` every sampled draw is an exponential race keyed by position and token, so a drafter racing its own law keeps the target's token exactly when both races share a winner ([token-sampling](../inference/techniques/sampling/token-sampling/README.md)) |
+| A published hidden-state drafter: the model plugin's `draft_folder` | none | Drafts from a drafter in a published format Core's reader describes (EAGLE-3, DFlash, DSpine) in that folder, whatever the layout's own draft is ([hidden-state-drafters](../inference/techniques/speculation/hidden-state-drafters/README.md), [model-template](../models/core/model-template/README.md)) |
+| KV page type: the model plugin's `kv` (`nvfp4` among them) | `auto` | `nvfp4` pages, quality mode `speed` only: a long-context option, every attention read changing more than `fp8:row`'s ([attention-state](../inference/techniques/attention/attention-state/README.md)) |
+| Prompt cache tiers: `prompt_cache_host_share`, `prompt_cache_disk`, `prompt_cache_disk_gib` | host share 0.1, no disk | A kept sequence evicted from the device restores from pinned host memory, or from a disk folder that outlives a restart, where that costs less than prefilling; the facts' `prompt_tiers` say whether they are on ([model-template](../models/core/model-template/README.md)) |
+| Routes kept: expert-offload's `keep_routes` | 0 (all) | Each token's first N routes alone: fewer expert rows and misses for a changed model, which Eval's drift budget judges ([expert-offload tuning](../inference/techniques/experts/expert-offload/README.md#tuning)) |
+| Who serves a miss: expert-offload's `misses` (`auto`, `cpu`, `link`) | `auto` | The CPU tier or the link for decode misses; `auto` takes the CPU tier only where a timed miss there needs under four fifths of the link's time ([expert-offload tuning](../inference/techniques/experts/expert-offload/README.md#tuning)) |
+| Cache residency: expert-offload's `policy` (`recent`, `ranked`) | `recent` | What the device expert cache holds beside the CPU tier: the experts routed last, or decayed route counts ranked every `swap_period` rounds ([device-expert-cache](../inference/techniques/experts/device-expert-cache/README.md)) |
+| Copy budget: expert-offload's `swaps` | 512 | The most misses a round copies into the cache over the link ([expert-offload tuning](../inference/techniques/experts/expert-offload/README.md#tuning)) |
+| Prompt span: the model plugin's `prefill_chunk` | 512 | The tokens a prompt step takes; the step arena holds a full chunk at the bytes a row the load's calibration measured ([model-template](../models/core/model-template/README.md), [step settings](PLUGINS.md#step-settings-core-decides-the-model-plugin-states-its-limits)) |
+| Planned activations: the model plugin's `activations_mib` | Core's | The device memory the load plans for a step's temporaries before Core measures any step; it does not size the step arena, which the measured steps do ([model-template](../models/core/model-template/README.md)) |
+
 ### Serve concurrent requests
 
 Every engine serves several requests at once; one request at a time is a batch of one. With

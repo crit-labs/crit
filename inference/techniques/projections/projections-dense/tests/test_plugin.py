@@ -19,6 +19,19 @@ class DenseProjectionsTests(PluginTestCase):
             self.assertEqual(found.dtype, torch.float32)
             self.assertClose(found.tolist(), (x[:rows].float() @ m.float().t()).tolist(), atol=1e-5, rtol=1e-5)
 
+    def test_it_says_it_re_encodes_no_draft_matrix_and_refuses_one(self):
+        # Its facts name no projections:draft-<encoding>, so a model plugin's draft-precision auto keeps a drafter's
+        # matrices as stored here; asked one anyway (an option set), load() refuses it.
+        self.device()
+        import torch
+        self.assertFalse([f for f in self.registry()[self.plugin_id()]["provides"] if f.startswith("projections:draft-")])
+        p = self.assemble()["projections"]
+        weight = {"weight": torch.ones(4, 8)}
+        self.assertEqual(p.load(weight, "bf16", encode="bf16").dtype, torch.bfloat16)
+        for encode in ("nvfp4", "fp8"):
+            with self.assertRaisesRegex(ValueError, "re-encoding to " + encode):
+                p.load(weight, "bf16", encode=encode)
+
     def test_it_multiplies(self):
         p = self.assemble()["projections"]
         w = p.prepare([[1, 2], [3, 4], [0, -1]])

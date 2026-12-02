@@ -57,6 +57,12 @@ class DrafterFormatTests(unittest.TestCase):
                                 "dflash_config": {"block_size": 8, "mask_token_id": 0, "target_layer_ids": [1, 25, 49]}},
                                target_layers=52)
         self.assertEqual((dflash2.block_size, dflash2.mask_token_id, dflash2.taps), (8, 0, (2, 26, 50)))
+        # the published format, the key a library drafter technique is registered under
+        self.assertEqual([d.format for d in (spec, native, dspark, dflash2)], ["dflash", "dflash", "dspark", "dflash2"])
+        # DSpine: a dflash_config and top-level block_size, DFlash layers with a code bridge, a format of its own
+        dspine = read_drafter({"architectures": ["DSpineDraftModel"], "block_size": 16, "num_hidden_layers": 5,
+                               "dflash_config": {"target_layer_ids": [1, 16, 31], "mask_token_id": 7}}, target_layers=64)
+        self.assertEqual((dspine.format, dspine.kind, dspine.block_size, dspine.taps), ("dspine", BLOCK, 16, (2, 17, 32)))
         self.assertTrue(dspark.confidence_head)
         anchor = read_drafter({"speculators_model_type": "dspark", "aux_hidden_state_layer_ids": [3], "mask_token_id": 1,
                                "block_size": 7, "sample_from_anchor": True})

@@ -236,7 +236,7 @@ __global__ void __launch_bounds__(WARPS * 32) expert_kernel(Pass p) {
     for(int t = 0; t < TILES; ++t) {
         if constexpr(GATEUP) {
             rows[2 * t] = r0 + 8 * t + g;
-            rows[2 * t + 1] = I + r0 + 8 * t + g;
+            rows[2 * t + 1] = up_row0(L) + r0 + 8 * t + g;
         } else {
             rows[2 * t] = r0 + 16 * t + g;
             rows[2 * t + 1] = r0 + 16 * t + 8 + g;
@@ -534,6 +534,8 @@ __global__ void __launch_bounds__(WARPS * 32) expert_kernel(Pass p) {
                         : L.activation == 2
                         ? kc::softcapped_swiglu(__fmul_rn(acc[t][n][c], fg[t]), __fmul_rn(acc[t][n][2 + c], fu[t]),
                                                 L.gate_cap, L.up_cap)
+                        : L.activation == 3
+                        ? kc::relu_mul(__fmul_rn(acc[t][n][c], fg[t]), __fmul_rn(acc[t][n][2 + c], fu[t]))
                         : kc::swiglu_declared(__fmul_rn(acc[t][n][c], fg[t]), __fmul_rn(acc[t][n][2 + c], fu[t]));
                 if constexpr(A4) {   // a 16-row block of inter rows of this route: one block of the down's input
                     // Tiles 2q and 2q + 1 (rows r0 + 16q .. + 15) are one block; with one tile a warp, the block's other
@@ -802,7 +804,7 @@ __global__ void __launch_bounds__(256) declared_rows_kernel(const std::int8_t* v
     for(int j = threadIdx.x; j < it.width; j += blockDim.x) routes[j] = it.routes[static_cast<long long>(u) * it.width + j];
     __syncthreads();
     const int H = L.hidden, I = L.inter;
-    const int K = GATEUP ? H : I, M = GATEUP ? 2 * I : H;
+    const int K = GATEUP ? H : I, M = GATEUP ? gate_up_rows(L) : H;
     const int row = blockIdx.x * 16 + static_cast<int>(threadIdx.x) / 16;
     if(row >= M) return;   // the whole half-warp leaves together
     const unsigned lane = threadIdx.x % 16u, group = 0xffffu << (threadIdx.x % 32u & 16u);
@@ -847,8 +849,9 @@ __global__ void __launch_bounds__(256) declared_rows_kernel(const std::int8_t* v
     }
 }
 
-// The declared intermediate of item u's routes: SwiGLU of their gate/up rows, quantized at the expert's down input
-// scale (nvfp4, 2 x E2M1 per 16) or as INT8 per 32 (int4): values int8 [routes][inter], scales [routes][inter / block].
+// The declared intermediate of item u's routes: SwiGLU of their gate/up rows (an ungated relu2 block: relu(u) * u of
+// its up rows, gate_up [routes][inter]), quantized at the expert's down input scale (nvfp4, 2 x E2M1 per 16) or as
+// INT8 per 32 (int4): values int8 [routes][inter], scales [routes][inter / block].
 template <bool INT4>
 __global__ void declared_intermediate_kernel(const float* gate_up, const std::uint8_t* store, Layout L, Items it,
                                              std::int8_t* values, float* scales) {
@@ -860,11 +863,12 @@ __global__ void declared_intermediate_kernel(const float* gate_up, const std::ui
     if(j >= it.width) return;
     const int r = it.routes[static_cast<long long>(u) * it.width + j];
     if(r < 0) return;
-    const float* gu = gate_up + static_cast<long long>(r) * 2 * I + b * B;
+    const bool ungated = L.activation == 3;
+    const float* gu = gate_up + static_cast<long long>(r) * gate_up_rows(L) + b * B;
     float h[B], amax = 0.0f;
 #pragma unroll
     for(int k = 0; k < B; ++k) {
-        h[k] = kc::swiglu_declared(gu[k], gu[I + k]);
+        h[k] = ungated ? kc::relu_mul(gu[k], gu[k]) : kc::swiglu_declared(gu[k], gu[I + k]);
         amax = kc::abs_max(amax, h[k]);
     }
     std::int8_t* out = values + static_cast<long long>(r) * I + b * B;
@@ -1001,7 +1005,8 @@ cudaError_t dispatch(const Pass& p, bool a4, const Items& items, int tokens, cud
 bool valid(const Layout& L) {
     return L.bytes > 0 && L.bytes % 16 == 0 && L.hidden >= 64 && L.inter >= 64 && L.hidden % 64 == 0 &&
            L.inter % 64 == 0 && L.gate_up >= 0 && L.down >= 0 &&
-           (L.activation == 0 || L.activation == 1 || (L.activation == 2 && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
+           (L.activation == 0 || L.activation == 1 || L.activation == 3 ||
+            (L.activation == 2 && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
            (L.format != Format::int4_zp ||
             (L.group >= 16 && L.group % 16 == 0 && L.hidden % L.group == 0 && L.inter % L.group == 0 &&
              L.gate_up_scale >= 0 && L.gate_up_inverse >= 0 && L.down_scale >= 0 && L.down_inverse >= 0));
@@ -1096,7 +1101,7 @@ cudaError_t enqueue_declared_rows(const std::int8_t* values, const float* scales
        (!int4 && layout.format != Format::nvfp4))
         return cudaErrorInvalidValue;
     if(items.capacity == 0) return cudaSuccess;
-    const int rows = gate_up ? 2 * layout.inter : layout.hidden;
+    const int rows = gate_up ? gate_up_rows(layout) : layout.hidden;
     const dim3 grid((rows + 15) / 16, items.capacity);
     if(int4 && gate_up) declared_rows_kernel<true, true><<<grid, 256, 0, stream>>>(values, scales, store, layout, items, out);
     else if(int4) declared_rows_kernel<true, false><<<grid, 256, 0, stream>>>(values, scales, store, layout, items, out);
@@ -1108,9 +1113,10 @@ cudaError_t enqueue_declared_rows(const std::int8_t* values, const float* scales
 cudaError_t enqueue_declared_intermediate(const float* gate_up, const std::uint8_t* store, const Layout& layout,
                                           const Items& items, std::int8_t* values, float* scales, cudaStream_t stream) {
     const bool int4 = layout.format == Format::int4;
-    if(!gate_up || !store || !values || !scales || !valid(layout) || !valid(items) || layout.activation != 0 ||
+    if(!gate_up || !store || !values || !scales || !valid(layout) || !valid(items) ||
+       (layout.activation != 0 && layout.activation != 3) ||
        (!int4 && (layout.format != Format::nvfp4 || layout.input < 0)))
-        return cudaErrorInvalidValue;   // the declared order is SwiGLU's: its host twin computes no other gate
+        return cudaErrorInvalidValue;   // the declared order is SwiGLU's or relu2's: its host twin computes those
     if(items.capacity == 0) return cudaSuccess;
     const int per = items.width * (layout.inter / (int4 ? 32 : 16));
     const dim3 grid(items.capacity, (per + kDeclaredThreads - 1) / kDeclaredThreads);

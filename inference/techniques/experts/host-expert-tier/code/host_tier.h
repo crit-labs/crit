@@ -97,11 +97,14 @@ class HostExpertTier {
 public:
     // pool: the host's worker pool (a PoolRef; a crit::host::Pool where the pool is linked). isa: the integer
     // path (default the fastest this CPU runs). rows_per_task: rows of one expert in a pool task.
+    // gated false: ungated relu2 experts, gate_up their [inter][hidden] up rows alone and the intermediate
+    // relu(u) * u (the device's declared order for activation relu2).
     HostExpertTier(std::vector<TierExpert> experts, PoolRef pool, hi::Isa isa = hi::best_int_isa(),
-                   std::size_t rows_per_task = 128);
-    // An empty table for experts of [2 * inter][hidden] and [hidden][inter], filled by set_expert.
+                   std::size_t rows_per_task = 128, bool gated = true);
+    // An empty table for experts of [2 * inter][hidden] (gated; [inter][hidden] ungated) and [hidden][inter], filled
+    // by set_expert.
     HostExpertTier(std::size_t hidden, std::size_t inter, PoolRef pool, hi::Isa isa = hi::best_int_isa(),
-                   std::size_t rows_per_task = 128);
+                   std::size_t rows_per_task = 128, bool gated = true);
     // Expert `index` of the table (grown as needed). Throws std::invalid_argument for other shapes.
     void set_expert(std::size_t index, const TierExpert& expert);
     bool has_expert(std::size_t index) const noexcept { return index < present_.size() && present_[index]; }
@@ -120,6 +123,7 @@ public:
     }
     std::size_t hidden() const noexcept { return hidden_; }
     std::size_t inter() const noexcept { return inter_; }
+    bool gated() const noexcept { return gated_; }
     hi::Isa isa() const noexcept { return isa_; }
 
     // A handoff slot's payload of FP32 token rows (InputBatch): header {count, tokens, route capacity, token
@@ -142,6 +146,7 @@ private:
     PoolRef pool_;
     hi::Isa isa_;
     std::size_t rows_per_task_, hidden_ = 0, inter_ = 0;
+    bool gated_ = true;   // false: ungated relu2 experts (gate_up their up rows alone)
     TierStats stats_;
     mutable std::mutex stats_mutex_;
     TierStats* call_ = nullptr;   // the counters of the call in flight, added to stats_ once at its end

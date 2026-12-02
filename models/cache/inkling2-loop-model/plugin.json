@@ -21,7 +21,8 @@
   ],
   "provides": [
     "draft:head",
-    "draft:head-device"
+    "draft:head-device",
+    "taps:hidden-states"
   ],
   "devices": [
     "cuda",

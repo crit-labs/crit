@@ -13,6 +13,8 @@ its code names them: [what a technique reads](#what-a-technique-reads)), whose t
 
 | Category | Technique | Provides | What it computes |
 | --- | --- | --- | --- |
+| drafters | [eagle-drafter](drafters/eagle-drafter/README.md) | drafter: `eagle3` | The published EAGLE-3 drafter (a drafter folder any model plugin drafts from through option draft_folder): one decoder layer over the target's fused taps and the next token's embedding, a step a draft, over a draft vocabulary its d2t maps back |
+| drafters | [dflash-drafter](drafters/dflash-drafter/README.md) | drafter: `dflash`, `dflash2`, `dspine` | The published DFlash, DFlash 2 and DSpine block drafters (a drafter folder any model plugin drafts from through option draft_folder): decoder layers that fill a block in one pass over their own cache of the target's tapped rows, through the target's embedding and head; DFlash 2's dynamic convolutions and candidate selector; DSpine's code bridge and its refinement of the last write |
 | drafters | [block-drafter](drafters/block-drafter/README.md) | drafter: `block-drafter` | A drafter stored beside the checkpoint: a few bidirectional layers that fill a whole block of drafts in one pass over their own cache of the target's tapped rows, and a recurrent head that orders the block's drafts |
 | ffn | [moe](ffn/moe/README.md) | block: `moe`, `parallel-moe` | A mixture of experts over the router and experts slots (any experts plugin, expert-offload included), a shared expert and its gate; parallel-moe: a dense MLP and the experts side by side |
 | ffn | [swiglu](ffn/swiglu/README.md) | block: `swiglu` | The gated MLP: SiLU or tanh-GELU gate by the config's activation |

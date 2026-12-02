@@ -5,8 +5,8 @@ past the length where partitions hold several pieces; through crit's split-KV re
 fallback over the page tables; in two pools of different page kinds in one model; with block lists, a prompt row,
 a decode row and a round's columns alike through crit's kernel. prompt_reader "prefill" (the prompt reader,
 another reduction) stays within the bound its facts state. reader "flash" (crit's flash structures) and reader "cuda"
-(the CUDA flash tile): every row kind the same bits too, each in its own reduction; their prompt readers within the
-bound. The fresh buffer is off: a prompt chunk's own fresh keys
+(the CUDA flash tile, over nvfp4 pages too): every row kind the same bits too, each in its own reduction; their prompt
+readers within the bound. The fresh buffer is off: a prompt chunk's own fresh keys
 and values are a stated difference (test_fresh)."""
 from crit_plugins import StepBatch
 from crit_plugins.device import DECODE, PREFILL, PromptBatch, RoundBatch
@@ -249,7 +249,7 @@ class ReaderAgreementTests(PluginTestCase):
         kv, attention = self.engine(reader="cuda")
         if attention.device_form.kernels is None:
             self.skipTest("crit's kernels do not load here")
-        for dtype in KINDS:
+        for dtype in KINDS + ("nvfp4",):   # nvfp4: its packed rows staged and converted a block at a time
             for prefix in (0, 3000):
                 self.agree(attention, self.pool(kv, dtype), prefix, ("cuda", dtype, prefix))
         facts = attention.facts()
@@ -262,7 +262,7 @@ class ReaderAgreementTests(PluginTestCase):
         if attention.device_form.kernels is None:
             self.skipTest("crit's kernels do not load here")
         self.assertIn("not row-invariant", attention.facts()["prompt_rows"])
-        for dtype in ("int8", "fp8:row", "bf16"):
+        for dtype in ("int8", "fp8:row", "bf16", "nvfp4"):
             pool = self.pool(kv, dtype)
             pool.open("a")
             self.step(attention, pool, [("a", 0, 600, PREFILL)])

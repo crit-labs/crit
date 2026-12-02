@@ -4,7 +4,7 @@ rules and Philox draws, rejection-sampling verify predictions, log-probabilities
 rows and the full law for the rest (spread over several blocks a row where the grid fits, sampling_cuda/sampling.cu).
 The functions keep the plugin's call shapes: an empty tensor stands for an absent buffer.
 
-    requests = pack_request(temperature, top_p, min_p, top_k, seed, stream, position).cuda()
+    requests = pack_request(temperature, top_p, min_p, top_k, seed, stream, position, race).cuda()
     sample(logits, vocab, requests, count, columns, position_base, purpose, out, sparse, dense, scratch, lp_n,
            chosen, top_ids, top_values, tree, tree_tokens)
 """
@@ -15,13 +15,15 @@ from ._ops import ops
 __all__ = ["layout", "logprob_scratch_bytes", "logprobs", "pack_request", "sample", "scratch_bytes", "verify"]
 
 
-def pack_request(temperature=0.0, top_p=1.0, min_p=0.0, top_k=0, seed=0, stream=0, position=0) -> torch.Tensor:
+def pack_request(temperature=0.0, top_p=1.0, min_p=0.0, top_k=0, seed=0, stream=0, position=0,
+                 race=False) -> torch.Tensor:
     """One Request row of these rules (no bias, penalties or suppression) as CPU bytes: a round stages it on the
-    device. seed: its 64 bits (an int of up to 2^64 - 1)."""
+    device. seed: its 64 bits (an int of up to 2^64 - 1); race: the row draws by the exponential race
+    (Request::draw)."""
     seed = int(seed) & ((1 << 64) - 1)
     signed = seed - (1 << 64) if seed >= 1 << 63 else seed
     return ops.pack_request(float(temperature), float(top_p), float(min_p), int(top_k), signed, int(stream),
-                            int(position))
+                            int(position), bool(race))
 
 
 def layout() -> dict:

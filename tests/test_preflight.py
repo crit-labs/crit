@@ -290,10 +290,21 @@ class PreflightTests(Runs, unittest.TestCase):
         store, run = self.run_of(model, context=16384)
         served = []
 
+        served_caches, served_plugins = [], []
+
         def load(report, store_, run_id, candidate_id, prefix, extras, sizes, data, plugin_tests, **options):
             served.append((prefix, sorted(extras), sizes.context, data is not None, options["smoke"]))
+            served_caches.append(options["plugin_cache"])
             report.add(prefix + "load", "passed", 1.0, "fixture")
             report.add(prefix + "concurrency", "failed", 1.0, "fixture")
+
+        from crit.preflight import candidate as preflight_candidate
+        library_selection = preflight_candidate.library_selection
+
+        def selected(*args, **kwargs):
+            found = library_selection(*args, **kwargs)
+            served_plugins.append(found[1])
+            return found
 
         locks = []
 
@@ -303,7 +314,8 @@ class PreflightTests(Runs, unittest.TestCase):
             yield
 
         with mock.patch.object(scenarios, "load", load), mock.patch.object(scenarios, "gpu", gpu), \
-                mock.patch.object(scenarios, "prepare_data", lambda model, data: Path(data)):
+                mock.patch.object(scenarios, "prepare_data", lambda model, data: Path(data)), \
+                mock.patch.object(preflight_candidate, "library_selection", selected):
             found = preflight_run.preflight(store, run["run_id"], lock="/tmp/gpu.lock", log=lambda line: None)
         root = store.directory(run["run_id"])
         self.assertEqual(served, [("speed/natural/", ["cancel", "concurrency", "followup", "lower", "precheck",
@@ -317,9 +329,25 @@ class PreflightTests(Runs, unittest.TestCase):
         names = [item["scenario"] for item in value["items"]]
         self.assertIn("prompt_32k", names)   # left out with why: the context holds none
         self.assertTrue((records.folder(root, found["key"]) / "preflight.md").is_file())
-        self.assertTrue((root / ".plugin-cache" / "preflight" / records.checkpoint_revision(model) / "cut").is_dir())
+        cache = root / ".plugin-cache" / "preflight" / records.checkpoint_revision(model)
+        self.assertTrue((cache / "cut").is_dir())
+        built = preflight_run.build_folder(cache, value["selection"], served_plugins[0], value["crit_key"])
+        self.assertTrue((built / "runs.json").is_file())
+        self.assertEqual(served_caches, [str(built / "plugin-cache")])
         self.assertEqual(store.next(run["run_id"])["step"], "recon")
         self.assertEqual(json.loads((root / "state.json").read_text())["candidates"], [])   # nothing else recorded
+
+    def test_the_candidates_run_and_plugin_cache_are_keyed_by_crits_code_and_the_selection(self):
+        # A preflight after a new crit commit reused the candidate an earlier commit packaged (runs.json keyed by the
+        # quality mode alone) and served it without a plugin the new library had.
+        cache = Path("cache")
+        selection = {"use": {"model": "m", "drafter": None}, "options": {}}
+        one = preflight_run.build_folder(cache, selection, ["m"], "aaaa")
+        self.assertEqual(one, preflight_run.build_folder(cache, json.loads(json.dumps(selection)), ["m"], "aaaa"))
+        self.assertNotEqual(one, preflight_run.build_folder(cache, selection, ["m"], "aaaa-dirty-1234"))
+        other = {**selection, "use": {"model": "m", "drafter": "mtp-decode"}}
+        self.assertNotEqual(one, preflight_run.build_folder(cache, other, ["m", "mtp-decode"], "aaaa"))
+        self.assertEqual(one.parent, cache / "builds")
 
     def test_the_gpu_lock_is_the_options_then_the_environments_then_the_settings(self):
         with mock.patch.dict("os.environ", {}, clear=False) as environment:

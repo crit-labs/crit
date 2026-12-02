@@ -186,7 +186,7 @@ __device__ __forceinline__ void token_step(float (&S)[R][CW], const Token<R, CW>
     const float qk = a[2] * ik * iq;
 #pragma unroll
     for(int j = 0; j < CW; ++j) {
-        delta[j] = u.b * (u.v[j] - e * (x[j] * ik));
+        delta[j] = in.linear ? u.b * u.v[j] : u.b * (u.v[j] - e * (x[j] * ik));
         o[j] = fmaf(e, x[CW + j] * iq, qk * delta[j]);
     }
 #pragma unroll

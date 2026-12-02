@@ -26,6 +26,15 @@ class QuantizedProjectionsTests(PluginTestCase):
             got, want = p.project(w, x), dense.project(dense.prepare(p.dense(w)), x)
             self.assertClose(got, want, atol=1e-9, rtol=1e-9)
 
+    def test_its_draft_encoding_facts_are_the_encodings_load_makes(self):
+        # projections:draft-<encoding> for each draft-only re-encoding load() makes (device_matrices.ENCODINGS): a
+        # model plugin's draft-precision auto takes one only where the plugin says so.
+        from crit_plugins.assemble import load_module
+        made = load_module(self.registry()[self.plugin_id()]).device_matrices.ENCODINGS
+        provided = {f.split("-", 1)[1] for f in self.registry()[self.plugin_id()]["provides"]
+                    if f.startswith("projections:draft-")}
+        self.assertEqual(provided, set(made))
+
     def test_its_decoded_weights_stay_near_the_dense_ones(self):
         for options, bound in self.FORMATS:
             p = self.assemble(options=options)["projections"]

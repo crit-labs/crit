@@ -112,6 +112,19 @@ drafts up to the first column whose prediction differs, then that prediction:
   drawn from that `q`, so the rejection rule's residual would be the wrong law; a round cut after
   `j` drafts emits what a width-`j` round would.
 
+**The race draw.** With the plugin's `draw` option at `race` (the default `inverse` is Core's walk above), every
+sampled draw is an exponential race instead ([Core's step 12](../../../core/src/sampling/README.md#rules)): each kept
+token `t` gets `E_t = -log(1 - race_uniform(seed, position, stream, t))` and the kept token with the least
+`log E_t - log w_t` wins, the lower id on a tie, so each wins with probability `w_t / S_kept` (the same law; other
+text for a seed). The keys depend on the position and the token only, never on the law, so a drafter that races its
+own law `q` with them picks the target's own token exactly when the two races share a winner. Under the race a draft
+keeps no law (`draft_device` clears it), every verify column predicts the target's own race, and a draft stands
+exactly when it equals that draw: drafted text is plain race sampling's for the same seed, at any width, and drafts
+land more often than independent draws from `q` would (at least `(1 - TV) / (1 + TV)`, against rejection sampling's
+`1 - TV` with text that differs from undrafted sampling). The CUDA sampler races the fast path's kept candidates in
+FP64 and a whole row's kept law in FP32 weights (a race within rounding of a tie may then differ from the FP64
+mirror, as a walk near a boundary may); the torch law, the staged form and the host mirror race the same way.
+
 **Block verification.** With `Verify::rule = VerifyRule::block`, a kernel after the
 token rule's predictions decides the round as a block, the rule of mtp-decode's
 `block_verify` ([Sun et al.](https://arxiv.org/abs/2403.10444)) over each column's kept

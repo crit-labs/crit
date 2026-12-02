@@ -1,0 +1,58 @@
+{
+  "schema": "crit-primitives-v1",
+  "expert_activations": {
+    "tiers": {
+      "reference": "the FP64 references of a routed block (the experts slot's reference plugins)",
+      "kernel": "the routed experts' CUDA kernels, which number an activation by its kernel_id",
+      "fallback": "the experts kernels' torch fallback where no kernel runs",
+      "declared": "the declared order whose bits the CPU tier computes, on the device and in the host arithmetic",
+      "cpu": "the CPU expert tier's C++ over slot bundles",
+      "gguf": "GGUF experts, on the device and in the CPU tier's GGUF rows"
+    },
+    "activations": {
+      "silu": {
+        "gated": true, "kernel_id": 0, "caps": 0, "config_names": ["silu", "swish"],
+        "formula": "silu(gate) * up (SwiGLU)",
+        "absent": {}
+      },
+      "gelu_tanh": {
+        "gated": true, "kernel_id": 1, "caps": 0, "config_names": ["gelu_pytorch_tanh"],
+        "formula": "gelu_tanh(gate) * up, gelu_tanh(v) = v / 2 (1 + tanh(sqrt(2 / pi) (v + 0.044715 v^3)))",
+        "absent": {"declared": "the declared order is SwiGLU's and relu2's",
+                   "cpu": "the CPU tier's C++ computes SwiGLU and relu2 bundles"}
+      },
+      "softcapped_silu": {
+        "gated": true, "kernel_id": 2, "caps": 2, "config_names": [],
+        "formula": "cap_g tanh(gate / cap_g) sigmoid(gate) * cap_u tanh(up / cap_u), caps (cap_g, cap_u) > 0",
+        "absent": {"declared": "the declared order is SwiGLU's and relu2's",
+                   "cpu": "the CPU tier's C++ computes SwiGLU and relu2 bundles",
+                   "gguf": "no GGUF converter writes capped experts"}
+      },
+      "relu2": {
+        "gated": false, "kernel_id": 3, "caps": 0, "config_names": ["relu2"],
+        "formula": "relu(up)^2 of an ungated block, whose gate_up holds the up rows alone",
+        "absent": {"gguf": "no GGUF converter writes ungated experts"}
+      }
+    }
+  },
+  "recurrence_rules": {
+    "tiers": {
+      "reference": "the pooled recurrence's FP64 host formula",
+      "torch": "the pooled recurrence's torch scan",
+      "kernel": "the sequential CUDA scan, which numbers a rule by its kernel_id",
+      "chunked": "the chunked prompt kernel"
+    },
+    "rules": {
+      "delta": {
+        "kernel_id": 0,
+        "formula": "S = e S + k (beta (v - k . e S))^T: the delta rule's residual",
+        "absent": {}
+      },
+      "linear": {
+        "kernel_id": 1,
+        "formula": "S = e S + k (beta v)^T: the decayed linear recurrence (Mamba-2's state-space scan, q = c, k = b, v = x, beta = dt, log_decay = dt a)",
+        "absent": {"chunked": "prompts of the linear rule run the sequential scan"}
+      }
+    }
+  }
+}

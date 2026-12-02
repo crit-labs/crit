@@ -78,6 +78,7 @@ plugins/
 | `provides` | Facts it gives the plugins that need them. Two plugins never provide the same fact |
 | `needs_when` | Needs that hold only where a fact does: `{"stored:nvfp4": ["cuda:fp4"]}` for a plugin that decodes NVFP4 only on FP4 tensor cores |
 | `conflicts` | Facts it cannot run beside: a selection where another plugin provides one is refused |
+| `supports` | The model's kinds it can serve beside: `layers` (of `full_attention`, `sliding_attention`, `linear_attention`, `other`), `states` (of `kv`, `recurrent`, `window`) and `otherwise`, the alternative to name. The model plugin states the model's kinds in its `resolve()` (`layer_kinds`, `state_kinds`), and a selection whose model has a kind a selected plugin does not list is refused before any plugin exists, at candidate creation and at load, naming the plugin, the kind and the alternative (draft-trees: attention layers and KV alone) |
 | `requires` | Other slots its code calls, which a selection using it must fill: a `model` plugin of a hybrid architecture requires `recurrence`, one of a mixture of experts the expert slots |
 | `requires_when` | Slots it requires only where a fact holds: `{"model_type:qwen3_next": ["recurrence", "router", "experts"]}` for a model plugin of several architectures |
 | `devices` | The devices it runs on: `cuda`, `rocm`, `metal`, `vulkan`, `cpu`, or `host` for a plugin of a policy slot (`placement`, `graphs`, `expert_residency`, `expert_source`, `drafter`, `verifier`), whose code decides rather than computes. A plugin without devices is a host reference: the oracle device plugins are tested against, which no engine serves |
@@ -312,6 +313,22 @@ decision, so a reopen at another context decodes at the widths the package was m
 same holds while an engine serves: a placement or a width that follows a measurement changes at a boundary the
 requests fix (a round's end, a count of rounds), never when a copy or a timer happens to finish.
 
+### Shared primitives
+
+A routed expert block's activation and a pooled recurrence's update rule are declared once, in Core's table
+[crit_plugins/primitives.json](../inference/core/python/crit_plugins/primitives.json) (`crit_plugins.primitives`):
+each activation's name, whether its block has gate rows (relu2's bundles hold the up rows alone), its caps, the
+config names that mean it, its formula and the integer id the experts kernels number it by; each rule's formula and
+kernel id. The experts plugins' `activate()` checks (`check_activation`), the bundle layouts' gating, the kernels' ids,
+the CPU tier's and GGUF experts' reach, the references' FP64 formula (`gate_product`) and the models core's config
+names all read it. Each primitive is computed on several tiers (the references, the CUDA kernels, their torch
+fallback, the declared order, the CPU tier, GGUF experts; for rules the reference, the torch scan, the CUDA scan and
+the chunked prompt kernel), and an entry either has its formula on a tier or states why it is absent there
+(`absent`). A tier lists what it computes beside its own code (`COMPUTES`, `RULES`, a kernel package's id table,
+which imports nothing of crit's), and tests/test_primitives.py holds every list and id to the table and runs the
+torch formulas: a new activation or rule is a table entry plus its formula on each tier, or a stated absence, and one
+that misses a tier fails there, naming the tier.
+
 ### Device extensions
 
 A plugin may offer device forms beyond its slot's, each named by the fact it provides
@@ -340,6 +357,7 @@ that needs the fact may call them. The methods of a pool's facts (Core's `POOL_E
 | `attention:blocks`, `attention:tree`, `attention:lse`, `attention:sinks`, `attention:sliding`, `attention:latent`, `attention:distance-bias` | forward's keywords | Block-sparse attention, draft-tree masks, log-sum-exps, attention sinks, sliding windows, latent attention, a relative-position bias by distance (the attention row above) |
 | `attention:latent-layers` | `forward_latent_layers(layers, queries, pool, batch, rank, scale=None)` | Latent attention over several of one pool's layers in one call (shared-KV attention's KV heads as pseudo layers), each layer's heads with the bits a forward a layer gives them; prompt rows through the decode reader's fused launch take one launch for every layer |
 | `norms:fused` | `rms_norm_rope_pair`, `rope_pair`, `stream_add_norm` | One call where a layer's separate norms calls take two, each output with the separate calls' bits |
+| `projections:draft-nvfp4`, `projections:draft-fp8` | none beyond the slot's | `load(..., encode=...)` re-encodes a matrix only a drafter reads to that format; a model plugin's draft-precision `auto` takes only one its projections plugin provides |
 
 Two optional methods let a plugin's configuration speak for it. A plugin whose configuration can keep it out of a
 captured round or prompt chunk (a device expert cache over a file tier, a table read through Python) has
@@ -457,7 +475,10 @@ route's own scale: a 4,096-token prefill of an NVFP4 MoE 671 -> 562 ms on an RTX
 against its prompt without a tolerance, decoding against prefilling by the drift quantized arithmetic rounds by
 (crit smoke's decode tolerance). An engine whose rows multiply quantized activations can pass that drift there (a
 Qwen3.8-Flash-Next engine at `row-exact` failed `decode_matches_prefill` at 0.57 nats; at `exact` it measured 0.0000,
-its prefill and decode 2 to 3% slower than at `repeatable`): such an engine asks `exact` prompt rows. `repeatable` is
+its prefill and decode 2 to 3% slower than at `repeatable`). Such a gap no longer fails in `speed` once smoke's
+rounding diagnosis shows the prompt path reproduces prefill: it passes, stated with the suspect plugins, and Eval's
+drift budget prices it ([smoke: rounding or fault](../smoke/README.md#rounding-or-fault)); an engine asks `exact`
+prompt rows where it wants the gap gone. `repeatable` is
 a lever an engine takes where an ablation measures the gain and `serve --check` still passes (the same engine failed
 `causal` there at 0.38 nats).
 
@@ -498,7 +519,7 @@ activations than its plan declared. An ablation's variants ask none: they measur
 | quantized-projections | `trunk` (every other target matrix stored in 16 bits) | `fp8` | `stored` |
 | quantized-projections | `mxfp8_activations` | `mxfp8` (W8A8, the checkpoint's own activations) | `bf16` (W8A16) |
 | model-template | `kv` (without the checkpoint's static KV scales) | `fp8:row` | `bf16` |
-| model-template | `mtp_encode`, `mtp_kv` (the MTP layer, draft-only) | `nvfp4`, `fp8:row` | `bf16`, `bf16` |
+| model-template | `mtp_encode`, `mtp_kv` (the MTP layer and a drafter's matrices, draft-only) | the smallest re-encoding the projections plugin makes (`nvfp4`, else `fp8`, else as stored: its facts `projections:draft-nvfp4`, `projections:draft-fp8`), `fp8:row` | `bf16`, `bf16` |
 | grouped-experts | `activations` | `nvfp4` (W4A4 where the experts carry input scales) | `bf16` (W4A16) |
 | grouped-experts | `arithmetic` | each layer on its format's own tensor cores (`fp4`, `fp8`) where it takes them, else `tensor` | `tensor` |
 | expert-offload | its device rows (no option) | as grouped-experts' `arithmetic` | `tensor` |
@@ -1097,6 +1118,43 @@ self.cache.mark(session.handle, position)        # optional: the state pools sta
 self.cache.retire(session.handle, tokens)        # retire(): the tokens whose rows the pools hold; None drops it
 ```
 
+With `tiers=` (a `crit_plugins.prompt_tiers.PromptTiers`; off by default) the cache also keeps what leaves the
+device. Every sequence it keeps is copied behind its request, off every request's path, as blocks of whole pages of
+its tokens' rows: gathered from the pools' pages into a device staging buffer and copied into one pinned host arena
+on a low-priority side stream (the whole arena, the tiers' `host_bytes`, which `PromptTiers.sized(share, ...)` takes
+as a share of the host memory Core reports, is touched as the engine loads and registered with the driver on the
+engine's thread at its warm-up: a registration from another thread breaks a graph capture, and one while serving
+stalls the engine's launches). A block is keyed by a hash
+chain of its tokens under the model's `fingerprint` (its weights, its pools' storage, the kernel choices that change
+bits) and each pool's `export_identity()`, so a later turn copies only the blocks its last turn lacked, conversations
+that share a system prompt share its blocks, and matching a prompt walks its block keys. Before a kept sequence (or a
+mark's state copy) closes, the tiers make the reuse of its memory wait for the copies still reading it: on the
+engine's stream, or on the host where a pool's freed memory may go elsewhere (`tier_reuse()`). A later prompt that
+shares more with the tiers than with anything the device holds opens from them where the copy is predicted to cost
+less than the prefill it saves (bytes over the bandwidths measured on the machine against Core's step budget's
+`prefill_seconds`): the blocks are copied into freshly taken pages on another side stream, and the engine's stream
+waits on them. With a disk (`disk=`, checkpoint-storage's `RawStore`: a small header and the raw bytes, 4 KiB aligned,
+direct I/O where the OS has it) a writer thread writes every block from the arena once its copy settled, the host
+drops its least recently used blocks first (a copy's deepest first, so what stays restores), a block only on disk is
+streamed back through a few arena regions, and the next engine of the same fingerprint indexes the store's headers
+after a restart. The fingerprint covers the engine's measured decisions, so copies outlive a restart for a package
+that records its decisions (`crit plugins decisions`); one that measures them anew on every load keys its copies anew
+(the telemetry's `disk.restart` says so). A cache that resumes at marks (state pools, or a
+model's own payload) keeps a stand at each place its states stood beside the blocks up to it: each mark's state copy
+(a state pool's `tier_views(sequence)`) and payload, and restores at the deepest stand the new prompt still shares,
+the state pools' states and the payload (`resumed()`, on its device) as they stood there, the restored sequence
+holding the place as a mark. Every row pool gives its rows (`tier_rows`, `tier_stores`, `tier_slots`, `tier_take`:
+attention-state's `KVPool` does, but for a sliding ring, which a cache with tiers refuses; a draft layer's rows sit one
+behind, model-template's MTP rows say so in `tier_rows`), every state pool its states (recurrent-state-recovery's
+`StatePool`, its chunk form too). model-template sets them with `prompt_cache_host_share` (a share of the host
+memory available once the engine loaded, pinned at its warm-up: 0.1 by default, 0 turns the host tier off),
+`prompt_cache_disk` (a folder, empty by default: no disk tier) and `prompt_cache_disk_gib` (its budget; 0: half the
+folder's free space), keyed by `LoadContext.fingerprint`. Where the tiers cannot run (a sliding ring, no fingerprint,
+a device other than CUDA without a disk asked, the prompt cache off) or a share of what is available holds no block,
+the engine loads as without them, nothing pinned, and its facts' `prompt_tiers` say why; its telemetry's say
+what they copied, restored, recomputed and waited for, at which bandwidths. Closing the engine closes the tiers, their
+arena unregistered and unmapped.
+
 Prefill starts after the reused prefix, and the prompt's first step reports it as
 `StepResult.reused_prompt_tokens` with the rows it computed, which Core counts as a retained prefix and crit serve
 as the request's cached prompt tokens. `pools` are cut anywhere: the kept sequence is forked, its pages shared until
@@ -1152,7 +1210,11 @@ model whose recurrent state resumes at the marks it set as it committed each pro
 A model plugin `needs` the architectures it implements, `requires` the slots its architecture calls beyond the
 required ones, fills only `model`, and is created last; the facts it `provides` (`draft:head`, `taps:hidden-states`)
 are the engine's, which the drafter and verifier read. Its own tests compare it with the transformers reference on a
-small checkpoint and check that a batch of requests decodes what each decodes alone.
+small checkpoint and check that a batch of requests decodes what each decodes alone. A model plugin over the models
+core provides `taps:hidden-states` wherever its residual gives its running row: a published hidden-state drafter
+(EAGLE-3, DFlash, ... in the folder its option `draft_folder` names) is then its device draft head, through the
+library's drafter technique of the drafter's format, and the target's verify and prompt chunks keep the residual
+stream at the drafter's taps for it ([model-template](../models/core/model-template/README.md)).
 
 Core puts the prompt chunks of several requests into one step. A GEMM's sums for a row depend on how many rows it
 multiplies (cuBLAS picks its kernel by shape), so a model plugin that runs those chunks through its matrices
@@ -1204,8 +1266,12 @@ A model plugin with draft layers (an MTP layer, an EAGLE head) provides its draf
 (`draft:head-device`: `catch_up(view)`, `logits(depth, tokens, view, parents=None)`, `commit_round(view)`, optionally
 `rows` and `d2t`) beside its host head (`draft:head`), so a drafter with `draft:device` drafts from it inside
 captured rounds. A head that drafts a frontier of several entries a depth along their `parents` (each entry's own path
-through the draft layers) also provides `draft:head-tree`, which draft-trees needs; a chain-only head (one feature a
-row, as model-template's MTP head keeps) does not, so a selection pairing it with draft-trees is refused at resolve. Sampled requests draft from the request's own processed law (Core's `draft` draws) and verify by
+through the draft layers) also provides `draft:head-tree`, which draft-trees needs; a chain-only head does not, so a
+selection pairing it with draft-trees is refused at resolve. model-template's MTP head drafts trees (its frontier
+entries a pass of the MTP layer's own tree under ancestor masks), and the models core verifies a tree's nodes under
+their ancestor masks (`attention:tree`) at each depth's rotary position, where every layer is attention without a
+sliding window and the model keeps no recurrent state, convolution window or token window: a load that asks trees of
+another model is refused, naming what follows one chain. Sampled requests draft from the request's own processed law (Core's `draft` draws) and verify by
 rejection sampling, which keeps the target's distribution; greedy rounds equal plain greedy decoding. The host forms
 draft greedily, so a sampled request's device rounds and its host decoding emit different, equally distributed text.
 
@@ -1257,7 +1323,12 @@ A drafting model may let its rounds choose their draft width: the driver capture
 **options)` from a model plugin's option) picks each round's width from the rounds before it, inside the captured
 round. `FixedWidth` (the default) never changes it; `StepWidth` steps one captured width up after a round that kept
 every draft and one down after one that kept fewer; `RateWidth` picks the width with the most tokens per unit of
-round time from each draft depth's acceptance rate and the captured rounds' measured times (`calibrate()`). The
+round time from each draft depth's acceptance rate and the captured rounds' measured times (`calibrate()`);
+`LoadWidth` (`load`) makes RateWidth's choice per stream, per context and per load: acceptance counted per row (a
+stream whose drafts keep failing weighs as it is), round costs per context-length bucket (doubling buckets of the
+deepest decoding row's position) corrected online from each round's own device time (`RoundClock`: a timestamp
+kernel inside the captured round where the device has a global timer, else the calibrated costs stand), and a width
+of each row's own (`row_widths()`) that a round packing each row's own columns reads. The
 policy writes the next width per row count into the driver's width table, which each round's pack copies to host
 memory, so Core's native rounds read it before the next launch (`crit_core.native.NativeRounds` takes the engine's
 widths array by address and its widest round, and the engine may rewrite the array between steps within it), and a
@@ -1398,9 +1469,10 @@ that use its code.
 | `embeddings` | `memory-table-rows` | `lookup-table-rows` (against `memory-table-rows`) |
 | `norms` | `torch-norms` | `fused-norms` (against `torch-norms`) |
 
-Two entries fill no slot themselves and lend their code to plugins that do: async-expert-contributions and
-expert-streamed-prefill (whose moe_block is `experts-reference`). Four entries are no plugin (`ENGINE_SERVICES` in
-[cli/crit/plugins.py](../cli/crit/plugins.py)): artifact-loading, model-import-audit, checkpoint-storage and
+Three entries fill no slot themselves and lend their code to plugins that do: async-expert-contributions,
+expert-streamed-prefill (whose moe_block is `experts-reference`) and checkpoint-storage (model-template's source
+`checkpoint_storage`: the prompt cache's disk tier is its `RawStore`). Three entries are no plugin
+(`ENGINE_SERVICES` in [cli/crit/plugins.py](../cli/crit/plugins.py)): artifact-loading, model-import-audit and
 device-speculative-round, since a model plugin calls them and no slot holds them. What Core does for every engine
 (scheduling, the host's handoffs, host memory admission, recorded decisions, the captured prompt chunks' buckets) is
 Core's, with no entry ([inference](../inference/README.md)).
@@ -1442,7 +1514,7 @@ where none does, each with its torch fallback ([kernels and plugins](#kernels-an
 
 | Slot | Library plugin | Device form |
 | --- | --- | --- |
-| `kv_cache` | `attention-state` | A paged KV pool of every sequence: BF16, FP16, FP32 and FP8 E4M3 pages with the layer's scales (static ones from the checkpoint through `kv:scales`), FP8 E4M3 (`fp8:row`) or INT8 pages with one scale per position and KV head, copy-on-write forks, pools of keys only and rows at chosen slots (`kv:keys`); rows of up to its `window` tokens read as window rows; with `step_rows`, a step's slots and window rows' metadata in device buffers at fixed addresses, so a model replays its decode steps from CUDA graphs; round slots for captured rounds (up to `round_rows`, pages reserved at bind, slots computed and lengths committed on the device) and prompt buffers for captured prompt chunks; over FP8 and INT8 pages a fresh buffer of a prompt chunk's own 16-bit keys and values (`fresh_mib`, off by default: 0 reads the chunk from the pages, which keeps a scored continuation on the served decode's reads; facts `prompt_kv`, `prompt_kv_fresh_tokens`); its unused pages lent to a device expert cache (`spare`, `lendable()`, `on_reserve()`); pools of sliding-window layers whose sequences are rings of pages (`kv:sliding`: `sliding`, `span`, `positions`; fact `kv_sliding_bytes_per_sequence`); pages written by crit's kernel paged-kv-attention where it loads; `kv_bytes_per_token` in its facts |
+| `kv_cache` | `attention-state` | A paged KV pool of every sequence: BF16, FP16, FP32 and FP8 E4M3 pages with the layer's scales (static ones from the checkpoint through `kv:scales`), FP8 E4M3 (`fp8:row`), INT8 or NVFP4 (`nvfp4`, quality mode speed's: E2M1 codes with an E4M3 scale per 16 values) pages with one scale per position and KV head, copy-on-write forks, pools of keys only and rows at chosen slots (`kv:keys`); rows of up to its `window` tokens read as window rows; with `step_rows`, a step's slots and window rows' metadata in device buffers at fixed addresses, so a model replays its decode steps from CUDA graphs; round slots for captured rounds (up to `round_rows`, pages reserved at bind, slots computed and lengths committed on the device) and prompt buffers for captured prompt chunks; over FP8 and INT8 pages a fresh buffer of a prompt chunk's own 16-bit keys and values (`fresh_mib`, off by default: 0 reads the chunk from the pages, which keeps a scored continuation on the served decode's reads; facts `prompt_kv`, `prompt_kv_fresh_tokens`); its unused pages lent to a device expert cache (`spare`, `lendable()`, `on_reserve()`); pools of sliding-window layers whose sequences are rings of pages (`kv:sliding`: `sliding`, `span`, `positions`; fact `kv_sliding_bytes_per_sequence`); pages written by crit's kernel paged-kv-attention where it loads; `kv_bytes_per_token` in its facts |
 | `attention` | `softmax-attention` (base), `partitioned-attention` | Each row's queries over its sequence's pages read in place (one device form, attention-state's code/device_attention.py): FlashInfer's paged prefill over 16-bit and FP8 prompt rows when FlashInfer is installed (the KV split pinned, so a row does not depend on the rows beside it); decode and verify windows of every page type through crit's kernel paged-kv-attention's split-KV reader (KV partitions walking each row's length on the device, merged by their log-sum-exps; block lists take PIECE_PARTITIONS in every launch, so prompt, step and round rows sum a list in one order), in a step as in a captured round, so a decode row's bits are the same in both and plain, log-probability and replay requests decode what a drafted round decodes (softmax-attention's `decode: flashinfer` reads a step's window rows with FlashInfer's decode instead, for engines that decode in steps only), with tree masks and block lists; fp8:row and INT8 prompt rows through its prompt reader; otherwise the rows gathered and torch's SDPA, or a masked softmax over the page tables that captures in a CUDA graph. Captured prompt chunks read the staged prompt table on the device. `prompt_reader`: `prefill` (the default) reads prompt rows through a prompt reader, the fastest and another reduction than decode rows'; `decode` reads a step's prompt rows and captured chunks in the decode's reduction (window rows of up to 64 columns through the split-KV reader, or its torch fallback), so a scored token equals the same token served, bit for bit (facts `prompt_reads`, `served_vs_scored`) partitioned-attention is the same on one GPU, with log-sum-exps and `merge` for partials of other devices |
 | `projections` | `projections-dense` (base), `quantized-projections`, `host-expert-arithmetic` (cpu) | BF16 matrices (`out_dtype` FP32 for logits, on the CPU too). quantized-projections: stored BF16, FP8 (per channel or tensor), MXFP8, NVFP4 and AWQ / GPTQ INT4 matrices (INT4 with a zero point a group, repacked at load); with `prompt_gemm: native` the quantized prompt GEMMs on crit's own kernels, and with `auto` (the default) only where they measured faster than the provider path; MXFP8 checkpoints' own activations with `mxfp8_activations: mxfp8`; prompt rows through cuBLASLt (torch's scaled matmul) with FP8 or NVFP4 activations, or with 16-bit activations on the matrix decoded a chunk of rows at a time (BF16, FP16 accumulation or FP8 rows by `prompt` and `prompt_roles`; FP8 matrices' W8A16 with `fp8_activations: bf16`); with `prompt_gemm: pinned` every format's prompt GEMMs on one split-K-free cuBLASLt algorithm per shape and format, chosen at load (pinned-gemm), and with `fixed_tiles` the BF16 and weight-only ones through fixed-tile-gemm, so a prompt row's bits are the same at every prompt length, chunk and padded bucket (`row_invariance` `prompt_rows`); decode rows (up to `decode_rows`, 16) through mma-rows' tensor-core tile or decode-gemv's GEMVs at the prompt rows' activations (`decode_activations: prompt`) or 16-bit ones, each row's bits alone and batched; short prompts through the tile as far as it measured faster (`tile_rows: auto`); every call path of a matrix run once at load, so no request compiles; the prompt arithmetic of every format in its facts (`prompt_arithmetic`); draft-only matrices re-encoded at load (`encode`). host-expert-arithmetic: stored NVFP4 / INT4 matrices weight only (the FP32 order) or W4A4 / W4A8 (the integer block order) on the CPU, BF16 a row at a time, every row's bits those of the row alone at any count |
 | `recurrence` | `sequential-recurrence` (base), `recurrent-state-recovery` | Every sequence's FP32 state and convolution window in a pool; decode tokens and verify windows of a step or a captured round in one column-scan launch (recurrent-scans where installed, else torch), the accepted prefix kept on the device (`commit`: deferred, checkpoints or recompute); prompt rows of up to `exact_rows` tokens (a stated value, 512 by default: the largest default prompt bucket; 0: none) through the same scan, so their bits are a decode's, and longer ones through fla's chunked kernel (sequential-recurrence; each of its autotuned Triton kernels pinned to one stated tile, `FLA_TILES`, since fla's autotune picks among tiles of other bits) or recurrent-scans' two-pass prefill (recurrent-state-recovery); which one a chunk runs and on which tiles follows from the configuration, never from a timing (a model whose chunk grid stays within `exact_rows` keeps every prompt row exact and a prefix's rows equal to the whole prompt's) |

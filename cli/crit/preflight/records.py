@@ -4,7 +4,9 @@ A report is keyed by the code it ran (crit_key: the trees of what an engine is b
 uncommitted changes) and the checkpoint it cut (checkpoint_revision), so a commit that changes no engine code, or a
 change to the docs and tests, keeps it, and a new commit of the library or another download of the model asks for a
 new one. A run keeps its reports in RUN/preflight/KEY/ (preflight.json and preflight.md: a scenario a row), the cut,
-its candidate and the plugin cache in the run's .plugin-cache/preflight/, which crit run stop removes with the rest.
+its candidate and the plugin cache in the run's .plugin-cache/preflight/, which crit run stop removes with the rest:
+the cut by the checkpoint's revision, the candidate's run and the plugin cache by crit's code and the selection too
+(run.build_folder), so another crit commit never serves the candidate an earlier one packaged.
 """
 import hashlib
 import json

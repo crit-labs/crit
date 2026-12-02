@@ -2,6 +2,7 @@
   "schema": "crit-kernel-v1",
   "id": "grouped-experts",
   "family": "experts",
+  "profile_family": "gemm",
   "title": "Routed SwiGLU experts over a slot store of expert bundles on BF16 tensor cores, every stored format, decode rows and prompt chunks with the same bits",
   "package": "grouped_experts",
   "language": "cuda",

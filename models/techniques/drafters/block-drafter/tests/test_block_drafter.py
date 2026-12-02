@@ -95,7 +95,7 @@ class PhaseTests(unittest.TestCase):
                 return x
 
         head = d.BlockHead.__new__(d.BlockHead)
-        head.torch, head.m = torch, SimpleNamespace(rows=Rows())
+        head.torch, head.m = torch, SimpleNamespace(rows=Rows(), torch=torch)
         for n in (1, 5, 8, 9, 40):
             calls.clear()
             head._mm(torch.zeros(n, 4), None, prompt=True)

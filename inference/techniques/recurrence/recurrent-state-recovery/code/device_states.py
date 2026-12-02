@@ -27,6 +27,10 @@ window and writes neither: its stash says what it would add, and a commit picks 
   sequence and length in fixed device rows before each replay; the chunk continues the live state and window in place
   (its real tokens only; the padding takes no step and outputs zeros) and commit_prompt(batch) settles it after, with
   no accept. Padding alone (a capture's warm-ups) changes no sequence.
+- the prompt cache's host and disk tiers (crit_plugins.prompt_tiers.PromptTiers): tier_views(sequence) gives a
+  sequence's committed state and windows as device views (a flush first; in the chunk form the boundary and the
+  chunk's held tokens), which the tiers copy out of a kept place and into an opened sequence of a pool of the same
+  export_identity(), so a recurrent model's kept places leave the device and come back with their bits.
 
 The arithmetic (the column scan with its stash, checkpoints and replay; the convolution) is recurrent-scans' pool rows
 when the plugin found the kernel (crit_plugins.kernels.load_kernel), and this module's torch formula otherwise; the
@@ -275,6 +279,27 @@ class StatePool:
         if self.channels:
             self.windows[:, target].copy_(self.windows[:, source])
 
+    # -- host and disk tiers (crit_plugins.prompt_tiers.PromptTiers) ----------------------------------------------------
+    def export_identity(self):
+        """The storage format of what tier_views() gives: a copy restores only into a pool of the same one."""
+        form = "chunk" if self.chunk is not None else "live"
+        return (f"states:{len(self.layers)}:{self.heads}:{self.key_heads}:{self.keys}:{self.values}:{self.channels}:"
+                f"{self.width}:{self.dilation}:{form}")
+
+    def tier_views(self, sequence):
+        """The sequence's committed state as device views, in one order for every sequence (a flush first): every
+        layer's states, its convolution windows, and in the chunk form the boundary is the states and the chunk's
+        held tokens follow (their count and the buffers' rows of them, the whole room), so a restored sequence keeps
+        its 64-aligned chunks and its bits. The tiers copy them out of a kept place and into an opened sequence."""
+        self.flush(sequence)
+        i = self._index(sequence)
+        views = [self.states[:, i]]
+        if self.channels:
+            views.append(self.windows[:, i])
+        if self.chunk is not None:
+            views += self.chunk.views(i)
+        return views
+
     def state(self, layer, sequence):
         """The sequence's committed state of a layer: [heads][keys][values] (a flush first). In the chunk form a new
         tensor: the chunk's prefill over the held tokens from the boundary."""
@@ -514,6 +539,22 @@ class StatePool:
 
 
 # -- the device form -------------------------------------------------------------------------------------------------
+# The update rules the torch scan (_torch_state) computes and those recurrent-scans' chunked prompt kernel does (the
+# torch and chunked tiers of crit_plugins.primitives' recurrence rules)
+RULES = ("delta", "linear")
+CHUNKED_RULES = ("delta",)
+
+
+def linear_rule(geometry):
+    """Whether the geometry asks the decayed linear recurrence (rule "linear": Mamba-2's state-space scan, delta =
+    beta v) rather than the delta rule (rule "delta", the default: delta = beta (v - e k . S)): the rule's kernel id
+    in crit_plugins.primitives' table, recurrent-scans' linear flag."""
+    from crit_plugins.primitives import rule, rule_id
+    if rule(geometry) not in RULES:
+        raise ValueError(f"recurrent-state-recovery computes the rules {', '.join(RULES)}, not {rule(geometry)!r}")
+    return bool(rule_id(geometry))
+
+
 def _normal(torch, x, epsilon, enabled):
     if not enabled:
         return x
@@ -582,8 +623,9 @@ def chunked_kind(pool, geometry, prompt):
     normalization), else recurrent-scans' chunked prefill by the pool's prefill: "tensor_cores" (prefill
     "tensor_cores", keys 64 or 128, values a multiple of 16), "two_pass" (its FP32 prefill, values a multiple of 64), or
     None (the scan: also every row with prompt "scan", the plugins' prompt_rows)."""
-    if pool.device.type != "cuda" or prompt == "scan":
-        return None
+    from crit_plugins.primitives import rule
+    if pool.device.type != "cuda" or prompt == "scan" or rule(geometry) not in CHUNKED_RULES:
+        return None   # a rule with no chunked kernel here (the linear rule, Mamba-2): its prompt rows run the scan
     if prompt == "fla" and geometry["normalize_keys"] == geometry["normalize_queries"] and geometry["epsilon"] == 1e-6:
         if fla_pinned():
             return "fla"
@@ -756,7 +798,8 @@ def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, ex
         out = torch.empty(tokens, pool.heads, pool.values, dtype=torch.float32, device=v.device)
     if pool.chunk is not None:
         return _chunk_forward(pool, li, q, k, v, g, b, batch, geometry, out)
-    args = (geometry["epsilon"], geometry["query_scale"], geometry["normalize_keys"], geometry["normalize_queries"])
+    args = (geometry["epsilon"], geometry["query_scale"], geometry["normalize_keys"], geometry["normalize_queries"],
+            linear_rule(geometry))
     if batch.prompt:
         return _prompt_state(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, prompt, out)
     if batch.round:
@@ -770,7 +813,8 @@ def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, ex
             pool.kernels.pool_delta(out, pool.states, pool.stash, pool.control, scratch, q, k, v, g, b,
                                     starts=batch.starts_t, slots=batch.slots_t, table=pool.table, rows=batch.rows,
                                     kind=kind, layer=li, capacity=pool.capacity, epsilon=args[0], scale=args[1],
-                                    normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined)
+                                    normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined,
+                                    linear=args[4])
             return out
         sequences = pool.table[:batch.rows].long()
         rows_at = torch.where(sequences < 0, pool.spare, sequences)
@@ -793,7 +837,8 @@ def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, ex
     if pool.kernels is not None:
         pool.kernels.pool_delta(out, pool.states, pool.stash, pool.control, scratch, q, k, v, g, b, meta=meta,
                                 rows=batch.rows, kind=STASH, layer=li, capacity=pool.capacity, epsilon=args[0],
-                                scale=args[1], normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined)
+                                scale=args[1], normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined,
+                                    linear=args[4])
     else:
         for r, ((_, i, first, count), kind) in enumerate(zip(rows, kinds)):
             _torch_state(pool, li, index[r:r + 1], kind, first, count, (q, k, v, g, b), args, out, scratch, slots[r])
@@ -869,7 +914,8 @@ def _prompt_state(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, prompt, 
     torch = pool.torch
     if v.shape[0] != batch.bucket:
         raise ValueError(f"a prompt chunk of {batch.bucket} tokens (its bucket), not {v.shape[0]}")
-    args = (geometry["epsilon"], geometry["query_scale"], geometry["normalize_keys"], geometry["normalize_queries"])
+    args = (geometry["epsilon"], geometry["query_scale"], geometry["normalize_keys"], geometry["normalize_queries"],
+            linear_rule(geometry))
     chunked = chunked_kind(pool, geometry, prompt)
     if chunked is not None and pool.scan_rows_captured is not None and batch.bucket > pool.scan_rows_captured:
         return _prompt_chunked(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, chunked, args, out)
@@ -878,7 +924,8 @@ def _prompt_state(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, prompt, 
         live = pool.states[li].view(pool.states.shape[1], -1)   # FINAL's scratch slot i: sequence i's live state
         pool.kernels.pool_delta(out, pool.states, pool.stash, pool.control, live, q, k, v, g, b, meta=pool.prompt_meta,
                                 rows=1, kind=STASH, layer=li, capacity=pool.capacity, epsilon=args[0], scale=args[1],
-                                normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined)
+                                normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined,
+                                    linear=args[4])
         return out
     # The torch formula steps through the bucket: a padding token's decay exp(0) = 1 and beta 0 leave the state's bits.
     valid = batch.valid_t[:, None]
@@ -900,7 +947,8 @@ def _prompt_chunked(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, chunke
     if pool.kernels is not None:
         pool.kernels.pool_delta(out, pool.states, pool.stash, pool.control, None, q, k, v, g, b, meta=pool.prompt_flush,
                                 rows=1, kind=STASH, layer=li, capacity=pool.capacity, epsilon=args[0], scale=args[1],
-                                normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined)
+                                normalize_keys=args[2], normalize_queries=args[3], pipelined=pool.pipelined,
+                                    linear=args[4])
     else:
         _torch_state(pool, li, pool.prompt_index, FLUSH)
     state = pool.states[li].index_select(0, pool.prompt_index)[0]
@@ -1063,7 +1111,8 @@ def _torch_state(pool, li, index, kind, first=0, count=0, inputs=None, args=None
     elif kind == RECOMPUTE:
         scratch[slot] = S.reshape(-1)
     q, k, v, g, b = inputs
-    epsilon, scale, normalize_keys, normalize_queries = args
+    epsilon, scale, normalize_keys, normalize_queries = args[:4]
+    linear = len(args) > 4 and args[4]
     ratio = pool.heads // pool.key_heads
     for t in range(count):
         at = first + t
@@ -1075,7 +1124,7 @@ def _torch_state(pool, li, index, kind, first=0, count=0, inputs=None, args=None
         e = torch.exp(g[at].double()).float()                       # [heads]
         x = (kh[:, :, None] * S).sum(1)                             # k . S, [heads][values]
         y = (qh[:, :, None] * S).sum(1)
-        d = b[at][:, None] * (v[at].float() - e[:, None] * x)
+        d = b[at][:, None] * (v[at].float() if linear else v[at].float() - e[:, None] * x)
         out[at] = e[:, None] * y + (qh * kh).sum(-1)[:, None] * d
         S = S * e[:, None, None] + kh[:, :, None] * d[:, None, :]
         if kind in (STASH, RECOMPUTE) and t < pool.capacity:

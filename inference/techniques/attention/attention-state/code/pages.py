@@ -11,7 +11,10 @@ attention kernel that reads them so.
 Page types: BF16, FP16, FP32; FP8 E4M3 with the layer's key and value scales ("fp8", stored = value / scale); FP8 E4M3
 with one FP32 scale per position and KV head ("fp8:row", its absolute maximum over 448, the quotient rounded to the
 nearest E4M3 value: fp8_rows); INT8 with one FP32 scale per position and KV head ("int8", its absolute maximum over 127,
-rounded to the nearest code, ties to even: int8_rows). A pool given crit's paged-kv-attention kernels writes
+rounded to the nearest code, ties to even: int8_rows); NVFP4 with one FP32 scale per position and KV head ("nvfp4",
+quality mode speed's: a row of dim values stored in dim / 2 + dim / 16 bytes, its E2M1 codes two a byte and an E4M3
+scale per 16 values, under the row's FP32 scale, crit_plugins.encodings.nvfp4_kv_rows, the NVFP4 host codec's block
+rule at a global scale of the row's own; dim a multiple of 16). A pool given crit's paged-kv-attention kernels writes
 through them (one launch for keys and values, the same codes and scales as the torch rules here), else in torch.
 
 Captured decode rounds (crit_plugins.device DEVICE_EXTENSIONS "rounds:kv_cache"): bind(slot, sequence, capacity) takes
@@ -48,15 +51,28 @@ from crit_plugins.device import capturing
 import heapq
 import math
 
-DTYPES = ("bf16", "fp16", "fp32", "fp8", "fp8:row", "int8")
+DTYPES = ("bf16", "fp16", "fp32", "fp8", "fp8:row", "int8", "nvfp4")
 # Page types whose codes carry an FP32 scale per position and KV head beside them.
-ROW_SCALED = ("fp8:row", "int8")
+ROW_SCALED = ("fp8:row", "int8", "nvfp4")
 # Page types crit's paged-kv-attention kernels read and write (FP32 pages are torch's).
-KERNEL_KINDS = ("bf16", "fp16", "fp8", "fp8:row", "int8")
+KERNEL_KINDS = ("bf16", "fp16", "fp8", "fp8:row", "int8", "nvfp4")
 # Page types that store keys and values at a lower precision than the projections gave them: a prompt chunk's own
 # keys and values are kept fresh beside them for its attention (fresh_rows).
-QUANTIZED = ("fp8", "fp8:row", "int8")
-ELEMENT = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "fp8:row": 1, "int8": 1}   # bytes a stored value
+QUANTIZED = ("fp8", "fp8:row", "int8", "nvfp4")
+# Page types that pack a row's values below a byte each: a row is stored_width(dim) bytes, not dim values.
+PACKED = ("nvfp4",)
+ELEMENT = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1, "fp8:row": 1, "int8": 1, "nvfp4": 1}   # bytes a stored element
+
+
+def stored_width(dim, dtype):
+    """The elements a row of `dim` values takes in a page of `dtype`: dim, or for nvfp4 dim / 2 code bytes and dim / 16
+    block scales."""
+    dim = int(dim)
+    if dtype in PACKED:
+        if dim % 16:
+            raise ValueError(f"nvfp4 pages hold rows of a multiple of 16 values, not {dim}")
+        return dim // 2 + dim // 16
+    return dim
 
 
 def position_bytes(layers, kv_heads, head_dim, dtype="bf16", value_dim=None):
@@ -66,7 +82,7 @@ def position_bytes(layers, kv_heads, head_dim, dtype="bf16", value_dim=None):
     if dtype not in DTYPES:
         raise ValueError(f"a KV pool stores {', '.join(DTYPES)}, not {dtype!r}")
     values = head_dim if value_dim is None else int(value_dim)
-    found = int(layers) * int(kv_heads) * (int(head_dim) + values) * ELEMENT[dtype]
+    found = int(layers) * int(kv_heads) * (stored_width(head_dim, dtype) + stored_width(values, dtype)) * ELEMENT[dtype]
     if dtype in ROW_SCALED:
         found += 2 * int(layers) * int(kv_heads) * 4
     return found
@@ -120,9 +136,12 @@ class KVPool:
         # value_dim 0: a pool of keys only (an indexer's keys, a per-block row cache).
         self.kv_heads, self.head_dim = kv_heads, head_dim
         self.value_dim = head_dim if value_dim is None else int(value_dim)
+        # The elements a stored key and value row take (stored_width): the dims, but for nvfp4's packed bytes.
+        self.k_width, self.v_width = stored_width(head_dim, dtype), stored_width(self.value_dim, dtype)
         self.page, self.device, self.dtype = page, torch.device(device), dtype
         self.storage = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32,
-                        "fp8": torch.float8_e4m3fn, "fp8:row": torch.float8_e4m3fn, "int8": torch.int8}[dtype]
+                        "fp8": torch.float8_e4m3fn, "fp8:row": torch.float8_e4m3fn, "int8": torch.int8,
+                        "nvfp4": torch.uint8}[dtype]
         self.compute = torch.float32 if dtype == "fp32" else (torch.float16 if dtype == "fp16" else torch.bfloat16)
         self.pages = math.ceil(tokens / page)
         self.sliding = int(sliding or 0)
@@ -142,8 +161,8 @@ class KVPool:
         # region lendable() gives.
         n, stored = len(self.layers), self.pages + 1
         self.dump, self.stored_slots = self.pages, stored * page    # the dump page; the slots each layer stores
-        shapes = [((n, stored, page, kv_heads, head_dim), self.storage),
-                  ((n, stored, page, kv_heads, self.value_dim), self.storage)]
+        shapes = [((n, stored, page, kv_heads, self.k_width), self.storage),
+                  ((n, stored, page, kv_heads, self.v_width), self.storage)]
         if dtype in ROW_SCALED:
             shapes += [((n, stored, page, kv_heads), torch.float32)] * 2
         offsets, end, tensors = [], 0, []
@@ -324,6 +343,56 @@ class KVPool:
         if self.sliding:
             self.reached[sequence] = min(self.reached[sequence], needed)
 
+    # -- host and disk tiers (crit_plugins.prompt_tiers.PromptTiers) ----------------------------------------------------
+    def export_identity(self):
+        """The storage format of the rows tier_stores() holds: a copy restores only into a pool of the same one."""
+        scales = ",".join(f"{k!r}:{v!r}" for k, v in self.scale_values)
+        return (f"kv:{self.dtype}:{self.page}:{len(self.k)}:{self.kv_heads}:{self.head_dim}:{self.value_dim}:"
+                f"{self.sliding or 0}:{scales}")
+
+    def tier_rows(self, start, stop):
+        """The positions of this pool that hold prefix positions [start, stop): the same ones."""
+        return int(start), int(stop)
+
+    def tier_stores(self):
+        """Every stored tensor as the tiers copy rows of it: uint8 [layers][slots][a row's bytes] views of the keys,
+        the values and, for the row-scaled pools (fp8:row, INT8, NVFP4), their scales (the dump page's slots last), so
+        a row's stored bytes (codes and scales) move as they are."""
+        torch, n = self.torch, len(self.layers)
+        stores = [self.k, self.v] + ([self.k_scales, self.v_scales] if self.dtype in ROW_SCALED else [])
+        return [s.view(torch.uint8).view(n, self.stored_slots, -1) for s in stores if s.numel()]
+
+    def tier_slots(self, sequence, start, stop):
+        """The slots of `sequence`'s positions [start, stop) in tier_stores(), as a host int64 tensor. Not a sliding
+        pool's (a ring holds no prefix)."""
+        if self.sliding:
+            raise ValueError("a sliding pool's ring holds no prefix to copy")
+        torch = self.torch
+        table = self._table(sequence)
+        if stop > len(table) * self.page:
+            raise ValueError(f"sequence {sequence!r} holds {len(table) * self.page} positions, not {stop}")
+        positions = torch.arange(int(start), int(stop), dtype=torch.int64)
+        return torch.tensor(table, dtype=torch.int64)[positions // self.page] * self.page + positions % self.page
+
+    def tier_take(self, sequence, length):
+        """An open, empty `sequence` takes pages for `length` positions, whose rows the tiers then copy in: its valid
+        length is `length` from now."""
+        table = self._table(sequence)
+        if table or self.lengths[sequence]:
+            raise ValueError(f"sequence {sequence!r} is not empty")
+        count = math.ceil(int(length) / self.page)
+        for _ in range(count):
+            table.append(self._take())
+        self.lengths[sequence] = int(length)
+        self.reached[sequence] = count
+        self.device_tables.pop(sequence, None)
+
+    def tier_reuse(self):
+        """Where a freed page's memory goes next: "device" (work on the engine's stream writes it) or "host" (an
+        elastic pool gives its backing back, a borrower takes it): what a copy still reading it must be waited on
+        by."""
+        return "host" if self.elastic is not None or self._lender is not None else "device"
+
     def set_scales(self, layer, key_scale, value_scale):
         """An fp8 pool's scales for a layer (stored = value / scale)."""
         self.scales[self.layers[layer]] = self.torch.tensor([key_scale, value_scale], dtype=self.torch.float32)
@@ -448,6 +517,14 @@ class KVPool:
         self._copied.record()
         return out
 
+    def _values(self, stored, dim):
+        """Stored rows [..., stored width] as their values before a row scale: nvfp4's bytes decoded (e2m1 * e4m3,
+        FP32), every other kind's elements as they are."""
+        if self.dtype in PACKED:
+            from crit_plugins.encodings import nvfp4_kv_values
+            return nvfp4_kv_values(stored, dim)
+        return stored
+
     def _rows(self, store, i, dim):
         """Layer i of `store` as [slots][kv_heads][dim] (dim 0 too: a pool of keys only), the dump page's slots last."""
         return store[i].view(self.stored_slots, self.kv_heads, dim)
@@ -462,9 +539,9 @@ class KVPool:
             self.fresh_k[:tokens].copy_(keys)
             self.fresh_v[:tokens].copy_(values)
             self._fresh_buffer.tag = (id(self), layer, tokens, self._reserves)
-        parts = [(keys, self.k, self.k_scales, self.head_dim, 0)]
+        parts = [(keys, self.k, self.k_scales, self.k_width, 0)]
         if self.value_dim:
-            parts.append((values, self.v, self.v_scales, self.value_dim, 1))
+            parts.append((values, self.v, self.v_scales, self.v_width, 1))
         if self.kernels is not None:
             row = self.dtype in ROW_SCALED
             self.kernels.write(keys, values if self.value_dim else None, slots, self.k[i],
@@ -479,7 +556,7 @@ class KVPool:
                 codes = (rows.float() / self.scales[i, which]).clamp(-448, 448).to(self.storage)
                 target.view(self.torch.uint8).index_copy_(0, slots, codes.view(self.torch.uint8))
             elif self.dtype in ROW_SCALED:
-                codes, scale = (fp8_rows if self.dtype == "fp8:row" else int8_rows)(rows)
+                codes, scale = {"fp8:row": fp8_rows, "int8": int8_rows, "nvfp4": nvfp4_rows}[self.dtype](rows)
                 if codes.dtype == self.torch.float8_e4m3fn:
                     target, codes = target.view(self.torch.uint8), codes.view(self.torch.uint8)
                 target.index_copy_(0, slots, codes)
@@ -501,8 +578,8 @@ class KVPool:
             index = self.device_tables[sequence] = self._to_device(self._logical(table, held))
         index = index[:needed]
         n = needed * self.page
-        k = self.k[i].index_select(0, index).reshape(n, self.kv_heads, self.head_dim)[:count]
-        v = self.v[i].index_select(0, index).reshape(n, self.kv_heads, self.value_dim)[:count]
+        k = self._values(self.k[i].index_select(0, index).reshape(n, self.kv_heads, self.k_width)[:count], self.head_dim)
+        v = self._values(self.v[i].index_select(0, index).reshape(n, self.kv_heads, self.v_width)[:count], self.value_dim)
         if self.dtype == "fp8":
             return (k.float() * self.scales[i, 0]).to(self.compute), (v.float() * self.scales[i, 1]).to(self.compute)
         if self.dtype in ROW_SCALED:
@@ -517,8 +594,8 @@ class KVPool:
         rows through it (kv:keys)."""
         i = self.layers[layer]
         flat = slots.reshape(-1)
-        k = self._rows(self.k, i, self.head_dim).index_select(0, flat).float()
-        v = self._rows(self.v, i, self.value_dim).index_select(0, flat).float()
+        k = self._values(self._rows(self.k, i, self.k_width).index_select(0, flat), self.head_dim).float()
+        v = self._values(self._rows(self.v, i, self.v_width).index_select(0, flat), self.value_dim).float()
         if self.dtype == "fp8":
             k, v = k * self.scales[i, 0], v * self.scales[i, 1]
         elif self.dtype in ROW_SCALED:
@@ -707,9 +784,9 @@ class KVPool:
         source = self._slots_at(slot, torch.where(keep, start[:, None] + path.long(), -1).reshape(-1))
         target = self._slots_at(slot, torch.where(keep, start[:, None] + columns[None, :], -1).reshape(-1))
         n, held = len(self.layers), self.stored_slots
-        stores = [store.view(n, held, self.kv_heads, self.head_dim) for store in (self.k,)]
+        stores = [store.view(n, held, self.kv_heads, self.k_width) for store in (self.k,)]
         if self.value_dim:
-            stores.append(self.v.view(n, held, self.kv_heads, self.value_dim))
+            stores.append(self.v.view(n, held, self.kv_heads, self.v_width))
         if self.k_scales is not None:
             stores += [scales.view(n, held, self.kv_heads) for scales in (self.k_scales, self.v_scales)]
         for flat in stores:
@@ -918,6 +995,13 @@ def int8_rows(rows):
     x = rows.float()
     scale = _row_scales(x, 127.0)
     return torch.round(x / scale[..., None]).clamp(-127, 127).to(torch.int8), scale
+
+
+def nvfp4_rows(rows):
+    """Rows [tokens][kv_heads][dim] as nvfp4 pages store them: (bytes [tokens][kv_heads][dim / 2 + dim / 16], one FP32
+    scale per token and head), the NVFP4 host codec's rule (crit_plugins.encodings.nvfp4_kv_rows)."""
+    from crit_plugins.encodings import nvfp4_kv_rows
+    return nvfp4_kv_rows(rows)
 
 
 def fp8_rows(rows):

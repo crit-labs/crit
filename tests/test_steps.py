@@ -33,6 +33,19 @@ class SpanTests(unittest.TestCase):
         self.assertLess(spans.rows(200_000), 512)
         self.assertEqual(spans.stop(1000), 1000 + spans.rows(1000))
 
+    def test_a_prefill_s_seconds_are_its_chunks_predictions_at_their_depths(self):
+        # What a prompt cache weighs a restore against: the chunks rows() spans from `start` to `stop`, each predicted
+        # at its own depth (deeper chunks cost more, b), times the ratio the steps there taught.
+        costs = {"c": 0.01, "a": 1e-4, "b": 1e-9}
+        spans = StepBudget(512, prior=costs, seconds=10.0)
+        expected = sum(spans.predicted(512, p) for p in range(0, 4096, 512)) + spans.predicted(100, 4096)
+        self.assertAlmostEqual(spans.prefill_seconds(0, 4196), expected)
+        self.assertGreater(spans.prefill_seconds(20_000, 21_000), spans.prefill_seconds(0, 1000))
+        spans.ran(512, 0)
+        spans.observe(2 * spans.predicted(512, 0))     # the engine's steps took twice what the fit said
+        self.assertAlmostEqual(spans.prefill_seconds(0, 512), 2 * spans._form(512, 0))
+        self.assertIsNone(StepBudget(512).prefill_seconds(0, 512), "no calibration predicts nothing")
+
     def test_a_span_leaves_the_room_s_bytes_and_one_without_a_calibration_is_the_chunk(self):
         costs = {"c": 0.001, "a": 1e-5, "b": 0.0}
         self.assertEqual(StepBudget(64, prior=costs, seconds=10.0, room=40 << 20, per_row=1 << 20).rows(0), 32)

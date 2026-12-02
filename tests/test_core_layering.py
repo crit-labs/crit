@@ -33,7 +33,7 @@ SOURCE = {".py", ".h", ".cpp", ".cu", ".cuh", ".json", ".cmake", ".txt"}
 # Folder names of the library that are plain words, not plugin ids.
 PLAIN = {"base", "examples", "code", "tests"}
 # Headers Core's own build writes (inference/core/CMakeLists.txt).
-GENERATED = {"crit_step_settings.inc"}
+GENERATED = {"crit_step_settings.inc", "crit_source_digest.inc"}
 
 
 def relative(path):

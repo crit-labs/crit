@@ -62,6 +62,14 @@ class ProfileTableTests(unittest.TestCase):
         rules = profile.family_rules('[{"match": "Window", "family": "attention"}, {"match": "gemv", "family": "experts"}]')
         self.assertEqual(profile.classify("_window_kernel", rules), ("attention", "rules"))
         self.assertEqual(profile.classify("gemv_kernel", rules), ("experts", "rules"))
+        # A launch its kernel.json files under a family of its own (an expert cache's fill, copying bundles from
+        # mapped host memory) is classed there, not by its name (fill_kernel matches no family: other)
+        declared = ({"expert-directory": ["fill_kernel", "plan_kernel"]},
+                    {"expert-directory": {"fill_kernel": "copies"}})
+        self.assertEqual(profile.classify("void (anonymous namespace)::fill_kernel<uint4>(Fill)", (), declared),
+                         ("copies", "declared"))
+        self.assertEqual(profile.classify("plan_kernel", (), declared), ("other", "names"))
+        self.assertEqual(profile.classify("fill_kernel<uint4>")[0], "copies")   # crit's own kernel.json says so
         for bad in ('{"match": "x"}', '[{"match": "", "family": "x"}]', '[{"match": "x", "family": "y", "z": 1}]'):
             with self.assertRaisesRegex(ValueError, "--families"):
                 profile.family_rules(bad)

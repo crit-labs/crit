@@ -120,6 +120,8 @@ const char* last_error() noexcept;
 // is never a library of its own: Core's loader (crit_core.engine) assembles a package's plugins and opens their model
 // on Core's step engine with crit_engine_open_steps (crit/step_engine.h). Functions:
 //   int   crit_engine_abi()                     ABI version (10)
+//   const char* crit_core_steps_source()      the source stamp: SHA-256 of the Core source the library was built
+//                                               from (CMakeLists.txt), which crit_core.native checks at load
 //   void* crit_engine_open_steps(config_json, callbacks)
 //   void* crit_engine_open_steps_rounds(config_json, callbacks, rounds)
 //                                               engine handle, or null (crit_engine_last_error)

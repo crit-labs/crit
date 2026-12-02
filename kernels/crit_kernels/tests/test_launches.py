@@ -52,6 +52,10 @@ class LaunchesTests(unittest.TestCase):
         self.assertEqual(owners("crit::x::(anonymous namespace)::k<1>", launches), ["a"])
         self.assertEqual(owners("_merge_kernel", launches), ["b", "c"])
         self.assertEqual(owners("cutlass::Kernel<x>", launches), [])
+        # torch's profiler writes the return type
+        self.assertEqual(owners("void crit::x::(anonymous namespace)::k<1>(crit::x::Args)", launches), ["a"])
+        self.assertEqual(plain("void (anonymous namespace)::cw_window<128, 64>((anonymous namespace)::Params)"),
+                         "cw_window")
 
     def test_a_trace_ranks_the_kernels_by_their_share_and_names_the_rest(self):
         launches = {"mma-rows": ["crit::kernels::mma_rows::"], "expert-directory": ["fill_kernel"],

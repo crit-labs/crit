@@ -85,8 +85,8 @@ def declared_inputs(reference, model):
 
 
 def sequence(model, tokens, seed):
-    config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
-    vocab = config.get("vocab_size") or (config.get("text_config") or {}).get("vocab_size")
+    from crit_models.checkpoint import CheckpointView
+    vocab = CheckpointView(json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))).config.vocab_size
     rng = random.Random(seed)
     return [rng.randrange(3, min(vocab, 250)) for _ in range(tokens)]
 

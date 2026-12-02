@@ -59,7 +59,8 @@ def facts(model, plugin=None):
     config = _config(model)
     kinds = tuple(config.layer_kinds())
     prefix = draft_prefix(plugin)
-    names = tensor_names(model)
+    from crit_models.names import renamed
+    names = set(renamed(tensor_names(model), ((plugin or {}).get("layout") or {}).get("names") or ()))
     stored = sorted(fact for fact in architecture_facts(model) if fact.startswith("stored:"))
     return {"model_plugin": (plugin or {}).get("id"), "routed": bool(config.moe is not None and config.routed_layers()),
             "recurrent": "linear_attention" in kinds,

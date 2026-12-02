@@ -15,6 +15,9 @@ input[0], the intermediate under input[1], post 0.25 * inverse per row); int4 W4
 import math
 
 ALIGN = 16
+# The activations the C++ tier computes (the cpu tier of crit_plugins.primitives' table): SwiGLU over gated bundles
+# and relu2 over ungated ones, its only two orders (host_tier.h gated_)
+COMPUTES = ("silu", "relu2")
 FORMATS = ("nvfp4", "int4")
 ORDER = ("gate_up", "gate_up_scale", "gate_up_inverse", "down", "down_scale", "down_inverse", "input")
 OFFSETS = ORDER[:6]   # the tier's set_expert order
@@ -24,14 +27,16 @@ def _up(n):
     return (n + ALIGN - 1) // ALIGN * ALIGN
 
 
-def layout(format, hidden, inter):
-    """{"bundle_bytes", "format", "hidden", "inter", "components": {name: (offset, dtype, shape)}}."""
+def layout(format, hidden, inter, gated=True):
+    """{"bundle_bytes", "format", "hidden", "inter", "components": {name: (offset, dtype, shape)}}; gated False:
+    an ungated block's bundle (relu2), its gate_up the inter up rows alone."""
     if format not in FORMATS:
         raise ValueError(f"the CPU tier's bundles are {', '.join(FORMATS)}, not {format!r}")
     if hidden % 64 or inter % 64 or hidden < 64 or inter < 64:
         raise ValueError("hidden and inter are multiples of 64")
-    shapes = {"gate_up": ("uint8", (2 * inter, hidden // 2)), "gate_up_scale": ("uint8", (2 * inter, hidden // 16)),
-              "gate_up_inverse": ("float32", (2 * inter,)), "down": ("uint8", (hidden, inter // 2)),
+    up = 2 * inter if gated else inter
+    shapes = {"gate_up": ("uint8", (up, hidden // 2)), "gate_up_scale": ("uint8", (up, hidden // 16)),
+              "gate_up_inverse": ("float32", (up,)), "down": ("uint8", (hidden, inter // 2)),
               "down_scale": ("uint8", (hidden, inter // 16)), "down_inverse": ("float32", (hidden,)),
               "input": ("float32", (4,))}
     components, offset = {}, 0
@@ -39,7 +44,8 @@ def layout(format, hidden, inter):
         dtype, shape = shapes[name]
         components[name] = (offset, dtype, shape)
         offset = _up(offset + math.prod(shape) * (4 if dtype == "float32" else 1))
-    return {"bundle_bytes": offset, "format": format, "hidden": hidden, "inter": inter, "components": components}
+    return {"bundle_bytes": offset, "format": format, "hidden": hidden, "inter": inter, "components": components,
+            **({} if gated else {"gated": False})}
 
 
 def _bytes(tensor):
@@ -73,7 +79,7 @@ def _inverse(matrix, rows, format):
     return (1.0 / g).expand(rows).contiguous()
 
 
-def pack(gate_up, down, format):
+def pack(gate_up, down, format, gated=True):
     """The CPU uint8 bundle of one expert from its stored tensors by role ({weight, scale, global_scale, input_scale},
     as projections' load takes them; global and input scales divisors)."""
     import torch
@@ -81,10 +87,10 @@ def pack(gate_up, down, format):
         raise ValueError(f"a {format} expert is its stored tensors by role ({{weight, scale, global_scale, input_scale}})")
     gu_codes, dn_codes = _bytes(gate_up["weight"]), _bytes(down["weight"])
     rows2, hidden = gu_codes.shape[0], gu_codes.shape[1] * 2
-    inter = rows2 // 2
-    plan = layout(format, hidden, inter)
+    inter = rows2 // 2 if gated else rows2
+    plan = layout(format, hidden, inter, gated)
     parts = {"gate_up": gu_codes, "gate_up_scale": _bytes(gate_up["scale"]),
-             "gate_up_inverse": _inverse(gate_up, 2 * inter, format), "down": dn_codes,
+             "gate_up_inverse": _inverse(gate_up, rows2, format), "down": dn_codes,
              "down_scale": _bytes(down["scale"]), "down_inverse": _inverse(down, hidden, format)}
     gi, di = _scalar(gate_up.get("input_scale")), _scalar(down.get("input_scale"))
     parts["input"] = torch.tensor([gi or 0.0, di or 0.0, 1.0 / gi if gi else 0.0, 1.0 / di if di else 0.0],

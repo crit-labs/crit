@@ -45,7 +45,15 @@ FORMATS = {"bf16": 0, "fp8:channel": 1, "fp8:block": 2, "nvfp4": 3, "int4": 4, "
 # declared SwiGLU and the default, gelu(gate) * up with GELU's tanh form, or SwiGLU with its linear gate factor and
 # its up capped by a tanh each, the two caps a layout's 14th and 15th integers (caps_layout) (the tensor arithmetic
 # only).
-ACTIVATIONS = {"silu": 0, "gelu_tanh": 1, "softcapped_silu": 2}
+# The ids are crit_plugins.primitives' kernel_id, the one table (tests/test_primitives.py holds them to it); this
+# package imports nothing of crit's.
+ACTIVATIONS = {"silu": 0, "gelu_tanh": 1, "softcapped_silu": 2, "relu2": 3}   # relu2: ungated (gate_up its up rows)
+DECLARED = ("silu", "relu2")   # the activations the declared arithmetic computes (its host twin's)
+
+
+def _ungated(layout):
+    """Whether a layout's block is ungated (activation relu2: gate_up holds its up rows alone)."""
+    return len(layout) >= 13 and int(layout[12]) == ACTIVATIONS["relu2"]
 
 
 def caps_layout(caps):
@@ -103,7 +111,7 @@ class Workspace:
             n, H, I, dev = self.routes, self.hidden, self.inter, self.device
             self._declared = {"x": self._rows("declared.x", n, H, torch.int8),
                               "xs": self._rows("declared.xs", n, H // block, torch.float32),
-                              "gu": self._rows("declared.gu", n, 2 * I, torch.float32),
+                              "gu": self._rows("declared.gu", n, (1 if _ungated(layout) else 2) * I, torch.float32),
                               "h": self._rows("declared.h", n, I, torch.int8),
                               "hs": self._rows("declared.hs", n, I // block, torch.float32)}
         return self._declared
@@ -234,9 +242,9 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
         ops.fp8_down(f["h"], f["hs"], store, list(layout), *items, ws.y, ws.tokens)
         return ws.y
     if arithmetic == "declared":
-        if len(layout) >= 13 and layout[12]:
-            raise ValueError("the declared arithmetic is SwiGLU's (its host twin computes no other gate): a block "
-                             "gated by GELU runs the tensor arithmetic")
+        if len(layout) >= 13 and int(layout[12]) not in (ACTIVATIONS[name] for name in DECLARED):
+            raise ValueError(f"the declared arithmetic computes {' and '.join(DECLARED)} blocks (its host twin "
+                             "computes no other gate): a block gated otherwise runs the tensor arithmetic")
         d = ws.declared(layout)
         ops.declared_inputs(x, ws.top, store, list(layout), *items, d["x"], d["xs"])
         ops.declared_rows(d["x"], d["xs"], store, list(layout), True, *items, d["gu"])

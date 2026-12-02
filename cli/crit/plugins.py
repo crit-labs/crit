@@ -34,7 +34,6 @@ IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")
 ENGINE_SERVICES = {
     "artifact-loading": "reads the checkpoint's tensors for the model plugin, before it hands them to the slots",
     "model-import-audit": "checks a checkpoint's headers and tensor roles before the model plugin loads it",
-    "checkpoint-storage": "where the checkpoint and its prefetch live, which the model plugin reads from",
     "device-speculative-round": "the technique of a speculative round on the device (accept, frontier advance, one "
                                 "readback a round) and python_round's rejection and copy-draft helpers, which Core's "
                                 "round driver (crit_plugins.rounds) runs for a model plugin's captured rounds",

@@ -430,5 +430,45 @@ class ReaderTests(unittest.TestCase):
                                      {"gguf": {"llama": {"draft": {"nextn.enorm": "x"}}}})
 
 
+class ConverterNamesTests(unittest.TestCase):
+    """The reader's names against the converter's own table (gguf-py's TensorNameMap, which crit-eval's reference
+    reads a GGUF through): the fixture writes GGUFs by the reader's tables, so only this holds them to the converter.
+    For every architecture a finished plugin's layout reads that gguf-py knows, each Hugging Face name the reader maps
+    a part to is one the converter writes as a part the reader maps to that same name (an alias of it: ffn_norm and
+    post_attention_norm both read as post_attention_layernorm)."""
+
+    def test_every_part_the_reader_names_is_the_converters(self):
+        try:
+            import gguf
+        except ImportError:
+            self.skipTest("gguf-py")
+        if not LAYOUTS:   # inside an engine package: no finished plugin's layout beside this core
+            self.skipTest("the finished plugins' layouts are not beside this core (models/cache)")
+        g = _reader()
+        archs = {name: arch for arch, name in gguf.MODEL_ARCH_NAMES.items()}
+        checked, wrong = 0, []
+
+        def bare(name):
+            return name[:-len(".weight")] if name.endswith(".weight") else name
+        for arch, layout in sorted(LAYOUTS.items()):
+            if arch not in archs:   # an architecture the converter does not write yet (a release's own converter)
+                continue
+            rules = g.rules_of(layout["gguf"][arch])
+            table = gguf.get_tensor_name_map(archs[arch], LAYERS)
+            parts, outside = {**g.COMMON, **rules.parts}, {**g.OUTSIDE, **rules.outside}
+            ours = {f"blk.1.{bare(part)}": f"model.layers.1.{bare(name)}" for part, name in parts.items()}
+            ours.update({bare(part): bare(name) for part, name in outside.items() if "{" not in name})
+            for name in sorted(set(ours.values())):
+                written = table.get_name(name)
+                if written is None:   # a part the converter's table does not name for this architecture
+                    continue
+                checked += 1
+                if ours.get(written) != name:
+                    wrong.append(f"{arch}: {name} is written as {written}, which the reader reads as "
+                                 f"{ours.get(written)}")
+        self.assertGreater(checked, 50)
+        self.assertEqual(wrong, [])
+
+
 if __name__ == "__main__":
     unittest.main()

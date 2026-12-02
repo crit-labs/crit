@@ -206,7 +206,8 @@ class LibraryTests(unittest.TestCase):
                    if Path(s["folder"]).parent.parent.parent == INFERENCE}
         self.assertEqual(set(ENGINE_SERVICES) & (techniques | sourced), set())
         self.assertEqual(sorted(techniques | sourced | set(ENGINE_SERVICES)), ENTRIES)
-        self.assertEqual(sorted(sourced - techniques), ["async-expert-contributions", "expert-streamed-prefill"])
+        self.assertEqual(sorted(sourced - techniques), ["async-expert-contributions", "checkpoint-storage",
+                                                        "expert-streamed-prefill"])
         self.assertEqual((len(techniques), len(ENTRIES)), (22, 28))
         self.assertEqual(list(INFERENCE.glob("*/*/plugins/*/plugin.json")), [])
 
@@ -444,9 +445,11 @@ class AddTests(unittest.TestCase):
 
     def test_needs_no_plugin_of_the_engine_provides_are_reported(self):
         report = add(self.dest, ["draft-trees", "experts-reference"])
-        # the model's: the finished model plugins whose layout has a draft layer (Gemma 4's: its companion) provide it
-        self.assertEqual(report["unmet"]["draft:head"], ["gemma4-model", "inkling2-loop-model",
-                                                         "qwen3-5-model", "qwen4-exp-model"])
+        # the model's: the finished model plugins whose layout has a draft layer (Gemma 4's: its companion), or whose
+        # residual gives its running row (a published hidden-state drafter's taps), provide it
+        self.assertEqual(report["unmet"]["draft:head"], ["deepseek-v3-model", "gemma4-model", "inkling2-loop-model",
+                                                         "llama-qwen3-model", "nemotron-h-model", "qwen3-5-model",
+                                                         "qwen4-exp-model"])
         self.assertNotIn("experts:source", report["unmet"])    # its tests bring expert-tensors
         report = add(self.dest, ["heterogeneous-expert-dispatch"])
         self.assertEqual(report["unmet"], {})

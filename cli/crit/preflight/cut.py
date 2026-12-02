@@ -43,26 +43,34 @@ def _header(path):
 
 
 def text_config(config):
-    """The config's text model's part: its text_config where it has one."""
-    return config.get("text_config") or config
+    """The config's text model's section, the dict itself (the cut rewrites it in place): where the checkpoint's view
+    finds it nested (text_config, a multimodal release's llm_config: crit_models.checkpoint), else the root."""
+    key = _view(config).text_key
+    return config[key] if key else config
+
+
+def _view(config):
+    from crit_models.checkpoint import CheckpointView
+    return CheckpointView(config)
 
 
 def default_layers(config):
     """The decoder's first layers up to the first of every kind of layer (see the module's docstring)."""
-    text = text_config(config)
-    count = int(text["num_hidden_layers"])
+    view = _view(config)
+    count, kinds, get = view.layers, list(view.layer_types), view.config.get
+    if not count:
+        raise ValueError("the config states neither num_hidden_layers nor its layers' kinds")
     wanted = set()
-    kinds = text.get("layer_types") or []
     for kind in dict.fromkeys(kinds):
         wanted.add(kinds.index(kind))
-    for one_based in text.get("ple_layer_ids") or []:
+    for one_based in get("ple_layer_ids") or []:
         wanted.add(int(one_based) - 1)
-    dense = set(text.get("mlp_only_layers") or [])
+    dense = set(get("mlp_only_layers") or [])
     if dense and len(dense) < count:
         wanted.add(min(dense))
         wanted.add(min(set(range(count)) - dense))
-    if text.get("first_k_dense_replace"):
-        wanted.add(int(text["first_k_dense_replace"]))   # the first routed layer
+    if get("first_k_dense_replace"):
+        wanted.add(int(get("first_k_dense_replace")))   # the first routed layer
     last = max(wanted) if wanted else 0
     return list(range(last + 1))
 
@@ -79,7 +87,7 @@ class Cut:
 
     def name(self, name):
         """A tensor or module name under the cut: renamed, or None where it names a layer that goes."""
-        if name.startswith(self.draft) or name.startswith(tuple("." + d for d in self.draft)):
+        if name.startswith(self.draft) or any("." + d in name for d in self.draft):
             return name   # the draft layer's own layers.0 is not the decoder's
         found = LAYER.search(name)
         if found is None:
@@ -108,12 +116,13 @@ class Cut:
     def config(self, config):
         """config.json under the cut."""
         config = json.loads(json.dumps(config))
-        text = text_config(config)
-        count = int(text["num_hidden_layers"])
+        view = _view(config)
+        text, count = text_config(config), view.layers
         for key, value in list(text.items()):
             if isinstance(value, list) and len(value) == count and key not in ("ple_layer_ids", "mlp_only_layers"):
                 text[key] = [value[i] for i in self.layers]
-        text["num_hidden_layers"] = len(self.layers)
+        if "num_hidden_layers" in text or not view.layer_types:   # a config that lists its layers' kinds: their count
+            text["num_hidden_layers"] = len(self.layers)
         if "ple_layer_ids" in text:
             text["ple_layer_ids"] = [self.new[i - 1] + 1 for i in text["ple_layer_ids"] if i - 1 in self.new]
         if "mlp_only_layers" in text:
@@ -179,7 +188,9 @@ def cut(source, target, layers=None, link=True, draft_prefixes=DRAFT):
         raise ValueError(f"{target} is not empty")
     target.mkdir(parents=True, exist_ok=True)
     config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    count = int(text_config(config)["num_hidden_layers"])
+    count = _view(config).layers
+    if not count:
+        raise ValueError("the config states neither num_hidden_layers nor its layers' kinds")
     plan = Cut(default_layers(config) if layers is None else layers, count, draft_prefixes)
     weight_map, linked, written, copied = {}, [], [], 0
     for shard in shards(source):
