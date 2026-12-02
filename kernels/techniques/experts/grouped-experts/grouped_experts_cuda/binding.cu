@@ -39,8 +39,8 @@ gx::Layout layout_of(c10::ArrayRef<int64_t> v) {
         std::memcpy(&L.up_cap, &up_bits, sizeof(float));
     }
     TORCH_CHECK(v[0] >= 0 && v[0] <= 7, "unknown format ", v[0]);
-    TORCH_CHECK(L.activation == 0 || L.activation == 1 || L.activation == 2, "unknown activation ", L.activation,
-                " (0 silu, 1 gelu_tanh, 2 softcapped_silu)");
+    TORCH_CHECK(L.activation >= 0 && L.activation <= 3, "unknown activation ", L.activation,
+                " (0 silu, 1 gelu_tanh, 2 softcapped_silu, 3 relu2: ungated, the up rows in the gate's place)");
     TORCH_CHECK((L.activation == 2) == (v.size() == 15) && (L.activation != 2 || (L.gate_cap > 0 && L.up_cap > 0)),
                 "softcapped_silu, and only it, takes two positive caps after the activation");
     return L;
@@ -221,7 +221,7 @@ void declared_rows(const torch::Tensor& values, const torch::Tensor& scales, con
     typed(scales, "scales", torch::kFloat32);
     typed(out, "out", torch::kFloat32);
     store_of(store, L);
-    const int64_t K = gate_up ? L.hidden : L.inter, M = gate_up ? 2 * L.inter : L.hidden;
+    const int64_t K = gate_up ? L.hidden : L.inter, M = gate_up ? gx::gate_up_rows(L) : L.hidden;
     TORCH_CHECK(values.dim() == 2 && values.size(1) == K && scales.size(1) * block_of(L) == K &&
                     out.dim() == 2 && out.size(1) == M && out.size(0) >= values.size(0),
                 "values [routes][k], scales [routes][k / block], out [routes][rows]");
@@ -240,9 +240,9 @@ void declared_intermediate(const torch::Tensor& gate_up, const torch::Tensor& st
     typed(values, "values", torch::kInt8);
     typed(scales, "scales", torch::kFloat32);
     store_of(store, L);
-    TORCH_CHECK(gate_up.dim() == 2 && gate_up.size(1) == 2 * L.inter && values.size(1) == L.inter &&
+    TORCH_CHECK(gate_up.dim() == 2 && gate_up.size(1) == gx::gate_up_rows(L) && values.size(1) == L.inter &&
                     values.size(0) >= gate_up.size(0) && scales.size(1) * block_of(L) == L.inter,
-                "gate_up [routes][2 * inter], values [routes][inter], scales [routes][inter / block]");
+                "gate_up [routes][gate_up rows], values [routes][inter], scales [routes][inter / block]");
     ok(gx::enqueue_declared_intermediate(gate_up.data_ptr<float>(), store.data_ptr<uint8_t>(), L,
                                          items_of(item_slot, item_routes, item_count), values.data_ptr<int8_t>(),
                                          scales.data_ptr<float>(), at::cuda::getCurrentCUDAStream()),

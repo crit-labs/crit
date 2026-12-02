@@ -83,6 +83,9 @@ struct RowInputs {
     std::int64_t gate_row = 0, beta_row = 0;
     float epsilon = 1e-6f, scale = 1.f;     // out = scale S'^T q
     bool normalize_keys = true, normalize_queries = true;
+    // linear: the decayed linear recurrence (Mamba-2's state-space scan): delta = beta v, no correction by the
+    // state's prediction k . S (the delta rule's v - e k . S); the stash, checkpoints and replay are the same
+    bool linear = false;
     float* out = nullptr;                   // [t * out_row + h * dv + v], FP32
     std::int64_t out_row = 0;
 };

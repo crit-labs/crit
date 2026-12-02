@@ -120,11 +120,27 @@ arithmetic. The failed item then names a verdict:
 - `fault`: the rows still move, so the fault is in what decode shares with the prompt path: KV cache writes or reads,
   positions, masking.
 
+In quality mode speed a `rounding` verdict passes the test instead, with the measured gap, the limit it is over and
+the suspect plugins in the item ("passed as rounding priced by crit Eval's drift budget in quality mode speed").
+The prompt path reproducing prefill proves KV, positions and masking right, so what is left is the decode
+arithmetic's drift, and Eval's drift budget already prices that drift on the rows the engine serves; a decode limit
+on top of it only blocked approximations the budget allows (three builds: 0.57 and 0.60 nats on one model, 0.43 on
+another with all its routes). A real bug still fails in every mode:
+
+- `fault`: the prompt path does not reproduce prefill;
+- no verdict: the engine has no `decode_via_prompt`, or the second decode failed;
+- top-1 disagreements beyond the limit's share, even with a `rounding` verdict.
+
+Every other mode keeps the limit, and so does a comparison judged strictly (`--strict`, or an engine that asks the
+bits of its decode rows). `crit run ... serve --check` and `crit run ... ablate` pass the run's quality mode;
+`crit smoke` takes `--quality-mode` and, without it, keeps every limit.
+
 An engine without the hook says so in the item, which stays a failure without a verdict. The attention plugin picks
 its reader from the rows it is given, so a one-token prompt chunk may still read the KV as a decode row does; at
 `exact` the prompt rows already read through the decode reader. `tests/test_smoke.py` plants both: a decode rounding
 of a W4A4 engine's size, failed strictly, comes back `rounding`, and a decode reading the position before comes back
-`fault`.
+`fault`. It also plants a decode gap over the loose limit with the same top-1 (passed in speed alone, with
+the hook) and one that moves every decode row's top-1 (failed in speed too).
 
 ## What it does not check
 

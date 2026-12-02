@@ -41,7 +41,7 @@ void logit_rows(const torch::Tensor& logits, int64_t rows) {
 // One Request row of the sampler slot's rules: no bias, penalties
 // or suppression (repetition 1). position is the draw position of column 0; a round rewrites it on the device.
 torch::Tensor pack_request(double temperature, double top_p, double min_p, int64_t top_k, int64_t seed, int64_t stream,
-                           int64_t position) {
+                           int64_t position, bool race) {
     ts::Request q;
     q.temperature = temperature;
     q.top_p = top_p;
@@ -51,6 +51,7 @@ torch::Tensor pack_request(double temperature, double top_p, double min_p, int64
     q.stream = std::uint32_t(stream);
     q.seed = static_cast<std::uint64_t>(seed);   // the seed's 64 bits, passed as a signed int
     q.position = std::uint64_t(position);
+    q.draw = race ? 1u : 0u;
     auto out = torch::zeros({std::int64_t(sizeof(ts::Request))}, torch::kUInt8);
     std::memcpy(out.data_ptr(), &q, sizeof q);
     return out;
@@ -172,8 +173,8 @@ void logprobs(const torch::Tensor& logits, int64_t vocab, const torch::Tensor& c
 }  // namespace
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
-  ops.def("pack_request(float temperature, float top_p, float min_p, int top_k, int seed, int stream, int position) "
-          "-> Tensor", &pack_request);
+  ops.def("pack_request(float temperature, float top_p, float min_p, int top_k, int seed, int stream, int position, "
+          "bool race) -> Tensor", &pack_request);
   ops.def("layout() -> int[]", &layout);
   ops.def("scratch_bytes(int vocab, int rows) -> int", &scratch_bytes);
   ops.def("logprob_scratch_bytes(int vocab, int rows, int n) -> int", &logprob_scratch_bytes);

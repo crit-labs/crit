@@ -161,6 +161,12 @@ rerunnable until the row's next round). Each deferred row consumes its block's c
 flush, a repeated flush or a verified row that is never committed does not replay a
 prefix twice. All three strategies give bitwise-identical state and outputs.
 
+`tier_views(sequence)` gives a sequence's committed state (a flush first) and convolution windows as device views,
+in one order for every sequence; in the chunk form they hold the boundary and the chunk's held tokens, so a restored
+sequence keeps the 64-aligned chunks and their bits. Core's prompt cache tiers copy them out of a kept place on a side
+stream and into an opened sequence of a pool of the same `export_identity()` (a kept place's state leaves the device
+and comes back; [the prompt cache](../../../../docs/PLUGINS.md#the-prompt-cache)).
+
 **Which strategy suits which regime.** A decode or verify row of a large state is
 bound by reading and writing that state: deferred reads and writes it once per row,
 recompute once more at commit, checkpoints writes it `columns + 1` times. Measured on

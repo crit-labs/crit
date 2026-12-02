@@ -47,7 +47,7 @@ void pool_delta(torch::Tensor& out, torch::Tensor& states, torch::Tensor& stash,
                 const std::optional<torch::Tensor>& meta, const std::optional<torch::Tensor>& starts,
                 const std::optional<torch::Tensor>& slots, const std::optional<torch::Tensor>& table, int64_t rows,
                 int64_t kind, int64_t layer, int64_t capacity, double epsilon, double scale, bool normalize_keys,
-                bool normalize_queries, bool pipelined);
+                bool normalize_queries, bool pipelined, bool linear);
 void pool_delta_replay(torch::Tensor& states, torch::Tensor& stash, torch::Tensor& control,
                        const std::optional<torch::Tensor>& scratch, const std::optional<torch::Tensor>& accepted,
                        const std::optional<torch::Tensor>& meta, const std::optional<torch::Tensor>& slots,

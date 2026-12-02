@@ -1,7 +1,9 @@
 """Core's sampling law in the sampler slot: token-sampling's FP64 mirror of the device sampler (sampling.py) as the
 host form, and the same law over logits rows in torch (device_law.py) as the device form; inside captured decode
 rounds, the rounds:sampler extension (device_rounds.py): drafts drawn and verify columns predicted on the device by
-the CUDA sampler (sampling.cu), rejection sampling with Core's draws."""
+the CUDA sampler (sampling.cu), rejection sampling with Core's draws. The draw option picks Core's inverse-CDF
+walk (the default) or the exponential race (sampling.race), under which drafts are drawn with the target's own keys
+and stand exactly when they equal the target's draw."""
 import math
 
 from .token_sampling import device_law, sampling
@@ -31,16 +33,23 @@ def rule(p):
 
 class CoreSampler:
     _rounds = None
+    draw = "inverse"   # the draw option (sampling.DRAWS): Core's inverse-CDF walk, or the exponential race
+
+    def _drawn(self, params):
+        """params with the sampler's draw rule (a list of dicts, or one dict)."""
+        if isinstance(params, list):
+            return [dict(p, draw=self.draw) for p in params]
+        return dict(params, draw=self.draw)
 
     def sample(self, logits, params):
         """The device form: one token per logits row (a tensor on the device), by Core's law."""
-        return device_law.sample(logits, params)
+        return device_law.sample(logits, self._drawn(params))
 
     def staged(self, rows, device):
         """The device form's staged buffers for up to `rows` rows (device_staged.Staged): set(params) before a step,
         sample(logits) inside it with no host read, so a model can capture its sampling in a CUDA graph."""
         from .token_sampling import device_staged
-        return device_staged.Staged(rows, device)
+        return device_staged.Staged(rows, device, self.draw)
 
     # rounds:sampler (crit_plugins.device.DEVICE_EXTENSIONS): device_rounds.RoundSampling, imported with torch.
     def _round_sampling(self):
@@ -49,6 +58,7 @@ class CoreSampler:
             self._rounds = device_rounds.RoundSampling()
             self._rounds.kernel = getattr(self, "kernel", "native")
             self._rounds.scratch = getattr(self, "scratch", None)
+            self._rounds.draw = self.draw
         return self._rounds
 
     def close(self):
@@ -98,7 +108,7 @@ class CoreSampler:
         for row, p in zip(rows, rows_params(rows, params)):
             temperature, top_p, top_k, min_p = rule(p)
             out.append(sampling.select(masked(row, p.get("allowed")), temperature, top_p, top_k, p.get("seed", 0),
-                                       p.get("position", 0), p.get("stream", 0), min_p))
+                                       p.get("position", 0), p.get("stream", 0), min_p, self.draw))
         return out
 
     def law(self, row, params):
@@ -114,11 +124,12 @@ class CoreSampler:
         values = [masked(row, a) for row, a in zip(rows, per_column)]
         temperature, top_p, top_k, min_p = rule(params)
         return sampling.verify(values, list(drafts), temperature, top_p, top_k, min_p, params.get("seed", 0),
-                               params.get("position", 0), params.get("stream", 0), draft_laws)
+                               params.get("position", 0), params.get("stream", 0), draft_laws, self.draw)
 
 
 def create(context, options, parts):
     found = CoreSampler()
     found.kernel = options["rounds"]
+    found.draw = options.get("draw", "inverse")
     found.scratch = getattr(context, "scratch", None)   # the engine's scratch: every launch computes in it
     return found

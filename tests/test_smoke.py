@@ -28,7 +28,9 @@ class Toy:
     (prefill rows past position 2000 see later tokens, as a sparse mask past a threshold might).
     Two plant a change of the size a W4A4 engine's rounding leaves, 0.2 to 0.3 nats a row with the same top-1:
     decode_rounding (decode rows against prefill, as GEMV against GEMM) and length_rounding (the rows of prompts
-    under 129 tokens, as a GEMM whose kernel cuBLAS picks by row count).
+    under 129 tokens, as a GEMM whose kernel cuBLAS picks by row count). decode_drift moves decode rows by more than
+    the loose limit allows, the same top-1 (the gap three builds' decode arithmetic left, 0.43 to 0.60 nats);
+    decode_flip moves each decode row's top-1 to another token.
     `known` is how sure the model is of PROSE's word pairs (a low one: a noisy checkpoint, which reads the prose at a
     high perplexity itself), and `jitter` moves every logit by up to that much, as an engine's rounding does.
     A score asking decode_via_prompt decodes with the prompt rows' arithmetic: decode_rounding's change goes, a
@@ -73,6 +75,10 @@ class Toy:
         if (self.bug == "decode_rounding" and decode and not via_prompt
                 or self.bug == "length_rounding" and len(ids) < 129):
             values = [v * (0.9 if decode else 0.8) for v in values]
+        if self.bug == "decode_drift" and decode and not via_prompt:
+            values = [v * 0.55 for v in values]
+        if self.bug == "decode_flip" and decode and not via_prompt:
+            values[(max(range(VOCAB), key=values.__getitem__) + 1) % VOCAB] += 12
         return values
 
     def row(self, values, token, top):
@@ -184,12 +190,12 @@ ALL = ["chat-score-v1", "chat-logprobs-v1", "chat-tokenize-v1", "chat-plain-v1"]
 
 class SmokeTests(unittest.TestCase):
     def results(self, bug=None, facts=None, capabilities=ALL, only=None, budget=300, profile="loose", toy=None,
-                reference=None):
+                reference=None, quality_mode=None):
         server = serve(toy or Toy(bug), capabilities, facts)
         try:
             # 2600 tokens reach past the toy's thresholds while keeping its pure-Python passes short.
             items = run(Client(f"http://127.0.0.1:{server.server_port}/v1"), only, profile=profile, long=2600,
-                        log=lambda line: None, budget=budget, reference=reference)
+                        log=lambda line: None, budget=budget, reference=reference, quality_mode=quality_mode)
         finally:
             server.shutdown()
             server.server_close()
@@ -260,6 +266,46 @@ class SmokeTests(unittest.TestCase):
         self.assertIn("offers no decode_via_prompt", unknown["detail"])
         working = self.results(facts=hook, only=decode)
         self.assertEqual({i["state"] for i in working.values()}, {"passed"}, working)
+
+    def test_a_decode_gap_that_is_rounding_is_priced_by_the_drift_budget_in_quality_mode_speed_alone(self):
+        """Over the decode limit, with the prompt path reproducing prefill (KV, positions and masking proven), quality
+        mode speed passes the gap and states it with the suspect plugins: Eval's drift budget prices that arithmetic
+        on the rows it serves. Every other mode keeps the limit, and a real bug fails in every mode."""
+        hook = {"decode_via_prompt": True,
+                "exactness": {"plugins": {"projections-x": {"decode": "row-exact", "prompt": "repeatable"}}}}
+        decode = {"decode_matches_prefill", "decode_long"}
+        unpriced = self.results("decode_drift", facts=hook, only={"decode_matches_prefill"})["decode_matches_prefill"]
+        self.assertEqual(unpriced["state"], "failed", unpriced)   # the gap is over the loose limit
+        self.assertIn("; rounding: decoded through the prompt path", unpriced["detail"])
+        # (The toy's long rows are confident enough that decode_long passes within the limit; both share the rule.)
+        priced = self.results("decode_drift", facts=hook, only=decode, quality_mode="speed")
+        self.assertEqual({i["state"] for i in priced.values()}, {"passed"}, priced)
+        detail = priced["decode_matches_prefill"]["detail"]
+        self.assertIn("passed as rounding priced by crit Eval's drift budget in quality mode speed", detail)
+        self.assertIn("over the decode limit (mean 0.5 nats, 6% large)", detail)
+        self.assertIn("suspect plugins: projections-x", detail)
+        # The other modes keep today's limit
+        for mode in ("preserve", None):
+            with self.subTest(mode=mode):
+                kept = self.results("decode_drift", facts=hook, only={"decode_matches_prefill"}, quality_mode=mode)
+                self.assertEqual(kept["decode_matches_prefill"]["state"], "failed", kept)
+        # So do an engine that asks bits of its decode rows, and --strict
+        exact = {**hook, "exactness": {**hook["exactness"], "asked": {"decode": "row-exact", "prompt": "exact"}}}
+        for facts, profile in ((exact, "loose"), (hook, "strict")):
+            with self.subTest(facts=facts, profile=profile):
+                kept = self.results("decode_drift", facts=facts, only={"decode_matches_prefill"}, profile=profile,
+                                    quality_mode="speed")["decode_matches_prefill"]
+                self.assertEqual(kept["state"], "failed", kept)
+        # A real bug fails in speed too: the prompt path that does not reproduce prefill (a fault), a gap with no
+        # verdict (no hook), and top-1 disagreements beyond the limit although the prompt path reproduces prefill
+        for bug, facts, said in (("offset", hook, "; fault: decoded through the prompt path"),
+                                 ("decode_drift", {}, "offers no decode_via_prompt"),
+                                 ("decode_flip", hook, "; rounding: decoded through the prompt path")):
+            with self.subTest(bug=bug, facts=facts):
+                failed = self.results(bug, facts=facts, only={"decode_matches_prefill"},
+                                      quality_mode="speed")["decode_matches_prefill"]
+                self.assertEqual(failed["state"], "failed", failed)
+                self.assertIn(said, failed["detail"])
 
     def test_an_engine_that_asks_exact_rows_is_judged_by_them(self):
         """The level an engine asks of its rows (its facts' exactness.asked) decides where smoke is strict: decode

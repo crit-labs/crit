@@ -145,6 +145,9 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(architecture_facts(model), ["stored:gguf", "model_type:crit_test"])
         (self.root / "config.json").write_text(json.dumps({"model_type": "plain_one"}))
         self.assertEqual(architecture_facts(self.root), ["stored:plain", "model_type:plain_one"])   # its own file
+        # a multimodal release's text model under llm_config: its model_type is a fact too
+        (self.root / "config.json").write_text(json.dumps({"model_type": "wrapper", "llm_config": {"model_type": "text"}}))
+        self.assertEqual(architecture_facts(self.root), ["stored:plain", "model_type:wrapper", "model_type:text"])
         self.assertEqual((model_config(self.root / "absent"), architecture_facts(self.root / "absent")), ({}, []))
 
     def test_a_folder_supplies_whole_groups_and_the_gguf_the_rest(self):

@@ -6,6 +6,7 @@
   "package": "expert_directory",
   "language": "cuda",
   "launches": ["fill_kernel", "plan_kernel", "program_exceptions_kernel", "program_kernel"],
+  "launch_families": {"fill_kernel": "copies", "program_kernel": "copies", "program_exceptions_kernel": "copies"},
   "operations": [
     "expert-residency"
   ],

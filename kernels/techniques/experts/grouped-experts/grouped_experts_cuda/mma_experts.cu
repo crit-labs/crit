@@ -325,6 +325,7 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
                                                         : __fmul_rn(acc[t][n][2 + c], fu[t]);
                     hv[t] = L.activation == 1   ? kc::gelu_tanh_mul(gv, uv)
                             : L.activation == 2 ? kc::softcapped_swiglu(gv, uv, L.gate_cap, L.up_cap)
+                            : L.activation == 3 ? kc::relu_mul(gv, uv)
                                                 : kc::swiglu_declared(gv, uv);
                 }
                 if(A == kFp8 || p.rcp) {   // h in BF16: the group (or row-scale) quantizer reads it next
@@ -440,7 +441,7 @@ __global__ void __launch_bounds__((NT == 1 && WARPS < 4 ? 4 : WARPS) * 32) mma_k
 #pragma unroll
     for(int t = 0; t < TILES; ++t) {
         rows[2 * t] = GATEUP ? r0 + 8 * t + g : r0 + 16 * t + g;            // A row g
-        rows[2 * t + 1] = GATEUP ? I + r0 + 8 * t + g : r0 + 16 * t + 8 + g;  // A row g + 8
+        rows[2 * t + 1] = GATEUP ? up_row0(L) + r0 + 8 * t + g : r0 + 16 * t + 8 + g;  // A row g + 8
     }
     const int steps = K / STEP, rowb = K / kCodesPerByte<A>, rows_s = K / 16;
     const int asteps = TERMS * steps, arowb = KA / kCodesPerByte<A>, arows_s = KA / 16;   // the operands' rows
@@ -727,7 +728,7 @@ __global__ void __launch_bounds__(WM * WN * 32) tile_kernel(MmaPass p) {
 #pragma unroll
     for(int t = 0; t < TILES; ++t) {
         rows[2 * t] = GATEUP ? r0 + 8 * t + g : r0 + 16 * t + g;            // A row g
-        rows[2 * t + 1] = GATEUP ? I + r0 + 8 * t + g : r0 + 16 * t + 8 + g;  // A row g + 8
+        rows[2 * t + 1] = GATEUP ? up_row0(L) + r0 + 8 * t + g : r0 + 16 * t + 8 + g;  // A row g + 8
     }
     const int steps = K / kStepK<kFp4>, asteps = TERMS * steps, rowb = K / 2, rows_s = K / 16;
     const int n0 = wn * NTW;
@@ -915,13 +916,13 @@ __global__ void __launch_bounds__((WM * WN + 1) * 32) ws_kernel(MmaPass p, const
                 const int g0 = rbase + (tile / TILES) * RT * TILES, tt = tile % TILES;
                 ok = g0 < M;
                 return !ok ? 0LL
-                           : GATEUP ? static_cast<long long>((h ? I : 0) + g0 + 8 * tt + gg) : g0 + 16 * tt + 8 * h + gg;
+                           : GATEUP ? static_cast<long long>((h ? up_row0(L) : 0) + g0 + 8 * tt + gg) : g0 + 16 * tt + 8 * h + gg;
             };
             if(lane == 0) {   // the step's weight codes: the block's rows as boxes (rows past the matrix read zero)
                 kc::mbarrier_arrive_expect_tx(full + slot, uint32_t(AROWS * 64));
                 kc::tma_load_3d(base + C::kW, &wmap, 64 * st, rbase, p.item_slot[u], full + slot);
                 if constexpr(GATEUP)
-                    kc::tma_load_3d(base + C::kW + C::BOX * 64, &wmap, 64 * st, I + rbase, p.item_slot[u], full + slot);
+                    kc::tma_load_3d(base + C::kW + C::BOX * 64, &wmap, 64 * st, up_row0(L) + rbase, p.item_slot[u], full + slot);
             }
             for(int j = lane; j < AROWS; j += 32) {
                 bool ok;
@@ -956,7 +957,7 @@ __global__ void __launch_bounds__((WM * WN + 1) * 32) ws_kernel(MmaPass p, const
 #pragma unroll
     for(int t = 0; t < TILES; ++t) {
         rows[2 * t] = GATEUP ? r0 + 8 * t + g : r0 + 16 * t + g;
-        rows[2 * t + 1] = GATEUP ? I + r0 + 8 * t + g : r0 + 16 * t + 8 + g;
+        rows[2 * t + 1] = GATEUP ? up_row0(L) + r0 + 8 * t + g : r0 + 16 * t + 8 + g;
     }
     const int n0 = wn * NTW;
     const int act = active - n0 < 0 ? 0 : (active - n0 > NTW ? NTW : active - n0);
@@ -1077,7 +1078,7 @@ cudaError_t launch_tile(const MmaPass& base, const Items& items, cudaStream_t st
         CUtensorMap wmap{};
         // the store's matrices of this pass, one a slot: [slots][rows][K / 2] bytes (the slot count only bounds reads)
         if(kc::make_tensor_map_3d(&wmap, CU_TENSOR_MAP_DATA_TYPE_UINT8, p.store + (GATEUP ? L.gate_up : L.down),
-                                  uint64_t(1) << 24, uint64_t(GATEUP ? 2 * L.inter : L.hidden), uint64_t(K / 2),
+                                  uint64_t(1) << 24, uint64_t(GATEUP ? gate_up_rows(L) : L.hidden), uint64_t(K / 2),
                                   uint64_t(K / 2), uint64_t(L.bytes), uint32_t(C::BOX), 64u,
                                   CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS)
             return cudaErrorInvalidValue;
@@ -1223,7 +1224,8 @@ cudaError_t dispatch_fp8(const MmaPass& p, const Items& items, int tokens, cudaS
 bool common_layout(const Layout& L) {
     return L.bytes > 0 && L.bytes % 16 == 0 && L.hidden % 128 == 0 && L.inter % 128 == 0 && L.hidden >= 128 &&
            L.inter >= 128 && L.gate_up >= 0 && L.down >= 0 && L.gate_up_scale >= 0 && L.down_scale >= 0 &&
-           (L.activation == 0 || L.activation == 1 || (L.activation == 2 && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
+           (L.activation == 0 || L.activation == 1 || L.activation == 3 ||
+            (L.activation == 2 && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
            L.gate_up % 16 == 0 && L.down % 16 == 0;
 }
 bool fp4_layout(const Layout& L) {

@@ -17,6 +17,11 @@
     "router",
     "experts"
   ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "taps:hidden-states"
+  ],
   "devices": [
     "cuda",
     "cpu"

@@ -13,6 +13,8 @@ where they carry input_scale, W4A16 where they do not (the facts name each layer
 import json
 from pathlib import Path
 
+from crit_plugins.primitives import gated
+
 from .grouped import bundles, fallback
 from .prefill import reference
 
@@ -123,16 +125,12 @@ class GroupedExperts:
 
     def activate(self, name, caps=None):
         """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh or softcapped_silu
-        with caps (gate, up) (experts:activations), for every layer; before the first forward. The declared
-        arithmetic is SwiGLU's."""
-        if (name == "softcapped_silu") != (caps is not None) or (caps is not None and (len(caps) != 2
-                                                                                         or min(caps) <= 0)):
-            raise ValueError("grouped-experts: softcapped_silu, and only it, takes two positive caps: (gate, up)")
-        if name not in bundles.ACTIVATIONS:
-            raise ValueError(f"grouped-experts gates a block by {' or '.join(bundles.ACTIVATIONS)}, not {name!r}")
-        if name != "silu" and self.arithmetic == "declared":
-            raise ValueError("grouped-experts: arithmetic declared computes SwiGLU blocks (the CPU expert tier's "
-                             f"bits); a block gated by {name} runs arithmetic tensor")
+        with caps (gate, up), or relu2, an ungated block (experts:activations), for every layer; before the first
+        forward. The declared arithmetic computes those the table's declared tier does (crit_plugins.primitives)."""
+        from crit_plugins.primitives import check_activation
+        check_activation(name, caps, "grouped-experts" + (" arithmetic declared" if self.arithmetic == "declared"
+                                                          else ""),
+                         tier="declared" if self.arithmetic == "declared" else None)
         self.activation, self.caps = name, None if caps is None else (float(caps[0]), float(caps[1]))
 
     # -- host form ------------------------------------------------------------------------------------------------------
@@ -149,13 +147,14 @@ class GroupedExperts:
             return cache[expert]
 
         return reference.moe_block(x, ids, weights, lambda e: matrices(e)[0], lambda e: matrices(e)[1],
-                                   len(matrices(used[0])[0]) // 2, activation=self.activation, caps=self.caps)
+                                   len(matrices(used[0])[0]) // (2 if gated(self.activation) else 1),
+                                   activation=self.activation, caps=self.caps)
 
     # -- bundles --------------------------------------------------------------------------------------------------------
     def layout(self, format, hidden, inter):
         """The experts:bundles layout of one expert (code/bundles.py's layout, the one definition): {bundle_bytes,
         format, hidden, inter, components: {name: (offset, dtype, shape)}}."""
-        return bundles.layout(format, hidden, inter)
+        return bundles.layout(format, hidden, inter, gated(self.activation))
 
     def pack(self, gate_up, down, format, layer=None):
         """One expert's bundle (uint8 [bundle_bytes] on the tensors' device) for a store this plugin will read: refused
@@ -164,7 +163,7 @@ class GroupedExperts:
         w4a4 = self._refuse(bundles.bundle_format(gate_up, down, format), gate_up, down)
         if layer is not None and w4a4 is not None:
             self._declare(layer, w4a4)
-        return bundles.pack(gate_up, down, format)
+        return bundles.pack(gate_up, down, format, gated=gated(self.activation))
 
     def _refuse(self, format, gate_up, down):
         """Refuses what this plugin does not compute; for an nvfp4 expert under activations nvfp4, whether it runs W4A4
@@ -216,7 +215,7 @@ class GroupedExperts:
         first = gate_up[0] if isinstance(gate_up, (tuple, list)) else gate_up
         weight = first.get("weight", first.get("qweight")) if isinstance(first, dict) else first
         device = self.device if self.device is not None else weight.device
-        bundle = bundles.pack(gate_up, down, stored, device)
+        bundle = bundles.pack(gate_up, down, stored, device, gated=gated(self.activation))
         if layer not in self.layers:
             # A new layer's first load: the layers loaded before it become their stores now, while the device still
             # has the room for one layer's copy (built at its first forward, the copy would meet the engine's KV).
@@ -306,8 +305,8 @@ class GroupedExperts:
         if not bundles.known(format):
             raise ValueError(f"grouped-experts computes {', '.join(KNOWN)}, not {format!r}")
         hidden = x.shape[1]
-        inter = bundles.inter_of(format, hidden, store.shape[1])
-        found = bundles.layout(format, hidden, inter)
+        inter = bundles.inter_of(format, hidden, store.shape[1], gated(self.activation))
+        found = bundles.layout(format, hidden, inter, gated(self.activation))
         experts = slots.numel() if slots is not None else store.shape[0]
         a4 = self._a4(layer, store, None if slots is None else slots.int().contiguous(), found)
         arithmetic = self._arithmetic(format, a4, hidden, inter, prompt)
@@ -344,8 +343,8 @@ class GroupedExperts:
             raise ValueError(f"grouped-experts computes {', '.join(KNOWN)}, not {format!r}")
         tokens, top = ids.shape
         hidden = x.shape[1]
-        inter = bundles.inter_of(format, hidden, store.shape[1])
-        found = bundles.layout(format, hidden, inter)
+        inter = bundles.inter_of(format, hidden, store.shape[1], gated(self.activation))
+        found = bundles.layout(format, hidden, inter, gated(self.activation))
         experts = slots.numel() if slots is not None else store.shape[0]
         declared = self.arithmetic == "declared"
         if declared and format not in DECLARED:

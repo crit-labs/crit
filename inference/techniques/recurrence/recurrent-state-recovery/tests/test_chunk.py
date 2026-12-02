@@ -179,6 +179,22 @@ class ChunkTests(PluginTestCase):
         facts = self.plugin.facts()["recurrence_prompts"]["pools"][-1]
         self.assertEqual((facts["decode"], facts["chunked"]), ("chunk", "chunk_rows"))
 
+    def test_tier_views_carry_the_boundary_and_the_held_tokens_with_their_bits(self):
+        torch = self.torch
+        pool = self.pool()
+        self.step(pool, 0, 70)                      # a boundary at 64 and six held tokens
+        saved = [view.clone() for view in pool.tier_views("a")]
+        self.assertEqual(int(saved[2 if pool.channels else 1][0]), 70 % 64)   # the held count after the states
+        other = self.pool()
+        other.close("a")
+        other.open("a")
+        for view, found in zip(other.tier_views("a"), saved):
+            view.copy_(found)
+        self.assertTrue(torch.equal(other.state(0, "a"), pool.state(0, "a")))
+        self.assertTrue(torch.equal(other.window(0, "a"), pool.window(0, "a")))
+        for t in range(70, 72):
+            self.assertTrue(torch.equal(self.step(pool, t, 1)[0], self.step(other, t, 1)[0]))
+
     def test_fork_and_the_window_follow_the_sequence(self):
         torch = self.torch
         pool = self.pool()

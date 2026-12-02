@@ -3,7 +3,7 @@
 The same rules as sampling.py's mirror: candidates rank by (value descending, index ascending), greedy takes the
 first, a sampled row keeps exp((value - best) / temperature) weights through top_k, top_p and min_p, and Core's draw
 u = uniform(seed, position, stream) picks the first kept token whose cumulative weight exceeds u times the kept
-weight. Weights are FP64 on the device as in the mirror; the draw is computed on the host (Philox4x32-10, one per
+weight; a row whose params say draw "race" takes sampling.race's pick instead (device_rounds.race_tokens). Weights are FP64 on the device as in the mirror; the draw is computed on the host (Philox4x32-10, one per
 row), so a draw within rounding of a boundary may differ from Core's FP64 walk, as sampling.py's own note says.
 
 All rows of a step are ranked together: the greedy rows in one argmax, the sampled rows in one sort, each row's kept
@@ -18,6 +18,12 @@ def _checked(p):
     if not 0 < top_p <= 1 or top_k < 0 or not 0 <= min_p <= 1:
         raise ValueError("top_p in (0, 1], top_k non-negative and min_p in [0, 1]")
     return top_p, top_k, min_p
+
+
+def _signed(seed):
+    """A 64-bit unsigned seed as the int64 with its bits."""
+    seed = int(seed) & ((1 << 64) - 1)
+    return seed - (1 << 64) if seed >= 1 << 63 else seed
 
 
 def _masked(logits, found):
@@ -120,6 +126,16 @@ def sample(logits, params):
     total = cumulative.gather(1, (length - 1)[:, None])
     pick = torch.minimum(torch.searchsorted(cumulative, u * total, right=True), (length - 1)[:, None])
     chosen = order.gather(1, pick)[:, 0]
+    races = [i for i, r in enumerate(sampled) if found[r].get("draw", "inverse") == "race"]
+    if races:   # the race draw (sampling.race) over the kept prefix
+        from .device_rounds import race_tokens
+        at = torch.tensor(races, dtype=torch.int64, device=device)
+        position = torch.arange(ranked.shape[-1], device=device)[None, :]
+        kept = torch.where(position < length[:, None], weights, torch.zeros_like(weights)).index_select(0, at)
+        ints = torch.tensor([[_signed(int(found[sampled[i]].get("seed", 0))), int(found[sampled[i]].get("position", 0)),
+                              int(found[sampled[i]].get("stream", 0))] for i in races], dtype=torch.int64).to(device)
+        raced = race_tokens(order.index_select(0, at), kept, ints[:, 0], ints[:, 1], ints[:, 2])
+        chosen = chosen.index_copy(0, at, raced)
     if len(sampled) == rows:
         return chosen
     out.index_copy_(0, torch.tensor(sampled, dtype=torch.int64, device=device), chosen)

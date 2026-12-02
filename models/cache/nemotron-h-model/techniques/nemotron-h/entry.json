@@ -1,0 +1,69 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "nemotron-h",
+  "category": "mixers",
+  "summary": "Nemotron-H's own pieces: one block a layer behind one norm (residual nemotron-h), Mamba-2 mixers over the recurrence slot's linear rule, attention without rotary positions, latent relu^2 experts with a shared relu^2 MLP",
+  "provides": {
+    "blocks": [
+      "mamba2",
+      "nope-attention",
+      "latent-moe",
+      "none"
+    ],
+    "residuals": [
+      "nemotron-h"
+    ]
+  },
+  "source": "nemotron_h",
+  "needs_sources": [
+    "template",
+    "attention",
+    "moe",
+    "pre_norm"
+  ],
+  "path": "models/cache/nemotron-h-model/techniques/nemotron-h/README.md",
+  "code_path": "models/cache/nemotron-h-model/techniques/nemotron-h/code",
+  "code_files": [
+    {
+      "path": "models/cache/nemotron-h-model/techniques/nemotron-h/code/nemotron_h.py",
+      "purpose": "The blocks and the residual (BLOCKS, RESIDUALS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "A_log",
+      "N.up_proj",
+      "conv1d.bias",
+      "conv1d.weight",
+      "dt_bias",
+      "fc1_latent_proj",
+      "fc2_latent_proj",
+      "in_proj",
+      "layers.N.eh_proj",
+      "layers.N.eh_proj.weight",
+      "layers.N.enorm.weight",
+      "layers.N.final_layernorm.weight",
+      "layers.N.hnorm.weight",
+      "layers.N.norm.weight",
+      "norm.weight",
+      "norm_f.weight",
+      "out_proj",
+      "shared_experts.down_proj",
+      "shared_experts.up_proj"
+    ],
+    "config": [
+      "conv_kernel",
+      "layer_norm_epsilon",
+      "mamba_head_dim",
+      "mamba_num_heads",
+      "n_groups",
+      "ssm_state_size",
+      "time_step_limit"
+    ],
+    "layout": [
+      "ffn_kinds",
+      "pre_norm",
+      "weights"
+    ]
+  }
+}

@@ -295,15 +295,19 @@ TINY = {"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 32
 def tiny_config(config, layers=None):
     """config.json (a dict) shrunk to a tiny checkpoint's: the size keys of TINY where the config has them (in its
     text section too), a per-layer list cut to the layers kept, the rest as it is."""
+    from crit_models.checkpoint import CheckpointView
     out = json.loads(json.dumps(config))
-    for section in [out] + ([out["text_config"]] if isinstance(out.get("text_config"), dict) else []):
-        total = section.get("num_hidden_layers")
+    nested = CheckpointView(out).text_key   # text_config, llm_config: the checkpoint's view finds it
+    for section in [out] + ([out[nested]] if nested else []):
+        # the text section's layers as the view counts them (num_hidden_layers, else its layers' kinds' list)
+        total = section.get("num_hidden_layers") if nested and section is out else CheckpointView(section).layers
         keep = layers or (min(total, 4) if isinstance(total, int) else None)
         for key, value in TINY.items():
             if isinstance(section.get(key), int) and not isinstance(section.get(key), bool):
                 section[key] = min(section[key], value) if key not in ("hidden_size",) else value
         if keep and isinstance(total, int):
-            section["num_hidden_layers"] = keep
+            if "num_hidden_layers" in section:
+                section["num_hidden_layers"] = keep
             for key, value in list(section.items()):
                 if isinstance(value, list) and len(value) == total:
                     section[key] = value[:keep]
@@ -356,10 +360,11 @@ def tiny_companion(companion, out, target, small, seed=1):
     out.mkdir(parents=True, exist_ok=True)
     config = json.loads((Path(companion) / "config.json").read_text(encoding="utf-8"))
     shrunk = tiny_config(config)
-    hidden = (target.get("text_config") or target).get("hidden_size")
+    from crit_models.checkpoint import CheckpointView
+    hidden = CheckpointView(target).config.hidden_size
     for key, value in config.items():
         if key != "hidden_size" and isinstance(value, int) and not isinstance(value, bool) and value == hidden:
-            shrunk[key] = (small.get("text_config") or small)["hidden_size"]
+            shrunk[key] = CheckpointView(small).config.hidden_size
     (out / "config.json").write_text(json.dumps(shrunk, indent=2), encoding="utf-8")
     torch.manual_seed(seed)
     built = transformers.AutoConfig.from_pretrained(str(out))
@@ -504,8 +509,8 @@ def diff(model, use=None, tokens=24, seed=0, trust_remote_code=False, limit=0.25
     which folder it drafts from: {companion: {folder, kind, bytes_per_step}}. Its drafts are a GPU's (Core's
     captured rounds); the scores stay the target's."""
     import random
-    config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
-    vocab = config.get("vocab_size") or config.get("text_config", {}).get("vocab_size")
+    from crit_models.checkpoint import CheckpointView
+    vocab = CheckpointView(json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))).config.vocab_size
     rng = random.Random(seed)
     ids = [rng.randrange(min(vocab, 250)) for _ in range(tokens)]
     logp = reference_logprobs(model, ids, trust_remote_code)

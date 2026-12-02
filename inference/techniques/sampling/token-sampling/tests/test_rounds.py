@@ -396,3 +396,72 @@ class RoundSamplerTests(PluginTestCase):
                 with self.subTest(kernel=kernel, trial=trial):
                     self.assertTrue(torch.equal(replayed[0], v.drafts[:, :width]))
                     self.assertTrue(torch.equal(replayed[1], v.predictions[:, :width + 1]))
+
+    def test_race_drafts_and_predictions_are_the_host_races_and_keep_no_law(self):
+        """Under the race draw a draft is the host race over its law at its output position (the target's keys), it
+        keeps no law (verified as a greedy draft), and every verify column predicts the host's race."""
+        torch = self.torch
+        for kernel in KERNELS:
+            s = self.assemble(options={"rounds": kernel, "draw": "race"})["sampler"]
+            vocab, width, count = 300, 3, len(RULES)
+            native = s.reserve(count, width, vocab, self.device()).native is not None
+            for slot, rule in enumerate(RULES):
+                s.stage(slot, rule)
+            v = view(torch, count, width, "sampled", self.device(), logprobs=None)
+            v.draft_laws = s.laws(count, width)
+            out_count = [self.rng.randrange(0, 1000) for _ in range(count)]
+            v.out_count.copy_(torch.tensor(out_count))
+            draft_rows = [self.peaked(count, vocab) for _ in range(width)]
+            for depth in range(width):
+                v.drafts[:, depth] = s.draft_device(v, torch.tensor(draft_rows[depth], dtype=torch.float32,
+                                                                    device=self.device()), depth)
+            laws = v.draft_laws.as_dicts(count, width)
+            target = [self.peaked(width + 1, vocab) for _ in range(count)]
+            found = s.predictions_device(v, torch.tensor(target, dtype=torch.float32, device=self.device()),
+                                         v.draft_laws).tolist()
+            drafts = v.drafts[:, :width].tolist()
+            for r, rule in enumerate(RULES):
+                rows = target[r] + [d[r] for d in draft_rows]
+                exact = not native or all(self.exact(s, row, rule) for row in rows)
+                with self.subTest(kernel=kernel, row=r):
+                    if rule.get("temperature", 0.0) > 0:
+                        self.assertTrue(all(not law for law in laws[r]), laws[r])
+                    if exact:
+                        self.assertEqual(drafts[r], [s.select([draft_rows[d][r]], dict(rule, position=out_count[r] + d))[0]
+                                                     for d in range(width)])
+                        self.assertEqual(found[r], s.predictions(target[r], drafts[r], dict(rule, position=out_count[r])))
+
+    def test_race_rounds_keep_the_target_law_and_land_more_drafts_than_independent_draws(self):
+        """The first emitted token of a race round follows the target's law (chi-square over 32,768 rounds), and its
+        drafts, raced from another law with the target's keys, land more often than independent draws would."""
+        torch = self.torch
+        target_row = [1.2, 0.3, -0.4, 0.9, 0.0, -1.5]
+        draft_row = [0.2, 1.1, -0.2, 0.9, 0.4, -0.5]
+        rule = {"temperature": 1.0, "top_k": 5}
+        for kernel in KERNELS:
+            s = self.assemble(options={"rounds": kernel, "draw": "race"})["sampler"]
+            p, q = dict(s.law(target_row, rule)), dict(s.law(draft_row, rule))
+            count = 4096
+            s.reserve(count, 1, 6, self.device())
+            for slot in range(count):
+                s.stage(slot, dict(rule, seed=slot * 7919 + 1))
+            target = torch.tensor([target_row, target_row], dtype=torch.float32,
+                                  device=self.device())[None].expand(count, 2, 6).contiguous()
+            drafts_logits = torch.tensor(draft_row, dtype=torch.float32, device=self.device())[None].expand(count, 6)
+            seen, accepted = [0] * 6, 0
+            for batch in range(8):
+                v = view(torch, count, 1, "sampled", self.device(), logprobs=None)
+                v.draft_laws = s.laws(count, 1)
+                v.out_count.fill_(batch)
+                v.drafts[:, 0] = s.draft_device(v, drafts_logits.contiguous(), 0)
+                predictions = s.predictions_device(v, target, v.draft_laws)
+                accepted += int((predictions[:, 0] == v.drafts[:, 0]).sum())
+                for t in predictions[:, 0].tolist():
+                    seen[t] += 1
+            n = 8 * count
+            chi = sum((seen[t] - n * p.get(t, 0.0)) ** 2 / (n * p[t]) for t in p)
+            independent = sum(p[t] * q.get(t, 0) for t in p)
+            with self.subTest(kernel=kernel):
+                self.assertEqual(seen[5], 0)
+                self.assertLess(chi, 20.5)
+                self.assertGreater(accepted / n, independent + 4 * math.sqrt(independent / n))

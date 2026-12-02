@@ -57,6 +57,35 @@ class EncodingTests(unittest.TestCase):
             self.assertEqual(found["scale"][r].tolist(), list(scales), r)
             self.assertEqual(found["weight"][r].tolist(), packed, r)
 
+    def test_nvfp4_kv_rows_are_the_reference_codec_at_each_rows_own_global_scale(self):
+        # attention-state's nvfp4 pages: each row (a position's KV head) under a global scale of its own, so its
+        # codes and block scales are the reference codec's for that row alone, its scale 1 / g, and the decoded
+        # values e2m1 * e4m3 (nvfp4_kv_values) times that scale are the row's NVFP4 values.
+        from crit_plugins import encodings
+        codec = _codec()
+        g = torch.Generator().manual_seed(6)
+        rows = (torch.randn(3, 4, 64, generator=g) * 2).to(torch.bfloat16)
+        rows[1, 2] = 0.0                       # a row of zeros: g = 1
+        rows[2, 0, :16] = 1e-3                 # a block far below its row's maximum
+        packed, scale = encodings.nvfp4_kv_rows(rows)
+        self.assertEqual((tuple(packed.shape), tuple(scale.shape), packed.dtype), ((3, 4, 36), (3, 4), torch.uint8))
+        decoded = encodings.nvfp4_kv_values(packed, 64).double() * scale.double()[..., None]
+        for t in range(3):
+            for h in range(4):
+                values = rows[t, h].double()
+                g32 = torch.tensor(codec.global_scale(values.tolist()), dtype=torch.float32)
+                codes, scales = codec.quantize_row(values.tolist(), float(g32))
+                self.assertEqual(packed[t, h, :32].tolist(), [codes[2 * k] | (codes[2 * k + 1] << 4)
+                                                              for k in range(32)], (t, h))
+                self.assertEqual(packed[t, h, 32:].tolist(), list(scales), (t, h))
+                self.assertTrue(torch.equal(scale[t, h], torch.ones(()) / g32), (t, h))
+        error = (decoded - rows.double()).abs()
+        # Half E2M1's widest step (4 to 6: two units of amax(block) / 6), the block scale within E4M3's 1/16.
+        bound = rows.double().abs().amax(dim=-1, keepdim=True) / 6 * 1.1 + 1e-6
+        self.assertTrue(bool((error <= bound).all()), float(error.max()))
+        with self.assertRaises(ValueError):
+            encodings.nvfp4_kv_rows(torch.zeros(2, 40))   # rows of a multiple of 16 values
+
     def test_fp8_blocks_re_encode_to_nvfp4_and_fp8_rows(self):
         from crit_plugins import encodings
         tensors = self.blocks()

@@ -5,7 +5,9 @@ Each checkpoint whose model_type a finished model plugin serves (models/cache) l
 (tests/support/dry_plan.py: its ComposedModel over the manifest's headers, the slots filled by stand-ins that take the formats the
 library's plugins take), with its lookup tables on the device and off it, and must read every tensor of the
 checkpoint outside its vision and audio towers: a tensor no part of the model reads is one its load ignores (a
-table's scale left behind, a draft layer dropped). A checkpoint no model plugin serves is listed, not failed."""
+table's scale left behind, a draft layer dropped), unless the plugin's layout declares that kind of tensor unread
+with its reason (`unread`: a static scale its arithmetic computes itself). A checkpoint no model plugin serves is
+listed, not failed."""
 from pathlib import Path
 import tempfile
 import unittest
@@ -48,6 +50,20 @@ class ManifestFileTests(unittest.TestCase):
 
 
 class LayerCutTests(unittest.TestCase):
+    def test_a_cut_reads_a_config_nested_under_llm_config_that_lists_its_layer_kinds(self):
+        # A multimodal release: its text config under llm_config, no num_hidden_layers, its layers' kinds by block type
+        from crit.preflight import cut as layer_cut
+        config = {"model_type": "wrapper", "llm_config": {
+            "hidden_size": 8, "n_routed_experts": 4, "num_experts_per_tok": 2,
+            "layers_block_type": ["mamba", "moe", "mamba", "attention", "moe", "mamba"]}}
+        self.assertEqual(layer_cut.default_layers(config), [0, 1, 2, 3])
+        cut = layer_cut.Cut([0, 1, 3], 6).config(config)
+        self.assertEqual(cut["llm_config"]["layers_block_type"], ["mamba", "moe", "attention"])
+        self.assertNotIn("num_hidden_layers", cut["llm_config"])   # its count stays its kinds' list's length
+        self.assertIs(layer_cut.text_config(config), config["llm_config"])
+        with self.assertRaisesRegex(ValueError, "neither num_hidden_layers"):
+            layer_cut.default_layers({"hidden_size": 8})
+
     def test_a_cut_keeps_its_layers_byte_for_byte_and_rewrites_every_layer_reference(self):
         import json
         import os
@@ -111,6 +127,35 @@ class LayerCutTests(unittest.TestCase):
             self.assertEqual(prefix["linked"], ["table.safetensors"])
             self.assertEqual(os.stat(source / "table.safetensors").st_ino,
                              os.stat(Path(folder, "prefix", "table.safetensors")).st_ino)
+
+
+@unittest.skipIf(torch is None, "torch")
+class DeclaredUnreadTests(unittest.TestCase):
+    """A layout's `unread` declarations excuse the tensors they name alone: any other tensor left unread still fails."""
+    DECLARED = [{"names": r"^layers\.\d+\.(q|o)_proj\.input_scale$", "beside": "F8_E4M3", "reason": "per-row scaling"},
+                {"names": r"^mtp\.layers\.\d+\.k_proj\.k_scale$", "reason": "its pool's own scales"}]
+    DTYPES = {"layers.0.q_proj.weight": "F8_E4M3", "layers.0.q_proj.input_scale": "F32",
+              "layers.0.o_proj.weight": "U8", "layers.0.o_proj.input_scale": "F32",
+              "layers.0.q_proj.weight_scale": "F32", "mtp.layers.0.k_proj.weight": "BF16",
+              "mtp.layers.0.k_proj.k_scale": "F32", "mtp.layers.0.v_proj.v_scale": "F32",
+              "vision_tower.blocks.0.weight": "BF16"}
+
+    def test_a_declared_kind_is_excused_with_its_reason(self):
+        seen = {"layers.0.q_proj.weight", "layers.0.o_proj.weight", "layers.0.o_proj.input_scale",
+                "layers.0.q_proj.weight_scale", "mtp.layers.0.k_proj.weight", "mtp.layers.0.v_proj.v_scale"}
+        left, declared = dry_plan.unread(self.DTYPES, seen, self.DECLARED)
+        self.assertEqual((left, declared), ([], {"per-row scaling": 1, "its pool's own scales": 1}))
+
+    def test_an_undeclared_unread_tensor_still_fails(self):
+        # nothing read: the weights and scales no declaration names, the input scale beside an NVFP4 (U8) weight a
+        # declaration beside F8_E4M3 does not excuse, and a v_scale no pattern matches are all listed
+        left, declared = dry_plan.unread(self.DTYPES, set(), self.DECLARED)
+        self.assertEqual(left, ["layers.0.o_proj.input_scale", "layers.0.o_proj.weight", "layers.0.q_proj.weight",
+                                "layers.0.q_proj.weight_scale", "mtp.layers.0.k_proj.weight",
+                                "mtp.layers.0.v_proj.v_scale"])
+        self.assertEqual(declared, {"per-row scaling": 1, "its pool's own scales": 1})
+        self.assertEqual(dry_plan.unread(self.DTYPES, set(), ())[0][:2],   # no declarations: every one listed
+                         ["layers.0.o_proj.input_scale", "layers.0.o_proj.weight"])
 
 
 _PLANS = {}

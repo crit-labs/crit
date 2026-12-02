@@ -56,7 +56,9 @@ row count into the driver's width table, which each round's pack copies to host 
 native rounds read it before the next launch (crit_core.native.NativeRounds' widths) and a model's own launches ask
 width(rows). FixedWidth (the default) never changes it; StepWidth steps one captured width up after a round that kept
 every draft and one down after a round that kept fewer; RateWidth picks the width with the most tokens per unit of
-round time from each draft depth's acceptance rate and the rounds' measured times (calibrate()). The width changes
+round time from each draft depth's acceptance rate and the rounds' measured times (calibrate()); LoadWidth makes that
+choice from each row's own acceptance, with round costs per context bucket corrected online from the rounds' device
+times (RoundClock), and gives each row a width of its own (row_widths()). The width changes
 which drafts are verified, never what a row emits: greedy rounds emit the target's own greedy tokens at any width, and
 a sampled round's rejection sampling keeps the target's law at any width chosen from the rounds before it (each
 position's draws are keyed by the position, and no draw a choice read is read again).
@@ -431,7 +433,203 @@ class RateWidth:
         table.copy_(torch.where((table >= 0) & (count > 0), chosen, table))
 
 
-WIDTH_POLICIES = {"fixed": FixedWidth, "step": StepWidth, "rate": RateWidth}
+CONTEXT_BUCKETS = 48   # log2 buckets of a round's deepest position: 2^47 positions and past share the last one
+
+
+def context_bucket(positions):
+    """Each position's context bucket (capture-safe, [n] long): floor(log2(position)), 0 for positions below 2, the
+    last bucket past it. A structure of the cost table, not a tuning: a round's attention reads grow with its rows'
+    positions, and doubling buckets cover every context an engine opens at with the same few entries."""
+    return positions.clamp(min=1).double().log2().floor().long().clamp(0, CONTEXT_BUCKETS - 1)
+
+
+class LoadWidth(RateWidth):
+    """RateWidth's choice, made per stream, per context and per load: for each row count, the captured width with the
+    most tokens per unit of round time, where
+
+    - acceptance is counted per row (its slot's decayed counts, smoothed toward the pooled rates of every row with
+      `weight` rows' worth), so a row whose drafts keep landing and one whose drafts keep failing weigh as they are,
+      and a round of r rows at width w emits the sum over its decoding rows of 1 + sum over d <= min(w, own width) of
+      c_r1 ... c_rd;
+    - a round's cost is the calibrated (or default) cost of its row count and width times a correction for its
+      context bucket (context_bucket of the deepest decoding row's position), learned online from the rounds actually
+      run: each round's time on the device (RoundClock, where the device has one) over its table cost, decayed by
+      `cost_decay` an observation, shrunk toward the mean of its row count's widths, of its bucket and of every round
+      with `cost_weight` observations' worth;
+    - each decoding row also gets a width of its own (row_widths()): the captured width with the most tokens per unit
+      of round time for that row alone, at the round's row count and context. A round that packs each row's own
+      columns (ragged verify) computes only those; a rectangular round verifies every row at the round's width, so
+      the policy narrows no row's drafts itself.
+
+    Like every width policy it changes which drafts are verified, never what a row emits. Without a device clock (a
+    CPU, a backend without one) the costs stay the calibrated ones and the rest holds."""
+    name, adaptive, timed = "load", True, True
+
+    def __init__(self, start=None, decay=0.7, weight=4.0, prior=0.5, column_cost=0.05, cost_decay=0.9,
+                 cost_weight=1.0):
+        super().__init__(start=start, decay=decay, weight=weight, prior=prior, column_cost=column_cost)
+        if not 0.0 < cost_decay <= 1.0 or cost_weight <= 0:
+            raise ValueError("a cost decay in (0, 1] and a positive cost weight")
+        self.cost_decay, self.cost_weight = cost_decay, cost_weight
+
+    def reserve(self, rounds):
+        super().reserve(rounds)
+        torch = self.torch
+        double = dict(dtype=torch.float64, device=rounds.device)
+        rows, widths = rounds.rows, len(rounds.round_widths)
+        self.row_reached = torch.zeros(rows, self.depths, **double)
+        self.row_accepted = torch.zeros(rows, self.depths, **double)
+        # Observed round time over table cost, per (context bucket, row count, width): decayed sums and weights.
+        self.observed = torch.zeros(CONTEXT_BUCKETS, rows, widths, **double)
+        self.observations = torch.zeros(CONTEXT_BUCKETS, rows, widths, **double)
+        self.own = torch.full((rows,), self.values[-1].item() if widths else 0, dtype=torch.int32,
+                              device=rounds.device)
+        self.row_numbers = torch.arange(rows, dtype=torch.long, device=rounds.device)
+        self.width_index = {w: i for i, w in enumerate(rounds.round_widths)}
+
+    def state(self):
+        return {**super().state(), "row_reached": self.row_reached, "row_accepted": self.row_accepted,
+                "observed": self.observed, "observations": self.observations, "own": self.own}
+
+    def start_row(self, slot):
+        """A new request in `slot`: its acceptance starts from the pooled rates again."""
+        self.row_reached[slot].zero_()
+        self.row_accepted[slot].zero_()
+
+    def move(self, source, target):
+        for tensor in (self.row_reached, self.row_accepted, self.own):
+            tensor[target] = tensor[source]
+        self.row_reached[source].zero_()
+        self.row_accepted[source].zero_()
+
+    def corrections(self):
+        """[buckets][rows][widths] FP64: the learned factor on each table cost (1 where nothing was observed)."""
+        k, observed, weights = self.cost_weight, self.observed, self.observations
+        overall = (observed.sum() + k) / (weights.sum() + k)
+        bucket = (observed.sum((1, 2)) + k * overall) / (weights.sum((1, 2)) + k)
+        rows = (observed.sum(2) + k * bucket[:, None]) / (weights.sum(2) + k)
+        return (observed + k * rows[:, :, None]) / (weights + k)
+
+    def row_rates(self):
+        """c_rd per slot and depth ([rows][depths] FP64): each row's own counts, its first depth smoothed toward the
+        pooled rate there and each depth after toward the row's own rate at the depth before."""
+        found, before = [], self.rates()[:1].expand(self.row_reached.shape[0])
+        for d in range(self.depths):
+            before = (self.row_accepted[:, d] + self.weight * before) / (self.row_reached[:, d] + self.weight)
+            found.append(before)
+        return self.torch.stack(found, dim=1)
+
+    def correct(self, rows, width, bucket, ms):
+        """One round of `rows` rows at `width` in context bucket `bucket` (tensors or ints) took `ms` (a [1] FP64
+        tensor on the device, or a float) on the device: the correction of its table cost learns from it
+        (capture-safe with tensors)."""
+        torch = self.torch
+        if width not in self.width_index:
+            return
+        flat = (torch.as_tensor(bucket, device=self.observed.device).long().view(1) * self.observed.shape[1]
+                + (rows - 1)) * self.observed.shape[2] + self.width_index[width]
+        ratio = torch.as_tensor(ms, dtype=torch.float64, device=self.observed.device).view(1) \
+            / self.costs[rows - 1, self.width_index[width]]
+        seen = ratio > 0
+        decay = torch.where(seen, self.cost_decay, 1.0)
+        for table, value in ((self.observed, ratio), (self.observations, torch.ones_like(ratio))):
+            entries = table.view(-1)
+            entries.index_copy_(0, flat, entries.index_select(0, flat) * decay + torch.where(seen, value, 0.0))
+
+    def observe(self, rounds, view, judged):
+        torch, width, rows = rounds.torch, view.width, view.rows
+        count = judged.sum()
+        # The pooled rates, as RateWidth counts them (the rows' prior), then each row's own counts.
+        self.reached.mul_(torch.where(count > 0, self.decay, 1.0))
+        self.accepted.mul_(torch.where(count > 0, self.decay, 1.0))
+        mine = judged[:, None] > 0
+        self.row_reached[:rows].mul_(torch.where(mine, self.decay, 1.0))
+        self.row_accepted[:rows].mul_(torch.where(mine, self.decay, 1.0))
+        if width:
+            matched = rounds.n_matched[:rows].clamp(max=width)[:, None]
+            depth = self.depth[None, :width]
+            reached, accepted = ((matched >= depth - 1) & mine).double(), ((matched >= depth) & mine).double()
+            self.reached[:width] += reached.sum(0)
+            self.accepted[:width] += accepted.sum(0)
+            self.row_reached[:rows, :width] += reached
+            self.row_accepted[:rows, :width] += accepted
+        # This round's time against its table cost, in the bucket of its deepest decoding row at its start.
+        decoded = (rounds.hold[:rows] == 0) & (rounds.start["allowance"][:rows] > 0)
+        span = getattr(rounds, "round_ms", None)
+        if span is not None:
+            deepest = torch.where(decoded, rounds.start["frontier"][:rows], 0).max()
+            self.correct(rows, width, context_bucket(deepest.view(1)),
+                         torch.where(decoded.any(), span, torch.zeros_like(span)))
+        # Next rounds: every slot's expected tokens at each captured width (its own width caps what it keeps), summed
+        # over the first r decoding rows, over the cost of r rows at that width in their deepest row's bucket.
+        decoding = (rounds.allowance > 0) & (rounds.follow < FOLLOW["forced"])
+        expected = torch.cat([self.reached.new_ones(rounds.rows, 1),
+                              1.0 + torch.cumsum(torch.cumprod(self.row_rates(), 1), 1)], dim=1)
+        capped = torch.minimum(self.index[None, :], rounds.row_width[:, None])
+        expected = expected.gather(1, capped) * decoding[:, None].double()
+        buckets = context_bucket(torch.where(decoding, rounds.frontier, 0).cummax(0).values)
+        costs = self.costs * self.corrections()[buckets, self.row_numbers, :]
+        chosen = self.values.index_select(0, torch.argmax(torch.cumsum(expected, 0) / costs, dim=1))
+        table = rounds.width_table
+        table.copy_(torch.where((table >= 0) & (count > 0), chosen, table))
+        # Each decoding row's own width at the round's row count (the decoding rows) and its own context bucket.
+        n = (decoding.sum() - 1).clamp(min=0)
+        own_costs = self.costs.index_select(0, n.view(1)) * \
+            self.corrections()[context_bucket(torch.where(decoding, rounds.frontier, 0)), n.expand(rounds.rows), :]
+        own = self.values.index_select(0, torch.argmax(expected / own_costs, dim=1))
+        self.own.copy_(torch.where(decoding & (count > 0), own, self.own.long()).int())
+
+    def row_widths(self):
+        """Each slot's own width as last chosen (host ints; reads the device)."""
+        return [int(w) for w in self.own.tolist()]
+
+
+class RoundClock:
+    """A timestamp on the device inside a captured round: stamp(0) at the round's start and stamp(1) before the width
+    policy reads the round, so `ms` ([1] FP64 on the device) holds the round's draft, verify and accept time after each
+    replay, with no host in between. It needs a device with a readable global timer: CUDA's %globaltimer, read by
+    Core's one-thread kernel (round_clock.cu, built for the device by crit_plugins.native.extension); available()
+    says whether this device has it, and a driver without it gives its policy no times."""
+
+    def __init__(self, device):
+        import torch
+        self.torch = torch
+        self.stamps = torch.zeros(2, dtype=torch.int64, device=device)
+        self.ms = torch.zeros(1, dtype=torch.float64, device=device)
+        self.module = _clock_module()
+
+    @staticmethod
+    def available(device):
+        try:
+            import torch
+            if torch.device(device).type != "cuda" or getattr(torch.version, "hip", None):
+                return False   # another backend's timer is its own: no clock here
+            return _clock_module() is not None
+        except Exception:   # noqa: BLE001 - no CUDA build here: no clock
+            return False
+
+    def stamp(self, index):
+        self.module.stamp(self.stamps, self.ms, int(index))
+
+
+_CLOCK = []
+
+
+def _clock_module():
+    """Core's round clock extension (round_clock.cu), built once a process, or None where it does not build."""
+    if _CLOCK:
+        return _CLOCK[0]
+    from pathlib import Path
+    from .native import NativeUnavailable, extension
+    try:
+        found = extension("crit_round_clock", [Path(__file__).resolve().parent / "round_clock.cu"])
+    except NativeUnavailable:
+        found = None
+    _CLOCK.append(found)
+    return found
+
+
+WIDTH_POLICIES = {"fixed": FixedWidth, "step": StepWidth, "rate": RateWidth, "load": LoadWidth}
 
 
 UNCAPTURED = 1e30   # a recorded round time where no round of that row count and width is captured (JSON has no inf)
@@ -576,6 +774,10 @@ class SpeculativeRounds:
         self.width_values = torch.tensor(self.round_widths, **long)
         self.next_widths = torch.zeros(rows, dtype=torch.int32, device=self.device)
         self.width_policy.reserve(self)
+        # A policy that learns from round times (timed: LoadWidth) gets each round's device time where the device has
+        # a clock (RoundClock), else none: round_ms None.
+        self.clock = RoundClock(self.device) if getattr(self.width_policy, "timed", False)             and RoundClock.available(self.device) else None
+        self.round_ms = self.clock.ms if self.clock is not None else None
         # A round's key: (rows, width, mode, logprobs), logprobs its form (the module's docstring, Forms).
         self.graphs = {}
         self.share_pool, self._pool, self._pools = share_pool, None, {}
@@ -619,6 +821,9 @@ class SpeculativeRounds:
             raise ValueError(f"a row's width lies in 0 .. widest ({self.widest}), not {width}")
         self.row_width[slot] = width
         self.own_widths[slot] = width
+        fresh = _method(self.width_policy, "start_row")
+        if fresh is not None:
+            fresh(slot)
         if any(w < self.widest for w in self.own_widths):
             # A narrowed round (_narrow) may be narrower than this row: its first round holds the row's width (the
             # packs after it narrow again); row counts that go to step() stay there.
@@ -658,6 +863,9 @@ class SpeculativeRounds:
         self.allowance[source] = 0
         self.own_widths[target], self.own_widths[source] = self.own_widths[source], self.widest
         self.scoring[target], self.scoring[source] = self.scoring[source], False
+        follows = _method(self.width_policy, "move")
+        if follows is not None:
+            follows(source, target)
 
     def logprob_form(self, rows, hold=()):
         """Whether a round of the first `rows` rows runs its log-probability form: one of them not in `hold` asks for
@@ -692,6 +900,8 @@ class SpeculativeRounds:
         for name, tensor in self.start.items():
             tensor[:rows].copy_(getattr(self, name)[:rows])
         self.counters[:rows].zero_()
+        if self.clock is not None:
+            self.clock.stamp(0)
         self._start(view)
         if mode == "forced":
             self._from_continuation(rows, view.drafts[:, :width], width)
@@ -709,6 +919,8 @@ class SpeculativeRounds:
             self._scored(view)
         self._advance(rows, width)
         self._count(view, logprobs)
+        if self.clock is not None:
+            self.clock.stamp(1)
         self._choose(view)
         self._commit(view)
         self._counted(view)
@@ -1629,6 +1841,7 @@ class TokenRing:
         return joined.unfold(1, count, 1)
 
 
-__all__ = ["FORMS", "HEAD", "MODES", "WIDTH_POLICIES", "FixedWidth", "RateWidth", "RoundView", "Rounds", "RoundsRefused",
+__all__ = ["CONTEXT_BUCKETS", "FORMS", "HEAD", "MODES", "WIDTH_POLICIES", "FixedWidth", "LoadWidth", "RateWidth",
+           "RoundClock", "context_bucket", "RoundView", "Rounds", "RoundsRefused",
            "SpeculativeRounds", "StepWidth", "TokenRing", "capture_stream", "capture_workspaces", "round_fact",
            "round_problems", "width_policy"]

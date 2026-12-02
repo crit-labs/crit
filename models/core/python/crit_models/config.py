@@ -16,6 +16,8 @@ import json
 from pathlib import Path
 from types import MappingProxyType
 
+from crit_core.model.config import (FULL_ATTENTION, LINEAR_ATTENTION, OTHER_LAYER as OTHER,  # the kinds: Core's
+                                    SLIDING_ATTENTION)
 from crit_core.model.config import (CONFIG_NAME, MAX_LAYERS, UINT64_END, ConfigError, ModelConfig, _Picklable,
                                     _boolean, _describe, _empty, _fail, _finite_real, _first, _head_dim, _integer,
                                     _integers, _layer_count, _mapping_of, _object, _positive, _real, _reals, _string,
@@ -26,6 +28,7 @@ _KEYS = json.loads((Path(__file__).with_name("config_keys.json")).read_text(enco
 
 EXPERT_KEYS = tuple(_KEYS["experts"])
 EXPERTS_PER_TOKEN_KEYS = tuple(_KEYS["experts_per_token"])
+MOE_WIDTH_KEYS = tuple(_KEYS["moe_intermediate_size"])
 FULL_KV_HEAD_KEYS = tuple(_KEYS["full_attention_kv_heads"])
 FULL_HEAD_DIM_KEYS = tuple(_KEYS["full_attention_head_dim"])
 FULL_KEYS_EQUAL_VALUES_KEYS = tuple(_KEYS["full_attention_keys_equal_values"])
@@ -35,12 +38,11 @@ SLIDING_WINDOW_KEYS = tuple(_KEYS["sliding_window"])
 ROUTED_SCALING_KEYS = tuple(_KEYS["routed_scaling_factor"])
 LAYER_PASS_KEYS = tuple(MappingProxyType(dict(entry)) for entry in _KEYS["layer_passes"])
 LAYER_TYPE_NAMES = MappingProxyType(dict(_KEYS["layer_type_names"]))
-FULL_ATTENTION = "full_attention"
-SLIDING_ATTENTION = "sliding_attention"
-LINEAR_ATTENTION = "linear_attention"
-OTHER = "other"
+# A layer type's kind; "mamba" (Mamba-2's state-space scan, a decayed linear recurrence) is linear attention.
 LAYER_KINDS = MappingProxyType({"full_attention": FULL_ATTENTION, "attention": FULL_ATTENTION,
-                                "sliding_attention": SLIDING_ATTENTION, "linear_attention": LINEAR_ATTENTION})
+                                "sliding_attention": SLIDING_ATTENTION, "linear_attention": LINEAR_ATTENTION,
+                                "mamba": LINEAR_ATTENTION})
+ROUTED_TYPE = "moe"   # a layer type that names a layer of routed experts (layers_block_type's "moe")
 
 
 @dataclass(frozen=True)
@@ -334,12 +336,17 @@ def layer_kinds(config, source=CONFIG_NAME):
 
 
 def routed_layers(config, source=CONFIG_NAME):
-    """The indices of the layers whose MLP routes experts, in order (() for a model without routed experts): every
-    layer from first_k_dense_replace on whose (index + 1) is a multiple of decoder_sparse_step (default 1), less the
-    mlp_only_layers, as the checkpoints' reference code places its sparse blocks."""
+    """The indices of the layers whose MLP routes experts, in order (() for a model without routed experts): where the
+    config's layer types name routed layers (ROUTED_TYPE, "moe": a hybrid whose layers are each one block),
+    exactly those; else every layer from first_k_dense_replace on whose (index + 1) is a multiple of
+    decoder_sparse_step (default 1), less the mlp_only_layers, as the checkpoints' reference code places its sparse
+    blocks."""
     config = _mapping_of(config, source)
     if _moe(config, source) is None:
         return ()
+    types = _layer_types(config, source)
+    if types and ROUTED_TYPE in types:
+        return tuple(i for i, kind in enumerate(types) if kind == ROUTED_TYPE)
     layers = _layer_count(config, source) if "num_hidden_layers" not in config else None
     if not layers:
         layers = _positive(config, "num_hidden_layers", source)
@@ -424,7 +431,7 @@ def _moe(section, source):
     return MoeConfig(experts=experts, experts_key=key,
                      experts_per_token=_first(section, EXPERTS_PER_TOKEN_KEYS, _integer, source)[0] or 0,
                      shared_experts=shared,
-                     moe_intermediate_size=_integer(section, "moe_intermediate_size", source),
+                     moe_intermediate_size=_first(section, MOE_WIDTH_KEYS, _integer, source)[0],
                      shared_expert_intermediate_size=_integer(section, "shared_expert_intermediate_size", source),
                      first_k_dense_replace=_integer(section, "first_k_dense_replace", source),
                      decoder_sparse_step=_integer(section, "decoder_sparse_step", source),

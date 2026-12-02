@@ -639,8 +639,9 @@ class RunStore:
             engine_package(source, run["spec"]["model_path"], configuration, "The candidate's source",
                            run_device_file(run), launchable=False)
             plans.check_engine(plan, configuration)
-            # The KV the plan budgets the device by, against the engine's own answer before any load (its plugins'
-            # resolve()), at the context its serve checks load it at: refused here, not after a build and a load.
+            # The engine as its plugins answer for it before any load (their resolve()), at the context its serve
+            # checks load it at: a selection they refuse, and a plan budgeting another KV than the engine's, are
+            # refused here, not after a build and a load.
             plans.check_kv(plan, source, run["spec"]["model_path"], configuration,
                            run["spec"]["hardware_constraints"]["kv_tokens"], run_device_file(run))
             candidate_id = next_id(root / "candidates", "candidate")

@@ -51,9 +51,16 @@ struct Layout {
     // The block's gated product: 0 silu(gate) * up (SwiGLU, crit's declared one), 1 gelu(gate) * up with GELU's tanh
     // form, 2 SwiGLU with its linear gate factor and its up capped by a tanh each (gate_cap, up_cap) (1 and 2: the
     // tensor arithmetic only: the declared order's host twin computes SwiGLU).
+    // 3: relu(up)^2 of an ungated block (no gate rows: gate_up holds the inter up rows, which take the gate's place
+    // too, so the product relu(gate) * up computes relu(up) * up).
     int activation = 0;
     float gate_cap = 0.0f, up_cap = 0.0f;
 };
+
+// The first up row inside gate_up (inter: after the gate rows; 0 for an ungated block, whose rows serve both), and
+// gate_up's rows.
+__host__ __device__ __forceinline__ int up_row0(const Layout& L) { return L.activation == 3 ? 0 : L.inter; }
+__host__ __device__ __forceinline__ int gate_up_rows(const Layout& L) { return L.activation == 3 ? L.inter : 2 * L.inter; }
 
 // The items of a call: item u is the slot of one expert and `width` of its routes (route = token * top + j, in
 // increasing route order, -1 padded); `count` (device) is how many items there are, at most `capacity`.

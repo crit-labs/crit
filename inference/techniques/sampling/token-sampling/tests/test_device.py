@@ -11,15 +11,15 @@ RULES = [{"temperature": 0.0}, {"temperature": 0.8, "top_p": 0.9, "seed": 3}, {"
 class DeviceSamplerTests(PluginTestCase):
     def test_every_row_draws_what_the_host_form_draws(self):
         torch = __import__("torch") if self.device() else None
-        sampler = self.assemble()["sampler"]
         rng = random.Random(7)
         rows = [[round(rng.uniform(-3, 3), 3) for _ in range(23)] for _ in range(8)]
         rows[2][4] = rows[2][9] = max(rows[2]) + 1   # a tie: the lower id ranks first
         logits = torch.tensor(rows, dtype=torch.float32, device=self.device())
-        for rule in RULES:
-            for position in range(12):
+        for draw in ("inverse", "race"):
+            sampler = self.assemble(options={"draw": draw})["sampler"]
+            for rule, position in ((r, p) for r in RULES for p in range(12)):
                 params = [dict(rule, position=position + r) for r in range(len(rows))]
-                with self.subTest(rule=rule, position=position):
+                with self.subTest(draw=draw, rule=rule, position=position):
                     device = sampler.sample(logits, params).tolist()
                     host = sampler.select([[float(v) for v in row] for row in logits.cpu().tolist()], params)
                     self.assertEqual(device, host)

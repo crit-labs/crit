@@ -23,6 +23,15 @@
         "torch"
       ],
       "description": "what samples inside captured decode rounds (rounds:sampler): native, crit's kernel token-sampling built for the device (where it does not build, the torch law, with a warning and the kernel's recorded fallback), or the torch law over sorted rows (slower)"
+    },
+    "draw": {
+      "type": "choice",
+      "default": "inverse",
+      "choices": [
+        "inverse",
+        "race"
+      ],
+      "description": "the draw of a sampled token: inverse, Core's inverse-CDF walk (step 12); race, the exponential race keyed by (seed, position, stream, token), the same law, under which a sampled draft drawn with the target's keys stands exactly when it equals the target's own draw and drafted text is plain race sampling's for the same seed"
     }
   },
   "sources": {

@@ -91,3 +91,55 @@ def test_requests_pack_the_rules_and_a_64_bit_seed():
     assert big.dtype == torch.uint8 and big.numel() == shape["request"]
     at = shape["position"]
     assert int.from_bytes(bytes(big[at:at + 8].tolist()), "little") == 5
+
+
+def race_reference(x, rule, seed, position):
+    """The race (sampling.race) in FP64 on the host, over Core's kept law of one row, from the mirror's formula."""
+    import math
+    from crit_kernels import build as _b   # noqa: F401
+    values = [float(v) for v in x.tolist()]
+    t = rule["temperature"]
+    order = sorted(range(len(values)), key=lambda i: (-values[i], i))
+    if rule.get("top_k"):
+        order = order[:rule["top_k"]]
+    w = [math.exp((values[i] - values[order[0]]) / t) for i in order]
+
+    def uniform(token):
+        word = philox(seed, position & 0xFFFFFFFF | (((position >> 32) + token) & 0xFFFFFFFF) << 32, 0, 5)
+        return ((word[0] << 32 | word[1]) >> 11) * 2.0 ** -53
+    scored = [(math.log(-math.log1p(-uniform(i))) - math.log(x_)) for i, x_ in zip(order, w)]
+    best = min(scored)
+    return min(i for i, s in zip(order, scored) if s == best)
+
+
+def philox(seed, position, stream, purpose):
+    W = 0xFFFFFFFF
+    c0, c1, c2, c3 = position & W, position >> 32, stream, purpose
+    k0, k1 = seed & W, seed >> 32
+    for r in range(10):
+        if r:
+            k0, k1 = (k0 + 0x9E3779B9) & W, (k1 + 0xBB67AE85) & W
+        p0, p1 = 0xD2511F53 * c0, 0xCD9E8D57 * c2
+        c0, c1, c2, c3 = (p1 >> 32) ^ c1 ^ k0, p1 & W, (p0 >> 32) ^ c3 ^ k1, p0 & W
+    return c0, c1, c2, c3
+
+
+@pytest.mark.parametrize("rule", [dict(temperature=1.0, top_k=20), dict(temperature=0.8, top_k=64)])
+def test_the_race_on_the_fast_path_is_the_fp64_race(rule):
+    # Request::draw: the kept candidates race in FP64 on the fast path, the FP64 reference's pick.
+    x = rows(6, 4, scale=2.0)
+    req = torch.cat([ts.pack_request(seed=900 + r, position=r, race=True, **rule) for r in range(6)]).to(dev)
+    got = draw(ts, x, req).tolist()
+    want = [race_reference(x[r].cpu(), rule, 900 + r, r) for r in range(6)]
+    assert got == want
+    walked = draw(ts, x, requests(6, **rule)).tolist()
+    assert got != walked   # another draw: the same law, other tokens for these seeds
+
+
+def test_the_race_over_a_whole_rows_law_draws_kept_tokens_and_repeats():
+    x = rows(4, 5)
+    req = torch.cat([ts.pack_request(temperature=1.0, top_p=0.95, seed=7 + r, position=r, race=True)
+                     for r in range(4)]).to(dev)
+    first = draw(ts, x, req)
+    assert bool(((first >= 0) & (first < VOCAB)).all())
+    assert torch.equal(draw(ts, x, req), first)

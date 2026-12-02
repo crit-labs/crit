@@ -110,6 +110,19 @@ class StepBudget:
         """The position a prompt chunk starting at `position` does not pass (crit_core.batch.step_item's stop)."""
         return position + self.rows(position)
 
+    def prefill_seconds(self, start, stop):
+        """The seconds prefilling positions [start, stop) takes, chunk by chunk as rows() spans them, each at what the
+        steps at its depth took over the form (predicted): what a prompt cache weighs a copy of those positions'
+        state against. None without a fit (no calibration to predict from)."""
+        if self.costs is None:
+            return None
+        position, total = int(start), 0.0
+        while position < stop:
+            rows = min(self.rows(position), int(stop) - position)
+            total += self.predicted(rows, position) * self.units
+            position += rows
+        return total
+
     # -- the loop: what the steps took ----------------------------------------------------------------------------------
     def ran(self, rows, position, units=None):
         """The model ran a prompt chunk of `rows` rows at `position` in the step in flight (`units`: of its units,

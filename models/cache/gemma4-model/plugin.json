@@ -45,6 +45,7 @@
   "reasoning_format": "tools.py:REASONING_FORMAT",
   "provides": [
     "draft:head",
-    "draft:head-device"
+    "draft:head-device",
+    "taps:hidden-states"
   ]
 }

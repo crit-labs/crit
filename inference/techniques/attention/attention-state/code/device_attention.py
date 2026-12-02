@@ -248,6 +248,7 @@ class DeviceAttention:
         self._steps = {}                # what a step plans at its first layer, by kind: kind -> (key, plan)
         self._parts, self._prompt_rows, self._widths, self._warmed = {}, {}, {}, set()
         self._prompt_kernels = {}       # (head width, value width, query dtype, page kind, device) -> CUDA prompt chunk
+        self._decode_buffer = None      # nvfp4 prompt chunks' decoded rows (the kernel's DecodeBuffer), one an attention
         # The split-KV reader's partials are scratch: a launch writes and merges them and nothing reads them after.
         # Each launch takes what its rows need, partial_bytes at most, so a launch reads as many rows as those hold.
         self.partial_bytes, self.scratch, self._own_scratch = 0, scratch, False
@@ -367,6 +368,7 @@ class DeviceAttention:
 
     def close(self):
         self.flashinfer_workspace = None
+        self._decode_buffer = None   # the nvfp4 prompt chunks' decoded rows go with the engine
         if self._own_scratch:
             self.scratch.close()
         self.scratch, self._own_scratch = None, False
@@ -1083,7 +1085,7 @@ class DeviceAttention:
         prompt chunks."""
         reader = self._flash_of(pool, q) if self.flash != "auto" else False   # auto: reader split's prompt reader
         if reader is not False:
-            return {"flash": reader}
+            return {"flash": reader, **self._decoded(pool, reader)}
         if (self.int8_qk and pool.dtype == "int8") or out.dtype != q.dtype:
             return {"flash": False}
         key = (pool.head_dim, pool.value_dim, q.dtype, pool.dtype, str(q.device))
@@ -1097,7 +1099,19 @@ class DeviceAttention:
         # A chunk's passes over 8-bit pages with fresh rows keep their state in the split-KV reader's partials
         # (the engine's scratch, free between launches); without them, the chunk reads in one pass (the same bits).
         workspace = self._partials() if self.partial_bytes else q.new_empty(0, dtype=_torch().float32)
-        return {"flash": "cuda", "splits": 1, "workspace": workspace}
+        return {"flash": "cuda", "splits": 1, "workspace": workspace, **self._decoded(pool, "cuda")}
+
+    def _decoded(self, pool, reader):
+        """An nvfp4 pool's CUDA prompt chunks decode the rows they read once into the engine's scratch, the split-KV
+        reader's planned partials (partial_bytes: the memory plan's, kernels_mib), and read them in segments where a
+        range is longer (the kernel's decode_nvfp4 and DecodeBuffer: within a segment the bits of the tile's nvfp4
+        form); nothing for other pools, readers, kernels without it, or without the planned scratch."""
+        if reader != "cuda" or pool.dtype not in kv_pages.PACKED or not hasattr(self.kernels, "DecodeBuffer") or                 not self.partial_bytes or self.scratch is None:
+            return {}
+        if self._decode_buffer is None:
+            scratch = self.scratch
+            self._decode_buffer = self.kernels.DecodeBuffer(self.partial_bytes, lambda kb, vb: scratch.take(kb, vb))
+        return {"decoded": self._decode_buffer}
 
     def _prefill_rows(self, layer, q, pool, batch, rows, scale, out, found, fresh):
         """Prompt rows through crit's prompt reader: reader split's Triton prompt chunk takes every row in one launch
@@ -1270,7 +1284,11 @@ class DeviceAttention:
         crit's CUDA flash tile takes the pool (the kernel's cuda_prompt: 64-, 128- or 256-wide heads, keys and values
         of one width, BF16 queries (FP16 over fp16 pages), compute capability 8.0 or newer) and the call's outputs are
         in the queries' dtype (the tile writes that type), the split-KV reader elsewhere: one reader for a pool's rows
-        written in one dtype, which an engine keeps for a layer's steps and rounds."""
+        written in one dtype, which an engine keeps for a layer's steps and rounds. An nvfp4 pool reads through the CUDA
+        tile as the other kinds do (its packed rows staged and converted a block at a time), never through the Triton
+        flash structures (they read byte-wide codes): reader flash takes the split reader for it."""
+        if pool.dtype in kv_pages.PACKED and self.flash is True:
+            return False
         if self.flash != "auto":
             return self.flash
         if out is not None and out.dtype != q.dtype:

@@ -360,8 +360,11 @@ def checkpoint_layouts(folder):
 
 
 def untested_techniques():
-    """[problems]: model plugins whose checkpoint layouts are short, and techniques no such plugin's layout composes."""
-    problems, tested = [], set()
+    """[problems]: model plugins whose checkpoint layouts are short, and techniques no such plugin's layout composes.
+    A published drafter's technique (its entry reads_of companion: any model plugin drafts from such a folder through
+    option draft_folder, whatever its layout names) is composed by the plugin whose checkpoints.json lists its engine
+    tests (test_SOURCE.py, SOURCE the technique's source key) in two checkpoint layouts."""
+    problems, tested, served = [], set(), []
     for folder in model_plugins():
         layout = folder / "layout.json"
         if not layout.is_file():
@@ -370,10 +373,20 @@ def untested_techniques():
         problems += wrong
         if len(found) >= 2:
             tested |= _layout_blocks(json.loads(layout.read_text(encoding="utf-8")))
+            files = {}
+            for kind, tests in found.items():
+                for test in tests:
+                    files.setdefault(test.partition("::")[0], set()).add(kind)
+            served.append(files)
     for entry in sorted((ROOT / "models/techniques").glob("*/*/entry.json")) + sorted(
             (ROOT / "models/cache").glob("*/" + FAMILY_TECHNIQUES)):
         technique = json.loads(entry.read_text(encoding="utf-8"))
         provided = {name for names in technique.get("provides", {}).values() for name in names}
+        own = f"test_{technique.get('source')}.py"
+        if technique.get("reads_of") == "companion" and any(
+                len(set().union(*([kinds for file, kinds in files.items() if file.endswith("/" + own)] or [set()])))
+                >= 2 for files in served):
+            continue
         if not provided & tested:
             problems.append(f"{technique['id']}: no model plugin's layout composes it with engine tests in two "
                             "checkpoint layouts")

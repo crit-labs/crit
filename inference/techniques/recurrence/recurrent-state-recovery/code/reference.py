@@ -11,6 +11,14 @@ class Geometry:
     query_scale: float = 1.0
     normalize_keys: bool = True
     normalize_queries: bool = True
+    # delta: the delta rule (residual beta (v - k . e S)); linear: the decayed linear recurrence of Mamba-2's
+    # state-space scan (residual beta v: S = e S + k (beta v)^T), the same as ssd_sequential with q = c, k = b, v = x,
+    # beta = dt and log_decay = dt a
+    rule: str = "delta"
+
+
+# The update rules _advance computes (the reference tier of crit_plugins.primitives' recurrence rules)
+RULES = ("delta", "linear")
 
 
 @dataclass(frozen=True)
@@ -57,10 +65,15 @@ def _normal(values, epsilon, enabled):
 def _advance(matrix, step, geometry):
     key = _normal(step.key, geometry.epsilon, geometry.normalize_keys)
     query = _normal(step.query, geometry.epsilon, geometry.normalize_queries)
+    if geometry.rule not in RULES:
+        raise ValueError(f"the reference computes the rules {', '.join(RULES)}, not {geometry.rule!r}")
     gated = tuple(x * math.exp(step.log_decay) for x in matrix)
-    residual = tuple(step.beta * (step.value[v] - math.fsum(
-        key[k] * gated[k * geometry.values + v] for k in range(geometry.keys)))
-        for v in range(geometry.values))
+    if geometry.rule == "linear":
+        residual = tuple(step.beta * step.value[v] for v in range(geometry.values))
+    else:
+        residual = tuple(step.beta * (step.value[v] - math.fsum(
+            key[k] * gated[k * geometry.values + v] for k in range(geometry.keys)))
+            for v in range(geometry.values))
     result = tuple(gated[k * geometry.values + v] + key[k] * residual[v]
                    for k in range(geometry.keys) for v in range(geometry.values))
     output = tuple(geometry.query_scale * math.fsum(
