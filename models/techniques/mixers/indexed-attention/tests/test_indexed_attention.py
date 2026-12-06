@@ -14,6 +14,33 @@ class TechniqueTests(unittest.TestCase):
         for kind, names in entry["provides"].items():
             self.assertEqual(sorted(getattr(module, kind.upper())), sorted(names))
 
+    def test_a_tokens_own_block_follows_its_chosen_blocks_in_block_order(self):
+        # The attention's list of a token: the blocks the kernel chose (ascending, -1 past them), then the block the
+        # token lies in where that one is not complete. It is what sorting them gives, without the sort.
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        from types import SimpleNamespace
+        from crit.models import mounted
+        block = mounted("indexed_attention").IndexedAttention
+        g = torch.Generator().manual_seed(4)
+        size, top = 4, 6
+        positions = torch.randint(0, 200, (64,), generator=g)
+        positions[:4] = torch.tensor([0, 3, 4, 7])   # no complete block; its first block's end; one block; two
+        ends = (positions + 1) // size
+        picked = torch.full((64, top), -1, dtype=torch.int32)
+        for t in range(64):
+            chosen = torch.randperm(int(ends[t]), generator=g)[:top].sort().values
+            picked[t, :len(chosen)] = chosen.to(torch.int32)
+        found = block._tail(SimpleNamespace(m=SimpleNamespace(torch=torch), block=size), picked, positions)
+        tail = torch.where((positions + 1) % size != 0, positions // size, -1)
+        both = torch.cat([picked.long(), tail[:, None]], dim=1)
+        big = torch.iinfo(torch.int64).max
+        both = torch.where(both < 0, big, both).sort(dim=-1).values
+        self.assertEqual((found.dtype, tuple(found.shape)), (torch.int32, (64, top + 1)))
+        self.assertTrue(torch.equal(found.long(), torch.where(both == big, -1, both)))
+
 
 if __name__ == "__main__":
     unittest.main()

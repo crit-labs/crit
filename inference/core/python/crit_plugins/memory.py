@@ -221,14 +221,22 @@ def _prop(index):
     return p
 
 
+_GRANULES = {}   # device index -> its mapping granule, once the driver gave one (it is the device's: asked once)
+
+
 def granularity(index=0):
     """The device's mapping granule in bytes, 0 where the virtual memory API is not reachable."""
+    found = _GRANULES.get(index)
+    if found:
+        return found
     cu = _driver()
     if cu is None:
         return 0
     g = ctypes.c_size_t()
     if cu.cuMemGetAllocationGranularity(ctypes.byref(g), ctypes.byref(_prop(index)), 0) != 0:
         return 0
+    if g.value:
+        _GRANULES[index] = int(g.value)
     return int(g.value)
 
 
@@ -253,6 +261,7 @@ class ElasticRange:
                                            ctypes.c_uint64(0), ctypes.c_uint64(0)), "cuMemAddressReserve")
         self.base = int(va.value)
         self.handles = {}            # granule -> its physical allocation
+        self._prefix = None          # the granules backed from the start without a gap, counted when the backing changed
         self.host = set()            # the granules backed from host memory, which the device reads over the link
         self.tensor = None
         self.closed = None           # called once when the range closes (the census drops it)
@@ -278,10 +287,14 @@ class ElasticRange:
 
     @property
     def prefix(self):
-        """The bytes backed from the range's start without a gap."""
-        g = 0
-        while g in self.handles:
-            g += 1
+        """The bytes backed from the range's start without a gap (counted once a change of the backing: every take of
+        a growing buffer reads it)."""
+        g = self._prefix
+        if g is None:
+            g = 0
+            while g in self.handles:
+                g += 1
+            self._prefix = g
         return g * self.gran
 
     def grow(self, nbytes):
@@ -338,6 +351,7 @@ class ElasticRange:
             code = self.cu.cuMemMap(at, ctypes.c_size_t(self.gran), ctypes.c_size_t(0), h, ctypes.c_uint64(0))
             if code == 0:
                 self.handles[g] = int(h.value)
+                self._prefix = None
                 if host:
                     self.host.add(g)
                 code = self.cu.cuMemSetAccess(at, ctypes.c_size_t(self.gran), ctypes.byref(access), ctypes.c_size_t(1))
@@ -356,6 +370,7 @@ class ElasticRange:
         if not granules:
             return 0
         self.torch.cuda.synchronize(self.device)
+        self._prefix = None
         for g in granules:
             at = ctypes.c_uint64(self.base + g * self.gran)
             _check(self.cu.cuMemUnmap(at, ctypes.c_size_t(self.gran)), "cuMemUnmap")
@@ -613,30 +628,39 @@ class _Torch:
         free, left = int(torch.cuda.mem_get_info(self.index)[0]), card_free(self.index)
         return free if left is None else min(free, left)
 
-    def torch(self):
+    def _counted(self, *names, figure="current"):
+        """Figures of torch's allocator's counters for the device, over all its pools, one a name: read once, from
+        the counters as the allocator keeps them (nested). The flat form (torch.cuda.memory_stats) builds a few
+        hundred keys at every reading, over a millisecond of host time, and a request reads them several times."""
         import torch
-        stats = torch.cuda.memory_stats(self.index)
-        reserved, allocated = stats.get("reserved_bytes.all.current", 0), stats.get("allocated_bytes.all.current", 0)
-        unused = reserved - stats.get("active_bytes.all.current", 0) - stats.get("inactive_split_bytes.all.current", 0)
-        return {"allocated": int(allocated), "reserved": int(reserved), "unused": max(0, int(unused) - self.pooled)}
+        stats = torch.cuda.memory_stats_as_nested_dict(self.index)
+        return [int(stats.get(name, {}).get("all", {}).get(figure, 0)) for name in names]
+
+    def torch(self):
+        reserved, allocated, active, split = self._counted("reserved_bytes", "allocated_bytes", "active_bytes",
+                                                           "inactive_split_bytes")
+        return {"allocated": allocated, "reserved": reserved, "unused": max(0, reserved - active - split - self.pooled)}
 
     def release(self):
+        """torch's allocator hands back the blocks it holds and nothing uses. The whole blocks it still holds unused
+        after that are the ones it cannot hand back, the captured graphs' own (pooled): its counters give them (the
+        bytes it reserved, less its blocks in use and the free parts of segments in use), where a snapshot of every
+        segment was read to count them, over a millisecond at every prompt's end."""
         import torch
         if torch.cuda.is_initialized():
             torch.cuda.empty_cache()
-            self.segments()
+            reserved, active, split = self._counted("reserved_bytes", "active_bytes", "inactive_split_bytes")
+            self.pooled = max(0, reserved - active - split)
 
     def made(self):
-        import torch
-        return int(torch.cuda.memory_stats(self.index).get("allocation.all.allocated", 0))
+        return self._counted("allocation", figure="allocated")[0]
 
     def mark(self):
         import torch
         torch.cuda.reset_peak_memory_stats(self.index)
 
     def peak(self):
-        import torch
-        return int(torch.cuda.max_memory_reserved(self.index))
+        return self._counted("reserved_bytes", figure="peak")[0]
 
     def segments(self):
         """The address ranges of torch's allocator on this device, sorted: [(first, end, allocated bytes, whether
@@ -1212,16 +1236,23 @@ class DeviceMemory:
         bytes at a time for `seconds` at most (None: until nothing is left to take). Returns the bytes taken;
         nothing while the engine still loads (serve() ends the load), and nothing for HOLD_S after relieve() gave
         memory to another program. `owed` says whether it ran out of time with memory a giver may still take: the
-        next settle goes on from there."""
+        next settle goes on from there. The device's free bytes are read once, and again only after a giver took or
+        gave some: a settle with nothing to take, every prompt's of an engine whose givers are full, reads them once
+        where it read them three times (a fifth of a millisecond each)."""
         taken = 0
         if self.serving and self.clock() >= self._hold and not self._needing:
             deadline = None if seconds is None else time.perf_counter() + float(seconds)
             self.owed = False
             room = 0
+            read = [False, None]   # the device's free bytes: read again only once a giver took or gave some
+
+            def free():
+                if not read[0]:
+                    read[:] = True, self.readings.free()
+                return read[1]
             for name, (_, regrow, keep) in self._ordered()[::-1]:   # the highest rank grows back first
                 while regrow is not None and not self.owed:
-                    free = self.readings.free()
-                    room = 0 if free is None else free - max(_kept(keep), self.kept())
+                    room = 0 if free() is None else free() - max(_kept(keep), self.kept())
                     got = int(regrow(min(room, SETTLE_SLICE)) or 0) if room > 0 else 0
                     if not got and room > SETTLE_SLICE:   # a giver whose unit is larger than a slice
                         got = int(regrow(room) or 0)
@@ -1229,11 +1260,11 @@ class DeviceMemory:
                     if got:
                         self.given.setdefault(name, {"released": 0, "regrown": 0, "releases": 0})["regrown"] += got
                         room -= got
+                        read[0] = False
                     if not got:
                         break
                     self.owed = deadline is not None and time.perf_counter() >= deadline and room - got > 0
-            free = self.readings.free()
-            short = free is None or free - self.keeps() < SETTLE_SLICE
+            short = free() is None or free() - self.keeps() < SETTLE_SLICE
             if short and not self.owed and any(_hungry() for _hungry in list(self.hungers.values())):
                 # A giver that grows back would take more, and no room is left: memory an idle giver holds (a prompt
                 # kept past its use) is worth more in it, so the idle ones give a slice and the next settle grows
@@ -1243,10 +1274,11 @@ class DeviceMemory:
                         break
                     if self._released(name, release, SETTLE_SLICE):
                         self.owed = True   # Core's watch asks for the step whose settle takes it
+                        read[0] = False
                         break
             if self.givers:
                 self._floor = self.keeps()
-                self._seen = self.readings.free()
+                self._seen = free()
         return taken
 
     def watch(self, ask, every=RELIEVE_S, also=None):
@@ -1407,8 +1439,9 @@ class DeviceMemory:
             outside = False   # the memory outside the engine, read once a drain that holds a segment made
             for kind, nbytes, free in allocator.events(self._index()):
                 if kind == MADE:
-                    if outside is False:
-                        outside = self.other() if self.serving else None
+                    if outside is False:   # kept with the first SEGMENT_SAMPLES segments alone (_made)
+                        sampled = self.serving and len(self.segment_memory) < SEGMENT_SAMPLES
+                        outside = self.other() if sampled else None
                     self._made(nbytes, free, outside)
                 elif kind == REFUSED:
                     self.counts["refused"] += 1

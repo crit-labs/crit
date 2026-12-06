@@ -655,21 +655,26 @@ class ComposedModel(Shape):
                                  vocabulary=self.vocabulary, sampled=True, continuation=CONTINUATION, **drafting)
 
         # -- captured prompt chunks ----------------------------------------------------------------------------------------
-        self.prompts, self.prompts_refused = None, None
+        self.prompts, self.prompts_refused, self.chunk_rows = None, None, False
         buckets = [int(b) for b in str(options["prompt_buckets"]).split(",") if b.strip()]
         eager = sorted({type(block).__name__ for layer in self.decoder for block in (layer.mixer, *layer.before)
                         if not getattr(block, "captures_prompts", True)})
         if buckets and (eager or (self.mtp and self.residual.width != self.hidden)):
             # A captured chunk's forward reads the batch's device tensors alone and gives the head's rows: a block
-            # that plans a chunk on the host (its sequence's page table, its ids' windows) or a draft feature other
-            # than those rows keeps every chunk eager.
+            # that plans a chunk on the host (its sequence's page table) or a draft feature other than those rows
+            # keeps every chunk eager.
             self.prompts_refused = ("prompt chunks run eager: " + (
                 f"{', '.join(eager)} plan a chunk on the host" if eager else
                 "a draft layer over residual streams reads the streams, which a captured chunk does not return"))
         elif buckets:
             from crit_plugins.prompt_graphs import PromptGraphs
+            # A drafter technique's head that reads the feature rows and positions alone has its prompt rows computed
+            # inside the chunk (draft_cache.py): no host work and no step memory between a replay and the next.
+            self.chunk_rows = (self.pools.get("mtp") is None and callable(getattr(self.feature_head, "keep", None))
+                               and not self.feature_head.next_token)
+            # The batch carries the ids before a chunk for the blocks that read token windows (its history).
             self.prompts = PromptGraphs(self._prompt_forward, device=self.device, buckets=buckets, parts=parts,
-                                        uses=uses,
+                                        uses=uses, history=max(self.window_tokens - 1, 0),
                                         pools=[p for k, p in self.pools.items() if k not in self.draft_keys])
             if not self.prompts.problems:
                 self.prompts.prepare()
@@ -1266,12 +1271,17 @@ class ComposedModel(Shape):
     def _hidden(self, ids, batch, feature=False, windows=None):
         """The hidden rows of the batch's tokens the head reads; with feature, also what a draft layer reads of them
         (the residual's: the same rows, or its streams). windows: _windows of the batch's rows (a round's come from
-        its token ring). Each row's arithmetic follows its phase (RowGroups.of)."""
+        its token ring, a captured prompt chunk's from its batch's history). Each row's arithmetic follows its phase
+        (RowGroups.of)."""
         x = self.embedded(ids)       # the embedding rows the residual starts from
         if self.window_tokens and windows is None:
-            if not batch.round or self.ring is None:
+            if getattr(batch, "prompt", False):
+                windows = batch.windows(self.window_tokens)
+            elif not batch.round or self.ring is None:
                 raise RuntimeError("model-template: a step of a model whose blocks read token windows gives them")
-            windows = self.ring.windows(ids.view(batch.rows, -1), self.window_tokens).reshape(-1, self.window_tokens)
+            else:
+                windows = self.ring.windows(ids.view(batch.rows, -1),
+                                            self.window_tokens).reshape(-1, self.window_tokens)
         ctx = Context(self, batch, self.rows.of(batch),
                       self._reserve(batch, self.kv_keys), ids=ids, windows=windows)
         h, found = residual.forward(self, self.decoder, x, ctx)
@@ -1335,10 +1345,14 @@ class ComposedModel(Shape):
     def _prompt_forward(self, batch):
         """A captured prompt chunk's forward (crit_plugins.prompt_graphs): the final-normed hidden rows of the bucket,
         the same prompt arithmetic as the eager path; with a drafter technique's head its feature rows (the tapped
-        rows, then the final-normed rows: the head reads their last hidden columns), which its prompt rows read."""
-        if self.feature_head is not None:
-            return self._hidden(batch.tokens_t, batch, feature=True)[1]
-        return self._hidden(batch.tokens_t, batch)
+        rows, then the final-normed rows: the head reads their last hidden columns), which its prompt rows read, and
+        (chunk_rows) those rows of the bucket's positions too: (feature rows, the head's cache_rows)."""
+        if self.feature_head is None:
+            return self._hidden(batch.tokens_t, batch)
+        feature = self._hidden(batch.tokens_t, batch, feature=True)[1]
+        if not self.chunk_rows:
+            return feature
+        return feature, self.feature_head.cache_rows(feature, batch.positions_t, prompt=True)
 
     def _mtp_input(self, tokens, feature, ctx):
         return self.residual.draft_input(self.mtp_layer["res"], self.embed.lookup(tokens), feature, ctx)
@@ -1560,9 +1574,17 @@ class ComposedModel(Shape):
                     s.mtp_done = s.done
                 s.resume = None
             if placement.phase == PREFILL and self.prompts is not None and self.prompts.graphs:
-                found = self.prompts.run(s.handle, s.done, inputs)
-                if found is not None:
-                    hidden = found[:len(inputs)].clone()   # the graph's output, overwritten by its next run
+                found = self.prompts.run(s.handle, s.done, inputs,   # the ids before the chunk: its prompt's
+                                         s.prompt[max(0, s.done - self.window_tokens):s.done])
+                if found is not None:   # the graph's output, overwritten by its next run
+                    if self.chunk_rows:   # the head's rows into the session now; the last feature row for the logits
+                        found, drafted = found
+                        count = min(s.done + len(inputs), len(s.prompt) - 1) - s.done
+                        if count > 0:
+                            self.feature_head.keep(s, s.done, count, drafted)
+                        hidden = found[len(inputs) - 1:len(inputs)].clone() if placement.logits else None
+                    else:
+                        hidden = found[:len(inputs)].clone()
                     s.graphed = True
                     if marking:
                         s.tail = hidden[-1].clone()
@@ -1616,7 +1638,7 @@ class ComposedModel(Shape):
             count = min(s.done + len(inputs), len(s.prompt) - 1) - s.done
             if mtp is not None and count > 0:
                 self._mtp_prompt([(s, s.done, count, 0)], h)
-            elif self.feature_head is not None and count > 0:   # the captured chunk gave the head's feature rows
+            elif self.feature_head is not None and count > 0 and not self.chunk_rows:   # from the feature rows
                 self.feature_head.prompt([(s, s.done, count, 0)], h)
         logits = torch.cat(rows_logits) if rows_logits else None
         emitted = iter(self._emit([(s, rows[placement.item].allowed) for placement, s, has in placed if has], logits))

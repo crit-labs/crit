@@ -607,10 +607,18 @@ class KVPool:
     def slots_at(self, round_slots, positions):
         """The KV slots of `positions` of the sequences bound to `round_slots` (both int64 tensors of one shape): a
         captured round's own reservation for rows it places itself (a per-block row cache's block numbers); a
-        position outside its slot's capacity gets the dump page's slot, which no sequence reads. Device work only
-        (kv:keys)."""
+        position outside its slot's capacity gets the dump page's slot, which no sequence reads. round_slots None:
+        the positions of the sequence stage_prompt staged, from its prompt table (a captured prompt chunk's own
+        reservation: the chunk's positions and the ones before it; a position the table does not hold gets the dump
+        page's slot). Device work only (kv:keys)."""
         shape = tuple(positions.shape)
-        return self._slots_at(round_slots.reshape(-1).long(), positions.reshape(-1).long()).view(shape)
+        flat = positions.reshape(-1).long()
+        if round_slots is None:
+            page = self.prompt_table[0, (flat // self.page).clamp(0, self.table_pages - 1)]
+            inside = (flat >= 0) & (flat < self.table_pages * self.page)
+            return self.torch.where(inside, page.long() * self.page + flat % self.page,
+                                    self.dump * self.page).view(shape)
+        return self._slots_at(round_slots.reshape(-1).long(), flat).view(shape)
 
     def table(self, sequence):
         """The sequence's page ids, in order: one a logical page it is reserved through (a sliding pool's ring

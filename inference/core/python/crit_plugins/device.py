@@ -138,7 +138,9 @@ DEVICE_EXTENSIONS = {
                    "[..., kv_heads, dim] each (values [..., kv_heads, 0] in a pool of keys only); device work only",
         "slots_at": "slots_at(round_slots, positions) -> slots: the KV slots of `positions` of the sequences bound to "
                     "`round_slots` (both int64, one shape; a position outside its slot's capacity gets a slot no "
-                    "sequence reads), for writing and reading rows inside a captured round; device work only",
+                    "sequence reads), for writing and reading rows inside a captured round; round_slots None: of the "
+                    "sequence stage_prompt staged, inside a captured prompt chunk (a pool with prompts:kv_cache); "
+                    "device work only",
     },
     "rounds:sampler": {
         "reserve": "reserve(rows, widest, vocab, device, logprobs=0): every buffer of rounds of up to `rows` rows at up "
@@ -481,26 +483,37 @@ class PromptBatch(StepBatch):
     and tokens_t are views of one device buffer, side by side. derive() then makes positions_t and valid_t from them on
     the device; a captured chunk derives them inside its graph, so a replay needs that one copy only. Every buffer is
     allocated once, for buckets up to tokens_max; a bucket's tensors are the same views at the same addresses on every
-    fill."""
+    fill.
+
+    history: the batch also carries the last `history` ids of the sequence before the chunk (fill's `before`; before_t,
+    BEFORE where the sequence has fewer), in the same buffer ahead of the tokens and crossing in the same copy, for a
+    model whose blocks read each token's ids with the ones before it (hashed n-gram rows): windows(count) gives them,
+    a view."""
 
     prompt = True
-    HEAD = 3   # count, last, frontier: the device buffer's first words, the tokens after them
+    HEAD = 3      # count, last, frontier: the device buffer's first words, the history and the tokens after them
+    BEFORE = -1   # a history entry before the sequence's first token
 
-    def __init__(self, tokens_max, device):
+    def __init__(self, tokens_max, device, history=0):
         import torch
-        if tokens_max < 1:
-            raise ValueError("a prompt batch holds one token or more")
+        if tokens_max < 1 or history < 0:
+            raise ValueError("a prompt batch holds one token or more, and a history of zero ids or more")
         self.torch = torch
         long = dict(dtype=torch.int64, device=device)
         super().__init__([None], [0, 0], range(0), device)
-        self.tokens_max, self.bucket = tokens_max, 0
+        self.tokens_max, self.bucket, self.history = tokens_max, 0, int(history)
         self.sequence, self.frontier, self.count = None, 0, 0
-        self._packed = torch.zeros(self.HEAD + tokens_max, **long)
+        self._first = self.HEAD + self.history   # the first token's word
+        self._packed = torch.zeros(self._first + tokens_max, **long)
         pinned = torch.device(device).type == "cuda"
-        self._staging = torch.zeros(self.HEAD + tokens_max, dtype=torch.int64, pin_memory=pinned)
+        self._staging = torch.zeros(self._first + tokens_max, dtype=torch.int64, pin_memory=pinned)
         self._host = self._staging.numpy()
         self._copied = torch.cuda.Event() if pinned else None   # the last copy out of the staging
         self.count_t, self.last_t, self.frontier_t = self._packed[0:1], self._packed[1:2], self._packed[2:3]
+        self.before_t = self._packed[self.HEAD:self._first]
+        if self.history:
+            self.before_t.fill_(self.BEFORE)
+            self._host[self.HEAD:self._first] = self.BEFORE
         self._positions, self._valid = torch.zeros(tokens_max, **long), torch.zeros(tokens_max, dtype=torch.bool,
                                                                                     device=device)
         self._rows, self._index = torch.zeros(tokens_max, **long), torch.arange(tokens_max, **long)
@@ -511,17 +524,18 @@ class PromptBatch(StepBatch):
         views = self._views.get(bucket)
         if views is None:
             views = self._views[bucket] = (
-                self._packed[self.HEAD:self.HEAD + bucket], self._positions[:bucket], self._valid[:bucket],
+                self._packed[self._first:self._first + bucket], self._positions[:bucket], self._valid[:bucket],
                 self._rows[:bucket], self.torch.tensor([0, bucket], dtype=self.torch.int32, device=self.device),
                 self._index[:bucket], [0, bucket])
         (self.tokens_t, self.positions_t, self.valid_t, self.rows_t, self.starts_t, self._columns,
          self.starts) = views
         self.bucket = bucket
 
-    def fill(self, bucket, sequence, frontier, tokens, derive=True):
+    def fill(self, bucket, sequence, frontier, tokens, derive=True, before=()):
         """The chunk `tokens` (host ints; empty: padding only, as a capture's warm-ups run) of `sequence` from position
         `frontier`, padded to `bucket` tokens: one copy from pinned staging (it waits for the previous copy out of it
-        to finish first), then derive() unless `derive` is false (a captured chunk derives inside its graph). Outside
+        to finish first), then derive() unless `derive` is false (a captured chunk derives inside its graph). before:
+        the sequence's ids ahead of the chunk (host ints, oldest first; the last `history` of them are kept). Outside
         the graph."""
         count = len(tokens)
         if not 1 <= bucket <= self.tokens_max or count > bucket or frontier < 0:
@@ -533,11 +547,15 @@ class PromptBatch(StepBatch):
         self.positions = range(frontier, frontier + bucket)
         if self._copied is not None:
             self._copied.synchronize()
-        host, head = self._host, self.HEAD
+        host, head, first = self._host, self.HEAD, self._first
         host[0], host[1], host[2] = count, max(count - 1, 0), frontier
-        host[head:head + count] = tokens
-        host[head + count:head + bucket] = 0
-        self._packed[:head + bucket].copy_(self._staging[:head + bucket], non_blocking=True)
+        if self.history:
+            kept = list(before[max(0, len(before) - self.history):])
+            host[head:first - len(kept)] = self.BEFORE
+            host[first - len(kept):first] = kept
+        host[first:first + count] = tokens
+        host[first + count:first + bucket] = 0
+        self._packed[:first + bucket].copy_(self._staging[:first + bucket], non_blocking=True)
         if self._copied is not None:
             self._copied.record()
         if derive:
@@ -548,6 +566,16 @@ class PromptBatch(StepBatch):
         """positions_t (frontier + i) and valid_t (i < count) from frontier_t and count_t, on the device; capture-safe."""
         self.torch.add(self._columns, self.frontier_t, out=self.positions_t)
         self.torch.lt(self._columns, self.count_t, out=self.valid_t)
+
+    def windows(self, count):
+        """[bucket][count] int64: each token's id with the count - 1 ids before it in its sequence (its own last,
+        BEFORE ahead of the sequence's first token), count at most history + 1. A view of the batch's buffer: no
+        device work, so a captured chunk reads it as any other tensor of the batch. The padding's windows hold the
+        padding's ids (0) after the chunk's last ones."""
+        if not 1 <= count <= self.history + 1:
+            raise ValueError(f"windows of 1 to {self.history + 1} ids (the batch's history is {self.history})")
+        first = self._first - (count - 1)
+        return self._packed[first:self._first + self.bucket].unfold(0, count, 1)
 
     def row(self, r):
         if r != 0:

@@ -5,7 +5,7 @@ down matrices row major as stored, their scales and per-row factors); a call nam
 table, so an expert can sit in the plugin's own store, a residency cache's slots or a staging ring.
 
 A call groups its routes by expert on the device (a one-block stable sort for up to 1,024 routes, a stable device
-sort beyond), runs every routed expert's gate/up rows, SwiGLU and down rows once for all of its routes on BF16 tensor
+sort beyond, on keys of the narrowest type that holds an expert's index: a radix sort makes a pass a byte), runs every routed expert's gate/up rows, SwiGLU and down rows once for all of its routes on BF16 tensor
 cores, and sums each token's routes in route order. No host synchronization: every grid is launched at its largest
 size and exits on the device's item count, so a call at a fixed token count is captured in a CUDA graph.
 

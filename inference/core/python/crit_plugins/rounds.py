@@ -1103,8 +1103,11 @@ class SpeculativeRounds:
         block[:, self.words_at] = self.n_matched[:rows]
         if self.counter_names:
             block[:, self.words_at + 1:] = self.counters[:rows, :len(self.counter_names)]
-        self.host[:rows].copy_(block, non_blocking=True)
+        # The copies to host memory last and together, after everything the round computes: in a captured round a
+        # copy to host memory stops the device until the host has served it (about 45 us on an RTX 5090 under WSL,
+        # and again before the next kernel), so one between the block and the next widths cost a second stop.
         self._narrow()
+        self.host[:rows].copy_(block, non_blocking=True)
         self.host_widths.copy_(self.next_widths, non_blocking=True)
         if self.host_counts is not None:
             self.host_counts.copy_(self.draft_counts, non_blocking=True)

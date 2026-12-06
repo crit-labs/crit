@@ -53,7 +53,7 @@ kept, never what a request emits."""
 import weakref
 
 from ..template.companion import entry_taps
-from ..template.draft_cache import (FeatureCache, cache_bytes, columns_at, matmul, positions_of, ring, rope_of,
+from ..template.draft_cache import (FeatureCache, beside, cache_bytes, columns_at, matmul, positions_of, ring, rope_of,
                                     rotate)
 
 # Each layer's tensors, the DFlash 2 layers' convolutions and the drafter's own, under the published names (a layout's
@@ -200,14 +200,17 @@ def arrange(per, top, stack, order):
 class Ops:
     """The operations the arithmetic runs on: mm(x, matrix) -> FP32 [n][out] (x's rows any count, `prompt` a prompt
     chunk's), rope(x, positions) x [n][heads][dim] turned at positions [n], attend(layer, q, k, v) -> [rows][block]
-    [heads x dim] (q, k, v [rows][block][heads or kv heads][dim], the block's own rows beside the cache's). The
-    elementwise steps between them, each the torch form below unless a fused one is given (FP32 results of the same
-    arithmetic): norm(x, weight, eps) (rms), norm_rope(x, weight, eps, positions) (rope of the normed heads),
-    norm_rope_pair(q, k, q_weight, k_weight, eps, positions) (a layer's queries and keys) and conv(h, dynamic, base,
-    group) (dynamic_conv)."""
+    [heads x dim] (q, k, v [rows][block][heads or kv heads][dim], the block's own rows beside the cache's; FP32, or
+    the BF16 values the product that reads them rounds them to). The elementwise steps between them, each the torch
+    form below unless a fused one is given (FP32 results of the same arithmetic): norm(x, weight, eps) (rms),
+    norm_rope(x, weight, eps, positions) (rope of the normed heads), norm_rope_pair(q, k, q_weight, k_weight, eps,
+    positions) (a layer's queries and keys) and conv(h, dynamic, base, group) (dynamic_conv). narrow(x): FP32 rows
+    as mm reads them (a head whose products round their rows to BF16: x in BF16, rounded once for the several
+    products that read it); x itself unless given."""
 
-    def __init__(self, mm, rope, attend=None, norm=None, norm_rope=None, norm_rope_pair=None, conv=None):
+    def __init__(self, mm, rope, attend=None, norm=None, norm_rope=None, norm_rope_pair=None, conv=None, narrow=None):
         self.mm, self.rope, self.attend = mm, rope, attend
+        self.narrow = narrow or (lambda x: x)
         self.norm = norm or rms
         self.norm_rope = norm_rope or (lambda x, weight, eps, positions: rope(rms(x, weight, eps), positions))
         self.norm_rope_pair = norm_rope_pair or (lambda q, k, q_weight, k_weight, eps, positions: (
@@ -223,7 +226,7 @@ def rms(x, weight, eps):
 def context(per, top, cfg, taps, positions, ops, prompt=False):
     """Per layer (k [n][kv][dim], v [n][kv][dim]) FP32 of the committed positions' tapped rows taps [n][taps x
     hidden] at positions [n]."""
-    c = ops.norm(ops.mm(taps, top["fc"], prompt), top["hidden_norm.weight"], cfg["eps"])
+    c = ops.narrow(ops.norm(ops.mm(taps, top["fc"], prompt), top["hidden_norm.weight"], cfg["eps"]))
     n, kv, d = taps.shape[0], cfg["kv_heads"], cfg["head_dim"]
     found = []
     for w in per:
@@ -338,15 +341,23 @@ def candidates(top, cfg, hidden, logits, ops):
     return unary, ids, projected
 
 
-def select(top, unary, ids, projected, previous, vocabulary):
+def successors(top, ids):
+    """The selector's successor rows of candidates ids [...][k]: [...][k][rank], as stored (what select() reads in
+    FP32: a block's draft rows' in one gather for all its depths)."""
+    return top["candidate_selector.successor_codebook"][ids]
+
+
+def select(top, unary, ids, projected, previous, vocabulary, succ=None):
     """The selector's scores of one row's candidates after `previous` [rows] (the token before it): FP32 logits
-    [rows][vocabulary], -inf but at the candidates."""
+    [rows][vocabulary], -inf but at the candidates. succ: the candidates' successor rows in FP32 (successors) where
+    the caller holds them."""
     import torch
     pred = top["candidate_selector.predecessor_codebook"][previous].float() * projected.float()   # [rows][rank]
-    succ = top["candidate_selector.successor_codebook"][ids].float()                             # [rows][k][rank]
+    if succ is None:
+        succ = successors(top, ids).float()                                                      # [rows][k][rank]
     scores = unary + (succ * pred[:, None, :]).sum(-1)
     out = torch.full((ids.shape[0], vocabulary), float("-inf"), dtype=torch.float32, device=ids.device)
-    return out.scatter(1, ids, scores)
+    return out.scatter_(1, ids, scores)
 
 
 class DFlashHead(FeatureCache):
@@ -402,6 +413,7 @@ class DFlashHead(FeatureCache):
             self.unary = torch.zeros(rows, self.block - 1, k, dtype=torch.float32, device=dev)
             self.ids = torch.zeros(rows, self.block - 1, k, dtype=torch.int64, device=dev)
             self.projected = torch.zeros(rows, self.block - 1, rank, dtype=torch.float32, device=dev)
+            self.successors = torch.zeros(rows, self.block - 1, k, rank, dtype=torch.float32, device=dev)
         if self.spine:   # the last write's rows before it, their rms and q, and each row's candidates
             b, hidden = cfg["bridge"], cfg["hidden"]
             self.raw = torch.zeros(rows, self.block - 1, hidden, dtype=torch.float32, device=dev)
@@ -418,6 +430,11 @@ class DFlashHead(FeatureCache):
         """x [n][in] times a held matrix: FP32 [n][out] (a prompt chunk's rows one prompt call, a round's in decode
         calls: draft_cache.matmul)."""
         return matmul(self.m, x, matrix, prompt)
+
+    def _narrow(self, x):
+        """x in the BF16 the products multiply (draft_cache.matmul rounds its rows to it: once here for rows that
+        several products read)."""
+        return x.to(self.torch.bfloat16)
 
     def _rope(self, x, positions):
         return rotate(x, positions, self.freqs, self.rope_scale)
@@ -443,27 +460,33 @@ class DFlashHead(FeatureCache):
         return self.ops.dynamic_conv(h, dynamic, base, group)
 
     def _ops(self, attend=None):
-        return Ops(self._mm, self._rope, attend, self._norm, self._norm_rope, self._norm_rope_pair, self._conv)
+        return Ops(self._mm, self._rope, attend, self._norm, self._norm_rope, self._norm_rope_pair, self._conv,
+                   self._narrow)
 
     def _attend(self, i, q, k, v, frontier, memo):
         """Layer i's block queries q [rows][block][heads][dim] over the slot's cache positions and the block's own rows
         k, v (written into the cache at the block's positions first): each query the positions its window and the
-        block's causality leave it. memo: one block pass's dict, which keeps what the layers share (the block's
-        columns per ring, the mask per ring, window and causality), so a pass builds each once."""
+        block's causality leave it; the attended rows in BF16, as the next product reads them. memo: one block
+        pass's dict, which keeps what the layers share (the block's last position, its columns and the slots beside
+        them per ring, the positions a query does not read per ring, window and causality), so a pass builds each
+        once."""
         torch, cfg, bf16 = self.torch, self.cfg, self.torch.bfloat16
         rows, b = q.shape[:2]
         r = self.rings[i]
+        if "last" not in memo:
+            memo["last"] = frontier + (b - 1)
         if ("block", r) not in memo:
             positions = frontier[:, None] + self.offsets
-            slots = self.slots[:rows, None].expand(rows, b).reshape(-1)
-            memo["block", r] = positions, slots, columns_at(torch, r, self.tokens, positions.reshape(-1))
+            at = columns_at(torch, r, self.tokens, positions.reshape(-1))
+            memo["block", r] = positions, beside(self.slots[:rows, None].expand(rows, b).reshape(-1), at), at
         positions, slots, at = memo["block", r]
         self.put(i, slots, None, k.reshape(-1, cfg["kv_heads"], cfg["head_dim"]).to(bf16),
                  v.reshape(-1, cfg["kv_heads"], cfg["head_dim"]).to(bf16), at)
         g = cfg["heads"] // cfg["kv_heads"]
-        grouped = q.view(rows, b, cfg["kv_heads"], g, cfg["head_dim"]).permute(0, 2, 3, 1, 4).reshape(
-            rows, cfg["kv_heads"], g * b, cfg["head_dim"]).to(bf16)
-        last = frontier + b - 1
+        # a kv head's queries side by side and in BF16, one copy for both
+        grouped = q.view(rows, b, cfg["kv_heads"], g, cfg["head_dim"]).permute(0, 2, 3, 1, 4).to(
+            bf16, memory_format=torch.contiguous_format).view(rows, cfg["kv_heads"], g * b, cfg["head_dim"])
+        last = memo["last"]
         seen, causal_ = window(cfg, i), causal(cfg, i)
         keys, values = self.k[i][:rows], self.v[i][:rows]
         if self.ops is not None and not seen and not causal_:   # every query the same span: row-ops' span attention
@@ -482,16 +505,16 @@ class DFlashHead(FeatureCache):
                 allowed = (held[:, None, :] >= 0) & (held[:, None, :] <= (query if causal_ else last[:, None, None]))
                 if seen:
                     allowed = allowed & (query - held[:, None, :] < seen)
-                memo["mask", r, seen, causal_] = allowed[:, None, None].expand(rows, 1, g, b, count).reshape(
+                memo["mask", r, seen, causal_] = (~allowed)[:, None, None].expand(rows, 1, g, b, count).reshape(
                     rows, 1, g * b, count)
             # Two products and a softmax, the scores and weights in FP32: on a GPU torch's
             # scaled_dot_product_attention is one kernel that took 300 us a layer for these few queries (measured in
             # a captured round on an RTX 5090, 1.5 ms of a 10 ms round), against 33 us for the three launches here.
             scores = torch.matmul(grouped, keys.transpose(-1, -2)).float() * (cfg["head_dim"] ** -0.5)
-            scores = scores.masked_fill(~memo["mask", r, seen, causal_], float("-inf"))
+            scores.masked_fill_(memo["mask", r, seen, causal_], float("-inf"))
             out = torch.matmul(torch.softmax(scores, dim=-1).to(bf16), values)
         return out.reshape(rows, cfg["kv_heads"], g, b, cfg["head_dim"]).permute(0, 3, 1, 2, 4).reshape(
-            rows, b, cfg["heads"] * cfg["head_dim"]).float()
+            rows, b, cfg["heads"] * cfg["head_dim"])
 
     # -- the draft head (draft:head-device) ------------------------------------------------------------------------------
     def cache_rows(self, taps, positions, prompt=False, tokens=None):
@@ -520,6 +543,7 @@ class DFlashHead(FeatureCache):
                 found = candidates(self.top, self.cfg, hidden, self.base[:rows], self._ops())
                 for into, value in zip((self.unary, self.ids, self.projected), found):
                     into[:rows] = value
+                self.successors[:rows] = successors(self.top, found[1])   # every depth's, widened by the copy
         if self.spine:
             row = refined(self.top, self.cfg, self.raw[:rows, depth], self.scale[:rows, depth],
                           self.query[:rows, depth], tokens[:rows], self._ops())
@@ -529,7 +553,7 @@ class DFlashHead(FeatureCache):
         if not self.second:
             return self.base[:rows, depth]
         return select(self.top, self.unary[:rows, depth], self.ids[:rows, depth], self.projected[:rows, depth],
-                      tokens[:rows], self.base.shape[-1])
+                      tokens[:rows], self.base.shape[-1], self.successors[:rows, depth])
 
     def commit_round(self, view):
         """Nothing beyond the next catch-up: it rewrites the positions the block pass wrote that were committed."""

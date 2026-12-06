@@ -58,7 +58,8 @@ what a request emits.
 ## On the device
 
 `DFlashHead` extends the models core's `FeatureCache`: each verify column's feature rows, written into the drafter's
-cache by the next round's catch-up, a prompt's rows as its chunks run. `logits(0)` runs the block pass. A layer
+cache by the next round's catch-up, a prompt's rows as its chunks run (inside a captured chunk's graph: the rows of
+its whole bucket, of which the cache keeps the prompt's). `logits(0)` runs the block pass. A layer
 whose queries all see the same span (full, non-causal) reads it with crit's kernel
 [row-ops](../../../../kernels/techniques/norms/row-ops/README.md) (`span_attention`) on CUDA. Every other layer, and
 every layer without the kernel, reads with each query's mask over the slot's columns through two BF16 products and
@@ -74,6 +75,13 @@ and keys together in `rms_norm_rope_pair` where the slot fuses pairs), and DFlas
 without the kernels: a norm's sum of squares adds in the kernel's order, so a row agrees with the torch form within
 FP32 rounding, not bit for bit. In torch a norm is 5 kernels, a head norm with its rotation 13 and a convolution 5 a
 tap, in every layer of every round.
+
+A step's small launches are made once where once serves. The attended rows return in the BF16 the next product
+multiplies, and rows that several products read (the context's normed rows) are rounded to it once (`Ops.narrow`).
+What a block's layers share is made once a pass: its last position, its cache columns with the slots beside them
+(an indexed write on CUDA copies an index whose strides are not the others', so the slots are held in the columns'
+shape: `draft_cache.beside`), and the positions a query does not read; the selector's successor rows of every depth
+come from one gather at depth 0.
 
 ## Validation
 

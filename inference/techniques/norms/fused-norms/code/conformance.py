@@ -574,8 +574,9 @@ def fused_forms(case, norms, device, shapes=SHAPES, counts=(1, 4, 9, 64)):
     """norms:fused: rms_norm_rope_pair, rope_pair, stream_add_norm and silu_gates give every output the bits the
     plugin's separate calls give (rms_norm_rope or rope of q and of k; stream_add, then rms_norm; torch's divide, then
     sigmoid_mul of the first values with themselves and of a tensor of the scale by the rest), and gated_add the bits
-    of torch's product and sum, at every row count (so a row has its
-    bits alone and beside others, as the separate calls do), on views of a fused projection's output, with a weight per
+    of torch's product and sum (with activation sigmoid, of torch's sigmoid before them), at every row count (so a
+    row has its bits alone and beside others, as the separate calls do), on views of a fused projection's output, with
+    a weight per
     head or stream or none, FP32 and 16-bit streams, into out= tensors and in place; each refuses what the separate
     calls refuse; on CUDA a captured graph replays them to the eager bits."""
     torch = _torch()
@@ -649,10 +650,19 @@ def fused_forms(case, norms, device, shapes=SHAPES, counts=(1, 4, 9, 64)):
     for width, dtype in ((2048, bf16), (520, torch.float16), (64, f32)):   # gated_add: torch's product, then its sum
         x, y = g.normal(n, width, scale=3.0), g.normal(n, width, scale=3.0, dtype=dtype)
         gate = g.normal(n, 1).sigmoid()
+        # A gate's logits as they are (activation sigmoid): torch's sigmoid on CUDA; on the CPU exp, add and divide,
+        # which do not move with the row count as torch's sigmoid does there
+        logits = g.normal(n, 1, scale=4.0, dtype=bf16)
+        on_gpu = str(device).startswith("cuda")
         for c in counts:
             _same(case, (norms.gated_add(x[:c], y[:c], gate[:c], out_dtype=dtype), norms.gated_add(x[:c], y[:c])),
                   ((x[:c] + gate[:c] * y[:c].float()).to(dtype), x[:c] + y[:c].float()),
                   f"gated_add of {width} values, {c} tokens")
+            wide = logits[:c].float()
+            opened = torch.sigmoid(wide) if on_gpu else 1.0 / (1.0 + torch.exp(-wide))
+            _same(case, [norms.gated_add(x[:c], y[:c], logits[:c], "sigmoid", dtype)],
+                  [(x[:c] + opened * y[:c].float()).to(dtype)],
+                  f"gated_add of a gate's logits, {width} values, {c} tokens")
     with case.assertRaises(ValueError):
         norms.gated_add(x, y[:, :8])
     g = Inputs(device, seed=7)
@@ -686,7 +696,8 @@ def _fused_captured(case, norms, device):
         return [*norms.rms_norm_rope_pair(q, k, wq, wk, 1e-6, positions, freqs, 1.0, 64),
                 *norms.rope_pair(q, k, positions, freqs, 64, "interleaved"), y, kept.clone(),
                 *norms.silu_gates(row[:, :272], 256, 4.0, 2.0),
-                norms.gated_add(sw[:, :512], row[:4, :512], weights[:4, :1], out_dtype=torch.bfloat16)]
+                norms.gated_add(sw[:, :512], row[:4, :512], weights[:4, :1], out_dtype=torch.bfloat16),
+                norms.gated_add(sw[:, :512], row[:4, :512], row[:4, 512:513], "sigmoid", torch.bfloat16)]
 
     start = streams.clone()
     stream = torch.cuda.Stream()

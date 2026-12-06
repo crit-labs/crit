@@ -163,7 +163,10 @@ def _plan(ids, slots, ws):
     if slots is not None:
         valid &= slots[flat.clamp(0, experts - 1)] >= 0
     keys = torch.where(valid, flat.long(), experts)
-    order = torch.argsort(keys, stable=True)
+    # The stable order by expert: a radix sort makes a pass a byte of its keys' type, so the keys go in the
+    # narrowest type that holds an expert's index (two passes for up to 32,766 experts instead of int64's eight).
+    narrow = torch.uint8 if experts < 256 else torch.int16 if experts < 32767 else torch.int32
+    order = torch.argsort(keys.to(narrow), stable=True)
     counts = torch.zeros(experts + 1, dtype=torch.int32, device=flat.device).scatter_add_(0, keys, ws.ones)
     starts = torch.cumsum(counts, 0, dtype=torch.int32) - counts
     item_end = torch.cumsum((counts[:experts] + ws.width - 1) // ws.width, 0, dtype=torch.int32)
