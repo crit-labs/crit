@@ -34,6 +34,10 @@ def _replay(s, call):
     return out
 
 
+def _cdiv(a, b):
+    return -(-a // b)
+
+
 def _hidden(model):
     return int(model.get("hidden_size") or 0)
 
@@ -286,6 +290,46 @@ class GatedJoin(_Bench):
 
     def bytes(self, shape, rows):
         return rows * int(shape["H"]) * 20
+
+
+class DynamicConv(_Bench):
+    """dynamic_conv of FP32 rows of the hidden width: blocks of POSITIONS positions, TAPS taps, groups of GROUP
+    values (a row of the bench is one position of a block; the convolution is causal, so a block's first positions
+    are the same rows alone)."""
+    structure = "dynamic-conv"
+    POSITIONS, TAPS, GROUP = 16, 2, 16
+
+    def shapes(self, model):
+        h = _hidden(model)
+        return [{"H": h}] if h and h % self.GROUP == 0 else []
+
+    def valid(self, knobs):
+        return knobs["BLOCK"] >= 32 * knobs["WARPS"]
+
+    def inputs(self, shape, rows, device):
+        h, b, taps = int(shape["H"]), self.POSITIONS, self.TAPS
+        most = _cdiv(MOST, b)
+        x, dynamic, base = self._cached(("conv", h), lambda: (
+            _normal((most, b, h), h, device), _normal((most, b, taps, h // self.GROUP), h + 1, device),
+            _normal((taps, h), h + 2, device)))
+        blocks, held = max(1, rows // b), min(rows, b)   # fewer rows than a block: the block's first positions
+        return {"h": x[:blocks, :held], "dynamic": dynamic[:blocks, :held], "base": base, "rows": rows,
+                "key": ("conv", h)}
+
+    def run(self, module, s):
+        found = _replay(s, lambda: module.dynamic_conv(s["h"], s["dynamic"], s["base"], self.GROUP))
+        return found.view(-1, found.shape[-1])[:s["rows"]]
+
+    def _reference(self, s):
+        x, dynamic, base = self._data[s["key"]]
+        found = contracts.reference("dynamic-conv")(x, dynamic, base, self.GROUP).float()
+        return (found.view(-1, found.shape[-1]),)
+
+    def check(self, got, want, s):
+        return contracts.check("dynamic-conv", got, want[0])
+
+    def bytes(self, shape, rows):
+        return rows * int(shape["H"]) * (4 * (1 + self.TAPS) + 4)
 
 
 class LowRankGates(_Bench):

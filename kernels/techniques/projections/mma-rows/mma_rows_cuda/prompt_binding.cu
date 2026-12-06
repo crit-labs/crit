@@ -26,7 +26,8 @@ void mm_prompt(const torch::Tensor& x, const torch::Tensor& w, const std::option
                const std::optional<torch::Tensor>& row_scale, int64_t weights, int64_t acts, double input_scale,
                bool blocked, int64_t splits, const std::optional<torch::Tensor>& scratch, torch::Tensor& out,
                const std::optional<torch::Tensor>& zeros, int64_t group, int64_t glu,
-               const std::optional<torch::Tensor>& partial, const std::optional<torch::Tensor>& counters) {
+               const std::optional<torch::Tensor>& partial, const std::optional<torch::Tensor>& counters,
+               const std::optional<torch::Tensor>& act_scale) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == torch::kBFloat16 && x.size(0) >= 1,
               "mm_prompt: x is a 2-D BF16 CUDA tensor [rows][K], one row or more");
   TORCH_CHECK(x.size(0) <= std::numeric_limits<int>::max(), "mm_prompt: at most 2^31 - 1 rows");
@@ -65,7 +66,16 @@ void mm_prompt(const torch::Tensor& x, const torch::Tensor& w, const std::option
   p.weights = static_cast<int>(weights);
   p.acts = static_cast<int>(acts);
   p.splits = static_cast<int>(splits);
-  if (acts != mr::kActBf16) {
+  if (act_scale.has_value()) {
+    const torch::Tensor& a = *act_scale;
+    TORCH_CHECK(acts == mr::kActFp8Rows, "mm_prompt: act_scale comes with activations 1 (FP8 rows the caller quantized)");
+    TORCH_CHECK(a.is_cuda() && a.device() == x.device() && a.is_contiguous() && a.scalar_type() == torch::kFloat32 &&
+                    a.numel() == m,
+                "mm_prompt: act_scale is FP32 [rows] on x's device");
+    p.act_scale = a.data_ptr<float>();
+    p.quantized = true;
+  }
+  if (acts != mr::kActBf16 && !p.quantized) {
     TORCH_CHECK(scratch.has_value(), "mm_prompt: quantized activations take a scratch buffer");
     const torch::Tensor& s = *scratch;
     same_device(x, s);

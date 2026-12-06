@@ -91,8 +91,9 @@ class StatePool:
     the torch formula. elastic: the states in a paged range of the device's memory (crit_plugins.memory, listed
     there as owner/states): a sequence's state of every layer is backed when the sequence opens, the device's
     givers (an expert cache) making room first, and goes back once the sequences past it closed (one sequence's
-    room kept), so a pool sized for every sequence an engine may serve at once takes device memory for those that
-    are open; sequence 0, which a padding prompt chunk reads and writes back, and a spare sequence stay backed.
+    room kept, with none open the room past sequence 0), so a pool sized for every sequence an engine may serve at
+    once takes device memory for those that are open; sequence 0, which a padding prompt chunk reads and writes
+    back, and the spare sequence stay backed.
     Where the driver has no virtual memory API the pool is one allocation as before."""
 
     def __init__(self, layers, heads, keys, values, device, sequences=None, widest=0, conv=None, key_heads=None,
@@ -264,8 +265,11 @@ class StatePool:
             kept.pop(sequence, None)
         if self.elastic is not None:   # what lies past the highest open sequence goes back, one sequence's room kept
             # A free unit that holds another sequence's prompt row's final states till its accept (final_units)
-            # stays backed: its accept copies them from there.
-            self.elastic.trim(max([*self.index.values(), *self.final_units.values()], default=-1) + 2)
+            # stays backed: its accept copies them from there. With no sequence open the room kept is the one past
+            # sequence 0 (default 0), which stays backed for the padding chunk: the next sequence opens in sequence 0
+            # and its prompt row keeps its final states in that room, so requests that come one after another map
+            # and unmap nothing.
+            self.elastic.trim(max([*self.index.values(), *self.final_units.values()], default=0) + 2)
 
     def fork(self, sequence, new):
         """A new sequence with the sequence's committed state and window (a flush first)."""

@@ -2,6 +2,8 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `streams`
 and composes the residual streams a layout names (README.md)."""
+from crit_plugins.quantized import carry
+
 from ..template.residual import _vector
 
 
@@ -76,38 +78,55 @@ class Streams:
         found = [ctx.mm(x, matrix) for matrix in matrices]
         return found[0] if len(found) == 1 else self.m.torch.cat(found, dim=-1)
 
-    def mix(self, normed, mix, ctx):
+    def mix(self, normed, mix, ctx, reads=()):
         """(h, weights) of the normed streams [tokens][streams][hidden]: the block's input rows, and the weights its
-        output is added to each stream with ([tokens][streams] FP32; None for the last mix)."""
-        m, norms, torch = self.m, self.m.norms, self.m.torch
-        tokens = normed.shape[0]
-        low = self._each(normed.reshape(tokens, self.width), mix.down, ctx)
-        down = low[:, :mix.rank].float() / self.count
-        gate = ctx.mm(norms.sigmoid_mul(down, down, out_dtype=normed.dtype), mix.up)   # silu(v) = v * sigmoid(v)
-        h = norms.stream_sum(normed, gate=gate.view(tokens, self.count, m.hidden), activation="sigmoid",
-                             scale=1.0 / self.count, out_dtype=normed.dtype)
-        if not mix.inject:
-            return h, None
-        raw = low[:, mix.rank:].float() / self.count
-        return h, norms.sigmoid_mul(torch.full_like(raw, 2.0), raw, out_dtype=torch.float32)
-
-    def _norm(self, streams, weight, pending=None):
-        """The streams' norms, after a block's output joined them (pending: its rows and weights): one call where the
-        norms plugin fuses the two."""
+        output is added to each stream with ([tokens][streams] FP32; None for the last mix). reads: the matrices
+        that multiply h (the block's), whose activations' form h is asked to carry, as each product's input here."""
         m, norms = self.m, self.m.norms
+        tokens = normed.shape[0]
+        low = self._each(carry(normed, normed.reshape(tokens, self.width)), mix.down, ctx)   # a token's streams: a row
+        act, weights = self._gates(low, mix, normed.dtype, ctx.quantize(mix.up))
+        gate = ctx.mm(act, mix.up)
+        h = norms.stream_sum(normed, gate=gate.view(tokens, self.count, m.hidden), activation="sigmoid",
+                             scale=1.0 / self.count, out_dtype=normed.dtype, **ctx.quantize(*reads))
+        return h, weights
+
+    def _gates(self, low, mix, dtype, quantize):
+        """The up product's activation silu(low / S) and the injection weights 2 * sigmoid(low / S) (None for the
+        last mix) of the down product's rows: one call where the norms plugin has the fused form (silu_gates, one
+        launch), else torch's divide and the plugin's products, which give the same bits in five launches."""
+        norms, torch = self.m.norms, self.m.torch
+        fused = getattr(norms, "silu_gates", None)
+        if fused is not None:
+            act, weights = fused(low, mix.rank, self.count, 2.0, out_dtype=dtype, **quantize)
+            return act, weights if mix.inject else None
+        down = low[:, :mix.rank].float() / self.count
+        act = norms.sigmoid_mul(down, down, out_dtype=dtype, **quantize)   # silu(v) = v * sigmoid(v)
+        if not mix.inject:
+            return act, None
+        raw = low[:, mix.rank:].float() / self.count
+        return act, norms.sigmoid_mul(torch.full_like(raw, 2.0), raw, out_dtype=torch.float32)
+
+    def _norm(self, streams, mix, ctx, pending=None):
+        """The streams' norms for a mix, after a block's output joined them (pending: its rows and weights): one
+        call where the norms plugin fuses the two; a token's normed streams also as the mix's down matrices multiply
+        them, where the plugins hand rows over quantized."""
+        m, norms, weight = self.m, self.m.norms, mix.norm
+        quantize = ctx.quantize(*mix.down)
         if pending is None:
-            return norms.rms_norm(streams, weight, m.eps, offset=m.norm_offset)
+            return norms.rms_norm(streams, weight, m.eps, offset=m.norm_offset, **quantize)
         if m.fused_norms:
-            return norms.stream_add_norm(streams, pending[0], pending[1], weight, m.eps, offset=m.norm_offset)[0]
+            return norms.stream_add_norm(streams, pending[0], pending[1], weight, m.eps, offset=m.norm_offset,
+                                         **quantize)[0]
         norms.stream_add(streams, pending[0], pending[1])
-        return norms.rms_norm(streams, weight, m.eps, offset=m.norm_offset)
+        return norms.rms_norm(streams, weight, m.eps, offset=m.norm_offset, **quantize)
 
     def _layer(self, streams, mixes, layer, ctx, pending=None):
         """One layer over the streams: (the FFN's output rows, its weights), still to be added."""
         a, f = mixes
-        h, weights = self.mix(self._norm(streams, a.norm, pending), a, ctx)
+        h, weights = self.mix(self._norm(streams, a, ctx, pending), a, ctx, getattr(layer.mixer, "reads", ()))
         pending = (layer.mixer.forward(h, ctx), weights)
-        h, weights = self.mix(self._norm(streams, f.norm, pending), f, ctx)
+        h, weights = self.mix(self._norm(streams, f, ctx, pending), f, ctx, getattr(layer.ffn, "reads", ()))
         return layer.ffn.forward(h, ctx), weights
 
     def carry(self, itemsize):
@@ -136,7 +155,7 @@ class Streams:
     def end(self, layers, state, ctx):
         """(h, feature): the last mix's rows, which the head reads, and the streams before it, [tokens][S * hidden]."""
         streams, pending = state[0], (None if state[1] is None else (state[1], state[2]))
-        h, _ = self.mix(self._norm(streams, self.final.norm, pending), self.final, ctx)
+        h, _ = self.mix(self._norm(streams, self.final, ctx, pending), self.final, ctx)
         return h, streams.reshape(streams.shape[0], self.width)
 
     def forward(self, layers, x, ctx):
@@ -175,11 +194,11 @@ class Streams:
 
     def draft_keys(self, d, streams, ctx):
         a = d["mixes"][0]
-        return self.mix(self._norm(streams, a.norm), a, ctx)[0]
+        return self.mix(self._norm(streams, a, ctx), a, ctx)[0]
 
     def draft_forward(self, d, layer, streams, ctx):
         pending = self._layer(streams, d["mixes"], layer, ctx)
-        out, _ = self.mix(self._norm(streams, d["final"].norm, pending), d["final"], ctx)
+        out, _ = self.mix(self._norm(streams, d["final"], ctx, pending), d["final"], ctx)
         return out, streams.reshape(streams.shape[0], self.width)
 
 

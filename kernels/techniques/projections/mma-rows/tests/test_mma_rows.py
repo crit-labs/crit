@@ -141,6 +141,26 @@ def test_a_row_keeps_its_bits_alone_and_among_up_to_64_and_whatever_the_groups_a
             assert torch.equal(part, alone[:rows]), (weights, acts, rows, groups, warps, splits)
 
 
+@pytest.mark.parametrize("shape", [(272, 8192, 16), (257, 2048, 8), (1000, 1024, 3), (64, 512, 2)])
+@pytest.mark.parametrize("rows", [1, 3, 8, 16, 33, 64])
+def test_the_splits_sums_are_added_in_split_order(shape, rows):
+    """BF16 weights and FP32 outputs take no scale: an output is its splits' partial sums ([split][row][N], each one
+    CTA's chain) added from the first on, whatever the tile and the row count."""
+    n, k, splits = shape
+    stored, _ = matrix("bf16", n, k)
+    x = activations(rows, k, seed=rows)
+    bufs = buffers(rows, n, k, splits)
+    out = call(x, stored, "bf16", splits=splits, bufs=bufs)
+    parts = bufs[1][:splits * rows * n].view(splits, rows, n)
+    want = parts[0].clone()
+    for s in range(1, splits):
+        want += parts[s]
+    assert torch.equal(out.view(torch.int32), want.view(torch.int32))
+    assert not parts[1:].eq(0).all() and not bufs[2].any()
+    whole = call(x, stored, "bf16")
+    assert torch.allclose(out, whole, rtol=1e-3, atol=1e-3) and not torch.equal(out, whole)
+
+
 def test_16_bit_outputs_round_the_fp32_result_once():
     stored, _ = matrix("nvfp4", 300, 1024)
     x = activations(5, 1024)
@@ -183,6 +203,37 @@ def test_quantized_activations_multiply_as_the_quantizers_values():
     stored, _ = matrix("nvfp4", n, k, blocked=True)
     want = call(nvfp4_values(x, INPUT_SCALE), stored, "nvfp4", blocked=True) * (1.0 / INPUT_SCALE)
     assert torch.equal(call(x, stored, "nvfp4", "nvfp4", blocked=True), want)
+
+
+def quantized_values(x):
+    """The rows as mm_rows' FP8 pre-pass writes them: each E4M3 value in BF16, and the rows' scales."""
+    q, scale = torch.empty(x.shape, dtype=torch.uint8, device=dev), torch.empty(x.shape[0], device=dev)
+    mr.quantize_fp8_rows(x, q, scale)
+    return q.view(torch.float8_e4m3fn).to(torch.bfloat16), scale
+
+
+@pytest.mark.parametrize("n, k, splits", [(500, 2048, 1), (272, 8192, 16), (1024, 256, 1), (96, 2048, 4)])
+def test_rows_the_caller_quantized_keep_the_pre_passs_bits_without_a_scratch(n, k, splits):
+    assert "fp8_rows" in mr.QUANTIZED
+    stored, _ = matrix("fp8", n, k)
+    w, scales, row_scale = stored
+    for m in (1, 5, 8, 16, 40):
+        x = activations(m, k, seed=m) * 3
+        x[0, :7] = 0.0
+        if m > 1:
+            x[1] = 0.0   # a zero row: the scale's floor
+        want = call(x, stored, "fp8", "fp8_rows", splits=splits)
+        values, scale = quantized_values(x)
+        _, partial, counters = buffers(m, n, k, splits)
+        for dtype in (torch.float32, torch.bfloat16):
+            out = torch.empty(m, n, dtype=dtype, device=dev)
+            mr.mm_rows(values, w, out, "fp8", scales, row_scale, "fp8_rows", splits=splits, partial=partial,
+                       counters=counters, act_scale=scale)
+            assert torch.equal(out, want.to(dtype)), (m, dtype)
+    with pytest.raises(RuntimeError, match="act_scale"):   # only FP8 rows come quantized
+        mr.mm_rows(values, w, out, "fp8", scales, row_scale, "bf16", act_scale=scale)
+    with pytest.raises(RuntimeError, match="act_scale"):
+        mr.mm_rows(values, w, out, "fp8", scales, row_scale, "fp8_rows", act_scale=scale[:1])
 
 
 @pytest.mark.parametrize("fmt", FORMATS)

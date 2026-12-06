@@ -44,14 +44,17 @@ the drafter's settings read from its config's dflash_config, else from its top l
              reference's serial chain over its refinement table.
 
 context(), block() and the selector are that arithmetic over the operations they are handed (Ops): the device head's
-(the projections slot's held matrices, its cache attention) and the host reference's in the technique's tests (plain
-FP32 products over the official model's own cache), so both run the same code. The drafter only proposes: the target
-verifies every draft, so its precision (its matrices through the projections slot's draft encoding, mtp_encode)
-changes which drafts are kept, never what a request emits."""
+(the projections slot's held matrices, its cache attention, the norms slot's RMS norms with the rotary positions in
+the same launch, crit's kernel row-ops for the convolutions) and the host reference's in the technique's tests (plain
+FP32 products over the official model's own cache, the torch forms below), so both run the same code. The drafter
+only proposes: the target verifies every draft, so its precision (its matrices through the projections slot's draft
+encoding, mtp_encode; its norms and convolutions in FP32 in the order their kernels add in) changes which drafts are
+kept, never what a request emits."""
 import weakref
 
 from ..template.companion import entry_taps
-from ..template.draft_cache import FeatureCache, cache_bytes, matmul, positions_of, ring, rope_of, rotate
+from ..template.draft_cache import (FeatureCache, cache_bytes, columns_at, matmul, positions_of, ring, rope_of,
+                                    rotate)
 
 # Each layer's tensors, the DFlash 2 layers' convolutions and the drafter's own, under the published names (a layout's
 # `companions` names map another spelling onto them).
@@ -197,10 +200,19 @@ def arrange(per, top, stack, order):
 class Ops:
     """The operations the arithmetic runs on: mm(x, matrix) -> FP32 [n][out] (x's rows any count, `prompt` a prompt
     chunk's), rope(x, positions) x [n][heads][dim] turned at positions [n], attend(layer, q, k, v) -> [rows][block]
-    [heads x dim] (q, k, v [rows][block][heads or kv heads][dim], the block's own rows beside the cache's)."""
+    [heads x dim] (q, k, v [rows][block][heads or kv heads][dim], the block's own rows beside the cache's). The
+    elementwise steps between them, each the torch form below unless a fused one is given (FP32 results of the same
+    arithmetic): norm(x, weight, eps) (rms), norm_rope(x, weight, eps, positions) (rope of the normed heads),
+    norm_rope_pair(q, k, q_weight, k_weight, eps, positions) (a layer's queries and keys) and conv(h, dynamic, base,
+    group) (dynamic_conv)."""
 
-    def __init__(self, mm, rope, attend=None):
+    def __init__(self, mm, rope, attend=None, norm=None, norm_rope=None, norm_rope_pair=None, conv=None):
         self.mm, self.rope, self.attend = mm, rope, attend
+        self.norm = norm or rms
+        self.norm_rope = norm_rope or (lambda x, weight, eps, positions: rope(rms(x, weight, eps), positions))
+        self.norm_rope_pair = norm_rope_pair or (lambda q, k, q_weight, k_weight, eps, positions: (
+            self.norm_rope(q, q_weight, eps, positions), self.norm_rope(k, k_weight, eps, positions)))
+        self.conv = conv or dynamic_conv
 
 
 def rms(x, weight, eps):
@@ -211,18 +223,19 @@ def rms(x, weight, eps):
 def context(per, top, cfg, taps, positions, ops, prompt=False):
     """Per layer (k [n][kv][dim], v [n][kv][dim]) FP32 of the committed positions' tapped rows taps [n][taps x
     hidden] at positions [n]."""
-    c = rms(ops.mm(taps, top["fc"], prompt), top["hidden_norm.weight"], cfg["eps"])
+    c = ops.norm(ops.mm(taps, top["fc"], prompt), top["hidden_norm.weight"], cfg["eps"])
     n, kv, d = taps.shape[0], cfg["kv_heads"], cfg["head_dim"]
     found = []
     for w in per:
         k, v = ops.mm(c, w["kv"], prompt).view(n, 2, kv, d).unbind(1)
-        found.append((ops.rope(rms(k, w["self_attn.k_norm.weight"], cfg["eps"]), positions), v))
+        found.append((ops.norm_rope(k, w["self_attn.k_norm.weight"], cfg["eps"], positions), v))
     return found
 
 
-def conv(torch, h, dynamic, base, group):
+def dynamic_conv(h, dynamic, base, group):
     """The grouped dynamic causal convolution over the block's rows h [rows][block][hidden]: dynamic [rows][block]
     [taps][groups], base [taps][hidden]."""
+    import torch
     rows, block, hidden = h.shape
     groups = hidden // group
     blocks = h.view(rows, block, groups, group)
@@ -250,27 +263,27 @@ def block(per, top, cfg, x, positions, ops, anchors=None, stash=None):
             return h, None
         dynamic = mm(h, w[f"{part}.kernel_projection.weight"]).view(rows, b, 2, cfg["conv"], -1)
         base = w[f"{part}.base_kernel"]
-        return conv(torch, h, dynamic[:, :, 0], base[0], cfg["group"]), (dynamic[:, :, 1], base[1])
+        return ops.conv(h, dynamic[:, :, 0], base[0], cfg["group"]), (dynamic[:, :, 1], base[1])
 
     def finish(y, held):
-        return y if held is None else conv(torch, y, held[0], held[1], cfg["group"])
+        return y if held is None else ops.conv(y, held[0], held[1], cfg["group"])
 
     for i, w in enumerate(per):
-        h, held = prepare(rms(x, w["input_layernorm.weight"], eps), w, "attention_conv")
+        h, held = prepare(ops.norm(x, w["input_layernorm.weight"], eps), w, "attention_conv")
         qkv = mm(h, w["qkv"])
         q, k, v = qkv.split([heads * d, kv * d, kv * d], dim=-1)
-        q = ops.rope(rms(q.reshape(-1, heads, d), w["self_attn.q_norm.weight"], eps), flat).view(rows, b, heads, d)
-        k = ops.rope(rms(k.reshape(-1, kv, d), w["self_attn.k_norm.weight"], eps), flat).view(rows, b, kv, d)
-        a = ops.attend(i, q, k, v.reshape(rows, b, kv, d))
+        q, k = ops.norm_rope_pair(q.reshape(-1, heads, d), k.reshape(-1, kv, d), w["self_attn.q_norm.weight"],
+                                  w["self_attn.k_norm.weight"], eps, flat)
+        a = ops.attend(i, q.view(rows, b, heads, d), k.view(rows, b, kv, d), v.reshape(rows, b, kv, d))
         x = x + finish(mm(a, w["o"]), held)
-        h, held = prepare(rms(x, w["post_attention_layernorm.weight"], eps), w, "mlp_conv")
+        h, held = prepare(ops.norm(x, w["post_attention_layernorm.weight"], eps), w, "mlp_conv")
         gate, up = mm(h, w["gate_up"]).chunk(2, dim=-1)
         x = x + finish(mm(torch.nn.functional.silu(gate) * up, w["down"]), held)
         if cfg["bridge"] is not None and i in cfg["bridge"]["active"]:
             x, kept = bridge_write(top, cfg, x, i, anchors, ops)
             if stash is not None:
                 stash["last"] = kept
-    return rms(x, top["norm.weight"], eps)
+    return ops.norm(x, top["norm.weight"], eps)
 
 
 def bridge_write(top, cfg, x, layer, anchors, ops):
@@ -305,7 +318,7 @@ def refined(top, cfg, raw, scale, q, sender, ops):
     gp = ops.mm(e, top["bridge.packed"])[:, rank:]                                   # [predecessor_gate | prev](e)
     message = torch.sigmoid(q + gp[:, :rank] + top["bridge.gate.bias"].float()) * gp[:, rank:]
     row = raw + scale[:, None] * ops.mm(message, top["bridge.writes"][-1])
-    return rms(row, top["norm.weight"], cfg["eps"])
+    return ops.norm(row, top["norm.weight"], cfg["eps"])
 
 
 def capped(cfg, logits):
@@ -395,7 +408,10 @@ class DFlashHead(FeatureCache):
             self.scale = torch.zeros(rows, self.block - 1, dtype=torch.float32, device=dev)
             self.query = torch.zeros(rows, self.block - 1, b["rank"], dtype=torch.float32, device=dev)
             self.ids = torch.zeros(rows, self.block - 1, b["head_topk"], dtype=torch.int64, device=dev)
-        self.ops = model.kernel("row-ops")   # crit's span attention on CUDA (full non-causal layers), None for torch's
+        # crit's kernel row-ops on CUDA (the span attention of full non-causal layers, the convolutions), None for
+        # the torch forms
+        self.ops = model.kernel("row-ops")
+        self.fused_conv = callable(getattr(self.ops, "dynamic_conv", None))
 
     # -- the operations ------------------------------------------------------------------------------------------------
     def _mm(self, x, matrix, prompt=False):
@@ -406,16 +422,44 @@ class DFlashHead(FeatureCache):
     def _rope(self, x, positions):
         return rotate(x, positions, self.freqs, self.rope_scale)
 
-    def _attend(self, i, q, k, v, frontier):
+    # The elementwise steps through the norms slot (on its kernel one launch each, a layer's queries and keys one
+    # for both where the slot fuses pairs) and row-ops' convolution, in FP32.
+    def _norm(self, x, weight, eps):
+        return self.m.norms.rms_norm(x, weight, eps, out_dtype=self.torch.float32)
+
+    def _norm_rope(self, x, weight, eps, positions):
+        return self.m.norms.rms_norm_rope(x, weight, eps, positions, self.freqs, scale=self.rope_scale,
+                                          out_dtype=self.torch.float32)
+
+    def _norm_rope_pair(self, q, k, q_weight, k_weight, eps, positions):
+        if not self.m.fused_norms:
+            return self._norm_rope(q, q_weight, eps, positions), self._norm_rope(k, k_weight, eps, positions)
+        return self.m.norms.rms_norm_rope_pair(q, k, q_weight, k_weight, eps, positions, self.freqs,
+                                               scale=self.rope_scale, out_dtype=self.torch.float32)
+
+    def _conv(self, h, dynamic, base, group):
+        if not self.fused_conv:
+            return dynamic_conv(h, dynamic, base, group)
+        return self.ops.dynamic_conv(h, dynamic, base, group)
+
+    def _ops(self, attend=None):
+        return Ops(self._mm, self._rope, attend, self._norm, self._norm_rope, self._norm_rope_pair, self._conv)
+
+    def _attend(self, i, q, k, v, frontier, memo):
         """Layer i's block queries q [rows][block][heads][dim] over the slot's cache positions and the block's own rows
         k, v (written into the cache at the block's positions first): each query the positions its window and the
-        block's causality leave it."""
+        block's causality leave it. memo: one block pass's dict, which keeps what the layers share (the block's
+        columns per ring, the mask per ring, window and causality), so a pass builds each once."""
         torch, cfg, bf16 = self.torch, self.cfg, self.torch.bfloat16
         rows, b = q.shape[:2]
-        positions = frontier[:, None] + self.offsets
-        slots = self.slots[:rows, None].expand(rows, b).reshape(-1)
-        self.put(i, slots, positions.reshape(-1), k.reshape(-1, cfg["kv_heads"], cfg["head_dim"]).to(bf16),
-                 v.reshape(-1, cfg["kv_heads"], cfg["head_dim"]).to(bf16))
+        r = self.rings[i]
+        if ("block", r) not in memo:
+            positions = frontier[:, None] + self.offsets
+            slots = self.slots[:rows, None].expand(rows, b).reshape(-1)
+            memo["block", r] = positions, slots, columns_at(torch, r, self.tokens, positions.reshape(-1))
+        positions, slots, at = memo["block", r]
+        self.put(i, slots, None, k.reshape(-1, cfg["kv_heads"], cfg["head_dim"]).to(bf16),
+                 v.reshape(-1, cfg["kv_heads"], cfg["head_dim"]).to(bf16), at)
         g = cfg["heads"] // cfg["kv_heads"]
         grouped = q.view(rows, b, cfg["kv_heads"], g, cfg["head_dim"]).permute(0, 2, 3, 1, 4).reshape(
             rows, cfg["kv_heads"], g * b, cfg["head_dim"]).to(bf16)
@@ -428,24 +472,31 @@ class DFlashHead(FeatureCache):
             padded[:, :, :g * b] = grouped
             out = self.ops.span_attention(padded, keys, values, torch.zeros_like(last), last)[:, :, :g * b]
         else:
-            r, count = self.rings[i], keys.shape[2]
-            first = (frontier - seen + 1).clamp(min=0) if seen else torch.zeros_like(frontier)
-            at = positions_of(torch, r, first, last, count) if r else \
-                torch.arange(count, device=q.device)[None, :].expand(rows, count)
-            query = positions[:, :, None]                                           # [rows][block][1]
-            allowed = (at[:, None, :] >= 0) & (at[:, None, :] <= (query if causal_ else last[:, None, None]))
-            if seen:
-                allowed = allowed & (query - at[:, None, :] < seen)
-            mask = allowed[:, None, None].expand(rows, 1, g, b, count).reshape(rows, 1, g * b, count)
-            out = torch.nn.functional.scaled_dot_product_attention(grouped, keys, values, attn_mask=mask)
+            if r:   # a ring's 2r columns: the one past them holds nothing a query reads
+                keys, values = keys[:, :, :2 * r], values[:, :, :2 * r]
+            count = keys.shape[2]
+            if ("mask", r, seen, causal_) not in memo:
+                first = (frontier - seen + 1).clamp(min=0) if seen else torch.zeros_like(frontier)
+                held = positions_of(torch, r, first, last, count) if r else                     torch.arange(count, device=q.device)[None, :].expand(rows, count)
+                query = positions[:, :, None]                                       # [rows][block][1]
+                allowed = (held[:, None, :] >= 0) & (held[:, None, :] <= (query if causal_ else last[:, None, None]))
+                if seen:
+                    allowed = allowed & (query - held[:, None, :] < seen)
+                memo["mask", r, seen, causal_] = allowed[:, None, None].expand(rows, 1, g, b, count).reshape(
+                    rows, 1, g * b, count)
+            # Two products and a softmax, the scores and weights in FP32: on a GPU torch's
+            # scaled_dot_product_attention is one kernel that took 300 us a layer for these few queries (measured in
+            # a captured round on an RTX 5090, 1.5 ms of a 10 ms round), against 33 us for the three launches here.
+            scores = torch.matmul(grouped, keys.transpose(-1, -2)).float() * (cfg["head_dim"] ** -0.5)
+            scores = scores.masked_fill(~memo["mask", r, seen, causal_], float("-inf"))
+            out = torch.matmul(torch.softmax(scores, dim=-1).to(bf16), values)
         return out.reshape(rows, cfg["kv_heads"], g, b, cfg["head_dim"]).permute(0, 3, 1, 2, 4).reshape(
             rows, b, cfg["heads"] * cfg["head_dim"]).float()
 
     # -- the draft head (draft:head-device) ------------------------------------------------------------------------------
     def cache_rows(self, taps, positions, prompt=False, tokens=None):
         bf16 = self.torch.bfloat16
-        found = context(self.per, self.top, self.cfg, taps[:, :self.taps_width], positions,
-                        Ops(self._mm, self._rope), prompt)
+        found = context(self.per, self.top, self.cfg, taps[:, :self.taps_width], positions, self._ops(), prompt)
         return [(k.to(bf16), v.to(bf16)) for k, v in found]
 
     def logits(self, depth, tokens, view, parents=None):
@@ -454,7 +505,8 @@ class DFlashHead(FeatureCache):
             frontier = view.frontier[:rows]
             ids = torch.cat([tokens[:rows, None], self.mask.expand(rows, self.block - 1)], dim=1)
             x = self.m.embed.lookup(ids.reshape(-1)).float().view(rows, self.block, -1) * self.cfg["embed_scale"]
-            ops = Ops(self._mm, self._rope, lambda i, q, k, v: self._attend(i, q, k, v, frontier))
+            memo = {}
+            ops = self._ops(lambda i, q, k, v: self._attend(i, q, k, v, frontier, memo))
             stash = {}
             hidden = block(self.per, self.top, self.cfg, x, frontier[:, None] + self.offsets, ops, tokens[:rows],
                            stash)[:, 1:]
@@ -465,12 +517,12 @@ class DFlashHead(FeatureCache):
                 self.raw[:rows], self.scale[:rows], self.query[:rows] = raw[:, 1:], scale[:, 1:], q[:, 1:]
                 self.ids[:rows] = torch.topk(self.base[:rows], self.cfg["bridge"]["head_topk"], dim=-1).indices
             if self.second:
-                found = candidates(self.top, self.cfg, hidden, self.base[:rows], Ops(self._mm, self._rope))
+                found = candidates(self.top, self.cfg, hidden, self.base[:rows], self._ops())
                 for into, value in zip((self.unary, self.ids, self.projected), found):
                     into[:rows] = value
         if self.spine:
             row = refined(self.top, self.cfg, self.raw[:rows, depth], self.scale[:rows, depth],
-                          self.query[:rows, depth], tokens[:rows], Ops(self._mm, self._rope))
+                          self.query[:rows, depth], tokens[:rows], self._ops())
             scores = self.m.raw_logits(row.to(torch.bfloat16))
             ids = self.ids[:rows, depth]
             return torch.full_like(scores, float("-inf")).scatter(1, ids, scores.gather(1, ids))

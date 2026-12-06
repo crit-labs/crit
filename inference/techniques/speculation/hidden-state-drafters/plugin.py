@@ -54,7 +54,8 @@ class HiddenStateDrafter:
 
     # draft:device (crit_plugins.device.DEVICE_EXTENSIONS)
     def reserve(self, rows, widest, vocab, device):
-        """The round's confidences and the device cut, once, before capturing rounds."""
+        """The round's confidences and the device cut, once, before capturing rounds (without a cut, cut_target 0,
+        nothing reads the confidences and no round computes them)."""
         import torch
         from .drafters import device_drafting
         self.round = {"confidence": torch.zeros(rows, max(widest, 1), dtype=torch.float64, device=device),
@@ -101,7 +102,8 @@ class HiddenStateDrafter:
                 tokens = draw(view, logits, depth, targets)
             else:
                 tokens = targets[torch.argmax(logits, dim=-1)]
-            confidence[:, depth] = device_drafting.confidences(logits)
+            if cut is not None:   # the cut alone reads them (its threshold here, its labels at the commit)
+                confidence[:, depth] = device_drafting.confidences(logits)
             view.drafts[:rows, depth] = tokens
         if cut is not None:
             device_drafting.truncate(view.drafts[:rows, :width], confidence, cut.threshold())

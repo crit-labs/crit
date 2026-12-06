@@ -60,6 +60,8 @@ class MoE:
         self.interleaved = spec.get("gate_up") == "interleaved"
         # The routing weights at the hidden dtype, as most references round them, or FP32 (the spec's weights)
         self.fp32_weights = spec.get("weights") == "fp32"
+        self.reads = [self.router] + (self.shared.reads if self.shared is not None else []) + \
+            ([self.shared_gate] if self.shared_gate is not None else [])
 
     def load_experts(self):
         """Every routed expert of the layer into the experts slot: per-expert matrices, or a fused gate_up_proj
@@ -141,16 +143,28 @@ class MoE:
 
     def forward(self, h, ctx):
         torch, m = self.m.torch, self.m
-        ids, weights = m.router.select(ctx.mm(h, self.router).float(), self.top, bias=self.bias)
-        if not self.fp32_weights:
-            weights = weights.to(h.dtype).float()   # the routing weights at the hidden dtype, as the reference rounds them
+        ids, weights = self.routes(ctx.mm(h, self.router), h.dtype)
         routed = self.routed(h, ids, weights, ctx)
         if self.shared is None:
             return routed.to(h.dtype)
-        shared = self.shared.forward(h, ctx).float()
-        if self.shared_gate is not None:
-            shared = torch.sigmoid(ctx.mm(h, self.shared_gate).float()) * shared
-        return (routed + shared).to(h.dtype)
+        shared = self.shared.forward(h, ctx)
+        gate = torch.sigmoid(ctx.mm(h, self.shared_gate).float()) if self.shared_gate is not None else None
+        fused = getattr(m.norms, "gated_add", None)
+        if fused is not None:   # routed + gate * shared in FP32, rounded: one launch, torch's bits
+            return fused(routed, shared, gate, out_dtype=h.dtype)
+        shared = shared.float()
+        return (routed + (shared if gate is None else gate * shared)).to(h.dtype)
+
+    def routes(self, logits, dtype):
+        """(ids, weights FP32) of the router's rows: the weights at the hidden dtype, as most references round them
+        (or FP32, the spec's weights), in the router's launch where its plugin reads the rows' dtype and rounds
+        (typed), else with torch's casts around it: the same bits."""
+        m = self.m
+        if getattr(m.router, "typed", False):
+            return m.router.select(logits, self.top, bias=self.bias,
+                                   weights_dtype=None if self.fp32_weights else dtype)
+        ids, weights = m.router.select(logits.float(), self.top, bias=self.bias)
+        return ids, weights if self.fp32_weights else weights.to(dtype).float()
 
 
 class ParallelMoE(MoE):
@@ -175,6 +189,7 @@ class ParallelMoE(MoE):
         super().__init__(model, layer, prefix, spec)
         m, torch = self.m, self.m.torch
         self.dense = SwiGLU(m, layer, prefix + spec.get("dense", "mlp."), {})
+        self.reads = list(self.dense.reads)   # the layer's normed input goes to the MLP alone
         at = prefix + spec["router"][:-len("proj")]
         self.route_scale = _tensor(m, at + "scale").float() * m.hidden ** -0.5
         self.expert_scale = _tensor(m, at + "per_expert_scale").float()

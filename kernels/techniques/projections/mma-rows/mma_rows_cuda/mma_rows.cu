@@ -143,11 +143,11 @@ __global__ void __launch_bounds__(256) nvfp4_codes_kernel(const __nv_bfloat16* _
 // ---- the projection ----
 
 
-// A row tile's sums written (splits 1) or added in split order by the tile's last CTA (both tiles of this file: the
-// same instructions, so the same bits). c0, c1: matrix row gid, tokens 2 tig and 2 tig + 1; c2, c3: row gid + 8.
+// A row tile's sums finished and written (splits 1), or its split's partial sums stored for split_sums_kernel (both
+// tiles of this file). c0, c1: matrix row gid, tokens 2 tig and 2 tig + 1; c2, c3: row gid + 8.
 template <int WF, int ACT, int R, int T>
-__device__ __forceinline__ void sums_out(const Problem& p, const float (&c)[R][T][4], int tile, int split, int rows,
-                                         int r0, int gid, int tig, int& last) {
+__device__ __forceinline__ void sums_out(const Problem& p, const float (&c)[R][T][4], int split, int r0, int gid,
+                                         int tig) {
   if (p.splits == 1) {
     if (p.glu) {   // c0, c1 the gate row gid, c2, c3 its up row gid + 8: the same tokens
 #pragma unroll
@@ -182,35 +182,44 @@ __device__ __forceinline__ void sums_out(const Problem& p, const float (&c)[R][T
         const int n = r0 + 16 * g + gid + (i >> 1) * 8, tok = 8 * t + 2 * tig + (i & 1);
         if (n < p.N && tok < p.M) __stcg(part + (size_t)tok * p.N + n, c[g][t][i]);
       }
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) last = atomicAdd(p.counters + tile, 1) == p.splits - 1;
-  __syncthreads();
-  if (!last) return;
-  __threadfence();
-  if (threadIdx.x == 0) p.counters[tile] = 0;   // every split has counted: ready for the next call
-  const int first = tile * rows;
-  if (p.glu) {   // one thread a (gate, up) pair, every lane busy: gate rows n % 16 < 8, each up row 8 past it
-    const int pairs = rows / 2;
-    for (int i = threadIdx.x; i < p.M * pairs; i += blockDim.x) {
-      const int tok = i / pairs, h = i - tok * pairs, n = first + (h >> 3) * 16 + (h & 7);
-      if (n >= p.N) continue;
-      float v = __ldcg(p.partial + (size_t)tok * p.N + n), u = __ldcg(p.partial + (size_t)tok * p.N + n + 8);
-      for (int s = 1; s < p.splits; ++s) {
-        v += __ldcg(p.partial + ((size_t)s * p.M + tok) * p.N + n);
-        u += __ldcg(p.partial + ((size_t)s * p.M + tok) * p.N + n + 8);
-      }
-      finish_glu<WF, ACT>(p, tok, n, v, u);
-    }
+}
+
+// One output's partial sums (split s at base + s * stride) added in split order. The loads of eight splits are issued
+// before their additions, so they are in flight together; the additions keep their order.
+__device__ __forceinline__ float split_sum(const float* base, size_t stride, int splits) {
+  float v = __ldcg(base);
+  for (int s = 1; s < splits; s += 8) {
+    float t[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) t[j] = s + j < splits ? __ldcg(base + (size_t)(s + j) * stride) : 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      if (s + j < splits) v += t[j];
+  }
+  return v;
+}
+
+// splits > 1: every output's partial sums added in split order and finished, one thread an output (a glu pair: gate
+// rows n % 16 < 8, each up row 8 past it), launched after the tiles' kernel as its programmatic dependent. A launch of
+// its own because a tile's last CTA doing it (after a fence, a counter and a barrier, 32 warps' worth of loads in one
+// CTA) took as long as the products of a narrow matrix: 4 of 10 us for 272 x 8192 at 8 rows, 33 of 47 us at 64.
+template <int WF, int ACT>
+__global__ void __launch_bounds__(256) split_sums_kernel(const Problem p) {
+  wait_prior();
+  launch_next();
+  const size_t stride = (size_t)p.M * p.N;
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (p.glu) {
+    const int pairs = p.N / 16 * 8;
+    if (i >= (int64_t)p.M * pairs) return;
+    const int tok = (int)(i / pairs), h = (int)(i - (int64_t)tok * pairs), n = (h >> 3) * 16 + (h & 7);
+    const float* base = p.partial + (size_t)tok * p.N + n;
+    finish_glu<WF, ACT>(p, tok, n, split_sum(base, stride, p.splits), split_sum(base + 8, stride, p.splits));
     return;
   }
-  for (int i = threadIdx.x; i < p.M * rows; i += blockDim.x) {
-    const int tok = i / rows, n = first + (i - tok * rows);
-    if (n >= p.N) continue;
-    float v = __ldcg(p.partial + (size_t)tok * p.N + n);
-    for (int s = 1; s < p.splits; ++s) v += __ldcg(p.partial + ((size_t)s * p.M + tok) * p.N + n);
-    finish<WF, ACT>(p, tok, n, v);
-  }
+  if (i >= (int64_t)p.M * p.N) return;
+  const int tok = (int)(i / p.N), n = (int)(i - (int64_t)tok * p.N);
+  finish<WF, ACT>(p, tok, n, split_sum(p.partial + (size_t)tok * p.N + n, stride, p.splits));
 }
 
 // One CTA: a row tile (warps x 16 R matrix rows, each warp its own) times every token (up to 8 T) over split
@@ -220,7 +229,6 @@ template <int WF, int ACT, int R, int T>
 // percent faster than the compiler's own choice at 1-4 rows); prompt tiles as the compiler likes.
 __global__ void __launch_bounds__(kMaxWarps * 32, T <= 2 ? 4 : 1) mma_kernel(const Problem p) {
   constexpr int SUBS = Row<WF>::SUBS, STEP = 128 * SUBS;
-  __shared__ int last;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
   const int tile = blockIdx.x, split = blockIdx.y, rows = tile_rows(R, p.warps);
   const int r0 = tile * rows + warp * 16 * R;
@@ -284,7 +292,7 @@ __global__ void __launch_bounds__(kMaxWarps * 32, T <= 2 ? 4 : 1) mma_kernel(con
     if (++st < s_hi) load(st);
   }
 
-  sums_out<WF, ACT, R, T>(p, c, tile, split, rows, r0, gid, tig, last);
+  sums_out<WF, ACT, R, T>(p, c, split, r0, gid, tig);
 }
 
 // ---- the staged decode tile (structure decode-tile, knob SW > 0) ----
@@ -315,9 +323,6 @@ template <int WF, int ACT, int R, int T, int SW, bool PF>
 __global__ void __launch_bounds__(SW * 32, (T <= 1 ? 16 : 8) / SW) staged_kernel(const Problem p) {
   constexpr int SUBS = Row<WF>::SUBS, STEP = 128 * SUBS, CH = STEP / 8, TOK = 8 * T, BUF = TOK * CH;
   __shared__ uint4 xs[kStagedBuffers * BUF];
-  // The reduce's flag shares the buffers (48 KB at 9 to 16 rows, the static limit): sums_out sets it after a barrier
-  // every warp reaches with its steps done and every copy landed.
-  int& last = *reinterpret_cast<int*>(xs);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
   const int tile = blockIdx.x, split = blockIdx.y, rows = tile_rows(R, SW);
   const int r0 = tile * rows + warp * 16 * R;
@@ -420,7 +425,7 @@ __global__ void __launch_bounds__(SW * 32, (T <= 1 ? 16 : 8) / SW) staged_kernel
   } else {
     for (int st = s_lo; st < s_hi; ++st) step(st, wa, wb, wa, wb);
   }
-  sums_out<WF, ACT, R, T>(p, c, tile, split, rows, r0, gid, tig, last);
+  sums_out<WF, ACT, R, T>(p, c, split, r0, gid, tig);
 }
 
 template <int WF, int ACT, int R, int T>
@@ -429,8 +434,7 @@ cudaError_t launch(const Problem& p, cudaStream_t stream) {
   return launch_kernel(mma_kernel<WF, ACT, R, T>, grid, dim3(32 * p.warps), stream, p);
 }
 
-// The staged tile: SW warps a CTA whatever the plan's warps (SW >= kMaxWarps >= warps, so its row tiles are no more
-// than the counters the plan's warps give).
+// The staged tile: SW warps a CTA whatever the plan's warps.
 template <int WF, int ACT, int R, int T, int SW, bool PF>
 cudaError_t launch_staged(const Problem& p, cudaStream_t stream) {
   static_assert(SW >= kMaxWarps, "a staged CTA has at least the plan's warps");
@@ -473,7 +477,19 @@ constexpr bool tuned_staged() {
 // decode-tile: groups, warps, splits) are runtime arguments plan() reads from the tuning; SW and SPF (the staged tile,
 // up to 16 rows) are the build's per matrix and row count.
 template <int WF, int ACT>
+cudaError_t tiles(const Problem& p, cudaStream_t stream);
+
+// The tiles' kernel, then with splits > 1 the launch that adds their partial sums.
+template <int WF, int ACT>
 cudaError_t by_tile(const Problem& p, cudaStream_t stream) {
+  const cudaError_t e = tiles<WF, ACT>(p, stream);
+  if (e != cudaSuccess || p.splits == 1) return e;
+  const int64_t outputs = (int64_t)p.M * (p.glu ? p.N / 16 * 8 : p.N);
+  return launch_kernel(split_sums_kernel<WF, ACT>, dim3((unsigned)((outputs + 255) / 256)), dim3(256), stream, p);
+}
+
+template <int WF, int ACT>
+cudaError_t tiles(const Problem& p, cudaStream_t stream) {
   const int T = p.M <= 8 ? 1 : p.M <= 16 ? 2 : p.M <= 32 ? 4 : 8;
   const int R = T <= 4 ? p.groups : 1;
   if (T <= 2) {
@@ -519,6 +535,7 @@ int decode_ctas(int weights, int acts) {
 
 cudaError_t prepass(Problem& p, cudaStream_t stream) {
   if (p.acts == kActBf16) return cudaSuccess;
+  if (p.quantized) return p.acts == kActFp8Rows && p.act_scale ? cudaSuccess : cudaErrorInvalidValue;
   if (!p.scratch) return cudaErrorInvalidValue;
   __nv_bfloat16* values = reinterpret_cast<__nv_bfloat16*>(p.scratch);
   float* scales = reinterpret_cast<float*>(p.scratch + ((size_t)p.M * p.K * 2 + 15) / 16 * 16);
@@ -545,7 +562,6 @@ cudaError_t enqueue(const Problem& given, cudaStream_t stream) {
       (p.groups != 1 && p.groups != 2) || p.splits < 1 || p.splits > kMaxSplits ||
       (p.splits > 1 && (!p.partial || !p.counters)))
     return cudaErrorInvalidValue;
-  // A row tile's rows (a quad of a tile's warps reads its 16) are rows of one tile: the counters are a tile's.
   if (p.acts == kActNvfp4Mma) return enqueue_fp4(p, stream);   // fp4_mma.cu
   if (const cudaError_t e = prepass(p, stream); e != cudaSuccess) return e;
   if (p.weights == kNvfp4 && p.acts == kActBf16) return by_tile<kNvfp4, kActBf16>(p, stream);

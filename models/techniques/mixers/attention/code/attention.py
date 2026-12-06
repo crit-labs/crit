@@ -39,6 +39,7 @@ class Attention:
                              f"takes {width} ({self.heads} heads of {self.head_dim}" + (", query and gate" if self.gate
                                                                                          else "") + ")")
         self.qkv = m.matrices.load(names, "qkv")
+        self.reads = [self.qkv]
         self.qkv_bias = m.matrices.bias(names)
         out = prefix + spec.get("output", "o_proj")
         self.o, self.o_bias = m.matrices.load([out], "o"), m.matrices.bias([out])

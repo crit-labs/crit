@@ -21,7 +21,7 @@ row in an order fixed by its width alone.
 
 | | |
 | --- | --- |
-| Functions | `rms_norm`, `rms_norm_heads`, `rms_norm_rope`, `gated_rms_norm`, `rope`, `silu_mul`, `gelu_mul`, `sigmoid_mul`, `l2_norm`, `stream_sum`, `stream_add`, `softplus_decay` (a gated delta layer's log-decay and beta gate), and fused forms of calls a layer runs back to back, each output with the bits of the separate calls: `rms_norm_rope_pair` and `rope_pair` (a layer's queries and keys in one launch), `stream_add_norm` (a row added into the residual streams, then their norms), `rms_norm_fp8_rows` and `rms_norm_nvfp4` (a norm quantized for a W8A8 or W4A4 projection: the codes and scales of `rms_norm`'s BF16 rows followed by mma-rows' `quantize_fp8_rows` or `quantize_nvfp4`, bit for bit, without writing the rows); signatures and semantics in the package docstrings. Every norm weight may be one row per group (`[groups][dim]` for x `[..., groups, dim]`: a weight per head or per residual stream) |
+| Functions | `rms_norm`, `rms_norm_heads`, `rms_norm_rope`, `gated_rms_norm`, `rope`, `silu_mul`, `gelu_mul`, `sigmoid_mul`, `l2_norm`, `stream_sum`, `stream_add`, `softplus_decay` (a gated delta layer's log-decay and beta gate), and fused forms of calls a layer runs back to back, each output with the bits of the separate calls: `rms_norm_rope_pair` and `rope_pair` (a layer's queries and keys in one launch), `stream_add_norm` (a row added into the residual streams, then their norms), `silu_gates` (a low-rank mix's activation and gates from its down product's rows: torch's divide, a fill and two sigmoid products, five launches, in one), `gated_add` (`x + gate * y` in FP32 with one gate a row, rounded once: a block's two branches summed, the bits of torch's widening, product, sum and rounding, four launches, in one), `rms_norm_fp8_rows` and `rms_norm_nvfp4` (a norm quantized for a W8A8 or W4A4 projection: the codes and scales of `rms_norm`'s BF16 rows followed by mma-rows' `quantize_fp8_rows` or `quantize_nvfp4`, bit for bit, without writing the rows); signatures and semantics in the package docstrings. Every norm weight may be one row per group (`[groups][dim]` for x `[..., groups, dim]`: a weight per head or per residual stream) |
 | Dtypes | BF16, FP16, FP32 inputs, each read in its own dtype (a residual or gate may differ from the rows); FP32 inside; one rounding to `out_dtype` (BF16, FP16, FP32) |
 | Layouts | the last dimension contiguous (`out` too), the other dimensions any strides (a query beside its gate in one projection output, a slice of a fused projection); layouts whose leading dimensions do not merge into two levels, or whose base address or row stride is not a multiple of 16 (a width of 4,100, an odd token stride), are copied into aligned buffers first, so a launch never specializes on the rows given |
 | GPUs | NVIDIA GPUs Triton compiles for (sm_80 and newer; checked on sm_120); on sm_90 and newer the activation products and one-pass long rows launch with programmatic dependent launch (the kernel waits for the one before with griddepcontrol.wait before it reads anything) |
@@ -39,11 +39,11 @@ untuned build launches exactly what it launched then).
 
 | Structure | Kernel, functions | Key | Knobs (default) |
 | --- | --- | --- | --- |
-| `rows` | `rows_kernel` without rope: `rms_norm`, `rms_norm_heads`, `gated_rms_norm`, `l2_norm`, `stream_add_norm`; `rows_quant_kernel` (`rms_norm_fp8_rows`, `rms_norm_nvfp4`) on the same knobs, so its rows have `rms_norm`'s bits | `D` | `ELEMENTS` values a program holds, HB = ELEMENTS / BD rows (4,096); `SPAN` values a warp covers, warps = BD x HB / SPAN within 1-16 (512). Both order knobs |
+| `rows` | `rows_kernel` without rope: `rms_norm`, `rms_norm_heads`, `gated_rms_norm`, `l2_norm`, `stream_add_norm`; `token_rows_kernel` (the same calls with `quantize`, a token a program, the same bits); `rows_quant_kernel` (`rms_norm_fp8_rows`, `rms_norm_nvfp4`) on the same knobs, so its rows have `rms_norm`'s bits | `D` | `ELEMENTS` values a program holds, HB = ELEMENTS / BD rows (4,096); `SPAN` values a warp covers, warps = BD x HB / SPAN within 1-16 (512). Both order knobs |
 | `rope` | `rows_kernel` with rope and `pair_kernel`: `rope`, `rms_norm_rope`, `rope_pair`, `rms_norm_rope_pair` | `D` | `ELEMENTS` (4,096; HB = ELEMENTS / the row's block whatever the head count, so a pair's tensors keep their separate calls' bits), `SPAN` (512). Both order knobs |
 | `long-rows` | `long_rows_kernel`: the norms of rows wider than 16,384 values | `D` | `CHUNK` (0: the row's block in one pass up to 32,768 values, else 4,096 values a step in two passes; a CHUNK at least the row's block: one pass), `WARPS` (0: 16 in one pass, 8 in two). Both order knobs. `PDL` (3, one-pass rows): programmatic dependent launch, speed only |
-| `act-mul` | `act_mul_kernel`: `silu_mul`, `gelu_mul`, `sigmoid_mul` | `N` | `BLOCK` values a program (1,024; by row count, `default_rows`: 512 at 1-8 rows, 2,048 past 96), `WARPS` (4; 8 past 96 rows), `PDL` programmatic dependent launch (0 none; 1, 2, 3: wait for the kernel before, let the next start after the program's loads, its stores or its exit; untuned: 1 up to 32 rows, 3 to 96, 2 past) |
-| `stream-sum`, `stream-add` | `stream_sum_kernel`, `stream_add_kernel` | `S`, `D` | `BLOCK` (1,024), `WARPS` (4) |
+| `act-mul` | `act_mul_kernel`: `silu_mul`, `gelu_mul`, `sigmoid_mul`; `silu_gates_kernel`: `silu_gates` (a row a program, the structure's `PDL`) | `N` | `BLOCK` values a program (1,024; by row count, `default_rows`: 512 at 1-8 rows, 2,048 past 96), `WARPS` (4; 8 past 96 rows), `PDL` programmatic dependent launch (0 none; 1, 2, 3: wait for the kernel before, let the next start after the program's loads, its stores or its exit; untuned: 1 up to 32 rows, 3 to 96, 2 past) |
+| `stream-sum`, `stream-add` | `stream_sum_kernel`, `stream_add_kernel`; `gated_add_kernel`: `gated_add` (on `stream-sum`'s knobs at two streams) | `S`, `D` | `BLOCK` (1,024), `WARPS` (4) |
 | `softplus-decay` | `softplus_decay_kernel` | `N` | `BLOCK` (1,024), `WARPS` (4) |
 
 Order knobs set how a row is laid out over a program's threads and so the order its sum of squares is added in: they
@@ -115,6 +115,29 @@ tiled layout). [tests/test_norm_quant.py](tests/test_norm_quant.py) checks codes
 with a residual, both formats are level with the two launches at rows of 5,120 values (about 4.5 us from 1 to 64
 rows) and faster where the rows are longer or more: 8,192 values, 64 rows 5.7 to 4.4 us (FP8); 2,048 rows
 145 to 114 us (FP8) and 140 to 83 us (NVFP4).
+
+**Rows that carry themselves quantized.** The functions above replace the rows by their codes. A model that keeps
+the rows (most do: the same rows go to a second matrix, or to a product that reads them as they are) asks the
+row's own function instead: `quantize="fp8_rows"` on `rms_norm`, `gated_rms_norm`, `silu_mul`, `gelu_mul`,
+`sigmoid_mul`, `silu_gates`, `stream_sum` and `stream_add_norm` writes the rows as before and, in the same launch, each token's
+row as mma-rows' FP8 row quantizer gives it: the E4M3 values in BF16 and the row's scale, on the returned tensor as
+`y.quantized = {"fp8_rows": (values [tokens][K], scale [tokens]), "version": y._version}` (K: a token's heads or
+streams side by side, as the projection after them reads one row). mma-rows' `mm_rows` and `mm_prompt` take them
+with `act_scale` and launch no pre-pass. `QUANTIZE` lists the forms; the convention is Core's
+`crit_plugins.quantized`. The rows have the bits of the call without `quantize`, and the values and scales those of
+the quantizer over them ([tests/test_quantize.py](tests/test_quantize.py), with NaN and zero rows, captured in a
+graph).
+
+The request is advisory, and the kernel declines where it would cost more than it saves. A row's maximum needs the
+whole row in one program, so a quantizing `act-mul` or `stream-sum` call runs one program a row (`QUANT_WARPS`
+warps, no bits), and a norm's token goes through `token_rows_kernel`: `rows_kernel`'s body on the same `rows` knobs
+(the same bits), then the token's stored rows through the quantizer. That is only done where one program of
+`rows_kernel` already holds the token's rows (`_one_tile`: 16 heads of 256, 2 streams of 2,048); 4 streams of
+2,048 take two programs, which the token's program would run one after the other, and carry nothing. BF16 rows of
+a multiple of 16 values up to 16,384, contiguous; anything else carries nothing. Measured on an RTX 5090, a
+producer and its FP8 product at 9 tokens in a CUDA graph, microseconds a pair (pre-pass to carried): gated
+product into 2,048 x 512, 5.7 to 4.8; stream sum into 1,024 x 2,048, 10.1 to 9.8; 4 streams' norm into
+272 x 8,192 quantized in the token's program, 12.8 to 13.7, which is why it is declined.
 
 ## Build, test, tune
 

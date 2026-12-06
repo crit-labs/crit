@@ -75,7 +75,7 @@
           "route": "route(logits, top, bias=None) -> [(expert ids, weights)]: one per token's router logits row"
         },
         "device": {
-          "select": "select(logits, top, bias=None) -> (ids, weights): each token's routed experts ([tokens][top] int64, in selection order) and their weights ([tokens][top] FP32) from its router logits row ([tokens][experts]), by the host form's rule"
+          "select": "select(logits, top, bias=None, weights_dtype=None) -> (ids, weights): each token's routed experts ([tokens][top] int64, in selection order) and their weights ([tokens][top] FP32; weights_dtype BF16 or FP16: each the FP32 value of its rounding to that dtype) from its router logits row ([tokens][experts] FP32, BF16 or FP16, read as their FP32 values; the casts in the kernel's launch where it has them, the plugin's `typed` says select takes both), by the host form's rule"
         },
         "cases": "cases.py:router"
       }

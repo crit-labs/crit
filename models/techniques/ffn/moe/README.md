@@ -18,6 +18,19 @@ under `router.`, the experts fused under `experts.`, the three norms `post_feedf
 `pre_feedforward_layernorm_2` and `post_feedforward_layernorm_2` (the spec's `dense`, `router`, `experts` and
 `norms` rename them). The MLP's and the experts' gate is the model's activation.
 
+## Launches
+
+A MoE block with a shared expert (`MoE`) launches no torch operation between its products but the gate's sigmoid:
+
+| Launch | What |
+| --- | --- |
+| router product | the router's rows in the hidden dtype |
+| route | `router.select` reads those rows as they are and rounds the weights to the hidden dtype in its launch (a router plugin with `typed`); else torch's three casts around it, the same bits |
+| the experts | the experts slot's launches (plan, inputs, the grouped products, combine) |
+| the shared expert | its gate/up product, its gated product (in the form the down product reads) and the down product |
+| the gate | the gate's product, then torch's widening and sigmoid: two launches kept as torch's, because no kernel exponential has torch's bits on every 16-bit value (1,321 of the 65,536 BF16 values differ) |
+| the sum | `norms.gated_add`: `routed + gate * shared` in FP32, rounded once. Without the fused form: torch's widening, product, sum and rounding, the same bits in four launches |
+
 ## Use it
 
 A layout names it as a mixer, an FFN or a `before` block (`moe, parallel-moe`); the model plugin mounts [code/moe.py](code/moe.py) as its source `moe`, beside the sources it imports (swiglu). What it reads is in [entry.json](entry.json) (`reads`): the tensors after the block's prefix and the config keys, as its code names them.

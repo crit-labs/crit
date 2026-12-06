@@ -32,13 +32,28 @@ from crit_kcore import epilogue   # the kernel core's sigmoid and activations (k
 
 
 @triton.jit
+def _fp8_row(y):
+    """One whole row y (FP32 values a BF16 store gave, zeros past its width) as the projections' FP8 row quantizer
+    gives it (mma-rows quantize_fp8_rows; rows_quant_kernel's arithmetic): (each value's E4M3 value in FP32, the row's
+    scale: its absolute maximum * fp32(1 / 448), at least 1e-12; NaN with a NaN in the row)."""
+    nan = tl.max(tl.where(y != y, 1, 0), axis=0)
+    amax = tl.where(nan > 0, float("nan"), tl.max(tl.abs(y), axis=0))
+    sc = amax * (1.0 / 448.0)
+    sc = tl.where(sc < 1e-12, 1e-12, sc)
+    v = tl.math.div_rn(y, sc)
+    v = tl.where(v > 448.0, 448.0, tl.where(v < -448.0, -448.0, v))
+    return v.to(tl.float8e4nv).to(tl.float32), sc
+
+
+@triton.jit
 def _rows_body(pid, x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, groups, swg, y_ptr, sya, syb,
                pos_ptr, f_ptr, sf, n_table, n_rows, B, n_blocks, D, R, eps, offset, scale, xw_ptr, sxwa, sxwb,
                NORM: tl.constexpr, HAS_RES: tl.constexpr, HAS_W: tl.constexpr, GROUPED: tl.constexpr,
                GATE: tl.constexpr, ROPE: tl.constexpr, TABLE: tl.constexpr, IN_PLACE: tl.constexpr,
-               HAS_XW: tl.constexpr, HB: tl.constexpr, BD: tl.constexpr):
-    """Rows of D values at x[a * sxa + b * sxb + d]: without rope, rows r = a * B + b of n_rows, HB consecutive rows a
-    program; with rope, a program is token a's heads b of one block of HB (n_blocks blocks a token). GROUPED: the
+               HAS_XW: tl.constexpr, HB: tl.constexpr, BD: tl.constexpr, first_row):
+    """Rows of D values at x[a * sxa + b * sxb + d]: without rope, rows r = a * B + b of n_rows from first_row on, HB
+    consecutive rows a program (row r at place r % HB of program r // HB whatever first_row is); with rope, a program
+    is token a's heads b of one block of HB (n_blocks blocks a token). GROUPED: the
     weight has one row (swg apart) per group, row r (head b with rope) taking row r % groups (b % groups). IN_PLACE
     (rope writing into x): every thread's loads, its partners' included, finish before any store. HAS_XW (with a
     residual): x of each row times its own weight xw[a * sxwa + b * sxwb] before the add (a row added into every
@@ -51,7 +66,7 @@ def _rows_body(pid, x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, gr
         a_rows = a + tl.zeros([HB], dtype=tl.int64)
     else:
         r = pid * HB + tl.arange(0, HB)
-        rm = r < n_rows
+        rm = (r < n_rows) & (r >= first_row)
         a_rows = (r // B).to(tl.int64)
         b = (r % B).to(tl.int64)
     if GROUPED:
@@ -140,7 +155,35 @@ def rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, groups
     """Every row of one tensor (_rows_body)."""
     _rows_body(tl.program_id(0), x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, groups, swg, y_ptr, sya,
                syb, pos_ptr, f_ptr, sf, n_table, n_rows, B, n_blocks, D, R, eps, offset, scale, xw_ptr, sxwa, sxwb,
-               NORM, HAS_RES, HAS_W, GROUPED, GATE, ROPE, TABLE, IN_PLACE, HAS_XW, HB, BD)
+               NORM, HAS_RES, HAS_W, GROUPED, GATE, ROPE, TABLE, IN_PLACE, HAS_XW, HB, BD, 0)
+
+
+@triton.jit(do_not_specialize=["B", "G"])
+def token_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, groups, swg, y_ptr, sya, syb,
+                      B, G, D, eps, offset, xw_ptr, sxwa, sxwb, q_ptr, sq, s_ptr,
+                      NORM: tl.constexpr, HAS_RES: tl.constexpr, HAS_W: tl.constexpr, GROUPED: tl.constexpr,
+                      GATE: tl.constexpr, HAS_XW: tl.constexpr, HB: tl.constexpr, BD: tl.constexpr,
+                      QB: tl.constexpr):
+    """rows_kernel's rows and each token's rows quantized for a projection, a token (its G rows of D values: its
+    heads or streams, one row of G * D to the projection) a program: the token's rows through the programs
+    rows_kernel runs them in (_rows_body on the same HB rows of BD, each row at its place, the other tokens' rows
+    masked: the same bits), then the token's rows as stored (y BF16, a token's rows contiguous) through the FP8 row
+    quantizer: values q[t * sq + i] (each E4M3 value in BF16) and the scale s[t]."""
+    t = tl.program_id(0)
+    low = t * G
+    high = low + G
+    for tile in range(low // HB, (high + HB - 1) // HB):
+        _rows_body(tile, x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, groups, swg, y_ptr, sya, syb,
+                   x_ptr, x_ptr, 0, 1, high, B, 1, D, 0, eps, offset, 1.0, xw_ptr, sxwa, sxwb,
+                   NORM, HAS_RES, HAS_W, GROUPED, GATE, 0, False, False, HAS_XW, HB, BD, low)
+    tl.debug_barrier()   # every thread's rows are stored before any reads them back
+    i = tl.arange(0, QB)
+    m = i < G * D
+    at = y_ptr + (low // B).to(tl.int64) * sya + (low % B).to(tl.int64) * syb
+    y = tl.load(at + i, mask=m, other=0.0).to(tl.float32)
+    v, sc = _fp8_row(y)
+    tl.store(q_ptr + t.to(tl.int64) * sq + i, v.to(tl.bfloat16), mask=m)
+    tl.store(s_ptr + t, sc)
 
 
 @triton.jit(do_not_specialize=["tokens"])
@@ -157,11 +200,11 @@ def pair_kernel(x_ptr, sxa, sxb, w_ptr, groups, swg, y_ptr, sya, syb, B, n_block
     if pid < first:
         _rows_body(pid, x_ptr, sxa, sxb, x_ptr, 0, 0, x_ptr, 0, 0, w_ptr, groups, swg, y_ptr, sya, syb,
                    pos_ptr, f_ptr, sf, n_table, 0, B, n_blocks, D, R, eps, offset, scale, x_ptr, 0, 0,
-                   NORM, False, HAS_W, GROUPED, 0, ROPE, TABLE, IN_PLACE, False, HB, BD)
+                   NORM, False, HAS_W, GROUPED, 0, ROPE, TABLE, IN_PLACE, False, HB, BD, 0)
     else:
         _rows_body(pid - first, x2_ptr, sx2a, sx2b, x2_ptr, 0, 0, x2_ptr, 0, 0, w2_ptr, groups2, swg2, y2_ptr, sy2a,
                    sy2b, pos_ptr, f_ptr, sf, n_table, 0, B2, n_blocks2, D, R, eps, offset, scale, x2_ptr, 0, 0,
-                   NORM, False, HAS_W, GROUPED2, 0, ROPE, TABLE, IN_PLACE2, False, HB, BD)
+                   NORM, False, HAS_W, GROUPED2, 0, ROPE, TABLE, IN_PLACE2, False, HB, BD, 0)
 
 
 @triton.jit(do_not_specialize=[])
@@ -268,13 +311,16 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
 
 
 @triton.jit(do_not_specialize=["n_rows", "B"])
-def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B, N, n_blocks,
-                   ACT: tl.constexpr, INTERLEAVED: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0):
+def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B, N, n_blocks, q_ptr, sq, s_ptr,
+                   ACT: tl.constexpr, INTERLEAVED: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0,
+                   QUANT: tl.constexpr = False):
     """y[row][i] = act(g[row][i]) * u[row][i] for BLOCK columns of one row a program; INTERLEAVED: g and u alternate
     in one row of x (g_ptr), read as pairs. PDL (launched with programmatic dependent launch): 0 none; 1, 2, 3 wait
     for the kernel before (griddepcontrol.wait: its writes visible) before any load, so the program's start overlaps
     its end, and let the kernel after start once this program has loaded its inputs (1), stored its outputs (2), or
-    when it exits (3). Speed only: the values computed are the same."""
+    when it exits (3). Speed only: the values computed are the same. QUANT (a row one program, y BF16): the row
+    also as the projections' FP8 row quantizer gives it, values q[row * sq + i] (each E4M3 value in BF16) and the
+    scale s[row]."""
     pid = tl.program_id(0)
     row = pid // n_blocks
     a = (row // B).to(tl.int64)
@@ -295,15 +341,52 @@ def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B,
         gdc_launch_dependents()
     y = epilogue.act(g, ACT) * u
     tl.store(y_ptr + a * sya + b * syb + i, y.to(y_ptr.dtype.element_ty), mask=m)
+    if QUANT:
+        v, sc = _fp8_row(tl.where(m, y.to(tl.bfloat16).to(tl.float32), 0.0))
+        tl.store(q_ptr + row.to(tl.int64) * sq + i, v.to(tl.bfloat16), mask=m)
+        tl.store(s_ptr + row, sc)
     if PDL == 2:
         gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=[])
-def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n_blocks, scale,
-                      HAS_GATE: tl.constexpr, ACT: tl.constexpr, BLOCK: tl.constexpr):
+def silu_gates_kernel(x_ptr, sx, y_ptr, sy, w_ptr, sw, N, R, inverse, scale, q_ptr, sq, s_ptr,
+                      BLOCK: tl.constexpr, HAS_W: tl.constexpr, PDL: tl.constexpr = 0, QUANT: tl.constexpr = False):
+    """One row of x (N values, BLOCK at least N) a program, d = x * inverse in FP32 (torch's divide of a CUDA tensor by
+    a number: times the FP32 reciprocal): y[row][i] = sigmoid(d[i]) * d[i] for the first R values, w[row][j] = sigmoid(d[R + j]) * scale in FP32
+    for the rest (HAS_W): act_mul_kernel's arithmetic for both, so each output has the bits of torch's divide and
+    then sigmoid_mul. PDL as act_mul_kernel's. QUANT (y BF16): y's row also as the projections' FP8 row quantizer
+    gives it, values q[row * sq + i] and the scale s[row]."""
+    row = tl.program_id(0).to(tl.int64)
+    i = tl.arange(0, BLOCK)
+    m = i < N
+    low = i < R
+    if PDL != 0:
+        gdc_wait()
+    x = tl.load(x_ptr + row * sx + i, mask=m, other=0.0).to(tl.float32)
+    if PDL == 1:
+        gdc_launch_dependents()
+    d = x * inverse
+    gate = epilogue.act(d, 3)
+    y = gate * d
+    tl.store(y_ptr + row * sy + i, y.to(y_ptr.dtype.element_ty), mask=low)
+    if HAS_W:
+        tl.store(w_ptr + row * sw + (i - R), gate * scale, mask=m & (i >= R))
+    if QUANT:
+        v, sc = _fp8_row(tl.where(low, y.to(tl.bfloat16).to(tl.float32), 0.0))
+        tl.store(q_ptr + row * sq + i, v.to(tl.bfloat16), mask=low)
+        tl.store(s_ptr + row, sc)
+    if PDL == 2:
+        gdc_launch_dependents()
+
+
+@triton.jit(do_not_specialize=[])
+def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n_blocks, scale, q_ptr, sq, s_ptr,
+                      HAS_GATE: tl.constexpr, ACT: tl.constexpr, BLOCK: tl.constexpr, QUANT: tl.constexpr = False):
     """y[t][d] = scale * the sum over s = 0 .. S - 1, in that order, of act(g[t][s][d]) * x[t][s][d] (g one value per
-    stream when sgd is 0; without a gate the plain sum), BLOCK values of one token a program."""
+    stream when sgd is 0; without a gate the plain sum), BLOCK values of one token a program. QUANT (a token one
+    program, y BF16): the row also as the projections' FP8 row quantizer gives it, values q[t * sq + d] (each E4M3
+    value in BF16) and the scale s[t]."""
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
     d = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
@@ -315,7 +398,30 @@ def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n
             g = tl.load(g_ptr + t * sgt + s * sgs + d * sgd, mask=m, other=0.0).to(tl.float32)
             x = epilogue.act(g, ACT) * x
         acc += x
-    tl.store(y_ptr + t * syt + d, (acc * scale).to(y_ptr.dtype.element_ty), mask=m)
+    y = acc * scale
+    tl.store(y_ptr + t * syt + d, y.to(y_ptr.dtype.element_ty), mask=m)
+    if QUANT:
+        v, sc = _fp8_row(tl.where(m, y.to(tl.bfloat16).to(tl.float32), 0.0))
+        tl.store(q_ptr + t * sq + d, v.to(tl.bfloat16), mask=m)
+        tl.store(s_ptr + t, sc)
+
+
+@triton.jit(do_not_specialize=[])
+def gated_add_kernel(x_ptr, sx, y_ptr, sy, g_ptr, sg, o_ptr, so, D, n_blocks,
+                     HAS_GATE: tl.constexpr, ACT: tl.constexpr, BLOCK: tl.constexpr):
+    """o[t][d] = x[t][d] + act(g[t]) * y[t][d] (one gate a row; without a gate x + y), BLOCK values of one row a
+    program, in FP32: the product rounded, then the sum (no fused multiply-add: the bits of torch's two operations)."""
+    pid = tl.program_id(0)
+    t = (pid // n_blocks).to(tl.int64)
+    d = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
+    m = d < D
+    x = tl.load(x_ptr + t * sx + d, mask=m, other=0.0).to(tl.float32)
+    y = tl.load(y_ptr + t * sy + d, mask=m, other=0.0).to(tl.float32)
+    if HAS_GATE:
+        g = tl.load(g_ptr + t * sg).to(tl.float32)
+        y = epilogue.act(g, ACT) * y
+        y = tl.where(m, y, 0.0)   # the product as its own value: a select between it and the sum, never one fma
+    tl.store(o_ptr + t * so + d, (x + y).to(o_ptr.dtype.element_ty), mask=m)
 
 
 @triton.jit(do_not_specialize=[])

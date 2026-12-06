@@ -2,6 +2,8 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `gated_delta`
 and composes the block gated-delta a layout names (README.md)."""
+from crit_plugins.quantized import carry
+
 from ..template.blocks import _tensor
 
 
@@ -36,6 +38,7 @@ class GatedDelta:
             self.qkvz = m.matrices.together([prefix + "in_proj_qkv", prefix + "in_proj_z"], "qkvz")
             self.ba = m.matrices.together([prefix + "in_proj_b", prefix + "in_proj_a"], "ba")
         self.out = m.matrices.load([prefix + "out_proj"], "linear_out")
+        self.reads = [*self.qkvz, *self.ba]
         self.conv = _tensor(m, prefix + "conv1d.weight")[:, 0].float().contiguous()
         self.rate = _tensor(m, prefix + "A_log").float().exp()
         self.dt_bias = _tensor(m, prefix + "dt_bias").float()
@@ -64,17 +67,17 @@ class GatedDelta:
             beta, a = beta.reshape(t, nv), a.reshape(t, nv)
         else:
             width = 2 * nk * dk + nv * dv
-            qkv, z = qkvz[:, :width].contiguous(), qkvz[:, width:]
+            qkv, z = qkvz[:, :width], qkvz[:, width:]   # views: the slots' kernels read rows of any stride
             beta, a = ba[:, :nv], ba[:, nv:]
         states = m.pools["states"]
         mixed = m.recurrence.convolve(self.layer, qkv, self.conv, None, states, ctx.batch)
         q, k, v = torch.split(mixed, [nk * dk, nk * dk, nv * dv], dim=-1)
         q, k, v = q.reshape(t, nk, dk), k.reshape(t, nk, dk), v.reshape(t, nv, dv)   # value head h reads key head h // r
-        decay, beta = m.norms.softplus_decay(a.contiguous(), self.dt_bias, self.rate, beta.contiguous())
+        decay, beta = m.norms.softplus_decay(a, self.dt_bias, self.rate, beta)
         out = m.recurrence.forward(self.layer, q, k, v, decay, beta, states, ctx.batch, m.geometry)
         gated = m.norms.gated_rms_norm(out.reshape(t, nv, dv), z.reshape(t, nv, dv), self.norm, m.eps,
-                                       activation=self.norm_gate, out_dtype=h.dtype)
-        return ctx.mm(gated.reshape(t, -1), self.out)
+                                       activation=self.norm_gate, out_dtype=h.dtype, **ctx.quantize(self.out))
+        return ctx.mm(carry(gated, gated.reshape(t, -1)), self.out)   # a token's heads: one row of the projection
 
 
 BLOCKS = {"gated-delta": GatedDelta}

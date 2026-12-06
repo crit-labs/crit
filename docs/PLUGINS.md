@@ -225,7 +225,7 @@ slot's device form as the plugin is created: the host form is an oracle, and dec
 | `kv_cache` | `pool(layers, kv_heads, head_dim, tokens, device, dtype, *, value_dim=None)`: a KV pool (`crit_plugins.device.KV_POOL`) with `open`, `close`, `fork`, `length`, `reserve(batch)` (each token's KV slot), `write(layer, slots, keys, values)` (a slot below 0 skipped), `keep(sequence, length)` and `gather(layer, sequence, count)` (a sequence's keys and values), and `kv_heads`, `head_dim`, `value_dim` (0: a pool of keys only, with `kv:keys`); `assertImplements` writes, forks, rolls back and gathers through it |
 | `attention` | `forward(layer, queries, pool, batch, scale=None)`: each token attends its sequence's KV up to its position, over a StepBatch or (with `rounds:attention`) a RoundBatch; with the attention facts also `blocks` and `block_size` (`attention:blocks`: each token reads only its listed KV blocks, chosen canonically by `crit_plugins.device.topk_blocks`), `parents` (`attention:tree`: a verify window's columns see their ancestors in the draft tree), `lse=True` (`attention:lse`: each token's log-sum-exp beside its output) , `sinks` (`attention:sinks`: each query head's sink logit, one more position with no value in every token's softmax), `sliding` (`attention:sliding`: a sliding window, a token's last positions), `latent=R` (`attention:latent`: latent attention over a pool of keys only whose rows are each position's latent then its rotary key, the latent the value too) and `bias` (`attention:distance-bias`: each token's scores added for the positions just behind it, by how far behind) |
 | `recurrence` | `pool(layers, heads, keys, values, device, sequences=None, widest=0, conv=None, key_heads=None, rows=None)`: a state pool with `open`, `close`, `fork`, `accept(sequence, count)` (any prefix of a row of up to widest + 1 tokens), `state`, `window` and `flush`; `forward(layer, query, key, value, log_decay, beta, pool, batch, geometry)` over a StepBatch or RoundBatch, each decode or verify row's bits its own; `convolve(layer, x, weight, bias, pool, batch, activation='silu')`, the causal depthwise convolution over each sequence's window in the pool (`conv=(channels, kernel)` or `(channels, kernel, dilation)`: the window the last (kernel - 1) * dilation inputs) |
-| `router` | `select(logits, top, bias=None)`: each token's routed experts and their weights, by the host form's rule |
+| `router` | `select(logits, top, bias=None)`: each token's routed experts and their weights, by the host form's rule. A plugin with `typed` also reads BF16 or FP16 logits as their FP32 values and takes `weights_dtype` (each weight the FP32 value of its rounding to that dtype): a model's casts around the call, in the call |
 | `experts` | `load(layer, expert, gate_up, down, format='bf16')` (bfloat16 matrices, or the stored tensors as projections' `load` takes them: fp8:channel, fp8:block, nvfp4, int4, mxfp4; a plugin refuses a format it does not compute), `forward(layer, x, ids, weights)`: the routed SwiGLU block of each token row over the layer's loaded experts, FP32 out, a token's result independent of the rows beside it (a store of bundles goes through `experts:bundles`) |
 | `embeddings` | `store(rows, format=None, scales=None, scale=1.0, dtype=None, device=None)` (a table on the device, or stored NVFP4 rows with their E4M3 scales and global scale, decoded on lookup; `device` the one it serves, by default the one `rows` are on, so a host table's rows read on the CPU need not pass through the device), `lookup(ids)`: the rows of a step's ids; `store` returns a table handle with its own `lookup(ids)` and `close()`, so one plugin holds any number of tables; with `embeddings:host` also `open(source, width, dtype, device)` for a table in host memory or files and `prefetch(ids)` for ids known ahead |
 | `sampler` | `sample(logits, params)`: one token per logits row by Core's law, inside a constrained row's `allowed` mask (`crit_plugins.Allowed.mask(device, width)`) |
@@ -356,7 +356,7 @@ that needs the fact may call them. The methods of a pool's facts (Core's `POOL_E
 | `kv:sliding` | `pool(..., sliding=W, span=, positions=)` | A pool of sliding-window layers: each sequence a ring of pages holding its last positions, whatever its length; the attention reads it with its window |
 | `attention:blocks`, `attention:tree`, `attention:lse`, `attention:sinks`, `attention:sliding`, `attention:latent`, `attention:distance-bias` | forward's keywords | Block-sparse attention, draft-tree masks, log-sum-exps, attention sinks, sliding windows, latent attention, a relative-position bias by distance (the attention row above) |
 | `attention:latent-layers` | `forward_latent_layers(layers, queries, pool, batch, rank, scale=None)` | Latent attention over several of one pool's layers in one call (shared-KV attention's KV heads as pseudo layers), each layer's heads with the bits a forward a layer gives them; prompt rows through the decode reader's fused launch take one launch for every layer |
-| `norms:fused` | `rms_norm_rope_pair`, `rope_pair`, `stream_add_norm` | One call where a layer's separate norms calls take two, each output with the separate calls' bits |
+| `norms:fused` | `rms_norm_rope_pair`, `rope_pair`, `stream_add_norm`, `silu_gates`, `gated_add` | One call where a layer's separate norms calls take two or more, each output with the separate calls' bits |
 | `projections:draft-nvfp4`, `projections:draft-fp8` | none beyond the slot's | `load(..., encode=...)` re-encodes a matrix only a drafter reads to that format; a model plugin's draft-precision `auto` takes only one its projections plugin provides |
 
 Two optional methods let a plugin's configuration speak for it. A plugin whose configuration can keep it out of a
@@ -366,6 +366,27 @@ prompt graphs ask before any capture: a reason refuses the captures, naming the 
 those rows eagerly through `step()`; an answer that is not a list of non-empty strings is the plugin's error. A pool
 that holds a fixed number of round rows says how many as `round_rows` (an int), and `crit_plugins.rounds.Rounds`
 refuses rounds of more rows when it is built.
+
+### Rows handed over quantized
+
+A projections plugin whose matrices multiply quantized activations quantizes the rows it is given, one kernel
+before each product. The rows usually come from a norms call, whose kernel holds each row whole and can write the
+quantized row in the same launch. Neither plugin knows the other; the model plugin between them asks, and Core's
+`crit_plugins.quantized` holds the convention:
+
+- **Consumer**, optional: `projections.activation_form(matrix, rows, prompt)` gives the form (a name in
+  `crit_plugins.quantized.FORMS`, today `"fp8_rows"`) a matmul of that many rows in that phase reads, or None. Its
+  matmul reads `crit_plugins.quantized.carried(x, form)`.
+- **Producer**, optional: `norms.quantize` is the tuple of forms its row functions write with `quantize=form`
+  (`rms_norm`, `gated_rms_norm`, `silu_mul`, `gelu_mul`, `sigmoid_mul`, `stream_sum`, `stream_add_norm`). The
+  returned rows carry `y.quantized = {form: tensors, "version": y._version}`.
+- **Model**: model-template's `Context.quantize(*matrices)` gives the keyword for the norms call whose rows those
+  matrices multiply (`{}` where the plugins share no form or the step's calls of a matrix read different ones), and
+  a block lists the matrices that read its input rows as `reads`, for the residual that norms them.
+
+What rows carry is exact or absent: the tensors are bit for bit what the consumer's own quantizer writes, so a
+product is the same with and without them, and rows written in place afterwards carry nothing (the tensor's
+version). A producer may decline (it attaches nothing), and a plugin without either attribute changes nothing.
 
 ### Kernels and plugins
 
@@ -1241,8 +1262,11 @@ they do not keep a row's bits when the row count changes.
 The norms slot also computes a gated delta or state-space layer's discretized log-decay and beta gate from its
 projection's rows (`softplus_decay`, host `softplus_decay_rows`). A norms plugin that provides `norms:fused` also has
 fused forms of calls a layer runs back to back, each output with the bits of the separate calls: `rms_norm_rope_pair`
-and `rope_pair` (a layer's queries and keys in one call) and `stream_add_norm` (a row added into the residual
-streams, then the streams' norms). A model checks the fact and otherwise calls the separate forms.
+and `rope_pair` (a layer's queries and keys in one call), `stream_add_norm` (a row added into the residual
+streams, then the streams' norms), `silu_gates` (a low-rank mix's activation and gates from its down product's
+rows: torch's divide, then two `sigmoid_mul` calls) and `gated_add` (two branches' rows summed in FP32 with one gate
+a row and rounded once: torch's widening, product, sum and rounding). A model checks the fact, or probes the method where a plugin
+written before a form may fill the slot, and otherwise calls the separate forms.
 
 A mixture-of-experts layer calls `ids, w = router.select(logits, top)`, then `experts.forward(layer, x, ids, w)` over
 the experts plugin's loaded experts. Experts that do not all fit the device move as bundles: an experts plugin that

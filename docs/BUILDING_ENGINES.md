@@ -257,7 +257,8 @@ Read the reports beyond the KPIs ([Measurements](https://github.com/crit-labs/cr
 Hardware telemetry stays in process, through Core's [eval-v1 adapter](https://github.com/crit-labs/crit-eval/blob/main/docs/ADAPTER.md)
 over the package (`--package DIR`): `crit eval pin --package` for tokens per round and acceptance on the pinned
 continuation, `crit eval ab --package` to confirm small differences, `crit eval kernels --package` to start kernel
-work; pass `--context KV_TOKENS` to each. Class the engine's kernels in its model plugin's info `kernel_work`
+work (its decode line gives the launches a round and how many are torch's own operations: the
+[one launch a block](CONTRIBUTION_CRITERIA.md#one-launch-a-block) target); pass `--context KV_TOKENS` to each. Class the engine's kernels in its model plugin's info `kernel_work`
 (`{"match": NAME_PART, "term": matmul|attention|recurrent|other|draft, "format": nvfp4|fp8|bf16}`, or `crit eval
 kernels --work RULES`) and keep draft kernels named `draft`, so status joins each term to its floor. Trace every case
 the prefill score takes. Under WSL a profiler may record no kernels of CUDA graph replays or of `cuLaunchKernelEx`

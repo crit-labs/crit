@@ -52,8 +52,23 @@ class RowGroups:
             first, end, prompt = groups[0]
             return self.proj.matmul(x, matrix, out_dtype=out_dtype, prompt=prompt)
         import torch
-        return torch.cat([self.proj.matmul(x[first:end], matrix, out_dtype=out_dtype, prompt=prompt)
+        from crit_plugins.quantized import rows
+        return torch.cat([self.proj.matmul(rows(x, first, end), matrix, out_dtype=out_dtype, prompt=prompt)
                           for first, end, prompt in groups])
+
+    def form(self, matrices, groups, forms):
+        """The activation form the groups' calls of one of `matrices` read their rows in where the rows carry it
+        (the projections plugin's activation_form: crit_plugins.quantized), among those the norms plugin writes
+        (`forms`), or None: what the kernel that makes the matrices' input rows is asked to attach. A matrix whose
+        groups disagree (decode rows on one path, a prompt chunk on another) asks for none."""
+        ask = getattr(self.proj, "activation_form", None)
+        if ask is None or not forms:
+            return None
+        for matrix in matrices:
+            found = {ask(matrix, end - first, prompt) for first, end, prompt in groups}
+            if len(found) == 1 and next(iter(found)) in forms:
+                return next(iter(found))
+        return None
 
 
 from crit_plugins.steps import fit  # noqa: E402,F401 - the spans' cost model, Core's (Steps.calibrated fits with it)

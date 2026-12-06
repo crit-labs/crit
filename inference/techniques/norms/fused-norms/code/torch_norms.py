@@ -328,6 +328,42 @@ def stream_add_norm(streams, x, weights, weight, eps, offset=0.0, out_dtype=None
     return rms_norm(streams, weight, eps, offset, out_dtype=out_dtype, out=out), streams
 
 
+def silu_gates(x, rank, divisor=1.0, scale=1.0, out_dtype=None, product=None, **quantize):
+    """A low-rank mix's activation and gates from its down product's rows x [tokens][n], d = x.float() / divisor:
+    (y [tokens][rank] = silu(d[:, :rank]) in out_dtype, x's by default; w [tokens][n - rank] = scale *
+    sigmoid(d[:, rank:]) in FP32, None at n = rank), as the separate calls give them: the divide, then sigmoid_mul
+    of d's first values with themselves and of a tensor of `scale` gated by the rest. product: the sigmoid_mul to
+    call (a plugin's own, with its quantize= request for y's rows; this module's by default)."""
+    torch = _torch()
+    if x.dim() != 2 or not 0 < rank <= x.shape[1]:
+        raise ValueError(f"x is [tokens][n] with n at least rank {rank}, not {tuple(x.shape)}")
+    product = product or sigmoid_mul
+    d = x.float() / divisor
+    low = d[:, :rank]
+    y = product(low, low, out_dtype=out_dtype or x.dtype, **quantize)
+    if rank == x.shape[1]:
+        return y, None
+    rest = d[:, rank:]
+    return y, product(torch.full_like(rest, scale), rest, out_dtype=torch.float32)
+
+
+def gated_add(x, y, gate=None, activation="none", out_dtype=None, out=None):
+    """x + activation(gate) * y in FP32, rounded once to out_dtype (x's by default): x and y [tokens][dim], gate
+    [tokens] or [tokens][1] (one a row) or None (x + y); activation none (the gate itself) or stream_sum's."""
+    if x.dim() != 2 or y.shape != x.shape:
+        raise ValueError(f"x and y are [tokens][dim] alike, not {tuple(x.shape)} and {tuple(y.shape)}")
+    if activation not in STREAM_GATES:
+        raise ValueError(f"activation is one of {', '.join(STREAM_GATES)}, not {activation!r}")
+    term = y.float()
+    if gate is not None:
+        if tuple(gate.shape) not in ((x.shape[0],), (x.shape[0], 1)):
+            raise ValueError(f"a gate of shape {tuple(gate.shape)} for rows of shape {tuple(x.shape)}: one a row")
+        term = _activation(activation, gate.float().reshape(-1, 1)) * term
+    return _deliver((x.float() + term).to(out_dtype or x.dtype), out)
+
+
 OPERATIONS = ("rms_norm", "rms_norm_heads", "rms_norm_rope", "gated_rms_norm", "rope", "silu_mul", "gelu_mul",
               "sigmoid_mul", "l2_norm", "stream_sum", "stream_add", "softplus_decay", "rms_norm_rope_pair",
               "rope_pair", "stream_add_norm")
+# Fused forms a kernel may lack (one built before them): the plugin then composes them from its separate calls
+COMPOSED = ("silu_gates", "gated_add")

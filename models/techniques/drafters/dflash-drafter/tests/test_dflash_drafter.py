@@ -1,5 +1,6 @@
 """dflash-drafter on the host: its code mounts beside model-template's and registers what entry.json says it provides,
-and it reads a drafter's settings as the reference does. Its engine tests against the official implementations, on
+it reads a drafter's settings as the reference does, and its device head's elementwise steps (the norms slot's norms
+and rotary positions, row-ops' convolution) give the rows of the torch forms. Its engine tests against the official implementations, on
 tiny random checkpoints in two layouts, are the model plugin's that serves them (its tests/checkpoints.json lists
 them: models/cache/*/tests/test_dflash_drafter.py)."""
 import json
@@ -56,6 +57,97 @@ class TechniqueTests(unittest.TestCase):
         broken["dflash_config"]["selected_prefix_terminal"] = True
         broken["code_bridge_second_pass"]["head_topk"] = 8
         self.assertEqual(len(d.settings(broken)["bridge"]["problems"]), 2)
+
+
+class HeadStepTests(unittest.TestCase):
+    """The device head's elementwise steps on a random DFlash 2 drafter: the context rows and the block pass through
+    the head's operations (the norms slot's device form, here torch-norms' arithmetic; a convolution kernel standing
+    in as the FP64 reference) against the same pass through the torch forms."""
+
+    def setUp(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        self.torch = torch
+
+    def head(self, d, norms, freqs, fused, kernel):
+        """DFlashHead's operations over stand-ins of what they read: the model's norms slot and row-ops."""
+        from types import MethodType, SimpleNamespace
+        head = SimpleNamespace(torch=self.torch, freqs=freqs, rope_scale=1.0, ops=kernel, fused_conv=kernel is not None,
+                               m=SimpleNamespace(norms=norms, fused_norms=fused))
+        for name in ("_rope", "_norm", "_norm_rope", "_norm_rope_pair", "_conv", "_ops"):
+            setattr(head, name, MethodType(getattr(d.DFlashHead, name), head))
+        head._mm = lambda x, w, prompt=False: x.float() @ w.float().T
+        return head
+
+    def test_the_heads_steps_give_the_torch_forms_rows(self):
+        import importlib
+        import importlib.util
+        from types import SimpleNamespace
+        from unittest import mock
+        torch, d = self.torch, technique()
+        spec = importlib.util.spec_from_file_location(
+            "torch_norms", HERE.parents[3] / "inference/techniques/norms/fused-norms/code/torch_norms.py")
+        norms = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(norms)
+        reference = importlib.import_module(d.__package__ + ".reference")
+        cfg = d.settings(dict(SHAPE, layer_types=["sliding_attention"] * 2, sliding_window=5, is_causal=False,
+                              dflash_config={"block_size": 5, "mask_token_id": 4, "conv_kernel_size": 2,
+                                             "conv_group_size": 8, "selector_top_k": 4}))
+        hidden, heads, kv, dim, b = cfg["hidden"], cfg["heads"], cfg["kv_heads"], cfg["head_dim"], cfg["block"]
+        groups, taps, rows, g = hidden // cfg["group"], cfg["conv"], 3, torch.Generator().manual_seed(9)
+
+        def rnd(*shape, scale=None):
+            return torch.randn(*shape, generator=g) * (shape[-1] ** -0.5 if scale is None else scale)
+
+        def weight(n):
+            return 1.0 + rnd(n, scale=0.1)
+        per = [{"input_layernorm.weight": weight(hidden), "post_attention_layernorm.weight": weight(hidden),
+                "self_attn.q_norm.weight": weight(dim), "self_attn.k_norm.weight": weight(dim),
+                "qkv": rnd((heads + 2 * kv) * dim, hidden), "kv": rnd(2 * kv * dim, hidden),
+                "o": rnd(hidden, heads * dim), "gate_up": rnd(2 * 96, hidden), "down": rnd(hidden, 96),
+                "attention_conv.kernel_projection.weight": rnd(2 * taps * groups, hidden),
+                "attention_conv.base_kernel": rnd(2, taps, hidden, scale=0.3),
+                "mlp_conv.kernel_projection.weight": rnd(2 * taps * groups, hidden),
+                "mlp_conv.base_kernel": rnd(2, taps, hidden, scale=0.3)} for _ in range(cfg["layers"])]
+        top = {"fc": rnd(hidden, 2 * hidden), "hidden_norm.weight": weight(hidden), "norm.weight": weight(hidden)}
+        freqs = 1.0 / (10000.0 ** (torch.arange(0, dim, 2).float() / dim))
+        group = heads // kv
+
+        def attend(i, q, k, v):   # a stand-in that reads every q, k and v row
+            return (q + (k + v).repeat_interleave(group, dim=2)).reshape(q.shape[0], q.shape[1], -1)
+        taps_rows, positions = rnd(7, 2 * hidden, scale=1.0), torch.arange(40, 47)
+        x, at = rnd(rows, b, hidden, scale=1.0), torch.arange(100, 100 + b)[None] + torch.arange(rows)[:, None] * 9
+        plain = d.Ops(lambda x, w, prompt=False: x.float() @ w.float().T,
+                      lambda x, positions: d.rotate(x, positions, freqs, 1.0), attend)
+        want = d.context(per, top, cfg, taps_rows, positions, plain), d.block(per, top, cfg, x, at, plain)
+        kernel = SimpleNamespace(dynamic_conv=lambda *a: reference.dynamic_conv(*a).float())
+        for fused, conv in ((True, kernel), (False, None)):
+            with self.subTest(fused=fused):
+                head = self.head(d, norms, freqs, fused, conv)
+                with mock.patch.object(norms, "rms_norm_rope_pair", wraps=norms.rms_norm_rope_pair) as pairs, \
+                        mock.patch.object(norms, "rms_norm", wraps=norms.rms_norm) as normed:
+                    found = d.context(per, top, cfg, taps_rows, positions, head._ops())
+                    rows_found = d.block(per, top, cfg, x, at, head._ops(attend))
+                self.assertEqual(pairs.call_count, cfg["layers"] if fused else 0)   # a layer's q and k in one call
+                self.assertEqual(normed.call_count, 2 + 2 * cfg["layers"])          # every RMS norm the slot's
+                for (k, v), (want_k, want_v) in zip(found, want[0]):
+                    torch.testing.assert_close(k, want_k, atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(v, want_v, atol=1e-5, rtol=1e-5)
+                self.assertEqual(rows_found.dtype, torch.float32)
+                torch.testing.assert_close(rows_found, want[1], atol=1e-4, rtol=1e-4)
+
+    def test_the_torch_convolution_is_its_reference(self):
+        import importlib
+        torch, d = self.torch, technique()
+        reference = importlib.import_module(d.__package__ + ".reference")
+        g = torch.Generator().manual_seed(4)
+        h, base = torch.randn(3, 6, 64, generator=g), torch.randn(3, 64, generator=g)
+        dynamic = torch.randn(3, 6, 2, 3, 8, generator=g)[:, :, 1]
+        found = d.dynamic_conv(h, dynamic, base, 8)
+        torch.testing.assert_close(found.double(), reference.dynamic_conv(h, dynamic, base, 8), atol=2e-5, rtol=2e-5)
+        self.assertTrue(torch.equal(found[:, :1], (base[0] + dynamic[:, :1, 0].repeat_interleave(8, -1)) * h[:, :1]))
 
 
 if __name__ == "__main__":
