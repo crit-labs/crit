@@ -2,10 +2,10 @@
   "schema": "crit-kernel-v1",
   "id": "row-ops",
   "family": "norms",
-  "title": "Row operations around a model's blocks: head clips, small products, sink-gated outputs, scaled adds, summary mixes, gated joins with low-rank gates and span attention, one Triton launch a call (two where a reduction spans programs)",
+  "title": "Row operations around a model's blocks: head clips, small products, sink-gated outputs, scaled adds, summary mixes, gated joins with low-rank gates, span attention and grouped dynamic convolutions, one Triton launch a call (two where a reduction spans programs)",
   "package": "row_ops",
   "language": "triton",
-  "launches": ["gate_down_kernel", "gate_up_kernel", "gated_join_kernel", "head_clip_kernel", "mix_kernel", "mix_parts_kernel", "pair_norm_kernel", "scaled_add_kernel", "sink_gate_kernel", "small_product_kernel", "span_merge_kernel", "span_part_kernel"],
+  "launches": ["dynamic_conv_kernel", "gate_down_kernel", "gate_up_kernel", "gated_join_kernel", "head_clip_kernel", "mix_kernel", "mix_parts_kernel", "pair_norm_kernel", "scaled_add_kernel", "sink_gate_kernel", "small_product_kernel", "span_merge_kernel", "span_part_kernel"],
   "operations": [
     "head-clip",
     "small-product",
@@ -14,7 +14,8 @@
     "summary-mix",
     "pair-norm",
     "gated-join",
-    "span-attention"
+    "span-attention",
+    "dynamic-conv"
   ],
   "structures": {
     "head-clip": {
@@ -485,6 +486,56 @@
         "library": "torch scaled_dot_product_attention with the span's mask over the same rows"
       },
       "bench": "bench.py:SpanAttention"
+    },
+    "dynamic-conv": {
+      "what": "a grouped dynamic causal convolution over a row's block of positions (each tap a base kernel value plus one computed value a group of values, the taps added in tap order): a program a position of a row's block and BLOCK of its values",
+      "call": "dynamic_conv",
+      "operations": [
+        "dynamic-conv"
+      ],
+      "rows": [
+        1,
+        1048576
+      ],
+      "tune_rows": [
+        1,
+        8,
+        64,
+        512,
+        4096
+      ],
+      "key": [
+        "H"
+      ],
+      "exactness": "row-exact",
+      "knobs": {
+        "BLOCK": {
+          "values": [
+            256,
+            512,
+            1024,
+            2048,
+            4096
+          ],
+          "default": 1024,
+          "what": "values a program"
+        },
+        "WARPS": {
+          "values": [
+            1,
+            2,
+            4,
+            8,
+            16
+          ],
+          "default": 4,
+          "what": "warps a program"
+        }
+      },
+      "yardstick": {
+        "library": "torch on the same rows: the model technique's own torch form (its CUDA fallback), a chain of elementwise kernels"
+      },
+      "bench": "bench.py:DynamicConv"
     }
   }
 }

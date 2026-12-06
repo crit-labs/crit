@@ -168,6 +168,28 @@ def gated_join_kernel(x_ptr, m_ptr, f_ptr, a_ptr, out_ptr, stride_x, stride_m, s
     tl.store(out_ptr + t * H + c, (1.0 - tf) * x + ta * m, mask=cm)
 
 
+# -- dynamic-conv -------------------------------------------------------------------------------------------------------
+@triton.jit(do_not_specialize=[])
+def dynamic_conv_kernel(h_ptr, d_ptr, b_ptr, out_ptr, stride_d, stride_tap, block, H, group, TAPS: tl.constexpr,
+                        BLOCK: tl.constexpr):
+    # One position of a row's block (program 0: row x block + its place t in the block), BLOCK of its values: the
+    # sum over the taps o <= t, in tap order, of (base[o] + dynamic[o] of the value's group) * the value o positions
+    # before, in FP32; stored in the output's dtype.
+    r = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    cm = c < H
+    t = r % block
+    g = c // group
+    acc = tl.zeros([BLOCK], tl.float32)
+    for o in tl.static_range(TAPS):
+        if t >= o:
+            h = tl.load(h_ptr + (r - o) * H + c, mask=cm, other=0.0).to(tl.float32)
+            b = tl.load(b_ptr + o * H + c, mask=cm, other=0.0).to(tl.float32)
+            d = tl.load(d_ptr + r * stride_d + o * stride_tap + g, mask=cm, other=0.0).to(tl.float32)
+            acc += (b + d) * h
+    tl.store(out_ptr + r * H + c, acc.to(out_ptr.dtype.element_ty), mask=cm)
+
+
 # -- low-rank-gates -----------------------------------------------------------------------------------------------------
 @triton.jit(do_not_specialize=["T"])
 def gate_down_kernel(x_ptr, m_ptr, w_ptr, g_ptr, T, H, R, sx_t, sx_g, sm_t, sm_g, eps, BR: tl.constexpr,

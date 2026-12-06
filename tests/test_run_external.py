@@ -138,9 +138,12 @@ class ExternalCandidateTests(ExternalFixture, unittest.TestCase):
         self.assert_tree_gone()
 
     def test_ablation_serves_the_declared_options_and_says_which_pays(self):
-        # 40 ms a token: Windows sleeps in steps of about 15.6 ms, where 8 and 4 ms both slept one step
-        candidate = self.external(options=FAST, extra=("--delay-ms", "40"))
-        found = ablate.ablate(self.store, self.run_id, candidate, repetitions=2, smoke=False)
+        # 62 ms a token, 31 with the option: Windows sleeps in steps of about 15.6 ms, so 62 ms is 4 steps and 31 ms
+        # is 2, and the option halves the time on a coarse timer too (40 and 20 ms slept 3 and 2 steps: a Windows
+        # runner decoded 21 to 25 tok/s without the option and 29 to 34 with it, a gain of 0.27 to 0.30).
+        candidate = self.external(options=FAST, extra=("--delay-ms", "62"))
+        # 3 repetitions: the median leaves out one repetition a loaded machine stalled (2 average it in)
+        found = ablate.ablate(self.store, self.run_id, candidate, repetitions=3, smoke=False)
         names = [row["name"] for row in found["variants"]]
         self.assertEqual(names, ["full", "set:fast=true"])
         self.assertEqual({row["state"] for row in found["variants"]}, {"measured"})

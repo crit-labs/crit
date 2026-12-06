@@ -279,6 +279,8 @@ class ComposedModel(Shape):
         self.recurrence, self.router, self.experts = parts.get("recurrence"), parts.get("router"), parts.get("experts")
         self.drafter = parts.get("drafter")
         self.fused_norms = "norms:fused" in parts.facts("norms")
+        # The projections' activation forms the norms plugin's row functions also write (crit_plugins.quantized)
+        self.quantize_forms = tuple(getattr(self.norms, "quantize", ()) or ())
         from crit_plugins.kernels import quality_mode
         self.speed = quality_mode() == "speed"
         # Speed mode: short convolutions read their 16-bit rows as they are (their outputs in 16 bits), not FP32 copies
@@ -1244,8 +1246,8 @@ class ComposedModel(Shape):
         return self.rounds.native_rounds(library, [self.width] * self.rounds.rows, mode="sampled")
 
     # -- the arithmetic --------------------------------------------------------------------------------------------------
-    def _norm(self, x, weight, residual=None):
-        return self.norms.rms_norm(x, weight, self.eps, offset=self.norm_offset, residual=residual)
+    def _norm(self, x, weight, residual=None, **quantize):
+        return self.norms.rms_norm(x, weight, self.eps, offset=self.norm_offset, residual=residual, **quantize)
 
     def _reserve(self, batch, pools):
         return {key: self.pools[key].reserve(batch) for key in pools}

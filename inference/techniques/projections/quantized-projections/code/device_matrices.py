@@ -1215,7 +1215,8 @@ def _decoded(x, m, decode, gemm, dtype=None, finish=None, out_dtype=None, defaul
 
 def _tile(x, m, out_dtype, phase):
     """Rows through mma-rows (64 a call), in out_dtype (BF16 unless FP32 or FP16 is asked for), the activations as
-    `phase` (decode or prompt) takes them."""
+    `phase` (decode or prompt) takes them; rows that carry themselves in the activations' form (_carried) as they
+    are, without the pre-pass."""
     import torch
     from . import device_nvfp4
     scratch, partial = call_buffers(x.device, "scratch", "partial")
@@ -1224,14 +1225,54 @@ def _tile(x, m, out_dtype, phase):
     acts = m.mma_acts[phase]
     dtype = out_dtype if out_dtype in (torch.float32, torch.float16) else torch.bfloat16
     out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
-    x16 = device_nvfp4._aligned(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
     w, scales, row_scale, blocked, g = _tile_operands(m)
     zp = {"zeros": m.tensors["zeros"], "group": m.group} if m.mma_weights == "int4_zp" else {}
+    quantized = _carried(x, m, acts)
+    if quantized is None:
+        x16 = device_nvfp4._aligned(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
     for r0 in range(0, x.shape[0], TILE_ROWS):
         r1 = min(x.shape[0], r0 + TILE_ROWS)
-        m.mma.mm_rows(x16[r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked, groups, warps,
-                      splits, scratch, partial, counters, **zp)
+        if quantized is not None:
+            m.mma.mm_rows(quantized[0][r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked,
+                          groups, warps, splits, None, partial, counters, act_scale=quantized[1][r0:r1], **zp)
+        else:
+            m.mma.mm_rows(x16[r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked, groups,
+                          warps, splits, scratch, partial, counters, **zp)
     return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
+
+
+QUANTIZED = {"fp8_rows": "fp8_rows"}   # mma-rows' activations -> the form rows carry them in (crit_plugins.quantized)
+
+
+def _carried(x, m, acts):
+    """(values, scale) of rows x that carry themselves as mma-rows' `acts` quantizes them (crit_plugins.quantized:
+    written by the kernel that made the rows, the pre-pass's bits), where the matrix's build takes them; else None."""
+    from crit_plugins.quantized import carried
+    form = QUANTIZED.get(acts)
+    if form is None or acts not in getattr(m.mma, "QUANTIZED", ()):
+        return None
+    found = carried(x, form)
+    if found is None or found[0].shape != (x.shape[0], m.columns) or found[0].stride(1) != 1 \
+            or found[0].stride(0) % 8 or found[0].data_ptr() % 16 or not found[1].is_contiguous():
+        return None
+    return found
+
+
+def activation_form(m, rows, prompt):
+    """The form (crit_plugins.quantized.FORMS) a call of `rows` rows in that phase reads its rows in where they
+    carry it, or None where the call's path quantizes or multiplies the rows itself: matmul's routing, a matrix on
+    mma-rows' tiles whose activations there are quantized."""
+    if getattr(m, "mma", None) is None or m.format in ("int4_zp", "fp8:block"):
+        return None
+    if prompt and rows <= m.decode_rows:
+        rows = m.decode_rows + 1   # a short prompt chunk is padded past the decode rows
+    if rows <= m.decode_rows:
+        acts = None if rows <= m.gemv_rows else m.mma_acts["decode"]
+    elif getattr(m, "gemm", "provider") == "tile":
+        acts = m.mma_acts["decode"]
+    else:
+        acts = m.mma_acts["prompt"] if rows <= m.tile_rows else None
+    return QUANTIZED.get(acts) if acts in getattr(m.mma, "QUANTIZED", ()) else None
 
 
 def matmul(x, m, out_dtype=None, prompt=False):
@@ -1255,7 +1296,7 @@ def _matmul(x, m, out_dtype=None, prompt=False):
         import torch
         padded = torch.zeros(m.decode_rows + 1, x.shape[1], dtype=x.dtype, device=x.device)
         padded[:x.shape[0]] = x
-        return _matmul(padded, m, out_dtype)[:x.shape[0]]
+        return _matmul(_padded_carry(x, padded), m, out_dtype)[:x.shape[0]]
     if m.format == "int4_zp":
         return _int4_matmul(x, m, out_dtype)
     if m.format == "fp8:block":
@@ -1281,6 +1322,21 @@ def _matmul(x, m, out_dtype=None, prompt=False):
     return _prompt_rows(x, m, out_dtype)
 
 
+def _padded_carry(x, padded):
+    """padded (x's rows, then zero rows) carrying what x carries, the zero rows' with zero scales (their outputs are
+    zeros, and dropped)."""
+    import torch
+    from crit_plugins.quantized import attach, carried
+    for form in QUANTIZED.values():
+        found = carried(x, form)
+        if found is not None:
+            tensors = tuple(torch.zeros(padded.shape[0], *t.shape[1:], dtype=t.dtype, device=t.device) for t in found)
+            for wide, t in zip(tensors, found):
+                wide[:x.shape[0]] = t
+            attach(padded, form, tensors)
+    return padded
+
+
 def _prompt_tile(x, m, out_dtype):
     """Prompt rows through mma-rows' prompt tile (gemm tile): the decode rows' activations and the matrix's plan, so
     every output has the bits the row has as a decode row; in out_dtype (BF16 unless FP32 or FP16 is asked for).
@@ -1296,8 +1352,13 @@ def _prompt_tile(x, m, out_dtype):
     acts = m.mma_acts["decode"]
     dtype = out_dtype if out_dtype in (torch.float32, torch.float16) else torch.bfloat16
     out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
-    x16 = device_nvfp4._aligned(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
     w, scales, row_scale, blocked, g = _tile_operands(m)
+    quantized = _carried(x, m, acts)
+    if quantized is not None:   # the rows as their kernel quantized them: no pre-pass, no scratch, one call
+        m.mma.mm_prompt(quantized[0], w, out, m.mma_weights, scales, row_scale, acts, g, blocked, splits, None,
+                        act_scale=quantized[1], **_prompt_parts(x.device, m.mma, acts, partial))
+        return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
+    x16 = device_nvfp4._aligned(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
     if acts == "nvfp4_mma":   # the FP4 prompt tile's scratch: codes, then block scales of rows padded to 128
         row = m.columns // 2 + (m.columns // 16 + 3) // 4 * 4
         if x.shape[0] * row > SCRATCH_BYTES and WORKSPACE_BYTES > SCRATCH_BYTES:

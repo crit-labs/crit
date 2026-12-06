@@ -5,7 +5,7 @@ layer the keys and values the drafter makes of the committed positions' rows (it
 A layer that reads only a window of positions keeps a ring of R = window + block positions instead of every position,
 each position written at p % R and p % R + R, so any span of up to R positions reads as one contiguous run of columns,
 and one column more (2R) that no read reaches, where catch-up's unused columns land (`ring`, `columns`, `spots`,
-`span`). A prompt's rows are written as its chunks run (`prompt`), into the session, and copied into the slot it decodes
+`columns_at`, `span`). A prompt's rows are written as its chunks run (`prompt`), into the session, and copied into the slot it decodes
 in (`seed_session`); each round's committed positions are written from the kept feature rows (`catch_up`).
 
 The drafter technique's head extends FeatureCache and gives `cache_rows(taps, positions, prompt=False, tokens=None)`:
@@ -34,6 +34,15 @@ def spots(torch, r, tokens, positions):
         return (positions,)
     unused, at = positions == tokens - 1, positions % r
     return tuple(torch.where(unused, torch.full_like(at, 2 * r), at + o) for o in (0, r))
+
+
+def columns_at(torch, r, tokens, positions):
+    """spots() as one index tensor, [n] (r == 0) or [2][n] (a ring's two columns of each position): what put()
+    writes a layer's rows at in one indexed write a tensor."""
+    if not r:
+        return positions
+    at = positions % r
+    return torch.where(positions == tokens - 1, 2 * r, torch.stack([at, at + r]))
 
 
 def span(r, first, last):
@@ -109,16 +118,25 @@ class FeatureCache:
     def cache_rows(self, taps, positions, prompt=False, tokens=None):
         raise NotImplementedError
 
-    def put(self, i, slots, positions, k, v):
-        """Layer i's rows k, v [n][kv][dim] into the slots' cache at positions (both [n])."""
-        for at in spots(self.torch, self.rings[i], self.tokens, positions):
-            self.k[i][slots, :, at] = k
-            self.v[i][slots, :, at] = v
+    def put(self, i, slots, positions, k, v, at=None):
+        """Layer i's rows k, v [n][kv][dim] into the slots' cache at positions (both [n]); at: the columns of those
+        positions (columns_at) where the caller holds them already (several layers of one ring written at the same
+        positions). One indexed write a tensor: a ring's two columns of a position are one index [2][n], which the
+        rows broadcast over, on the cache seen as [slots][columns][kv][dim] (the indices side by side)."""
+        if at is None:
+            at = columns_at(self.torch, self.rings[i], self.tokens, positions)
+        self.k[i].transpose(1, 2)[slots, at] = k
+        self.v[i].transpose(1, 2)[slots, at] = v
 
     def write(self, slots, positions, rows):
-        """rows (from cache_rows) into the slots' cache at positions (both [n])."""
+        """rows (from cache_rows) into the slots' cache at positions (both [n]): the positions' columns once a
+        ring, whatever the layers that keep it."""
+        held = {}
         for i, (k, v) in enumerate(rows):
-            self.put(i, slots, positions, k, v)
+            r = self.rings[i]
+            if r not in held:
+                held[r] = columns_at(self.torch, r, self.tokens, positions)
+            self.put(i, slots, positions, k, v, held[r])
 
     def seed_feature(self, slot, hidden):
         self.features[slot, 0].copy_(hidden)

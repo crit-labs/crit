@@ -7,9 +7,10 @@ The order of every output's sum depends on N, K and `splits` only, and plan()'s 
 16 rows, in a prompt's tile of any length, on any GPU. plan() picks `groups` and `warps` (speed only) from the build's
 tuning for the matrix (kernel.json's structures decode-tile and fp4-tile).
 
-Quantized activations go through a pre-pass into `scratch` (scratch_bytes); splits > 1 add their partial sums in
-`partial` (partial_elements) with one int32 counter a row tile in `counters` (row_tiles(N, 1, warps): calls of more
-than 32 rows take one group a warp; zeros, left zero). Calls that share those buffers run in stream order; nothing allocates and nothing waits for the host, so a CUDA graph captures a
+Quantized activations go through a pre-pass into `scratch` (scratch_bytes); splits > 1 store their partial sums in
+`partial` (partial_elements) and a launch after the tiles' adds them in split order (acts nvfp4_mma: a row tile's last
+CTA, by one int32 counter a row tile in `counters`, row_tiles(N, 1, warps): calls of more than 32 rows take one group
+a warp; zeros, left zero; mm_rows takes both buffers whatever the acts). Calls that share those buffers run in stream order; nothing allocates and nothing waits for the host, so a CUDA graph captures a
 call. The activations' quantizers alone (quantize_fp8_rows, quantize_nvfp4) give a provider's GEMM the same
 activations (cuBLASLt's FP8 and NVFP4 block-scaled GEMMs for prompt rows).
 
@@ -37,8 +38,9 @@ VALUES = {name: int(ops.step_values(code)) for name, code in WEIGHTS.items()}   
 MAX_WARPS, MAX_SPLITS = 4, 32
 WARPS = 4          # warps a CTA, each its own 16 x groups matrix rows
 PROMPT_TOKENS = 64   # activation rows a CTA of mm_prompt takes, untuned (structure prompt-tile's PT)
+QUANTIZED = ("fp8_rows",)   # the acts mm_rows and mm_prompt take already quantized (act_scale)
 
-__all__ = ["ACTS", "FP4_STEP", "ORDERS", "MAX_ROWS", "PROMPT_TOKENS", "STEP", "VALUES", "WEIGHTS", "eligible", "fp4_mma",
+__all__ = ["ACTS", "FP4_STEP", "ORDERS", "MAX_ROWS", "PROMPT_TOKENS", "QUANTIZED", "STEP", "VALUES", "WEIGHTS", "eligible", "fp4_mma",
            "interleave_glu", "mm_prompt", "mm_rows", "order_splits", "partial_elements", "plan", "prompt_ctas", "quantize_fp8_rows", "quantize_nvfp4", "row_tiles",
            "scratch_bytes"]
 
@@ -118,7 +120,8 @@ def partial_elements(tokens: int, rows: int, splits: int) -> int:
 
 def mm_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str, scales=None, row_scale=None,
             acts: str = "bf16", input_scale: float = 1.0, blocked: bool = False, groups: int = 1, warps: int = WARPS,
-            splits: int = 1, scratch=None, partial=None, counters=None, zeros=None, group: int = 0, glu: bool = False):
+            splits: int = 1, scratch=None, partial=None, counters=None, zeros=None, group: int = 0, glu: bool = False,
+            act_scale=None):
     """out [M][N] (FP32, BF16 or FP16) = x [M][K] (M 1..64, BF16, rows on 16-byte boundaries) times the matrix w.
     acts: bf16 (x as it is), fp8_rows (FP8 weights: each row in E4M3 by its own scale amax * fp32(1 / 448), at least
     1e-12; out = sum * row_scale * the row's scale), nvfp4 (NVFP4 weights: each 16-value block in E2M1 under
@@ -128,15 +131,18 @@ def mm_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str, s
     order). groups, warps, splits: plan()'s (with the acts). int4_zp weights: scales FP16 and zeros uint8 [N][K /
     group]. glu: w holds an MLP's gate and up rows interleaved by eights (interleave_glu), N a multiple of 16, and
     out [M][N / 2] is silu(gate) * up of the two projections as they would be stored (each rounded to out's dtype),
-    one rounding after the product."""
+    one rounding after the product. act_scale (FP32 [M], acts fp8_rows: QUANTIZED): x holds the rows as the
+    quantizer gives them, each E4M3 value in BF16 (what quantize_fp8_rows' codes decode to), and act_scale their
+    scales, written by the kernel that made the rows: the call launches no pre-pass and takes no scratch, and every
+    output has the bits it has with x the unquantized rows."""
     ops.mm_rows(x, w, scales, row_scale, WEIGHTS[weights], ACTS[acts], float(input_scale), blocked, groups, warps,
-                splits, scratch, partial, counters, out, zeros, int(group), int(bool(glu)))
+                splits, scratch, partial, counters, out, zeros, int(group), int(bool(glu)), act_scale)
     return out
 
 
 def mm_prompt(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str, scales=None, row_scale=None,
               acts: str = "bf16", input_scale: float = 1.0, blocked: bool = False, splits: int = 1, scratch=None,
-              zeros=None, group: int = 0, glu: bool = False, partial=None, counters=None):
+              zeros=None, group: int = 0, glu: bool = False, partial=None, counters=None, act_scale=None):
     """out [M][N] = x [M][K] times the matrix w for any number of rows M >= 1 (the prompt tile), every element with
     the bits mm_rows gives it for the same matrix, acts and splits (plan()'s, the matrix's): a prompt row equals the
     same row decoded alone or batched, so a prompt's tokens score as they are served. Each decoded weight serves
@@ -145,9 +151,10 @@ def mm_prompt(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str,
     element with the bits mm_rows gives it on the FP4 MMA with plan(..., acts="nvfp4_mma")'s splits. glu: as
     mm_rows'. partial (FP32) and counters (int32 zeros, left zero), given together: with splits > 1, a tile's splits
     run in several CTAs (prompt_ctas) where the partial sums fit, each split's chain stored and added in split order,
-    so the bits stay those of one CTA running them all; a short prompt or a narrow matrix then fills the GPU."""
+    so the bits stay those of one CTA running them all; a short prompt or a narrow matrix then fills the GPU.
+    act_scale: as mm_rows' (rows already quantized: no pre-pass, no scratch)."""
     ops.mm_prompt(x, w, scales, row_scale, WEIGHTS[weights], ACTS[acts], float(input_scale), blocked, splits, scratch,
-                  out, zeros, int(group), int(bool(glu)), partial, counters)
+                  out, zeros, int(group), int(bool(glu)), partial, counters, act_scale)
     return out
 
 

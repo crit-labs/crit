@@ -20,6 +20,10 @@
     {
       "path": "models/techniques/drafters/dflash-drafter/code/dflash_drafter.py",
       "purpose": "The drafter technique (DRAFTERS), its draft head (DFlashHead) and the arithmetic both the head and the tests' host reference run (context, block, candidates, select)"
+    },
+    {
+      "path": "models/techniques/drafters/dflash-drafter/code/reference.py",
+      "purpose": "The FP64 reference of its grouped dynamic convolution (operations.json), which crit's kernel row-ops is held to"
     }
   ],
   "reads": {

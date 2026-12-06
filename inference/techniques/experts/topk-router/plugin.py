@@ -27,6 +27,8 @@ def order_keys(torch, values):
 
 
 class TopKRouter:
+    typed = True   # select() reads logits in their dtype and takes weights_dtype (a model's probe)
+
     def __init__(self, options):
         options = dict(options)
         use_kernel = options.pop("kernel", True)
@@ -69,19 +71,38 @@ class TopKRouter:
         while len(self._bias) > BIASES:   # a model has a bias a layer: more means fresh tensors each call
             self._bias.pop(next(iter(self._bias)))
 
-    def select(self, logits, top, bias=None):
-        """The device form: (ids [tokens][top] int64, weights [tokens][top] FP32) by route()'s rule."""
+    def select(self, logits, top, bias=None, weights_dtype=None):
+        """The device form: (ids [tokens][top] int64, weights [tokens][top] FP32) by route()'s rule, of logits in
+        FP32, BF16 or FP16 (their FP32 values). weights_dtype BF16 or FP16: each weight the FP32 value of its rounding
+        to that dtype (a model that keeps its routing weights at its hidden dtype). Where crit's kernel reads the
+        logits' dtype and rounds (its DTYPES), the casts are in its launch; else torch's, around it: the same bits."""
         import torch
+        if weights_dtype is torch.float32:
+            weights_dtype = None
         rule = replace(self.routing, correction_bias=bias is not None)
         tokens, experts = logits.shape
         rule.validate(experts, top)
-        x = logits.float()
-        b = self._device_bias(bias, x.device) if bias is not None else None
-        if (self.kernel is not None and x.is_cuda and rule.selected_groups >= rule.groups
+        b = self._device_bias(bias, logits.device) if bias is not None else None
+        if (self.kernel is not None and logits.is_cuda and rule.selected_groups >= rule.groups
                 and experts <= self.kernel.MAX_EXPERTS and top <= self.kernel.MAX_TOP):
+            native = logits.dtype in getattr(self.kernel, "DTYPES", (torch.float32,))   # none: a kernel built before
+            x = logits if native else logits.float()
             x = x if x.stride(-1) == 1 else x.contiguous()
-            return self.kernel.route(x, top, b, rule.scoring == "softmax", rule.score_before_selection,
-                                     rule.renormalize, rule.renormalize_epsilon, rule.renormalize_floor, rule.scaling)
+            args = (x, top, b, rule.scoring == "softmax", rule.score_before_selection, rule.renormalize,
+                    rule.renormalize_epsilon, rule.renormalize_floor, rule.scaling)
+            if weights_dtype is None:
+                return self.kernel.route(*args)
+            if hasattr(self.kernel, "DTYPES"):
+                return self.kernel.route(*args, weights_dtype=weights_dtype)
+            ids, weights = self.kernel.route(*args)
+            return ids, weights.to(weights_dtype).float()
+        ids, weights = self._torch_select(logits.float(), top, b, rule)
+        return ids, weights if weights_dtype is None else weights.to(weights_dtype).float()
+
+    def _torch_select(self, x, top, b, rule):
+        """select() in torch operations: a rule with a group limit, the CPU, or no kernel."""
+        import torch
+        tokens, experts = x.shape
         if not rule.score_before_selection:
             scores = x
         else:

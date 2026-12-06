@@ -147,6 +147,38 @@ language-model section, the wavelength-banded rope type).
 [test_model_neutral.py](../tests/test_model_neutral.py) holds these rules in crit's CI (the lint job, and the host
 tests) and as a fast CPU test: `python tests/test_model_neutral.py`.
 
+## One launch a block
+
+A decode or verify round is a sequence of logical blocks: a norm, an attention or a recurrent mixer, a routed
+feed-forward block, the mix of several residual streams, a draft step, the head. The target is about one kernel
+launch a block, and no framework operations between the blocks.
+
+- **Why.** A kernel in a captured graph costs about a microsecond however little it does, so past a few hundred
+  tokens a second the launches are a cost of their own: a round of 2,800 launches spends a quarter of its time
+  launching. A block computed as a chain of torch operations (a cast, a division, a fill, a product, a slice made
+  contiguous) is also the less readable form of it: the block's arithmetic is spread over calls that each allocate
+  and round.
+- **The rule.** Where a technique's decode path chains tensor operations, the fix is one fused kernel or Triton
+  program for that block, a [kernel template](#interfaces-not-instances) with its knobs, its torch fallback and,
+  where prompt rows must keep the decode bits, a prompt form of the same order. A probe keeps an installed older
+  kernel working (the technique falls back to the chain).
+- **Not a megakernel.** A block is the unit because a block is what another model reuses: a norm, a mix or a
+  product fused with its neighbour ties two techniques together and has to be written again for the next
+  architecture. Two blocks share a launch only through an interface both already have (a kernel that writes its
+  rows in the form the next block's product reads, `crit_plugins.quantized`), and only where a measurement shows
+  the shared launch is faster: fewer launches is not the measure, the round's time is.
+- **Where one launch stops.** A launch is saved only where its work does not wait on the launch before it. Steps
+  that each need the whole result of the step before (a product whose rows feed a second product) need a barrier
+  between them inside one kernel, and a barrier costs what a launch costs; a matrix product also belongs to the
+  projections' tensor-core tiles, which a block's own kernel cannot match in scalar code. Such a block is one
+  launch a step, with nothing of the framework between the steps: the elementwise work between two products is one
+  kernel that reads the first product's rows and writes the second's input in the form it multiplies
+  ([streams](../models/techniques/residuals/streams/README.md#launches) measured both).
+- **Watching it.** `crit eval kernels` reports a decode's launches a round, the framework's own operations among
+  them and each term's ([Kernel profile](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#kernel-profile)).
+  A change to a decode path states the count before and after, and a block that stays above one launch says why
+  in its README.
+
 ## Hardware
 
 - Derive hardware-dependent choices from measurements (`crit eval probe`, device
@@ -198,6 +230,8 @@ declares and the official code ignores).
   ([model-neutral code](#model-neutral-code)); in a doc only as an example or as a measurement's source.
 - For a model technique: does it read only the names its entry declares, through the layout, so another model's
   layout could compose it? Is it engine-tested on tiny random checkpoints in two checkpoint layouts?
+- For a decode path: is each logical block about one launch, with no framework operations between the blocks
+  ([one launch a block](#one-launch-a-block)), and what did the launches a round measure before and after?
 - For a kernel: is every speed-only constant a knob and every device limit read from
   the device; is a new instruction behind a feature check with the other GPUs' path
   beside it and tested on the reference GPU; does a new structure sit beside the one

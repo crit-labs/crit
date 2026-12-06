@@ -4,10 +4,12 @@ default knobs), and where that kernel cannot be built here (no Triton or CUDA, c
 torch-norms' arithmetic (code/torch_norms.py). No library kernel runs a call: FlashInfer's norms and activation
 products are the kernel's yardstick (its bench), not a path of the plugin.
 
-The fused forms (norms:fused: rms_norm_rope_pair, rope_pair, stream_add_norm) are one launch of the kernel where the
-separate calls take two; each output has the bits the plugin's separate calls give it.
+The fused forms (norms:fused: rms_norm_rope_pair, rope_pair, stream_add_norm, silu_gates, gated_add) are one launch of
+the kernel where the separate calls, or torch's operations, take two or more; each output has the bits those give it.
+silu_gates and gated_add on a kernel built before them are those calls and operations (facts: kernel_composes).
 
 The choice of kernel or torch is made once, when the plugin is created, so a process never mixes the two."""
+from functools import partial
 from pathlib import Path
 
 from crit_plugins.kernels import load_kernel
@@ -29,6 +31,16 @@ class FusedNorms(rows.Rows):
         self.source = kernel if kernel is not None else torch_norms
         for name in torch_norms.OPERATIONS:
             setattr(self, name, getattr(self.source, name))
+        # A fused form newer than the kernel built here is its separate calls, through this plugin's own operations
+        # (the same bits either way), and the facts name it
+        self.composed = [name for name in torch_norms.COMPOSED if kernel is not None and not hasattr(kernel, name)]
+        for name in torch_norms.COMPOSED:
+            setattr(self, name, getattr(torch_norms if kernel is None or name in self.composed else kernel, name))
+        if kernel is not None and "silu_gates" in self.composed:
+            self.silu_gates = partial(torch_norms.silu_gates, product=self.sigmoid_mul)
+        # The projections' activation forms the kernel's row functions also write their rows in (quantize=form:
+        # crit_plugins.quantized), none on the torch arithmetic or a kernel built before them
+        self.quantize = tuple(getattr(kernel, "QUANTIZE", ())) if kernel is not None else ()
 
     def facts(self):
         """Which code serves the device form (the engine's facts carry it, beside the kernel's record: tuned, built or
@@ -36,6 +48,10 @@ class FusedNorms(rows.Rows):
         found = {"kernel": KERNEL if self.kernel is not None else "torch fallback"}
         if self.lacking:
             found["kernel_lacks"] = self.lacking
+        if self.composed:
+            found["kernel_composes"] = self.composed
+        if self.quantize:
+            found["quantize"] = list(self.quantize)
         return {"norms": found}
 
     def exactness(self):

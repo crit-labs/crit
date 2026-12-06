@@ -330,6 +330,8 @@ CONTRACTS = {c.id: c for c in (
              Close(1e-4, 1e-4), "f and a given", (("low-rank", Close(0.0, 0.0, 2e-2)),)),
     Contract("span-attention", _from_file("models/techniques/drafters/block-drafter/code/reference.py",
                                           "span_attention"), _ATTENTION, "the span's keys and values as stored (BF16)"),
+    Contract("dynamic-conv", _from_file("models/techniques/drafters/dflash-drafter/code/reference.py", "dynamic_conv"),
+             Close(2e-5, 2e-5), "FP32 products, the taps added in tap order"),
     Contract("expert-residency", None, Bits("device_cache.LayerDirectory's plans (device-expert-cache)"),
              "the slot tables, copies and counters plan for plan, the slots' bundles byte for byte, checked against "
              "the host twin in device-expert-cache's tests"),

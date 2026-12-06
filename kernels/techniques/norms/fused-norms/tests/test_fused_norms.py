@@ -25,6 +25,13 @@ def normal(g, *shape, scale=1.0, dtype=torch.float32):
     return (torch.randn(*shape, generator=g) * scale).to(dev, dtype)
 
 
+def same_bits(a, b):
+    """Equal bit for bit, NaNs included."""
+    ints = {2: torch.int16, 4: torch.int32}
+    return a.dtype == b.dtype and torch.equal(a.contiguous().view(ints[a.element_size()]),
+                                              b.contiguous().view(ints[b.element_size()]))
+
+
 def inv_freq(rotary, theta):
     return (1.0 / theta ** (torch.arange(0, rotary, 2, dtype=torch.float64) / rotary)).float().to(dev)
 
@@ -456,6 +463,60 @@ def test_a_row_added_into_the_streams_with_their_norms_is_the_two_calls(dtype):
     for bad in (lambda: fn.stream_add_norm(odd, row[:3], weights, None, 1e-6),
                 lambda: fn.stream_add_norm(odd, row, weights[:, :2], None, 1e-6),
                 lambda: fn.stream_add_norm(odd[:, 0], row, None, None, 1e-6)):
+        with pytest.raises(ValueError):
+            bad()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_a_low_rank_mixs_activation_and_gates_are_the_divide_and_two_products(dtype):
+    g = gen(37)
+    for n, rank, divisor, scale in ((272, 256, 4.0, 2.0), (272, 272, 4.0, 2.0), (100, 37, 3.0, 1.0),
+                                    (4160, 4096, 1.0, 0.5), (20000, 16384, 7.0, 2.0)):
+        for T in (1, 4, 9, 100):
+            x = normal(g, T, n, scale=6, dtype=dtype)
+            x[0, 0], x[-1, -1] = float("nan"), float("inf")
+            d = x.float() / divisor
+            y, w = fn.silu_gates(x, rank, divisor, scale)
+            assert y.dtype == dtype
+            assert same_bits(y, fn.sigmoid_mul(d[:, :rank], d[:, :rank], out_dtype=dtype))
+            if n == rank:
+                assert w is None
+                continue
+            assert w.dtype == torch.float32
+            assert same_bits(w, fn.sigmoid_mul(torch.full_like(d[:, rank:], scale), d[:, rank:]))
+            close(w[1:], scale * torch.sigmoid(d[1:, rank:].double()), torch.float32)
+        view = normal(g, 5, n + 3, dtype=dtype)[1:, 3:]                      # an unaligned view of other rows
+        y, w = fn.silu_gates(view, rank, divisor, scale, out_dtype=torch.float32)
+        expected = fn.silu_gates(view.contiguous(), rank, divisor, scale, out_dtype=torch.float32)
+        assert same_bits(y, expected[0]) and (w is None or same_bits(w, expected[1]))
+    x = normal(g, 4, 272, dtype=dtype)
+    for bad in (lambda: fn.silu_gates(x, 0), lambda: fn.silu_gates(x, 273), lambda: fn.silu_gates(x[0], 256),
+                lambda: fn.silu_gates(x.cpu(), 256)):
+        with pytest.raises(ValueError):
+            bad()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_a_gated_add_is_torchs_product_and_sum(dtype):
+    g = gen(41)
+    for width in (64, 2048, 2560, 5000):
+        for T in (1, 4, 9, 100):
+            x, y = normal(g, T, width, scale=3), normal(g, T, width, scale=3, dtype=dtype)
+            gate = normal(g, T, 1).sigmoid()
+            x[0, 0], y[-1, -1] = float("nan"), float("inf")
+            for out_dtype in (dtype, torch.float32):
+                assert same_bits(fn.gated_add(x, y, gate, out_dtype=out_dtype),
+                                 (x + gate * y.float()).to(out_dtype))
+                assert same_bits(fn.gated_add(x, y, out_dtype=out_dtype), (x + y.float()).to(out_dtype))
+            assert same_bits(fn.gated_add(x, y, gate.view(T).to(torch.bfloat16)),
+                             x + gate.to(torch.bfloat16).float() * y.float())
+            raw = normal(g, T, 1, scale=3)
+            close(fn.gated_add(x[1:], y[:-1], raw[1:], activation="sigmoid"),
+                  x[1:].double() + torch.sigmoid(raw[1:].double()) * y[:-1].double())
+            out = torch.empty(T, width, dtype=dtype, device=dev)
+            assert fn.gated_add(x, y, gate, out_dtype=dtype, out=out) is out
+    for bad in (lambda: fn.gated_add(x, y[:, :8]), lambda: fn.gated_add(x, y, gate[:1]),
+                lambda: fn.gated_add(x, y, gate, activation="relu"), lambda: fn.gated_add(x[0], y[0])):
         with pytest.raises(ValueError):
             bad()
 

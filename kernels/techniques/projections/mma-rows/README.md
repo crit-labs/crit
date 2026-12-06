@@ -37,8 +37,8 @@ serial decoding.
 
 `mm_prompt` multiplies any number of rows, each output with the bits `mm_rows` gives the same row (the same matrix,
 activations and splits): the same MMA with every operand where the decode tile puts it, the same steps and sub-steps
-of K in the same order, each split of K a chain from zero, the splits added in split order as the decode tile's last
-CTA adds them, the same scales after the sum. A prompt's rows then score exactly as the same tokens decode (an engine
+of K in the same order, each split of K a chain from zero, the splits added in split order as the decode tile's
+sums are, the same scales after the sum. A prompt's rows then score exactly as the same tokens decode (an engine
 whose served and scored log-probabilities must agree), while a CTA reuses each decoded weight for 64 rows as a GEMM
 does: 8 warps of 16 matrix rows each, the 64 rows' sub-steps staged in shared memory (cp.async, three buffers and one
 barrier a sub-step, knob PS; a swizzle that keeps the B fragments' reads free of bank conflicts), every split of K in
@@ -175,13 +175,46 @@ read from the build's `crit_tuning.h` at the call (the parts, capped at the spli
 as is PR 0's choice; SW, SPF, HOIST, PW, PR, PT, PS and PF are template parameters the build's `crit_tuning.h` picks per matrix and row count (a build
 holds only the staged tiles its tuning names).
 
+## Rows the caller quantized
+
+With FP8 activations (`fp8_rows`) every call starts with a pre-pass, one kernel that writes each row's E4M3 values
+(held in BF16) and its scale into the scratch; the tiles then read those. A caller whose own kernel made the rows
+can write the same values and scales there and pass them: `mm_rows(values, ..., "fp8_rows", ..., scratch=None,
+act_scale=scale)` and `mm_prompt(..., act_scale=scale)` launch no pre-pass and need no scratch. `values` are
+`quantize_fp8_rows`' codes widened to BF16 ([M][K], rows on 16-byte boundaries), `scale` FP32 [M]. The tiles are the
+same kernels reading the same values and scales, so the outputs are the pre-pass's bits
+([tests/test_mma_rows.py](tests/test_mma_rows.py), [tests/test_prompt_tile.py](tests/test_prompt_tile.py)).
+`QUANTIZED = ("fp8_rows",)` names the activations a build takes this way: a caller probes it and falls back to the
+pre-pass on a build without it. On an RTX 5090 the pre-pass costs 0.5 to 0.9 us of a decode call in a captured
+graph (it overlaps the tile under programmatic dependent launch), so this pays only where the caller's kernel
+quantizes for less.
+
+## The splits' sums in a launch of their own
+
+With splits > 1 a decode call is two launches: the tiles' kernel, whose CTAs each store their split's partial sums, and
+`split_sums_kernel`, its programmatic dependent, which adds every output's partial sums in split order and finishes
+it, one thread an output (a glu pair), the loads of eight splits in flight before their additions. The additions and
+their order are the ones a row tile's last CTA made before (after a fence, a counter and a barrier, all of the tile's
+loads in one CTA), so the bits are unchanged, on every plan and for the prompt tile's rows; an engine takes it with
+its next kernel build and nothing else. Graph-timed on an RTX 5090, us a call at 8 rows, before and after, as
+identical calls back to back: 272 x 8192 FP8 in 16 splits 10.4 and 6.2; 257 x 2048 BF16 in 8 splits 5.6 and 3.3;
+1024 x 2048 FP8 in 4 splits 7.8 and 6.2; 2048 x 4096 FP8 in 8 splits 10.5 and 8.0; 12352 x 2048 FP8 in 3 splits 21.7
+and 20.2; at 64 rows 47 and 14 for the first. With another launch on the outputs between two calls, as a model runs
+them, the gain is smaller: 11.1 and 8.6 for the first shape at 8 rows, 9.1 and 8.1 at 4 rows. A split call is one
+launch more. On a served engine (Qwen4-35B-A3B NVFP4, 289 split calls a verify round) both forms captured in one
+load and replayed in turn gave a round 4.9 % shorter at draft width 4 (9,482 to 9,019 us) and 6.1 % at width 7
+(10,254 to 9,629 us), the same in a second load; two loads of one form differ by more than that. Variants that
+kept the reduce in the tiles' kernel gained less (the loads hoisted: 9.2 for the first shape; eight outputs a
+thread: 9.4), and without its fences it is not safe. The FP4 MMA's tile (acts nvfp4_mma) still reduces in its last
+CTA, by the counters.
+
 ## The staged decode tile
 
 At 9 to 16 rows the register tile's cost is its activations: each warp reads its B fragments (64 bytes a token a
 sub-step) from L1 and L2 itself, so a call of 16 rows reads the activations once a warp, four times the weights' bytes
 on a 5,120-wide matrix (and the same activations broadcast to every token ran 15-20% faster: the reads, not the MMAs,
 were the cost). The staged tile (SW 4 or 8, up to 16 rows) runs the same chains, every MMA with the operands the
-register tile gives it in the same order, the same splits and the same reduce, so a row's bits are the register
+register tile gives it in the same order, the same splits and the same partial sums, so a row's bits are the register
 tile's whatever SW and SPF a row count takes; what changes is where the B fragments come from: a CTA of SW warps
 stages each step's activations of every token once in shared memory (cp.async, three steps in flight, one barrier a
 step, the 16-byte chunks XOR-swizzled by quad position and token parity so a read phase covers all 32 banks), and its
@@ -207,7 +240,8 @@ Plugins load the kernel with `crit_plugins.kernels.load_kernel("mma-rows", ...)`
 
 The tests load it with `crit_kernels.build.load("mma-rows")`. `tests/test_mma_rows.py`: the FP64 bounds for every
 format with and without splits of K, every row count 1 to 64 alone and batched bit for bit whatever the groups and
-warps, the quantizers' bits against the torch quantizers they follow, and graph capture with the counters left zero;
+warps, the splits' partial sums and their sum in split order, the quantizers' bits against the torch quantizers they
+follow, and graph capture with the counters left zero;
 where the FP4 MMA runs, its values against FP64 and the BF16-MMA W4A4 path, its rows' bits at every row count 1 to 64
 across warps and offsets, its capture with the pre-pass, and its refusals; a build with other knobs than the defaults
 takes its plan from the tuning and gives the default build's bits for the same plan (decode tile, FP4 MMA, prompt
