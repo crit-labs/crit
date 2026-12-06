@@ -9,6 +9,151 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-06
+
+### Overview
+
+crit 0.28.0 makes a prompt's first token and a decode round faster without changing a bit of what an engine
+computes: every change keeps the tokens the same. The work followed a comparison with another engine on a
+Qwen4-35B-A3B NVFP4 engine on an RTX 5090, which found the GPU waiting for Python through a third of a long prompt
+and nearly all of a short one, and a decode round of about 3,000 launches. Prompt chunks of models that read token
+windows or a block-sparse indexed attention now run as captured graphs, a drafter technique's prompt rows are
+computed inside the captured chunk, and Core's device memory readings, a state pool's staging and the memory work at
+a prompt's end take a fraction of the host time they took. On that engine the first token of a 45-token prompt comes
+in 25 ms where 0.27.0 took 114, and of a 14,590-token prompt in 1,300 ms where it took 1,750. In a decode round the
+copies to host memory are the captured graph's last nodes, a MoE block's shared-expert gate is opened in the sum's
+launch with torch's bits (the CUDA math library's exp and an IEEE division), and the drafters' bookkeeping makes
+what a round shares once: a draft of width 7 makes 416 launches where it made 592. sparse-indexer's scores read no
+key past every token's end (`past=False`), grouped-experts sorts a large call's routes on narrow keys, and
+indexed-attention builds a token's block list without a sort. crit 0.28.0 ships with crit-eval 0.9.1, as 0.27.0 did.
+
+### Added
+
+- Prompt chunks of a model whose blocks read token windows (ngram-rows' hashed n-grams) and of a block-sparse
+  indexed attention run as captured graphs. `PromptGraphs(..., history=)` makes the prompt batch carry the ids of
+  the sequence ahead of the chunk (`run(sequence, frontier, tokens, before=)`), and `batch.windows(count)` is each
+  token's window of ids, -1 before the sequence's first token; model-template asks the history its windows need,
+  and ngram-rows no longer keeps a chunk eager. A KV pool with the fact `kv:keys` gives
+  `slots_at(None, positions)` inside a captured prompt chunk (the staged prompt's rows, from its prompt table),
+  and indexed-attention scores a captured chunk's blocks with the sparse-indexer kernel over every block the pool
+  can hold, each token bounded by its own end; without the kernel a block-sparse indexed attention still keeps
+  chunks eager, named in the graphs' problems. Measured on the Qwen4-35B-A3B NVFP4 engine on an RTX 5090 with
+  `prompt_buckets` "16,64,128,512,1024,2048" against 0.27.0, with the kernel changes below, the same tokens: the
+  first token of a 45-token prompt in 30 ms where it took 114, of 346 tokens in 66 ms (137), of 1,644 tokens in
+  188 ms (204), of 14,590 tokens in 1,450 ms (1,747), medians of 5 over two loads each; the six captures hold
+  about 0.6 GiB of device memory. Tests: tests/test_prompt_graphs.py, attention-state tests/test_prompts.py,
+  qwen4-exp-model tests/test_device.py (captured chunks decode what eager chunks decode: on the CPU through the
+  graphs' eager form, on a GPU through the captures).
+
+### Changed
+
+- Core's device memory costs a request less host time. A device's readings take torch's allocator's counters as
+  the allocator keeps them (`torch.cuda.memory_stats_as_nested_dict`), where the flat form built a few hundred keys
+  at every reading (3.3 ms a request of a traced Qwen4-35B-A3B engine, read at every segment a step made and at
+  every release). The device's mapping granule is asked of the driver once, and an elastic range counts the bytes
+  backed from its start when its backing changes, not at every take of a growing buffer. Tests: tests/test_memory.py
+  (the counters' figures, and a device torch has not initialized).
+- attention-state makes a sparse step's launch metadata once a step. The block-sparse attention's launches read
+  each piece's page table from a device copy, which every layer of a step built again though it holds the step's
+  sequences and positions and nothing of a layer; the first layer's is kept for the step's others (ten layers of a
+  Qwen4-35B-A3B prompt chunk).
+- sparse-indexer's `scores` reads no key that lies past every token's end. A program (a tile of tokens times a
+  block of keys) whose keys all lie at or past its tokens' ends loads nothing and multiplies nothing, so a call
+  over every key a pool can hold, which a captured graph's fixed shape asks, costs what the keys below the ends
+  cost (a captured 14,590-token prompt of a Qwen4-35B-A3B engine at a 200,000-token context spent 119 ms of its
+  1,600 scoring the 50,000 blocks its pool can hold, 510 launches). `scores(..., past=False)` leaves such a
+  program's scores as they were in `out` instead of writing -inf (`select` asks it: its picks read nothing at or
+  past an end); the default writes them as before.
+  Tests: sparse-indexer tests/test_sparse_indexer.py (the scores' bits with slots that point outside the store past
+  the ends, with and without `past`, and `select`'s picks).
+- grouped-experts sorts a large call's routes on narrow keys. Past 1,024 routes the plan groups the routes by a
+  stable device sort of their experts' indices, which were int64: a radix sort makes a pass a byte of its keys'
+  type, eight for an index that fits one or two bytes, and in a captured graph each pass brought a memset node
+  (36 ms of gaps in a 14,590-token prompt of a Qwen4-35B-A3B engine, 280 sorts). The keys go in the narrowest type
+  that holds an expert's index, the same order: a sort of 16,384 routes takes 68 us where it took 184.
+- indexed-attention builds a token's block list without a sort. The list is the token's chosen blocks, ascending,
+  then the block the token lies in where that one is not complete; that block comes after every complete one, so
+  it is written right after the chosen ones (a scatter at their count) where the list was sorted as int64. Tests:
+  indexed-attention tests/test_indexed_attention.py (the lists against the sorted form).
+- A drafter technique's prompt rows are computed inside a captured prompt chunk. A head that keeps its own cache
+  (`FeatureCache`) made the keys and values of a chunk's positions after the chunk's replay: its products and norms
+  launched one by one from Python, their results taken from the step's memory (a 14,590-token prompt of a
+  Qwen4-35B-A3B engine with a DFlash drafter made 642 allocations of 1.58 GiB in all, and the step pool's segments
+  were made and freed with every chunk). model-template's chunk forward now returns the head's `cache_rows` of the
+  bucket's positions beside the feature rows (`chunk_rows`: a head that reads no token after a position), and
+  `FeatureCache.keep` places the chunk's real rows in the session with slices of the host's (`runs`: a ring's
+  columns as slices); `prompt` computes and keeps the rows of an eager chunk as before. A captured chunk's forward
+  may return several tensors (`PromptGraphs`). On that engine the rows a session seeds are the same bits for four
+  prompts and the tokens the same; the long prompt makes 35 allocations of 22.5 MiB and a replayed chunk takes
+  nothing from the step pool. Tests: model-template tests/test_plugin.py (a chunk's slices against each position's
+  columns; a padded chunk's rows kept as its own rows are).
+- recurrent-state-recovery stages a captured prompt chunk without a device tensor. A chunk's two row tables went
+  from pinned host memory into a new device tensor and from it into the pool's fixed buffers; they are copied into
+  the buffers directly (`_meta(table, into=)`), so staging a chunk takes nothing from the step's memory: 0.5 ms
+  where it took 1.5 (the two state pools of a Qwen4-35B-A3B engine).
+- Core's memory work at a prompt's end takes less host time. A release counted the captured graphs' empty blocks
+  from a snapshot of every segment of torch's allocator; once the allocator has handed back what it can, its
+  counters give the same figure (the bytes reserved, less the blocks in use and the free parts of segments in use:
+  454.00 MiB both ways at every release of short and long requests of a Qwen4-35B-A3B engine, in 41 us where the
+  snapshot took 1.5 ms). A reading's four figures come from one read of the counters; the peak Core checks after
+  every request is read nested as the others are (the check took 1.9 ms a request, 0.45 now); a settle reads the
+  device's free bytes again only after a giver took or gave some; and a drain reads the memory outside the engine
+  only while its segment samples are still kept. Measured with the two entries above on that engine, the same
+  tokens, medians of 5 over two loads each: the first token of a 45-token prompt in 24.6 ms where it took 28.0, of
+  346 tokens in 57.0 ms (60.7), of 1,644 tokens in 171 ms (175), of 14,590 tokens in 1,301 ms (1,356). Tests:
+  tests/test_memory.py (the release's count, one read a reading, the peak, a settle's readings).
+- A captured round's copies to host memory are its last nodes, together. The rounds' pack copied the readback
+  block to host memory, worked out the next round's widths (some twenty small kernels) and then copied the widths,
+  the counters and the form. A copy to host memory inside a CUDA graph stops the device until the host has served
+  it, and the kernel after it waits once more, so the block's copy cost every round a stop of its own; the widths
+  are worked out first now. Measured on a Qwen4-35B-A3B engine on an RTX 5090 under WSL on the device's own clock
+  (a timestamp kernel at the pack and at the next round's entry, untraced, two loads of each order in turn, about
+  390 rounds a load): from a round's pack to the next round's entry 142 and 137 us at the fastest and 212 and
+  226 us on average, where the old order took 172 and 222 us at the fastest and 295 and 356 us on average, of
+  rounds of about 9.2 ms; the same tokens. Tests: tests/test_python_rounds.py, tests/test_core_rounds.py.
+- A MoE block's shared-expert gate takes no launch of its own. The gate's logits were widened and put through
+  torch's sigmoid, two launches a layer, before `gated_add` summed the branches, because a sigmoid on Triton's exp
+  is not torch's (a unit in the last place at 1,321 of the 65,536 BF16 values). The CUDA math library's exp with an
+  IEEE division is torch's sigmoid on CUDA bit for bit, at every BF16 value and at 2^26 random FP32 patterns (the
+  kernel's softplus_decay gate already computed it so). fused-norms' `gated_add` computes its `sigmoid` activation
+  that way (`GATED_ADD_EXACT` names the activations whose result has torch's bits: none and sigmoid), the norms
+  slot's `gated_add` promises those bits with either, which the conformance's fused forms check, and the MoE block
+  gives the gate's logits to the sum as they are. On a kernel built before this, the plugin runs torch's sigmoid
+  before the kernel's sum (facts: `kernel_composes`). On the CPU the gate's sigmoid is now the slot's exp, add and
+  divide, which do not move with the row count as torch's sigmoid does there. Measured on a Qwen4-35B-A3B engine
+  (40 layers, 80 launches a round fewer) on an RTX 5090 on the device's own clock, untraced, two loads of each form
+  in turn, 392 rounds of width 7 a load: a round's verify pass 7,199 and 7,194 us on average where it took 7,281
+  and 7,276 (at the fastest 6,808 and 6,803, before 6,888 and 6,880), a round's median 9,167 and 9,143 us (9,278
+  and 9,247), 256 tokens after the first in 485 to 490 ms (490 to 495); the same tokens. Tests:
+  kernels/techniques/norms/fused-norms/tests/test_fused_norms.py (every BF16 logit), the norms plugins' device
+  tests (the fused forms).
+- model-template's draft cache writes a ring layer's rows without copying its slots index at every write. An
+  indexed write on CUDA copies an index whose strides are not the others': the slots [n], broadcast over a ring's
+  two columns [2][n], were copied at each layer's keys and at its values. `draft_cache.beside` makes the slots in
+  the columns' shape once, and `write` holds them with the columns once a ring. The same writes, the same bits.
+  Tests: models/core/model-template/tests/test_plugin.py (the draft cache's).
+- hidden-state-drafters maps nothing for a head without `d2t` over the round's whole vocabulary, whose ids are the
+  target's: it passed an identity table, through which the sampler mapped every depth's draft and law (9 launches a
+  depth), and it writes a round's drafts of every depth in one write. token-sampling's `draft_device` writes the
+  rows' draw positions at depth 0, which the later depths' draws read, rather than at every depth, and leaves the
+  laws as they are in a round that draws by inversion (stage() stages a race row only where the round draws by
+  race). The same drafts and laws. Tests: the two plugins' tests.
+- The DFlash drafter's block pass makes what its layers share once: the block's last position, its cache columns
+  with the slots beside them, and the positions a query does not read (stored inverted, filled in place). A kv
+  head's queries are permuted and rounded to BF16 in one copy, the attended rows return in the BF16 the next
+  product multiplies, the context's normed rows are rounded once for every layer's product (`Ops.narrow`), and the
+  selector's successor rows of every depth come from one gather at depth 0 (block x top_k x rank FP32 a round slot,
+  0.44 MiB for Qwen4-35B-A3B's drafter), its scores scattered in place. With the two changes above, a draft of
+  width 7 on a Qwen4-35B-A3B engine with its DFlash 2 drafter makes 416 launches where it made 592, with the same
+  tokens and the same drafter buffers (cache rows, logits and selector inputs after requests cut at 14 lengths).
+  Tests: models/techniques/drafters/dflash-drafter/tests.
+
+### Fixed
+
+- grouped-experts' test of a GELU-gated block expects the message the kernel gives for a gate its declared
+  arithmetic does not compute ("computes silu and relu2 blocks", since relu2 joined it in 0.26.0); the test failed
+  on a GPU with the older wording.
+
 ## [0.27.0] - 2026-12-06
 
 ### Overview

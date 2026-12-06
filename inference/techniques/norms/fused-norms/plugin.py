@@ -6,7 +6,8 @@ products are the kernel's yardstick (its bench), not a path of the plugin.
 
 The fused forms (norms:fused: rms_norm_rope_pair, rope_pair, stream_add_norm, silu_gates, gated_add) are one launch of
 the kernel where the separate calls, or torch's operations, take two or more; each output has the bits those give it.
-silu_gates and gated_add on a kernel built before them are those calls and operations (facts: kernel_composes).
+silu_gates and gated_add on a kernel built before them are those calls and operations, and gated_add's sigmoid on a
+kernel built before it had torch's bits is torch's sigmoid before the kernel's sum (facts: kernel_composes).
 
 The choice of kernel or torch is made once, when the plugin is created, so a process never mixes the two."""
 from functools import partial
@@ -38,6 +39,12 @@ class FusedNorms(rows.Rows):
             setattr(self, name, getattr(torch_norms if kernel is None or name in self.composed else kernel, name))
         if kernel is not None and "silu_gates" in self.composed:
             self.silu_gates = partial(torch_norms.silu_gates, product=self.sigmoid_mul)
+        # gated_add's sigmoid is torch's from a kernel that says so (GATED_ADD_EXACT); over one built before that,
+        # torch's sigmoid and then the kernel's sum of the gate itself: the same bits, and the facts name it
+        if kernel is not None and "gated_add" not in self.composed \
+                and "sigmoid" not in getattr(kernel, "GATED_ADD_EXACT", ()):
+            self.gated_add = torch_norms.sigmoid_apart(kernel.gated_add)
+            self.composed.append("gated_add's sigmoid")
         # The projections' activation forms the kernel's row functions also write their rows in (quantize=form:
         # crit_plugins.quantized), none on the torch arithmetic or a kernel built before them
         self.quantize = tuple(getattr(kernel, "QUANTIZE", ())) if kernel is not None else ()

@@ -185,7 +185,8 @@ is computed.
 The plugin's `rounds:sampler` extension ([device_rounds.py](code/device_rounds.py)) runs this law inside a captured
 decode round with no host value inside: `reserve(rows, widest, vocab, device, logprobs)` allocates every buffer once,
 `stage(slot, params)` writes a request's rules as its slot's `Request` row, and each round rewrites the rows' draw
-positions on the device from the round's output counts (`view.out_count`), so draft `d` draws at `out_count + d` with
+positions on the device from the round's output counts (`view.out_count`: at its depth 0 draft, which leads a
+round's drafts, and at its verify), so draft `d` draws at `out_count + d` with
 the `draft` purpose and verify column `c` at `out_count + c`. `draft_device(view, logits, depth, targets)` is a
 drafter's draw (argmax in greedy rounds and for greedy rows) with its law kept sparse (`SparseLaw`, at most 64 kept
 pairs; `targets` maps a draft vocabulary or a subset to target ids; a sampled round without `view.draft_laws` is

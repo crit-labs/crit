@@ -511,14 +511,37 @@ def test_a_gated_add_is_torchs_product_and_sum(dtype):
             assert same_bits(fn.gated_add(x, y, gate.view(T).to(torch.bfloat16)),
                              x + gate.to(torch.bfloat16).float() * y.float())
             raw = normal(g, T, 1, scale=3)
-            close(fn.gated_add(x[1:], y[:-1], raw[1:], activation="sigmoid"),
-                  x[1:].double() + torch.sigmoid(raw[1:].double()) * y[:-1].double())
+            assert same_bits(fn.gated_add(x[1:], y[:-1], raw[1:], activation="sigmoid"),
+                             x[1:] + torch.sigmoid(raw[1:]) * y[:-1].float())
+            close(fn.gated_add(x[1:], y[:-1], raw[1:], activation="silu"),
+                  x[1:].double() + torch.nn.functional.silu(raw[1:].double()) * y[:-1].double())
             out = torch.empty(T, width, dtype=dtype, device=dev)
             assert fn.gated_add(x, y, gate, out_dtype=dtype, out=out) is out
     for bad in (lambda: fn.gated_add(x, y[:, :8]), lambda: fn.gated_add(x, y, gate[:1]),
                 lambda: fn.gated_add(x, y, gate, activation="relu"), lambda: fn.gated_add(x[0], y[0])):
         with pytest.raises(ValueError):
             bad()
+
+
+def test_a_gated_adds_sigmoid_is_torchs_at_every_bf16_logit():
+    """A gate's BF16 logits given as they are (a shared expert's gate row): every BF16 value as the logit, the result
+    torch's sigmoid, product and sum bit for bit (GATED_ADD_EXACT), a NaN logit a NaN row."""
+    assert set(fn.GATED_ADD_EXACT) == {"none", "sigmoid"}
+    logits = torch.arange(65536, dtype=torch.int32, device=dev).to(torch.int16).view(torch.bfloat16).view(-1, 1)
+    real = ~torch.isnan(logits.view(-1))
+    g = gen(43)
+    for width, rows in ((64, 65536), (2048, 8192)):
+        gate = logits[::65536 // rows] if rows < 65536 else logits
+        kept = real[::65536 // rows] if rows < 65536 else real
+        for dtype in (torch.bfloat16, torch.float32):
+            x, y = normal(g, rows, width, scale=3), normal(g, rows, width, scale=3, dtype=dtype)
+            for out_dtype in (torch.bfloat16, torch.float32):
+                found = fn.gated_add(x, y, gate, activation="sigmoid", out_dtype=out_dtype)
+                expected = (x + torch.sigmoid(gate.float()) * y.float()).to(out_dtype)
+                assert same_bits(found[kept], expected[kept])
+                assert torch.isnan(found[~kept]).all() and torch.isnan(expected[~kept]).all()
+                apart = fn.gated_add(x, y, torch.sigmoid(gate.float()), out_dtype=out_dtype)
+                assert same_bits(found[kept], apart[kept])
 
 
 def test_a_captured_graph_replays_the_fused_forms_bits():

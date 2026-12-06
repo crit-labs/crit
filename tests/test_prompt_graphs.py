@@ -160,6 +160,37 @@ class PromptGraphTests(unittest.TestCase):
         batch.fill(8, "c", 1, [9, 9])
         self.assertEqual(batch.tokens_t.data_ptr(), tokens.data_ptr(), "a bucket's tensors stay where they were")
 
+    def test_a_batch_with_a_history_carries_the_ids_before_the_chunk(self):
+        # For a forward that reads each token's ids with the ones before it (hashed n-gram rows): the last ids of the
+        # sequence ahead of the chunk cross with it, and windows() is a view over both.
+        from crit_plugins.device import PromptBatch
+        from crit_plugins.prompt_graphs import PromptGraphs
+        batch = PromptBatch(8, "cpu", history=2)
+        batch.fill(4, "a", 0, [5, 6, 7])
+        self.assertEqual(batch.before_t.tolist(), [-1, -1], "nothing lies before a sequence's first token")
+        self.assertEqual(batch.windows(3).tolist(), [[-1, -1, 5], [-1, 5, 6], [5, 6, 7], [6, 7, 0]])
+        self.assertEqual(batch.windows(2).tolist(), [[-1, 5], [5, 6], [6, 7], [7, 0]])
+        tokens = batch.tokens_t
+        batch.fill(4, "a", 3, [8, 9], before=[5, 6, 7])
+        self.assertEqual((batch.before_t.tolist(), batch.tokens_t.tolist()), ([6, 7], [8, 9, 0, 0]), "the last two")
+        self.assertEqual(batch.windows(3)[:2].tolist(), [[6, 7, 8], [7, 8, 9]])
+        self.assertEqual(batch.tokens_t.data_ptr(), tokens.data_ptr())
+        self.assertEqual(batch.windows(3).data_ptr(), batch.before_t.data_ptr(), "a view: no device work")
+        batch.fill(4, "b", 1, [4], before=[3])
+        self.assertEqual(batch.windows(3)[:1].tolist(), [[-1, 3, 4]], "a shorter history starts at the sequence's")
+        self.assertEqual(batch.windows(1).tolist(), [[4], [0], [0], [0]])
+        self.assertEqual((batch.count_t.tolist(), batch.last_t.tolist(), batch.frontier_t.tolist()), ([1], [0], [1]))
+        with self.assertRaises(ValueError):
+            batch.windows(4)
+        plain = PromptBatch(8, "cpu")
+        plain.fill(4, "a", 3, [8, 9], before=[5, 6, 7])   # a batch without a history keeps none
+        self.assertEqual((plain.before_t.numel(), plain.tokens_t.tolist()), (0, [8, 9, 0, 0]))
+        seen = []   # the driver stages them: run()'s and run_eager()'s `before`
+        prompts = PromptGraphs(lambda b: seen.append(b.windows(3)[:b.count].tolist()) or b.tokens_t, device="cpu",
+                               buckets=(4,), history=2)
+        prompts.run_eager("a", 2, [7, 8], 4, before=[1, 2])
+        self.assertEqual(seen, [[[1, 2, 7], [2, 7, 8]]])
+
     def test_a_selection_lacking_prompt_facts_or_giving_a_reason_runs_chunks_eagerly(self):
         from crit_plugins.prompt_graphs import PromptsRefused, prompt_problems
         self.assertEqual(prompt_problems(Parts(USE, FACTS)), [], "the sampler and policy slots are not asked")

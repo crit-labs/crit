@@ -148,10 +148,11 @@ class MoE:
         if self.shared is None:
             return routed.to(h.dtype)
         shared = self.shared.forward(h, ctx)
-        gate = torch.sigmoid(ctx.mm(h, self.shared_gate).float()) if self.shared_gate is not None else None
+        logits = ctx.mm(h, self.shared_gate) if self.shared_gate is not None else None
         fused = getattr(m.norms, "gated_add", None)
-        if fused is not None:   # routed + gate * shared in FP32, rounded: one launch, torch's bits
-            return fused(routed, shared, gate, out_dtype=h.dtype)
+        if fused is not None:   # routed + sigmoid(logits) * shared in FP32, rounded: one launch, torch's bits
+            return fused(routed, shared, logits, activation="none" if logits is None else "sigmoid", out_dtype=h.dtype)
+        gate = None if logits is None else torch.sigmoid(logits.float())
         shared = shared.float()
         return (routed + (shared if gate is None else gate * shared)).to(h.dtype)
 

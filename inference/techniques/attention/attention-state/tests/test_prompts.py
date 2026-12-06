@@ -36,6 +36,33 @@ class PromptStagingTests(PluginTestCase):
         with self.assertRaisesRegex(ValueError, "round slot"):
             pool.stage_prompt(batch.fill(16, "a", 35, [1, 2]))
 
+    def test_a_staged_chunks_slots_at_chosen_positions_come_from_its_page_table(self):
+        # kv:keys inside a captured prompt chunk: slots_at(None, positions) reads the staged sequence's page table on
+        # the device (an indexer's block keys, the positions before the chunk); a position the sequence does not hold
+        # lands on the dump page.
+        torch = self.torch
+        pool = self.kv.pool([0], 1, 16, 512, self.dev, "bf16", value_dim=0)
+        pool.open("a")
+        pool.open("b")
+        batch = PromptBatch(64, self.dev)
+        pool.stage_prompt(batch.fill(16, "b", 0, [1] * 5))      # another sequence takes the first page
+        pool.commit_prompt(batch)
+        pool.stage_prompt(batch.fill(64, "a", 0, list(range(40))))
+        pool.commit_prompt(batch)
+        pool.stage_prompt(batch.fill(16, "a", 40, [3] * 9))
+        table = pool.table("a")
+        positions = torch.tensor([[0, 15, 16], [39, 40, 48]], dtype=torch.int64, device=self.dev)
+        found = pool.slots_at(None, positions)
+        self.assertEqual(tuple(found.shape), (2, 3))
+        self.assertEqual(found.tolist(), [[table[p // 16] * 16 + p % 16 for p in row] for row in positions.tolist()])
+        self.assertEqual(found[1, 1:].tolist(), pool.reserve(batch)[[0, 8]].tolist(), "the chunk's own slots")
+        outside = pool.slots_at(None, torch.tensor([-1, 49, 64, 511, 512, 1 << 40], device=self.dev))
+        self.assertEqual((outside // pool.page).tolist()[0], pool.dump)
+        self.assertEqual((outside // pool.page).tolist()[2:], [pool.dump] * 4, "pages the sequence does not hold")
+        self.assertEqual(int(outside[1]), table[3] * 16 + 1, "a position on a page it holds is that page's slot")
+        pool.stage_prompt(batch.fill(16, None, 0, []))          # padding alone: every position at the dump page
+        self.assertEqual((pool.slots_at(None, positions) // pool.page).unique().tolist(), [pool.dump])
+
 
 class FreshBufferTests(PluginTestCase):
     """The fresh buffer a pool of FP8 or INT8 pages keeps a prompt chunk's keys and values in: declared exactly, made

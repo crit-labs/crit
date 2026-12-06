@@ -121,7 +121,6 @@ class NgramRows:
         found = self._config(m, spec)
         self.size, self.per, self.dim = found["size"], found["heads"], found["dim"]
         self.token_window = self.size   # the ids a token's rows are hashed from: its own and the size - 1 before it
-        self.captures_prompts = False   # a chunk's windows of ids come from the request, on the host
         heads = (self.size - 1) * self.per
         self.count, hidden = m.residual.count, m.hidden
         eos = m.config.get("eos_token_id")

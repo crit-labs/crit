@@ -451,7 +451,8 @@ class RoundSampling:
         from the row's processed law with Core's `draft` uniform, the law kept in view.draft_laws (set to the
         sampler's DraftLaws). targets ([vocab] int64), for a head over a draft vocabulary or a subset of the target's:
         the target id of each logits column, which the draft and its law are mapped to. Returns [rows] int64 target
-        ids; capture-safe."""
+        ids; capture-safe. A round's drafts are drawn from depth 0 up: depth 0 writes the rows' draw positions, which
+        the later depths' draws read."""
         rows = view.rows
         if view.mode != "sampled":
             found = torch.argmax(logits, dim=-1)
@@ -463,7 +464,8 @@ class RoundSampling:
         state = self._state(view, x.shape[-1], drafting=targets is not None)
         laws = view.draft_laws.view(rows, view.width)
         if state.native is not None:
-            state.positions(view)
+            if depth == 0:
+                state.positions(view)
             state.native.sample(x, x.shape[-1], state.requests, rows, 1, depth, DRAFT, state.tokens[:rows],
                                 sparse=state.sparse_column[:rows], scratch=state.scratch)
             column = state.sparse_column[:rows]
@@ -473,8 +475,10 @@ class RoundSampling:
                 column[:, 1:1 + MAX_TOP_K] = targets[ids].to(torch.int32)
                 tokens = torch.where(tokens >= 0, targets[tokens.clamp(min=0)], tokens)   # -1: nothing selectable
             # A race row's draft is drawn with the target's own keys: it keeps no law, so verify takes the target's
-            # own draw for it (the greedy-draft rule), and it stands exactly when the two races agree.
-            column[:, 0] = torch.where(state.ints[:rows, 2] > 0, torch.zeros_like(column[:, 0]), column[:, 0])
+            # own draw for it (the greedy-draft rule), and it stands exactly when the two races agree. Rounds that
+            # draw by inversion stage no race row (stage()), and keep every law as it is.
+            if state.draw == "race":
+                column[:, 0] = torch.where(state.ints[:rows, 2] > 0, torch.zeros_like(column[:, 0]), column[:, 0])
             laws[:, depth].copy_(column)
             return tokens
         tokens, law = _torch_sample(x, state, rows, _out_count(view)[:rows] + depth, DRAFT)

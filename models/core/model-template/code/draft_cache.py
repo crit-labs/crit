@@ -5,14 +5,20 @@ layer the keys and values the drafter makes of the committed positions' rows (it
 A layer that reads only a window of positions keeps a ring of R = window + block positions instead of every position,
 each position written at p % R and p % R + R, so any span of up to R positions reads as one contiguous run of columns,
 and one column more (2R) that no read reaches, where catch-up's unused columns land (`ring`, `columns`, `spots`,
-`columns_at`, `span`). A prompt's rows are written as its chunks run (`prompt`), into the session, and copied into the slot it decodes
-in (`seed_session`); each round's committed positions are written from the kept feature rows (`catch_up`).
+`columns_at`, `beside`, `span`, `runs`). A prompt's rows are written as its chunks run (`prompt`), into the session,
+and copied into the slot it decodes in (`seed_session`); each round's committed positions are written from the kept
+feature rows (`catch_up`).
 
 The drafter technique's head extends FeatureCache and gives `cache_rows(taps, positions, prompt=False, tokens=None)`:
 per draft layer (k, v), each [n][kv heads][head dim] BF16, of the feature rows `taps` [n][width] at `positions` [n].
 A head whose rows also read the token after each position (`next_token`: an autoregressive drafter's input pairs a
 position's taps with the token that follows it) gets them as `tokens` [n]; a prompt's last position, whose next token
-is not known yet, is written by the first round's catch-up instead."""
+is not known yet, is written by the first round's catch-up instead.
+
+Every other head's prompt rows are part of a captured prompt chunk: the model's chunk forward calls `cache_rows(taps,
+positions, prompt=True)` over the bucket's rows inside the graph, so with prompt=True it reads its arguments' device
+tensors alone (nothing on the host, no shape that follows a value) and a row's result is its own whatever rows stand
+beside it; `keep` then places the chunk's real rows from the graph's outputs, with host slices alone."""
 
 
 def ring(window, block, tokens):
@@ -43,6 +49,32 @@ def columns_at(torch, r, tokens, positions):
         return positions
     at = positions % r
     return torch.where(positions == tokens - 1, 2 * r, torch.stack([at, at + r]))
+
+
+def beside(slots, at):
+    """The slots [n] of positions as the index put() writes with beside their columns `at` (columns_at): of at's
+    shape, in memory of its own. An indexed write on CUDA copies an index whose strides are not the others' (slots
+    broadcast over a ring's [2][n] columns) at every write; made here once, it serves every write at those
+    positions."""
+    return slots if slots.shape == at.shape else slots.expand_as(at).contiguous()
+
+
+def runs(r, tokens, first, count):
+    """Positions first .. first + count - 1 as a layer keeps them, in slices: [(its columns, the positions' rows
+    counted from `first`)], the columns spots() gives each position. A ring holds the last r of them (distinct
+    columns), each in both of its halves."""
+    if not r:
+        return [(slice(first, first + count), slice(0, count))]
+    found, row, end = [], max(0, count - r), count
+    if first + count == tokens:   # the slot's last position: the column no read reaches
+        found.append((slice(2 * r, 2 * r + 1), slice(count - 1, count)))
+        end -= 1
+    start = (first + row) % r
+    head = min(end - row, r - start)   # up to the ring's end, then on from its start
+    for at, taken, n in ((start, row, head), (0, row + head, end - row - head)):
+        if n > 0:
+            found += [(slice(at + o, at + o + n), slice(taken, taken + n)) for o in (0, r)]
+    return found
 
 
 def span(r, first, last):
@@ -121,22 +153,25 @@ class FeatureCache:
     def put(self, i, slots, positions, k, v, at=None):
         """Layer i's rows k, v [n][kv][dim] into the slots' cache at positions (both [n]); at: the columns of those
         positions (columns_at) where the caller holds them already (several layers of one ring written at the same
-        positions). One indexed write a tensor: a ring's two columns of a position are one index [2][n], which the
-        rows broadcast over, on the cache seen as [slots][columns][kv][dim] (the indices side by side)."""
+        positions), `slots` then best the slots beside them (beside), held with them. One indexed write a tensor: a
+        ring's two columns of a position are one index [2][n], which the rows broadcast over, on the cache seen as
+        [slots][columns][kv][dim] (the indices side by side)."""
         if at is None:
             at = columns_at(self.torch, self.rings[i], self.tokens, positions)
+        slots = beside(slots, at)
         self.k[i].transpose(1, 2)[slots, at] = k
         self.v[i].transpose(1, 2)[slots, at] = v
 
     def write(self, slots, positions, rows):
-        """rows (from cache_rows) into the slots' cache at positions (both [n]): the positions' columns once a
-        ring, whatever the layers that keep it."""
+        """rows (from cache_rows) into the slots' cache at positions (both [n]): the positions' columns, and the
+        slots beside them, once a ring, whatever the layers that keep it."""
         held = {}
         for i, (k, v) in enumerate(rows):
             r = self.rings[i]
             if r not in held:
-                held[r] = columns_at(self.torch, r, self.tokens, positions)
-            self.put(i, slots, positions, k, v, held[r])
+                at = columns_at(self.torch, r, self.tokens, positions)
+                held[r] = beside(slots, at), at
+            self.put(i, held[r][0], positions, k, v, held[r][1])
 
     def seed_feature(self, slot, hidden):
         self.features[slot, 0].copy_(hidden)
@@ -163,22 +198,22 @@ class FeatureCache:
                                          device=self.device)
             if count <= 0:
                 continue
-            if getattr(s, "draft_rows", None) is None:   # per layer [kv][columns][dim], a ring layer's as in a slot
-                shapes = [(self.kv_heads, columns(r, len(s.prompt)), self.head_dim) for r in self.rings]
-                s.draft_rows = tuple([torch.zeros(shape, dtype=torch.bfloat16, device=self.device)
-                                      for shape in shapes] for _ in range(2))
             positions = torch.arange(first, first + count, device=self.device)
-            for i, (k, v) in enumerate(self.cache_rows(hidden[at:at + count], positions, prompt=True,
-                                                       tokens=tokens)):
-                r = self.rings[i]
-                if not r:
-                    s.draft_rows[0][i][:, first:first + count] = k.transpose(0, 1)
-                    s.draft_rows[1][i][:, first:first + count] = v.transpose(0, 1)
-                    continue
-                keep = max(0, count - r)   # a ring holds the chunk's last r positions (distinct columns)
-                for spot in spots(torch, r, self.tokens, positions[keep:]):
-                    s.draft_rows[0][i][:, spot] = k[keep:].transpose(0, 1)
-                    s.draft_rows[1][i][:, spot] = v[keep:].transpose(0, 1)
+            self.keep(s, first, count, self.cache_rows(hidden[at:at + count], positions, prompt=True, tokens=tokens))
+
+    def keep(self, s, first, count, rows):
+        """Cache rows (cache_rows': the rows of positions `first` on) into session `s`, their first `count` (a padded
+        chunk's later rows are no position of the prompt), until it takes a round slot. Slices of the host's alone:
+        nothing is made on the device but the session's rows at its first chunk."""
+        if getattr(s, "draft_rows", None) is None:   # per layer [kv][columns][dim], a ring layer's as in a slot
+            torch = self.torch
+            shapes = [(self.kv_heads, columns(r, len(s.prompt)), self.head_dim) for r in self.rings]
+            s.draft_rows = tuple([torch.zeros(shape, dtype=torch.bfloat16, device=self.device)
+                                  for shape in shapes] for _ in range(2))
+        for i, pair in enumerate(rows):
+            for at, taken in runs(self.rings[i], self.tokens, first, count):
+                for held, new in zip(s.draft_rows, pair):
+                    held[i][:, at] = new[taken].transpose(0, 1)
 
     def move(self, source, target):
         self.features[target].copy_(self.features[source])

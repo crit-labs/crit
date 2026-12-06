@@ -502,7 +502,8 @@ class LoadTests(PackageFixture, unittest.TestCase):
         reserved, free = [10 << 30], [8 << 30]
         # what Core's reading of the device (crit_plugins.memory) asks torch for
         cuda = types.SimpleNamespace(is_initialized=lambda: True, is_available=lambda: True, device_count=lambda: 1,
-                                     max_memory_reserved=lambda device: reserved[0],
+                                     memory_stats_as_nested_dict=lambda device: {
+                                         "reserved_bytes": {"all": {"current": reserved[0], "peak": reserved[0]}}},
                                      get_device_properties=lambda device: types.SimpleNamespace(total_memory=32 << 30),
                                      mem_get_info=lambda device: (free[0], 32 << 30), empty_cache=lambda: None)
         import torch
