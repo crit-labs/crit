@@ -136,6 +136,23 @@ class LedgerTests(unittest.TestCase):
         self.assertFalse(self.memory.owed)
         self.assertEqual(self.memory.settle(), 0)
 
+    def test_a_settle_reads_the_devices_free_bytes_again_only_after_a_giver_took_some(self):
+        unit = memory.SETTLE_SLICE // 4
+        self.readings.total, self.readings.bytes = 100 * unit, 0
+        cache = Giver(self.readings, 10 * unit, unit)
+        self.memory.give("cache", cache.release, cache.regrow, keep=0)
+        self.memory.serve()
+        asked = []
+        read = self.readings.free
+        self.readings.free = lambda: asked.append(1) or read()
+        self.assertEqual(self.memory.settle(), 0)                 # nothing to take: every prompt's settle
+        self.assertEqual(len(asked), 1)
+        del asked[:]
+        self.readings.bytes = 8 * unit
+        self.assertEqual(self.memory.settle(None), 8 * unit)      # two slices: read before each, and once after
+        self.assertEqual(len(asked), 3)
+        self.assertEqual((self.memory._seen, self.readings.bytes), (0, 0))
+
     def test_free_is_never_more_than_the_card_has_left(self):
         # A driver whose free reading is the process's own budget (Windows, Linux under WSL) does not see what
         # another program took: the card's count of what every program holds bounds the reading.
@@ -148,6 +165,51 @@ class LedgerTests(unittest.TestCase):
             for left, free in ((None, 900), (950, 900), (600, 600), (0, 0)):
                 with mock.patch.object(memory, "card_free", lambda index, left=left: left):
                     self.assertEqual(readings.free(), free, left)
+
+    def test_torchs_counters_are_read_nested_as_its_allocator_keeps_them(self):
+        # Of 100 reserved bytes 60 are tensors' and 10 are split off beside one: 30 lie in whole blocks nothing uses,
+        # 8 of them in a captured graph's pool, which no release hands back.
+        import sys
+        import types
+        from unittest import mock
+        nested = {"allocated_bytes": {"all": {"current": 55}}, "reserved_bytes": {"all": {"current": 100, "peak": 130}},
+                  "active_bytes": {"all": {"current": 60}}, "inactive_split_bytes": {"all": {"current": 10}},
+                  "allocation": {"all": {"current": 3, "allocated": 41}}}
+        asked = []
+
+        def counters(index):
+            asked.append(index)
+            return nested
+        fake = types.SimpleNamespace(cuda=types.SimpleNamespace(memory_stats_as_nested_dict=counters))
+        readings = memory._Torch(1)
+        readings.pooled = 8
+        with mock.patch.dict(sys.modules, {"torch": fake}):
+            self.assertEqual(readings.torch(), {"allocated": 55, "reserved": 100, "unused": 22})
+            self.assertEqual(len(asked), 1)   # one reading of the counters for the four figures
+            self.assertEqual((readings.made(), readings.peak()), (41, 130))
+            nested.clear()   # a device torch has not initialized yet: no counters
+            self.assertEqual(readings.torch(), {"allocated": 0, "reserved": 0, "unused": 0})
+            self.assertEqual((readings.made(), readings.peak()), (0, 0))
+        self.assertEqual(set(asked), {1})
+
+    def test_a_release_counts_the_graphs_empty_blocks_from_the_allocators_counters(self):
+        # After the allocator handed back what it could, the whole blocks it still holds unused are the captured
+        # graphs' own: of 100 reserved bytes 60 in use and 10 free beside blocks in use leave 30. No snapshot is read.
+        import sys
+        import types
+        from unittest import mock
+        figures = {"reserved_bytes": 100, "active_bytes": 60, "inactive_split_bytes": 10, "allocated_bytes": 55}
+        ran = []
+        fake = types.SimpleNamespace(cuda=types.SimpleNamespace(
+            is_initialized=lambda: True, empty_cache=lambda: ran.append("emptied"),
+            memory_stats_as_nested_dict=lambda index: {k: {"all": {"current": v}} for k, v in figures.items()}))
+        readings = memory._Torch(0)
+        with mock.patch.dict(sys.modules, {"torch": fake}):
+            readings.release()
+            self.assertEqual((ran, readings.pooled), (["emptied"], 30))
+            self.assertEqual(readings.torch(), {"allocated": 55, "reserved": 100, "unused": 0})
+            figures["reserved_bytes"] = 140   # a step's cached blocks, which the next release hands back
+            self.assertEqual(readings.torch()["unused"], 40)
 
     def test_memory_another_program_takes_is_given_back_between_steps_and_not_taken_again_at_once(self):
         now = [100.0]

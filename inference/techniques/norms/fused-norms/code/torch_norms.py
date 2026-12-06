@@ -349,7 +349,9 @@ def silu_gates(x, rank, divisor=1.0, scale=1.0, out_dtype=None, product=None, **
 
 def gated_add(x, y, gate=None, activation="none", out_dtype=None, out=None):
     """x + activation(gate) * y in FP32, rounded once to out_dtype (x's by default): x and y [tokens][dim], gate
-    [tokens] or [tokens][1] (one a row) or None (x + y); activation none (the gate itself) or stream_sum's."""
+    [tokens] or [tokens][1] (one a row) or None (x + y); activation none (the gate itself) or stream_sum's. With
+    none or sigmoid (EXACT_GATES) every plugin's result has these operations' bits, so a gate's logits are given as
+    they are (activation sigmoid) and cost no launch of their own."""
     if x.dim() != 2 or y.shape != x.shape:
         raise ValueError(f"x and y are [tokens][dim] alike, not {tuple(x.shape)} and {tuple(y.shape)}")
     if activation not in STREAM_GATES:
@@ -360,6 +362,19 @@ def gated_add(x, y, gate=None, activation="none", out_dtype=None, out=None):
             raise ValueError(f"a gate of shape {tuple(gate.shape)} for rows of shape {tuple(x.shape)}: one a row")
         term = _activation(activation, gate.float().reshape(-1, 1)) * term
     return _deliver((x.float() + term).to(out_dtype or x.dtype), out)
+
+
+EXACT_GATES = ("none", "sigmoid")   # gated_add's activations whose result has torch's bits from every plugin
+
+
+def sigmoid_apart(add):
+    """gated_add over a kernel's `add` whose sigmoid is not torch's (one built before its GATED_ADD_EXACT): the
+    gate's sigmoid by torch, then the kernel's sum of the gate itself, the same bits in three launches."""
+    def gated_add(x, y, gate=None, activation="none", out_dtype=None, out=None):
+        if gate is not None and activation == "sigmoid":
+            return add(x, y, _sigmoid(gate.float()), "none", out_dtype, out)
+        return add(x, y, gate, activation, out_dtype, out)
+    return gated_add
 
 
 OPERATIONS = ("rms_norm", "rms_norm_heads", "rms_norm_rope", "gated_rms_norm", "rope", "silu_mul", "gelu_mul",

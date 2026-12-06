@@ -352,7 +352,7 @@ that needs the fact may call them. The methods of a pool's facts (Core's `POOL_E
 | `experts:store` | `open_store(layout, layers, experts, device, path=None, identity=None)`, the store's `put(layer, expert, bundle, compressed=None)` | Bundles of the experts plugin's slot layout in host memory or files, which a device expert cache fills its slots from; a store file is bound to the checkpoint's identity; with the expert_source plugin's `csf_scales` option the store keeps the named scale components CSF-compressed (its own layout, a fill program the cache runs to rebuild the slot layout) |
 | `embeddings:host` | `open(source, width, dtype, device)`, `prefetch(ids)` | Lookup-table rows kept in host memory or files, staged to the device |
 | `kv:scales` | `set_scales(layer, key_scale, value_scale)` | An FP8 pool's static per-layer scales (a checkpoint's k_scale and v_scale) |
-| `kv:keys` | `rows_at(layer, slots)`, `slots_at(round_slots, positions)` | Rows at chosen positions: a pool of keys only (an indexer's keys) or a per-block row cache, read and written inside a captured round. `rows_at` gathers a copy; a kernel reads the rows where they lie, from `layer_pages(layer)` through the slots (crit's sparse-indexer takes them as `slots=`), which copies nothing |
+| `kv:keys` | `rows_at(layer, slots)`, `slots_at(round_slots, positions)` | Rows at chosen positions: a pool of keys only (an indexer's keys) or a per-block row cache, read and written inside a captured round, and inside a captured prompt chunk where the pool provides `prompts:kv_cache` (`slots_at(None, positions)`: of the sequence `stage_prompt` staged). `rows_at` gathers a copy; a kernel reads the rows where they lie, from `layer_pages(layer)` through the slots (crit's sparse-indexer takes them as `slots=`), which copies nothing |
 | `kv:sliding` | `pool(..., sliding=W, span=, positions=)` | A pool of sliding-window layers: each sequence a ring of pages holding its last positions, whatever its length; the attention reads it with its window |
 | `attention:blocks`, `attention:tree`, `attention:lse`, `attention:sinks`, `attention:sliding`, `attention:latent`, `attention:distance-bias` | forward's keywords | Block-sparse attention, draft-tree masks, log-sum-exps, attention sinks, sliding windows, latent attention, a relative-position bias by distance (the attention row above) |
 | `attention:latent-layers` | `forward_latent_layers(layers, queries, pool, batch, rank, scale=None)` | Latent attention over several of one pool's layers in one call (shared-KV attention's KV heads as pseudo layers), each layer's heads with the bits a forward a layer gives them; prompt rows through the decode reader's fused launch take one launch for every layer |
@@ -1265,7 +1265,8 @@ fused forms of calls a layer runs back to back, each output with the bits of the
 and `rope_pair` (a layer's queries and keys in one call), `stream_add_norm` (a row added into the residual
 streams, then the streams' norms), `silu_gates` (a low-rank mix's activation and gates from its down product's
 rows: torch's divide, then two `sigmoid_mul` calls) and `gated_add` (two branches' rows summed in FP32 with one gate
-a row and rounded once: torch's widening, product, sum and rounding). A model checks the fact, or probes the method where a plugin
+a row and rounded once: torch's widening, product, sum and rounding, and with activation `sigmoid` torch's sigmoid of
+the gate's logits before them, in the same call). A model checks the fact, or probes the method where a plugin
 written before a form may fill the slot, and otherwise calls the separate forms.
 
 A mixture-of-experts layer calls `ids, w = router.select(logits, top)`, then `experts.forward(layer, x, ids, w)` over
@@ -1379,14 +1380,18 @@ each result counting its rounds and accepted drafts.
 ### Captured prompt chunks
 
 A model plugin runs a sequence's short prompt chunk as one captured graph through Core's
-`crit_plugins.prompt_graphs.PromptGraphs(forward, device=, buckets=, parts=, uses=, pools=, extra_parts=)`:
+`crit_plugins.prompt_graphs.PromptGraphs(forward, device=, buckets=, parts=, uses=, pools=, extra_parts=, history=)`:
 `forward(batch)` is the chunk's forward over a `PromptBatch` (the chunk's tokens first, then padding to the bucket,
 `valid_t` marking the real ones, positions frontier + i for all), the same prompt arithmetic as the model's eager
-path, its output at a fixed address. `prepare()` captures every bucket at load (16, 64, 128 and 512 tokens by
+path, its output (a tensor, or several in a tuple or list) at fixed addresses. `prepare()` captures every bucket at load (16, 64, 128 and 512 tokens by
 default), and `run(sequence, frontier, tokens)` in `step()` replays the smallest captured bucket that holds the
 chunk and returns its output, or None for the eager path (a chunk longer than every bucket). Every plugin the forward calls provides `prompts:<slot>`: its prompt form reads
 the batch's device tensors only and its padding changes no state; pools stage the sequence before each replay
 (`stage_prompt`) and settle it after (`commit_prompt`). A run's host work is one copy of the chunk from pinned staging.
+A forward that reads each token's id with the ids before it (hashed n-grams) asks a `history`: the batch then carries
+that many of the sequence's ids ahead of the chunk (`run(sequence, frontier, tokens, before=)`), and
+`batch.windows(count)` is each token's window of `count` ids, -1 before the sequence's first token, a view of the
+batch's buffer.
 Core chooses the bucket, by the chunk's length alone and never by a time: a replay gives exactly what the eager path
 gives for the same padded chunk, and the unpadded eager path's output only where every plugin's prompt form keeps a
 row's bits whatever the padding, so the chunk's length must decide which arithmetic it runs. An engine that wants its

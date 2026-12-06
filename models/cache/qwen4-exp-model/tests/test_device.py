@@ -27,7 +27,8 @@ class StreamsTests(t.Layout):
     with an indexer, routed experts with a gated shared expert), its BF16 weights computed by transformers in FP32.
     The indexer's budget is past the engine's context here, so its attention reads every position."""
     plugin = HERE
-    library = t.BASE + ["sequential-recurrence", "topk-router", "experts-reference", "expert-tensors"]
+    library = t.BASE + ["sequential-recurrence", "topk-router", "experts-reference", "expert-tensors",
+                        "quantized-projections"]
     use = {**t.USE, **t.MOE, "recurrence": "sequential-recurrence"}
     plugin_options = {"topk-router": {"score_before_selection": True, "renormalize": True}}
     reference_fp32 = on_average = sharp_routes = True
@@ -81,11 +82,69 @@ class StreamsTests(t.Layout):
         self.assertEqual("index" in model.pools, model.decoder[3].mixer.sparse)
         self.assertIn("ngram", model.state_keys)
         self.assertEqual(model.facts()["block_selection"] is not None, model.decoder[3].mixer.sparse)
-        # its chunks' windows of ids come from the request on the host: captured prompt chunks are refused by name
-        bucketed = self.load(prompt_buckets="16")
-        self.assertIn("NgramRows", bucketed.model.facts()["prompt_graphs"]["problems"][0])
-        bucketed.close()
-        self.engines.remove(bucketed)
+
+    def _exact_prompts(self):
+        """The projections a captured chunk's padded rows keep their bits in: on a GPU quantized-projections in place
+        of the dense plugin's GEMMs (which follow the row count); the class's own where it names others (a GGUF
+        checkpoint's matrices, which quantized-projections does not read) and on the host."""
+        if self.device == "cuda" and self.use.get("projections") == t.USE["projections"]:
+            return {"projections": "quantized-projections"}
+        return None
+
+    def _bucketed(self, **options):
+        """An engine with prompt buckets and its captured chunks (model.prompts). A host device has no graphs: there
+        the same padded chunks run with their calls made one by one (PromptGraphs.run_eager), counted as graph chunks."""
+        cuda = self.device == "cuda"
+        engine = self.load(self._exact_prompts(), **options)
+        graphs = engine.model.prompts
+        if graphs is not None and not cuda:
+            def run(sequence, frontier, tokens, before=()):
+                bucket = next((b for b in graphs.buckets if b >= len(tokens)), None)
+                if bucket is None:
+                    return None
+                graphs.counts["graph_chunks"] += 1
+                return graphs.run_eager(sequence, frontier, tokens, bucket, before)
+            graphs.graphs, graphs.run = dict.fromkeys(graphs.buckets), run
+        return engine, graphs
+
+    def test_captured_prompt_chunks_decode_what_eager_chunks_decode(self):
+        # Every block of the layout runs inside a captured chunk: the n-gram rows read their windows of ids from the
+        # chunk's batch (the ids before the chunk are its history) and the indexer plans a chunk's blocks on the
+        # device, from the page table its pool staged. So chunks that fit a bucket replay its graph, padded, and
+        # greedy replies are the eager engine's: of prompts shorter than a bucket, and of one in several chunks with
+        # end tokens inside (its later chunks read the ids and the block keys of the ones before).
+        mixer = self.engine.model.decoder[3].mixer
+        if mixer.sparse and mixer.kernel is None:   # a chunk's blocks are scored by crit's kernel: refused by name
+            refused = self.load(prompt_buckets="16")
+            self.assertIsNone(refused.model.prompts)
+            self.assertIn("IndexedAttention", refused.model.facts()["prompt_graphs"]["problems"][0])
+            refused.close()
+            self.engines.remove(refused)
+            return
+        graphed, graphs = self._bucketed(prefill_chunk=16, prompt_buckets="8,16")
+        own = self.use.get("projections")
+        if self.device == "cuda" and own != t.USE["projections"] and graphs.problems:
+            # projections whose prompt form is not known to run inside a captured graph (gguf-projections): the chunks
+            # stay eager, refused by name
+            self.assertEqual(sorted(graphs.graphs), [])
+            self.assertIn(f"{own} in projections does not provide prompts:projections", graphs.problems[0])
+            graphed.close()
+            self.engines.remove(graphed)
+            return
+        eager = self.load(self._exact_prompts(), prefill_chunk=16)
+        if self.device == "cuda":
+            self.assertEqual((graphs.problems, sorted(graphs.graphs)), ([], [8, 16]))
+        (long,) = self.prompts(1, 90)
+        long[40], long[41], long[77] = 2, 2, 2
+        for prompt in [*self.prompts(3, 5), long]:
+            expected, _ = eager.generate(prompt, 10, stop_tokens=[], sampling=GREEDY)
+            found, _ = graphed.generate(prompt, 10, stop_tokens=[], sampling=GREEDY)
+            self.assertEqual(found, expected, len(prompt))
+        self.assertGreaterEqual(graphs.counts["graph_chunks"], 9)   # 3 short prompts and the long one's 6 chunks
+        self.assertEqual(graphs.counts["eager_chunks"], 0)
+        for engine in (eager, graphed):
+            engine.close()
+            self.engines.remove(engine)
 
     def test_a_prompt_in_several_steps_and_one_with_end_tokens_decode_as_whole(self):
         # The n-gram rows' ids before a chunk and the block keys' earlier positions come from the sequence: chunks of

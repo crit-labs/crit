@@ -10,7 +10,10 @@ The score of token t over key s is the sum over its heads h of weights[t][h] x s
 [tokens][heads][dim] BF16 or FP16; keys [n][dim] in q's dtype, or E4M3 codes as float8_e4m3fn with FP32 key_scales
 [n], a key's value its code times its scale; weights FP32 [tokens][heads]; scale default dim ** -0.5), for s below
 ends[t] (int32 [tokens]: the keys token t sees, a causal bound); keys at or past it score -inf. The products run on
-the tensor cores with FP32 sums, ReLU, the head factor and the sum over heads in FP32.
+the tensor cores with FP32 sums, ReLU, the head factor and the sum over heads in FP32. Keys past every end of a
+program's tokens are neither read nor multiplied, so a call over every key a pool can hold (a captured graph's fixed
+shape) costs what the keys below the tokens' ends cost; scores(past=False) leaves those scores unwritten too, for a
+caller whose choice reads only below a token's end (topk does; select calls it so).
 
 With slots the keys are read where a pool stores them (paged state: a sequence's rows lie wherever its pages
 are): keys is the store [rows][dim] (and key_scales FP32 [rows]), slots int32 or int64 [n], or [groups][n] with the
@@ -81,9 +84,11 @@ def _check_scores(q, keys, weights, ends, key_scales):
 
 
 def scores(q, keys, weights, ends, *, key_scales=None, scale=None, out: Optional[torch.Tensor] = None,
-           slots: Optional[torch.Tensor] = None):
+           slots: Optional[torch.Tensor] = None, past=True):
     """Every token's score over keys 0 .. n - 1 (FP32 [tokens][n]; -inf at or past ends[t]). slots: the keys in
-    place, key j the store's row slots[j] (the module's description); n is then the slots' count."""
+    place, key j the store's row slots[j] (the module's description); n is then the slots' count. past: False
+    leaves unwritten the scores of keys past every end of the tokens a program scores together (never one below a
+    token's end), which topk does not read."""
     t, h, d, fp8 = _check_scores(q, keys, weights, ends, key_scales)
     n, group = (keys.shape[0], max(1, t)) if slots is None else _check_slots(slots, t, keys.shape[0])
     out = torch.empty(t, n, dtype=torch.float32, device=q.device) if out is None else out
@@ -103,7 +108,7 @@ def scores(q, keys, weights, ends, *, key_scales=None, scale=None, out: Optional
         float(scale if scale is not None else d ** -0.5), q.stride(0), q.stride(1), keys.stride(0), weights.stride(0),
         out.stride(0), slots.stride(0) if slots is not None and slots.dim() == 2 else 0,
         H=h, D=d, TM=tm, BN=bn, FP8=fp8, LOG_H=h.bit_length() - 1,
-        HW_FP8=torch.cuda.get_device_capability(q.device) >= (8, 9), SLOTS=slots is not None,
+        HW_FP8=torch.cuda.get_device_capability(q.device) >= (8, 9), SLOTS=slots is not None, PAST=bool(past),
         num_warps=int(k["WARPS"]), num_stages=int(k["STAGES"]))
     return out
 
@@ -258,6 +263,6 @@ def select(q, keys, weights, ends, k, *, key_scales=None, scale=None, out: Optio
         g = min(group, t - t0)
         s = workspace.view(-1)[:g * n].view(g, n)
         scores(q[t0:t0 + g], keys, weights[t0:t0 + g], ends[t0:t0 + g], key_scales=key_scales, scale=scale, out=s,
-               slots=slots)
+               slots=slots, past=False)
         topk(s, ends[t0:t0 + g], k, out=out[t0:t0 + g])
     return out

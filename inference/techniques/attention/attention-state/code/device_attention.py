@@ -1160,14 +1160,22 @@ class DeviceAttention:
 
     def _sparse_pieces(self, layer, q, pool, batch, rows, scale, blocks, block_size, out, found):
         """Prompt rows with block lists through the sparse reader: pieces of up to PIECE_TOKENS tokens, PIECE_ROWS
-        pieces a launch, few partitions (each token is a program of its own already)."""
+        pieces a launch, few partitions (each token is a program of its own already). The launches' metadata (the
+        pieces' page tables, copied to the device) is made at the step's first layer and kept for the others: it
+        holds the step's sequences and positions, nothing of a layer."""
         pieces = []
         for r in rows:
             sequence, first, count, position = batch.row(r)
             for at in range(0, count, PIECE_TOKENS):
                 pieces.append((sequence, first + at, min(PIECE_TOKENS, count - at), position + at))
-        for at in range(0, len(pieces), PIECE_ROWS):
-            meta = _windows_of(pool, pieces[at:at + PIECE_ROWS], q.device)
+        key = (pool_identity(pool), getattr(pool, "steps", None), tuple(pieces), str(q.device))
+        cached = self._steps.get("sparse_pieces")
+        if cached is not None and cached[0] == key and key[1] is not None:
+            metas = cached[1]
+        else:
+            metas = [_windows_of(pool, pieces[at:at + PIECE_ROWS], q.device) for at in range(0, len(pieces), PIECE_ROWS)]
+            self._steps["sparse_pieces"] = (key, metas)
+        for meta in metas:
             self._windows(layer, q, pool, meta, scale, blocks, block_size, None, out, found, True,
                           partitions=PIECE_PARTITIONS)
 

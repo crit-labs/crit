@@ -74,6 +74,31 @@ def test_the_tile_changes_no_bit():
 
 
 @pytest.mark.kernels_ci
+@pytest.mark.parametrize("fp8", [False, True])
+def test_keys_past_every_end_change_no_score_and_are_never_read(fp8):
+    """A call over every key a pool can hold, as a captured graph makes it: a token's scores below its end have the
+    bits of a call over those keys alone, the rest are -inf, and no key past the tokens' ends is read (their slots
+    point outside the store). past=False leaves the programs past every end unwritten, and select picks the same."""
+    q, keys, scales, _, w, ends = problem(21, 64, 128, 6000, seed=5, fp8=fp8)
+    ends = (ends % 700).contiguous()   # the tokens' keys: the first 700 of 6,000
+    ends[0] = 699
+    live = int(ends.max())
+    want = si.scores(q, keys[:live], w, ends, key_scales=None if scales is None else scales[:live])
+    got = si.scores(q, keys, w, ends, key_scales=scales)
+    assert torch.equal(got[:, :live].view(torch.int32), want.view(torch.int32))
+    assert bool(torch.isneginf(got[:, live:]).all())
+    slots = torch.arange(6000, device=dev)
+    slots[1024:] = 1 << 40   # past the widest program that holds a live key: reading one would fault
+    marked = torch.full((21, 6000), 7.0, device=dev)
+    kept = si.scores(q, keys, w, ends, key_scales=scales, slots=slots, out=marked, past=False)
+    below = torch.arange(live, device=dev)[None, :] < ends[:, None]   # a token's own keys: the scores it is asked
+    assert torch.equal(kept[:, :live].view(torch.int32)[below], want.view(torch.int32)[below])
+    assert bool((kept[:, 1024:] == 7.0).all())
+    assert torch.equal(si.select(q, keys, w, ends, 64, key_scales=scales, slots=slots),
+                       si.topk(want, ends, 64))
+
+
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("n,k", [(5000, 512), (700, 64), (300, 512), (1, 1), (4097, 2048)])
 def test_topk_picks_the_references_positions(n, k):
     g = torch.Generator().manual_seed(n + k)

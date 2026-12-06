@@ -30,7 +30,7 @@
   },
   "structures": {
     "scores": {
-      "what": "a tile of TM tokens times their index heads (TM x H rows) over a block of BN keys: the products on the tensor cores, ReLU, each head's factor and the sum over the heads in FP32 as an explicit tree (heads 2 i and 2 i + 1, then the pairs' sums: the same order whatever the tile), -inf past a token's end",
+      "what": "a tile of TM tokens times their index heads (TM x H rows) over a block of BN keys: the products on the tensor cores, ReLU, each head's factor and the sum over the heads in FP32 as an explicit tree (heads 2 i and 2 i + 1, then the pairs' sums: the same order whatever the tile), -inf past a token's end; a program whose keys all lie past its tokens' ends reads and multiplies nothing",
       "call": "scores",
       "rows": [
         1,

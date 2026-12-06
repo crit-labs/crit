@@ -33,8 +33,8 @@ import torch
 
 from . import _crit_tuning, _triton
 
-__all__ = ["QUANTIZE", "gated_add", "gated_rms_norm", "gelu_mul", "l2_norm", "rms_norm", "rms_norm_fp8_rows", "rms_norm_heads",
-           "rms_norm_nvfp4",
+__all__ = ["GATED_ADD_EXACT", "QUANTIZE", "gated_add", "gated_rms_norm", "gelu_mul", "l2_norm", "rms_norm",
+           "rms_norm_fp8_rows", "rms_norm_heads", "rms_norm_nvfp4",
            "rms_norm_rope", "rms_norm_rope_pair", "nvfp4_scale_bytes",
            "rope", "rope_pair", "sigmoid_mul", "silu_gates", "silu_mul", "softplus_decay", "stream_add",
            "stream_add_norm", "stream_sum"]
@@ -48,6 +48,7 @@ GATES = {"silu": 1, "sigmoid": 2}
 LAYOUTS = ("halves", "interleaved")
 APPROXIMATIONS = {"none": 1, "tanh": 2}
 STREAM_GATES = {"none": 4, "silu": 0, "gelu": 1, "gelu_tanh": 2, "sigmoid": 3}
+GATED_ADD_EXACT = ("none", "sigmoid")   # gated_add's activations whose result has the bits of torch's operations
 QUANTIZE = ("fp8_rows",)   # the projections' activation forms a row function also gives its rows in (quantize=)
 
 _KNOBS = {}
@@ -707,9 +708,11 @@ def gated_add(x: torch.Tensor, y: torch.Tensor, gate: Optional[torch.Tensor] = N
               out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """x + activation(gate) * y in FP32, rounded once to out_dtype (x's by default): x and y [tokens][dim], each in
     its own dtype (a routed block's FP32 rows and a shared expert's BF16 rows), gate [tokens] or [tokens][1] (one a
-    row) or None (x + y); activation none (the gate itself) or stream_sum's. The product is rounded before the sum,
-    so with activation none the result has the bits of torch's (x.float() + gate.float() * y.float()).to(out_dtype),
-    four launches."""
+    row) or None (x + y); activation none (the gate itself), sigmoid (torch's own on CUDA: the CUDA math library's
+    exp and an IEEE division) or stream_sum's silu, gelu and gelu_tanh. The product is rounded before the sum, so
+    with activation none or sigmoid (GATED_ADD_EXACT) the result has the bits of torch's
+    (x.float() + activation(gate.float()) * y.float()).to(out_dtype), four or five launches: a gate's logits are
+    given as they are, and their sigmoid costs no launch of its own."""
     _check(x)
     _check(y, "y", x.device)
     if x.dim() != 2 or y.shape != x.shape:

@@ -410,7 +410,9 @@ def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n
 def gated_add_kernel(x_ptr, sx, y_ptr, sy, g_ptr, sg, o_ptr, so, D, n_blocks,
                      HAS_GATE: tl.constexpr, ACT: tl.constexpr, BLOCK: tl.constexpr):
     """o[t][d] = x[t][d] + act(g[t]) * y[t][d] (one gate a row; without a gate x + y), BLOCK values of one row a
-    program, in FP32: the product rounded, then the sum (no fused multiply-add: the bits of torch's two operations)."""
+    program, in FP32: the product rounded, then the sum (no fused multiply-add: the bits of torch's two operations).
+    The sigmoid (ACT 3) is torch's on CUDA, bit for bit: the CUDA math library's exp and an IEEE division
+    (softplus_decay_kernel's gate), not the kernel core's, so a gate's logits fused here keep torch.sigmoid's bits."""
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
     d = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
@@ -419,7 +421,10 @@ def gated_add_kernel(x_ptr, sx, y_ptr, sy, g_ptr, sg, o_ptr, so, D, n_blocks,
     y = tl.load(y_ptr + t * sy + d, mask=m, other=0.0).to(tl.float32)
     if HAS_GATE:
         g = tl.load(g_ptr + t * sg).to(tl.float32)
-        y = epilogue.act(g, ACT) * y
+        if ACT == 3:
+            y = tl.math.div_rn(tl.full([1], 1.0, tl.float32), 1.0 + libdevice.exp(-g)) * y
+        else:
+            y = epilogue.act(g, ACT) * y
         y = tl.where(m, y, 0.0)   # the product as its own value: a select between it and the sum, never one fma
     tl.store(o_ptr + t * so + d, (x + y).to(o_ptr.dtype.element_ty), mask=m)
 

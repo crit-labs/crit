@@ -296,6 +296,56 @@ class DraftCacheTests(PluginTestCase):
         self.assertEqual(d.ring(8, 4, 100), 12)
         self.assertEqual(d.ring(80, 4, 100), 0)   # a doubled ring past the context keeps every position
 
+    def test_a_chunks_columns_as_slices_are_each_positions_spots(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        d = template("draft_cache")
+        tokens, r = 40, 9
+        for ring in (0, r):
+            for first in (0, 5, 9, 13, 31):   # tokens - 1 among the last ones: the column no read reaches
+                for count in range(1, tokens - first + 1):
+                    want = torch.full((d.columns(ring, tokens),), -1)
+                    row = max(0, count - ring) if ring else 0   # a ring's last positions
+                    positions = torch.arange(first + row, first + count)
+                    for at in d.spots(torch, ring, tokens, positions):
+                        want[at] = positions - first
+                    found = torch.full_like(want, -1)
+                    for at, taken in d.runs(ring, tokens, first, count):
+                        self.assertTrue(bool((found[at] == -1).all()), (ring, first, count))   # a column once
+                        found[at] = torch.arange(count)[taken]
+                    self.assertTrue(torch.equal(found, want), (ring, first, count))
+
+    def test_a_padded_chunks_rows_are_kept_as_its_own_rows_are(self):
+        # A captured prompt chunk computes the rows of its whole bucket inside its graph: keep() places the real ones.
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        from types import SimpleNamespace
+        d = template("draft_cache")
+
+        class Cache(d.FeatureCache):
+            def cache_rows(self, taps, positions, prompt=False, tokens=None):
+                k = (taps[:, :2] * 3 + positions[:, None]).to(torch.bfloat16)[:, None, :].expand(-1, 2, 2)
+                return [(k, k + 1), (k + 2, k + 3), (k + 4, k + 5)]
+
+        tokens, bucket = 64, 16
+        cache = Cache(torch, torch.device("cpu"), 2, 4, 3, 2, 2, [0, 9, 5], tokens)
+        prompt = list(range(45))
+        hidden = torch.randn(len(prompt) + bucket, 3, generator=torch.Generator().manual_seed(5))
+        eager, kept = SimpleNamespace(prompt=prompt), SimpleNamespace(prompt=prompt)
+        for first in range(0, len(prompt) - 1, 11):
+            count = min(11, len(prompt) - 1 - first)
+            cache.prompt([(eager, first, count, first)], hidden)
+            padded = torch.arange(first, first + bucket)   # the bucket's positions, its rows past `count` padding
+            cache.keep(kept, first, count, cache.cache_rows(hidden[first:first + bucket], padded, prompt=True))
+        for want, found in zip(eager.draft_rows, kept.draft_rows):
+            for i in range(3):
+                self.assertTrue(torch.equal(found[i], want[i]), i)
+        self.assertTrue(bool(eager.draft_rows[0][0][:, :44].float().abs().sum() > 0))
+
     def test_a_writes_columns_are_spots_as_one_index_and_put_writes_them_at_once(self):
         try:
             import torch

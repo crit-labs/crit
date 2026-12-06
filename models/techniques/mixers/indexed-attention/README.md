@@ -23,7 +23,11 @@ Selection runs on crit's kernel sparse-indexer where it loads and takes the inde
 place through their slots), else in torch a token at a time, so a token's blocks never depend on the tokens
 beside it. A prompt step's tokens are scored in groups whose scores fit `score_bytes` (a token's scores are one
 FP32 a block, and the choice works on a wider copy of them: a 4,096-token step over 50,000 blocks would hold
-gigabytes at once), which changes no choice: each token's is its own. Where no sequence the engine serves can pass the budget (its KV pool holds no more blocks) the block is
+gigabytes at once), which changes no choice: each token's is its own. A captured prompt chunk (Core's prompt
+graphs) plans its blocks on the device at the bucket's shapes, from the page table its pool staged, and scores
+every block the pool can hold with the kernel (a token's blocks are the ones before it, as in a step), so its
+launches are the same whatever the chunk's place in its sequence; without the kernel the model runs its chunks
+eager (`captures_prompts`). Where no sequence the engine serves can pass the budget (its KV pool holds no more blocks) the block is
 its base: no index keys, no block lists. Otherwise every token's attention reads a block list, below the budget
 too, so a row's arithmetic is one whatever shares its step. Config keys (the spec's `config` renames them):
 indexer_n_heads, indexer_kv_heads (1), indexer_head_dim, indexer_budget, indexer_compress_ratio; the spec's

@@ -381,9 +381,7 @@ class StatePool:
         batch.count real tokens continue the live state and window, the padding takes no step. Before each replay."""
         sequence = batch.sequence
         i = -1 if sequence is None else self._index(sequence)
-        rows = self._meta([[0, batch.count, i, FINAL, i], [0, 0, i, FLUSH, -1]])
-        self.prompt_meta.copy_(rows[0:1])
-        self.prompt_flush.copy_(rows[1:2])
+        self._meta([[0, batch.count, i, FINAL, i], [0, 0, i, FLUSH, -1]], into=(self.prompt_meta, self.prompt_flush))
         self.prompt_index.fill_(i if i >= 0 else self.spare if self.states.shape[1] > self.spare else 0)
         self.prompt_real.fill_(i >= 0)
         self.prompt_sequence = sequence
@@ -464,12 +462,17 @@ class StatePool:
         if not 1 <= rows <= self.round_rows:
             raise ValueError(f"a round of {rows} rows in a pool of {self.round_rows} round slots (rows)")
 
-    def _meta(self, table):
+    def _meta(self, table, into=None):
         """A row table [rows][META] int32 on the device: copied asynchronously from pinned host memory on CUDA (a ring
-        of UPLOADS host buffers, each reused once its last copy is done)."""
+        of UPLOADS host buffers, each reused once its last copy is done). into: the device buffers that take the
+        table's rows, one a row ([1][META] each: the pool's fixed prompt buffers), where no tensor is made for the
+        table (a staged prompt chunk takes nothing from its step's memory)."""
         torch = self.torch
         if self.device.type != "cuda":
-            return torch.tensor(table, dtype=torch.int32, device=self.device).view(-1, META)
+            meta = torch.tensor(table, dtype=torch.int32, device=self.device).view(-1, META)
+            for row, buffer in enumerate(into or ()):
+                buffer.copy_(meta[row:row + 1])
+            return None if into else meta
         values = torch.tensor(table, dtype=torch.int32).view(-1)
         k = self._upload
         self._upload = (k + 1) % UPLOADS
@@ -480,12 +483,17 @@ class StatePool:
             host, event = found
             event.synchronize()   # the copy that last read this buffer is done (long ago, a step back)
         host[:values.numel()].copy_(values)
-        meta = torch.empty(values.numel(), dtype=torch.int32, device=self.device)
-        meta.copy_(host[:values.numel()], non_blocking=True)
+        rows, meta = host[:values.numel()].view(-1, META), None
+        if into:
+            for row, buffer in enumerate(into):
+                buffer.copy_(rows[row:row + 1], non_blocking=True)
+        else:
+            meta = torch.empty(rows.shape, dtype=torch.int32, device=self.device)
+            meta.copy_(rows, non_blocking=True)
         event = torch.cuda.Event()
         event.record()
         self._uploads[k] = (host, event)
-        return meta.view(-1, META)
+        return meta
 
     def _plan(self, batch):
         """A StepBatch's rows, the same for every layer of a step: {"rows": (sequence, index, first, tokens) each,

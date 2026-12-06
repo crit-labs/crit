@@ -4,7 +4,8 @@ Python around it.
 
 A chunk of N tokens runs in the smallest captured bucket of at least N tokens (BUCKETS by default, the model's to
 choose): its real tokens first, then padding that changes no state, in a crit_plugins.device.PromptBatch at fixed
-addresses. The model gives the chunk's forward(batch) -> its output (the last real token's logits, say), the same
+addresses. The model gives the chunk's forward(batch) -> its output (the last real token's logits, say; a tensor, or
+several in a tuple or list: every one stays at its address and the next run overwrites it), the same
 prompt arithmetic its eager path runs over its plugins, and every plugin it calls provides prompts:<slot>
 (DEVICE_EXTENSIONS): its prompt form reads the batch's device tensors only and its padding writes nothing a sequence
 keeps. Pools stage the chunk's sequence into their fixed buffers before each replay (stage_prompt) and settle it
@@ -60,25 +61,26 @@ def prompt_problems(parts, uses=None):
 
 
 class PromptGraphs:
-    """Captured prompt chunks for a model plugin (the module's docstring). forward(batch) -> tensor: the chunk's
-    forward over a PromptBatch, capture-safe, its output at a fixed address (the last real token's row, batch.last_t);
+    """Captured prompt chunks for a model plugin (the module's docstring). forward(batch) -> its output: the chunk's
+    forward over a PromptBatch, capture-safe, its output at fixed addresses (the last real token's row, batch.last_t);
     buckets: the token counts captured; pools and extra_parts: the objects that stage and settle a chunk's sequence
     (stage_prompt(batch) before, commit_prompt(batch) after each run) and put back what the warm-ups changed
     (reset_capture()); parts (the model factory's) and uses (the slots forward calls) check the selection's prompt facts
     (prompt_problems) and give the placement plugin the captures' memory. share_pool: the buckets share one graph memory pool, the engine's where Core's loader
     assembled the engine (its rounds capture into it too: crit_plugins.rounds' rule for the plugins holds), else
     one of the driver's own; None (the default) shares where the engine has a pool, False gives each bucket its
-    own."""
+    own. history: the ids of the sequence before a chunk that the batch carries (PromptBatch's history: run()'s
+    `before`), for a forward that reads each token's ids with the ones before it."""
 
     def __init__(self, forward, *, device, buckets=BUCKETS, parts=None, uses=None, pools=(), extra_parts=(),
-                 share_pool=None):
+                 share_pool=None, history=0):
         import torch
         self.torch, self.forward, self.device = torch, forward, torch.device(device)
         buckets = sorted({int(b) for b in buckets})
         if not buckets or buckets[0] < 1:
             raise ValueError("prompt buckets are token counts of one or more")
         self.buckets = buckets
-        self.batch = PromptBatch(buckets[-1], self.device)
+        self.batch = PromptBatch(buckets[-1], self.device, history=history)
         found = {}
         for part in (*pools, *extra_parts):
             if part is not None:
@@ -116,18 +118,18 @@ class PromptGraphs:
 
     # Running ----------------------------------------------------------------------------------------------------------
 
-    def run(self, sequence, frontier, tokens):
-        """The chunk `tokens` of `sequence` from position `frontier` as a captured graph: its output tensor (the graph's
+    def run(self, sequence, frontier, tokens, before=()):
+        """The chunk `tokens` of `sequence` from position `frontier` as a captured graph: its output (the graph's
         own, overwritten by the next run: read or copy it first), or None when it runs on the model's eager path
         instead (choose). Every part stages the sequence before the replay and settles it after. While Core's loader
         counts the calls each slot gets (parts.observer), the replay counts as a call of every slot its capture
-        called."""
+        called. before: the sequence's ids ahead of the chunk, for a batch with a history."""
         bucket = self.choose(len(tokens))
         if bucket is None:
             self.counts["eager_chunks"] += 1
             return None
         graph, output = self.graphs[bucket]
-        self._stage(bucket, sequence, frontier, tokens, derive=False)   # the graph derives positions and validity
+        self._stage(bucket, sequence, frontier, tokens, derive=False, before=before)   # the graph derives the rest
         graph.replay()
         if self._observer is not None:
             self._observer.replayed(self.slot_calls[bucket])
@@ -137,16 +139,16 @@ class PromptGraphs:
         self.counts["padding"] += bucket - len(tokens)
         return output
 
-    def run_eager(self, sequence, frontier, tokens, bucket):
+    def run_eager(self, sequence, frontier, tokens, bucket, before=()):
         """The same padded chunk run eagerly (the plugins' calls the graph replays, made one by one): what run() gives
         for it, for tests and for a device without graphs."""
-        self._stage(bucket, sequence, frontier, tokens)
+        self._stage(bucket, sequence, frontier, tokens, before=before)
         output = self.forward(self.batch)
         self._settle()
         return output
 
-    def _stage(self, bucket, sequence, frontier, tokens, derive=True):
-        self.batch.fill(bucket, sequence, frontier, tokens, derive=derive)
+    def _stage(self, bucket, sequence, frontier, tokens, derive=True, before=()):
+        self.batch.fill(bucket, sequence, frontier, tokens, derive=derive, before=before)
         for part in self.parts:
             stage = _method(part, "stage_prompt")
             if stage is not None:

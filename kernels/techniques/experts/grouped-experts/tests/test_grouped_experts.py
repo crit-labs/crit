@@ -239,7 +239,7 @@ def test_a_block_gated_by_gelu_matches_the_fp64_reference_and_keeps_a_routes_bit
         assert torch.equal(part[valid[33:57]], full[33:57][valid[33:57]]), (fmt, width)
     if fmt == "nvfp4":
         ws = gx.Workspace(40, 3, experts.E, experts.H, experts.I, dev)
-        with pytest.raises(ValueError, match="declared arithmetic is SwiGLU"):
+        with pytest.raises(ValueError, match="declared arithmetic computes silu and relu2 blocks"):
             gx.route_outputs(x, ids, experts.store, None, experts.layout, ws, True, "declared")
 
 

@@ -20,7 +20,7 @@ under `router.`, the experts fused under `experts.`, the three norms `post_feedf
 
 ## Launches
 
-A MoE block with a shared expert (`MoE`) launches no torch operation between its products but the gate's sigmoid:
+A MoE block with a shared expert (`MoE`) launches no torch operation between its products:
 
 | Launch | What |
 | --- | --- |
@@ -28,8 +28,8 @@ A MoE block with a shared expert (`MoE`) launches no torch operation between its
 | route | `router.select` reads those rows as they are and rounds the weights to the hidden dtype in its launch (a router plugin with `typed`); else torch's three casts around it, the same bits |
 | the experts | the experts slot's launches (plan, inputs, the grouped products, combine) |
 | the shared expert | its gate/up product, its gated product (in the form the down product reads) and the down product |
-| the gate | the gate's product, then torch's widening and sigmoid: two launches kept as torch's, because no kernel exponential has torch's bits on every 16-bit value (1,321 of the 65,536 BF16 values differ) |
-| the sum | `norms.gated_add`: `routed + gate * shared` in FP32, rounded once. Without the fused form: torch's widening, product, sum and rounding, the same bits in four launches |
+| the gate | the gate's product; its logits go to the sum as they are |
+| the sum | `norms.gated_add` with activation `sigmoid`: `routed + sigmoid(logits) * shared` in FP32, rounded once, torch's bits (the kernel's sigmoid there is the CUDA math library's exp and an IEEE division, torch's own on every one of the 65,536 BF16 values, where a sigmoid on Triton's exp differs at 1,321). Without the fused form: torch's widening, sigmoid, product, sum and rounding, the same bits in six launches |
 
 ## Use it
 

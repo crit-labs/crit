@@ -60,14 +60,17 @@ class HiddenStateDrafter:
         from .drafters import device_drafting
         self.round = {"confidence": torch.zeros(rows, max(widest, 1), dtype=torch.float64, device=device),
                       "cut": device_drafting.DeviceCut(self.options["cut_target"], rows, widest, device)
-                      if self.options["cut_target"] > 0 else None}
+                      if self.options["cut_target"] > 0 else None, "vocab": int(vocab)}
         return self.round
 
     def _targets(self, head, vocab, device):
-        """Each draft-vocabulary id's target id (id + d2t[id]), made once per head."""
+        """Each draft-vocabulary id's target id (id + d2t[id]), made once per head; None for a head without d2t over
+        the round's whole vocabulary: its ids are the target's, and a round maps nothing."""
         import torch
+        d2t = getattr(head, "d2t", None)
+        if d2t is None and vocab == self.round["vocab"]:
+            return None
         if self.targets is None or self.targets.numel() != vocab or getattr(self, "_mapped", None) is not head:
-            d2t = getattr(head, "d2t", None)
             ids = torch.arange(vocab, dtype=torch.int64, device=device)
             self.targets = ids if d2t is None else ids + torch.as_tensor(d2t, dtype=torch.int64, device=device)
             self._mapped = head
@@ -94,17 +97,20 @@ class HiddenStateDrafter:
             raise ValueError("a sampled round draws its drafts from their laws: the sampler gives draft_device "
                              "(rounds:sampler)")
         confidence = self.round["confidence"][:rows, :width]
-        tokens = view.pending[:rows]
+        tokens, drafts = view.pending[:rows], []
         for depth in range(width):
             logits = head.logits(depth, tokens, view)
             targets = self._targets(head, logits.shape[-1], logits.device)
             if draw is not None:
                 tokens = draw(view, logits, depth, targets)
             else:
-                tokens = targets[torch.argmax(logits, dim=-1)]
+                tokens = torch.argmax(logits, dim=-1)
+                if targets is not None:
+                    tokens = targets[tokens]
             if cut is not None:   # the cut alone reads them (its threshold here, its labels at the commit)
                 confidence[:, depth] = device_drafting.confidences(logits)
-            view.drafts[:rows, depth] = tokens
+            drafts.append(tokens)
+        view.drafts[:rows, :width] = torch.stack(drafts, dim=1)   # every depth's in one write
         if cut is not None:
             device_drafting.truncate(view.drafts[:rows, :width], confidence, cut.threshold())
 

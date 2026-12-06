@@ -79,6 +79,7 @@ class HeadStepTests(unittest.TestCase):
         for name in ("_rope", "_norm", "_norm_rope", "_norm_rope_pair", "_conv", "_ops"):
             setattr(head, name, MethodType(getattr(d.DFlashHead, name), head))
         head._mm = lambda x, w, prompt=False: x.float() @ w.float().T
+        head._narrow = lambda x: x   # this product reads its rows in FP32
         return head
 
     def test_the_heads_steps_give_the_torch_forms_rows(self):

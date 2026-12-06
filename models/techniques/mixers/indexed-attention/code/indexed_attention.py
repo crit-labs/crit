@@ -14,9 +14,10 @@ class _BlockPlan:
     """One step's block bookkeeping, shared by its indexed layers (they keep one pool, so one set of slots): the
     tokens that end a block (`at`: their indices, None for every token), the slots of each such block's earlier
     positions (`previous` [n][block - 1], oldest first), the position it starts at (`starts`), the slot its key is
-    written at (`target`: the token's own; -1 where a round's token ends none), and what selection reads: per row of
-    a step (first token, end, blocks complete after it, the slots of its blocks' keys), or for a round `keys` [rows]
-    [blocks] and `ends` [tokens]."""
+    written at (`target`: the token's own; -1 where a round's or a captured chunk's token ends none), and what
+    selection reads: per row of a step (first token, end, blocks complete after it, the slots of its blocks' keys),
+    or for a round `keys` [rows][blocks] and `ends` [tokens], for a captured prompt chunk `keys` [blocks] and `ends`
+    [tokens]."""
     __slots__ = ("at", "previous", "starts", "target", "rows", "keys", "ends")
 
 
@@ -40,7 +41,11 @@ class IndexedAttention(Attention):
     place through their slots), else in torch a token at a time, so a token's blocks never depend on the tokens
     beside it. A prompt step's tokens are scored in groups whose scores fit `score_bytes` (a token's scores are one
     FP32 a block, and the choice works on a wider copy of them: a 4,096-token step over 50,000 blocks would hold
-    gigabytes at once), which changes no choice: each token's is its own. Where no sequence the engine serves can pass the budget (its KV pool holds no more blocks) the block is
+    gigabytes at once), which changes no choice: each token's is its own. A captured prompt chunk (Core's prompt
+    graphs) plans its blocks on the device at the bucket's shapes, from the page table its pool staged, and scores
+    every block the pool can hold with the kernel (a token's blocks are the ones before it, as in a step), so its
+    launches are the same whatever the chunk's place in its sequence; without the kernel the model runs its chunks
+    eager (`captures_prompts`). Where no sequence the engine serves can pass the budget (its KV pool holds no more blocks) the block is
     its base: no index keys, no block lists. Otherwise every token's attention reads a block list, below the budget
     too, so a row's arithmetic is one whatever shares its step. Config keys (the spec's `config` renames them):
     indexer_n_heads, indexer_kv_heads (1), indexer_head_dim, indexer_budget, indexer_compress_ratio; the spec's
@@ -75,7 +80,7 @@ class IndexedAttention(Attention):
         found = self._config(m, spec)
         self.sparse, self.block, self.top = found["sparse"], found["block"], found["budget"] // found["block"]
         self.index_heads, self.index_dim = found["heads"], found["dim"]
-        self.captures_prompts = not self.sparse   # a chunk's blocks are planned from its sequence's page table
+        self.captures_prompts = True
         if not self.sparse:
             return
         for slot, fact in (("attention", "attention:blocks"), ("kv_cache", "kv:keys")):
@@ -93,6 +98,9 @@ class IndexedAttention(Attention):
         self.index = "index" if self.pool == "kv" else f"{self.pool}-index"
         self.index_scale = self.index_dim ** -0.5
         self.kernel = m.kernel("sparse-indexer") if self._kernel_shape() else None
+        # A captured chunk scores every block the pool holds for each of its tokens: the kernel's work, which torch's
+        # a token at a time is not at a bucket's size.
+        self.captures_prompts = self.kernel is not None
 
     def _kernel_shape(self):
         """Whether crit's kernel sparse-indexer takes this indexer: a power of two of heads up to 128 of 64, 128 or
@@ -106,7 +114,8 @@ class IndexedAttention(Attention):
         key = ("blocks", self.index, self.block, self.top)
         plan = ctx.shared.get(key)
         if plan is None:
-            plan = ctx.shared[key] = (self._round_plan if ctx.batch.round else self._step_plan)(ctx)
+            make = self._round_plan if ctx.batch.round else self._prompt_plan if ctx.batch.prompt else self._step_plan
+            plan = ctx.shared[key] = make(ctx)
         return plan
 
     def _step_plan(self, ctx):
@@ -155,6 +164,27 @@ class IndexedAttention(Attention):
         plan.rows = None
         return plan
 
+    def _prompt_plan(self, ctx):
+        """A captured prompt chunk's tokens at the bucket's shapes, on the device alone: the tokens that end a block
+        are every `block`-th from the first that does (found from the chunk's frontier; one more than may fit, and a
+        padding token: those write nothing), each block's earlier positions and every block's key through the page
+        table the pool staged."""
+        m, torch, batch, size = self.m, self.m.torch, ctx.batch, self.block
+        pool, plan = m.pools[self.index], _BlockPlan()
+        long = dict(dtype=torch.int64, device=m.device)
+        bucket = batch.bucket
+        at = (size - 1 - batch.frontier_t) % size + torch.arange(-(-bucket // size), **long) * size
+        last = batch.frontier_t + at   # the positions that end a block
+        back = torch.arange(size - 1, 0, -1, **long)
+        plan.at = at.clamp(max=bucket - 1)
+        plan.previous = pool.slots_at(None, last[:, None] - back[None, :])
+        plan.starts = last - (size - 1)
+        plan.target = torch.where(at < batch.count_t, ctx.slots[self.index].index_select(0, plan.at), -1)
+        plan.keys = pool.slots_at(None, torch.arange(m.kv_tokens // size, **long) * size + (size - 1))
+        plan.ends = ((ctx.positions + 1) // size).to(torch.int32)
+        plan.rows = None
+        return plan
+
     def _index_rows(self, h, ctx):
         """(queries, raw): the indexer's queries [tokens][index heads][dim], normed and rotated at their positions,
         and the tokens' raw index keys [tokens][dim]."""
@@ -185,14 +215,14 @@ class IndexedAttention(Attention):
 
     # -- selection ---------------------------------------------------------------------------------------------------
     def _tail(self, picked, positions):
-        """The attention's block list of each token, [tokens][top + 1] int32: its chosen blocks (ascending, -1 past
-        them) and the block it lies in where that one is not complete, in block order, -1 last."""
+        """The attention's block list of each token, [tokens][top + 1] int32: its chosen blocks (`picked`, the
+        kernel's: ascending, -1 past them) and the block it lies in where that one is not complete, in block order,
+        -1 last. The token's own block comes after every complete one, so it goes right after the chosen ones: no
+        sort."""
         torch, size = self.m.torch, self.block
-        tail = torch.where((positions + 1) % size != 0, positions // size, -1)
-        both = torch.cat([picked.long(), tail[:, None]], dim=1)
-        big = torch.iinfo(torch.int64).max
-        both = torch.where(both < 0, big, both).sort(dim=-1).values
-        return torch.where(both == big, -1, both).to(torch.int32)
+        tail = torch.where((positions + 1) % size != 0, positions // size, -1).to(torch.int32)
+        both = torch.cat([picked.to(torch.int32), torch.full_like(tail, -1)[:, None]], dim=1)
+        return both.scatter_(1, (picked >= 0).sum(dim=1, keepdim=True), tail[:, None])
 
     def _scores(self, q, keys):
         """FP32 [tokens][blocks]: each token's scores of `keys` ([blocks][dim], or [rows][blocks][dim] for a round's
@@ -220,10 +250,18 @@ class IndexedAttention(Attention):
         if ctx.batch.round:
             if self.kernel is not None:
                 ones = torch.ones(q.shape[0], self.index_heads, dtype=torch.float32, device=q.device)
-                scores = self.kernel.scores(q.contiguous(), store, ones, plan.ends, slots=plan.keys)
+                scores = self.kernel.scores(q.contiguous(), store, ones, plan.ends, slots=plan.keys, past=False)
                 return self._tail(self.kernel.topk(scores, plan.ends, self.top), p)
             keys, _ = pool.rows_at(self.layer, plan.keys)
             return topk_blocks(self._scores(q, keys.view(*plan.keys.shape, self.index_dim)), self.top, p, size)
+        if ctx.batch.prompt:   # a captured chunk: every block the pool holds, a token's own the ones before it
+            if self.kernel is None:
+                raise RuntimeError("model-template: a captured prompt chunk's blocks are scored by crit's kernel "
+                                   "sparse-indexer, which this indexer's shape or device does not take")
+            ones = torch.ones(q.shape[0], self.index_heads, dtype=torch.float32, device=q.device)
+            picked = self.kernel.select(q.contiguous(), store, ones, plan.ends, self.top, slots=plan.keys,
+                                        workspace_bytes=self.score_bytes)
+            return self._tail(picked, p)
         found = []
         for first, end, done, slots in plan.rows:
             positions = p[first:end]

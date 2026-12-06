@@ -40,6 +40,7 @@
     "fused-norms",
     "memory-table-rows",
     "projections-dense",
+    "quantized-projections",
     "sequential-recurrence",
     "softmax-attention",
     "token-sampling",
