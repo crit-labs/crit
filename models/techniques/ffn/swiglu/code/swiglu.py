@@ -13,10 +13,13 @@ class SwiGLU:
         m = self.m = model
         self.gate_up = m.matrices.load([prefix + "gate_proj", prefix + "up_proj"], "gate_up")
         self.down = m.matrices.load([prefix + "down_proj"], "down")
+        self.reads = [self.gate_up]
 
     def forward(self, h, ctx):
         m, both = self.m, ctx.mm(h, self.gate_up)
-        gated = m.norms.silu_mul(both) if m.activation == "silu" else m.norms.gelu_mul(both, approximate="tanh")
+        quantize = ctx.quantize(self.down)
+        gated = m.norms.silu_mul(both, **quantize) if m.activation == "silu" else \
+            m.norms.gelu_mul(both, approximate="tanh", **quantize)
         return ctx.mm(gated, self.down)
 
 

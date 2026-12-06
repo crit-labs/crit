@@ -44,6 +44,8 @@ the bits the separate calls give it:
 | `rms_norm_rope_pair(q, k, q_weight, k_weight, eps, positions, freqs, ...)` | `rms_norm_rope` of a layer's queries and of its keys at the same positions, each its own weight: `(q, k)` |
 | `rope_pair(q, k, positions, freqs, ...)` | `rope` of a layer's queries and keys (families without query/key norms) |
 | `stream_add_norm(streams, x, weights, weight, eps, offset=0.0)` | `stream_add`, then `rms_norm` of every stream as stored (a weight per stream or one for all): `(y, streams)` |
+| `silu_gates(x, rank, divisor=1.0, scale=1.0)` | A low-rank mix's activation and gates from its down product's rows, `d = x.float() / divisor`: `(y, w)`, `y = silu(d[:, :rank])` (the up product's activation) and `w = scale * sigmoid(d[:, rank:])` in FP32 (`None` at `n = rank`), with the bits of torch's divide and two `sigmoid_mul` calls. On a kernel built before it the plugin makes those calls (facts: `kernel_composes`) |
+| `gated_add(x, y, gate=None, activation="none", out_dtype=None)` | `x + activation(gate) * y` in FP32, rounded once to `out_dtype`: two branches' rows `[tokens][dim]`, each in its own dtype, summed with one gate a row (`[tokens]` or `[tokens][1]`; `None`: `x + y`). With activation `none` the bits of torch's `(x.float() + gate.float() * y.float()).to(out_dtype)`, four launches, in one: a MoE block's routed rows and its gated shared expert. On a kernel built before it the plugin makes torch's calls (facts: `kernel_composes`) |
 
 Every weight may also be one row per group, `[groups][dim]` for x `[..., groups, dim]`: each head, or each of several
 residual streams normalized in one call, its own weight. Models that keep several residual streams (mixing them with
@@ -69,6 +71,13 @@ first call may compile a kernel, so call each shape once before capturing. Every
 
 **Several streams.** A per-token mix of S streams into S streams (each output stream its own weighted sum of the
 inputs) is S `stream_sum` calls, each written into its stream's `out=` view.
+
+**Rows for a quantized projection.** `quantize=form` on `rms_norm`, `gated_rms_norm`, `silu_mul`, `gelu_mul`,
+`sigmoid_mul`, `silu_gates`, `stream_sum` and `stream_add_norm` asks the call to write its rows also as the projection after it
+multiplies them (`crit_plugins.quantized`; the kernel's `fp8_rows`), so that product launches no quantizing
+pre-pass. The plugin's `quantize` attribute (and fact) lists the forms, none on the torch arithmetic or a kernel
+built before them. The rows keep their bits, and the kernel declines where the extra work would cost more than the
+pre-pass ([the kernel's README](../../../../kernels/techniques/norms/fused-norms/README.md#quantizing-norms)).
 
 ## Which code serves each call
 

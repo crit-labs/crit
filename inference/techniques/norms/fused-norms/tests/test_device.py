@@ -42,8 +42,9 @@ class FusedNormsDeviceTests(PluginTestCase):
     def test_no_library_serves_a_call(self):
         # FlashInfer is the kernel's yardstick only: every call, the activation products and the norms without a
         # residual included, is the kernel's (or torch-norms' where the kernel does not build)
-        self.assertEqual(self.norms.facts()["norms"], {"kernel": KERNEL if self.norms.kernel is not None
-                                                       else "torch fallback"})
+        facts = self.norms.facts()["norms"]
+        self.assertEqual(facts["kernel"], KERNEL if self.norms.kernel is not None else "torch fallback")
+        self.assertEqual(set(facts) - {"kernel", "quantize"}, set())   # nothing lacking, nothing composed
         for name in ("rms_norm", "rms_norm_heads", "silu_mul", "gelu_mul", "stream_add_norm"):
             self.assertIs(getattr(self.norms, name), getattr(self.norms.source, name), name)
 

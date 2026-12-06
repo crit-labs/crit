@@ -92,6 +92,7 @@ each form; the device memory both captures take is measured (captured_bytes, by 
 """
 import gc
 import inspect
+import time
 import warnings
 
 from .device import RoundBatch
@@ -101,6 +102,7 @@ from .memory import of as memory_of
 
 MODES = ("greedy", "sampled", "replay", "forced")
 FOLLOW = {None: 0, "replay": 1, "forced": 2}   # a row's own continuation inside a greedy or sampled round
+WARM_SECONDS = 0.5                             # rounds replayed before calibrate() times any (times_in_turn)
 FORMS = ("plain", "logprobs")                  # a round's forms, by its key's last entry (False, True)
 # Each row of the result block: tokens emitted, drafts matched, the frontier after the round, then the emitted tokens
 # (widest + 1 entries, -1 past the count), then the drafts it accepted and the engine's own counters of the round
@@ -643,6 +645,28 @@ def _recorded(table):
 def _timed(table):
     """A recorded round-time table back as times: UNCAPTURED as inf."""
     return [[float("inf") if float(v) >= UNCAPTURED else float(v) for v in row] for row in table]
+
+
+def times_in_turn(rounds, span, trials, warm=WARM_SECONDS, clock=time.perf_counter):
+    """The time of each of `rounds` (any keys), span(round) timing one: first every round in turn until `warm`
+    seconds have passed, untimed, then `trials` passes over all of them in turn, the median per round. A device that
+    was idle runs its first work slowly (an RTX 5090 ran a 7.9 ms round in 10.9 ms for its first 0.15 s after a
+    pause), and timing one round after the other gave that to the round timed first: the narrowest width read as
+    slow as the widest, differently in every load. In turn, what drift is left reaches every round alike."""
+    rounds = list(rounds)
+    if not rounds:
+        return {}
+    started = clock()
+    while True:
+        for key in rounds:
+            span(key)
+        if clock() - started >= warm:
+            break
+    found = {key: [] for key in rounds}
+    for _ in range(max(1, trials)):
+        for key in rounds:
+            found[key].append(span(key))
+    return {key: sorted(spans)[len(spans) // 2] for key, spans in found.items()}
 
 
 def fitted_costs(table, widths):
@@ -1334,7 +1358,8 @@ class SpeculativeRounds:
 
     def calibrate(self, mode="greedy", repeats=3, trials=5):
         """The time of every captured round of `mode` in its plain form, the one most rounds run (CUDA events around
-        `repeats` replays, the median of `trials` such spans, every row held and the driver's state put back after),
+        `repeats` replays, the median of `trials` such spans taken in turn over the rounds on a device warmed by them
+        first, times_in_turn; every row held and the driver's state put back after),
         [rows][widths] in ms (inf where no round is captured), fitted per row count as a + b x (width + 1) over the
         widths captured (fitted_costs), and given to the width policy when it takes costs (set_costs). Returns the
         fitted table. A policy choosing from raw times chose differently from one load to the next where two widths'
@@ -1363,20 +1388,19 @@ class SpeculativeRounds:
         saved = {name: tensor.clone() for name, tensor in self._state().items()}
         table = [[float("inf")] * len(self.round_widths) for _ in range(self.rows)]
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        for (rows, width, graph_mode, logprobs), graph in sorted(self.graphs.items()):
-            if graph_mode != mode or logprobs or width not in self.round_widths:
-                continue
-            self.hold.fill_(1)
-            graph.replay()
-            spans = []
-            for _ in range(max(1, trials)):
-                start.record()
-                for _ in range(repeats):
-                    graph.replay()
-                end.record()
-                end.synchronize()
-                spans.append(start.elapsed_time(end) / repeats)
-            table[rows - 1][self.round_widths.index(width)] = sorted(spans)[len(spans) // 2]
+        timed = {(rows, width): graph for (rows, width, graph_mode, logprobs), graph in sorted(self.graphs.items())
+                 if graph_mode == mode and not logprobs and width in self.round_widths}
+
+        def span(key):
+            start.record()
+            for _ in range(repeats):
+                timed[key].replay()
+            end.record()
+            end.synchronize()
+            return start.elapsed_time(end) / repeats
+        self.hold.fill_(1)
+        for (rows, width), found in times_in_turn(timed, span, trials).items():
+            table[rows - 1][self.round_widths.index(width)] = found
         for name, tensor in self._state().items():
             tensor.copy_(saved[name])
         self._reset()

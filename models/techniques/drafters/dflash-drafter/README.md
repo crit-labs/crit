@@ -61,7 +61,19 @@ what a request emits.
 cache by the next round's catch-up, a prompt's rows as its chunks run. `logits(0)` runs the block pass. A layer
 whose queries all see the same span (full, non-causal) reads it with crit's kernel
 [row-ops](../../../../kernels/techniques/norms/row-ops/README.md) (`span_attention`) on CUDA. Every other layer, and
-every layer without the kernel, reads through torch's attention with each query's mask over the slot's columns.
+every layer without the kernel, reads with each query's mask over the slot's columns through two BF16 products and
+an FP32 softmax: three launches, where torch's `scaled_dot_product_attention` is one kernel that took 300 us a layer
+in a captured round (RTX 5090; a block's few queries over thousands of columns), nine times the three.
+
+The elementwise steps between the products are one launch each where the kernels load: the RMS norms and the head
+norms with their rotary positions are the engine's norms slot's (`rms_norm`, `rms_norm_rope`, and a layer's queries
+and keys together in `rms_norm_rope_pair` where the slot fuses pairs), and DFlash 2's convolutions are row-ops'
+`dynamic_conv` (its operation and FP64 reference: [operations.json](operations.json),
+[code/reference.py](code/reference.py)). Each is FP32 arithmetic of the torch form the host reference runs
+(`rms`, `rope` of it, `dynamic_conv` in [code/dflash_drafter.py](code/dflash_drafter.py)), which is also what runs
+without the kernels: a norm's sum of squares adds in the kernel's order, so a row agrees with the torch form within
+FP32 rounding, not bit for bit. In torch a norm is 5 kernels, a head norm with its rotation 13 and a convolution 5 a
+tap, in every layer of every round.
 
 ## Validation
 

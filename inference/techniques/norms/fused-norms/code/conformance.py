@@ -571,8 +571,10 @@ def _same(case, found, expected, what):
 
 
 def fused_forms(case, norms, device, shapes=SHAPES, counts=(1, 4, 9, 64)):
-    """norms:fused: rms_norm_rope_pair, rope_pair and stream_add_norm give every output the bits the plugin's separate
-    calls give (rms_norm_rope or rope of q and of k; stream_add, then rms_norm), at every row count (so a row has its
+    """norms:fused: rms_norm_rope_pair, rope_pair, stream_add_norm and silu_gates give every output the bits the
+    plugin's separate calls give (rms_norm_rope or rope of q and of k; stream_add, then rms_norm; torch's divide, then
+    sigmoid_mul of the first values with themselves and of a tensor of the scale by the rest), and gated_add the bits
+    of torch's product and sum, at every row count (so a row has its
     bits alone and beside others, as the separate calls do), on views of a fused projection's output, with a weight per
     head or stream or none, FP32 and 16-bit streams, into out= tensors and in place; each refuses what the separate
     calls refuse; on CUDA a captured graph replays them to the eager bits."""
@@ -630,6 +632,29 @@ def fused_forms(case, norms, device, shapes=SHAPES, counts=(1, 4, 9, 64)):
         norms.stream_add(kept, row, per_stream)
         y, _ = norms.stream_add_norm(view, row, per_stream, None, 1e-6)
         _same(case, (y, view), (norms.rms_norm(kept, None, 1e-6), kept), "stream_add_norm of a strided view")
+    g = Inputs(device, seed=11)
+    for n, rank, divisor, scale, dtype in ((272, 256, 4.0, 2.0, bf16), (144, 144, 3.0, 1.0, f32), (1088, 1024, 1.0, 0.5,
+                                                                                               bf16)):
+        low = g.normal(n, n, scale=4.0, dtype=dtype)
+        for c in counts:
+            d = low[:c].float() / divisor
+            expected = [norms.sigmoid_mul(d[:, :rank], d[:, :rank], out_dtype=dtype)]
+            if n > rank:
+                expected.append(norms.sigmoid_mul(torch.full_like(d[:, rank:], scale), d[:, rank:], out_dtype=f32))
+            y, w = norms.silu_gates(low[:c], rank, divisor, scale)
+            case.assertTrue(n > rank or w is None, "silu_gates without gates past the rank returns None for them")
+            _same(case, [y, w][:len(expected)], expected, f"silu_gates of {n} values at rank {rank}, {c} tokens")
+    with case.assertRaises(ValueError):
+        norms.silu_gates(low, n + 1)
+    for width, dtype in ((2048, bf16), (520, torch.float16), (64, f32)):   # gated_add: torch's product, then its sum
+        x, y = g.normal(n, width, scale=3.0), g.normal(n, width, scale=3.0, dtype=dtype)
+        gate = g.normal(n, 1).sigmoid()
+        for c in counts:
+            _same(case, (norms.gated_add(x[:c], y[:c], gate[:c], out_dtype=dtype), norms.gated_add(x[:c], y[:c])),
+                  ((x[:c] + gate[:c] * y[:c].float()).to(dtype), x[:c] + y[:c].float()),
+                  f"gated_add of {width} values, {c} tokens")
+    with case.assertRaises(ValueError):
+        norms.gated_add(x, y[:, :8])
     g = Inputs(device, seed=7)
     q, k = g.normal(3, 4, 64), g.normal(3, 2, 64)
     positions, freqs = g.positions(3), inv_freq(64, 1e4, device)
@@ -659,7 +684,9 @@ def _fused_captured(case, norms, device):
     def run():
         y, kept = norms.stream_add_norm(streams, row, weights, sw, 1e-6, 1.0, torch.bfloat16)
         return [*norms.rms_norm_rope_pair(q, k, wq, wk, 1e-6, positions, freqs, 1.0, 64),
-                *norms.rope_pair(q, k, positions, freqs, 64, "interleaved"), y, kept.clone()]
+                *norms.rope_pair(q, k, positions, freqs, 64, "interleaved"), y, kept.clone(),
+                *norms.silu_gates(row[:, :272], 256, 4.0, 2.0),
+                norms.gated_add(sw[:, :512], row[:4, :512], weights[:4, :1], out_dtype=torch.bfloat16)]
 
     start = streams.clone()
     stream = torch.cuda.Stream()

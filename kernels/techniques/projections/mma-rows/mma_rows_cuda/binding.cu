@@ -40,7 +40,8 @@ void mm_rows(const torch::Tensor& x, const torch::Tensor& w, const std::optional
              const std::optional<torch::Tensor>& row_scale, int64_t weights, int64_t acts, double input_scale,
              bool blocked, int64_t groups, int64_t warps, int64_t splits, const std::optional<torch::Tensor>& scratch,
              const std::optional<torch::Tensor>& partial, const std::optional<torch::Tensor>& counters,
-             torch::Tensor& out, const std::optional<torch::Tensor>& zeros, int64_t group, int64_t glu) {
+             torch::Tensor& out, const std::optional<torch::Tensor>& zeros, int64_t group, int64_t glu,
+             const std::optional<torch::Tensor>& act_scale) {
   check_x(x, mr::kMaxRows, "mm_rows");
   const int64_t m = x.size(0), k = x.size(1), n = w.size(0);
   TORCH_CHECK(k % mr::kStep == 0, "mm_rows: K is a multiple of ", mr::kStep, ", not ", k);
@@ -94,7 +95,16 @@ void mm_rows(const torch::Tensor& x, const torch::Tensor& w, const std::optional
     p.partial = f.data_ptr<float>();
     p.counters = c.data_ptr<int>();
   }
-  if (acts != mr::kActBf16) {
+  if (act_scale.has_value()) {
+    const torch::Tensor& a = *act_scale;
+    TORCH_CHECK(acts == mr::kActFp8Rows, "mm_rows: act_scale comes with activations 1 (FP8 rows the caller quantized)");
+    TORCH_CHECK(a.is_cuda() && a.device() == x.device() && a.is_contiguous() && a.scalar_type() == torch::kFloat32 &&
+                    a.numel() == m,
+                "mm_rows: act_scale is FP32 [rows] on x's device");
+    p.act_scale = a.data_ptr<float>();
+    p.quantized = true;
+  }
+  if (acts != mr::kActBf16 && !p.quantized) {
     TORCH_CHECK(scratch.has_value(), "mm_rows: quantized activations take a scratch buffer");
     const torch::Tensor& s = *scratch;
     on_device(x, s, "mm_rows");

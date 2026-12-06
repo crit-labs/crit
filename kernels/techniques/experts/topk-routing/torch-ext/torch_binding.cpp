@@ -5,7 +5,7 @@
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("route(Tensor logits, int top, Tensor? bias, bool softmax, bool before, bool renormalize, float epsilon, "
-          "float floor, float scaling, Tensor! ids, Tensor! weights) -> ()");
+          "float floor, float scaling, Tensor! ids, Tensor! weights, int round) -> ()");
 #if defined(CUDA_KERNEL)
   ops.impl("route", torch::kCUDA, &route);
 #endif

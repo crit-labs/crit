@@ -5,8 +5,9 @@ programs), for any model plugin whose techniques run them: each head vector shor
 learned scale and a per-token factor), a row's few values times a small matrix (a bias a token computes for the
 positions behind it), an attention's rows times a sink factor and a sigmoid output gate, scaled adds (a convolution
 joined to its input), softmax attention of learned queries over a token's normed summary rows (a residual that
-attends over depth), gated joins of a row and a message row with their low-rank gates inside, and attention of a few
-queries over a span of a row's cached positions without a causal mask.
+attends over depth), gated joins of a row and a message row with their low-rank gates inside, attention of a few
+queries over a span of a row's cached positions without a causal mask, and a grouped causal convolution over a row's
+block of positions whose taps are a base kernel plus values the row computes (a block drafter's dynamic convolution).
 
 **Why it exists.** In torch each of these is a chain of small kernels (casts, squares, sums, sigmoids, products), and a
 decode round runs them in every layer; torch's own row reductions also do not keep a row's bits across row counts.
@@ -17,15 +18,16 @@ and the structure's order knobs alone.
 plugin.json) and falls back to its own torch form where it does not load (no CUDA or Triton, crit's kernels package
 not installed). The operations, with their FP64 references, are the techniques' (`operations.json` of
 [relative-attention](../../../../models/techniques/mixers/relative-attention/README.md),
-[block-attention](../../../../models/techniques/residuals/block-attention/README.md) and
-[block-drafter](../../../../models/techniques/drafters/block-drafter/README.md)); `crit_kernels.contracts` holds the
+[block-attention](../../../../models/techniques/residuals/block-attention/README.md),
+[block-drafter](../../../../models/techniques/drafters/block-drafter/README.md) and
+[dflash-drafter](../../../../models/techniques/drafters/dflash-drafter/README.md)); `crit_kernels.contracts` holds the
 tolerances. No function names a model: a call gives the shapes.
 
 ## Applicability
 
 | | |
 | --- | --- |
-| Functions | `head_clip`, `small_product`, `sink_gate`, `scaled_add`, `summary_mix`, `pair_norm`, `gated_join`, `low_rank_gates`, `span_attention`; signatures and semantics in the package docstring |
+| Functions | `head_clip`, `small_product`, `sink_gate`, `scaled_add`, `summary_mix`, `pair_norm`, `gated_join`, `low_rank_gates`, `span_attention`, `dynamic_conv`; signatures and semantics in the package docstring |
 | Dtypes | FP32, BF16 or FP16 inputs as each function states; FP32 inside; the roundings each operation names |
 | GPUs | NVIDIA GPUs Triton compiles for (sm_80 and newer) |
 | Determinism | same bits on a repeat; a row's bits independent of the rows beside it and of the row count; CUDA graph replay equal to eager calls (`tests/test_row_ops.py`) |
@@ -50,6 +52,7 @@ row count; the elementwise structures may pick their speed knobs by row count.
 | gated-join | `gated_join` | H | BLOCK (1024), WARPS (4) |
 | low-rank-gates | `low_rank_gates` | H, R | BR (8), BK (256, order), BH (64), WARPS (4, order) |
 | span-attention | `span_attention` | G, D | CHUNK (512, order), BN (64, order), WARPS (4, order) |
+| dynamic-conv | `dynamic_conv` | H | BLOCK (1024), WARPS (4) |
 
 `crit kernels sweep row-ops --model MODEL` tunes them for a model on this GPU: the benches (`bench.py`) find the
 model's widths in its config's standard keys (hidden width, heads, head width) and in the shapes of its tensors (the
@@ -62,4 +65,5 @@ technique falls back to.
 Against the FP64 references (`crit_kernels.contracts`): FP32 arithmetic plus one rounding of a 16-bit output for the
 clips, small products, sink gates and scaled adds; 2e-5 for the summary mix (FP32 out); 1e-4 for a gated join with its
 gates given, 2e-2 of the largest value through low-rank gates (a BF16 rounding of a gate row may fall the other way);
-the attention tolerance for span attention (BF16 probabilities times BF16 values, FP32 sums).
+the attention tolerance for span attention (BF16 probabilities times BF16 values, FP32 sums); 2e-5 for the dynamic
+convolution (FP32 products, a value's few taps added in tap order whatever the knobs).

@@ -7,7 +7,7 @@ class TorchNorms(rows.Rows):
     pass
 
 
-for _name in torch_norms.OPERATIONS:
+for _name in (*torch_norms.OPERATIONS, *torch_norms.COMPOSED):
     setattr(TorchNorms, _name, staticmethod(getattr(torch_norms, _name)))
 
 

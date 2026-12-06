@@ -8,6 +8,10 @@ state lives in ("kv", ("kv", window), "states"), and `forward(h, ctx)`; an FFN b
 through ctx.mm (RowGroups: exact rows), every norm, rotary position and gated product through the norms slot, so a row's
 bits never depend on the rows beside it.
 
+A block may name the matrices that multiply its input rows as `reads` (a list): the residual that makes those rows
+then asks its norms call to write them also as those matrices' activations (`**ctx.quantize(*block.reads)`), and
+the block does the same for the rows it makes for a matrix of its own, so the products launch no quantizing pre-pass.
+
 A block reads what varies between checkpoints from the checkpoint and its config (biases, query/key norms, the
 recurrence's projection layout, shared experts, the router's rule) and what a family fixes from the layout (the norm
 offset, an attention output gate). An engine adds a kind of block by passing its class to compose() under a name its
@@ -42,6 +46,20 @@ class Context:
 
     def mm(self, x, matrix, out_dtype=None):
         return self.model.rows.matmul(x, matrix, self.groups, out_dtype)
+
+    def quantize(self, *matrices):
+        """The keyword a norms call takes to write its rows also in the form these matrices multiply them in
+        ({"quantize": form}: the call's rows then carry it and ctx.mm launches no quantizing pre-pass,
+        crit_plugins.quantized), or {} where no matrix of them reads one or the norms plugin writes none. The rows
+        and the products have the same bits either way."""
+        forms = self.model.quantize_forms
+        if not forms or not matrices:
+            return {}
+        key = ("quantize", *map(id, matrices))
+        if key not in self.shared:
+            form = self.model.rows.form(matrices, self.groups, forms)
+            self.shared[key] = {"quantize": form} if form else {}
+        return self.shared[key]
 
     def mm_each(self, x, matrix, out_dtype=None):
         """The matmul of x [tokens][n][in], n rows a token (its residual streams): [tokens][n][out], a prompt chunk's

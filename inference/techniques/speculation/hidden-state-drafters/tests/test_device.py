@@ -55,3 +55,29 @@ class DeviceDraftTests(PluginTestCase):
             for r in range(rows):
                 drafter.observe(r, [10, 11])
         self.assertEqual(view.drafts[0].tolist(), [10, -1, -1])
+
+    def test_without_a_cut_no_round_computes_confidences(self):
+        # Only the cut reads a round's confidences (its threshold in draft, its labels at the commit). Without one
+        # (cut_target 0) a round keeps every draft, so it launches no FP64 softmax over the vocabulary a depth.
+        import importlib
+        from unittest import mock
+        torch = __import__("torch")
+        rows, width = 2, 3
+        head = Head(torch, self.device())
+        found = {}
+        for target in (0.0, 0.8):
+            drafter = self.assemble(options={"cut_target": target}, facts=FACTS)["drafter"]
+            package = type(drafter).__module__.rpartition(".")[0]
+            device_drafting = importlib.import_module(package + ".drafters.device_drafting")
+            drafter.reserve(rows, width, 14, self.device())
+            view = round_view(rows, width, "greedy", self.device())
+            view.allowance.fill_(9)
+            for r in range(rows):
+                drafter.start(r, [4])
+            with mock.patch.object(device_drafting, "confidences", wraps=device_drafting.confidences) as computed:
+                drafter.draft(view, head)
+                drafter.commit_round(view)
+            found[target] = (view.drafts.tolist(), computed.call_count)
+            self.assertEqual(view.drafts.tolist(), [drafter.propose(r, width, head)["tokens"][1:] for r in range(rows)])
+        self.assertEqual(found[0.0], ([[10, 12, 12]] * rows, 0))        # every draft kept, nothing computed
+        self.assertEqual(found[0.8][1], width)                          # the cut reads one a depth

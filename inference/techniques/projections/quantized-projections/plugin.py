@@ -260,6 +260,12 @@ class DeviceMatrices:
                         "quantized-projections")
         return device_matrices.matmul(x, matrix, out_dtype, prompt=prompt)
 
+    def activation_form(self, matrix, rows, prompt):
+        """The form a matmul of `rows` rows in that phase reads its rows in where they carry it
+        (crit_plugins.quantized: written by the kernel that made the rows, so the call launches no quantizing
+        pre-pass), or None (device_matrices.activation_form). The product's bits are the same either way."""
+        return device_matrices.activation_form(matrix, rows, prompt)
+
     def exactness(self):
         """The level the loaded matrices' rows keep (crit_plugins.exactness; Core's facts carry it and its loader
         compares it with the level the configuration asks). Decode rows are row-exact: in a call of up to the

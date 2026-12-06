@@ -59,6 +59,14 @@ from BF16 over crit-eval's six quality conversations fell on each, by 14% to 40%
 0.115 to 0.107. One small model: measure the model at hand before adopting it. The projection decodes each 16-value block once per row and reuses it for
 every token, so decode cost is per weight, not per weight and token.
 
+**Rows that arrive quantized.** A W8A8 matrix on mma-rows' tiles quantizes each call's rows first (the pre-pass).
+Rows that carry their FP8 form (`crit_plugins.quantized`: the kernel that made them wrote it in its own launch,
+[fused-norms](../../norms/fused-norms/README.md)) go to the tiles as they are, for decode rows and prompt chunks
+alike, with the same bits. `activation_form(matrix, rows, prompt)` tells the model plugin which form a call of
+that many rows in that phase reads (`"fp8_rows"`, or None for a matrix or a path that takes the rows as they are:
+the dot GEMV, the provider's GEMM, BF16 and FP4 activations), so the model asks the norm before the product only
+for a form the product will read. With an mma-rows build that takes no quantized rows the answer is None.
+
 ## Matched decode and prompt kernels
 
 Decode runs a projection on 1 to 8 rows, prefill on thousands, and the fast kernel for each sums in its own order, so

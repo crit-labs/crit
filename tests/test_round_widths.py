@@ -96,6 +96,27 @@ class PolicyTests(unittest.TestCase):
         self.assertAlmostEqual(first[0][2], second[0][2], delta=0.3)
         self.assertEqual(fitted_costs([[7.0, inf, inf]], [2, 4, 6]), [[7.0, inf, inf]])
 
+    def test_rounds_are_timed_in_turn_on_a_device_they_warmed(self):
+        # A device that runs slowly for its first 0.3 s of work (an idle GPU's clocks): timed one after the other from
+        # the first replay on, the round timed first would read 12 ms for its 8. Warmed first and timed in turn,
+        # every round reads its own time, and a slow stretch in the middle reaches all of them alike.
+        from crit_plugins.rounds import times_in_turn
+        own = {"narrow": 8.0, "middle": 9.0, "wide": 10.0}
+        now, calls = [0.0], []
+
+        def span(key):
+            slow = 1.5 if now[0] < 0.3 or 0.6 <= now[0] < 0.63 else 1.0
+            now[0] += own[key] * slow / 1000
+            calls.append((key, now[0]))
+            return own[key] * slow
+        found = times_in_turn(own, span, trials=5, warm=0.5, clock=lambda: now[0])
+        self.assertEqual(found, own)
+        timed = [key for key, _ in calls[-15:]]
+        self.assertEqual(timed, list(own) * 5)   # in turn, not one round's trials after another's
+        self.assertGreaterEqual(calls[-16][1], 0.5)   # nothing timed before the warm-up's time has passed
+        self.assertEqual(times_in_turn([], span, 5), {})
+        self.assertEqual(times_in_turn(["wide"], span, trials=1, warm=0.0, clock=lambda: now[0]), {"wide": 10.0})
+
     def test_policies_take_only_the_drivers_widths_and_name_themselves(self):
         from crit_plugins.rounds import FixedWidth, StepWidth, width_policy
         self.assertEqual(driver(1, None).width(1), 6, "fixed at the widest by default")

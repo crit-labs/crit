@@ -33,6 +33,23 @@ class DeviceRouterTests(PluginTestCase):
                         for row, (_, expected) in zip(weights.tolist(), host):
                             self.assertClose(row, expected, atol=1e-5)
 
+    def test_16_bit_logits_and_rounded_weights_are_the_casts_around_the_call(self):
+        torch = __import__("torch") if self.device() else None
+        rng = random.Random(7)
+        logits = torch.tensor([[rng.uniform(-4, 4) for _ in range(16)] for _ in range(9)], device=self.device())
+        for rule in RULES:
+            for router in self.routers(rule):
+                self.assertTrue(router.typed)
+                for dtype in (torch.bfloat16, torch.float16):
+                    with self.subTest(rule=rule, dtype=dtype, kernel=router.kernel is not None):
+                        narrow = logits.to(dtype)[:, :12]   # rows of a wider product: a row stride past the width
+                        ids, weights = router.select(narrow, 3, weights_dtype=dtype)
+                        want_ids, want = router.select(narrow.float().contiguous(), 3)
+                        self.assertEqual(ids.tolist(), want_ids.tolist())
+                        self.assertEqual(weights.dtype, torch.float32)
+                        self.assertTrue(torch.equal(weights, want.to(dtype).float()))
+                        self.assertTrue(torch.equal(router.select(narrow, 3, weights_dtype=torch.float32)[1], want))
+
     def test_ties_go_to_the_lower_expert_and_group(self):
         torch = __import__("torch") if self.device() else None
         logits = [[1.0, 2.0, 2.0, 0.5, 2.0, 0.5, 0.5, 0.5], [0.0] * 8]

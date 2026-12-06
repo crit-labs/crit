@@ -9,6 +9,227 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-06
+
+### Overview
+
+crit 0.27.0 makes a speculative decode round shorter by launching fewer kernels in it. The work followed a traced
+verify round of a Qwen4-35B-A3B NVFP4 engine on an RTX 5090, 2,825 kernels in 9.7 ms, and a rule
+docs/CONTRIBUTION_CRITERIA.md now states, "One launch a block": one launch where the work between two kernels was the
+framework's (casts, fills, copies, element-wise steps), and separate launches where a step needs the whole result of
+the step before. fused-norms gains `silu_gates` and `gated_add`, row-ops the grouped dynamic convolution of block
+drafters, and topk-routing reads 16-bit logits and rounds its weights in its own launch. A kernel that makes a
+projection's input rows can hand them over already quantized (`crit_plugins.quantized`), so the product launches no
+quantizing pre-pass. The streams residual's mix, the MoE block, gated-delta, the drafters' cache and dflash-drafter's
+head run through these forms, dflash-drafter's masked attention is two products and a softmax, and mma-rows adds a
+split matrix's partial sums in a launch of its own. Every kernel form falls back to the chain it replaces where a
+plugin or an installed kernel lacks it. Measured on that engine, a verify round went from 3,455 launches to 2,330,
+and a round held at one draft width is 14.6% shorter at width 4 and 16.9% at width 7 (medians over 5 and 3 engine
+loads); an engine gets this with its next kernel build. Three fixes: the recurrent-state pool keeps its spare unit
+backed between requests (a 40-token prompt's first token 144 to 100 ms on that engine), a rate policy's draft-width
+costs are timed on a warmed device with the widths in turn, and a fused-norms GPU test reads the kernel's name. The
+README gains the Qwen4-35B-A3B case study. crit 0.27.0 ships with crit-eval 0.9.1, as 0.26.0 did.
+
+### Added
+
+- row-ops' structure `dynamic-conv`, the grouped dynamic convolution of block drafters in one launch
+  (`row_ops.dynamic_conv(h, dynamic, base, group)`): each output the sum over taps and over its group of the base
+  and the row's own kernel times the group's values of an earlier block position, FP32 products added in tap order.
+  The operation `dynamic-conv` (dflash-drafter's code/reference.py is its FP64 reference) holds it within 2e-5.
+  Tests: row-ops tests/test_row_ops.py against the reference on contiguous and strided kernels, under graph replay
+  and other knobs.
+
+- mma-rows takes FP8 activations the caller quantized: `mm_rows(..., act_scale=scale)` and `mm_prompt(...,
+  act_scale=scale)` with `x` holding each row's E4M3 values in BF16 launch no quantizing pre-pass and need no
+  scratch, and `QUANTIZED = ("fp8_rows",)` names the activations a build takes this way, for a caller's probe. The
+  tiles are the same kernels reading the same values and scales, so the outputs are the pre-pass's bits. Tests
+  (GPU): kernels/techniques/projections/mma-rows/tests/test_mma_rows.py and test_prompt_tile.py (decode and prompt
+  rows against the pre-pass at four shapes, a zero row, BF16 and FP32 outputs; 11 passed).
+
+- fused-norms writes its rows also as a W8A8 projection multiplies them: `quantize="fp8_rows"` on `rms_norm`,
+  `gated_rms_norm`, `silu_mul`, `gelu_mul`, `sigmoid_mul`, `stream_sum` and `stream_add_norm` attaches each token's
+  E4M3 values and row scale to the returned rows (`y.quantized`, the bits of mma-rows' `quantize_fp8_rows` over
+  them) in the same launch; `QUANTIZE` lists the forms. New kernel `token_rows_kernel` (a norm's token a program,
+  `rows_kernel`'s body and bits), used where one program of `rows_kernel` already holds a token's rows; rows over
+  several programs carry nothing, since quantizing them in one program measured slower than the pre-pass (4 streams
+  of 2,048 into 272 x 8,192 on an RTX 5090: 12.8 to 13.7 us a pair; a gated product into 2,048 x 512: 5.7 to 4.8
+  us; a stream sum into 1,024 x 2,048: 10.1 to 9.8 us). Tests (GPU):
+  kernels/techniques/norms/fused-norms/tests/test_quantize.py (rows against the call without `quantize`, values and
+  scales against the quantizer, NaN and zero rows, a captured graph; 92 passed).
+
+- Rows handed over quantized between two plugins (`crit_plugins.quantized`): the kernel that makes a projection's
+  input rows writes them also in the form the projection multiplies, and the product launches no quantizing
+  pre-pass. quantized-projections gains `activation_form(matrix, rows, prompt)` and reads carried FP8 rows on
+  mma-rows' decode and prompt tiles; fused-norms' plugin lists the forms its kernel writes (`quantize`, a fact too);
+  model-template's `Context.quantize(*matrices)` asks the norms call for the form the step's calls of a matrix
+  read, blocks list the matrices that read their input as `reads` (swiglu, moe, parallel-moe, attention,
+  gated-delta), and the pre-norm and streams residuals pass it on. A plugin or an installed kernel without it
+  changes nothing, and the products have the same bits either way. Measured on an RTX 5090 with a Qwen4-35B-A3B
+  NVFP4 engine (a speculative round of 9 columns, the same round graph): 2,807 to 2,657 kernels a round (150 of
+  325 pre-passes gone: the stream sums, the shared expert's gated product, the gated norm), the same greedy output,
+  and no measurable change in decode speed (235.1 and 234.5 tok/s with every producer quantizing, before the
+  kernel declined the slower ones; later runs on a busier machine varied by more than the difference): the
+  pre-pass overlaps its product and costs 0.5 to 0.9 us a call, so launches fall more than time does. Tests:
+  tests/test_quantized_rows.py, models/core/model-template/tests/test_plugin.py (the form asked for, rows sliced a
+  call), and on the GPU inference/techniques/projections/quantized-projections/tests/test_tiles.py (carried rows
+  against the pre-pass for decode rows and prompt chunks).
+
+- fused-norms' `silu_gates(x, rank, divisor, scale)`: a low-rank mix's activation and gates from its down
+  product's rows in one launch (`silu_gates_kernel`, a row a program, on the `act-mul` structure's `PDL` knob):
+  `silu(x[:, :rank] / divisor)` for the up product and `scale * sigmoid(x[:, rank:] / divisor)` in FP32, each with
+  the bits of torch's divide (on CUDA: times the FP32 reciprocal) followed by `sigmoid_mul`, which take five
+  launches; `quantize="fp8_rows"` attaches the activation's rows as a W8A8 projection multiplies them. On an RTX
+  5090 at 9 rows of 272 values into an 8,192 x 256 FP8 product: 12.4 us in seven launches to 5.0 us in two. Tests
+  (GPU): kernels/techniques/norms/fused-norms/tests/test_fused_norms.py and test_quantize.py (the separate calls'
+  bits at five shapes and three dtypes with NaN and infinite values, unaligned views, the quantizer's bits; 19
+  passed with the captured-graph and compile tests).
+
+- The norms slot's fused forms (`norms:fused`) gain `silu_gates(x, rank, divisor=1.0, scale=1.0, out_dtype=None)
+  -> (y, w)`: fused-norms runs it as one launch of its kernel, torch-norms as the separate calls (torch's divide,
+  then `sigmoid_mul` twice), and fused-norms on a kernel built before the form makes those calls through its own
+  operations and reports it (facts: `kernel_composes`), so an older installed kernel keeps serving every other
+  call. The slot's conformance check `fused_forms` holds the form to the separate calls' bits at every row count
+  and under a captured graph. Tests: inference/techniques/norms/torch-norms/tests and fused-norms/tests (CPU: 15
+  passed; GPU: fused-norms/tests/test_device.py, 9 passed).
+
+- topk-routing reads the router's rows in their dtype and rounds the weights in its launch: `route(logits, ...,
+  weights_dtype=None)` takes FP32, BF16 or FP16 logits (read as their FP32 values) and, with `weights_dtype` BF16
+  or FP16, returns each weight as the FP32 value of its rounding to that dtype, the bits of
+  `route(logits.float(), ...)` followed by `weights.to(dtype).float()`: one launch where a model's casts around
+  the call made it four. `DTYPES` names the logits it reads, for a caller's probe. Tests (GPU):
+  kernels/techniques/experts/topk-routing/tests/test_topk_routing.py (the casts around the call against the call
+  on 16-bit rows, strided rows included; 12 passed).
+
+- fused-norms' `gated_add(x, y, gate=None, activation="none", out_dtype=None)`: two branches' rows summed with one
+  gate a row, `x + activation(gate) * y` in FP32 rounded once to `out_dtype`, each input in its own dtype
+  (`gated_add_kernel`, on the stream-sum structure's knobs at two streams). The product is rounded before the sum,
+  so with activation `none` the result has the bits of torch's `(x.float() + gate.float() * y.float())
+  .to(out_dtype)`, four launches. Tests (GPU): kernels/techniques/norms/fused-norms/tests/test_fused_norms.py
+  (torch's product and sum bit for bit across dtypes, strided rows, no gate, under graph replay; 3 passed).
+
+- The norms slot's fused form `gated_add` (`norms:fused`): fused-norms calls its kernel's `gated_add`, and on a
+  kernel built before it makes torch's calls (code/torch_norms.py's `gated_add`, also torch-norms' form; the
+  facts' `kernel_composes` names it). The slot's conformance checks the form against the separate operations.
+  Tests: inference/techniques/norms/fused-norms and torch-norms tests (13 and 12 passed on the GPU; 4 and 11
+  passed on a CPU, the rest skipped).
+
+### Changed
+
+- dflash-drafter's device head runs its row steps through the model's slots instead of torch chains: RMS norm and
+  norm-then-rope through the norms slot (the query and key of a layer in one launch where the slot fuses pairs),
+  the dynamic convolution through row-ops' `dynamic-conv`, each with the torch form as the fallback of a device
+  without the kernel. `Ops` takes the four steps (`norm`, `norm_rope`, `norm_rope_pair`, `conv`), the torch forms
+  by default, so the host reference and the parity tests run the same module code. The fused forms are FP32 and
+  within the operations' tolerances of the chains, not their bits: drafts may differ, verified tokens do not.
+  Measured on one RTX 5090 with a Qwen4-35B-A3B engine and its DFlash 2 drafter, a captured verify round
+  launched 3406 kernels before and 2931 after. Tests: dflash-drafter tests/test_dflash_drafter.py (the head's
+  steps against the torch forms through a fake model, the torch convolution against its reference).
+
+- dflash-drafter's block pass builds what its layers share once: the cache columns of the block's positions per
+  ring and the attention mask per ring, window and causality, where every layer rebuilt them
+  (`FeatureCache.put` takes the columns a caller already holds as `at`). Same values, fewer launches: with the
+  engine above, 2931 kernels a round before and 2807 after.
+
+- hidden-state-drafters computes a draft's confidence only when a cut reads it: `draft()` ran an FP64 softmax over
+  the vocabulary at every depth, though only the confidence cut reads the result, and a plugin without one
+  (`cut_target` 0, the default) discarded it. Drafts and reserves are unchanged. With the engine above, 3455
+  kernels a round before and 3406 after. Test: tests/test_device.py, no confidence call without a cut and one a
+  depth with one, the drafts the same.
+
+- docs/CONTRIBUTION_CRITERIA.md states the target for decode paths, "One launch a block": about one kernel launch
+  a logical block (a norm, a mixer, a routed feed-forward block, a stream mix, a draft step) and no framework
+  operations between them; a fused kernel template with a prompt form where the bits must match, not a megakernel,
+  and shared launches only through an interface and where the round's time shows it. The checklist asks for the
+  launches a round before and after, which `crit eval kernels` reports (docs/BUILDING_ENGINES.md points there).
+
+- The streams residual's mix makes the up product's activation and the injection weights in one call of the norms
+  slot (`silu_gates`) where the plugin has it, and through the chain it ran before otherwise (torch's cast, divide
+  and fill around two `sigmoid_mul` calls): the same bits, five launches a mix where there were eleven, and no
+  quantizing pre-pass before the up product. On the Qwen4-35B-A3B NVFP4 engine (RTX 5090, 81 mixes a verify
+  round) the round's launches went from 3,058 to 2,576 and its median span from 11.63 ms to 11.05 ms, greedy
+  decode from 224 to 235 tok/s with identical output. The technique's README lists a mix's launches and why the
+  mix is not one kernel (measured: one kernel with barriers between its phases takes 26.9 us where the launches
+  take 18.9 us). Tests: models/techniques/residuals/streams/tests, tests/test_model_template.py -k streams (33
+  passed).
+
+- docs/CONTRIBUTION_CRITERIA.md "One launch a block" says where one launch stops: steps that each need the whole
+  result of the step before cost a barrier inside one kernel, which is what a launch costs, and matrix products
+  stay on the projections' tiles; such a block is one launch a step with no framework operations between the
+  steps.
+
+- topk-router's `select` takes the router's rows as the model has them: `select(logits, top, bias=None,
+  weights_dtype=None)` reads FP32, BF16 or FP16 logits and, with `weights_dtype`, rounds the weights to that dtype
+  (returned in FP32), in the kernel's launch where topk-routing has `DTYPES`, else with torch's casts around it,
+  the same bits. The plugin's `typed` is a model's probe for both. Tests: inference/techniques/experts/topk-router
+  tests/test_device.py (16-bit and strided rows under every rule, with and without the kernel; 12 passed on the
+  GPU, 9 passed and 3 skipped on a CPU).
+
+- moe: a block with a shared expert runs two torch operations where it ran nine. The router's rows go to
+  `router.select` in the hidden dtype with the weights' rounding in its launch (a `typed` router plugin; three
+  casts fewer), and the routed rows and the gated shared expert are summed by the norms slot's `gated_add` (five
+  operations in one launch). The gate's widening and sigmoid stay torch's: no kernel exponential has torch's bits
+  on every 16-bit value. Same bits; a router or norms plugin without the forms gets the calls as before. Tests:
+  models/techniques/ffn/moe tests (1 passed), and the engine measurement of the branch's evidence (identical
+  greedy output against the chain of torch calls).
+
+- gated-delta passes its projections' rows on as views: the convolution and `softplus_decay` read rows of any
+  stride, so the three copies a layer made of them (`contiguous()`: three launches a layer a round) are gone.
+  Tests: models/techniques/mixers/gated-delta tests (1 passed).
+
+- A drafter's cache writes a layer's rows in one indexed write a tensor: `draft_cache.columns_at` gives a ring's
+  two columns of each position as one index, `FeatureCache.put` writes keys and values through it (two indexed
+  writes where a ring layer made four), and `write` computes the columns once a ring instead of once a layer.
+  dflash-drafter's block pass holds its columns the same way. Tests: models/core/model-template tests/test_plugin.py
+  (`columns_at` against `spots`, `put` against the per-column writes; 2 passed), dflash-drafter, block-drafter and
+  eagle-drafter tests (5, 4 and 2 passed).
+
+- dflash-drafter's masked attention over its cache (the windowed and causal layers of a block pass) is two BF16
+  products and an FP32 softmax in place of torch's `scaled_dot_product_attention`, and reads a ring's 2r columns
+  only. In a captured round on an RTX 5090 torch's call was one kernel of 300 us a layer for a block's few queries
+  (1.5 ms of a round); the three launches take 33 us. A round of the Qwen4-35B-A3B NVFP4 engine measured 14 %
+  longer with torch's call (11.41 against 10.05 ms, the same 2,330 launches). Draft rows only: the scores are FP32
+  where torch's were BF16, so a draft can differ, never a verified token (identical greedy output). Tests:
+  models/techniques/drafters/dflash-drafter tests (5 passed on a CPU and on the GPU).
+
+- mma-rows adds a split matrix's partial sums in a launch of its own: with splits > 1 the decode tiles' CTAs store
+  their partial sums and `split_sums_kernel`, the tiles' programmatic dependent, adds every output's in split order
+  and finishes it, one thread an output. Before, a row tile's last CTA did it behind a fence, a counter and a
+  barrier, which was the larger part of a narrow matrix's call. The additions and their order are unchanged, so
+  every output keeps its bits (decode and prompt rows, every plan); an engine gets it with its next kernel build.
+  Graph-timed on an RTX 5090 at 8 rows, identical calls back to back: 272 x 8192 FP8 in 16 splits 10.4 to 6.2 us a
+  call, 257 x 2048 BF16 in 8 splits 5.6 to 3.3, 2048 x 4096 FP8 in 8 splits 10.5 to 8.0; at 64 rows 47 to 14 for
+  the first. With another launch between two calls the first is 11.1 to 8.6 (8 rows) and 9.1 to 8.1 (4 rows). A
+  split call is one launch more. On a served engine (Qwen4-35B-A3B NVFP4, 289 split calls a verify round), both
+  forms captured in one load and replayed in turn: the round 4.9 % shorter at draft width 4 and 6.1 % at width 7. `mm_rows` still takes `counters`; the FP4 MMA's tile alone reads them. Tests (GPU):
+  kernels/techniques/projections/mma-rows/tests (test_mma_rows.py with the new
+  test_the_splits_sums_are_added_in_split_order, test_glu.py, test_int4_zp.py, test_prompt_tile.py,
+  test_bench_configurations.py; 214 passed).
+
+### Fixed
+
+- recurrent-state-recovery's elastic state pool keeps the room past sequence 0 backed when no sequence is open:
+  `close()` trimmed to one unit, so a server answering one request after another unmapped the second unit at
+  every close and mapped it again at the next open. On one RTX 5090 with a Qwen4-35B-A3B engine that was 76 MB
+  mapped and unmapped per request, about 35 ms of each first token (fresh 40-token requests: 144 ms median
+  before, 100 ms after). An idle engine now holds that one unit more. Test: sequential-recurrence
+  tests/test_device.py, three requests in a row map once and unmap nothing.
+
+- fused-norms' GPU test of which code serves its calls compared the plugin's whole facts with the kernel's name
+  alone and so failed once the facts also listed the forms the kernel quantizes rows in (`quantize`). It now
+  checks the kernel's name and that nothing is reported lacking. Tests (GPU):
+  inference/techniques/norms/fused-norms/tests/test_device.py (9 passed).
+
+- The draft-width costs a rate policy gets at load (`Rounds.calibrate()`) no longer start on an idle device. The
+  captured rounds were timed one after the other from the first replay on, and a GPU that had been idle ran its
+  first 0.15 s of work slowly, so the round timed first, the narrowest, read 9.6 to 10.9 ms where it takes 7.9 ms
+  (an RTX 5090, Qwen4-35B-A3B NVFP4, 9 loads of 9). The fitted costs came out nearly flat in some loads and not in
+  others, each load chose other widths, and the same package decoded the same 300 tokens in 121 to 131 rounds at
+  239 to 253 tok/s. Now the rounds are replayed in turn for `WARM_SECONDS` (0.5 s) before any is timed, and the
+  trials go over the rounds in turn (`times_in_turn`), so what drift is left reaches every width alike. A package
+  whose loads must choose the same widths still needs its decisions record (`crit plugins decisions`): the costs
+  remain a measurement, and a machine busy with something else moves them. Tests: tests/test_round_widths.py
+  (test_rounds_are_timed_in_turn_on_a_device_they_warmed, CPU; 14 passed, 1 skipped).
+
 ## [0.26.0] - 2026-12-02
 
 ### Overview

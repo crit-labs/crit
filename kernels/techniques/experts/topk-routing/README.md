@@ -18,8 +18,8 @@ Group limits (groups, selected_groups, group_score_top) are the plugin's torch p
 
 | | |
 | --- | --- |
-| Inputs | logits [tokens][experts] FP32 rows of unit stride; bias [experts] FP32 or none |
-| Outputs | ids [tokens][top] int64 in selection order; weights [tokens][top] FP32 |
+| Inputs | logits [tokens][experts] FP32, BF16 or FP16 rows of unit stride (16-bit logits read as their FP32 values: the cast is in the launch); bias [experts] FP32 or none |
+| Outputs | ids [tokens][top] int64 in selection order; weights [tokens][top] FP32, with `weights_dtype` BF16 or FP16 each the FP32 value of its rounding to that dtype |
 | GPUs | NVIDIA sm_80 and newer (warp shuffles only) |
 | Shapes | experts up to 1,024, top up to 32 |
 | Numerics | FP32: expf, a warp max and a warp sum for the softmax over a row; the picked weights' softmax, sum and renormalization summed in selection order |
@@ -32,8 +32,13 @@ Group limits (groups, selected_groups, group_score_top) are the plugin's torch p
 from crit_kernels.build import load      # a plugin: crit_plugins.kernels.load_kernel("topk-routing", folder=...)
 tr = load("topk-routing")
 ids, weights = tr.route(logits, top, bias=None, softmax=True, before=False, renormalize=False,
-                        epsilon=0.0, floor=0.0, scaling=1.0, ids=None, weights=None)
+                        epsilon=0.0, floor=0.0, scaling=1.0, ids=None, weights=None, weights_dtype=None)
 ```
+
+A router's product comes in the model's hidden dtype, and most references round the routing weights to it. Both
+casts are in the launch: `route(logits_bf16, ..., weights_dtype=torch.bfloat16)` has the bits of
+`route(logits_bf16.float(), ...)` with `weights.to(torch.bfloat16).float()` after it, in one launch where those take
+three. `DTYPES` names the logits' dtypes (a caller's probe: a build without it reads FP32 only).
 
 ## Structure and knobs
 

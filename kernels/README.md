@@ -55,7 +55,7 @@ level 1 for every engine.
 | `attention` | [paged-kv-attention](techniques/attention/paged-kv-attention/README.md), [latent-attention](techniques/attention/latent-attention/README.md) (latent (MLA) decode and verify windows over a paged cache of compressed rows), [sparse-indexer](techniques/attention/sparse-indexer/README.md) (a sparse attention's key selection: index heads' weighted ReLU scores, top k by radix select) |
 | `recurrence` | [recurrent-scans](techniques/recurrence/recurrent-scans/README.md) |
 | `experts` | [grouped-experts](techniques/experts/grouped-experts/README.md), [int-block-experts](techniques/experts/int-block-experts/README.md), [topk-routing](techniques/experts/topk-routing/README.md) |
-| `norms` | [fused-norms](techniques/norms/fused-norms/README.md), [row-ops](techniques/norms/row-ops/README.md) (the row operations between a model technique's products: head clips, small products, sink-gated outputs, summary mixes, gated joins, span attention) |
+| `norms` | [fused-norms](techniques/norms/fused-norms/README.md), [row-ops](techniques/norms/row-ops/README.md) (the row operations between a model technique's products: head clips, small products, sink-gated outputs, summary mixes, gated joins, span attention, grouped dynamic convolutions) |
 | `starters` | [workbench-starter](starters/workbench-starter/README.md) (the workbench's starter matmul) |
 
 ```sh

@@ -7,7 +7,7 @@
   "kernels": [
     {
       "name": "row-ops",
-      "fallback": "the model techniques' own torch forms of the row operations (relative-attention's clips, bias, sink and gate, convolution joins; block-attention's mixes and message gates; block-drafter's span attention, dflash-drafter's span attention over full non-causal layers), which are its references' arithmetic"
+      "fallback": "the model techniques' own torch forms of the row operations (relative-attention's clips, bias, sink and gate, convolution joins; block-attention's mixes and message gates; block-drafter's span attention, dflash-drafter's span attention over full non-causal layers and its grouped dynamic convolutions), which are its references' arithmetic"
     }
   ],
   "sources": {

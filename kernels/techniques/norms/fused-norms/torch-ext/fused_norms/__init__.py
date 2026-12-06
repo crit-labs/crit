@@ -26,18 +26,21 @@ beside it. The elementwise kernels' knobs (act-mul, stream-sum, stream-add, soft
 differ by row count.
 """
 import contextlib
+import functools
 from typing import Optional
 
 import torch
 
 from . import _crit_tuning, _triton
 
-__all__ = ["gated_rms_norm", "gelu_mul", "l2_norm", "rms_norm", "rms_norm_fp8_rows", "rms_norm_heads", "rms_norm_nvfp4",
+__all__ = ["QUANTIZE", "gated_add", "gated_rms_norm", "gelu_mul", "l2_norm", "rms_norm", "rms_norm_fp8_rows", "rms_norm_heads",
+           "rms_norm_nvfp4",
            "rms_norm_rope", "rms_norm_rope_pair", "nvfp4_scale_bytes",
-           "rope", "rope_pair", "sigmoid_mul", "silu_mul", "softplus_decay", "stream_add", "stream_add_norm",
-           "stream_sum"]
+           "rope", "rope_pair", "sigmoid_mul", "silu_gates", "silu_mul", "softplus_decay", "stream_add",
+           "stream_add_norm", "stream_sum"]
 
 FLOATS = (torch.bfloat16, torch.float16, torch.float32)
+QUANT_WARPS = 8          # a quantizing act-mul or stream-sum program holds a whole row: its warps (no bits)
 WIDEST_BLOCK = 16384     # rows wider than this run in the long-rows kernel (structure long-rows)
 ONE_PASS_BLOCK = 32768   # the long-rows kernel's widest block held in registers in one pass (CHUNK 0)
 STYLES = {"half": 1, "interleaved": 2}
@@ -45,6 +48,7 @@ GATES = {"silu": 1, "sigmoid": 2}
 LAYOUTS = ("halves", "interleaved")
 APPROXIMATIONS = {"none": 1, "tanh": 2}
 STREAM_GATES = {"none": 4, "silu": 0, "gelu": 1, "gelu_tanh": 2, "sigmoid": 3}
+QUANTIZE = ("fp8_rows",)   # the projections' activation forms a row function also gives its rows in (quantize=)
 
 _KNOBS = {}
 
@@ -91,6 +95,17 @@ def _block(width):
 
 def _warps(block, rows, span):
     return max(1, min(16, block * rows // span))
+
+
+def _one_tile(width, group):
+    """Whether a token's `group` rows of `width` values are in one program of the rows kernel: the tokens' rows are
+    then quantized in their launch (token_rows_kernel, as many programs' work at once as before). Rows over several
+    programs would run one after another in the token's program, which costs more than the projections' own
+    quantizing pre-pass saves (4 streams of 2,048: 0.9 us more a call on an RTX 5090), so they carry nothing."""
+    if _block(width) > WIDEST_BLOCK:
+        return False
+    rows = _config(width)[1]
+    return group <= rows and rows % group == 0
 
 
 def _config(width, structure="rows"):
@@ -183,6 +198,28 @@ def _result(x, shape, out_dtype, out):
     return out
 
 
+def _quantized(y, tokens, width, quantize):
+    """The buffers of y's token rows ([tokens][width]: a token's heads or streams one row) in the projections'
+    activation form `quantize`, or None where the launch does not quantize them: fp8_rows, each row as mma-rows'
+    quantize_fp8_rows gives it, (values BF16 [tokens][width]: each E4M3 value, scale FP32 [tokens]), for BF16 rows
+    of a multiple of 16 values that fit one block and lie one after another."""
+    if quantize is None:
+        return None
+    if quantize not in QUANTIZE:
+        raise ValueError(f"quantize is one of {', '.join(QUANTIZE)}, not {quantize!r}")
+    if y.dtype != torch.bfloat16 or width % 16 or _block(width) > WIDEST_BLOCK or tokens == 0 or not y.is_contiguous():
+        return None
+    return (torch.empty(tokens, width, dtype=torch.bfloat16, device=y.device),
+            torch.empty(tokens, dtype=torch.float32, device=y.device))
+
+
+def _carry(y, quantize, found):
+    """y with its rows in the form `quantize` attached (y.quantized: {form: tensors, "version": y's version, which
+    torch's in-place writes move}), which a projection reads in place of quantizing the rows again."""
+    y.quantized = {quantize: found, "version": y._version}
+    return y
+
+
 def _weight(weight, x):
     """(groups, row stride, grouped) of a weight [dim], or [groups][dim] whose row g weighs the rows of x at index g of
     its second-to-last dimension."""
@@ -200,8 +237,9 @@ def _weight(weight, x):
     return weight.shape[0], weight.stride(0), True
 
 
-def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype=None, out=None):
-    """The rows kernel without rope (or the two-pass kernel past WIDEST_BLOCK) over every last-dimension row."""
+def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype=None, out=None, quantize=None):
+    """The rows kernel without rope (or the two-pass kernel past WIDEST_BLOCK) over every last-dimension row; with
+    quantize, the token kernel where it quantizes x's leading-dimension rows (_quantized)."""
     _check(x)
     width = x.shape[-1]
     groups, swg, grouped = _weight(weight, x)
@@ -219,10 +257,13 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
         found = _padded(y, copy=False)
         if weight is not None and weight.data_ptr() % 16:
             weight = weight.clone()
-        _rows(_padded(x), weight, eps, offset, norm, kept, None if z is None else _padded(z), gate, y.dtype, found)
+        _rows(_padded(x), weight, eps, offset, norm, kept, None if z is None else _padded(z), gate, y.dtype, found,
+              quantize)
         if kept is not None:
             residual.copy_(kept)
         y.copy_(found)
+        if hasattr(found, "quantized"):
+            y.quantized = found.quantized
         return y
     A, B, strides = layout
     found = iter(strides)
@@ -236,8 +277,18 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
     w = weight if weight is not None else x
     r = residual if residual is not None else x
     g = z if z is not None else x
+    tokens = x.shape[0] if x.dim() > 1 else 1
+    quant = _quantized(y, tokens, n_rows // tokens * width, quantize) if _one_tile(width, n_rows // tokens) else None
     with _on(x):
-        if _block(width) <= WIDEST_BLOCK:
+        if quant is not None:
+            block, rows, span = _config(width)
+            _triton.token_rows_kernel[(tokens,)](
+                x, *sx, r, *sr, g, *sz, w, groups, swg, y, *sy, B, n_rows // tokens, width, float(eps), float(offset),
+                x, 0, 0, quant[0], quant[0].stride(0), quant[1], NORM=norm, HAS_RES=residual is not None,
+                HAS_W=weight is not None, GROUPED=grouped, GATE=gate, HAS_XW=False, HB=rows, BD=block,
+                QB=_block(quant[0].shape[1]), num_warps=_warps(block, rows, span))
+            _carry(y, quantize, quant)
+        elif _block(width) <= WIDEST_BLOCK:
             block, rows, span = _config(width)
             _triton.rows_kernel[(_cdiv(n_rows, rows),)](
                 x, *sx, r, *sr, g, *sz, w, groups, swg, y, *sy, x, x, 0, 1, n_rows, B, 1, width, 0, float(eps),
@@ -255,12 +306,17 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
 
 def rms_norm(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, offset: float = 0.0,
              residual: Optional[torch.Tensor] = None, out_dtype: Optional[torch.dtype] = None,
-             out: Optional[torch.Tensor] = None):
+             out: Optional[torch.Tensor] = None, quantize: Optional[str] = None):
     """y = x / sqrt(mean(x^2) + eps) * (offset + weight) per last-dimension row: weight [dim], [groups][dim] (row g
     for the rows at index g of x's second-to-last dimension: several streams or heads, each its own weight) or None.
     With residual (x's shape, its own dtype), the residual becomes residual + x in place, rounded to its dtype, those
-    rows are normalized, and (y, residual) is returned; y's dtype defaults to the residual's then."""
-    y = _rows(x, weight, eps, offset, 1, residual=residual, out_dtype=out_dtype, out=out)
+    rows are normalized, and (y, residual) is returned; y's dtype defaults to the residual's then. quantize (a form
+    of QUANTIZE: fp8_rows): the same launch also writes each of x's leading-dimension rows (a token's heads or
+    streams together, [tokens][the rest]) as the projections' quantizer of that form gives y's, where it can (BF16
+    rows of a multiple of 16 values within one block), and y carries them as y.quantized[form]: fp8_rows (values
+    BF16, each E4M3 value; scale FP32 [tokens]), what mma-rows' mm_rows and mm_prompt take with act_scale. y is the
+    same with and without."""
+    y = _rows(x, weight, eps, offset, 1, residual=residual, out_dtype=out_dtype, out=out, quantize=quantize)
     return y if residual is None else (y, residual)
 
 
@@ -364,11 +420,13 @@ def rms_norm_heads(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, 
 
 def gated_rms_norm(x: torch.Tensor, z: torch.Tensor, weight: Optional[torch.Tensor], eps: float, offset: float = 0.0,
                    activation: str = "silu", out_dtype: Optional[torch.dtype] = None,
-                   out: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """rms_norm of each last-dimension row of x times activation(z) element by element (silu or sigmoid)."""
+                   out: Optional[torch.Tensor] = None, quantize: Optional[str] = None) -> torch.Tensor:
+    """rms_norm of each last-dimension row of x times activation(z) element by element (silu or sigmoid). quantize:
+    as rms_norm's (each token's heads one quantized row)."""
     if activation not in GATES:
         raise ValueError(f"a gated norm's activation is one of {', '.join(GATES)}, not {activation!r}")
-    return _rows(x, weight, eps, offset, 1, z=z, gate=GATES[activation], out_dtype=out_dtype, out=out)
+    return _rows(x, weight, eps, offset, 1, z=z, gate=GATES[activation], out_dtype=out_dtype, out=out,
+                 quantize=quantize)
 
 
 def l2_norm(x: torch.Tensor, eps: float = 1e-6, out_dtype: Optional[torch.dtype] = None,
@@ -459,8 +517,9 @@ def rms_norm_rope(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, p
     return _rope(x, positions, freqs, rotary_dim, style, scale, weight, eps, offset, 1, out_dtype, out)
 
 
-def _product(gate, up, activation, out_dtype, out, interleaved=False, source=None):
-    """y = activation(gate) * up over every last-dimension row; interleaved: both alternate in `source`."""
+def _product(gate, up, activation, out_dtype, out, interleaved=False, source=None, quantize=None):
+    """y = activation(gate) * up over every last-dimension row; interleaved: both alternate in `source`. quantize:
+    rows [tokens][width] also in that form (_quantized), a row one program."""
     _check(gate if source is None else source)
     if up is not None:
         _check(up, "up", (gate if source is None else source).device)
@@ -475,9 +534,11 @@ def _product(gate, up, activation, out_dtype, out, interleaved=False, source=Non
         else:
             gate, up = gate.contiguous(), up.contiguous()
         target = y if _collapse(y.shape, [y]) is not None else torch.empty_like(y)
-        _product(gate, up, activation, y.dtype, target, interleaved, source)
+        _product(gate, up, activation, y.dtype, target, interleaved, source, quantize)
         if target is not y:
             y.copy_(target)
+            if hasattr(target, "quantized"):
+                y.quantized = target.quantized
         return y
     A, B, strides = layout
     n_rows = A * B
@@ -488,57 +549,110 @@ def _product(gate, up, activation, out_dtype, out, interleaved=False, source=Non
     sy = strides[-1]
     first = source if interleaved else gate
     has_pdl = _pdl(first.device)
+    quant = _quantized(y, n_rows, width, quantize) if gate.dim() == 2 else None
 
     def call(k):
-        n_blocks = _cdiv(width, k["BLOCK"])
+        block = _block(width) if quant is not None else k["BLOCK"]   # a quantized row is one program's
+        n_blocks = _cdiv(width, block)
         pdl = k.get("PDL", 0) if has_pdl else 0
+        q, scale = quant if quant is not None else (y, y)
         return ((n_rows * n_blocks,),
-                (first, *sg, first if interleaved else up, *su, y, *sy, n_rows, B, width, n_blocks),
-                dict(ACT=activation, INTERLEAVED=interleaved, BLOCK=k["BLOCK"], PDL=pdl, num_warps=k["WARPS"],
-                     launch_pdl=bool(pdl)))
+                (first, *sg, first if interleaved else up, *su, y, *sy, n_rows, B, width, n_blocks, q, q.stride(0),
+                 scale),
+                dict(ACT=activation, INTERLEAVED=interleaved, BLOCK=block, PDL=pdl, QUANT=quant is not None,
+                     num_warps=QUANT_WARPS if quant is not None else k["WARPS"], launch_pdl=bool(pdl)))
     with _on(first):
         _launch(_triton.act_mul_kernel, "act-mul", n_rows, call, N=width)
-    return y
+    return y if quant is None else _carry(y, quantize, quant)
 
 
-def _split(x, up, layout, activation, out_dtype, out):
+def _split(x, up, layout, activation, out_dtype, out, quantize=None):
     if up is not None:
         if up.shape != x.shape:
             raise ValueError(f"up of shape {tuple(up.shape)} for gates of shape {tuple(x.shape)}")
-        return _product(x, up, activation, out_dtype, out)
+        return _product(x, up, activation, out_dtype, out, quantize=quantize)
     if x.shape[-1] % 2:
         raise ValueError(f"gate and up halves of an even width, not {x.shape[-1]}")
     half = x.shape[-1] // 2
     if layout == "halves":
-        return _product(x[..., :half], x[..., half:], activation, out_dtype or x.dtype, out)
+        return _product(x[..., :half], x[..., half:], activation, out_dtype or x.dtype, out, quantize=quantize)
     if layout == "interleaved":
         _check(x)
-        return _product(x[..., 0::2], None, activation, out_dtype or x.dtype, out, interleaved=True, source=x)
+        return _product(x[..., 0::2], None, activation, out_dtype or x.dtype, out, interleaved=True, source=x,
+                        quantize=quantize)
     raise ValueError(f"layout is one of {', '.join(LAYOUTS)}, not {layout!r}")
 
 
 def silu_mul(x: torch.Tensor, up: Optional[torch.Tensor] = None, layout: str = "halves",
-             out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+             out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
+             quantize: Optional[str] = None) -> torch.Tensor:
     """silu(gate) * up element by element: x the gates and up the values, or x [..., 2n] holding both (layout halves:
-    [gate | up]; interleaved: gate at even, up at odd columns), y [..., n]."""
-    return _split(x, up, layout, 0, out_dtype, out)
+    [gate | up]; interleaved: gate at even, up at odd columns), y [..., n]. quantize: as rms_norm's, for rows
+    [tokens][n] (y.quantized[form])."""
+    return _split(x, up, layout, 0, out_dtype, out, quantize)
 
 
 def gelu_mul(x: torch.Tensor, up: Optional[torch.Tensor] = None, layout: str = "halves", approximate: str = "none",
-             out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+             out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
+             quantize: Optional[str] = None) -> torch.Tensor:
     """gelu(gate) * up as silu_mul; approximate none (erf) or tanh."""
     if approximate not in APPROXIMATIONS:
         raise ValueError(f"approximate is one of {', '.join(APPROXIMATIONS)}, not {approximate!r}")
-    return _split(x, up, layout, APPROXIMATIONS[approximate], out_dtype, out)
+    return _split(x, up, layout, APPROXIMATIONS[approximate], out_dtype, out, quantize)
 
 
 def sigmoid_mul(x: torch.Tensor, gate: torch.Tensor, out_dtype: Optional[torch.dtype] = None,
-                out: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """x * sigmoid(gate) element by element (an attention output's gate)."""
+                out: Optional[torch.Tensor] = None, quantize: Optional[str] = None) -> torch.Tensor:
+    """x * sigmoid(gate) element by element (an attention output's gate). quantize: as silu_mul's."""
     if gate.shape != x.shape:
         raise ValueError(f"a gate of shape {tuple(gate.shape)} for x of shape {tuple(x.shape)}")
     _check(x)
-    return _product(gate, x, 3, out_dtype or x.dtype, out)
+    return _product(gate, x, 3, out_dtype or x.dtype, out, quantize=quantize)
+
+
+@functools.lru_cache(maxsize=64)
+def _reciprocal(divisor):
+    """The FP32 number torch multiplies a CUDA tensor by to divide it by `divisor`: 1 / fp32(divisor), rounded."""
+    return float(torch.tensor(1.0 / float(torch.tensor(float(divisor), dtype=torch.float32)), dtype=torch.float32))
+
+
+def silu_gates(x: torch.Tensor, rank: int, divisor: float = 1.0, scale: float = 1.0,
+               out_dtype: Optional[torch.dtype] = None, quantize: Optional[str] = None):
+    """A low-rank mix's activation and gates from its down product's rows, in one launch: x [tokens][n], d = x /
+    divisor in FP32 (as torch divides a CUDA tensor by a number: times the FP32 reciprocal); y [tokens][rank] = silu(d[:, :rank]) (out_dtype, x's by default: the up product's activation)
+    and w [tokens][n - rank] = scale * sigmoid(d[:, rank:]) in FP32 (None at n = rank: the weights a mix writes its
+    output back by). (y, w), each with the bits of torch's x.float() / divisor and then sigmoid_mul (of d's first
+    values with themselves; of the rest as the gates of a tensor of `scale`), which take five launches. quantize: as
+    silu_mul's (y.quantized[form])."""
+    _check(x)
+    if x.dim() != 2 or not 0 < rank <= x.shape[1]:
+        raise ValueError(f"x is [tokens][n] with n at least rank {rank}, not {tuple(x.shape)}")
+    tokens, n = x.shape
+    y = _result(x, (tokens, rank), out_dtype, None)
+    w = torch.empty(tokens, n - rank, dtype=torch.float32, device=x.device) if n > rank else None
+    if tokens == 0:
+        return y, w
+    if _block(n) > WIDEST_BLOCK:   # a row wider than one program: the separate calls
+        d = x.float() / divisor
+        y = _product(d[:, :rank], d[:, :rank], 3, y.dtype, y, quantize=quantize)
+        if w is not None:
+            _product(d[:, rank:], torch.full_like(w, scale), 3, torch.float32, w)
+        return y, w
+    quant = _quantized(y, tokens, rank, quantize)
+    has_pdl = _pdl(x.device)
+    spare = w if w is not None else y
+
+    def call(k):
+        pdl = k.get("PDL", 0) if has_pdl else 0
+        q, row_scale = quant if quant is not None else (y, y)
+        return ((tokens,),
+                (x, x.stride(0), y, y.stride(0), spare, spare.stride(0), n, rank, _reciprocal(divisor), float(scale), q,
+                 q.stride(0), row_scale),
+                dict(BLOCK=_block(n), HAS_W=w is not None, PDL=pdl, QUANT=quant is not None, num_warps=QUANT_WARPS,
+                     launch_pdl=bool(pdl)))
+    with _on(x):
+        _launch(_triton.silu_gates_kernel, "act-mul", tokens, call, N=n)
+    return (y if quant is None else _carry(y, quantize, quant)), w
 
 
 def _streams(x, what):
@@ -548,11 +662,13 @@ def _streams(x, what):
 
 
 def stream_sum(x: torch.Tensor, gate: Optional[torch.Tensor] = None, activation: str = "none", scale: float = 1.0,
-               out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+               out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
+               quantize: Optional[str] = None) -> torch.Tensor:
     """y[t] = scale * the sum over streams s, in stream order, of activation(gate[t][s]) * x[t][s]: x [tokens][streams]
     [dim]; gate x's shape (one gate per value) or [tokens][streams] (one per stream), or None for the plain sum
     (scale 1 / streams: their mean); activation none (the gate itself), silu, gelu, gelu_tanh or sigmoid. y
-    [tokens][dim]. A per-token mix of S streams into S streams is S calls, each into its output stream's out= view."""
+    [tokens][dim]. A per-token mix of S streams into S streams is S calls, each into its output stream's out= view.
+    quantize: as rms_norm's (y.quantized[form], a token one program)."""
     _streams(x, "x")
     tokens, streams, width = x.shape
     if activation not in STREAM_GATES:
@@ -571,15 +687,53 @@ def stream_sum(x: torch.Tensor, gate: Optional[torch.Tensor] = None, activation:
     y = _result(x, (tokens, width), out_dtype, out)
     if tokens == 0 or streams == 0:
         return y.zero_()
+    quant = _quantized(y, tokens, width, quantize)
+
+    def call(k):
+        block = _block(width) if quant is not None else k["BLOCK"]   # a quantized row is one program's
+        n_blocks = _cdiv(width, block)
+        q, row_scale = quant if quant is not None else (y, y)
+        return ((tokens * n_blocks,),
+                (x, x.stride(0), x.stride(1), gate if gate is not None else x, *sg, y, y.stride(0), streams, width,
+                 n_blocks, float(scale), q, q.stride(0), row_scale),
+                dict(HAS_GATE=gate is not None, ACT=STREAM_GATES[activation], BLOCK=block, QUANT=quant is not None,
+                     num_warps=QUANT_WARPS if quant is not None else k["WARPS"]))
+    with _on(x):
+        _launch(_triton.stream_sum_kernel, "stream-sum", tokens, call, S=streams, D=width)
+    return y if quant is None else _carry(y, quantize, quant)
+
+
+def gated_add(x: torch.Tensor, y: torch.Tensor, gate: Optional[torch.Tensor] = None, activation: str = "none",
+              out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """x + activation(gate) * y in FP32, rounded once to out_dtype (x's by default): x and y [tokens][dim], each in
+    its own dtype (a routed block's FP32 rows and a shared expert's BF16 rows), gate [tokens] or [tokens][1] (one a
+    row) or None (x + y); activation none (the gate itself) or stream_sum's. The product is rounded before the sum,
+    so with activation none the result has the bits of torch's (x.float() + gate.float() * y.float()).to(out_dtype),
+    four launches."""
+    _check(x)
+    _check(y, "y", x.device)
+    if x.dim() != 2 or y.shape != x.shape:
+        raise ValueError(f"x and y are [tokens][dim] alike, not {tuple(x.shape)} and {tuple(y.shape)}")
+    if activation not in STREAM_GATES:
+        raise ValueError(f"activation is one of {', '.join(STREAM_GATES)}, not {activation!r}")
+    tokens, width = x.shape
+    if gate is not None:
+        if gate.device != x.device or gate.dtype not in FLOATS or tuple(gate.shape) not in ((tokens,), (tokens, 1)):
+            raise ValueError(f"a gate of shape {tuple(gate.shape)} for rows of shape {tuple(x.shape)}: one a row")
+    o = _result(x, x.shape, out_dtype, out)
+    if tokens == 0:
+        return o
+    g = gate if gate is not None else x
+
     def call(k):
         n_blocks = _cdiv(width, k["BLOCK"])
         return ((tokens * n_blocks,),
-                (x, x.stride(0), x.stride(1), gate if gate is not None else x, *sg, y, y.stride(0), streams, width,
-                 n_blocks, float(scale)),
+                (x, x.stride(0), y, y.stride(0), g, g.stride(0) if gate is not None else 0, o, o.stride(0), width,
+                 n_blocks),
                 dict(HAS_GATE=gate is not None, ACT=STREAM_GATES[activation], BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
     with _on(x):
-        _launch(_triton.stream_sum_kernel, "stream-sum", tokens, call, S=streams, D=width)
-    return y
+        _launch(_triton.gated_add_kernel, "stream-sum", tokens, call, S=2, D=width)
+    return o
 
 
 def stream_add(streams: torch.Tensor, x: torch.Tensor, weights: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -734,11 +888,12 @@ def softplus_decay(x: torch.Tensor, bias: torch.Tensor, rate: torch.Tensor, gate
 
 def stream_add_norm(streams: torch.Tensor, x: torch.Tensor, weights: Optional[torch.Tensor],
                     weight: Optional[torch.Tensor], eps: float, offset: float = 0.0,
-                    out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None):
+                    out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
+                    quantize: Optional[str] = None):
     """stream_add, then rms_norm of every stream, in one launch: streams[t][s] += weights[t][s] * x[t] in place (in
     the streams' dtype; weights [tokens][streams] or None for 1), then y = the rows of the streams as stored, over
     their root mean square, times offset + weight ([dim], or [streams][dim]: a weight per stream); (y, streams), y in
-    out_dtype (the streams' by default)."""
+    out_dtype (the streams' by default). quantize: as rms_norm's (each token's streams one quantized row)."""
     _streams(streams, "streams")
     _check(x, "x", streams.device)
     tokens, count, width = streams.shape
@@ -752,7 +907,7 @@ def stream_add_norm(streams: torch.Tensor, x: torch.Tensor, weights: Optional[to
         return y, streams
     if _block(width) > WIDEST_BLOCK:
         stream_add(streams, x, weights)
-        return rms_norm(streams, weight, eps, offset, out_dtype=y.dtype, out=y), streams
+        return rms_norm(streams, weight, eps, offset, out_dtype=y.dtype, out=y, quantize=quantize), streams
     block, rows, span = _config(width)
     sh, sx, sy = (streams.stride(0), streams.stride(1)), (x.stride(0), 0), (y.stride(0), y.stride(1))
     present = [streams, x, y] + ([weight] if weight is not None else [])
@@ -760,13 +915,24 @@ def stream_add_norm(streams: torch.Tensor, x: torch.Tensor, weights: Optional[to
         kept, found = _padded(streams), _padded(y, copy=False)
         if weight is not None and weight.data_ptr() % 16:
             weight = weight.clone()
-        stream_add_norm(kept, _padded(x), weights, weight, eps, offset, y.dtype, found)
+        stream_add_norm(kept, _padded(x), weights, weight, eps, offset, y.dtype, found, quantize)
         streams.copy_(kept)
         y.copy_(found)
+        if hasattr(found, "quantized"):
+            y.quantized = found.quantized
         return y, streams
     xw = weights if weights is not None else x
     sw = (weights.stride(0), weights.stride(1)) if weights is not None else (0, 0)
+    quant = _quantized(y, tokens, count * width, quantize) if _one_tile(width, count) else None
     with _on(streams):
+        if quant is not None:
+            _triton.token_rows_kernel[(tokens,)](
+                x, *sx, streams, *sh, x, 0, 0, weight if weight is not None else x, groups, swg, y, *sy, count, count,
+                width, float(eps), float(offset), xw, *sw, quant[0], quant[0].stride(0), quant[1],
+                NORM=1, HAS_RES=True, HAS_W=weight is not None, GROUPED=grouped, GATE=0,
+                HAS_XW=weights is not None, HB=rows, BD=block, QB=_block(count * width),
+                num_warps=_warps(block, rows, span))
+            return _carry(y, quantize, quant), streams
         _triton.rows_kernel[(_cdiv(tokens * count, rows),)](
             x, *sx, streams, *sh, x, 0, 0, weight if weight is not None else x, groups, swg, y, *sy, x, x, 0, 1,
             tokens * count, count, 1, width, 0, float(eps), float(offset), 1.0, xw, *sw,

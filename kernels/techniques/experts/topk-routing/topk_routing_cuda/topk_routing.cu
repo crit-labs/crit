@@ -6,6 +6,8 @@
 #include "crit_kcore/reduce.cuh"
 
 #include <climits>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <math_constants.h>
 
 namespace crit::techniques::topk_routing {
@@ -20,18 +22,24 @@ namespace kc = crit::kcore;
 // The selection keys (kc::order_key: a float as an int of the same order, NaN below every number, -inf included, and
 // kc::kPastKey, the lanes past the experts, below NaN), the warp's argmax and its butterflies are the kernel core's.
 
+__device__ __forceinline__ float logit(const void* __restrict__ row, int e, int dtype) {
+    if(dtype == 1) return __bfloat162float(static_cast<const __nv_bfloat16*>(row)[e]);
+    if(dtype == 2) return __half2float(static_cast<const __half*>(row)[e]);
+    return static_cast<const float*>(row)[e];
+}
+
 template <int PER>
-__device__ __forceinline__ void route_row(const float* __restrict__ logits, int ld, int row, int experts, int top,
+__device__ __forceinline__ void route_row(const void* __restrict__ logits, int ld, int row, int experts, int top,
                                           const float* __restrict__ bias, const Rule& rule, long long* __restrict__ ids,
                                           float* __restrict__ weights) {
     const int lane = threadIdx.x & 31;
-    const float* l = logits + static_cast<long long>(row) * ld;
+    const void* l = static_cast<const char*>(logits) + static_cast<long long>(row) * ld * (rule.logits ? 2 : 4);
     float x[PER], score[PER];
     int choice[PER];
 #pragma unroll
     for(int i = 0; i < PER; ++i) {
         const int e = lane + 32 * i;
-        x[i] = e < experts ? l[e] : -CUDART_INF_F;
+        x[i] = e < experts ? logit(l, e, rule.logits) : -CUDART_INF_F;
     }
     if(rule.before && rule.softmax) {   // a NaN anywhere in the row makes every score NaN, as a softmax does
         float m = -CUDART_INF_F;
@@ -113,6 +121,8 @@ __device__ __forceinline__ void route_row(const float* __restrict__ logits, int 
         w = w / fmaxf(sum + rule.epsilon, rule.floor);
     }
     w = w * rule.scaling;
+    if(rule.round == 1) w = __bfloat162float(__float2bfloat16(w));
+    if(rule.round == 2) w = __half2float(__float2half(w));
     if(lane < top) {
         ids[static_cast<long long>(row) * top + lane] = picked;
         weights[static_cast<long long>(row) * top + lane] = isnan(w) ? 0.0f : w;
@@ -120,7 +130,7 @@ __device__ __forceinline__ void route_row(const float* __restrict__ logits, int 
 }
 
 template <int PER, int WARPS, int ROWS>
-__global__ void __launch_bounds__(WARPS * 32) route_kernel(const float* __restrict__ logits, int ld, int tokens,
+__global__ void __launch_bounds__(WARPS * 32) route_kernel(const void* __restrict__ logits, int ld, int tokens,
                                                            int experts, int top, const float* __restrict__ bias,
                                                            Rule rule, long long* __restrict__ ids,
                                                            float* __restrict__ weights) {
@@ -134,7 +144,7 @@ __global__ void __launch_bounds__(WARPS * 32) route_kernel(const float* __restri
 }
 
 template <int PER, int WARPS, int ROWS>
-void launch(const float* logits, int ld, int tokens, int experts, int top, const float* bias, const Rule& rule,
+void launch(const void* logits, int ld, int tokens, int experts, int top, const float* bias, const Rule& rule,
             long long* ids, float* weights, cudaStream_t stream) {
     constexpr int per_block = WARPS * ROWS;
     route_kernel<PER, WARPS, ROWS><<<(tokens + per_block - 1) / per_block, WARPS * 32, 0, stream>>>(
@@ -142,7 +152,7 @@ void launch(const float* logits, int ld, int tokens, int experts, int top, const
 }
 
 template <int WARPS, int ROWS>
-void launch_experts(const float* logits, int ld, int tokens, int experts, int top, const float* bias, const Rule& rule,
+void launch_experts(const void* logits, int ld, int tokens, int experts, int top, const float* bias, const Rule& rule,
                     long long* ids, float* weights, cudaStream_t stream) {
     if(experts <= 32) launch<1, WARPS, ROWS>(logits, ld, tokens, experts, top, bias, rule, ids, weights, stream);
     else if(experts <= 64) launch<2, WARPS, ROWS>(logits, ld, tokens, experts, top, bias, rule, ids, weights, stream);
@@ -154,10 +164,10 @@ void launch_experts(const float* logits, int ld, int tokens, int experts, int to
 
 }  // namespace
 
-cudaError_t enqueue_route(const float* logits, int ld, int tokens, int experts, int top, const float* bias,
+cudaError_t enqueue_route(const void* logits, int ld, int tokens, int experts, int top, const float* bias,
                           const Rule& rule, long long* ids, float* weights, cudaStream_t stream) {
     if(!logits || !ids || !weights || tokens < 0 || experts < 1 || experts > kMaxExperts || top < 1 || top > experts ||
-       top > kMaxTop || ld < experts)
+       top > kMaxTop || ld < experts || rule.logits < 0 || rule.logits > 2 || rule.round < 0 || rule.round > 2)
         return cudaErrorInvalidValue;
     if(tokens == 0) return cudaSuccess;
     // The configuration crit_tuning.h's table names for these experts, top and token count (0, the defaults, else).

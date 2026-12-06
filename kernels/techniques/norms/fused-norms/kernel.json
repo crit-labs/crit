@@ -5,7 +5,7 @@
   "title": "RMSNorm with a residual, head norms with rotary positions, gated norms, activation products and residual-stream mixes, one Triton launch a call",
   "package": "fused_norms",
   "language": "triton",
-  "launches": ["act_mul_kernel", "long_rows_kernel", "pair_kernel", "rows_kernel", "rows_quant_kernel", "softplus_decay_kernel", "stream_add_kernel", "stream_sum_kernel"],
+  "launches": ["act_mul_kernel", "gated_add_kernel", "long_rows_kernel", "pair_kernel", "rows_kernel", "rows_quant_kernel", "silu_gates_kernel", "softplus_decay_kernel", "stream_add_kernel", "stream_sum_kernel", "token_rows_kernel"],
   "operations": [
     "rms-norm",
     "rotary-positions",
@@ -64,7 +64,7 @@
       "bench": "bench.py:LongRows"
     },
     "act-mul": {
-      "what": "activation products (silu_mul, gelu_mul, sigmoid_mul): BLOCK values of one row a program, elementwise",
+      "what": "activation products (silu_mul, gelu_mul, sigmoid_mul): BLOCK values of one row a program, elementwise; silu_gates (a low-rank mix's activation and gates from one row of its down product) a row a program, on the structure's PDL knob",
       "call": "silu_mul",
       "rows": [1, 1048576],
       "tune_rows": [1, 8, 64, 512, 4096],
@@ -83,7 +83,7 @@
       "bench": "bench.py:ActMul"
     },
     "stream-sum": {
-      "what": "the gated, weighted or plain sum over a token's residual streams in stream order (stream_sum): BLOCK values of one token a program",
+      "what": "the gated, weighted or plain sum over a token's residual streams in stream order (stream_sum): BLOCK values of one token a program; gated_add (two branches' rows summed, one gate a row) on the same knobs at two streams",
       "call": "stream_sum",
       "rows": [1, 1048576],
       "tune_rows": [1, 8, 64, 512, 4096],

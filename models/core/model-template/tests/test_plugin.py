@@ -296,6 +296,28 @@ class DraftCacheTests(PluginTestCase):
         self.assertEqual(d.ring(8, 4, 100), 12)
         self.assertEqual(d.ring(80, 4, 100), 0)   # a doubled ring past the context keeps every position
 
+    def test_a_writes_columns_are_spots_as_one_index_and_put_writes_them_at_once(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        d = template("draft_cache")
+        tokens, r = 64, 9
+        positions = torch.tensor([0, 8, 9, 17, 40, tokens - 1, 62])   # tokens - 1: an unused column's position
+        self.assertTrue(torch.equal(d.columns_at(torch, 0, tokens, positions), positions))
+        self.assertTrue(torch.equal(d.columns_at(torch, r, tokens, positions),
+                                    torch.stack(d.spots(torch, r, tokens, positions))))
+        cache = d.FeatureCache(torch, torch.device("cpu"), 3, 4, 3, 2, 4, [0, r], tokens)
+        slots = torch.tensor([0, 2, 1, 1, 2, 0, 0])
+        g = torch.Generator().manual_seed(3)
+        k, v = (torch.randn(7, 2, 4, generator=g).to(torch.bfloat16) for _ in range(2))
+        for i, ring in enumerate((0, r)):
+            want_k, want_v = cache.k[i].clone(), cache.v[i].clone()
+            for columns in d.spots(torch, ring, tokens, positions):
+                want_k[slots, :, columns], want_v[slots, :, columns] = k, v
+            cache.put(i, slots, positions, k, v)
+            self.assertTrue(torch.equal(cache.k[i], want_k) and torch.equal(cache.v[i], want_v), ring)
+
 
 class SpanTests(PluginTestCase):
     def test_the_calibration_fits_a_steps_seconds_and_a_rows_bytes(self):
@@ -639,6 +661,57 @@ class RowGroupTests(PluginTestCase):
         self.assertEqual(batch.prompts, {1, 2, 3})
         self.assertEqual(groups.of(batch), [(0, 1, False), (1, 4, True), (4, 5, True), (5, 45, True)])
 
+
+    def test_the_form_a_norm_is_asked_for_is_the_one_every_call_of_a_matrix_reads(self):
+        # The projections plugin says what a call of that many rows reads (activation_form); the norm before the
+        # product is asked for it only when the norms plugin writes it and all the step's calls of a matrix agree.
+        rows, blocks = template("rows"), template("blocks")
+
+        class Asked(_Projections):
+            def activation_form(self, matrix, count, prompt):
+                return matrix.get("prompt" if prompt else "decode")
+
+        groups = rows.RowGroups(Asked())
+        decode, mixed = [(0, 8, False), (8, 9, False)], [(0, 8, False), (8, 40, True)]
+        both, one = {"decode": "fp8_rows", "prompt": "fp8_rows"}, {"decode": "fp8_rows"}
+        self.assertEqual(groups.form([both], mixed, ("fp8_rows",)), "fp8_rows")
+        self.assertEqual(groups.form([one], decode, ("fp8_rows",)), "fp8_rows")
+        self.assertIsNone(groups.form([one], mixed, ("fp8_rows",)))        # its prompt rows read the rows as they are
+        self.assertEqual(groups.form([one, both], mixed, ("fp8_rows",)), "fp8_rows")   # the first matrix that reads one
+        self.assertIsNone(groups.form([both], decode, ()))                 # the norms plugin writes none
+        self.assertIsNone(groups.form([both], decode, ("nvfp4",)))
+        self.assertIsNone(rows.RowGroups(_Projections()).form([both], decode, ("fp8_rows",)))   # no activation_form
+
+        class Model:
+            quantize_forms = ("fp8_rows",)
+
+        class Batch:
+            positions_t, round = None, True
+
+        model = Model()
+        model.rows = groups
+        ctx = blocks.Context(model, Batch(), decode, None)
+        self.assertEqual(ctx.quantize(one), {"quantize": "fp8_rows"})
+        self.assertEqual(ctx.quantize({}), {})
+        self.assertEqual(ctx.quantize(), {})
+        model.quantize_forms = ()
+        self.assertEqual(blocks.Context(model, Batch(), decode, None).quantize(one), {})
+
+    def test_a_calls_rows_keep_what_they_carry(self):
+        import torch
+        from crit_plugins import quantized
+        seen = []
+
+        class Carried(_Projections):
+            def matmul(self, x, matrix, out_dtype=None, prompt=False):
+                seen.append((quantized.carried(x, "fp8_rows"), prompt))
+                return x
+
+        x = quantized.attach(torch.randn(12, 4), "fp8_rows", (torch.randn(12, 4), torch.rand(12)))
+        groups = template("rows").RowGroups(Carried())
+        groups.matmul(x, None, [(0, 8, False), (8, 12, True)])
+        self.assertEqual([(tuple(found[0].shape), prompt) for found, prompt in seen], [((8, 4), False), ((4, 4), True)])
+        self.assertTrue(torch.equal(seen[1][0][1], x.quantized["fp8_rows"][1][8:12]))
 
 
 class DevicePlanTests(PluginTestCase):

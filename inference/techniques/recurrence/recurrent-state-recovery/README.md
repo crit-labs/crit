@@ -304,7 +304,9 @@ with a sequence's layers together (the kernels reach an entry by the tensors' la
 sequence strides, so the pool hands them `[layers][sequences]` views). A pool sized for
 every sequence an engine may serve at once backs a sequence when it opens, the device's
 givers (an expert cache) making room first, and gives it back once the sequences past
-it closed, keeping one sequence's room. A prompt row that runs the scan keeps its final
+it closed, keeping one sequence's room (with no sequence open, the room past sequence 0:
+a lone client's next prompt row keeps its final states there, so requests that come one
+after another map and unmap nothing). A prompt row that runs the scan keeps its final
 state until its accept (a cancelled step leaves the sequence as it was); it waits in
 the pool's lowest free unit, where a sequence's states live, so the step allocates no
 copy of them: on Qwen3.8-Flash-Next that copy was 108 of the 122 MiB a short prompt

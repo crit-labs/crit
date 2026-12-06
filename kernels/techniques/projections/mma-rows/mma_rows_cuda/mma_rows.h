@@ -11,8 +11,9 @@
 // A CTA's `warps` warps each take 16 x `groups` matrix rows over the CTA's share of K: K goes in steps of 256 bytes a
 // matrix row (step_values: the four lanes of a quad read 4 x kLaneBytes contiguous bytes of it), and
 // the steps split into `splits` contiguous parts, one a CTA (grid: row tiles x splits; the warps of a CTA read the same
-// activations, which the L1 serves). With splits > 1 each CTA writes its partial sums to `partial` and the last CTA
-// of a row tile to finish (a counter in `counters`, reset by it) adds them in split order. A sum's order depends on N,
+// activations, which the L1 serves). With splits > 1 each CTA writes its partial sums to `partial` and a launch after
+// the tiles' adds them in split order, one thread an output (the FP4 MMA's tile, fp4_mma.cu: the last CTA of a row
+// tile to finish, by a counter in `counters` it resets). A sum's order depends on N,
 // K and `splits` alone, never on M, `groups`, `warps` or the rows beside it: a row gets the same bits alone, in a
 // decode call or in a prompt's tile. Each weight is read once a call.
 //
@@ -102,10 +103,12 @@ struct Problem {
   std::uint8_t* scratch = nullptr;   // quantized activations: scratch_bytes(M, K), 16-byte aligned
   float* partial = nullptr;          // splits > 1: partial_elements(M, N, splits)
   int* counters = nullptr;           // splits > 1: row_tiles(N, 1, warps) zeros (left zero; calls of more than 32
-                                     // rows take one group a warp)
+                                     // rows take one group a warp), read by the FP4 MMA's tile alone
   std::size_t partial_size = 0;      // the prompt tile: FP32 elements `partial` holds (0: its splits in one CTA)
   int counter_count = 0;             // the prompt tile: `counters` zeros (left zero)
-  const float* act_scale = nullptr;  // set by enqueue: the FP8 row scales in scratch
+  const float* act_scale = nullptr;  // the FP8 row scales: set by enqueue (in scratch), or the caller's (quantized)
+  bool quantized = false;            // kActFp8Rows: x holds the rows as their quantizer gives them (each E4M3
+                                     // value in BF16) and act_scale their scales [M]: no pre-pass, no scratch
   const std::uint8_t* zeros = nullptr;   // kInt4Zp: zero points [N][K / group]
   int group = 0;                         // kInt4Zp: inputs a scale and zero point cover
   int glu = 0;                           // 1: silu(gate) * up of interleaved gate and up rows (above), out [M][N / 2]
@@ -117,7 +120,8 @@ cudaError_t enqueue(const Problem& p, cudaStream_t stream);
 // otherwise), which plan() fills with splits of K; 0 on an error.
 int decode_ctas(int weights, int acts);
 // The quantized activations' pre-pass of a call (acts other than kActBf16): their values (BF16, exact) and FP8 row
-// scales into p.scratch, then p.x, p.ldx and p.act_scale point there. Nothing for kActBf16.
+// scales into p.scratch, then p.x, p.ldx and p.act_scale point there. Nothing for kActBf16, and nothing for rows the
+// caller quantized (p.quantized: the kernel that made them wrote the values and scales the pre-pass would).
 cudaError_t prepass(Problem& p, cudaStream_t stream);
 
 // The activations' quantizers alone, for a provider's GEMM on the same activations (prompt rows):

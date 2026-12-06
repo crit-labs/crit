@@ -187,6 +187,47 @@ class TileTests(PluginTestCase):
                 eager = plugin.matmul(table[tokens], m, torch.float32, prompt=long_call(table[tokens], plugin))
                 self.assertTrue(torch.equal(out[:count], eager), (format, options, count))
 
+    def test_rows_that_carry_themselves_quantized_multiply_to_the_same_bits_without_the_pre_pass(self):
+        """crit_plugins.quantized: rows carrying their FP8 form (as the kernel that made them writes it) go to the
+        tiles as they are, for decode rows and prompt chunks, where activation_form names the form; the outputs are
+        the bits of the same rows without it."""
+        torch = self.torch
+        self.tile_here()
+        from crit_plugins import quantized
+        plugin = self.assemble(context=OnCuda())["projections"]
+        n, k = 1024, 2048
+        m = plugin.load(self.stored("fp8:channel", n, k), "fp8:channel")
+        if "fp8_rows" not in getattr(m.mma, "QUANTIZED", ()):
+            self.skipTest("the installed mma-rows takes no quantized rows")
+        self.assertIsNone(plugin.activation_form(plugin.load(self.stored("bf16", 96, k), "bf16"), 8, False))
+        used = []
+        real = self.matrices._carried
+
+        def recorded(x, matrix, acts):
+            found = real(x, matrix, acts)
+            used.append(found is not None)
+            return found
+        with patch.object(self.matrices, "_carried", recorded):
+            for rows, prompt in ((1, False), (5, False), (8, False), (1, True), (5, True), (40, True), (200, True)):
+                x = (torch.randn(rows, k, generator=self.g) * 3).cuda().to(torch.bfloat16)
+                want = plugin.matmul(x, m, prompt=prompt)
+                form = plugin.activation_form(m, rows, prompt)
+                if form is None:
+                    continue
+                self.assertEqual(form, "fp8_rows")
+                codes = torch.empty(rows, k, dtype=torch.uint8, device="cuda")
+                scale = torch.empty(rows, dtype=torch.float32, device="cuda")
+                m.mma.quantize_fp8_rows(x, codes, scale)
+                values = codes.view(torch.float8_e4m3fn).to(torch.bfloat16)
+                del used[:]
+                carrying = quantized.attach(x.clone(), form, (values, scale))
+                self.assertTrue(torch.equal(plugin.matmul(carrying, m, prompt=prompt), want), (rows, prompt))
+                self.assertTrue(any(used), (rows, prompt))
+                # the product reads what the rows carry, not the rows
+                other = quantized.attach(x.clone(), form, (torch.zeros_like(values), scale))
+                self.assertFalse(plugin.matmul(other, m, prompt=prompt).any(), (rows, prompt))
+        self.assertEqual(plugin.activation_form(m, 8, False), "fp8_rows")
+
     def test_fp8_prompt_rows_with_16_bit_activations_multiply_the_exact_weights(self):
         """fp8_activations bf16 (W8A16): the E4M3 weights widened exactly to BF16, FP32 sums, the row scale after, on
         the tile and past it; decode rows follow; the facts give the arithmetic class."""

@@ -323,7 +323,50 @@ class DeviceRecurrenceTests(PluginTestCase):
         same([("a", 13, 2), ("d", 0, 9)])
         both(lambda plugin, pool: pool.close("a"))
         both(lambda plugin, pool: pool.close("d"))
-        self.assertEqual(backed.backed, 1)
+        self.assertEqual(backed.backed, 2)                 # with none open: sequence 0 and one sequence's room
+
+    def test_requests_one_after_another_map_and_unmap_no_state(self):
+        # A lone client's requests: each opens sequence 0, its prompt row keeps its final states in the unit past
+        # it till the accept, and it closes. The pool keeps that unit's room with no sequence open, so only the
+        # first request backs it (closing used to trim to sequence 0 alone: a map and an unmap of one sequence's
+        # states of every layer in every request's first token). A CPU pool over a range that counts its calls.
+        torch = self.torch
+
+        class Range:
+            def __init__(self):
+                self.backed, self.maps, self.unmaps = 1, 0, 0
+
+            def back(self, units, host=False):
+                if units > self.backed:
+                    self.backed, self.maps = units, self.maps + 1
+                return True
+
+            def trim(self, units):
+                if units < self.backed:
+                    self.backed, self.unmaps = units, self.unmaps + 1
+                return 0
+
+            def close(self):
+                pass
+
+        plugin = self.assemble(options={"exact_rows": 64})["recurrence"]
+        rig = Rig(torch, "cpu", *self.shapes()[0], channels=4, tokens=30, seed=13)
+        pool = rig.pool(plugin, widest=2)
+        counted = pool.elastic = Range()
+        for request in range(3):
+            pool.open(request)
+            rig.seq[request] = rig.seq["a"]
+            rig.step(plugin, pool, [(request, 0, 12)])
+            self.assertEqual(counted.backed, 2)             # sequence 0 and its prompt row's final states
+            pool.close(request)
+        self.assertEqual((counted.backed, counted.maps, counted.unmaps), (2, 1, 0))
+        for sequence in "abc":                              # past that room the pool still gives back what closes
+            pool.open(sequence)
+        pool.close("c")
+        pool.close("b")
+        self.assertEqual(counted.backed, 2)
+        pool.close("a")
+        self.assertEqual((counted.backed, counted.unmaps), (2, 1))
 
     def test_closing_a_sequence_keeps_another_prompt_rows_final_states_backed_till_their_accept(self):
         # The Flash-Next build's concurrent requests: a prompt row's final states wait in a free unit of the pool

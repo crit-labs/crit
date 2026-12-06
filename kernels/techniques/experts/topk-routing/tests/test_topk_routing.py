@@ -59,6 +59,26 @@ def test_the_rule_routes_as_the_reference(experts, top):
             assert torch.allclose(weights.cpu().double(), torch.tensor(want_w, dtype=torch.float64), atol=2e-6), rule
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_16_bit_logits_and_rounded_weights_are_the_casts_around_the_call(dtype):
+    g = torch.Generator().manual_seed(5)
+    for experts, top in ((8, 2), (128, 8), (256, 8), (1024, 32)):
+        for rule in RULES:
+            wide = (torch.randn(37, experts + 3, generator=g) * 3).to(dev, dtype)
+            logits = wide[:, 3:]                                   # rows of a wider product's output
+            logits[5] = float("nan")
+            bias = torch.randn(experts, generator=g).to(dev) if rule["before"] else None
+            ids, weights = tr.route(logits.float().contiguous(), top, bias, **rule)
+            found = tr.route(logits, top, bias, **rule)
+            assert torch.equal(found[0], ids) and torch.equal(found[1], weights)
+            for round_to in (torch.bfloat16, torch.float16):
+                found = tr.route(logits, top, bias, **rule, weights_dtype=round_to)
+                assert torch.equal(found[0], ids) and torch.equal(found[1], weights.to(round_to).float())
+    assert torch.equal(tr.route(logits.float(), top, bias, **rule, weights_dtype=torch.float32)[1], weights)
+    with pytest.raises(ValueError):
+        tr.route(logits, top, bias, weights_dtype=torch.int32)
+
+
 @pytest.mark.kernels_ci
 def test_ties_go_to_the_lower_id_and_nan_rows_still_route():
     logits = torch.tensor([[1.0, 2.0, 2.0, 0.5, 2.0, 0.5, 0.5, 0.5], [0.0] * 8, [float("nan")] * 8,

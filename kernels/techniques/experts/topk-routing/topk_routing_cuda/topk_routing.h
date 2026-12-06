@@ -16,13 +16,16 @@ struct Rule {
     int before = 0;             // score every expert before selection (else score the selected logits)
     int renormalize = 0;        // divide by max(sum + epsilon, floor)
     float epsilon = 0.0f, floor = 0.0f, scaling = 1.0f;
+    int logits = 0;             // the logits' dtype: 0 FP32, 1 BF16, 2 FP16 (read as FP32 values)
+    int round = 0;              // the weights rounded to a dtype and back before they are stored: 0 none, 1 BF16, 2 FP16
 };
 
 constexpr int kMaxExperts = 1024, kMaxTop = 32;
 
-// logits [tokens][experts] FP32 (rows ld apart), bias [experts] FP32 or null -> ids [tokens][top] int64 (selection
-// order), weights [tokens][top] FP32.
-cudaError_t enqueue_route(const float* logits, int ld, int tokens, int experts, int top, const float* bias,
+// logits [tokens][experts] FP32, or BF16 or FP16 (rule.logits; rows ld values apart), bias [experts] FP32 or null ->
+// ids [tokens][top] int64 (selection order), weights [tokens][top] FP32 (rule.round: each the FP32 value of its
+// rounding to BF16 or FP16, as a model that keeps its routing weights at its hidden dtype rounds them).
+cudaError_t enqueue_route(const void* logits, int ld, int tokens, int experts, int top, const float* bias,
                           const Rule& rule, long long* ids, float* weights, cudaStream_t stream);
 
 }  // namespace crit::techniques::topk_routing

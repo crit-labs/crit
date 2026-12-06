@@ -110,6 +110,32 @@ def test_span_attention(ops):
     assert torch.equal(found[1:2], ops.span_attention(q[1:2], k[1:2], v[1:2], first[1:2], last[1:2]))
 
 
+def test_dynamic_conv(ops):
+    rows, block, hidden, group, taps = 6, 16, 2304, 16, 3
+    h, base = randn(35, rows, block, hidden), randn(36, taps, hidden)
+    both = randn(37, rows, block, 2 * taps * (hidden // group)).view(rows, block, 2, taps, hidden // group)
+    reference = contracts.reference("dynamic-conv")
+    for half in (0, 1):                                      # the two convolutions of one product's rows, as views
+        found = ops.dynamic_conv(h, both[:, :, half], base, group)
+        ok("dynamic-conv", found, reference(h, both[:, :, half], base, group))
+        assert torch.equal(found, ops.dynamic_conv(h, both[:, :, half].contiguous(), base, group))
+    alone(lambda x, d: ops.dynamic_conv(x, d, base, group), h, both[:, :, 0])
+    # the torch form a technique falls back to adds the same FP32 terms in the same order
+    blocks, terms = h.view(rows, block, hidden // group, group), torch.zeros(rows, block, hidden // group, group).cuda()
+    for o in range(taps):
+        shifted = blocks if o == 0 else torch.nn.functional.pad(blocks[:, :-o], (0, 0, 0, 0, o, 0))
+        terms = terms + (base[o].view(1, 1, -1, group) + both[:, :, 0, o, :, None]) * shifted
+    ok("dynamic-conv", ops.dynamic_conv(h, both[:, :, 0], base, group), terms.view(rows, block, hidden))
+    one = ops.dynamic_conv(h[:, :1], both[:, :1, 0], base, group)       # a block of one position: its own tap alone
+    assert torch.equal(one, ops.dynamic_conv(h, both[:, :, 0], base, group)[:, :1])
+    narrow = ops.dynamic_conv(h[..., :100], both[:, :, 0, :, :25], base[:, :100], 4)   # a width that is no block's
+    ok("dynamic-conv", narrow, reference(h[..., :100], both[:, :, 0, :, :25], base[:, :100], 4))
+    bf16 = ops.dynamic_conv(h.to(BF16), both[:, :, 0], base.to(BF16), group)
+    ok("dynamic-conv", bf16, reference(h.to(BF16), both[:, :, 0], base.to(BF16), group))
+    with pytest.raises(ValueError):
+        ops.dynamic_conv(h, both[:, :, 0], base, 32)
+
+
 def test_a_graph_replays_the_eager_bits(ops):
     x, scale = randn(25, 6, 24, 128), randn(26, 24, 128).abs() + 0.5
     eager = ops.head_clip(x, 2.0, scale)
@@ -119,12 +145,21 @@ def test_a_graph_replays_the_eager_bits(ops):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+    h, dynamic, base = randn(38, 4, 8, 512), randn(39, 4, 8, 2, 32), randn(40, 2, 512)
+    eager = ops.dynamic_conv(h, dynamic, base, 16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = ops.dynamic_conv(h, dynamic, base, 16)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)
 
 
 def test_other_knobs_keep_the_bounds():
     other = load("row-ops", knobs={"summary-mix": {"CHUNK": 128, "WARPS": 8}, "span-attention": {"CHUNK": 256,
                                                                                                 "BN": 32},
-                                   "small-product": {"BLOCK": 128, "WARPS": 2}})
+                                   "small-product": {"BLOCK": 128, "WARPS": 2},
+                                   "dynamic-conv": {"BLOCK": 256, "WARPS": 2}})
     blocks, h, query = randn(27, 5, 3, 2304, dtype=BF16), randn(28, 5, 2304), randn(29, 3, 2304)
     ok("summary-mix", other.summary_mix(blocks, h, query), contracts.reference("summary-mix")(blocks, h, query))
     r, proj = randn(30, 5, 24, 16), randn(31, 16, 1024)
@@ -134,3 +169,5 @@ def test_other_knobs_keep_the_bounds():
     first, last = torch.tensor([0, 100], device="cuda"), torch.tensor([699, 400], device="cuda")
     ok("span-attention", other.span_attention(q, k, v, first, last),
        contracts.reference("span-attention")(q, k, v, first, last))
+    h, dynamic, base = randn(41, 5, 8, 2304), randn(42, 5, 8, 2, 144), randn(43, 2, 2304)
+    assert torch.equal(other.dynamic_conv(h, dynamic, base, 16), load("row-ops").dynamic_conv(h, dynamic, base, 16))

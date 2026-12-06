@@ -1,0 +1,16 @@
+{
+  "kind": "crit-technique-operations",
+  "technique": "dflash-drafter",
+  "operations": [
+    {
+      "id": "dynamic-conv",
+      "what": "a grouped dynamic causal convolution over each row's block of positions: at every value, the sum over the taps (a tap o reads the position o before, none before the block's first) of a base kernel value plus one computed value a group of values, times the value read",
+      "reference": {
+        "path": "models/techniques/drafters/dflash-drafter/code/reference.py",
+        "symbol": "dynamic_conv"
+      },
+      "verify": "on the target against the FP64 reference: within 2e-5 absolute plus 2e-5 relative (FP32 products, the taps added in tap order)",
+      "invariance": "a row's bits independent of the rows beside it and of the row count"
+    }
+  ]
+}

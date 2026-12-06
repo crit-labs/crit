@@ -121,6 +121,23 @@ def test_a_tiles_splits_in_several_ctas_keep_the_bits_whatever_buffer_bounds_the
                          decoded(x, stored, weights, acts, blocked, splits, 64, dtype=torch.bfloat16))
 
 
+def test_prompt_rows_the_caller_quantized_keep_the_decode_bits():
+    from test_mma_rows import quantized_values
+    n, k = 336, 10240
+    stored, _ = matrix("fp8", n, k, seed=3)
+    w, scales, row_scale = stored
+    _, _, splits = mr.plan(n, k, "fp8", acts="fp8_rows")
+    for rows in (1, 17, 64, 200):
+        x = activations(rows, k, seed=rows)
+        want = prompt(x, stored, "fp8", "fp8_rows", splits=splits)
+        values, scale = quantized_values(x)
+        for extra in (parallel_buffers(), {}):
+            out = torch.empty(rows, n, dtype=torch.float32, device=dev)
+            mr.mm_prompt(values, w, out, "fp8", scales, row_scale, "fp8_rows", INPUT_SCALE, False, splits, None,
+                         act_scale=scale, **extra)
+            assert same_bits(out, want), rows
+
+
 def test_a_captured_call_replays_with_the_same_bits():
     stored, _ = matrix("fp8", 520, 2048)
     x = activations(200, 2048)

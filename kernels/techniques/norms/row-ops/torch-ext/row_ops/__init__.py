@@ -13,6 +13,8 @@ mixer or a residual computes on each row between its matmuls, where torch would 
     gated_join(x, message, f, a)            (1 - tanh(f)) * x + tanh(a) * message
     low_rank_gates(x, message, down, up)    several gated joins at once with their low-rank gate products inside
     span_attention(q, k, v, first, last)    queries over a span of each row's cached positions, no causal mask
+    dynamic_conv(h, dynamic, base, group)   a grouped causal convolution over a row's block of positions whose
+                                            taps are a base kernel plus one computed value a group
 
 Inputs BF16, FP16 or FP32 on a CUDA device (the BF16 inputs a function names); FP32 inside. Each row's bits are
 independent of the rows beside it and of the row count: a launch never specializes on the row count, and a row's
@@ -23,16 +25,16 @@ call once its shape has been compiled.
 Knobs: each kernel's launch constants (blocks, chunks, warps) come from the build's tuning (_crit_tuning, written by
 crit_kernels.build from a sweep's table or kernel.json's defaults). The structures whose programs reduce (head-clip,
 summary-mix, pair-norm, low-rank-gates, span-attention) look their knobs up by the shape alone, so a row's sums keep
-one order at every row count; the elementwise ones (small-product, sink-gate, scaled-add, gated-join) by the row count
-too, their knobs changing speed only. The FP64 references are the operations'
+one order at every row count; the elementwise ones (small-product, sink-gate, scaled-add, gated-join, dynamic-conv,
+whose few taps add in tap order whatever the knobs) by the row count too, their knobs changing speed only. The FP64 references are the operations'
 (operations.json of the model techniques that compute them, crit_kernels.contracts).
 """
 import torch
 
 from . import _crit_tuning, _triton
 
-__all__ = ["gated_join", "head_clip", "low_rank_gates", "pair_norm", "scaled_add", "sink_gate", "small_product",
-           "span_attention", "summary_mix"]
+__all__ = ["dynamic_conv", "gated_join", "head_clip", "low_rank_gates", "pair_norm", "scaled_add", "sink_gate",
+           "small_product", "span_attention", "summary_mix"]
 
 EPS = 1e-6
 _KNOBS = {}
@@ -252,4 +254,29 @@ def span_attention(q, k, v, first, last):
         return ((rows * kvh,), (acc, ml, out, splits), dict(G=g, D=d, num_warps=kn["WARPS"]))
     _launch(_triton.span_part_kernel, "span-attention", 1, part, G=g, D=d)
     _launch(_triton.span_merge_kernel, "span-attention", 1, merge, G=g, D=d)
+    return out
+
+
+def dynamic_conv(h, dynamic, base, group, out_dtype=None):
+    """[rows][block][H] in out_dtype (FP32 by default): the grouped dynamic causal convolution over each row's block
+    of positions, y[t] = the sum over the taps o <= t, in tap order, of (base[o] + dynamic[t][o][c // group]) *
+    h[t - o] at every value c (no position before the block's first). h [rows][block][H]; dynamic [rows][block]
+    [taps][H / group], one value a group of `group` values (its last dimension contiguous, a row's positions and a
+    position's taps at one stride each: a slice of a product's rows); base [taps][H]; any float dtypes."""
+    _cuda(h, "h")
+    rows, block, hidden = h.shape
+    taps = base.shape[0]
+    if group < 1 or hidden % group or tuple(dynamic.shape) != (rows, block, taps, hidden // group)             or tuple(base.shape) != (taps, hidden):
+        raise ValueError(f"h [rows][block][H] with dynamic [rows][block][taps][H / group] and base [taps][H], not "
+                         f"{tuple(h.shape)}, {tuple(dynamic.shape)} and {tuple(base.shape)} at group {group}")
+    h, base = h.contiguous(), base.contiguous()
+    if dynamic.stride(3) != 1 or (rows > 1 and dynamic.stride(0) != block * dynamic.stride(1)):
+        dynamic = dynamic.contiguous()
+    out = torch.empty(rows, block, hidden, dtype=out_dtype or torch.float32, device=h.device)
+    if rows * block * hidden:
+        def call(k):
+            return ((rows * block, _cdiv(hidden, k["BLOCK"])),
+                    (h, dynamic, base, out, dynamic.stride(1), dynamic.stride(2), block, hidden, group),
+                    dict(TAPS=taps, BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
+        _launch(_triton.dynamic_conv_kernel, "dynamic-conv", rows * block, call, H=hidden)
     return out

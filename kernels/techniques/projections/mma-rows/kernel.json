@@ -34,7 +34,7 @@
   ],
   "structures": {
     "decode-tile": {
-      "what": "1 to 64 rows on mma.m16n8k16 (BF16 operands, FP32 sums): a warp's 16 x GROUPS matrix rows the A operand, 8 activation rows a column the B operand, K's steps in the matrix's splits (order_splits: the shipped table's count for the shape, else its rule; never tuned), contiguous parts added in part order by a row tile's last CTA; up to 16 rows also as the staged tile (SW > 0): the same MMAs in the same order, each step's activations staged once a CTA in shared memory; every weight format a Row decoder over the kernel core's (INT4 with a zero point as two BF16 parts, each MMA run on both)",
+      "what": "1 to 64 rows on mma.m16n8k16 (BF16 operands, FP32 sums): a warp's 16 x GROUPS matrix rows the A operand, 8 activation rows a column the B operand, K's steps in the matrix's splits (order_splits: the shipped table's count for the shape, else its rule; never tuned), contiguous parts stored as partial sums and added in part order by a launch after the tiles' (split_sums_kernel, one thread an output); up to 16 rows also as the staged tile (SW > 0): the same MMAs in the same order, each step's activations staged once a CTA in shared memory; every weight format a Row decoder over the kernel core's (INT4 with a zero point as two BF16 parts, each MMA run on both)",
       "call": "mm_rows",
       "rows": [
         1,

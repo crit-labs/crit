@@ -81,6 +81,8 @@ the first would keep drafts accepted a quarter of the time.
 confidence in FP64, `truncate`, and `ConfidenceCut` as `DeviceCut`: bins of decayed (tested, accepted) counts, a
 round's labels staged by `commit_round` (overwritten by a truncation's second commit) and folded in at the next
 round's draft before its threshold, all on the device, so the cut learns without the host. A round's rows decay in one product where the host decays after each row: the sums differ by FP64 rounding.
+Only the cut reads the confidences, so a plugin without one (`cut_target` 0, the default) computes none: a round
+then launches no FP64 softmax over the vocabulary at each depth.
 
 ## What the code supplies
 

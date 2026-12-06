@@ -420,6 +420,49 @@ class EngineTests(t.Engines):
                 engine.close()
                 self.engines.remove(engine)
 
+    def test_the_heads_fused_steps_are_the_torch_forms(self):
+        # The head's elementwise steps run through the norms slot and crit's kernel row-ops (one launch each where
+        # the kernels load): each is the FP32 arithmetic of the torch form the host reference runs.
+        d = technique()
+        g = torch.Generator().manual_seed(5)
+
+        def rnd(*shape):
+            return torch.randn(*shape, generator=g).to(self.device)
+
+        def close(got, want):
+            self.assertEqual(got.dtype, torch.float32)
+            torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
+        for fmt in FORMATS:
+            with self.subTest(format=fmt):
+                engine = self.drafting(fmt)
+                head = engine.model.feature_head
+                cfg, ops = head.cfg, head._ops()
+                plain = d.Ops(head._mm, head._rope)
+                rows, b, hidden, dim, eps = 2, cfg["block"], cfg["hidden"], cfg["head_dim"], cfg["eps"]
+                x, weight = rnd(rows, b, hidden) * 3, rnd(hidden).abs() + 0.5
+                close(ops.norm(x, weight, eps), plain.norm(x, weight, eps))
+                packed = rnd(rows * b, (cfg["heads"] + 2 * cfg["kv_heads"]) * dim)    # a product's rows: q | k | v
+                wide = cfg["heads"] * dim
+                q = packed[:, :wide].reshape(-1, cfg["heads"], dim)
+                k = packed[:, wide:wide + cfg["kv_heads"] * dim].reshape(-1, cfg["kv_heads"], dim)
+                q_weight, k_weight = rnd(dim).abs() + 0.5, rnd(dim).abs() + 0.5
+                positions = torch.arange(900, 900 + rows * b, device=self.device)
+                close(ops.norm_rope(k, k_weight, eps, positions), plain.norm_rope(k, k_weight, eps, positions))
+                found = ops.norm_rope_pair(q, k, q_weight, k_weight, eps, positions)
+                for got, want in zip(found, plain.norm_rope_pair(q, k, q_weight, k_weight, eps, positions)):
+                    close(got, want)
+                if cfg["conv"]:
+                    group, taps = cfg["group"], cfg["conv"]
+                    dynamic = rnd(rows, b, 2 * taps * (hidden // group)).view(rows, b, 2, taps, hidden // group)
+                    base = rnd(2, taps, hidden)
+                    for half in (0, 1):
+                        close(ops.conv(x, dynamic[:, :, half], base[half], group),
+                              plain.conv(x, dynamic[:, :, half], base[half], group))
+                    if self.device == "cuda" and head.ops is not None:
+                        self.assertTrue(head.fused_conv)   # the kernel's convolution, not the torch form
+                engine.close()
+                self.engines.remove(engine)
+
     def test_drafted_greedy_replies_are_the_plain_ones(self):
         if self.device != "cuda":
             self.skipTest("drafting runs in Core's captured rounds, on a GPU")
