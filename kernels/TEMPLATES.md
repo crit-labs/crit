@@ -32,6 +32,38 @@ pipeline or a reduction improved in the core improves every kernel that uses it.
 needs, or that a new GPU generation changes, belongs in the core with a device test in `core/tests/`; what only one
 technique's algorithm does stays in that technique. A change to the core rebuilds every kernel and stales its tuning.
 
+## Kernels that fuse
+
+A decode kernel's work is often smaller than the launches around it: at a few rows a GEMV reads its weights in
+microseconds, and the element-wise kernels before and after it (a gated activation, a split-K sum, gates) each cost
+a launch and a gap for a few kilobytes. Write a kernel so its neighbours can join it:
+
+- **A core loop between two hooks.** The kernel's heavy loop (decode, dot, accumulate) is one function; a
+  `PRO` constexpr picks how it loads its operand (plain, or made from the inputs of the call before it, such as
+  `act(gate) * up`), an `EPI` constexpr how it finishes each output where it is complete (a plain store, or the
+  call after it, such as silu_gates' activation and gates). Each hook calls the kernel core's one definition
+  (`crit_kcore.epilogue`: `act_mul`, `silu_gates`, `act`) on the same rounded values the separate kernel sees,
+  and the separate kernel calls the same definition, so the fused and separate forms give the same bits. A split
+  reduce applies the epilogue where the sum completes (decode-gemv's `_reduce_kernel`). A prologue runs in every
+  program that reads the operand, so its work is repeated by the output's programs: time it against the separate
+  kernel before a plugin offers it (decode-gemv's act_mul prologue was 2 to 4 times slower than the launch it saves;
+  its epilogue was faster).
+- **Programmatic dependent launch.** On compute capability 9.0 and newer a dependent kernel may start before the
+  one it reads finishes. Import `gdc_wait` and `gdc_launch_dependents` from `crit_kcore.load` (no-ops where Triton
+  lacks them; `griddep_wait` and `launch_programmatic` in `crit_kcore/load.cuh`), load what does not depend on the
+  previous kernel (the first weight tile) before `gdc_wait()`, call `gdc_launch_dependents()` once the kernel's own
+  inputs are read, and launch with `launch_pdl=True` (Triton) or the programmatic attribute (CUDA). It changes no
+  value; keep a module switch (decode-gemv's `triton_any.PDL`) for the A/B.
+- **Same bits, or relaxed only.** A hook that keeps the separate calls' bits is free in every exactness setting and
+  is offered through the plugins' fused-call contract ([Fused calls](../docs/PLUGINS.md#fused-calls)). A fusion
+  that changes arithmetic (a norm summed in the GEMV's order, an activation quantized another way) is a numerics
+  change: it sits behind a plugin option only `relaxed` allows, and Eval measures it.
+- **Test the fused form against the separate kernels**, bit for bit, at every row count and split plan, with and
+  without programmatic launch, and once inside a captured graph (decode-gemv's tests).
+
+Count a decode round's launches before choosing what to fuse (an nsys trace with `--cuda-graph-trace=node`): the
+kernels that run once per projection or layer for a few microseconds are the candidates, the heavy loops are not.
+
 ## kernel.json
 
 ```json
@@ -91,6 +123,10 @@ technique's algorithm does stays in that technique. A change to the core rebuild
   instructions. `crit kernels build ID --arch 80 --arch 86 --arch 89 --arch 90a --arch 100a --arch 120a` checks the
   build for each, and CI's kernels workflow builds every one listed. A build is not a run: the README says which
   GPUs the kernel was run and measured on.
+- `loads_before_wait` (optional): `{function: what it reads}` for a kernel that reads global memory before its
+  programmatic launch's wait (`griddep_wait`), to overlap the kernel before it: only data no kernel of a run writes,
+  such as weights. The pdl gate fails any other read before a wait, and reports a named function whose build reads
+  nothing before it (the compiler moved the wait up).
 - A **structure** is one way of computing an operation (a CUDA-core GEMV, a tensor-core tile, a split-K reader). Its
   `knobs` are the constants that only change speed (warps, rows a warp owns, tiles, stages, splits, loads in flight,
   Triton's `BLOCK_*`, `num_warps`, `num_stages`). Mark a knob `"order": true` when it changes the summation order: a
@@ -233,7 +269,7 @@ every exactness level (the lowest, `repeatable`, is what the repeat gate checks)
 
 ## Gates
 
-`crit kernels gates ID --model CHECKPOINT` (or `--shapes FILE`) runs five gates beyond the reference check on the
+`crit kernels gates ID --model CHECKPOINT` (or `--shapes FILE`) runs six gates beyond the reference check on the
 kernel's default build (or `--tuning FILE`), each proven by a planted control that must fail it
 (`crit kernels gates --controls`, `crit_kernels/gates.py`):
 
@@ -244,6 +280,7 @@ kernel's default build (or `--tuning FILE`), each proven by a planted control th
 | edges | the rows it serves pass the reference at 1, 2, 3 and at every power of two less one, itself and plus one | a tile loop that drops a partial last tile |
 | sums | integer operands whose partial sums pass FP16's range give the exact sum rounded to the output | a dot product summed in FP16 |
 | limits | every function built for every architecture in `capabilities` fits that architecture's registers a thread and static shared memory a block (`cuobjdump --dump-resource-usage`, no GPU; spills reported) | a record past each limit |
+| pdl | every function of that build that waits on the kernel before it (`griddep_wait`, ACQBULK in SASS) writes no global memory before its wait, and loads none before it unless `loads_before_wait` names it (`cuobjdump -sass`, no GPU; a named function that loads nothing before its wait reported) | a store before the wait; an undeclared load before it; a declared name no function has |
 
 A kernel's change runs its gates before it lands, beside its tests and an arch build. Code that orders memory across
 threads also gets these looked at, since no gate catches them reliably: a wait on a flag another block or cluster

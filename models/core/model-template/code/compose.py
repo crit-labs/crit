@@ -34,9 +34,10 @@ DEFAULTS = {
     "prefill_chunk": 512, "span_seconds": float(CORE), "passes": "auto", "pass_mib": 1024,
     "activations_mib": CORE, "release_below_mib": 640,   # release_below_mib: no longer read (Core's Steps.threshold)
     "prompt_cache": 1, "prompt_cache_host_share": 0.1, "prompt_cache_disk": "", "prompt_cache_disk_gib": 0.0,
-    "rounds": True, "prompt_buckets": "", "mtp": False, "width": 3, "widths": "",
-    "width_policy": "fixed", "mtp_encode": "auto", "mtp_kv": "auto", "draft_head": "shared", "draft_head_slices": 8,
-    "kernel_tuning": "", "draft_folder": "",
+    "rounds": True, "branches": True, "prompt_buckets": "", "mtp": False, "width": 3, "widths": "",
+    "width_policy": "fixed", "ragged_verify": False, "mtp_encode": "auto", "mtp_kv": "auto", "draft_head": "shared",
+    "draft_head_slices": 8,
+    "draft_vocab": 0, "head_vocab": 0, "vocab_counts": "", "kernel_tuning": "", "draft_folder": "",
 }
 
 

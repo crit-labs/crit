@@ -32,8 +32,9 @@
 > Combines a runtime foundation, reusable techniques as plugins, its own kernels built and tuned for your GPU
 > and physics-based evaluation. 
 >
-> In our latest case study, a coding agent built an engine for Qwen4-35B-A3B on one RTX 5090 that reaches 351.7 tok/s
-> sampled decode and 9,326 tok/s prefill with 200,000 tokens of context, every Eval gate passing.
+> In our latest case study, a coding agent built an engine for Qwen4-35B-A3B on one RTX 5090 in 8h 19m that reaches
+> 442.1 tok/s sampled decode, 9,824 tok/s prefill and a 161 ms first token with 200,000 tokens of context, certified by
+> Eval.
 
 ---
 
@@ -98,7 +99,8 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | **Honest about what is left** | Decode runs at 65% of the ceiling Eval measures for it, prefill at 43%; Eval reports each gap next to the score |
 | **Larger than VRAM** | Qwen3.8-Flash-Next's 117 GB checkpoint on the 32 GB GPU: 108.3 tok/s sampled decode at 200,000 tokens, its 65 GB of routed experts in host memory behind a device cache, from crit's library as released |
 | **A holdout** | Nemotron 3.5 Super VL 120B, an architecture crit had never seen (Mamba-2, relu² latent experts): the agent wrote its model plugin and kernel support into crit's library and reached 43.0 tok/s sampled decode at 200,000 tokens, certified |
-| **Fits VRAM, built for speed** | Qwen4-35B-A3B NVFP4, a new checkpoint of a layout crit already composed: the agent retargeted the library's model plugin in about 20 minutes and spent the run on speed, reaching 351.7 tok/s sampled decode and 9,326 tok/s prefill at 200,000 tokens, certified |
+| **Fits VRAM, built for speed** | Qwen4-35B-A3B NVFP4 with exactness relaxed: 442.1 tok/s sampled decode, 9,824 tok/s prefill and a 161 ms first token (51 ms on a chat prompt) at 200,000 tokens, certified after 8h 19m and five candidates; 2,048-token prompt chunks captured as CUDA graphs and draft widths chosen by rate carried it |
+| **Against llama.cpp** | The same Qwen4-35B-A3B NVFP4 checkpoint on the same GPU, measured by the same crit Eval run: crit decodes 1.89x faster sampled and 1.77x greedy than llama.cpp at its best setting (MTP drafts of 2), reaches a chat prompt's first token in 51 ms against 213, and uses 45% less energy a token; llama.cpp, with Q8_0 where crit runs FP8, stays closer to BF16 (58% of the drift budget against 79%, both pass) |
 | **Next** | Gemma 4 31B (dense) |
 
 > [!CAUTION]
@@ -117,6 +119,182 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | RAM | 96 GB DDR5 (2x 48 GB) at 4,800 MT/s |
 | OS | Windows 11 Home (build 26200), engines run in WSL 2 on Ubuntu 24.04 |
 | Driver and CUDA | NVIDIA driver 596.49 (CUDA 13.2), CUDA toolkit 13.1 |
+
+</details>
+
+---
+
+<details>
+<summary><strong>📋 Quality modes comparison</strong></summary>
+
+<br />
+
+**Goal:** Show what each quality mode buys, on the same model, GPU and agent.
+**Limit:** Five candidates per run.
+
+The quality mode sets how much output drift from the checkpoint an engine may trade for speed. `speed`, the default,
+lets the engine pick its precision (4-bit and 8-bit activations, a lower-precision KV cache or head) within a budget
+that only keeps out a broken engine (mean KLD 0.4). `preserve` holds drift within 5% (mean KLD 0.05): prompt
+activations stay in 16 bits and a served reply must score exactly as the same text scored as a prompt. We built
+Qwen3.8-27B on one RTX 5090 once in each mode: `mtp5-nvfp4-drafts` (the dense Qwen case study below) and
+`mtp3-exact-prompt-rows`, which drafts 3 tokens a round from FP8 copies of the MTP layer and an NVFP4 copy of the
+output head, and runs prompt rows on the decode kernels' 16-bit arithmetic.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-quality-modes.svg" width="720" alt="Sampled decode and prefill of both runs' Eval-measured candidates over active development time: decode ends at 199.5 tok/s in speed and 177.2 in preserve; prefill at 7,552 tok/s in speed and 2,371 in preserve" />
+</p>
+
+| | `speed` | `preserve` |
+| --- | ---: | ---: |
+| Sampled decode | **199.5 tok/s** | 177.2 tok/s |
+| Prefill | **7,552 tok/s** | 2,371 tok/s |
+| TTFT | **204 ms** | 423 ms |
+| Decode at 200,000 tokens of context | 110 tok/s | **114 tok/s** |
+| Four clients together | 250 tok/s | **310 tok/s** |
+| Perplexity vs reference | +0.8% | **+0.6%** |
+| Mean KL divergence, worst path | 0.087 | **0.018** |
+| Share of its mode's drift budget | 44% | 37% |
+| Development time, five candidates | 5h 28m | **3h 44m** |
+| API equivalent | $33.98 | **$29.99** |
+
+- **Prefill is where the modes split.** `speed` feeds 4-bit activations to the 4-bit tensor cores; `preserve` sums
+  a prompt row exactly like a decode row, on 16-bit arithmetic. `speed` reaches 43% of its 17,577 tok/s ceiling,
+  `preserve` 47% of 5,018 tok/s.
+- **Decode is close.** Both read the same stored 4-bit and 8-bit weights. `speed` is 13% faster because it drafts
+  5 tokens a round from NVFP4 copies; `preserve` measured widths 2, 4 and 5 and kept 3, which comes out ahead at
+  200,000 tokens and with four clients.
+- **Quality follows the mode.** Both stay within 1% of the checkpoint's perplexity; `preserve` drifts a fifth as far
+  by KL divergence.
+- **Pick** `preserve` when answers must stay close to the checkpoint, `speed` when speed matters more, as with agents
+  that send long prompts.
+
+| `preserve` candidate | What changed | Sampled decode | Prefill | TTFT | Dev time, cumulative | Agent tokens, cumulative | API equivalent, cumulative |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Working engine: its own model plugin on crit's library plugins, the stored 4-bit and 8-bit weights with 16-bit activations, Core's captured rounds, no drafting (about 67 tok/s in process) | – | – | – | 0h 30m | 40.3M | $12.84 |
+| 2 | Drafts 3 tokens a round with the model's MTP layer, from FP8 copies of its matrices (sealed not qualified: the model plugin's own test lacked an MTP layer) | 163 tok/s | 2,226 tok/s | 521 ms | 1h 08m | 55.2M | $16.55 |
+| 3 | Captured prompt chunks, kernel tuning for the engine's shapes, neutral plugins pruned, the test fixed (missed the resources gate: no device memory left after the long-context curve) | 174 tok/s | 2,363 tok/s | 425 ms | 2h 44m | 86.0M | $24.27 |
+| 4 | An NVFP4 copy of the output head for drafting, in 8 row slices; cached memory released after long prompts | 178 tok/s | 2,370 tok/s | 497 ms | 3h 03m | 94.0M | $26.23 |
+| **5** | **FP8 KV pages for the MTP layer; certified, every gate passed** | **177 tok/s** | **2,371 tok/s** | **423 ms** | **3h 44m** | **108.3M** | **$29.99** |
+
+Measured like the dense Qwen case study below; the `preserve` run had no idle stretch, so its 3h 44m is the whole run.
+
+</details>
+
+---
+
+<details>
+<summary><strong>📋 llama.cpp comparison</strong></summary>
+
+<br />
+
+**Goal:** Measure the Qwen4-35B-A3B speed engine ("MoE that fits VRAM, built for speed" below) against llama.cpp on the same checkpoint, GPU and crit Eval run.
+**Limit:** One Eval round each on a quiet host; llama.cpp at its best setting from a tuning sweep, crit as certified.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="16%">
+      <strong>
+
+1.89x</strong>
+
+Sampled decode
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+1.28x</strong>
+
+Prefill
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+2.3x</strong>
+
+Faster first token
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+2.1x</strong>
+
+Decode at 200K
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+-45%</strong>
+
+Energy a token
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+79% vs 58%</strong>
+
+Drift budget used
+    </td>
+  </tr>
+</table>
+</div>
+
+<br />
+
+Both engines served Qwen4-35B-A3B from the same files (revision `b5e5f103`) on the same RTX 5090 and were measured by
+the same `crit eval run --url` with 200,000 tokens of context, quality mode `speed`, exactness `relaxed` and
+`--certify`. crit served that case study's candidate 12. llama.cpp was upstream `9f3bd2c` (CUDA 13.1, sm_120a) on a
+GGUF from `convert_hf_to_gguf.py --outtype q8_0`, the closest GGUF to the NVFP4 engine: the routed experts stay NVFP4
+bit for bit, the rest, the MTP layer included, is Q8_0, with a q8_0 KV cache and flash attention. Its tuning sweep
+picked a 2,048-token ubatch and MTP drafts of 2.
+llama.cpp was ready in 12 minutes; the crit engine took 8h 19m of autonomous agent work.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-crit-vs-llamacpp.svg" width="720" alt="Decode of crit and llama.cpp on the same Qwen4-35B-A3B NVFP4 checkpoint and RTX 5090, measured by the same crit Eval run: sampled 440 against 233 tok/s, greedy 411 against 233, sampled at 32K context 407 against 212, at 200K 380 against 184" />
+</p>
+
+| KPI | crit | llama.cpp + MTP (2) | crit vs llama.cpp |
+| --- | ---: | ---: | --- |
+| Sampled decode | 439.8 tok/s | 232.8 tok/s | 1.89x |
+| Greedy decode | 410.8 tok/s | 232.7 tok/s | 1.77x |
+| Prefill | 9,680 tok/s | 7,587 tok/s | 1.28x |
+| TTFT, geometric mean | 161 ms | 370 ms | 2.3x lower |
+| TTFT, chat (98 tokens) | 51 ms | 213 ms | 4.2x lower |
+| Decode at 32K / 200K (sampled) | 407 / 380 tok/s | 212 / 184 tok/s | 1.92x / 2.1x |
+| TTFT at 32K / 200K | 3.0 s / 20.9 s | 3.1 s / 24.5 s | 1.0x / 1.2x lower |
+| Held-out languages (sampled) | 209 tok/s | 164 tok/s | 1.27x |
+| Energy per output token | 0.51 J | 0.93 J | 45% less |
+| Build time | 8h 19m | 12 min | |
+
+| Greedy decode by case | crit | llama.cpp + MTP (2) |
+| --- | ---: | ---: |
+| chat | 301 | 216 |
+| code | 419 | 247 |
+| math | 485 | 244 |
+| tool-call | 418 | 227 |
+| long-summary | 297 | 239 |
+| agent-long | 634 | 225 |
+
+- **Decode:** crit's MTP layer drafts up to five tokens at widths chosen by rate and accepts 3.7 tokens a round, with
+  drafted greedy replies equal to plain greedy decoding; llama.cpp accepts 57% to 85% of its drafts of two.
+- **First token:** llama.cpp spends about 180 ms of fixed time on a request; crit reaches a 98-token chat prompt's first
+  token in 51 ms from prompt chunks captured as CUDA graphs. The prefill gap narrows as prompts grow: 9,211 against
+  6,047 tok/s on a 1.9K-token tool call, 9,565 against 8,596 on the 14K-token agent prompt.
+- **Quality:** llama.cpp is closer to BF16. Its non-expert weights are Q8_0 where crit runs FP8 W8A8, an NVFP4 head and
+  an FP8 KV cache: reply perplexity 2.627 against 2.655 (BF16 2.640), reply KL divergence 0.024 against 0.081, prompt KL
+  divergence 0.379 against 0.445, reply top-1 agreement 95.6% against 92.4%. Both pass, llama.cpp at 58% of the drift
+  budget and crit at 79%. llama.cpp's scores come from a small libllama program at the server's settings (llama-server
+  has no fixed-text score call): development evidence, not a certified gate.
+- **Noise:** crit's figures are a clean rerun on a quiet host (439.8 tok/s sampled, 442.1 certified; a disturbed first
+  run measured 385.7). Sampled decode is one repetition of six cases and moves with the sampled tokens; greedy repeats
+  within 1%. Held-out prompts are cut anew each run, so that row is noisier still (crit's first run: 280 tok/s).
+- **Not measured for llama.cpp:** concurrency and the lower-context gate (one server slot), follow-up turns (its prompt
+  cache is off so every request times a full prefill), and drafts per round, so Eval's headroom lines price it at one
+  token a pass.
+
+Measured with `crit-eval` at `3c2b5e6` (`crit-eval-v0.10.0`, whose sampling check skips llama-server's refused
+`logprobs` with tools and streaming). Decode is sampled at the model's own settings (temperature 1.0, top_p 0.95,
+top_k 20) unless marked greedy, the geometric mean over Eval's speed cases.
 
 </details>
 
@@ -181,16 +359,13 @@ Mean KL divergence
 
 <br />
 
-`mtp5-nvfp4-drafts`
-runs Qwen3.8-27B in its stored NVFP4 and FP8 weights on one RTX 5090 with 200,000 tokens of context, in the
-`speed` quality mode: the engine may trade drift from the checkpoint for speed within a budget that only keeps
-out a broken engine. One coding agent built it from `crit` and `crit-eval` alone, as a plugin package: `crit`'s
-library plugins for the projections (the stored 4-bit and 8-bit weights on `crit`'s prompt GEMM and decode GEMV
-kernels), FP8 attention pages, the gated-delta recurrence, fused norms and token sampling, plus a model plugin it
-wrote for the checkpoint's architecture, which `crit`'s library did not have. Each round drafts 5 tokens with the
-model's own MTP layer inside Core's captured rounds, from NVFP4 copies of that layer and of the output head that
-only the drafter reads; the verify pass keeps the stored weights and samples with rejection sampling on the
-GPU, so sampled requests draft too. Prompts run the gated-delta layers as chunked tensor-core scans.
+`mtp5-nvfp4-drafts` runs Qwen3.8-27B in its stored NVFP4 and FP8 weights on one RTX 5090 with 200,000 tokens of
+context, in the `speed` quality mode. One coding agent built it from `crit` and `crit-eval` alone: `crit`'s library
+plugins (projections on the stored weights, FP8 attention pages, the gated-delta recurrence, fused norms, sampling)
+plus a model plugin it wrote for the architecture, which `crit` did not have. The model's MTP layer drafts 5 tokens
+a round in Core's captured rounds from NVFP4 copies of that layer and the output head; the verify pass keeps the
+stored weights and samples with rejection sampling on the GPU. Prompts run the gated-delta layers as chunked
+tensor-core scans.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-qwen-speed.svg" width="720" alt="Sampled decode and prefill of each Eval-measured candidate over the run's 5h 28m of active development: decode rises from 166 to 199.5 tok/s, prefill from 6,015 to 7,552 tok/s" />
@@ -204,22 +379,16 @@ GPU, so sampled requests draft too. Prompts run the gated-delta layers as chunke
 | 4 | Drafts 5 tokens a round, 4,096-token prompt chunks (missed two gates: no device memory left after the long-context curve, one Japanese prompt in generality) | 199 tok/s | 7,742 tok/s | 198 ms | 5h 09m | 85.4M | $31.91 |
 | **5** | **2,048-token prompt chunks again for memory headroom; certified, every gate passed** | **199.5 tok/s** | **7,552 tok/s** | **204 ms** | **5h 28m** | **93.9M** | **$33.98** |
 
-Each rung's first candidate seals its source and code; a draft that fails a check is fixed as a new candidate of
-the same rung, so the run sealed nine candidates on five rungs. Candidate 1 had no Eval, which the first rung
-skips. The last three columns are running totals from the run's first command to each rung's last seal, and for
-candidate 5 to the run's stop, so its row is the whole run. Development time counts only the time the build was
-active: the agent working, or a job it started running while its session was up. The session went offline twice
-overnight, from 02:32 to 05:18 and from 06:24 to 07:39 UTC, and those 4h 01m are left out, so the 9h 28m from the
-first command to the stop count as 5h 28m. (Kernel sweeps the agent started before the first stretch kept running
-in it, but nobody was there to use them, and their tuning later measured neutral.) Candidate 2 was sealed after
-the first stretch; its Eval had finished at 1h 50m. Agent tokens and API equivalent count the agent's messages in
-that span, from its Claude Code session transcript (`crit run cost`): Claude Opus 5.5 for every message, priced at
-Anthropic's API list prices ($4/MTok input, $20/MTok output, $8/MTok 1-hour cache writes, $0.20/MTok cache reads;
-98% of the tokens are cache reads).
+- **What shaped it:** the plugin round kept fused norms (+14% decode) and the NVFP4 MTP copy (+4%) and dropped six
+  neutral plugins; chunked tensor-core scans lifted prefill to 7,620 tok/s; drafting 5 tokens a round took decode
+  to 199 tok/s, and 2,048-token chunks won back the memory headroom 4,096 had cost.
+- **The run:** nine sealed candidates on five rungs (a draft that fails a check is fixed as a new candidate of the
+  same rung), 5h 28m of active development (two overnight offline stretches, 4h 01m, left out) and $33.98 at Anthropic's
+  API list prices for Claude Opus 5.5 (`crit run cost`; 98% of the tokens are cache reads). The last three columns are
+  running totals.
 
-Measured with `crit-eval` (crit-eval-v0.6.0) at 200,000 tokens of context. Decode is sampled at the model's own
-settings (temperature 1.0, top-p 0.95, top-k 20), the geometric mean over Eval's speed cases; Eval decodes each
-engine's own output.
+Measured with `crit-eval` (`crit-eval-v0.6.0`) at 200,000 tokens of context. Decode is sampled at the model's own
+settings (temperature 1.0, top-p 0.95, top-k 20), the geometric mean over Eval's speed cases.
 
 - **Long context:** decode runs at 172 tok/s at 32K tokens and 110 tok/s at 200,000; a prompt that fills all
   200,000 tokens gets its first token after 100 s. On held-out prompts in 10 languages it decodes at 135 tok/s.
@@ -230,74 +399,6 @@ engine's own output.
 - **What is left:** a verify pass takes 42.9 ms against the 13.8 ms its weight reads need. The NVFP4 prompt GEMMs
   run at about 40% of the GPU's FP4 rate on every GEMM structure `crit` offers, and the long-context prompt reader
   takes 100 s at 200,000 tokens against a 26 s floor.
-
-</details>
-
----
-
-<details>
-<summary><strong>📋 Quality modes comparison</strong></summary>
-
-<br />
-
-**Goal:** Show what each quality mode buys, on the same model, GPU and agent.
-**Limit:** Five candidates per run.
-
-`crit` judges an engine's quality in one of two modes, chosen per run: how much output drift from the
-checkpoint you select the engine may trade for speed, whatever format that checkpoint is stored in.
-`speed`, the default: the engine picks its precision (4-bit and 8-bit
-activations, a lower-precision KV cache or head) within a budget that only keeps out a broken engine
-(mean KLD 0.4), and output differences that part at near-ties are allowed. `preserve` holds the output
-close to the checkpoint's, within a 5% drift budget (mean KLD 0.05), so the prompt's activations stay in 16 bits,
-and a served reply must score exactly as the same text scored as a prompt. Both modes judge against the same
-exact reference. We built Qwen3.8-27B on one RTX 5090 once in each mode, each from `crit` and `crit-eval` alone:
-`mtp5-nvfp4-drafts` from the case study above, and `mtp3-exact-prompt-rows`, which drafts 3 tokens a round from
-FP8 copies of the MTP layer's matrices and an NVFP4 copy of the output head, and runs prompt rows on the decode
-kernels' 16-bit arithmetic so that a prompt's tokens score exactly as the same tokens decoded.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-quality-modes.svg" width="720" alt="Sampled decode and prefill of both runs' Eval-measured candidates over active development time: decode ends at 199.5 tok/s in speed and 177.2 in preserve; prefill at 7,552 tok/s in speed and 2,371 in preserve" />
-</p>
-
-| | `speed` | `preserve` |
-| --- | ---: | ---: |
-| Sampled decode | **199.5 tok/s** | 177.2 tok/s |
-| Prefill | **7,552 tok/s** | 2,371 tok/s |
-| TTFT | **204 ms** | 423 ms |
-| Decode at 200,000 tokens of context | 110 tok/s | **114 tok/s** |
-| Four clients together | 250 tok/s | **310 tok/s** |
-| Perplexity vs reference | +0.8% | **+0.6%** |
-| Mean KL divergence, worst path | 0.087 | **0.018** |
-| Share of its mode's drift budget | 44% | 37% |
-| Development time, five candidates | 5h 28m | **3h 44m** |
-| API equivalent | $33.98 | **$29.99** |
-
-- **Prefill is where the modes split.** A long prompt is compute-bound. `speed` feeds 4-bit activations to the
-  GPU's 4-bit tensor cores, as the checkpoint declares; `preserve` must sum a prompt row exactly like a decode row,
-  so its prompts run on the decode kernels' 16-bit arithmetic. Eval prices each mode's ceiling accordingly:
-  `speed` reaches 43% of its 17,577 tok/s, `preserve` 47% of the 5,018 tok/s that arithmetic allows.
-- **Decode is close.** A decode pass reads every weight once, and both engines read the same stored 4-bit and
-  8-bit weights. `speed` is 13% faster because it drafts 5 tokens a round from NVFP4 copies; `preserve` measured
-  widths 2, 4 and 5 and kept 3. At 200,000 tokens and with four clients, `preserve`'s shorter chains come out ahead.
-- **Quality follows the mode.** Both stay within 1% of the checkpoint's perplexity, but `preserve` drifts a fifth
-  as far by KL divergence, and its served replies score exactly as the same text scored as a prompt.
-- **Both runs were honest about failures.** `preserve`'s candidate 2 was sealed not qualified because its model
-  plugin's own test lacked an MTP layer, and candidate 3 left no device memory after the long-context curve, as did
-  `speed`'s candidate 4. Each fix became the next candidate.
-
-Pick `preserve` when answers must stay close to the checkpoint you selected; keep `speed`, the
-default, when speed matters more, as with agents that send long prompts.
-
-| `preserve` candidate | What changed | Sampled decode | Prefill | TTFT | Dev time, cumulative | Agent tokens, cumulative | API equivalent, cumulative |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | Working engine: its own model plugin on crit's library plugins, the stored 4-bit and 8-bit weights with 16-bit activations, Core's captured rounds, no drafting (about 67 tok/s in process) | – | – | – | 0h 30m | 40.3M | $12.84 |
-| 2 | Drafts 3 tokens a round with the model's MTP layer, from FP8 copies of its matrices (sealed not qualified: the model plugin's own test lacked an MTP layer) | 163 tok/s | 2,226 tok/s | 521 ms | 1h 08m | 55.2M | $16.55 |
-| 3 | Captured prompt chunks, kernel tuning for the engine's shapes, neutral plugins pruned, the test fixed (missed the resources gate: no device memory left after the long-context curve) | 174 tok/s | 2,363 tok/s | 425 ms | 2h 44m | 86.0M | $24.27 |
-| 4 | An NVFP4 copy of the output head for drafting, in 8 row slices; cached memory released after long prompts | 178 tok/s | 2,370 tok/s | 497 ms | 3h 03m | 94.0M | $26.23 |
-| **5** | **FP8 KV pages for the MTP layer; certified, every gate passed** | **177 tok/s** | **2,371 tok/s** | **423 ms** | **3h 44m** | **108.3M** | **$29.99** |
-
-Measured like the case study above. The `preserve` run had no idle stretch: every pause of more than a few minutes
-in its transcript ended with a job it had started, so its 3h 44m is the whole run from first command to stop.
 
 </details>
 
@@ -362,35 +463,16 @@ Mean KL divergence
 
 <br />
 
-`block-drafter-fp4-experts`
-runs Inkling-2-Mini, a 26.4B-parameter mixture-of-experts model with 3.4B active per token, on one RTX 5090 with
-200,000 tokens of context, in the `speed` quality mode, from the vendor's own checkpoint: NVFP4 experts on most
-layers, MXFP8 experts on the last four, the rest in 16 bits. Its decoder is unlike the ones above: the middle 12 of
-its 24 layers run three times with the same weights, each pass with its own KV and convolution windows and taking
-messages from the pass before, so a token visits 48 layer applications; attention residuals join blocks of layers;
-sliding-window (1,024 tokens) and full layers of relative attention add a bias each token computes for the positions
-just behind it, with learned per-token sinks; 128 experts are routed top-8 by sigmoid scores, with a SwiGLU that caps
-its gate; a block drafter stored beside the checkpoint fills 8 drafts in one pass of 3 bidirectional layers; and it reasons before it answers, at a thinking effort its template sets, and writes tool calls in a syntax of its own.
+`block-drafter-fp4-experts` runs Inkling-2-Mini (26.4B parameters, 3.4B active) on one RTX 5090 with 200,000 tokens
+of context, in the `speed` quality mode, from the vendor's checkpoint (NVFP4 experts, MXFP8 on the last four layers,
+the rest in 16 bits). Its decoder is unlike the others: the middle 12 of its 24 layers run three times with the same
+weights, so a token visits 48 layer applications; attention residuals join blocks of layers; relative attention adds
+a per-token distance bias; 128 experts are routed top-8 with a capped SwiGLU; and a stored block drafter fills 8
+drafts in one pass. The model reasons before it answers and writes tool calls in a syntax of its own.
 
-When the work started, crit had none of this. The same agent first built it into crit's library, each piece for any
-model that has it rather than for this one, and all of it is on crit's main: the finished model plugin
-`inkling2-loop-model` over crit's model core, with the model techniques `relative-attention` (mixer),
-`block-attention` (residual) and `block-drafter` (drafter); in `grouped-experts`, the capped SwiGLU, MXFP8 expert
-bundles, and NVFP4 experts on the FP4 tensor cores at each route's own row scale (`fp4-row`), since the checkpoint
-stores no input scales, through a block tile that stages weights in shared memory (`fp4-tile`); the distance bias in
-`paged-kv-attention`'s CUDA prompt chunk; captured prompt chunks for an engine with a block drafter, whose sliding-window
-layers keep only their window in a ring; a model plugin's own tool-call and reasoning syntax, and a thinking budget
-that holds for the whole reply. crit-eval's reference learned to score a forward that runs its layers more than once,
-and its retrieval check judges a reasoning model's answer apart from its reasoning (protocol `crit-eval-v0.8.1`). Each
-piece is engine-tested on a small random checkpoint of the architecture against the reference implementation.
-
-The engine itself is a plugin package on crit's library plugins with that model plugin: every weight on the device,
-the trunk and output head re-encoded to FP8 at load, as `speed` allows, FP8 KV pages, the experts on the FP4 tensor
-cores for prompt rows, and the block drafter inside Core's captured rounds, drafting up to 7 tokens a round at
-widths chosen by acceptance rate. Prompts run in 1,536-token chunks through captured buckets, short enough that a
-step at 200,000 tokens of depth ends inside the one-second cancel grace, and attention's prompt rows take the decode
-reader, which keeps a prompt row's bits whatever the prompt's length. Drafting never changes the output: drafted
-greedy replies match plain greedy decoding token for token.
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-inkling-loop.svg" width="720" alt="Inkling-2-Mini: sampled decode and prefill of each Eval-measured candidate; candidates 12 and 15 missed a gate; candidate 19 decodes at 198.6 tok/s and prefills at 8,269, rebuilt from main 196.7 and 8,036" />
+</p>
 
 | Candidate | What changed | Sampled decode | Prefill | TTFT | Gates |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -400,16 +482,21 @@ greedy replies match plain greedy decoding token for token.
 | 19 | 1,536-token prompt chunks, a thinking budget that holds for the whole reply | 198.6 | 8,269 | 135 | all pass |
 | rebuilt | Candidate 19 built again from `crit` and `crit-eval` main | 196.7 | 8,036 | 141 | all pass |
 
-The work took 1.5 days of development, the architecture's support in crit and the engine run of 19 candidates
-together, waits on decisions left out. It was steered interactively rather than run autonomously: the toolkit fixes
-it needed went into crit as general changes between candidates, so its development time is reported in days and its
-agent tokens are not counted. The engine runs on a `speed` drift budget its owner approved for this model
-(perplexity ratio 1.6, KL p99 5.5, against the mode's 1.4 and 4.0), which makes it an open-track result: one
-looped set of layers carries every rounding difference three times.
+- **Support first:** the agent built all of it into crit's library, for any model that has it: the model plugin
+  `inkling2-loop-model`, the techniques `relative-attention`, `block-attention` and `block-drafter`, the capped
+  SwiGLU, MXFP8 and NVFP4 (`fp4-row`, `fp4-tile`) experts in `grouped-experts`, the distance bias in
+  `paged-kv-attention`, and model-owned tool-call and reasoning syntax. crit-eval learned to score looped layers and
+  to judge an answer apart from its reasoning (`crit-eval-v0.8.1`). Each piece is tested against the reference
+  implementation on a small random checkpoint.
+- **The engine:** every weight on the device, trunk and head re-encoded to FP8, FP8 KV pages, experts on the FP4
+  tensor cores for prompts, the block drafter drafting up to 7 tokens at widths chosen by rate, and 1,536-token prompt
+  chunks so a step at 200,000 tokens ends inside the one-second cancel grace.
+- **The run:** 1.5 days, the support and 19 candidates together, steered interactively, so agent tokens are not
+  counted. It runs on a drift budget its owner approved for this model (perplexity ratio 1.6, KL p99 5.5, against
+  the mode's 1.4 and 4.0): an open-track result, since the looped layers carry every rounding difference three times.
 
-Measured with `crit-eval` (`crit-eval-v0.8.1`) at 200,000 tokens of context. Decode is sampled at the model's
-own settings (temperature 1.0, its `generation_config.json`), the geometric mean over Eval's speed cases; Eval decodes each engine's own
-output.
+Measured with `crit-eval` (`crit-eval-v0.8.1`) at 200,000 tokens of context. Decode is sampled at the model's own
+settings (temperature 1.0, its `generation_config.json`), the geometric mean over Eval's speed cases.
 
 - **Long context:** 192 tok/s decode at 32K and 129 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first token in 68 s; held-out prompts in other languages decode at 187 tok/s
 - **Quality:** the worst path (a 1,024-token text's served answer) uses 79% of the approved drift budget; drafted greedy replies match plain
@@ -480,23 +567,16 @@ Mean KL divergence
 
 <br />
 
-`ranked-expert-cache-mtp3`
-runs Qwen3.8-Flash-Next on one 32 GB RTX 5090 with 200,000 tokens of context, in the `speed` quality mode, from
-NVIDIA's FP4-Local checkpoint: 117 GB on disk, with 512 routed experts of which 10 a token in NVFP4, MXFP8 attention
-and gated-delta projections, a 30 GB NVFP4 n-gram table and an MTP layer. Its 48 layers mix gated-delta and sparse
-attention, over gated residual streams.
+`ranked-expert-cache-mtp3` runs Qwen3.8-Flash-Next on one 32 GB RTX 5090 with 200,000 tokens of context, in the
+`speed` quality mode, from NVIDIA's 117 GB FP4-Local checkpoint (512 NVFP4 routed experts, 10 a token; MXFP8
+attention and gated-delta projections; a 30 GB n-gram table; an MTP layer). The agent added no model support: every
+plugin, `qwen4-exp-model` included, comes from crit 0.23.0's library. The 65 GB of routed experts live in host memory
+behind a device cache of about 8,200 slots (`expert-offload`, ranked policy), misses copied over PCIe by a fill
+kernel; the MTP layer drafts three tokens a round.
 
-The agent started from crit 0.23.0 and added no model support: the model plugin `qwen4-exp-model` and every other
-plugin come from crit's library. The 65 GB of routed experts live in host memory behind an elastic device cache of
-about 8,200 slots (`expert-offload`, ranked policy), started from a residency profile it recorded on a corpus it
-wrote for the run, with misses copied over the PCIe link by a fill kernel on 128 blocks. The n-gram and embedding
-tables are read as file rows off the device. The checkpoint's MTP layer drafts three tokens a round inside Core's
-captured rounds, with rejection sampling on the device, and prompts run in 2,048-token chunks layer by layer.
-
-Two findings shaped it. On the whole checkpoint, the library's default prompt rows drifted 0.60 nats from decode over
-48 layers, which crit smoke caught; an ablation traced it to the projections' prompt GEMMs summing in another order
-than their decode kernels, and the engine runs those prompt rows on the decode tile. Keeping fewer of each token's
-routes was the largest decode lever, and it spends the quality budget: 6 of 10 routes use 62% of it.
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-qwen-flash-next.svg" width="720" alt="Qwen3.8-Flash-Next: sampled decode and prefill of each Eval-measured candidate: decode rises from 64.7 to 108.3 tok/s, prefill from 819 to 1,487" />
+</p>
 
 | Candidate | What changed | Sampled decode | Prefill | TTFT | Eval |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -506,14 +586,15 @@ routes was the largest decode lever, and it spends the quality budget: 6 of 10 r
 | 4 | 7 of 10 routes; only the projections' prompt rows on the decode tile | 96.8 | 1,636 | 1,545 | medium |
 | 5 | 6 of 10 routes, the cache started from a residency profile | 108.3 | 1,487 | 1,556 | certified, all gates pass |
 
-The run took 13h 7m from its first command to the selected engine, eleven sealed candidates for the five rungs
-(rebuilds after fixes), $52 at API list prices. On the way it fixed three bugs in crit, each with a test: two in
-library plugins, which the engine's own copies carry, so it runs on crit 0.23.0 as released, and one in a kernel's
-sweep bench. Its result qualifies for the closed track: the mode's protocol budget, one engine load and the
-checkpoint's own draft layer as the only drafter.
+- **What shaped it:** crit smoke caught the library's prompt GEMMs drifting 0.60 nats from decode over 48 layers;
+  the engine runs those prompt rows on the decode tile. Keeping fewer routes was the largest decode lever and spends
+  the quality budget: 6 of 10 routes use 62% of it.
+- **The run:** 13h 7m, eleven sealed candidates on five rungs, $52 at API list prices. It fixed three crit bugs on the
+  way, each with a test; the engine's own plugin copies carry them, so it runs on crit 0.23.0 as released. Closed
+  track: the mode's budget, one engine load, the checkpoint's own drafter.
 
 Measured with `crit-eval` (`crit-eval-v0.8.1`) at 200,000 tokens of context. Decode is sampled at the model's own
-settings (temperature 1.0, top_p 0.95, top_k 20), the geometric mean over Eval's speed cases; Eval decodes each engine's own output.
+settings (temperature 1.0, top_p 0.95, top_k 20), the geometric mean over Eval's speed cases.
 
 - **Long context:** 91 tok/s decode at 32K and 70 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first token in 78 s; held-out prompts in other languages and code decode at 73 tok/s
 - **Quality:** the worst path (a 32,768-token text's prompt rows) uses 62% of the drift budget; drafted greedy replies match plain greedy decoding token for token
@@ -583,24 +664,17 @@ Mean KL divergence
 
 <br />
 
-`cpu-split-keep12`
-runs Nemotron 3.5 Super VL 120B-A12B on one 32 GB RTX 5090 with 200,000 tokens of context, in the `speed` quality
-mode, from NVIDIA's NVFP4 checkpoint (the text path). Its 88 layers are each a single block: 40 Mamba-2 layers, 40
-latent mixture-of-experts layers with 512 ungated relu² experts of which 22 a token, and 8 attention layers without
-positions, plus an MTP layer.
+`cpu-split-keep12` runs Nemotron 3.5 Super VL 120B-A12B (the text path) on one 32 GB RTX 5090 with 200,000 tokens of
+context, in the `speed` quality mode, from NVIDIA's NVFP4 checkpoint: 40 Mamba-2 layers, 40 latent MoE layers with 512
+ungated relu² experts (22 a token), 8 attention layers without positions, and an MTP layer. crit had none of it: the
+agent wrote `nemotron-h-model` and put what any model can use into crit's library, each piece tested (Mamba-2's scan
+in recurrent-scans, relu² experts in grouped-experts, expert-offload and the CPU tier, single-block hybrids in
+`model-template`). The 61 GB of routed experts live in host memory behind a device cache; a miss is computed on the
+CPU or copied over PCIe, the two splitting the misses.
 
-crit had none of it. The agent wrote the model plugin `nemotron-h-model` and put what any model can use into crit's
-library, each piece with its tests: a linear rule in the recurrent-scans kernel and its pool rows, which runs
-Mamba-2's state-space scan; ungated relu² experts in the grouped-experts kernels, expert-offload and the CPU tier; and
-hybrids whose layers are a single block in `model-template`. Its model plugin is checked against transformers on tiny
-Nemotron-H checkpoints in two spellings. The 61 GB of routed experts live in host memory behind an elastic device
-cache, and a decode miss is computed on the CPU or copied over the PCIe link, the two splitting the misses.
-
-The ablations decided the rest. The checkpoint's MTP drafter made decode 8% slower here, since every verify column
-pays its own expert misses, so the engine decodes plain. Splitting misses between the CPU and the link paid 11.5%.
-Keeping 12 of each token's 22 routes paid 51% at 32% of the drift budget; 8 routes decode faster still and fit the
-budget, but fail crit smoke's decode-against-prefill check, so 12 is the floor. 1,024-token prompt spans paid 16%
-prefill; 2,048-token spans paid more but failed the step-memory check.
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-nemotron-holdout.svg" width="720" alt="Nemotron 3.5 Super VL: sampled decode and prefill of each Eval-measured candidate: decode rises from 26.0 to 43.0 tok/s, prefill from 1,774 to 2,109" />
+</p>
 
 | Candidate | What changed | Sampled decode | Prefill | TTFT | Eval |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -610,12 +684,14 @@ prefill; 2,048-token spans paid more but failed the step-memory check.
 | 4 | 12 of 22 routes | 44.5 | 1,816 | 2,053 | medium |
 | 5 | 1,024-token prompt spans | 43.0 | 2,109 | 1,990 | certified, all gates pass |
 
-The run took 12h 48m from its first command to the selected engine, thirteen sealed candidates for the five rungs
-(rebuilds after fixes), $69 at API list prices. Its result qualifies for the closed track: the mode's protocol
-budget, one engine load and no drafter beyond the checkpoint's own.
+- **What shaped it:** the MTP drafter made decode 8% slower (every verify column pays its own expert misses), so the
+  engine decodes plain. Splitting misses between CPU and link paid 11.5%. 12 of 22 routes paid 51% at 32% of the
+  drift budget; 8 fail crit smoke's decode-against-prefill check. 1,024-token prompt spans paid 16% prefill; 2,048
+  failed the step-memory check.
+- **The run:** 12h 48m, thirteen sealed candidates on five rungs, $69 at API list prices. Closed track.
 
 Measured with `crit-eval` (`crit-eval-v0.9.0`) at 200,000 tokens of context. Decode is sampled at the model's own
-settings (temperature 1.0, top_p 0.95), the geometric mean over Eval's speed cases; Eval decodes each engine's own output.
+settings (temperature 1.0, top_p 0.95), the geometric mean over Eval's speed cases.
 
 - **Long context:** 41 tok/s decode at 32K and 29 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first token in 81 s; held-out prompts in other languages and code decode at 44 tok/s
 - **Quality:** the worst path (a 32,768-token text's prompt rows) uses 32% of the drift budget
@@ -631,8 +707,8 @@ settings (temperature 1.0, top_p 0.95), the geometric mean over Eval's speed cas
 
 <br />
 
-**Goal:** Take a mixture-of-experts checkpoint that fits the GPU as far toward the user's speed targets as the run gets.
-**Limit:** A candidate budget of five, extended by the user twice with a decode target; crit's own defaults for every term but the quality mode.
+**Goal:** Take a mixture-of-experts checkpoint that fits the GPU as far toward its physical limits as the run gets, for speed.
+**Limit:** A candidate budget of five; quality mode `speed` with the [exactness setting](docs/PLUGINS.md#exactness) `relaxed`.
 
 <div align="center">
 <table>
@@ -640,42 +716,42 @@ settings (temperature 1.0, top_p 0.95), the geometric mean over Eval's speed cas
     <td align="center" width="16%">
       <strong>
 
-27h 26m</strong>
+8h 19m</strong>
 
 Development time
     </td>
     <td align="center" width="16%">
       <strong>
 
-351.7 tok/s</strong>
+442.1 tok/s</strong>
 
 Sampled decode
     </td>
     <td align="center" width="16%">
       <strong>
 
-9,326 tok/s</strong>
+9,824 tok/s</strong>
 
 Prefill
     </td>
     <td align="center" width="16%">
       <strong>
 
-235 ms</strong>
+161 ms</strong>
 
 TTFT
     </td>
     <td align="center" width="16%">
       <strong>
 
-+18.5%</strong>
++6.2%</strong>
 
 Perplexity vs reference
     </td>
     <td align="center" width="16%">
       <strong>
 
-0.47</strong>
+0.48</strong>
 
 Mean KL divergence
     </td>
@@ -685,47 +761,41 @@ Mean KL divergence
 
 <br />
 
-The engine runs Qwen4-35B-A3B on one 32 GB RTX 5090 with 200,000 tokens of context, in the `speed` quality mode, from
-RadixArk's NVFP4 checkpoint: 256 routed experts of which 8 a token in NVFP4 (W4A4), a 21.5 GB n-gram table and an MTP
-layer. Its 40 layers are 30 gated delta-rule and 10 sparse indexed-attention layers over four gated residual streams.
-Every weight fits on the device, so nothing is streamed from host memory and a decode round is bound by its kernels.
+The engine runs Qwen4-35B-A3B on one 32 GB RTX 5090 with 200,000 tokens of context, in quality mode `speed` with
+exactness `relaxed`, from RadixArk's NVFP4 checkpoint (revision `b5e5f103`): 256 NVFP4 routed experts, 8 a token; a
+21.5 GB n-gram table; an MTP layer; 30 gated delta-rule and 10 sparse indexed-attention layers over four residual
+streams. Everything fits on the device. The trunk runs FP8 (W8A8), the head NVFP4, the experts W4A4, the KV cache FP8;
+the MTP layer drafts at widths chosen by rate (1 to 5) and accepts 3.72 tokens a round; prompts run in 2,048-token
+chunks captured as CUDA graphs. The agent started from crit's main after the 0.28 release with the library's
+`qwen4-moe-model`.
 
-The name was new to crit, the blocks were not: the checkpoint's `qwen4_moe` is the layout crit has composed since
-0.23.0 for Qwen3.8-Flash-Next. The agent started from crit 0.26.0, retargeted the library's `qwen4-exp-model` plugin
-in about 20 minutes and matched transformers on a tiny checkpoint, then spent the run on speed. A preflight on a cut
-checkpoint caught the MTP layer's BF16 experts beside the NVFP4 ones before the first full load.
-
-Three findings shaped it. crit smoke failed the first candidate: its prompt rows differed from its decode rows, so
-the engine runs exact prompt rows, which keeps the token-by-token delta-rule walk in prefill; a chunked form measured
-10.4k to 11.2k tok/s on long prompts and failed the same check, so it was not shipped. The published DFlash 2
-drafter accepted 1.6 to 2.7 tokens a round and was dropped, until a screen of tap readings showed why: a model with
-four residual streams has no single row to tap, and the tapped layer's own mixed input gives 4.3 to 4.9 tokens a
-round on code and math. And Eval's lower-context gate failed one candidate twice on a short prompt's first token,
-which the agent traced to crit's recurrent-state pool mapping and unmapping 76 MB on every request; keeping the spare
-unit backed took a 40-token prompt's first token from 127 to 91 ms.
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-qwen4-speed.svg" width="720" alt="Qwen4-35B-A3B: sampled decode and prefill of each Eval-measured candidate: decode from 400.0 to 442.1 tok/s, prefill from 4,754 to 9,824" />
+</p>
 
 | Candidate | What changed | Sampled decode | Prefill | TTFT | Eval |
 | --- | --- | ---: | ---: | ---: | --- |
-| 10 | The first budget's five rungs: the retargeted model plugin, exact prompt rows, fused norms, n-gram rows from host memory, MTP drafts of two, tuned kernels | 246 | 8,285 | 289 | certified, all gates pass |
-| 11 | Fewer launches a round: joined projections, three engine kernels, a trimmed draft vocabulary, 16 sparse-attention partitions | 306 | 9,269 | 261 | certified; not selectable |
-| 12 | A 200,000-id draft vocabulary, 64-row sparse prompt launches | 294 | 9,856 | 257 | certified, all gates pass |
-| 13 | The published DFlash 2 drafter on the tapped layers' mixed input, draft widths chosen by rate | 345 | 8,824 | 266 | certified, all gates pass |
-| 15 | The drafter's norms and convolutions as one launch each, the state pool's spare unit kept | 351.7 | 9,326 | 235 | certified, all gates pass |
+| 5 | The plugin round: grouped experts, fused norms, MTP drafts; the DFlash 2 drafter, a 32K draft vocabulary and fixed draft widths measured and dropped | 400.0 | 4,754 | 354 | small, passes |
+| 10 | 2,048-token prompt chunks on the exact scan, draft widths chosen by rate | 443.4 | 9,280 | 252 | medium, passes |
+| 11 | Prompt chunks captured as CUDA graphs with the MTP layer | 425.6 | 9,288 | 167 | medium, passes |
+| 12 | Captured chunk sizes up to 2,048 tokens | 442.1 | 9,824 | 161 | certified, all gates pass |
 
-The run took 27h 26m from its first command to the selected engine, the user's replies and one machine outage
-included, fifteen sealed candidates, $82 at API list prices; its first budget ended after 9h 22m and $25 on candidate
-10. Candidate 11 could not be selected: one plugin test it does not touch failed once under four test processes
-sharing the GPU, and crit kept that failure on the candidate. The user's targets, 700 and then 500 tok/s decode and
-10,000 tok/s prefill, were not reached on the suite.
+- **What shaped it:** 2,048-token prompt chunks doubled prefill once the exact scan covered the whole chunk (4,096
+  failed decode-matches-prefill and outgrew step memory). Capturing the chunks, after the agent made them return the
+  residual streams the MTP layer reads, took the first token from 252 to 167 ms; captured sizes up to 2,048 gave long
+  prompts another 9.5%. The DFlash 2 drafter (`162f0a55`) decoded 14.6% slower than the MTP layer; widths chosen by
+  rate gained 1.5%.
+- **The run:** 8h 19m, five budgeted candidates (candidate 3, the library's defaults, had no Eval), $29 at API list
+  prices. Ablations ran two to three paired rounds, so differences under about 2% are noise.
 
-Measured with `crit-eval` (`crit-eval-v0.9.1`) at 200,000 tokens of context. Decode is sampled at the model's own
-settings (temperature 1.0, top_p 0.95, top_k 20), the geometric mean over Eval's speed cases; Eval decodes each engine's own output.
+Measured with `crit-eval` (`crit-eval-v0.10.0`) at 200,000 tokens of context. Decode is sampled at the model's own
+settings (temperature 1.0, top_p 0.95, top_k 20), the geometric mean over Eval's speed cases.
 
-- **By case:** math and tool calls decode at 498 and 501 tok/s with 4.8 and 4.6 tokens accepted a round, chat and long summaries at 261 and 271 with 2.6; long prompts prefill at 8,500 to 10,300 tok/s, a short prompt reaches its first token in about 105 ms, most of it host launches
-- **Long context:** 261 tok/s decode at 32K and 249 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first token in 25 s; held-out prompts in other languages and code decode at 234 tok/s, where the MTP head of candidate 12 gave 265
-- **Quality:** judged with the checkpoint's own W4A4 format as allowance, the worst path (a 4,096-token text's prompt rows) uses 61% of the drift budget; drafted greedy replies match plain greedy decoding token for token
-- **Concurrency:** 296 tok/s with one client, 410 tok/s with two, 411 tok/s with four
-- **What is left:** a model pass takes 7.7 ms against a 3.8 ms floor, and decode runs at 66% of the ceiling Eval measures for this drafter's acceptance, prefill at 39%; a traced round ran 2,825 kernels, and after the run crit's own kernels and plugins were reworked along that trace: on the crit release that followed, with rebuilt kernels, the same round, held at one draft width, is 15% to 17% shorter than before that work. The engine above was measured before it and has not been rebuilt, so its figures do not include it
+- **By case:** tool calls and long agent turns decode at 620 and 589 tok/s with 4.8 and 5.7 tokens accepted a round, chat and long summaries at 312 and 332 with 2.4 and 2.7; chat and code prompts reach their first token in 51 and 50 ms, a long summary in 373 ms, a long agent prompt in 1.4 s, and a follow-up turn served from the prompt cache in 84 ms
+- **Long context:** 487 tok/s decode at 32K and 380 tok/s at 200,000 tokens, 101% of the ceiling Eval measures for it; a full 200,000-token prompt reaches its first token in 21.3 s; held-out prompts in other languages and code decode at 290 tok/s
+- **Quality:** the worst path (a 1,024-token text's served tokens) uses 79.5% of the drift budget, perplexity x1.062; drafted greedy replies match plain greedy decoding token for token
+- **Concurrency:** 315 tok/s with one client, 444 tok/s with two, 540 tok/s with four, every reply equal to the serial one
+- **What is left:** a model pass takes 6.29 ms against a 3.82 ms floor, and decode runs at 79% of the ceiling Eval measures for this drafter's acceptance, prefill at 41% (long prompts run about twice their matmul floor), the first token at 35% (a short prompt spends 44 to 52 ms in the engine against a 16 ms floor)
 
 </details>
 
@@ -986,7 +1056,8 @@ through it, so each plan, candidate, Eval and seal is checked as it is recorded.
 
 `crit mcp` offers `crit`'s command line to an agent as [MCP](https://modelcontextprotocol.io) tools, so an agent whose
 harness speaks MCP (Claude Code, Codex, Cline and most others) drives a run through typed tools instead of shell
-commands, and waits on builds and Eval through jobs the server owns.
+commands, and waits on builds and Eval through jobs the server owns. It runs on the official MCP Python SDK (`mcp`,
+its `MCPServer`), which installs with `crit`.
 
 ```bash
 claude mcp add crit -- crit mcp --root /path/to/runs
@@ -1041,6 +1112,7 @@ card for a pull request ([Benchmark your machine](https://github.com/crit-labs/c
 | Area | Current status |
 | --- | --- |
 | Multi-GPU setups | Core's device sets (peer access, copies, ordering, barrier), `crit eval probe --devices` and Eval's floors for weights split across GPUs are in; partitioning and collectives are the engine's. Tested on one GPU only, not end to end on two. |
+| Windows | Native Windows and WSL2 both build, measure and serve engines; the choice is yours. Natively, kernels build with Visual Studio's C++ Build Tools and Triton comes from `triton-windows`. Kernel tracing (`crit run ... kernels`, `crit run ... profile`) needs Linux or WSL2. |
 | macOS | Not yet tested. Current CI covers Windows and Linux. |
 | AMD and Apple GPUs | No bundled ROCm or Metal backend. The current GPU backend uses CUDA. |
 | Model formats | Hugging Face safetensors, PyTorch state dicts (`.bin`, `.pt`) and Optimum ONNX exports, unquantized or [quantized](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#other-weight-formats-and-quantization-schemes) as FP8, NVFP4, compressed-tensors int, AWQ, GPTQ, MLX, bitsandbytes or MatMulNBits, and [GGUF](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#gguf-models), a lone `.gguf` included: its config, tokenizer and chat template are derived from its metadata for the `llama`, `qwen2`, `qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`, `deepseek4` and `qwen4exp` architectures (the config by the rules crit Eval gives Core) and byte-level BPE tokenizers (others need the base model's files beside it), and Eval's reference reads those architectures. A new format is one `ModelFormat` in `crit_core.model`. Core's C++ model library reads safetensors only; engines read a GGUF's tensors through `crit_core.model`'s offsets. |

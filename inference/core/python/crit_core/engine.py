@@ -143,33 +143,29 @@ def package_decisions(package, configuration):
 
 
 def exactness_levels(configuration):
-    """The exactness a configuration asks of its engine's rows, {"decode": level, "prompt": level}, or None where it
-    asks nothing: configuration "exactness", one of Core's levels (crit_plugins.exactness: declared, exact,
-    row-exact, repeatable) for both phases, or a level for each, and for a phase it leaves out the level of the
-    quality mode it states (crit_plugins.exactness.for_quality_mode: exact in preserve, row-exact in speed). This is the one resolution
-    of the levels:
-    crit run completes a candidate's configuration with it, and Core's loader asks what it gives, so an engine loaded
-    anywhere (crit serve, Eval, a package made outside a run) asks the levels its mode asks. PluginError for anything
-    else."""
-    value, mode = configuration.get("exactness"), quality_mode_of(configuration)
-    if value is None and mode is None:
-        return None
+    """The exactness a configuration asks of its engine's rows, {"decode": level, "prompt": level}: configuration
+    "exactness", a setting (strict, relaxed: crit_plugins.exactness.SETTING_LEVELS), one of Core's levels (declared,
+    exact, row-exact, repeatable) for both phases, or a level for each, and for a phase it leaves out, or a
+    configuration that states none, the strict setting's (an exact prompt, a row-exact decode). The quality mode gives
+    no level. This is the one resolution of the levels: crit run completes a candidate's configuration with it, and
+    Core's loader asks what it gives, so an engine loaded anywhere (crit serve, Eval, a package made outside a run)
+    asks strict unless its configuration says otherwise. PluginError for anything else."""
+    value = configuration.get("exactness")
     if value is not None and not isinstance(value, (str, dict)):
-        raise PluginError('configuration "exactness" is a level (declared, exact, row-exact, repeatable) or '
-                          '{"decode": level, "prompt": level}')
+        raise PluginError('configuration "exactness" is a setting (strict, relaxed), a level (declared, exact, '
+                          'row-exact, repeatable) or {"decode": level, "prompt": level}')
     from crit_plugins.exactness import setting
     try:
-        return setting(value, mode)
+        return setting(value)
     except ValueError as error:
         raise PluginError(f'configuration "exactness": {error}') from None
 
 
 def package_exactness(configuration):
-    """The exactness a package asks of its rows (exactness_levels: its own, else its quality mode's), told to the
-    active engine's (else the process's) policy (crit_plugins.kernels.use_exactness): a plugin that can compute a phase's rows in more
-    than one way takes its fastest that keeps the level asked (asks), and the loader refuses the engine where one
-    keeps less. A configuration that states neither asks nothing, and every plugin's options decide alone. Returns
-    the levels asked or None."""
+    """The exactness a package asks of its rows (exactness_levels: its own, else strict's), told to the active
+    engine's (else the process's) policy (crit_plugins.kernels.use_exactness): a plugin that can compute a phase's rows
+    in more than one way takes its fastest that keeps the level asked (asks), and the loader refuses the engine where
+    one keeps less. Returns the levels asked."""
     from crit_plugins.kernels import use_exactness
     return use_exactness(exactness_levels(configuration))
 
@@ -844,8 +840,8 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         short = exactness_shortfalls(assembly.exactness())
         if short:
             raise PluginError("the engine keeps less than it asks: " + "; ".join(short) + ". Set the plugin's option "
-                              "to a way that keeps the level, or ask for the level the engine keeps "
-                              "(kernels/README.md#exactness)")
+                              "to a way that keeps the level, have a plugin that states no level state the one its "
+                              "rows keep, or ask for the level the engine keeps (docs/PLUGINS.md#exactness)")
         wrong = activation_problems(asked_activations, {**facts, **stated})
         if wrong:
             raise PluginError("the engine is not what it is asked: " + "; ".join(wrong))

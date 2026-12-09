@@ -19,16 +19,28 @@
     "experts:activations",
     "experts:mxfp8",
     "rounds:experts",
+    "packed:experts",
     "prompts:experts",
-    "experts:phases"
+    "experts:phases",
+    "experts:fused"
   ],
   "reference": [
     "experts-reference"
   ],
   "test_with": [
-    "expert-tensors"
+    "expert-tensors",
+    "fused-norms"
   ],
   "options": {
+    "fusion": {
+      "type": "choice",
+      "default": "auto",
+      "choices": [
+        "auto",
+        "off"
+      ],
+      "description": "fused calls (experts:fused, crit_plugins.fused's experts' epilogues): auto, a call's combine of each token's routes finishes the block's rows with the gated add the model joins them to other rows with (a shared expert's gated rows: gated_add), in the combine's own launch, where the model plugin asks; off, the combine's rows are the block's and the model launches the norms kernel apart. Both give the same bits (the combine's add is the kernel core's gated_add, fused-norms' arithmetic): an ablation and a diagnosis, never a numerics choice"
+    },
     "activations": {
       "type": "choice",
       "default": "auto",

@@ -5,8 +5,10 @@ the command's own parser. Each call runs the command as a job: the call returns 
 within wait_seconds, else the job, which crit_job_wait, crit_job_output and crit_job_stop follow. crit's guides
 (AGENTS.md and the docs it links) are resources."""
 import argparse
+import contextlib
+import functools
+import inspect
 import ipaddress
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -16,11 +18,19 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+from typing import Annotated, Literal
 import urllib.error
 import urllib.parse
 import urllib.request
+
+import anyio
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.resources import FileResource
+from mcp.server.mcpserver.tools import Tool as SDKTool
+from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase, FuncMetadata
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import ConfigDict, Field
 
 from crit import __version__
 from crit.cli import PROJECT_VARIABLE
@@ -30,8 +40,6 @@ from crit.run.store import ROOT
 from .jobs import Jobs
 from .tools import FAMILIES, defaults_for, tools
 
-# Newest first; a client asking for another version gets the newest.
-PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 # The guides an agent reads before driving a run, as crit://PATH resources.
 GUIDES = ("AGENTS.md", "docs/BUILDING_ENGINES.md", "docs/RUN_RECORDS.md", "docs/PLUGINS.md", "docs/SERVING.md",
           "docs/CONTRIBUTION_CRITERIA.md", "docs/CONTRIBUTING.md", "cli/README.md", "inference/README.md",
@@ -43,6 +51,8 @@ ERROR_CHARACTERS = 8000
 PARSED_BYTES = 8 << 20
 MAX_WAIT = 3600
 PROGRESS_SECONDS = 10
+# How often a waiting call looks at its job; the wait itself is cancellable at any moment.
+POLL_SECONDS = 0.05
 INSTRUCTIONS = """crit builds bespoke inference engines: these tools are its command line. Read crit://AGENTS.md \
 first; it is the workflow (recon, plan, candidate, build, eval, check, seal, select, stop) and its rules. \
 crit_run_* keep a run's records, crit_eval_* measure, crit_pull installs a crit-hub engine, crit_serve and \
@@ -54,20 +64,42 @@ the GPU, do the next round's CPU work and wait on the job afterwards. A record o
 or a file's path. Paths are on the machine this server runs on; give them absolute."""
 
 
-class Failure(Exception):
-    """A JSON-RPC error."""
+JOB = Annotated[str, Field(description="The job a command's call returned, such as job-3")]
 
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
+
+def reported(method):
+    """METHOD with a bad argument (ValueError) or a file it cannot reach (OSError) answered as {"error": ...}, as a
+    command's call answers it, its signature (the tool's schema) kept."""
+    if inspect.iscoroutinefunction(method):
+        @functools.wraps(method)
+        async def answered(*arguments, **options):
+            try:
+                return await method(*arguments, **options)
+            except (ValueError, OSError) as error:
+                return reply({"error": str(error)}, error=True)
+    else:
+        @functools.wraps(method)
+        def answered(*arguments, **options):
+            try:
+                return method(*arguments, **options)
+            except (ValueError, OSError) as error:
+                return reply({"error": str(error)}, error=True)
+    return answered
+
+
+class _Arguments(ArgModelBase):
+    """A crit command's arguments as the call gave them: the command's own parser (Tool.argv) checks them, so an
+    unknown option is named the way the command line names it."""
+    model_config = ConfigDict(extra="allow")
+
+    def model_dump_one_level(self):
+        return {"arguments": dict(self.model_extra or {})}
 
 
 class Server:
     def __init__(self, project=None, root=None, cwd=None, jobs=None, wait=30, families=FAMILIES, without=()):
         self.tools, self.missing = tools(families)
-        self.extra = {"crit_job_wait": self.job_wait, "crit_job_output": self.job_output,
-                      "crit_job_stop": self.job_stop, "crit_jobs": self.job_list,
-                      "crit_serve_status": self.serve_status}
+        self.extra = [name for name, *_ in EXTRA_TOOLS]  # the server's own tools it offers
         # --without: tools this server leaves out, named exactly, before it makes anything.
         unknown = sorted(set(without) - set(self.tools) - set(self.extra))
         if unknown:
@@ -75,7 +107,7 @@ class Server:
                              f"{', '.join([*self.tools, *self.extra])}")
         for name in without:
             self.tools.pop(name, None)
-            self.extra.pop(name, None)
+        self.extra = [name for name in self.extra if name not in without]
         # Without --project the commands find their own, as on the command line: this checkout, else the folder
         # they run in.
         checkout = ROOT if (ROOT / "inference/core/include/crit/core.h").is_file() else None
@@ -88,42 +120,45 @@ class Server:
         self.jobs = Jobs(folder, {PROJECT_VARIABLE: str(self.project)} if project else None)
         self.scratch = folder / "records"
         self.wait = wait
-        self.cancelled = {}
-        self.send = None
+        self.mcp = self.application()
 
-    # --- MCP methods -------------------------------------------------------------------------------------------
+    # --- the MCP server ----------------------------------------------------------------------------------------
 
-    def handle(self, method, params, request_id=None):
-        if method == "initialize":
-            asked = params.get("protocolVersion")
-            instructions = INSTRUCTIONS + "".join(
-                f" crit {family} is unavailable here ({reason})." for family, reason in self.missing.items())
-            return {"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                    "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
-                    "serverInfo": {"name": "crit", "title": "crit", "version": __version__},
-                    "instructions": instructions}
-        if method in {"ping", "logging/setLevel"}:
-            return {}
-        if method == "tools/list":
-            return {"tools": [tool.definition(self.wait) for tool in self.tools.values()] +
-                             [tool for tool in EXTRA_TOOLS if tool["name"] in self.extra]}
-        if method == "tools/call":
-            return self.call(params.get("name"), params.get("arguments") or {}, params.get("_meta") or {}, request_id)
-        if method == "resources/list":
-            return {"resources": [{"uri": "crit://" + guide, "name": guide, "title": guide,
-                                   "mimeType": "text/markdown"} for guide in GUIDES if self.guide(guide)]}
-        if method == "resources/read":
-            uri = params.get("uri", "")
-            guide = uri[len("crit://"):] if uri.startswith("crit://") else None
-            path = self.guide(guide) if guide in GUIDES else None
-            if path is None:
-                raise Failure(-32002, f"Resource not found: {uri}")
-            return {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": path.read_text(encoding="utf-8")}]}
-        if method == "resources/templates/list":
-            return {"resourceTemplates": []}
-        if method == "prompts/list":
-            return {"prompts": []}
-        raise Failure(-32601, f"Method not found: {method}")
+    def application(self):
+        """The MCPServer (the official SDK's FastMCP) offering this server's tools and crit's guides."""
+        instructions = INSTRUCTIONS + "".join(
+            f" crit {family} is unavailable here ({reason})." for family, reason in self.missing.items())
+        app = MCPServer("crit", title="crit", version=__version__, instructions=instructions,
+                        tools=[self.command_tool(tool) for tool in self.tools.values()])
+        for name, method, title, description in EXTRA_TOOLS:
+            if name in self.extra:
+                # Only crit_job_stop changes anything, and what it ends cannot be resumed as the same job; none
+                # reaches the internet.
+                stops = name == "crit_job_stop"
+                app.add_tool(getattr(self, method), name=name, title=title, description=description,
+                             annotations=ToolAnnotations(title=title, read_only_hint=not stops,
+                                                         destructive_hint=stops, open_world_hint=False),
+                             structured_output=False)
+        for guide in GUIDES:
+            path = self.guide(guide)
+            if path:
+                app.add_resource(FileResource(uri="crit://" + guide, name=guide, title=guide, path=path.resolve(),
+                                              mime_type="text/markdown", encoding="utf-8"))
+        return app
+
+    def command_tool(self, tool):
+        """TOOL as the SDK's tool: its schema read from the command's parser, its call a job."""
+        async def call(arguments, ctx):
+            return await self.command(tool, arguments, ctx)
+
+        definition = tool.definition(self.wait)
+        return SDKTool(fn=call, name=tool.name, title=definition["title"], description=definition["description"],
+                       parameters=definition["inputSchema"], fn_metadata=FuncMetadata(arg_model=_Arguments),
+                       is_async=True, context_kwarg="ctx", annotations=ToolAnnotations(**definition["annotations"]))
+
+    def run(self):
+        """Serve over stdio until the client closes its end."""
+        self.mcp.run("stdio")
 
     def guide(self, name):
         """A guide's file in the crit checkout the commands use, else in this one, else in what an installed crit
@@ -133,43 +168,34 @@ class Server:
                 return folder / name
         return None
 
-    def call(self, name, arguments, meta, request_id):
-        if not isinstance(arguments, dict):
-            raise Failure(-32602, "arguments must be an object")
+    async def command(self, tool, arguments, ctx=None):
         try:
-            if name in self.extra:
-                return self.extra[name](arguments, meta, request_id)
-            tool = self.tools.get(name)
-            if tool is None:
-                raise Failure(-32602, f"Unknown tool: {name}")
             arguments = dict(arguments)
             wait = arguments.pop("wait_seconds", None)
             words = tool.argv(arguments, defaults_for(tool, self.settings), self.scratch)
-            job = self.jobs.start(name, ["-m", "crit.cli", *words], self.cwd)
-            return self.outcome(job, self.waited(job, wait, meta, request_id))
+            job = await anyio.to_thread.run_sync(self.jobs.start, tool.name, ["-m", "crit.cli", *words], self.cwd)
+            return self.outcome(job, await self.waited(job, wait, ctx))
         except (ValueError, OSError) as error:
             return reply({"error": str(error)}, error=True)
 
     # --- jobs --------------------------------------------------------------------------------------------------
 
-    def waited(self, job, seconds, meta, request_id):
-        """Wait up to SECONDS for JOB, reporting progress to a client that asked for it; whether it ended."""
+    async def waited(self, job, seconds, ctx=None):
+        """Wait up to SECONDS for JOB, reporting progress to a client that asked for it; whether it ended. A
+        cancelled call stops waiting; the job goes on."""
         seconds = self.wait if seconds is None else seconds
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:
             raise ValueError("wait_seconds must be a number of seconds, 0 or more")
         end = time.monotonic() + min(seconds, MAX_WAIT)
-        token = meta.get("progressToken")
-        cancelled = self.cancelled.get(request_id)
+        reported = time.monotonic()
         while not job.done.is_set():
-            left = end - time.monotonic()
-            if left <= 0 or (cancelled and cancelled.is_set()):
+            now = time.monotonic()
+            if now >= end:
                 break
-            if job.done.wait(min(left, PROGRESS_SECONDS)) or token is None or self.send is None:
-                continue
-            message = job.last_line()
-            self.send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
-                "progressToken": token, "progress": round(time.time() - job.started, 1),
-                **({"message": message} if message else {})}})
+            await anyio.sleep(min(end - now, POLL_SECONDS))
+            if ctx is not None and time.monotonic() - reported >= PROGRESS_SECONDS and not job.done.is_set():
+                reported = time.monotonic()
+                await ctx.report_progress(round(time.time() - job.started, 1), message=job.last_line() or None)
         return job.done.is_set()
 
     def outcome(self, job, ended):
@@ -200,44 +226,56 @@ class Server:
                 result["errors_truncated"] = "the beginning is in logs.errors (crit_job_output)"
         return reply(result, error=job.exit_code != 0)
 
-    def job_wait(self, arguments, meta, request_id):
-        job = self.jobs.get(arguments.get("job"))
-        return self.outcome(job, self.waited(job, arguments.get("seconds", self.wait), meta, request_id))
+    # The server's own tools. The SDK reads each one's input schema from its signature; a sync one runs on a worker
+    # thread. A bad argument comes back as {"error": ...}, as a command's does.
 
-    def job_output(self, arguments, meta, request_id):
-        job = self.jobs.get(arguments.get("job"))
-        stream = arguments.get("stream", "errors")
-        if stream not in {"output", "errors"}:
-            raise ValueError("stream is output or errors")
-        offset, limit = arguments.get("offset", 0), min(arguments.get("limit") or OUTPUT_CHARACTERS, OUTPUT_CHARACTERS)
+    @reported
+    async def job_wait(self, job: JOB, seconds: Annotated[float | None, Field(
+            ge=0, description=f"Longest wait (default the server's --wait, at most {MAX_WAIT}); call again to go "
+                              "on")] = None, ctx: Context = None) -> CallToolResult:
+        job = self.jobs.get(job)
+        return self.outcome(job, await self.waited(job, seconds, ctx))
+
+    @reported
+    def job_output(self, job: JOB, stream: Literal["errors", "output"] = "errors", offset: Annotated[int | None, Field(
+            description="Byte offset to read from; -1 reads the end")] = 0,
+            limit: Annotated[int, Field(ge=1, le=OUTPUT_CHARACTERS)] = OUTPUT_CHARACTERS) -> CallToolResult:
+        job = self.jobs.get(job)
+        limit = min(limit or OUTPUT_CHARACTERS, OUTPUT_CHARACTERS)
         if offset is None or offset < 0:
             offset = max(0, job.size(stream) - limit)  # the end of the log
         text, after = job.read(stream, offset, limit)
         return reply({"job": job.id, "state": job.state, "stream": stream, "offset": offset, "next_offset": after,
                       "size": job.size(stream), "text": text})
 
-    def job_stop(self, arguments, meta, request_id):
-        job = self.jobs.get(arguments.get("job"))
-        job.stop(arguments.get("grace_seconds", 30))
+    @reported
+    def job_stop(self, job: JOB, grace_seconds: Annotated[float, Field(ge=0)] = 30) -> CallToolResult:
+        job = self.jobs.get(job)
+        job.stop(grace_seconds)
         return self.outcome(job, job.done.is_set())
 
-    def job_list(self, arguments, meta, request_id):
+    @reported
+    def jobs_list(self) -> CallToolResult:
         return reply({"jobs": [job.summary() for job in self.jobs.jobs.values()]})
 
-    def serve_status(self, arguments, meta, request_id):
-        url = arguments.get("url", "http://127.0.0.1:8000").rstrip("/")
+    @reported
+    def serve_status(self, url: Annotated[str, Field(description="The server, without /v1")] = "http://127.0.0.1:8000",
+                     api_key: Annotated[str | None, Field(description=(
+                         "One of the server's --api-key values, if it has any; sent only to this machine or a "
+                         "private network address"))] = None) -> CallToolResult:
+        url = url.rstrip("/")
         parts = urllib.parse.urlsplit(url)
         if parts.scheme not in {"http", "https"} or not parts.hostname:
             raise ValueError("url is a crit serve's http:// or https:// address, such as http://127.0.0.1:8000")
         result = {"url": url}
         headers = {}
-        if arguments.get("api_key"):
+        if api_key:
             if not local_host(parts.hostname):
                 # A key goes only to this machine or its private network, never to a name a prompt could point
                 # anywhere.
                 raise ValueError(f"api_key is sent only to a server on this machine or a private network address, "
                                  f"not to {parts.hostname}")
-            headers = {"Authorization": "Bearer " + arguments["api_key"]}
+            headers = {"Authorization": "Bearer " + api_key}
         for name, path in (("health", "/health"), ("models", "/v1/models")):
             request = urllib.request.Request(url + path, headers=headers)
             try:
@@ -268,108 +306,26 @@ def local_host(host):
 
 
 def reply(value, error=False):
-    return {"content": [{"type": "text", "text": json.dumps(value, indent=2, default=str)}], "isError": error}
+    return CallToolResult(content=[TextContent(type="text", text=json.dumps(value, indent=2, default=str))],
+                          is_error=error)
 
 
-JOB = {"type": "string", "description": "The job a command's call returned, such as job-3"}
+# The server's own tools, beside the commands': (name, the Server's method, title, description).
 EXTRA_TOOLS = [
-    {"name": "crit_job_wait", "title": "Wait on a job", "description":
-     "Wait for a job to end, at most SECONDS; returns its result once it ended, else its state and newest errors",
-     "inputSchema": {"type": "object", "properties": {"job": JOB, "seconds": {
-         "type": "number", "minimum": 0, "description": f"Longest wait (at most {MAX_WAIT}); call again to go on"}},
-         "required": ["job"], "additionalProperties": False}},
-    {"name": "crit_job_output", "title": "Read a job's logs", "description":
+    ("crit_job_wait", "job_wait", "Wait on a job",
+     "Wait for a job to end, at most SECONDS; returns its result once it ended, else its state and newest errors"),
+    ("crit_job_output", "job_output", "Read a job's logs",
      "A job's command output (its JSON result) or errors (progress and reports) from a byte offset; offset -1 "
-     "reads the end", "inputSchema": {"type": "object", "properties": {
-         "job": JOB, "stream": {"type": "string", "enum": ["errors", "output"], "default": "errors"},
-         "offset": {"type": "integer", "default": 0}, "limit": {"type": "integer", "minimum": 1,
-                                                               "maximum": OUTPUT_CHARACTERS,
-                                                               "default": OUTPUT_CHARACTERS}},
-         "required": ["job"], "additionalProperties": False}},
-    {"name": "crit_job_stop", "title": "Stop a job", "description":
+     "reads the end"),
+    ("crit_job_stop", "job_stop", "Stop a job",
      "Interrupt a running job as Ctrl+C would (crit releases its leases and settles what it can), ending its "
      "process tree after grace_seconds; an Eval stopped so goes on with crit_run_eval resume. On Windows, which has "
      "no Ctrl+C for a tree without a console, the tree is ended at once: a run's lease it held is then proved "
-     "abandoned with crit_run_recover",
-     "inputSchema": {"type": "object", "properties": {"job": JOB, "grace_seconds": {
-         "type": "number", "minimum": 0, "default": 30}}, "required": ["job"], "additionalProperties": False}},
-    {"name": "crit_jobs", "title": "List jobs", "description": "This server's jobs: state, exit code, logs",
-     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "crit_serve_status", "title": "Ask crit serve", "description":
-     "A running crit serve's /health (loaded engine, readiness, capacity) and /v1/models",
-     "inputSchema": {"type": "object", "properties": {
-         "url": {"type": "string", "default": "http://127.0.0.1:8000", "description": "The server, without /v1"},
-         "api_key": {"type": "string", "description": "One of the server's --api-key values, if it has any; sent "
-                     "only to this machine or a private network address"}},
-         "additionalProperties": False}},
+     "abandoned with crit_run_recover"),
+    ("crit_jobs", "jobs_list", "List jobs", "This server's jobs: state, exit code, logs"),
+    ("crit_serve_status", "serve_status", "Ask crit serve",
+     "A running crit serve's /health (loaded engine, readiness, capacity) and /v1/models"),
 ]
-
-# The server's own tools work on its jobs and on a crit serve this machine reaches, never on the internet; only
-# crit_job_stop changes anything, and what it ends cannot be resumed as the same job.
-for _tool in EXTRA_TOOLS:
-    _tool["annotations"] = {"title": _tool["title"], "readOnlyHint": _tool["name"] != "crit_job_stop",
-                            "destructiveHint": _tool["name"] == "crit_job_stop", "openWorldHint": False}
-
-
-def serve(server, reader, writer):
-    """Answer newline-delimited JSON-RPC messages from READER on WRITER until READER ends."""
-    lock = threading.Lock()
-
-    def send(message):
-        data = json.dumps(message, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
-        with lock:
-            writer.write(data)
-            writer.flush()
-
-    server.send = send
-
-    def answer(message):
-        request_id = message.get("id")
-        try:
-            params = message.get("params") or {}
-            if not isinstance(params, dict):
-                raise Failure(-32602, "params must be an object")
-            response = {"jsonrpc": "2.0", "id": request_id, "result": server.handle(message["method"], params, request_id)}
-        except Failure as failure:
-            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": failure.code, "message": str(failure)}}
-        except Exception as error:  # a bug answers its request instead of ending the server
-            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": f"{type(error).__name__}: {error}"}}
-        cancelled = server.cancelled.pop(request_id, None)
-        if not (cancelled and cancelled.is_set()):
-            send(response)
-
-    with ThreadPoolExecutor(32, thread_name_prefix="crit-mcp") as pool:
-        try:
-            read(server, reader, send, pool, answer)
-        finally:
-            for event in list(server.cancelled.values()):
-                event.set()  # the client is gone: stop waiting on its calls
-
-
-def read(server, reader, send, pool, answer):
-    """Hand each request to the pool and act on notifications, until the client closes its end."""
-    for line in reader:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            message = json.loads(line)
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {error}"}})
-            continue
-        for item in message if isinstance(message, list) else [message]:
-            if not isinstance(item, dict) or ("method" not in item and "id" not in item):
-                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
-            elif "method" not in item:
-                continue  # a response to a request this server never sends
-            elif "id" not in item:
-                if item["method"] == "notifications/cancelled":
-                    event = server.cancelled.get((item.get("params") or {}).get("requestId"))
-                    if event:
-                        event.set()
-            else:
-                server.cancelled[item["id"]] = threading.Event()
-                pool.submit(answer, item)
 
 
 def parser():
@@ -397,9 +353,6 @@ def parser():
 def main(argv=None):
     command = parser()
     args = command.parse_args(argv)
-    # The protocol owns stdout: anything else printed goes to stderr.
-    reader, writer = sys.stdin.buffer, sys.stdout.buffer
-    sys.stdout = sys.stderr
     if os.name != "nt":
         # A client that ends the server with SIGTERM still gets its jobs stopped. A server started with SIGINT
         # ignored would pass that on to its jobs, and crit_job_stop's interrupt would never reach them.
@@ -407,12 +360,15 @@ def main(argv=None):
         if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
             signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        server = Server(args.project, args.root, args.cwd, args.jobs, args.wait, tuple(args.only or FAMILIES),
-                        args.without)
+        # The protocol owns stdout: anything printed while the tools are read goes to stderr. While it serves, the
+        # SDK points the process's stdout at stderr itself.
+        with contextlib.redirect_stdout(sys.stderr):
+            server = Server(args.project, args.root, args.cwd, args.jobs, args.wait, tuple(args.only or FAMILIES),
+                            args.without)
     except ValueError as error:
         command.error(str(error))
     try:
-        serve(server, reader, writer)
+        server.run()
     finally:
         if os.name != "nt":
             signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second SIGTERM does not cut the jobs' stop short

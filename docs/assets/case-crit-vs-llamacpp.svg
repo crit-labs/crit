@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 374" role="img" aria-label="Decode of crit and llama.cpp on the same Qwen4-35B-A3B NVFP4 checkpoint and RTX 5090, measured by the same crit Eval run: sampled 440 against 233 tok/s, greedy 411 against 233, sampled at 32K context 407 against 212, at 200K 380 against 184">
+<title>crit vs llama.cpp, decode</title><style>svg{font-family:-apple-system,'Segoe UI',Inter,Helvetica,Arial,sans-serif}.title{fill:#7d8590;font-size:14px;font-weight:600}.subtitle,.tick{fill:#7d8590;font-size:12px}.cat{fill:#7d8590;font-size:12.5px}.value{fill:#7d8590;font-size:12.5px;font-weight:600}.grid{stroke:#7d8590;stroke-opacity:.25}.axis{stroke:#7d8590;stroke-opacity:.6}.crit{fill:#c4513e}.llama{fill:#9ea4ab}</style>
+<text x="0" y="20" class="title">Decode, tok/s</text>
+<text x="0" y="38" class="subtitle">Same checkpoint, same RTX 5090, one crit Eval run each; llama.cpp with MTP drafts of 2, its best setting.</text>
+<rect x="0" y="54" width="12" height="12" rx="3" class="crit"/><text x="18" y="64" class="cat">crit (candidate-0012)</text>
+<rect x="170" y="54" width="12" height="12" rx="3" class="llama"/><text x="188" y="64" class="cat">llama.cpp + MTP (2)</text>
+<line x1="190.0" x2="190.0" y1="80" y2="324" class="axis"/>
+<text x="190.0" y="340" class="tick" text-anchor="middle">0</text>
+<line x1="284.0" x2="284.0" y1="80" y2="324" class="grid"/>
+<text x="284.0" y="340" class="tick" text-anchor="middle">100</text>
+<line x1="378.0" x2="378.0" y1="80" y2="324" class="grid"/>
+<text x="378.0" y="340" class="tick" text-anchor="middle">200</text>
+<line x1="472.0" x2="472.0" y1="80" y2="324" class="grid"/>
+<text x="472.0" y="340" class="tick" text-anchor="middle">300</text>
+<line x1="566.0" x2="566.0" y1="80" y2="324" class="grid"/>
+<text x="566.0" y="340" class="tick" text-anchor="middle">400</text>
+<line x1="660.0" x2="660.0" y1="80" y2="324" class="grid"/>
+<text x="660.0" y="340" class="tick" text-anchor="middle">500</text>
+<text x="178" y="108" class="cat" text-anchor="end">Sampled decode</text>
+<rect x="190" y="86" width="413.4" height="18" rx="4" class="crit"/>
+<text x="611.4" y="99.5" class="value">439.8</text>
+<rect x="190" y="108" width="218.8" height="18" rx="4" class="llama"/>
+<text x="416.8" y="121.5" class="value">232.8</text>
+<text x="178" y="170" class="cat" text-anchor="end">Greedy decode</text>
+<rect x="190" y="148" width="386.2" height="18" rx="4" class="crit"/>
+<text x="584.2" y="161.5" class="value">410.8</text>
+<rect x="190" y="170" width="218.7" height="18" rx="4" class="llama"/>
+<text x="416.7" y="183.5" class="value">232.7</text>
+<text x="178" y="232" class="cat" text-anchor="end">Sampled decode at 32K</text>
+<rect x="190" y="210" width="383.0" height="18" rx="4" class="crit"/>
+<text x="581.0" y="223.5" class="value">407</text>
+<rect x="190" y="232" width="199.3" height="18" rx="4" class="llama"/>
+<text x="397.3" y="245.5" class="value">212</text>
+<text x="178" y="294" class="cat" text-anchor="end">Sampled decode at 200K</text>
+<rect x="190" y="272" width="357.0" height="18" rx="4" class="crit"/>
+<text x="555.0" y="285.5" class="value">380</text>
+<rect x="190" y="294" width="173.0" height="18" rx="4" class="llama"/>
+<text x="371.0" y="307.5" class="value">184</text>
+</svg>

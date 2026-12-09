@@ -19,9 +19,11 @@ class SequentialRecurrence(RecurrenceSlot):
     """The device form is recurrent-state-recovery's (slot.RecurrenceSlot); the host form the token-by-token
     recurrence."""
     prompt = "two_pass"   # prompt rows: recurrent-scans' chunked prefill (fla's with option fla), else the scan
+    # the host form: the token-by-token recurrence, a prompt token as it is decoded
+    HOST_EXACTNESS = {"decode": "row-exact", "prompt": "exact"}
 
     def __init__(self, exact_rows=device_states.DEFAULT_EXACT_ROWS, chunk_fp32=True, commit="deferred", kernels=True,
-                 folder=HERE, prefill="tensor_cores", scan="pool-delta-pipe"):
+                 folder=HERE, prefill="auto", scan="pool-delta-pipe"):
         super().__init__("sequential-recurrence", folder, exact_rows, commit, kernels, prefill, scan, chunk_fp32)
 
     def prefill(self, state, steps, geometry):

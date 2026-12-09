@@ -144,25 +144,32 @@ def _sliding_window(config, source):
 
 def _layer_passes(config, source):
     """((start, end, passes), ...): the spans of layers a looped decoder runs more than once (LAYER_PASS_KEYS), in
-    order, without overlaps and inside the layers; () where the config has none."""
-    spans = []
+    order, without overlaps and inside the layers; () where the config has none. A spec whose start and end keys are
+    null loops the whole stack, [0, num_hidden_layers)."""
+    spans, layers = [], None
     for spec in LAYER_PASS_KEYS:
+        whole = spec["start"] is None and spec["end"] is None
         if spec["object"] is None:   # the config's own keys
-            value, label = (config, "") if spec["start"] in config else (None, "")
+            value, label = (config, "") if (spec["passes"] if whole else spec["start"]) in config else (None, "")
         else:
             value, label = _object(config, spec["object"], source), spec["object"] + "."
         if value is None:
             continue
-        start = _integer(value, spec["start"], source, label + spec["start"])
-        end = _integer(value, spec["end"], source, label + spec["end"])
         passes = _integer(value, spec["passes"], source, label + spec["passes"])
+        if whole:
+            layers = _layer_count(config, source) if layers is None else layers
+            start, end = 0, layers
+        else:
+            start = _integer(value, spec["start"], source, label + spec["start"])
+            end = _integer(value, spec["end"], source, label + spec["end"])
         if start is None or end is None or passes is None:
-            _fail(source, spec["object"] or spec["start"], f"needs {spec['start']}, {spec['end']} and "
-                                                           f"{spec['passes']}")
+            keys = [key for key in (spec["start"], spec["end"], spec["passes"]) if key]
+            _fail(source, spec["object"] or keys[0], "needs " + (f"{', '.join(keys[:-1])} and " if keys[1:] else "")
+                  + keys[-1])
         spans.append((start, end, passes))
     if not spans:
         return ()
-    layers = _layer_count(config, source)
+    layers = _layer_count(config, source) if layers is None else layers
     spans.sort()
     for i, (start, end, passes) in enumerate(spans):
         if not (0 <= start < end) or (layers and end > layers) or passes < 1 or \

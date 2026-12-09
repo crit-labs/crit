@@ -672,3 +672,29 @@ def test_the_order_rules_count_the_orders_multiprocessors_never_the_devices(monk
     finally:
         pk._capability.cache_clear()
     assert pk.ORDER_MULTIPROCESSORS == 170
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("kind", ["bf16", "fp8:row"])
+def test_a_gated_output_is_the_plain_output_through_sigmoid_mul_bit_for_bit(kind):
+    # attend(gate=) on the split launch, block lists (the gate in the merge's launch), the fused launch and the flash
+    # structures (a launch of its own), and sigmoid_gate alone: each the plain launch's output through fused-norms'
+    # sigmoid_mul, bit for bit, the gate a strided view as a q|gate projection's chunk gives it.
+    norms = load("fused-norms")
+    hq, hkv, d = 16, 2, 256
+    cache = Cache(kind, hkv, d, d, 64, [700, 1500], seed=3)
+    q = _q(6, hq, d, 4)
+    stacked = torch.randn(6, hq, 2 * d, generator=torch.Generator().manual_seed(5)).to(dev).to(torch.bfloat16)
+    gate = stacked[..., d:]
+    blocks = torch.tensor([[0, 3, 40, -1], [5, 60, 93, -1]], dtype=torch.int32, device=dev)
+    window = ((q, [0, 1], [0, 3], [690, 1490], 3), 6)
+    calls = [(window, {}), (window, dict(fused=True)), (window, dict(flash=True)),
+             (((q[:2], [1], [0], [1490], 2), 2), dict(blocks=blocks, block_size=16))]
+    for (args, tokens), kw in calls:
+        plain = cache.attend(*args, **kw)
+        want = norms.sigmoid_mul(plain, gate[:tokens], out_dtype=plain.dtype)
+        assert not torch.equal(want, plain)
+        assert torch.equal(cache.attend(*args, gate=gate[:tokens], **kw), want), kw
+        assert torch.equal(pk.sigmoid_gate(plain.clone(), gate[:tokens]), want), kw
+    with pytest.raises(ValueError, match="gate"):
+        cache.attend(*window[0], gate=gate[:5])

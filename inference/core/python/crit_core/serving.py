@@ -292,15 +292,23 @@ def engine_facts(engine):
 def exactness_fact(value):
     """The engine fact "exactness" as crit serve publishes it, or None where it is not one: {"asked": {"decode":
     level, "prompt": level} or None, "decode" and "prompt": the lowest level the plugins keep (a phase none states
-    left out), "plugins": {plugin: {phase: level}}}."""
-    from crit_plugins.exactness import LEVELS, PHASES
-    def levels(found, whole=False):
+    left out), "plugins": {plugin: {phase: level, or None where it computes none of the phase's numbers}},
+    "unstated": {plugin: [phase]}, the phases a plugin that computes the rows' numbers leaves out (only where one
+    does), "setting": strict or relaxed, the setting its rows keep (an engine built before the setting states
+    none)}."""
+    from crit_plugins.exactness import EXACTNESS_SETTINGS, LEVELS, PHASES
+    def levels(found, whole=False, none=False):
         return (isinstance(found, dict) and set(found) <= set(PHASES) and (len(found) == 2 or not whole)
-                and all(level in LEVELS for level in found.values()))
+                and all(level in LEVELS or (none and level is None) for level in found.values()))
     if not isinstance(value, dict) or not (value.get("asked") is None or levels(value["asked"], whole=True)):
         return None
     plugins = value.get("plugins") or {}
-    if not isinstance(plugins, dict) or not all(isinstance(k, str) and levels(v) for k, v in plugins.items()):
+    if not isinstance(plugins, dict) or not all(isinstance(k, str) and levels(v, none=True)
+                                                for k, v in plugins.items()):
+        return None
+    unstated = value.get("unstated") or {}
+    if not isinstance(unstated, dict) or not all(
+            isinstance(k, str) and isinstance(v, (list, tuple)) and set(v) <= set(PHASES) for k, v in unstated.items()):
         return None
     out = {"asked": dict(value["asked"]) if value.get("asked") else None}
     for phase in PHASES:
@@ -308,6 +316,10 @@ def exactness_fact(value):
             out[phase] = value[phase]
     if plugins:
         out["plugins"] = {k: dict(v) for k, v in plugins.items()}
+    if unstated:
+        out["unstated"] = {k: list(v) for k, v in unstated.items()}
+    if value.get("setting") in EXACTNESS_SETTINGS:
+        out["setting"] = value["setting"]
     return out
 
 

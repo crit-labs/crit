@@ -153,3 +153,15 @@ Core's round driver's width policy `rate` (`crit_plugins.rounds`) chooses the dr
 acceptance, and
 [hidden-state-drafters](../hidden-state-drafters/README.md)' confidence cuts shorten a draft by its drafter's own
 confidence.
+
+## Recall: copies from earlier requests
+
+With `recall` set (N tokens; 0, the default, is off) the drafter also copies from past requests' texts, as
+SuffixDecoding and TensorFold's recall do. A host store (`prompt_copy.RecallStore`, `recall_store` tokens, the oldest
+texts leaving first) keeps each ended request's prompt and output; a new request holds the texts that share the most
+`window`-token windows with its context's last tokens, at most N tokens of them, before its own tokens, as prompt to
+the copy rule. On the device the ring holds them at the slot's start (a per-slot shift of its positions), so the
+copies need no host between rounds; a slot's history is read back once as it unbinds and joins the store. A copy is
+still a draft the target verifies, so recall changes how many drafts land, never the text. `reset_recall()` forgets
+every text: a server shared by tenants, or an evaluation that must not learn its own cases, resets it at their
+boundary.

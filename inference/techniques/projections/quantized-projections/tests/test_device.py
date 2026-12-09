@@ -499,8 +499,9 @@ class DeviceMatrixTests(PluginTestCase):
         codec, stored = self.nvfp4_weight()
         assembly = self.assemble(options={"activations": "bf16", "prompt": "fp16_acc"})
         plugin = assembly["projections"]
-        self.assertEqual(plugin.facts(),
-                         {"row_invariance": {"rows": 16, "prompt_rows": False, "prompt_exact": False}})
+        facts = plugin.facts()
+        self.assertTrue(facts.pop("fusion")["on"])   # the fused calls' hooks, on by default (option fusion)
+        self.assertEqual(facts, {"row_invariance": {"rows": 16, "prompt_rows": False, "prompt_exact": False}})
         plugin.load(stored, "nvfp4")
         self.assertEqual(plugin.facts()["prompt_activations"], {"nvfp4": "fp16_acc"})
         self.assertEqual(assembly.facts()["prompt_activations"], {"nvfp4": "fp16_acc"})
@@ -788,7 +789,143 @@ class DraftEncodingTests(PluginTestCase):
         self.assertEqual(facts["trunk_encoding"]["roles"], ["router"])
         self.assertEqual(list(facts["draft_encoding"]), ["mtp_fc"])
         with self.assertRaisesRegex(Exception, "trunk"):
-            self.assemble(options={"trunk": "nvfp4"})
+            self.assemble(options={"trunk": "int8"})
+
+    def test_16_bit_target_matrices_are_held_in_nvfp4_weight_only_in_speed_with_exactness_relaxed(self):
+        # head and trunk auto in speed with exactness relaxed: NVFP4 codes the encoder makes, no padding, weight only
+        # (no calibrated activation scale), the prompt activations the plugin's prompt arithmetic; beside stored
+        # W4A4 matrices their roles are named under nvfp4_by_role
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        kernels.use_quality_mode("speed")
+        kernels.use_exactness("relaxed")
+        w = self.weight().to(self.where)
+        plugin = self.assemble(options={"trunk": "nvfp4"})["projections"]   # head auto: nvfp4
+        down = plugin.load({"weight": w[:32]}, "bf16", role="down")
+        odd = plugin.load({"weight": w}, "bf16", role="o")   # 40 rows: NVFP4 takes them unpadded
+        head = plugin.load({"weight": w[:32]}, "bf16", role="head")
+        router = plugin.load({"weight": w[:32]}, "bf16", role="router")
+        self.assertEqual((down.format, odd.format, head.format, router.format), ("nvfp4",) * 3 + ("bf16",))
+        self.assertIsNone(odd.out_rows)
+        codes = self.matrices.reencode({"weight": w[:32]}, "bf16", "nvfp4")[0]
+        self.assertTrue(self.torch.equal(down.tensors["codes"].view(self.torch.uint8),
+                                         codes["weight"].view(self.torch.uint8)))
+        facts = plugin.facts()
+        self.assertEqual((facts["trunk_encoding"]["encoded"], facts["trunk_encoding"]["chosen"]),
+                         ("nvfp4", "the trunk option"))
+        self.assertEqual((facts["head_encoding"]["encoded"], facts["head_encoding"]["chosen"]),
+                         ("nvfp4", "head auto in quality mode speed with exactness relaxed"))
+        self.assertEqual(facts["prompt_activations"]["nvfp4"], plugin.prompt)   # weight only, not W4A4's stored
+        self.assertEqual(plugin.decode_arithmetic("nvfp4"), "bf16")
+        for n in (3, 300):
+            x = self.torch.randn(n, 96, generator=self.torch.Generator().manual_seed(n)).to(self.where).to(w.dtype)
+            self.assertEqual(tuple(plugin.matmul(x, odd, prompt=long_call(x, plugin)).shape), (n, 40))
+
+    def test_grouped_epilogues_give_the_separate_calls_bits(self):
+        """projections:fused on the FP8 dot GEMV, the epilogues over a matrix's row parts: a gate|up product's gated
+        product (act_mul), a mix's gated stream sum (stream_sum, asked with its streams) and a b|a product's decay and
+        beta (softplus_decay), each output the bits of fused-norms' call after the plain product; a padded matrix,
+        other stream counts and prompt rows take none."""
+        if self.where != "cuda":
+            self.skipTest("the fused calls run on the FP8 dot GEMV")
+        from crit_kernels import build as kbuild
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        torch, norms = self.torch, kbuild.load("fused-norms")
+        g = torch.Generator().manual_seed(19)
+        plugin = self.assemble(options={"head": "stored", "decode_activations": "bf16"})["projections"]
+        gate_up = plugin.load({"weight": (torch.randn(512, 256, generator=g) * 0.1).to(self.where).bfloat16()},
+                              "bf16", role="gate_up")
+        up = plugin.load({"weight": (torch.randn(1024, 64, generator=g) * 0.1).to(self.where).bfloat16()}, "bf16",
+                         role="streams_up")
+        padded = plugin.load({"weight": (torch.randn(40, 256, generator=g) * 0.1).to(self.where).bfloat16()}, "bf16",
+                             role="o")
+        paths = (getattr(gate_up, "path", None), getattr(up, "path", None))
+        if paths != ("dot", "dot") or "act_mul" not in getattr(gate_up.dot, "GROUPED_EPILOGUES", ()):
+            del plugin, gate_up, up, padded
+            self.skipTest(f"no grouped epilogues on an FP8 dot GEMV here {paths}")
+        self.assertFalse(plugin.fuses(padded, "act_mul", 1, False))
+        self.assertFalse(plugin.fuses(up, ("stream_sum", 3), 1, False))
+        self.assertFalse(plugin.fuses(up, ("stream_sum", 4), 1, True))
+        self.assertFalse(plugin.fuses(up, "stream_sum", 1, False))   # its streams unsaid
+        for n in (1, 3, 16):
+            h = torch.randn(n, 256, generator=torch.Generator().manual_seed(n)).to(self.where).bfloat16()
+            self.assertTrue(plugin.fuses(gate_up, "act_mul", n, False))
+            both = plugin.matmul(h, gate_up, prompt=False)
+            for act, want in (("silu", norms.silu_mul(both)), ("gelu_tanh", norms.gelu_mul(both, approximate="tanh"))):
+                got = plugin.matmul(h, gate_up, prompt=False, epilogue=("act_mul", act))
+                self.assertTrue(torch.equal(got, want), (n, act))
+            a = torch.randn(n, 64, generator=torch.Generator().manual_seed(20 + n)).to(self.where).bfloat16()
+            gate = plugin.matmul(a, up, prompt=False)
+            for s in (2, 4, 8):
+                streams = torch.randn(n, s, 1024 // s, generator=torch.Generator().manual_seed(s)).to(
+                    self.where).bfloat16()
+                self.assertTrue(plugin.fuses(up, ("stream_sum", s), n, False))
+                want = norms.stream_sum(streams, gate=gate.view(n, s, 1024 // s), activation="sigmoid", scale=1.0 / s,
+                                        out_dtype=torch.bfloat16)
+                got = plugin.matmul(a, up, prompt=False, epilogue=("stream_sum", streams, "sigmoid", 1.0 / s))
+                self.assertTrue(torch.equal(got.view(torch.int16), want.view(torch.int16)), (n, s))
+            self.assertTrue(plugin.fuses(gate_up, "softplus_decay", n, False))
+            bias = torch.randn(256, generator=torch.Generator().manual_seed(30 + n)).to(self.where) * 2
+            rate = torch.rand(256, generator=torch.Generator().manual_seed(40 + n)).to(self.where) * 8
+            want = norms.softplus_decay(both[:, 256:], bias, rate, both[:, :256])
+            got = plugin.matmul(h, gate_up, prompt=False, epilogue=("softplus_decay", bias, rate))
+            for found, expect in zip(got, want):
+                self.assertTrue(torch.equal(found.view(torch.int32), expect.view(torch.int32)), n)
+        self.assertFalse(plugin.fuses(padded, "softplus_decay", 1, False))
+        with self.assertRaisesRegex(Exception, "fus"):
+            plugin.matmul(h, gate_up, prompt=True, epilogue=("act_mul", "silu"))
+
+    def test_fused_calls_give_the_separate_calls_bits(self):
+        """projections:fused on the FP8 dot GEMV: a mix's gates in the down product's epilogue (a matrix padded at load
+        among them), each output the bits of fused-norms' call after the plain product; no gated-product prologue,
+        and prompt rows and the option fusion off take no hook."""
+        if self.where != "cuda":
+            self.skipTest("the fused calls run on the FP8 dot GEMV")
+        from crit_kernels import build as kbuild
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        torch, norms = self.torch, kbuild.load("fused-norms")
+        g = torch.Generator().manual_seed(9)
+        options = {"head": "stored", "decode_activations": "bf16"}   # 16-bit decode rows: the dot GEMV
+        plugin = self.assemble(options=options)["projections"]
+        down = plugin.load({"weight": (torch.randn(96, 256, generator=g) * 0.1).to(self.where).bfloat16()}, "bf16",
+                           role="down")
+        mix = plugin.load({"weight": (torch.randn(40, 256, generator=g) * 0.1).to(self.where).bfloat16()}, "bf16",
+                          role="o")   # 40 rows: FP8 takes it padded to 48
+        paths = (getattr(down, "path", None), getattr(mix, "path", None))
+        if paths != ("dot", "dot"):
+            del plugin, down, mix   # a skip's traceback would keep them past the assembly's close
+            self.skipTest(f"no FP8 dot GEMV here {paths}")
+        self.assertEqual((mix.rows, mix.out_rows), (48, 40))
+        for n in (1, 3, 16):
+            both = torch.randn(n, 512, generator=torch.Generator().manual_seed(n)).to(self.where).bfloat16()
+            for hook in ("silu_mul", "gelu_mul", "gelu_tanh_mul"):   # the GEMV's prologue: measured slower, not offered
+                self.assertFalse(plugin.fuses(down, hook, n, False))
+            x = torch.randn(n, 256, generator=torch.Generator().manual_seed(50 + n)).to(self.where).bfloat16()
+            for rank in (32, 40):   # gates and weights, gates alone
+                with self.subTest(rows=n, rank=rank):
+                    act, weights = plugin.matmul(x, mix, prompt=False, epilogue=("silu_gates", rank, 4.0, 2.0))
+                    low = plugin.matmul(x, mix, prompt=False)
+                    want_act, want_weights = norms.silu_gates(low, rank, 4.0, 2.0, out_dtype=torch.bfloat16)
+                    self.assertTrue(torch.equal(act, want_act))
+                    if rank == 40:
+                        self.assertIsNone(weights)
+                    else:
+                        self.assertEqual(tuple(weights.shape), (n, 8))
+                        self.assertTrue(torch.equal(weights, want_weights))
+        self.assertFalse(plugin.fuses(mix, "silu_gates", 3, True))
+        self.assertFalse(plugin.fuses(mix, "rms_norm", 3, False))
+        with self.assertRaisesRegex(Exception, "fus"):
+            plugin.matmul(x, mix, prompt=True, epilogue=("silu_gates", 32, 4.0, 2.0))
+        with self.assertRaisesRegex(Exception, "fus"):
+            plugin.matmul(both, down, prompt=False, prologue="silu_mul")
+        off = self.assemble(options={**options, "fusion": "off"})["projections"]
+        self.assertFalse(off.fuses(off.load({"weight": torch.zeros(48, 256, device=self.where).bfloat16()}, "bf16",
+                                            role="o"), "silu_gates", 3, False))
 
     def test_mxfp8_matrices_take_the_asked_activations_else_their_stored_ones_in_speed_and_16_bit_ones_otherwise(self):
         from crit_plugins import kernels

@@ -194,5 +194,29 @@ class ExactPromptTests(PluginTestCase):
                           context=OnCuda())
 
 
+
+class ExactOperandTests(PluginTestCase):
+    """Exact is a matter of the operands as well as the order (docs/PLUGINS.md#exactness): on the prompt tile a prompt
+    row multiplies the decode rows' activations, never the prompt rows' own quantization, so a W8A16 decode
+    (decode_activations bf16) over W8A8 prompts keeps its prompt rows exact only by giving them the decode's 16-bit
+    rows. Read on the CPU from the routing alone (device_matrices.activation_form), no kernel run."""
+
+    def test_the_prompt_tile_multiplies_the_decode_rows_activations(self):
+        from types import SimpleNamespace
+        from crit_plugins.assemble import load_module
+        matrices = load_module(self.registry()["quantized-projections"]).device_matrices
+        mma = SimpleNamespace(QUANTIZED=("fp8_rows",))
+        def matrix(gemm, decode):
+            return SimpleNamespace(mma=mma, format="fp8:channel", decode_rows=16, gemv_rows=0, tile_rows=64, gemm=gemm,
+                                   mma_acts={"decode": decode, "prompt": "fp8_rows"})
+        # decode rows in 16 bits beside W8A8 prompt rows: the tile's prompt rows read 16-bit rows, the decode's
+        self.assertIsNone(matrices.activation_form(matrix("tile", "bf16"), 100, True))
+        self.assertIsNone(matrices.activation_form(matrix("tile", "bf16"), 8, True))   # a short chunk, padded
+        # through another GEMM a prompt row multiplies its own FP8 rows: other operands, so not exact
+        self.assertEqual(matrices.activation_form(matrix("provider", "bf16"), 32, True), "fp8_rows")
+        # decode and prompt in FP8 alike: the tile's prompt rows read the same FP8 rows
+        self.assertEqual(matrices.activation_form(matrix("tile", "fp8_rows"), 100, True), "fp8_rows")
+
+
 if __name__ == "__main__":
     unittest.main()

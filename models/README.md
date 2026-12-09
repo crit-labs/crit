@@ -14,6 +14,11 @@ A model plugin fills the engine's `model` slot ([Plugins](../docs/PLUGINS.md)); 
 technique's or the engine's own. Core knows no model: what an architecture computes is the model plugin's, and the
 general mechanism behind it is here.
 
+A model plugin computes rows' numbers, so it states their level per phase as the other computing slots' plugins do:
+the lowest its blocks state, each block taking its strict path where the engine asks more than `relaxed`, and None
+where its own arithmetic is element-wise glue ([the model's own blocks](../docs/PLUGINS.md#the-models-own-blocks)). A
+new block either states its levels in `exactness()` or is named glue in model-template's `blocks.GLUE`.
+
 ## An engine's model plugin
 
 ```sh

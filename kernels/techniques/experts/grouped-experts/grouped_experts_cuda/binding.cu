@@ -158,6 +158,52 @@ void combine(const torch::Tensor& y, const torch::Tensor& ids, const torch::Tens
        "combine");
 }
 
+static int kind_of(const torch::Tensor& t, const char* name) {
+    if(t.scalar_type() == torch::kFloat32) return 0;
+    if(t.scalar_type() == torch::kBFloat16) return 1;
+    TORCH_CHECK(t.scalar_type() == torch::kFloat16, name, " is FP32, BF16 or FP16");
+    return 2;
+}
+
+void combine_add(const torch::Tensor& y, const torch::Tensor& ids, const torch::Tensor& weights,
+                 const std::optional<torch::Tensor>& slots, int64_t experts, bool skip_negative, const torch::Tensor& rows,
+                 const std::optional<torch::Tensor>& gate, int64_t act, torch::Tensor& out) {
+    const c10::cuda::CUDAGuard guard(y.device());
+    typed(y, "y", torch::kFloat32);
+    typed(weights, "weights", torch::kFloat32);
+    TORCH_CHECK(rows.is_cuda() && out.is_cuda(), "rows and out are on the device");
+    const long long* ids64;
+    const int* ids32;
+    ids_of(ids, ids64, ids32);
+    TORCH_CHECK(ids.dim() == 2 && weights.sizes() == ids.sizes(), "ids and weights are [tokens][top]");
+    const int64_t tokens = ids.size(0), top = ids.size(1), hidden = out.size(1);
+    TORCH_CHECK(out.dim() == 2 && out.size(0) == tokens && out.stride(1) == 1 && y.size(0) >= tokens * top &&
+                    y.size(1) == hidden, "y is [routes][hidden] and out [tokens][hidden], its rows contiguous");
+    TORCH_CHECK(rows.dim() == 2 && rows.size(0) == tokens && rows.size(1) == hidden && rows.stride(1) == 1,
+                "rows are [tokens][hidden], each contiguous");
+    gx::Add add;
+    add.rows = rows.data_ptr();
+    add.rows_kind = kind_of(rows, "rows");
+    add.rows_stride = rows.stride(0);
+    add.act = static_cast<int>(act);
+    if(act != -1) {
+        TORCH_CHECK(gate && gate->defined(), "a gated add has a gate");
+        TORCH_CHECK(gate->is_cuda(), "the gate is on the device");
+        TORCH_CHECK(gate->numel() == tokens && (gate->dim() == 1 || (gate->dim() == 2 && gate->size(1) == 1)),
+                    "the gate is one value a token, [tokens] or [tokens][1]");
+        add.gate = gate->data_ptr();
+        add.gate_kind = kind_of(*gate, "gate");
+        add.gate_stride = gate->stride(0);
+    }
+    add.out = out.data_ptr();
+    add.out_kind = kind_of(out, "out");
+    add.out_stride = out.stride(0);
+    ok(gx::enqueue_combine(y.data_ptr<float>(), ids64, ids32, weights.data_ptr<float>(), slots_of(slots, experts),
+                           static_cast<int>(experts), static_cast<int>(tokens), static_cast<int>(top),
+                           static_cast<int>(hidden), skip_negative, nullptr, at::cuda::getCurrentCUDAStream(), add),
+       "combine_add");
+}
+
 void quantize_e2m1x2(const torch::Tensor& x, double global, torch::Tensor& values, torch::Tensor& scales) {
     const c10::cuda::CUDAGuard guard(x.device());
     typed(x, "x", torch::kFloat32);
@@ -272,6 +318,32 @@ void fp4_inputs(const torch::Tensor& x, int64_t top, const torch::Tensor& store,
        "fp4_inputs");
 }
 
+void plan_fp4_inputs(const torch::Tensor& ids, const std::optional<torch::Tensor>& slots, int64_t experts,
+                     const torch::Tensor& x, int64_t top, const torch::Tensor& store, c10::ArrayRef<int64_t> layout,
+                     torch::Tensor& item_slot, torch::Tensor& item_routes, torch::Tensor& item_count,
+                     torch::Tensor& codes, torch::Tensor& scales) {
+    const c10::cuda::CUDAGuard guard(x.device());
+    const gx::Layout L = layout_of(layout);
+    typed(x, "x", torch::kBFloat16);
+    typed(codes, "codes", torch::kUInt8);
+    typed(scales, "scales", torch::kUInt8);
+    store_of(store, L);
+    const long long* ids64;
+    const int* ids32;
+    ids_of(ids, ids64, ids32);
+    TORCH_CHECK(x.dim() == 2 && x.size(1) == L.hidden && ids.numel() == x.size(0) * top,
+                "x is [tokens][hidden], ids [tokens][top]");
+    TORCH_CHECK(codes.dim() == 2 && codes.size(1) == L.hidden / 2 && codes.size(0) >= x.size(0) * top &&
+                    scales.dim() == 2 && scales.size(1) == L.hidden / 16 && scales.size(0) >= x.size(0) * top,
+                "codes is [routes][hidden / 2], scales [routes][hidden / 16]");
+    ok(gx::enqueue_plan_fp4_inputs(ids64, ids32, static_cast<int>(ids.numel()), static_cast<int>(experts),
+                                   slots_of(slots, experts), reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+                                   static_cast<int>(top), store.data_ptr<uint8_t>(), L,
+                                   items_of(item_slot, item_routes, item_count), codes.data_ptr<uint8_t>(),
+                                   scales.data_ptr<uint8_t>(), at::cuda::getCurrentCUDAStream()),
+       "plan_fp4_inputs");
+}
+
 void fp4_gate_up(const torch::Tensor& codes, const torch::Tensor& scales, const torch::Tensor& store,
                  c10::ArrayRef<int64_t> layout, const torch::Tensor& item_slot, const torch::Tensor& item_routes,
                  const torch::Tensor& item_count, torch::Tensor& h_codes, torch::Tensor& h_scales, int64_t tokens, int64_t tile) {
@@ -312,6 +384,92 @@ void fp4_down(const torch::Tensor& h_codes, const torch::Tensor& h_scales, const
                             items_of(item_slot, item_routes, item_count), y.data_ptr<float>(),
                             at::cuda::getCurrentCUDAStream(), static_cast<int>(tokens), static_cast<int>(tile)),
        "fp4_down");
+}
+
+namespace {
+void layer_call(const torch::Tensor& ids, const std::optional<torch::Tensor>& slots, int64_t experts, const torch::Tensor& x,
+                int64_t top, const torch::Tensor& store, c10::ArrayRef<int64_t> layout, torch::Tensor& item_slot,
+                torch::Tensor& item_routes, torch::Tensor& item_count, torch::Tensor& codes, torch::Tensor& scales,
+                torch::Tensor& h_codes, torch::Tensor& h_scales, torch::Tensor& y, torch::Tensor& sync,
+                const gx::LayerRoute* route) {
+    const c10::cuda::CUDAGuard guard(x.device());
+    const gx::Layout L = layout_of(layout);
+    typed(x, "x", torch::kBFloat16);
+    typed(codes, "codes", torch::kUInt8);
+    typed(scales, "scales", torch::kUInt8);
+    typed(h_codes, "h_codes", torch::kUInt8);
+    typed(h_scales, "h_scales", torch::kUInt8);
+    typed(y, "y", torch::kFloat32);
+    typed(sync, "sync", torch::kInt32);
+    store_of(store, L);
+    const long long* ids64;
+    const int* ids32;
+    ids_of(ids, ids64, ids32);
+    const int64_t routes = x.size(0) * top;
+    TORCH_CHECK(x.dim() == 2 && x.size(1) == L.hidden && ids.numel() == routes, "x is [tokens][hidden], ids [tokens][top]");
+    TORCH_CHECK(routes >= 1 && routes <= gx::kLayerRoutes, "the layer launch takes 1 to ", gx::kLayerRoutes,
+                " routes, not ", routes);
+    TORCH_CHECK(codes.dim() == 2 && codes.size(1) == L.hidden / 2 && codes.size(0) >= routes && scales.dim() == 2 &&
+                    scales.size(1) == L.hidden / 16 && scales.size(0) >= routes,
+                "codes is [routes][hidden / 2], scales [routes][hidden / 16]");
+    TORCH_CHECK(h_codes.dim() == 2 && h_codes.size(1) == L.inter / 2 && h_codes.size(0) >= routes &&
+                    h_scales.dim() == 2 && h_scales.size(1) == L.inter / 16 && h_scales.size(0) >= routes,
+                "h_codes is [routes][inter / 2], h_scales [routes][inter / 16]");
+    TORCH_CHECK(y.dim() == 2 && y.size(1) == L.hidden && y.size(0) >= routes, "y is [routes][hidden]");
+    TORCH_CHECK(sync.numel() == gx::kLayerSync, "sync holds ", gx::kLayerSync, " int32s");
+    ok(gx::enqueue_fp4_layer(ids64, ids32, static_cast<int>(routes), static_cast<int>(experts), slots_of(slots, experts),
+                             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), static_cast<int>(top),
+                             store.data_ptr<uint8_t>(), L, items_of(item_slot, item_routes, item_count),
+                             codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(), h_codes.data_ptr<uint8_t>(),
+                             h_scales.data_ptr<uint8_t>(), y.data_ptr<float>(), sync.data_ptr<int>(),
+                             at::cuda::getCurrentCUDAStream(), route),
+       route ? "fp4_layer_routed" : "fp4_layer");
+}
+}  // namespace
+
+void fp4_layer(const torch::Tensor& ids, const std::optional<torch::Tensor>& slots, int64_t experts, const torch::Tensor& x,
+               int64_t top, const torch::Tensor& store, c10::ArrayRef<int64_t> layout, torch::Tensor& item_slot,
+               torch::Tensor& item_routes, torch::Tensor& item_count, torch::Tensor& codes, torch::Tensor& scales,
+               torch::Tensor& h_codes, torch::Tensor& h_scales, torch::Tensor& y, torch::Tensor& sync) {
+    layer_call(ids, slots, experts, x, top, store, layout, item_slot, item_routes, item_count, codes, scales, h_codes,
+               h_scales, y, sync, nullptr);
+}
+
+void fp4_layer_routed(const torch::Tensor& logits, const std::optional<torch::Tensor>& bias, int64_t softmax,
+                      int64_t before, int64_t renormalize, double epsilon, double floor, double scaling, int64_t round,
+                      torch::Tensor& ids, torch::Tensor& weights, const std::optional<torch::Tensor>& slots,
+                      const torch::Tensor& x, int64_t top, const torch::Tensor& store, c10::ArrayRef<int64_t> layout,
+                      torch::Tensor& item_slot, torch::Tensor& item_routes, torch::Tensor& item_count,
+                      torch::Tensor& codes, torch::Tensor& scales, torch::Tensor& h_codes, torch::Tensor& h_scales,
+                      torch::Tensor& y, torch::Tensor& sync) {
+    const auto dtype = logits.scalar_type();
+    TORCH_CHECK(logits.is_cuda() && (dtype == torch::kFloat32 || dtype == torch::kBFloat16 || dtype == torch::kFloat16) &&
+                    logits.dim() == 2 && logits.stride(1) == 1 && logits.size(0) == x.size(0),
+                "logits are [tokens][experts] FP32, BF16 or FP16 CUDA rows");
+    TORCH_CHECK(ids.is_contiguous() && ids.scalar_type() == torch::kInt64 && ids.dim() == 2 &&
+                    ids.size(0) == x.size(0) && ids.size(1) == top,
+                "ids (out) are [tokens][top] int64");
+    TORCH_CHECK(weights.is_cuda() && weights.is_contiguous() && weights.scalar_type() == torch::kFloat32 &&
+                    weights.sizes() == ids.sizes(),
+                "weights (out) are [tokens][top] FP32");
+    TORCH_CHECK(round >= 0 && round <= 2, "round is 0 (none), 1 (BF16) or 2 (FP16)");
+    gx::LayerRoute route;
+    route.logits = logits.data_ptr();
+    route.ld = static_cast<int>(logits.stride(0));
+    route.logits_dtype = dtype == torch::kBFloat16 ? 1 : dtype == torch::kFloat16 ? 2 : 0;
+    if(bias && bias->defined() && bias->numel()) {
+        TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() && bias->scalar_type() == torch::kFloat32 &&
+                        bias->numel() == logits.size(1),
+                    "bias is [experts] FP32");
+        route.bias = bias->data_ptr<float>();
+    }
+    route.softmax = static_cast<int>(softmax), route.before = static_cast<int>(before);
+    route.renormalize = static_cast<int>(renormalize);
+    route.epsilon = static_cast<float>(epsilon), route.floor = static_cast<float>(floor);
+    route.scaling = static_cast<float>(scaling), route.round = static_cast<int>(round);
+    route.weights = weights.data_ptr<float>();
+    layer_call(ids, slots, logits.size(1), x, top, store, layout, item_slot, item_routes, item_count, codes, scales,
+               h_codes, h_scales, y, sync, &route);
 }
 
 void fp4_rows(const torch::Tensor& rows, int64_t div, const torch::Tensor& item_slot, const torch::Tensor& item_routes,
@@ -398,6 +556,30 @@ void fp8_inputs(const torch::Tensor& rows, int64_t div, const torch::Tensor& ite
                               static_cast<int>(K), items_of(item_slot, item_routes, item_count), codes.data_ptr<uint8_t>(),
                               scales.data_ptr<float>(), at::cuda::getCurrentCUDAStream()),
        "fp8_inputs");
+}
+
+void plan_fp8_inputs(const torch::Tensor& ids, const std::optional<torch::Tensor>& slots, int64_t experts,
+                     const torch::Tensor& rows, int64_t div, torch::Tensor& item_slot, torch::Tensor& item_routes,
+                     torch::Tensor& item_count, torch::Tensor& codes, torch::Tensor& scales) {
+    const c10::cuda::CUDAGuard guard(rows.device());
+    typed(rows, "rows", torch::kBFloat16);
+    typed(codes, "codes", torch::kUInt8);
+    typed(scales, "scales", torch::kFloat32);
+    const long long* ids64;
+    const int* ids32;
+    ids_of(ids, ids64, ids32);
+    TORCH_CHECK(rows.dim() == 2 && rows.size(1) % 128 == 0, "rows are [..][K], K a multiple of 128");
+    const int64_t K = rows.size(1);
+    TORCH_CHECK(ids.numel() == rows.size(0) * div, "ids are [rows][div]");
+    TORCH_CHECK(codes.dim() == 2 && codes.size(1) == K && scales.dim() == 2 && scales.size(1) == K / 128 &&
+                    scales.size(0) == codes.size(0) && codes.size(0) >= rows.size(0) * div,
+                "codes are [routes][K], scales [routes][K / 128]");
+    ok(gx::enqueue_plan_fp8_inputs(ids64, ids32, static_cast<int>(ids.numel()), static_cast<int>(experts),
+                                   slots_of(slots, experts), reinterpret_cast<const __nv_bfloat16*>(rows.data_ptr()),
+                                   static_cast<int>(div), static_cast<int>(K),
+                                   items_of(item_slot, item_routes, item_count), codes.data_ptr<uint8_t>(),
+                                   scales.data_ptr<float>(), at::cuda::getCurrentCUDAStream()),
+       "plan_fp8_inputs");
 }
 
 void fp8_gate_up(const torch::Tensor& codes, const torch::Tensor& scales, const torch::Tensor& store,

@@ -48,8 +48,10 @@ class DeviceExpertsTests(PluginTestCase):
         return x.to(device), ids.to(device), torch.rand(tokens, top, generator=g).to(device)
 
     def test_many_routes_batched_equal_each_alone_and_the_host_block(self):
+        # What exactness() states: a token's bits alone (decoded) are its bits in a 70-token call (a prompt chunk)
         torch = __import__("torch") if self.device() else None
         experts = self.wide(torch)
+        self.assertEqual(experts.exactness(), {"decode": "row-exact", "prompt": "exact"})
         x, ids, w = self.routes(torch, 70, 4, 16, 5)
         out = experts.forward(2, x, ids, w)
         for first, count in ((0, 1), (33, 1), (10, 9)):

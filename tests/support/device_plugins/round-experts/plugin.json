@@ -10,7 +10,8 @@
     "experts:source"
   ],
   "provides": [
-    "rounds:experts"
+    "rounds:experts",
+    "packed:experts"
   ],
   "devices": [
     "cuda"

@@ -660,6 +660,8 @@ class _StepCallbacks(ctypes.Structure):
 
 _LAUNCH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)
 _WAIT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+_LAUNCH_PACKED = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                                  ctypes.c_uint32)
 
 
 class _StepRounds(ctypes.Structure):
@@ -669,7 +671,9 @@ class _StepRounds(ctypes.Structure):
                 ("widths", ctypes.POINTER(ctypes.c_int32)), ("slot_session", ctypes.POINTER(ctypes.c_uint64)),
                 ("last", ctypes.POINTER(ctypes.c_uint32)), ("runs", ctypes.POINTER(ctypes.c_uint64)),
                 ("logprobs", ctypes.c_void_p), ("top_ids", ctypes.c_void_p), ("top_logprobs", ctypes.c_void_p),
-                ("top", ctypes.c_uint32), ("boundary", ctypes.POINTER(ctypes.c_uint32)), ("masks", ctypes.c_uint32)]
+                ("top", ctypes.c_uint32), ("boundary", ctypes.POINTER(ctypes.c_uint32)), ("masks", ctypes.c_uint32),
+                ("buckets", ctypes.POINTER(ctypes.c_int32)), ("max_buckets", ctypes.c_uint32),
+                ("launch_packed", _LAUNCH_PACKED)]
 
 
 class NativeRounds:
@@ -707,10 +711,16 @@ class NativeRounds:
     stream. Core then runs constrained requests in native rounds and calls the model's commit() after every round
     that ran one: the step engine checks the slot's token against the set staged, appends it to the request's
     matcher once Core keeps it, and stages the matcher's next set, before Core launches the next round. Without
-    stage, a constrained request decodes through step()."""
+    stage, a constrained request decodes through step().
+
+    Packed rounds (ragged verify, crit_plugins.rounds): `buckets` the address of the engine's int32 array of max_rows
+    entries, read with the widths before each round: r rows run the packed round buckets[r - 1] (an index below
+    max_buckets) through launch_packed(user, rows, width, logprobs, bucket), -1 the rectangular one through launch.
+    cuda()'s packed_graphs ({logprobs: {(rows, width, bucket): CUgraphExec}}) registers them."""
 
     def __init__(self, launch, wait, user, block, row_stride, entry_bytes, max_rows, widths, widest, keep=(),
-                 telemetry=0, counters=0, logprobs=0, top_ids=0, top_logprobs=0, top=0, stage=None):
+                 telemetry=0, counters=0, logprobs=0, top_ids=0, top_logprobs=0, top=0, stage=None, buckets=0,
+                 max_buckets=0, launch_packed=None):
         if entry_bytes not in (4, 8) or max_rows < 1 or not widths or widest < 0:
             raise ValueError("native rounds: entries of 4 or 8 bytes, the widths' array and the widest round")
         if top and not (logprobs and top_ids and top_logprobs):
@@ -722,11 +732,15 @@ class NativeRounds:
         self._last = (ctypes.c_uint32 * 3)()
         self._runs = (ctypes.c_uint64 * 3)()
         self._boundary = (ctypes.c_uint32 * 1)()
-        self._launch, self._wait, self._keep = launch, wait, keep
+        self._launch, self._wait, self._keep, self._launch_packed = launch, wait, keep, launch_packed
+        if bool(buckets) != bool(launch_packed is not None and max_buckets):
+            raise ValueError("native packed rounds give their buckets' array, its bucket count and launch_packed")
+        self._buckets = ctypes.cast(int(buckets), ctypes.POINTER(ctypes.c_int32)) if buckets else None
         self.struct = _StepRounds(user, launch, wait, block, row_stride, entry_bytes, max_rows, int(telemetry),
                                   int(counters), int(widest), self._widths, self._slots, self._last, self._runs,
                                   int(logprobs or 0), int(top_ids or 0), int(top_logprobs or 0), int(top),
-                                  self._boundary, 1 if stage is not None else 0)
+                                  self._boundary, 1 if stage is not None else 0, self._buckets, int(max_buckets),
+                                  launch_packed if launch_packed is not None else _LAUNCH_PACKED())
         self.max_rows, self._handles, self._close = max_rows, {}, None
         self.stage = stage
         # The result block as Core reads it, for a constrained slot's token (emitted).
@@ -754,7 +768,8 @@ class NativeRounds:
 
     @classmethod
     def cuda(cls, library, stream, graphs, block, row_stride, entry_bytes, max_rows, max_width, widths, widest,
-             telemetry=0, counters=0, logprobs=0, top_ids=0, top_logprobs=0, top=0, logprob_graphs=None, stage=None):
+             telemetry=0, counters=0, logprobs=0, top_ids=0, top_logprobs=0, top=0, logprob_graphs=None, stage=None,
+             packed_graphs=None, buckets=0, max_buckets=0):
         lib = ctypes.CDLL(str(Path(library).resolve()))
         lib.crit_rounds_cuda_open.restype = ctypes.c_void_p
         lib.crit_rounds_cuda_open.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
@@ -777,9 +792,31 @@ class NativeRounds:
             raise NativeError("native rounds: " + message.value.decode("utf-8", "replace"))
         launch = _LAUNCH(ctypes.cast(lib.crit_rounds_cuda_launch, ctypes.c_void_p).value)
         wait = _WAIT(ctypes.cast(lib.crit_rounds_cuda_wait, ctypes.c_void_p).value)
-        rounds = cls(launch, wait, user, block, row_stride, entry_bytes, max_rows, widths, widest, keep=(lib, tables),
-                     telemetry=telemetry, counters=counters, logprobs=logprobs, top_ids=top_ids,
-                     top_logprobs=top_logprobs, top=top, stage=stage)
+        packed, launch_packed = (), None
+        if packed_graphs:
+            def bucket_table(found):
+                out = (ctypes.c_uint64 * (max_rows * (max_width + 1) * max_buckets))()
+                for (rows, width, bucket), handle in found.items():
+                    if not (1 <= rows <= max_rows and 0 <= width <= max_width and 0 <= bucket < max_buckets):
+                        raise ValueError(f"a packed graph for {rows} rows at width {width}, bucket {bucket}, is "
+                                         "outside the table")
+                    out[((rows - 1) * (max_width + 1) + width) * max_buckets + bucket] = int(handle)
+                return out
+            plain = packed_graphs[False]
+            packed = (bucket_table(plain), bucket_table(packed_graphs.get(True, plain)))
+            lib.crit_rounds_cuda_packed.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
+                                                    ctypes.POINTER(ctypes.c_uint64)]
+            if lib.crit_rounds_cuda_packed(user, max_buckets, packed[0], packed[1]):
+                message = ctypes.create_string_buffer(512)
+                lib.crit_rounds_cuda_error(message, 512)
+                lib.crit_rounds_cuda_close(user)
+                raise NativeError("native packed rounds: " + message.value.decode("utf-8", "replace"))
+            launch_packed = _LAUNCH_PACKED(ctypes.cast(lib.crit_rounds_cuda_launch_packed, ctypes.c_void_p).value)
+        rounds = cls(launch, wait, user, block, row_stride, entry_bytes, max_rows, widths, widest,
+                     keep=(lib, tables, packed), telemetry=telemetry, counters=counters, logprobs=logprobs,
+                     top_ids=top_ids, top_logprobs=top_logprobs, top=top, stage=stage,
+                     buckets=buckets if packed_graphs else 0, max_buckets=max_buckets if packed_graphs else 0,
+                     launch_packed=launch_packed)
         rounds._close = lambda: lib.crit_rounds_cuda_close(user)
         return rounds
 

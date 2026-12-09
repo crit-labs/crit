@@ -12,6 +12,19 @@ class SoftmaxAttentionTests(PluginTestCase):
     def test_it_has_the_attention_interface(self):
         self.assertImplements(self.assemble(USE))
 
+    def test_it_takes_the_output_gate_only_where_its_kernels_fuse_it(self):
+        # attention:fused: sigmoid_mul on decode rows and rounds through crit's kernels on CUDA, unless fusion is off;
+        # a call fuses() refuses raises before it reads anything
+        attention = self.assemble(USE)["attention"]
+        cuda = attention.device_form.kernels is not None and self.device() == "cuda"
+        self.assertEqual(attention.fuses("sigmoid_mul", False), cuda)
+        self.assertFalse(attention.fuses("sigmoid_mul", True))
+        self.assertFalse(attention.fuses("gated_add", False))
+        self.assertFalse(self.assemble(USE, options={"fusion": "off"})["attention"].fuses("sigmoid_mul", False))
+        if not cuda:
+            with self.assertRaisesRegex(ValueError, "takes no fused sigmoid_mul"):
+                attention.forward(0, None, None, None, epilogue=("sigmoid_mul", None))
+
     def test_one_visible_row_returns_its_value_and_masks_hold(self):
         parts = self.assemble(USE)
         kv, attention = parts["kv_cache"], parts["attention"]
@@ -71,15 +84,83 @@ class SoftmaxAttentionTests(PluginTestCase):
         self.assertEqual(made("row-exact", reader="flash").device_form.prompt_reader, "decode")   # a flash prompt chunk
         # What the rows keep, for Core to compare with what is asked.
         self.assertEqual(made("exact").exactness(), {"decode": "row-exact", "prompt": "exact"})
-        self.assertEqual(made(None).exactness(), {"decode": "row-exact", "prompt": "row-exact"} if kernel else {})
-        self.assertEqual(made(None, reader="flash").exactness(),
-                         {"decode": "row-exact", "prompt": "repeatable"} if kernel else {})
+        # (the torch path's prompt chunk is one SDPA over its queries: repeatable)
+        self.assertEqual(made(None).exactness(), {"decode": "row-exact", "prompt": "row-exact" if kernel else "repeatable"})
+        self.assertEqual(made(None, reader="flash").exactness(), {"decode": "row-exact", "prompt": "repeatable"})
         # An option set to one reader is that reader, whatever is asked.
         self.assertEqual(made("exact", prompt_reader="prefill").device_form.prompt_reader, "prefill")
         self.assertEqual(made("repeatable", prompt_reader="decode").device_form.prompt_reader, "decode")
         with self.assertRaisesRegex(ValueError, "prompt_reader decode \\(auto, for the exact prompt rows the "
                                                 "configuration's exactness asks\\).*int8_qk"):
             made("exact", int8_qk=True)
+
+    def test_prompt_precision_is_quality_mode_speeds_and_off_by_default(self):
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        form = self.assemble(USE)["attention"].device_form
+        self.assertEqual(form.prompt_precision, "16-bit")
+        self.assertNotIn("prompt_precision", self.assemble(USE)["attention"].facts())
+        for mode in (None, "preserve"):
+            kernels.use_quality_mode(mode)
+            with self.assertRaisesRegex(ValueError, "prompt_precision int8-fp8 is quality mode speed's"):
+                self.assemble(USE, options={"prompt_precision": "int8-fp8"})
+        kernels.use_quality_mode("speed")
+        attention = self.assemble(USE, options={"prompt_precision": "int8-fp8"})["attention"]
+        self.assertEqual(attention.device_form.prompt_precision, "int8-fp8")
+        self.assertRegex(attention.facts()["prompt_precision"], "^int8-fp8 \\(quality mode speed\\): prompt chunks")
+        # Not with prompt rows read as decode rows (exact), asked or chosen by auto
+        with self.assertRaisesRegex(ValueError, "prompt_reader decode reads prompt rows as decode rows"):
+            self.assemble(USE, options={"prompt_precision": "int8", "prompt_reader": "decode"})
+        kernels.use_exactness({"decode": "row-exact", "prompt": "exact"})
+        with self.assertRaisesRegex(ValueError, "prompt_reader decode reads prompt rows as decode rows"):
+            self.assemble(USE, options={"prompt_precision": "int8"})
+
+    def test_a_low_prompt_chunk_where_the_kernel_serves_the_16_bit_reader_elsewhere(self):
+        # A stand-in kernel: _chunk() sends a prompt chunk to prefill_low where low_prompt() serves the pool and the
+        # call has no sliding window or distance bias, to the 16-bit prefill otherwise, and keeps why for the facts
+        import types
+        import torch
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        form = self.assemble(USE, options={"prompt_precision": "int8-fp8"})["attention"].device_form
+        calls, refuse = [], {"why": None}
+
+        def low_prompt(d, dv, dtype, kind, qk, pv, device, group):
+            return refuse["why"]
+
+        def prefill_low(q, k, v, kind, table, position, page, **kw):
+            calls.append(("low", kw["qk"], kw["pv"], kw["group"]))
+
+        def prefill(q, k, v, kind, table, position, page, **kw):
+            calls.append(("16-bit", kw.get("sliding"), "bias" in kw))
+        real = form.kernels
+
+        class Stand(types.SimpleNamespace):
+            def __getattr__(self, name):   # what the stand-in leaves out (the facts' tiles on a GPU): the kernel's
+                return getattr(real, name)
+        form.kernels = Stand(low_prompt=low_prompt, prefill_low=prefill_low, prefill=prefill,
+                             cuda_prompt=lambda *a: False)
+        pages = (torch.zeros(1), torch.zeros(1))
+        pool = types.SimpleNamespace(head_dim=64, value_dim=64, dtype="bf16", page=16, layers={0: 0},
+                                     layer_pages=lambda layer: pages)
+        q = torch.zeros(4, 2, 64, dtype=torch.bfloat16)
+        form._chunk(0, q, pool, None, 0, 0.125, torch.empty_like(q), None, None)
+        form._sliding = 8
+        form._chunk(0, q, pool, None, 0, 0.125, torch.empty_like(q), None, None)
+        form._sliding = 0
+        form._chunk(0, q, pool, None, 0, 0.125, torch.empty_like(q), None, None, bias=torch.zeros(1))
+        form._chunk(0, q, pool, None, 0, 0.125, torch.empty(4, 2, 64), None, None)   # FP32 outputs
+        self.assertEqual(calls, [("low", "int8", "fp8", 64), ("16-bit", 8, False), ("16-bit", 0, True),
+                                 ("16-bit", 0, False)])
+        self.assertEqual(form.facts()["prompt_precision_pools"], {"bf16 d64": "low-prefill"})
+        refuse["why"] = "FP8 P V needs FP8 tensor cores"
+        pool.dtype = "int8"
+        calls.clear()
+        form._chunk(0, q, pool, None, 0, 0.125, torch.empty_like(q), None, None)
+        self.assertEqual(calls, [("16-bit", 0, False)])
+        self.assertEqual(form.facts()["prompt_precision_pools"]["int8 d64"], "FP8 P V needs FP8 tensor cores")
 
     def test_its_facts_say_how_this_gpu_reads_wide_windows(self):
         attention = self.assemble(USE)["attention"]

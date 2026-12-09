@@ -8,8 +8,10 @@
   ],
   "provides": [
     "rounds:norms",
+    "packed:norms",
     "prompts:norms",
-    "norms:fused"
+    "norms:fused",
+    "norms:lanes"
   ],
   "devices": [
     "cuda",
@@ -68,6 +70,10 @@
         "about": "Fused forms of the norms slot's own calls where a layer runs them back to back: one launch where the calls (silu_gates: with torch's divide and fill between them) take two or more, each output the values the separate calls give (the norms slot's conformance checks they agree)."
       },
       "prompts:norms": {
+        "methods": {}
+      },
+      "norms:lanes": {
+        "about": "Every call safe on a branch's stream (crit_plugins.branches): the calls share no buffer in stream order, or keep one per lane (crit_plugins.branches.lane()), so the model plugin may run them on a second stream beside the main stream's",
         "methods": {}
       }
     }

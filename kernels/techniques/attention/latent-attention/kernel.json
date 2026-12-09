@@ -43,6 +43,17 @@
       },
       "yardstick": {"library": "FlashInfer BatchMLAPagedAttentionWrapper with causal prompt rows"},
       "bench": "bench.py:Prompt"
+    },
+    "fused": {
+      "what": "a prompt chunk read as windows of up to 64 columns (attend(fused=True)): each program a tile of the window structure's, reading its partitions in turn and folding them as the merge does, at the window structure's knobs (its table: the same PIECE and PARTS, one order a shape), so a prompt token has the bits of the same position decoded, with no partials; the prompt reader of an engine that asks exact prompt rows (attention-state's prompt_reader decode)",
+      "call": "attend",
+      "rows": [1, 1048576],
+      "tune_rows": [64, 512, 2048],
+      "key": ["R", "P", "H", "PAGE", "KIND"],
+      "exactness": "exact",
+      "bits_of": "window",
+      "yardstick": {"library": "FlashInfer BatchMLAPagedAttentionWrapper with causal prompt rows"},
+      "bench": "bench.py:Fused"
     }
   }
 }

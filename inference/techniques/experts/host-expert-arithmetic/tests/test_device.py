@@ -46,7 +46,7 @@ class HostArithmeticDeviceTests(PluginTestCase):
 
     def test_it_states_the_level_its_loaded_rows_keep(self):
         p = self.assemble(options={"activations": "int8"})["projections"]
-        self.assertEqual(p.exactness(), {})
+        self.assertEqual(p.exactness(), {"decode": None, "prompt": None})
         p.load(stored(torch.Generator().manual_seed(2), 96, 256), "nvfp4")
         self.assertEqual(p.exactness(), {"decode": "declared", "prompt": "declared"})   # the declared order, on the CPU
         p.load({"weight": torch.randn(4, 64)}, "bf16")   # a 16-bit matrix: torch, one row at a time, in both phases

@@ -7,7 +7,31 @@ table, so an expert can sit in the plugin's own store, a residency cache's slots
 A call groups its routes by expert on the device (a one-block stable sort for up to 1,024 routes, a stable device
 sort beyond, on keys of the narrowest type that holds an expert's index: a radix sort makes a pass a byte), runs every routed expert's gate/up rows, SwiGLU and down rows once for all of its routes on BF16 tensor
 cores, and sums each token's routes in route order. No host synchronization: every grid is launched at its largest
-size and exits on the device's item count, so a call at a fixed token count is captured in a CUDA graph.
+size and exits on the device's item count, so a call at a fixed token count is captured in a CUDA graph. The fp4 and
+fp8 arithmetics' calls of up to 1,024 routes plan and quantize their inputs in one launch (`plan.cuh`'s one-block
+plan as the first block, every route's operands at its own expert in the others: the same items and operands, one
+launch less; `CRIT_MERGE=0`, the kernel core's ablation switch, runs them apart).
+
+An fp4 call of up to 32 routes in decode items (`LAYER_ROUTES`: a decode round's few tokens) runs its plan,
+operands, gate/up and down rows as **one persistent launch** (`fp4_layer`, the kernel core's tasks): the device's
+resident blocks each plan the routes in one warp (the one-block plan's items, by the same sort network), then take
+tasks in queue order, every route's operands, each item's gate/up row tiles, each item's down row tiles. A row tile
+issues its weights before it waits, a gate/up tile on the operands and a down tile on its own item's gate/up tiles, so
+an expert's down rows start while other experts' gate/up rows still run, and no launch boundary waits for the slowest
+expert. Each row tile is `fp4-decode`'s block (FETCH 1, 4 warps, 2 row tiles, 3 steps in flight; two blocks a
+multiprocessor, 1.0 % faster a round than 8 warps in one): the same items,
+operands, intermediate and rows as the three launches, bit for bit. `CRIT_PERSISTENT=0` (the kernel core's switch)
+runs the three launches.
+
+The one-launch layer can **route its tokens itself** (`fp4_layer_routed`, `route_outputs(..., route=(logits, bias,
+rule, weights))` where `routes_in_layer(ws, "fp4")`): each block computes the call's top-k from the router's logits
+before it plans (the kernel core's `routing.cuh` `route_row`, topk-routing's routine: a warp a token), and block 0
+writes the ids and weights the combine reads, so a decode round's MoE layer has no route launch before its experts.
+The ids, weights and rows are the route launch's and the plain layer's, bit for bit (rules without group limits, up to
+1,024 experts and top 32). It is its own instantiation of the layer kernel (a lane's experts 8 up to 256 experts, 32
+past), so the plain layer keeps its registers: one kernel with both paths spilled 48 bytes and ran a decode step 1.3 %
+slower with the routing unused. The grouped-experts plugin takes it as forward's `route=` (MoE decode calls, the
+topk-router's `device_rule`); other calls route through the router's select().
 
 The gate is the layout's (`Layout.activation`, the module's `ACTIVATIONS`): SiLU, or GELU in its tanh form, one
 branch in the gate/up rows' epilogue (`crit_kcore`'s `silu_mul` and `gelu_tanh_mul`). The declared intermediate
@@ -90,6 +114,7 @@ out = gx.forward(x, ids, weights, store, slots, layout, ws, a4)    # [tokens][hi
 y = gx.route_outputs(x, ids, store, slots, layout, ws, a4)        # unweighted rows [tokens * top][hidden]
 y = gx.route_outputs(x, ids, store, slots, layout, ws, arithmetic="declared")   # nvfp4 W4A4 / int4 W4A8, CPU-exact
 out = gx.combine(y, ids, weights, slots, experts)                  # route order; negative slots skipped
+out = gx.combine(y, ids, weights, slots, experts, add=(rows, gate, "sigmoid"))   # + sigmoid(gate) * rows, one launch
 values, scales = gx.quantize_e2m1x2(x, global_scale)               # crit's declared NVFP4 quantizer
 ```
 
@@ -98,7 +123,11 @@ hidden, inter]` (byte offsets, -1 absent; formats 0 bf16, 1 fp8 channel, 2 fp8 b
 int4_zp with its group as a 12th integer), as
 crit's `bundles.kernel_layout` gives it. x is BF16 [tokens][hidden], ids int64 or int32 [tokens][top], weights FP32,
 store uint8 [slots][bundle bytes] (16-byte aligned), slots int32 [experts] or None (expert e in slot e). A route whose
-id is out of range or whose slot is negative is skipped (its rows of y keep what they held).
+id is out of range or whose slot is negative is skipped (its rows of y keep what they held). combine's `add=(rows,
+gate, activation)` finishes each token's sum in its own launch with the kernel core's gated add (sum + activation(gate)
+x rows in FP32, the product rounded before the sum: fused-norms' gated_add's bits; activation `none` or `sigmoid`
+(`COMBINE_ADDS`), gate None for the plain sum), its out in rows' dtype: a MoE block's shared expert joined to the
+routed rows with no launch of its own.
 
 ## Structures and knobs
 
@@ -182,6 +211,13 @@ own chain of weight requests, and what a request brings is the pass's rate: 32 b
 weights at 0.6 to 0.9 TB/s, 64 bytes (FP8's blocks, or two 4-bit blocks) at 1.25 to 1.4, 128 bytes at 1.4 to 1.7, where
 the BF16 experts (128 bytes a block) always were; 192 and 256 bytes a request are no faster, and neither are more
 blocks in flight (DEPTH), a prefetch instruction or copies ahead through shared memory.
+
+**The one-launch layer** (`fp4_layer`, RTX 5090, 2026-12-08, Qwen4-35B-A3B's experts: 256 x top 8 at 2048 x 512, a
+decode round of 3 rows, 24 routes): in a captured round a MoE layer's routed experts (plan, operands, gate/up, down)
+end 29.3 us after its routing against 35.4 us for the three launches (8 warps a block, nsys trace, median layer), and
+the round takes 5,359 us against 5,635 at 4 warps a block (in-load A/B, three captures of each form). The weights
+stream at about 1.1 TB/s of the card's 1.7, so a faster row tile (more bytes in flight, the next task's weights before
+this one's epilogue) is where more would come from.
 
 **The `fp4` and `fp8` arithmetics** (RTX 5090, 2026-11-21, default knobs, nvfp4 W4A4 and fp8 experts of 128 x top 8 at
 2048 x 768 and 64 x top 8 at 4096 x 1536; decode: a layer, gate/up and down, CUDA graph replays after a 256 MB L2

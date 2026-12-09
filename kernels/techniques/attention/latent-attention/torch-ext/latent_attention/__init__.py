@@ -31,6 +31,8 @@ from typing import Optional
 import torch
 import triton
 
+from crit_kcore import fit
+
 from . import _crit_tuning, _kernels
 
 __all__ = ["MAX_COLUMNS", "PARTIAL_BYTES", "attend", "partitions", "prefill", "write"]
@@ -67,26 +69,13 @@ def _smaller(knobs):
 
 
 def _fitted(launch, structure, at, knobs):
-    """launch(knobs) with knobs whose tiles this device's shared memory holds: the structure's knobs, else the first
-    of their _smaller steps that fits, found once a geometry (FITTED), since a default or a tuning made on a GPU of
-    more shared memory need not fit this one (the window tiles of rank 512 and rotary width 128 at 64 rows and three
-    stages take 110,784 bytes; sm_120 opts into 101,376). The knobs a sweep selected for the structure
-    (crit_kernels.build.select) are launched as they are, so a configuration that does not fit fails and the sweep
-    drops it."""
-    key = (at, tuple(sorted(knobs.items())))
-    found = FITTED.get(key, knobs)
-    while True:
-        try:
-            out = launch(found)
-        except triton.runtime.errors.OutOfResources as error:
-            selected = structure in (getattr(_crit_tuning, "SELECTED", None) or ())
-            smaller = None if selected or "shared memory" not in str(error) else _smaller(found)
-            if smaller is None:
-                raise
-            found = smaller
-            continue
-        FITTED[key] = found
-        return out
+    """launch(knobs) with knobs whose tiles this device's shared memory holds (crit_kcore.fit: the structure's knobs,
+    else the first of their _smaller steps that fits, found once a geometry and kept in FITTED; the window tiles of
+    rank 512 and rotary width 128 at 64 rows and three stages take 110,784 bytes, and sm_120 opts into 101,376). The
+    knobs a sweep selected for the structure (crit_kernels.build.select) are launched as they are, so a
+    configuration that does not fit fails and the sweep drops it."""
+    selected = structure in (getattr(_crit_tuning, "SELECTED", None) or ())
+    return fit.fitted(launch, knobs, _smaller, FITTED, at, selected)
 
 
 def _hardware_fp8(device):

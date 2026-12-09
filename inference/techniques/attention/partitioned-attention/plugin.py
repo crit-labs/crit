@@ -32,11 +32,18 @@ class PartitionedAttention:
         return out
 
     # -- the device form ---------------------------------------------------------------------------------------------------
-    def forward(self, layer, queries, pool, batch, scale=None, blocks=None, block_size=None, parents=None, lse=False):
+    def forward(self, layer, queries, pool, batch, scale=None, blocks=None, block_size=None, parents=None, lse=False,
+                epilogue=None):
         """As softmax-attention's device form (device_attention.DeviceAttention.forward): the rows' keys split over KV
         partitions merged by their log-sum-exps; lse=True also returns each token's log-sum-exp, the normalizer a
-        merge across devices needs."""
-        return self.device_form.forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse)
+        merge across devices needs. epilogue: a hook fuses() took (attention:fused)."""
+        return self.device_form.forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse,
+                                        epilogue=epilogue)
+
+    def fuses(self, hook, prompt):
+        """attention:fused: whether forward() takes the epilogue `hook` on this phase's calls
+        (device_attention.DeviceAttention.fuses; option fusion)."""
+        return self.device_form.fuses(hook, prompt)
 
     def facts(self):
         """The device form's engine facts (device_attention.DeviceAttention.facts)."""
@@ -95,9 +102,12 @@ def create(context, options, parts):
     kernels = _kernels(options)
     form = device_attention.DeviceAttention(kernels, options["kernels"], decode="split",
                                             partitions=options["partitions"], piece=options["piece"],
+                                            sparse_partitions=options["sparse_partitions"],
                                             device=device_attention.engine_device(context),
                                             kernels_mib=options["workspace_mib"], flashinfer=options["flashinfer"],
                                             flashinfer_mib=options["flashinfer_mib"],
                                             prompt_reader=_prompt_reader(options, kernels is not None),
-                                            reader=options["reader"], scratch=getattr(context, "scratch", None))
+                                            reader=options["reader"], scratch=getattr(context, "scratch", None),
+                                            fusion=options.get("fusion", "auto"),
+                                            prompt_precision=options["prompt_precision"])
     return PartitionedAttention(parts["kv_cache"], options, form)

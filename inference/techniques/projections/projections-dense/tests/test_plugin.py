@@ -60,3 +60,35 @@ class DenseProjectionsTests(PluginTestCase):
                 yield calls
         found = self.assertProjectionsRouteByPhase(p, m, 32, record)
         self.assertEqual(list(found["decode"]), [("one row",)])
+
+    def test_its_prompt_path_follows_the_level_asked_and_keeps_the_level_it_states(self):
+        # auto: one GEMM a prompt chunk (repeatable) unless the engine asks exact prompt rows, then one row a call as
+        # a decode row is (exact); the rows path's prompt rows have the decode rows' bits, at every chunk length
+        import torch
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_exactness, None)
+        found = {}
+        for asked, path in ((None, "gemm"), ("relaxed", "gemm"), ({"decode": "row-exact", "prompt": "row-exact"},
+                                                                 "gemm"), ("strict", "rows")):
+            kernels.use_exactness(asked)
+            p = self.assemble()["projections"]
+            self.assertEqual(p.prompt, path, asked)
+            found[path] = p
+        kernels.use_exactness(None)
+        self.assertEqual(found["gemm"].exactness(), {"decode": "row-exact", "prompt": "repeatable"})
+        self.assertEqual(found["rows"].exactness(), {"decode": "row-exact", "prompt": "exact"})
+        self.assertEqual(found["rows"].facts()["row_invariance"], {"rows": 8, "prompt_rows": True,
+                                                                     "prompt_exact": True})
+        self.assertEqual(self.assemble(options={"prompt": "rows"})["projections"].prompt, "rows")
+        p = found["rows"]
+        g = torch.Generator().manual_seed(2)
+        m = p.load({"weight": torch.randn(48, 96, generator=g)}, "bf16")
+        x = torch.randn(37, 96, generator=g).bfloat16()
+        for out_dtype in (None, torch.float32):
+            for first, count in ((0, 37), (5, 16), (30, 7)):
+                prompt = p.matmul(x[first:first + count], m, out_dtype, prompt=True)
+                for r in range(count):
+                    decoded = p.matmul(x[first + r:first + r + 1], m, out_dtype, prompt=False)
+                    self.assertTrue(torch.equal(prompt[r:r + 1], decoded), (out_dtype, first, r))
+        with self.assertRaisesRegex(ValueError, "option prompt is one of"):   # the manifest refuses it
+            self.assemble(options={"prompt": "tile"})

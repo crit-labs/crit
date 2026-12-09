@@ -345,12 +345,12 @@ class TileTests(PluginTestCase):
         from crit_plugins.assemble import load_module
         module = load_module(self.registry()["quantized-projections"])
         declared = module.memory(OnCuda(), {})
-        self.assertEqual(declared, {"device": self.matrices.BUFFER_BYTES})
+        self.assertEqual(declared, {"device": self.matrices.BUFFER_BYTES + self.matrices.LANE_BYTES})
         self.assertEqual(module.memory(type("Host", (), {"device": "cpu"})(), {}), {})
         before = torch.cuda.memory_allocated()
         plugin = self.assemble(options={"activations": "bf16", "gemv": "native"}, context=OnCuda())["projections"]
         self.assertLessEqual(torch.cuda.memory_allocated() - before, declared["device"])
-        self.assertIn(self.matrices.device_key("cuda"), self.matrices._BUFFERS)
+        self.assertIn((self.matrices.device_key("cuda"), 0), self.matrices._BUFFERS)
         # A weight-only NVFP4 matrix of 160 MiB of BF16 values: its load takes its own tensors, no workspace its size.
         n, k = 16384, 5120
         stored = self.stored("nvfp4", n, k)

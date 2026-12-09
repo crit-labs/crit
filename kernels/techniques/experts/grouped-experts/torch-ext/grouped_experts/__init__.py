@@ -30,15 +30,23 @@ fp8-decode and fp8-prompt: again a route's bits whatever its item). arithmetic="
 bundles with or without input scales): the same FP4 MMAs at a scale of each route's own, g = 6 * 448 / amax of its row
 (the inputs', then the intermediate's, which passes between the two as BF16): "fp4-row" one FP4 term a value (W4A4),
 "fp4-row2" two (the first term's remainder at the same g, about 8 bits a value, twice the MMAs over the same weights).
+An "fp4" call of at most LAYER_ROUTES routes in decode items runs its plan, operands, gate/up and down rows as one
+persistent launch (fp4_layer: tasks taken by the device's resident blocks, a row tile waiting only on what it reads),
+the same bits as the three launches it replaces, unless CRIT_PERSISTENT is "0" (the kernel core's switch, read at each
+call). Such a call may route its tokens itself (route_outputs' route=, where routes_in_layer): every block computes the
+call's top-k from the router's logits by topk-routing's rule (the kernel core's route_row: the same ids and weights bit
+for bit) and block 0 writes ids and weights out for the combine, so no route launch runs before it.
 """
 import math
+import os
 
 import torch
 
 from ._ops import ops
 
-__all__ = ["ACTIVATIONS", "ARITHMETICS", "caps_layout", "FORMATS", "MAX_EXPERTS", "MAX_ITEMS", "SMALL_PLAN", "Workspace",
-           "combine", "forward", "fp4_available", "fp8_available", "quantize_e2m1x2", "route_outputs", "width_for"]
+__all__ = ["ACTIVATIONS", "ARITHMETICS", "COMBINE_ADDS", "caps_layout", "FORMATS", "LAYER_ROUTES", "MAX_EXPERTS",
+           "MAX_ITEMS", "SMALL_PLAN", "Workspace", "combine", "forward", "fp4_available", "fp8_available",
+           "quantize_e2m1x2", "route_outputs", "routes_in_layer", "runs_layer", "width_for"]
 
 FORMATS = {"bf16": 0, "fp8:channel": 1, "fp8:block": 2, "nvfp4": 3, "int4": 4, "mxfp4": 5, "int4_zp": 6, "mxfp8": 7}
 # A block's gated product, a layout's 13th integer (after the int4_zp group, 0 for none): silu(gate) * up, crit's
@@ -63,6 +71,8 @@ def caps_layout(caps):
 SMALL_PLAN = 1024   # routes the one-block plan takes; larger calls group their routes from a stable sort
 MAX_ITEMS = 65535   # a call's items (the launches' second grid dimension)
 MAX_EXPERTS = 65535   # the experts a call may name, in either plan
+LAYER_ROUTES = 32   # routes an "fp4" call of decode items runs in one launch (fp4_layer)
+LAYER_SYNC = 3 + LAYER_ROUTES   # the layer launch's int32s: its task queue, blocks done, operands and items done
 
 
 def width_for(routes, experts):
@@ -101,7 +111,7 @@ class Workspace:
         self.y = self._rows("y", routes, hidden, torch.float32)
         self.ones = torch.ones(routes, **ints) if routes > SMALL_PLAN else None
         self.hidden, self.inter, self.device, self._declared, self.xa = hidden, inter, device, None, None
-        self._fp4 = self._fp8 = None
+        self._fp4 = self._fp8 = self._sync = None
         self._fp4_rows = {}
 
     def declared(self, layout):
@@ -127,6 +137,13 @@ class Workspace:
                          "hs": self._rows("fp4.hs", n, I // 16, torch.uint8)}
         return self._fp4
 
+    def layer_sync(self):
+        """The layer launch's ints (made zero at its first call; every launch leaves them zero): the workspace's own,
+        never shared rows."""
+        if self._sync is None:
+            self._sync = torch.zeros(LAYER_SYNC, dtype=torch.int32, device=self.device)
+        return self._sync
+
     def fp4_rows(self, terms):
         """The FP4 row-scale arithmetic's buffers (made at its first call): the routes' input codes, scales and 1 / g
         (terms a row), the intermediate's (h itself is the workspace's)."""
@@ -151,10 +168,49 @@ class Workspace:
         return self._fp8
 
 
-def _plan(ids, slots, ws):
+def runs_layer(ws):
+    """Whether an "fp4" call on ws runs as one launch (fp4_layer): decode items, at most LAYER_ROUTES routes, a
+    workspace with the launch's ints (layer_sync; a caller's view of a workspace without them runs the three launches)
+    and CRIT_PERSISTENT not "0" (read at each call)."""
+    return (hasattr(ws, "layer_sync") and ws.width == 8 and not getattr(ws, "tile", False) and
+            ws.routes <= LAYER_ROUTES and os.environ.get("CRIT_PERSISTENT", "1") != "0")
+
+
+def routes_in_layer(ws, arithmetic):
+    """Whether a call on ws at `arithmetic` routes its tokens in its own launch (route_outputs' route=): an "fp4" call
+    that runs as one launch (runs_layer)."""
+    return arithmetic == "fp4" and runs_layer(ws)
+
+
+def _flat(ids, ws):
     flat = ids.reshape(-1)
     if flat.numel() != ws.routes:
         raise ValueError(f"the workspace takes {ws.routes} routes, not {flat.numel()}")
+    return flat
+
+
+def _plan_inputs(x, ids, store, slots, layout, ws, arithmetic):
+    """The plan and the routes' FP4 or FP8 input operands. The one-block plan's calls run both in one launch
+    (plan_fp4_inputs, plan_fp8_inputs: the plan's block beside the operands' blocks, the same items and operands)
+    unless CRIT_MERGE is "0" (the kernel core's ablation switch for merged launches, read at each call)."""
+    items = (ws.item_slot, ws.item_routes, ws.item_count)
+    f = ws.fp4() if arithmetic == "fp4" else ws.fp8()
+    if ws.routes <= SMALL_PLAN and os.environ.get("CRIT_MERGE", "1") != "0":
+        flat = _flat(ids, ws)
+        if arithmetic == "fp4":
+            ops.plan_fp4_inputs(flat, slots, ws.experts, x, ws.top, store, list(layout), *items, f["x"], f["xs"])
+        else:
+            ops.plan_fp8_inputs(flat, slots, ws.experts, x, ws.top, *items, f["x"], f["xs"])
+        return
+    _plan(ids, slots, ws)
+    if arithmetic == "fp4":
+        ops.fp4_inputs(x, ws.top, store, list(layout), *items, f["x"], f["xs"])
+    else:
+        ops.fp8_inputs(x, ws.top, *items, f["x"], f["xs"])
+
+
+def _plan(ids, slots, ws):
+    flat = _flat(ids, ws)
     if ws.routes <= SMALL_PLAN:
         ops.plan(flat, slots, ws.experts, ws.item_slot, ws.item_routes, ws.item_count)
         return
@@ -198,13 +254,16 @@ def fp8_available(device=None):
     return _probe("fp8", device)
 
 
-def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor"):
+def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor", route=None):
     """Each planned route's unweighted output row, y [tokens * top][hidden] FP32 (ws.y; rows of skipped routes keep
     what they held). x [tokens][hidden] BF16 contiguous; ids [tokens][top]; store uint8 [slots][bytes]; slots int32
     [experts] or None (expert e in slot e); a4: nvfp4 W4A4 at the bundles' input scales. arithmetic: "tensor" (BF16
     tensor cores, every format), "declared" (crit's integer block order, the CPU tier's bits: nvfp4 W4A4, int4 W4A8)
     "fp4" (nvfp4 W4A4 on the FP4 tensor cores, a4 implied) or "fp8" (fp8 W8A8 on the E4M3 tensor cores): see the
-    module's docstring."""
+    module's docstring. route=(logits, bias, rule, weights): the call routes its tokens itself, where
+    routes_in_layer(ws, arithmetic): logits [tokens][experts] FP32, BF16 or FP16 rows (the router's), bias [experts] FP32
+    or None, rule topk-routing's (softmax, before, renormalize, epsilon, floor, scaling, round), and ids and weights
+    [tokens][top] (int64, FP32) its outputs, written as topk-routing's route() writes them."""
     if ids.shape != (ws.tokens, ws.top):
         raise ValueError(f"the workspace takes ids [{ws.tokens}][{ws.top}], not {list(ids.shape)}")
     if arithmetic not in ARITHMETICS:
@@ -220,11 +279,29 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
         raise ValueError("the fp8 arithmetic takes fp8:channel and fp8:block bundles, hidden and inter multiples of 128")
     if arithmetic == "fp8" and not fp8_available(x.device):
         raise ValueError("the fp8 arithmetic runs on the E4M3 tensor cores (8.9 on): this device's code has none")
-    _plan(ids, slots, ws)
+    if route is not None:
+        if not routes_in_layer(ws, arithmetic):
+            raise ValueError("a call routes its tokens itself in the one-launch layer only (routes_in_layer)")
+        logits, bias, rule, weights = route
+        softmax, before, renormalize, epsilon, floor, scaling, round_to = rule
+        f = ws.fp4()
+        ops.fp4_layer_routed(logits, bias, int(softmax), int(before), int(renormalize), float(epsilon), float(floor),
+                             float(scaling), int(round_to), ids, weights, slots, x, ws.top, store, list(layout),
+                             ws.item_slot, ws.item_routes, ws.item_count, f["x"], f["xs"], f["h"], f["hs"], ws.y,
+                             ws.layer_sync())
+        return ws.y
+    if arithmetic == "fp4" and runs_layer(ws):
+        f = ws.fp4()
+        ops.fp4_layer(_flat(ids, ws), slots, ws.experts, x, ws.top, store, list(layout), ws.item_slot, ws.item_routes,
+                      ws.item_count, f["x"], f["xs"], f["h"], f["hs"], ws.y, ws.layer_sync())
+        return ws.y
+    if arithmetic in ("fp4", "fp8"):
+        _plan_inputs(x, ids, store, slots, layout, ws, arithmetic)
+    else:
+        _plan(ids, slots, ws)
     items = (ws.item_slot, ws.item_routes, ws.item_count)
     if arithmetic == "fp4":
         f = ws.fp4()
-        ops.fp4_inputs(x, ws.top, store, list(layout), *items, f["x"], f["xs"])
         ops.fp4_gate_up(f["x"], f["xs"], store, list(layout), *items, f["h"], f["hs"], ws.tokens, int(ws.tile))
         ops.fp4_down(f["h"], f["hs"], store, list(layout), *items, ws.y, ws.tokens, int(ws.tile))
         return ws.y
@@ -239,7 +316,6 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
         return ws.y
     if arithmetic == "fp8":
         f = ws.fp8()
-        ops.fp8_inputs(x, ws.top, *items, f["x"], f["xs"])
         ops.fp8_gate_up(f["x"], f["xs"], store, list(layout), *items, ws.h, ws.tokens)
         ops.fp8_inputs(ws.h, 1, *items, f["h"], f["hs"])
         ops.fp8_down(f["h"], f["hs"], store, list(layout), *items, ws.y, ws.tokens)
@@ -265,12 +341,29 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
     return ws.y
 
 
-def combine(y, ids, weights, slots, experts, skip_negative=True, out=None):
+# The gated adds a combine finishes its sums with (combine's add=): the activation of the gate, by the kernel core's
+# gated_add's codes (crit_kcore/epilogue.cuh): none multiplies by the gate itself, sigmoid by torch's sigmoid of it.
+COMBINE_ADDS = {"none": 4, "sigmoid": 3}
+
+
+def combine(y, ids, weights, slots, experts, skip_negative=True, out=None, add=None):
     """out [tokens][hidden] FP32: for each token, sum = fmaf(weights[t][j], y[t * top + j], sum) over its routes in
-    order, those with 0 <= id < experts (and slots[id] >= 0 when skip_negative and slots are given)."""
+    order, those with 0 <= id < experts (and slots[id] >= 0 when skip_negative and slots are given). add=(rows, gate,
+    activation): the sums finished in the same launch by the kernel core's gated add, sum + activation(gate[t]) *
+    rows[t] in FP32 with the product rounded before the sum (fused-norms' gated_add: its bits), rows [tokens][hidden]
+    and gate [tokens] or [tokens][1] FP32, BF16 or FP16, activation one of COMBINE_ADDS (gate None: sum + rows); out
+    (FP32, BF16 or FP16) then defaults to rows' dtype."""
     tokens = ids.shape[0]
-    out = torch.empty(tokens, y.shape[1], dtype=torch.float32, device=y.device) if out is None else out
-    ops.combine(y, ids, weights, slots, experts, bool(skip_negative), out)
+    if add is None:
+        out = torch.empty(tokens, y.shape[1], dtype=torch.float32, device=y.device) if out is None else out
+        ops.combine(y, ids, weights, slots, experts, bool(skip_negative), out)
+        return out
+    rows, gate, activation = add
+    if gate is not None and activation not in COMBINE_ADDS:
+        raise ValueError(f"a combine's gated add takes the activations {', '.join(COMBINE_ADDS)}, not {activation!r}")
+    out = torch.empty(tokens, y.shape[1], dtype=rows.dtype, device=y.device) if out is None else out
+    ops.combine_add(y, ids, weights, slots, experts, bool(skip_negative), rows, gate,
+                    -1 if gate is None else COMBINE_ADDS[activation], out)
     return out
 
 

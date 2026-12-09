@@ -135,12 +135,14 @@ class KVStateCache:
         """The level the pools' pages leave a prompt row (crit_plugins.exactness; Core compares it with the level the
         configuration asks): over FP8 or INT8 pools with the fresh buffer (fresh_mib) a prompt row reads its own
         chunk's keys and values as the projections gave them and the earlier positions from the pages, so its bits
-        follow the chunk it is read in: repeatable prompt rows, whatever reader the attention plugin takes. Without
-        it the pages state nothing of their own: the attention plugin states the level of the rows it reads."""
+        follow the chunk it is read in: repeatable prompt rows, whatever reader the attention plugin takes. Otherwise
+        the pages hold every row as written (quantized pages alike for decode and prompt rows, which read the same
+        stored values) and compute none of the rows' numbers: None, the attention plugin states the level of the rows
+        it reads. The decode rows always read the pages: None."""
         quantized = [p for p in self.pools if p.dtype in pages.QUANTIZED and p.value_dim]
         if quantized and min(p.fresh_tokens for p in quantized):
-            return {"prompt": "repeatable"}
-        return {}
+            return {"decode": None, "prompt": "repeatable"}
+        return {"decode": None, "prompt": None}
 
 
 def position_bytes(layers, kv_heads, head_dim, dtype="bf16", value_dim=None):

@@ -47,14 +47,27 @@ class RowGroups:
         step = self.decode_rows
         return [(f, min(f + step, count), False) for f in range(0, count, step)]
 
-    def matmul(self, x, matrix, groups, out_dtype=None):
+    def matmul(self, x, matrix, groups, out_dtype=None, **hook):
+        """The product over the groups; hook: a fused call's prologue= or epilogue= (crit_plugins.fused), which
+        every group's call takes (fuses), an epilogue's tensors of x's rows cut with them and its outputs (a tuple
+        each) joined over the groups."""
         if len(groups) == 1:
             first, end, prompt = groups[0]
-            return self.proj.matmul(x, matrix, out_dtype=out_dtype, prompt=prompt)
+            return self.proj.matmul(x, matrix, out_dtype=out_dtype, prompt=prompt, **hook)
         import torch
         from crit_plugins.quantized import rows
-        return torch.cat([self.proj.matmul(rows(x, first, end), matrix, out_dtype=out_dtype, prompt=prompt)
-                          for first, end, prompt in groups])
+        found = [self.proj.matmul(rows(x, first, end), matrix, out_dtype=out_dtype, prompt=prompt,
+                                  **_cut(hook, x.shape[0], first, end))
+                 for first, end, prompt in groups]
+        if not isinstance(found[0], tuple):
+            return torch.cat(found)
+        return tuple(None if parts[0] is None else torch.cat(parts) for parts in zip(*found))
+
+    def fuses(self, matrix, hook, groups):
+        """Whether every call of the groups' product with `matrix` takes the hook (the projections plugin's fuses,
+        crit_plugins.fused); False where the plugin fuses nothing."""
+        fuses = getattr(self.proj, "fuses", None)
+        return fuses is not None and all(fuses(matrix, hook, end - first, prompt) for first, end, prompt in groups)
 
     def form(self, matrices, groups, forms):
         """The activation form the groups' calls of one of `matrices` read their rows in where the rows carry it
@@ -69,6 +82,17 @@ class RowGroups:
             if len(found) == 1 and next(iter(found)) in forms:
                 return next(iter(found))
         return None
+
+
+def _cut(hook, tokens, first, end):
+    """A fused call's hook for rows first .. end of `tokens`: an epilogue's tensors of those rows
+    (crit_plugins.fused.ROW_ARGUMENTS) cut to them, its other arguments whole."""
+    from crit_plugins.fused import ROW_ARGUMENTS
+    epilogue = hook.get("epilogue")
+    if epilogue is None:
+        return hook
+    at = ROW_ARGUMENTS.get(epilogue[0], ())
+    return {**hook, "epilogue": tuple(a[first:end] if i in at else a for i, a in enumerate(epilogue))}
 
 
 from crit_plugins.steps import fit  # noqa: E402,F401 - the spans' cost model, Core's (Steps.calibrated fits with it)

@@ -30,14 +30,15 @@ import functools
 from typing import Optional
 
 import torch
+from crit_kcore.load import programmatic_enabled
 
 from . import _crit_tuning, _triton
 
-__all__ = ["GATED_ADD_EXACT", "QUANTIZE", "gated_add", "gated_rms_norm", "gelu_mul", "l2_norm", "rms_norm",
+__all__ = ["FUSABLE", "GATED_ADD_EXACT", "QUANTIZE", "gated_add", "gated_rms_norm", "gelu_mul", "l2_norm", "rms_norm",
            "rms_norm_fp8_rows", "rms_norm_heads", "rms_norm_nvfp4",
            "rms_norm_rope", "rms_norm_rope_pair", "nvfp4_scale_bytes",
            "rope", "rope_pair", "sigmoid_mul", "silu_gates", "silu_mul", "softplus_decay", "stream_add",
-           "stream_add_norm", "stream_sum"]
+           "stream_add_norm", "stream_sum", "routed_add", "routed_stream_add_norm", "ROUTED_DTYPES"]
 
 FLOATS = (torch.bfloat16, torch.float16, torch.float32)
 QUANT_WARPS = 8          # a quantizing act-mul or stream-sum program holds a whole row: its warps (no bits)
@@ -50,6 +51,15 @@ APPROXIMATIONS = {"none": 1, "tanh": 2}
 STREAM_GATES = {"none": 4, "silu": 0, "gelu": 1, "gelu_tanh": 2, "sigmoid": 3}
 GATED_ADD_EXACT = ("none", "sigmoid")   # gated_add's activations whose result has the bits of torch's operations
 QUANTIZE = ("fp8_rows",)   # the projections' activation forms a row function also gives its rows in (quantize=)
+# The calls whose arithmetic is the kernel core's definition (crit_kcore.epilogue: act_mul, silu_gates, gated_add,
+# act, softplus_decay, sigmoid_torch), so a fused hook of that name in another kernel (crit_plugins.fused: decode-gemv's
+# dot GEMV, grouped-experts' combine; row-ops' root_gate) gives their bits: act_mul is silu_mul's, gelu_mul's and
+# sigmoid_mul's kernel (act_mul_kernel), stream_sum its gated sum, softplus_decay its decay and beta
+FUSABLE = ("silu_mul", "gelu_mul", "gelu_tanh_mul", "sigmoid_mul", "silu_gates", "gated_add", "act_mul", "stream_sum",
+           "softplus_decay", "routes")
+# "routes" the other way round: an experts plugin hands its block's routes over uncombined (crit_plugins.fused's
+# EXPERT_HOOKS routes) and routed_stream_add_norm combines them in its own launch with the combine's bits
+ROUTED_DTYPES = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}   # the dtypes a combine stores its rows in
 
 _KNOBS = {}
 
@@ -76,14 +86,24 @@ def _launch(kernel, structure, rows, call, **key):
 
 
 _PDL = {}
+# The rows, rope, sums, gates and decays (the kernels without a PDL knob) launch as programmatic dependents where the
+# device has it: each waits for the kernel before it, then lets the next start (tests and A/Bs set False).
+PDL = True
 
 
 def _pdl(device):
-    """Programmatic dependent launch on this device: compute capability 9.0 or newer and a Triton that has it."""
+    """Programmatic dependent launch on this device: compute capability 9.0 or newer, a Triton that has it, and the
+    kernel core's switch on (CRIT_PDL, crit_kcore.load.programmatic_enabled)."""
     index = device.index if device.index is not None else torch.cuda.current_device()
     if index not in _PDL:
         _PDL[index] = _triton.HAS_GDC and torch.cuda.get_device_capability(index)[0] >= 9
-    return _PDL[index]
+    return _PDL[index] and programmatic_enabled()
+
+
+def _dependent(device):
+    """The launch options of a kernel without a PDL knob: a programmatic dependent where PDL and the device allow."""
+    pdl = int(PDL and _pdl(device))
+    return dict(PDL=pdl, launch_pdl=bool(pdl))
 
 
 def _cdiv(a, b):
@@ -287,7 +307,7 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
                 x, *sx, r, *sr, g, *sz, w, groups, swg, y, *sy, B, n_rows // tokens, width, float(eps), float(offset),
                 x, 0, 0, quant[0], quant[0].stride(0), quant[1], NORM=norm, HAS_RES=residual is not None,
                 HAS_W=weight is not None, GROUPED=grouped, GATE=gate, HAS_XW=False, HB=rows, BD=block,
-                QB=_block(quant[0].shape[1]), num_warps=_warps(block, rows, span))
+                QB=_block(quant[0].shape[1]), num_warps=_warps(block, rows, span), **_dependent(x.device))
             _carry(y, quantize, quant)
         elif _block(width) <= WIDEST_BLOCK:
             block, rows, span = _config(width)
@@ -295,7 +315,7 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
                 x, *sx, r, *sr, g, *sz, w, groups, swg, y, *sy, x, x, 0, 1, n_rows, B, 1, width, 0, float(eps),
                 float(offset), 1.0, x, 0, 0, NORM=norm, HAS_RES=residual is not None, HAS_W=weight is not None,
                 GROUPED=grouped, GATE=gate, ROPE=0, TABLE=False, IN_PLACE=False, HAS_XW=False, HB=rows, BD=block,
-                num_warps=_warps(block, rows, span))
+                num_warps=_warps(block, rows, span), **_dependent(x.device))
         else:
             chunk, warps, one, pdl = _long_config(width, x.device)
             _triton.long_rows_kernel[(n_rows,)](
@@ -372,7 +392,7 @@ def _rows_quant(x, weight, eps, offset, residual, quant, q, scales, input_scale=
             x, x.stride(0), 0, r, r.stride(0), 0, w, q.view(torch.uint8), q.stride(0), scales.view(torch.uint8)
             if quant == 2 else scales, M, 1, K, float(eps), float(offset), float(input_scale), 1.0 / float(input_scale),
             _cdiv(K // 16, 4), HAS_RES=residual is not None, HAS_W=weight is not None, QUANT=quant, HB=rows, BD=block,
-            num_warps=_warps(block, rows, span))
+            num_warps=_warps(block, rows, span), **_dependent(x.device))
 
 
 _FP4 = tuple(t for t in (getattr(torch, "float4_e2m1fn_x2", None),) if t is not None)
@@ -495,7 +515,8 @@ def _rope(x, positions, freqs, rotary_dim, style, scale, weight, eps, offset, no
             positions, freqs, freqs.stride(0) if table else 0, freqs.shape[0] if table else 1, tokens * heads, heads,
             n_blocks, width, rotary_dim, float(eps), float(offset), float(scale), x, 0, 0,
             NORM=norm, HAS_RES=False, HAS_W=weight is not None, GROUPED=grouped, GATE=0, ROPE=STYLES[style],
-            TABLE=table, IN_PLACE=y.data_ptr() == x.data_ptr(), HAS_XW=False, HB=rows, BD=block, num_warps=warps)
+            TABLE=table, IN_PLACE=y.data_ptr() == x.data_ptr(), HAS_XW=False, HB=rows, BD=block, num_warps=warps,
+            **_dependent(x.device))
     return y
 
 
@@ -698,7 +719,7 @@ def stream_sum(x: torch.Tensor, gate: Optional[torch.Tensor] = None, activation:
                 (x, x.stride(0), x.stride(1), gate if gate is not None else x, *sg, y, y.stride(0), streams, width,
                  n_blocks, float(scale), q, q.stride(0), row_scale),
                 dict(HAS_GATE=gate is not None, ACT=STREAM_GATES[activation], BLOCK=block, QUANT=quant is not None,
-                     num_warps=QUANT_WARPS if quant is not None else k["WARPS"]))
+                     num_warps=QUANT_WARPS if quant is not None else k["WARPS"], **_dependent(x.device)))
     with _on(x):
         _launch(_triton.stream_sum_kernel, "stream-sum", tokens, call, S=streams, D=width)
     return y if quant is None else _carry(y, quantize, quant)
@@ -733,7 +754,8 @@ def gated_add(x: torch.Tensor, y: torch.Tensor, gate: Optional[torch.Tensor] = N
         return ((tokens * n_blocks,),
                 (x, x.stride(0), y, y.stride(0), g, g.stride(0) if gate is not None else 0, o, o.stride(0), width,
                  n_blocks),
-                dict(HAS_GATE=gate is not None, ACT=STREAM_GATES[activation], BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
+                dict(HAS_GATE=gate is not None, ACT=STREAM_GATES[activation], BLOCK=k["BLOCK"], num_warps=k["WARPS"],
+                     **_dependent(x.device)))
     with _on(x):
         _launch(_triton.gated_add_kernel, "stream-sum", tokens, call, S=2, D=width)
     return o
@@ -759,7 +781,7 @@ def stream_add(streams: torch.Tensor, x: torch.Tensor, weights: Optional[torch.T
         return ((tokens * n_blocks,),
                 (streams, streams.stride(0), streams.stride(1), x, x.stride(0),
                  weights if weights is not None else x, *sw, count, width, n_blocks),
-                dict(HAS_W=weights is not None, BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
+                dict(HAS_W=weights is not None, BLOCK=k["BLOCK"], num_warps=k["WARPS"], **_dependent(streams.device)))
     with _on(streams):
         _launch(_triton.stream_add_kernel, "stream-add", tokens, call, S=count, D=width)
     return streams
@@ -849,7 +871,7 @@ def _pair(q, k, q_weight, k_weight, eps, positions, freqs, offset, rotary_dim, s
             float(eps), float(offset), float(scale),
             NORM=norm, HAS_W=q_weight is not None, GROUPED=grouped, GROUPED2=grouped2, ROPE=STYLES[style], TABLE=table,
             IN_PLACE=yq.data_ptr() == q.data_ptr(), IN_PLACE2=yk.data_ptr() == k.data_ptr(), HB=rows, BD=block,
-            num_warps=warps)
+            num_warps=warps, **_dependent(q.device))
     return yq, yk
 
 
@@ -883,10 +905,104 @@ def softplus_decay(x: torch.Tensor, bias: torch.Tensor, rate: torch.Tensor, gate
             n_blocks = _cdiv(n, k["BLOCK"])
             return ((tokens * n_blocks,),
                     (x, x.stride(0), bias, rate, g, g.stride(0), y, y.stride(0), b, b.stride(0), n, n_blocks),
-                    dict(HAS_GATE=gate is not None, BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
+                    dict(HAS_GATE=gate is not None, BLOCK=k["BLOCK"], num_warps=k["WARPS"], **_dependent(x.device)))
         with _on(x):
             _launch(_triton.softplus_decay_kernel, "softplus-decay", tokens, call, N=n)
     return y if gate is None else (y, beta)
+
+
+def _routes(routes, device):
+    """The checked parts of an experts plugin's routes (y, ids, route weights, slots, experts, rows, gate, activation,
+    dtype): (tokens, width, the launch's route arguments, its route constexprs)."""
+    y, ids, rw, slots, experts, rows, gate, activation, dtype = routes
+    if ids.dim() != 2 or not y.is_cuda or y.device != device or y.dtype != torch.float32 or not y.is_contiguous():
+        raise ValueError("routes: y is the routes' FP32 rows [tokens * top][dim], contiguous, on the call's device, "
+                         "ids [tokens][top]")
+    tokens, top = ids.shape
+    width = y.shape[-1]
+    if y.dim() != 2 or y.shape[0] != tokens * top:
+        raise ValueError(f"routes: y of shape {tuple(y.shape)} for ids of shape {tuple(ids.shape)}")
+    if ids.dtype not in (torch.int32, torch.int64) or not ids.is_contiguous() or ids.device != device:
+        raise ValueError("routes: ids are int32 or int64, contiguous, on the call's device")
+    if rw.dtype != torch.float32 or tuple(rw.shape) != (tokens, top) or not rw.is_contiguous() or rw.device != device:
+        raise ValueError("routes: the route weights are FP32 [tokens][top], contiguous")
+    if slots is not None and (slots.dtype != torch.int32 or slots.dim() != 1 or not slots.is_contiguous()
+                              or slots.device != device):
+        raise ValueError("routes: slots are int32 [experts], contiguous")
+    if dtype not in ROUTED_DTYPES:
+        raise ValueError(f"routes: the combine stores its rows in BF16, FP16 or FP32, not {dtype}")
+    if rows is not None:
+        _check(rows, "routes' rows", device)
+        if tuple(rows.shape) != (tokens, width):
+            raise ValueError(f"routes' rows of shape {tuple(rows.shape)} for {tokens} tokens of {width}")
+        if activation not in GATED_ADD_EXACT:
+            raise ValueError(f"routes: a gated add of activation {', '.join(GATED_ADD_EXACT)}, not {activation!r}")
+        if gate is not None and (gate.device != device or gate.dtype not in FLOATS
+                                 or tuple(gate.shape) not in ((tokens,), (tokens, 1))):
+            raise ValueError(f"routes: a gate of shape {tuple(gate.shape)}: one a token")
+    elif gate is not None:
+        raise ValueError("routes: a gate without rows")
+    args = (y, ids, rw, slots if slots is not None else ids, int(min(experts, 2 ** 31 - 1)),
+            rows if rows is not None else y, rows.stride(0) if rows is not None else 0,
+            gate if gate is not None else y, gate.stride(0) if gate is not None else 0)
+    flags = dict(TOP=top, HAS_SLOTS=slots is not None, HAS_ROWS=rows is not None, HAS_GATE=gate is not None,
+                 ACT=STREAM_GATES[activation] if rows is not None else 4, XD=ROUTED_DTYPES[dtype])
+    return tokens, width, args, flags
+
+
+def routed_add(routes, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """An experts plugin's routes (y, ids, route weights, slots, experts, rows, gate, activation, dtype) combined: each
+    token's routes in order, sum = fmaf(weight, y[t * top + j], sum) over the routes whose id lies in 0 .. experts - 1
+    (and slots[id] >= 0 with slots), then with rows the kernel core's gated add (sum + activation(gate[t]) * rows[t],
+    the product rounded first; activation none or sigmoid), [tokens][dim] in dtype: the bits of grouped-experts'
+    combine (combine_add with rows). One launch."""
+    device = routes[0].device
+    tokens, width, args, flags = _routes(routes, device)
+    o = _result(routes[0], (tokens, width), routes[8], out)
+    if tokens == 0:
+        return o
+    block, rows, span = _config(width)
+    with _on(routes[0]):
+        _triton.routed_rows_kernel[(_cdiv(tokens, rows),)](
+            *args, o, 0, 0, o, 1, 0, o, o.stride(0), 0, tokens, 1, width, 0.0, 0.0, o, 0, 0, **flags,
+            NORM=0, HAS_RES=False, HAS_W=False, GROUPED=False, HAS_XW=False, HB=rows, BD=block,
+            num_warps=_warps(block, rows, span), **_dependent(device))
+    return o
+
+
+def routed_stream_add_norm(streams: torch.Tensor, routes, weights: Optional[torch.Tensor],
+                           weight: Optional[torch.Tensor], eps: float, offset: float = 0.0,
+                           out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
+                           quantize: Optional[str] = None):
+    """stream_add_norm(streams, routed_add(routes), weights, weight, eps, offset, ...) in one launch where it runs in
+    one (rows of at most WIDEST_BLOCK values, aligned, nothing quantized): each token's row made from its routes in the
+    program that adds it into the token's streams and norms them, every value with the bits of the two calls; else
+    the two calls. (y, streams) as stream_add_norm's."""
+    _streams(streams, "streams")
+    tokens, width, args, flags = _routes(routes, streams.device)
+    count = streams.shape[1]
+    if tuple(streams.shape) != (tokens, count, width):
+        raise ValueError(f"routes of {tokens} tokens of {width} for streams of shape {tuple(streams.shape)}")
+    if weights is not None and (weights.device != streams.device or tuple(weights.shape) != (tokens, count)):
+        raise ValueError(f"weights of shape {tuple(weights.shape)}: one per token and stream, on {streams.device}")
+    groups, swg, grouped = _weight(weight, streams)
+    sh, sw = (streams.stride(0), streams.stride(1)), (weights.stride(0), weights.stride(1)) if weights is not None \
+        else (0, 0)
+    fits = quantize is None and tokens and count and _block(width) <= WIDEST_BLOCK
+    if fits:
+        y = _result(streams, streams.shape, out_dtype, out)
+        fits = _aligned([streams, y, routes[0]] + [t for t in (weight, routes[5]) if t is not None],
+                        [sh, (y.stride(0), y.stride(1))] + ([(routes[5].stride(0), 0)] if routes[5] is not None else []))
+    if not fits:
+        return stream_add_norm(streams, routed_add(routes), weights, weight, eps, offset, out_dtype, out, quantize)
+    block, rows, span = _config(width)
+    with _on(streams):
+        _triton.routed_rows_kernel[(_cdiv(tokens * count, rows),)](
+            *args, streams, *sh, weight if weight is not None else streams, groups, swg, y, y.stride(0), y.stride(1),
+            tokens * count, count, width, float(eps), float(offset), weights if weights is not None else streams, *sw,
+            **flags, NORM=1, HAS_RES=True, HAS_W=weight is not None, GROUPED=grouped, HAS_XW=weights is not None,
+            HB=rows, BD=block, num_warps=_warps(block, rows, span), **_dependent(streams.device))
+    return y, streams
 
 
 def stream_add_norm(streams: torch.Tensor, x: torch.Tensor, weights: Optional[torch.Tensor],
@@ -934,11 +1050,12 @@ def stream_add_norm(streams: torch.Tensor, x: torch.Tensor, weights: Optional[to
                 width, float(eps), float(offset), xw, *sw, quant[0], quant[0].stride(0), quant[1],
                 NORM=1, HAS_RES=True, HAS_W=weight is not None, GROUPED=grouped, GATE=0,
                 HAS_XW=weights is not None, HB=rows, BD=block, QB=_block(count * width),
-                num_warps=_warps(block, rows, span))
+                num_warps=_warps(block, rows, span), **_dependent(streams.device))
             return _carry(y, quantize, quant), streams
         _triton.rows_kernel[(_cdiv(tokens * count, rows),)](
             x, *sx, streams, *sh, x, 0, 0, weight if weight is not None else x, groups, swg, y, *sy, x, x, 0, 1,
             tokens * count, count, 1, width, 0, float(eps), float(offset), 1.0, xw, *sw,
             NORM=1, HAS_RES=True, HAS_W=weight is not None, GROUPED=grouped, GATE=0, ROPE=0, TABLE=False,
-            IN_PLACE=False, HAS_XW=weights is not None, HB=rows, BD=block, num_warps=_warps(block, rows, span))
+            IN_PLACE=False, HAS_XW=weights is not None, HB=rows, BD=block, num_warps=_warps(block, rows, span),
+            **_dependent(streams.device))
     return y, streams

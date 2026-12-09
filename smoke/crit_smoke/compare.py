@@ -4,9 +4,9 @@ Prefill against prefill (TOLERANCES): a prompt's rows never depend on how long t
 the whole prompt's first rows to within rounding on any engine. An engine whose GEMM kernels change with the row
 count (cuBLAS's heuristics, padded buckets) moves them by tenths of a nat on a W4A4 engine and fails: it pins its
 prompt kernels instead, since a limit above that floor would also pass a bug that moves a few rows. Decode against
-prefill (DECODE): decoding may run other kernels than prefilling (GEMV against GEMM), and `loose`, for
-quality mode speed, allows the rounding floor that leaves, which NVFP4 activations raise; `strict` (preserve) keeps one
-arithmetic on every path. A stale cache, a position offset or a mask a decode step gets wrong moves rows by nats."""
+prefill (DECODE): decoding may run other kernels than prefilling (GEMV against GEMM), and `loose`, for an engine
+whose prompt rows are not the bits of its decode rows (relaxed levels), allows the rounding floor that leaves, which
+NVFP4 activations raise; `strict` keeps one arithmetic on every path, as a strict engine's levels promise. A stale cache, a position offset or a mask a decode step gets wrong moves rows by nats."""
 import math
 
 TOLERANCES = {
@@ -108,6 +108,55 @@ def compare(a, b, tolerance):
     if not measured["rows"]:
         return True, "no rows"
     return within(measured, tolerance), summary(measured)
+
+
+# A prefix that rounds apart from the whole prompt by the prompt's length spreads over its rows and leaves the text's
+# own tokens as likely on one path as on the other: on a 35B hybrid MoE NVFP4 engine (RTX 5090), a chunked
+# delta-rule prefill against the token-by-token scan moved 254 prompt rows by 0.61 to 0.65 nats on average, 51 to 64
+# of them over 1 nat, with a signed mean of -0.03 to +0.02 on the scored tokens. Faults have a shape of their own: a
+# mask that shows a row later tokens moves the prefix's last rows (the ones that could see past its end), and a
+# position offset or a stale cache makes the text's tokens more or less likely on the faulty path (a lean: a signed
+# mean past BIAS_ERRORS standard errors and past BIAS_SHARE of the rows' mean |difference|).
+BIAS_ERRORS, BIAS_SHARE = 3.0, 0.25
+END_ROWS = 4   # the last rows of a prefix a leaking mask moves (the ones that could see past its end)
+
+
+def lean(a, b):
+    """How the second path's rows lean against the first's on the tokens they score: {rows, signed (mean of b's
+    log-probability less a's), error (its standard error), apart (mean |difference|), leans (past BIAS_ERRORS errors
+    and BIAS_SHARE of apart)}."""
+    diffs = [y[1] - x[1] for x, y in zip(a, b)]
+    n = len(diffs)
+    if n < 2:
+        return {"rows": n, "signed": 0.0, "error": 0.0, "apart": 0.0, "leans": False}
+    signed = sum(diffs) / n
+    error = math.sqrt(sum((d - signed) ** 2 for d in diffs) / (n - 1) / n)
+    apart = sum(abs(d) for d in diffs) / n
+    return {"rows": n, "signed": signed, "error": error, "apart": apart,
+            "leans": abs(signed) > BIAS_ERRORS * error and abs(signed) > BIAS_SHARE * apart}
+
+
+def at_end(a, b, tolerance):
+    """Whether two paths' rows of a prefix part at its end, as a leaking mask moves them: its last END_ROWS hold more
+    of the large deltas than all the rows before them, or, with no large delta, they alone break the tolerance. Rounding
+    by the prompt's length spreads over the rows. Returns (at end, the last rows' mean delta, the others')."""
+    if len(a) <= 2 * END_ROWS:
+        return False, 0.0, 0.0
+    last = measure(a[-END_ROWS:], b[-END_ROWS:], tolerance)
+    rest = measure(a[:-END_ROWS], b[:-END_ROWS], tolerance)
+    if "problem" in last or "problem" in rest:
+        return True, 0.0, 0.0
+    if last["big"] or rest["big"]:
+        ending = last["big"] > rest["big"]
+    else:
+        ending = within(rest, tolerance) and not within(last, tolerance)
+    return ending, last["mean"], rest["mean"]
+
+
+def lean_summary(found):
+    """lean's result in words."""
+    return (f"the text's tokens {found['signed']:+.4f} nats on average (standard error {found['error']:.4f}, "
+            f"mean |difference| {found['apart']:.4f})")
 
 
 def summary(measured):

@@ -15,8 +15,9 @@ import unittest
 
 from .assemble import Registry, assemble, plugins_root
 from .device import DECODE, PREFILL, StepBatch, pool_missing
-from .manifest import HOST, MANIFEST
+from .manifest import HOST, MANIFEST, PluginError
 from .memory import POISON, of as device_memory
+from .native import NativeUnavailable
 from .slots import compare, model_problems
 
 
@@ -250,6 +251,7 @@ class PluginTestCase(unittest.TestCase):
         registry = self.registry()
         contracts = registry.contracts
         manifest = registry[self.plugin_id()]
+        self.assertStatesExactness(assembly)
         on_device = [d for d in manifest["devices"] if d != HOST]
         for slot in manifest["fills"]:
             lacking = contracts.host_missing(slot, assembly[slot])
@@ -275,6 +277,67 @@ class PluginTestCase(unittest.TestCase):
                 if lacking:
                     self.fail(f"{self.plugin_id()} provides {fact} but lacks {', '.join(lacking)} "
                               f"(crit_plugins.contracts: {contracts.by.get(('the fact', fact), 'Core')} defines it)")
+
+    def assertStatesExactness(self, assembly):
+        """A plugin in a slot that computes the rows' numbers (crit_plugins.exactness.computes_rows) states a level, or
+        None where it computes none of a phase's, for every phase (exactness()): as the assembly made it, and made again
+        beside the same plugins with each value of each of its choice and bool options, under each setting an engine
+        may ask (strict, relaxed, none), since an option left on auto takes its path by the levels asked. Core labels
+        an engine whose plugin leaves a phase out relaxed, and a strict engine refuses it ([Exactness]
+        docs/PLUGINS.md#exactness). An option value the plugin refuses beside these plugins (PluginError, ValueError,
+        ImportError: a kernel or a package not here) is passed over; the plugin's own tests judge its options. A model
+        plugin is checked as assembled only: making it again loads its checkpoint, and its levels are its blocks'
+        (model-template's tests hold each block's on each path)."""
+        from . import kernels
+        from .exactness import LEVELS, PHASES, computes_rows
+        registry, plugin_id = self.registry(), self.plugin_id()
+        manifest = registry[plugin_id]
+        if not computes_rows(manifest["fills"]):
+            return
+
+        def check(plugin, where):
+            stated = getattr(plugin, "exactness", None)
+            if not callable(stated):
+                self.fail(f"{plugin_id} computes the rows of {', '.join(manifest['fills'])} and has no exactness() "
+                          f"({where}): state the level its rows keep per phase (docs/PLUGINS.md#exactness)")
+            found = stated() or {}
+            missing = [phase for phase in PHASES if phase not in found]
+            wrong = [f"{phase} {found[phase]!r}" for phase in PHASES
+                     if phase in found and found[phase] is not None and found[phase] not in LEVELS]
+            if missing or wrong:
+                self.fail(f"{plugin_id}'s exactness() {where} " + "; ".join(
+                    ([f"leaves out {', '.join(missing)}"] if missing else []) +
+                    ([f"states {', '.join(wrong)}, not a level ({', '.join(LEVELS)}) or None"] if wrong else [])))
+        instances = getattr(assembly, "instances", None)
+        if instances is None:   # assertImplements given the slots' instances alone: each as given, no options to vary
+            for slot in manifest["fills"]:
+                if slot in assembly:
+                    check(assembly[slot], "as given")
+            return
+        check(instances[plugin_id], "as assembled")
+        if "model" in manifest["fills"]:
+            return
+        own = dict(assembly.options.get(plugin_id) or {})
+        variants = [{}]
+        for name, option in (manifest.get("options") or {}).items():
+            values = option.get("choices") if option.get("type") == "choice" else                 (True, False) if option.get("type") == "bool" else ()
+            variants += [{name: value} for value in values if own.get(name) != value]
+        asked_before = kernels.exactness()
+        for asked in ("strict", "relaxed", None):
+            for variant in variants:
+                where = f"with {variant or 'its options'}, asked {asked or 'nothing'}"
+                selection = {"use": dict(assembly.use), "options": {**assembly.options, plugin_id: {**own, **variant}}}
+                kernels.use_exactness(asked)
+                try:
+                    made = assemble(selection, registry, *assembly.made_with)
+                except (PluginError, ValueError, ImportError, NativeUnavailable):   # a variant this host cannot make
+                    continue
+                finally:
+                    kernels.use_exactness(asked_before)
+                try:
+                    check(made.instances[plugin_id], where)
+                finally:
+                    made.close()
 
     def _made(self, slot, plugin, fact, contracts):
         """The objects the slot's device form returns that a pool fact's methods live on (the fact's pool): a small

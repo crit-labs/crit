@@ -193,6 +193,12 @@ class HostTierExperts:
     def facts(self):
         return {"cpu_expert_rows": self.rows}
 
+    def exactness(self):
+        """The level its rows keep (crit_plugins.exactness): every route in host-expert-arithmetic's declared integer
+        block order and the routes summed in route order, on the native tier and in torch alike, for any pool size
+        and rows beside it: declared, decode and prompt rows the same arithmetic."""
+        return {"decode": "declared", "prompt": "declared"}
+
     def telemetry(self):
         return {"cpu_tier": {f"{f}:{h}x{i}:{u}": t.stats() for (f, h, i, u), t in self.tiers.items()}}
 

@@ -1,7 +1,11 @@
 """crit's kernel core for Triton: epilogue functions (kernels/core/README.md, "epilogue"): the activations kernels apply
-to a finished FP32 value before they store it, one definition each."""
+to a finished FP32 value before they store it, one definition each. A kernel that fuses another's element-wise work
+(a prologue that makes its operand as it loads it, an epilogue that finishes its output) calls the definition the
+separate kernel calls, on the same rounded values, so the fused value has the separate kernels' bits
+(kernels/TEMPLATES.md, "Kernels that fuse")."""
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 # act(): 0 silu, 1 gelu (erf), 2 gelu_tanh, 3 sigmoid, 4 none (the value itself).
 SILU, GELU, GELU_TANH, SIGMOID, IDENTITY = 0, 1, 2, 3, 4
@@ -29,3 +33,48 @@ def act(g, ACT: tl.constexpr):
     else:
         out = g
     return out
+
+
+@triton.jit
+def act_mul(g, u, ACT: tl.constexpr):
+    """A gated product's value act(g) * u in FP32 (fused-norms' act_mul_kernel, decode-gemv's act_mul prologue)."""
+    return act(g, ACT) * u
+
+
+@triton.jit
+def sigmoid_torch(g):
+    """torch's sigmoid on CUDA, bit for bit: 1 / (1 + exp(-g)) with the CUDA math library's exp and an IEEE division
+    (epilogue.cuh's sigmoid_torch)."""
+    return tl.math.div_rn(tl.full(g.shape, 1.0, tl.float32), 1.0 + libdevice.exp(-g))
+
+
+@triton.jit
+def softplus_decay(x, bias, rate):
+    """-rate * softplus(x + bias) in FP32, softplus(v) v past 20 and log1p(exp(v)) below with the CUDA math library's
+    exp and log1p (the values torch's softplus gives on CUDA): a state-space or gated linear-attention layer's
+    log-decay (fused-norms' softplus_decay_kernel, decode-gemv's softplus_decay epilogue)."""
+    v = x + bias
+    soft = tl.where(v > 20.0, v, libdevice.log1p(libdevice.exp(v)))   # exp overflowing past 88 is not chosen
+    return -rate * soft
+
+
+@triton.jit
+def gated_add(x, y, g, m, HAS_GATE: tl.constexpr, ACT: tl.constexpr):
+    """x + act(g) * y in FP32, the product rounded before the sum (selected by the mask m: never one fused multiply-
+    add); ACT 3 (sigmoid) is torch's on CUDA, bit for bit: the CUDA math library's exp and an IEEE division (epilogue.cuh's
+    sigmoid_torch); without a gate x + y (fused-norms' gated_add_kernel; epilogue.cuh's gated_add, the CUDA form)."""
+    if HAS_GATE:
+        if ACT == 3:
+            y = sigmoid_torch(g) * y
+        else:
+            y = act(g, ACT) * y
+        y = tl.where(m, y, 0.0)   # the product as its own value: a select between it and the sum, never one fma
+    return x + y
+
+
+@triton.jit
+def silu_gates(x, inverse):
+    """(sigmoid(d), d) of d = x * inverse: a low-rank mix's activation is sigmoid(d) * d, its gates sigmoid(d) *
+    scale (fused-norms' silu_gates_kernel, decode-gemv's silu_gates epilogue)."""
+    d = x * inverse
+    return act(d, 3), d

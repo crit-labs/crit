@@ -27,6 +27,14 @@ benches (crit_kernels.sweep: inputs, run, reference, check, first_row), on the k
                shared memory read from the binaries (cuobjdump --dump-resource-usage) against each architecture's
                limits, with no GPU. Register spills (local memory) are reported, not failed. Triton kernels compile
                on first use and are not covered.
+    pdl        The same build's SASS (cuobjdump -sass, no GPU): a function that waits on the kernel before it
+               (griddepcontrol.wait, ACQBULK in SASS: a programmatic dependent, which starts before that kernel is
+               done) writes no global memory before its first wait, and loads none before it unless kernel.json's
+               loads_before_wait names it ({function: what it reads early}, data no kernel of a run writes, such as
+               weights); every name there must be a function that waits. A declared function that loads nothing
+               before its wait in some build (the compiler moved the wait up) has lost the overlap it was written
+               for: reported, not failed. Program order stands for execution order, and a launch's attribute is not
+               read: the gate checks the device code a programmatic launch runs. Triton kernels are not covered.
 
 A gate reports pass, fail (with the reason) or na (the structure gives the gate nothing to check). controls() runs
 the planted controls; a run where a control passes its gate is a failed run, because then the gate proves nothing.
@@ -39,7 +47,8 @@ from pathlib import Path
 
 from . import build as kbuild
 
-GATES = ("nonfinite", "repeat", "edges", "sums", "limits")
+GATES = ("nonfinite", "repeat", "edges", "sums", "limits", "pdl")
+BUILD_GATES = ("limits", "pdl")   # read from a build for every architecture, with no GPU
 
 # Per architecture (nvcc's number): the most registers a thread, the most static shared bytes a block and the most
 # shared bytes a block may opt into (CUDA C Programming Guide, compute capabilities table).
@@ -316,23 +325,36 @@ def _cuobjdump():
             return str(Path(home) / "bin" / exe)
     found = shutil.which(exe)
     if not found:
-        raise RuntimeError("the limits gate reads the binaries with cuobjdump: none in CUDA_HOME or on PATH")
+        raise RuntimeError("the limits and pdl gates read the binaries with cuobjdump: none in CUDA_HOME or on PATH")
     return found
 
 
-def gate_limits(kernel_id, archs=None, root=None):
+def _read_build(kernel_id, archs, root, flag, read):
+    """(manifest, records, unread): read(text) of cuobjdump flag's output for every binary of kernel_id built for
+    archs (default: every capability its kernel.json claims; a build cached once serves both gates), one binary at a
+    time, and what cuobjdump said where it could read none of them. records is None for a Triton kernel, which
+    compiles on first use."""
     folder, manifest = kbuild.find(kernel_id, root)
     if manifest["language"] != "cuda" and not manifest.get("cuda"):
-        return _na("limits", "a Triton kernel compiles on first use")
+        return manifest, None, []
     tool = _cuobjdump()
     archs = archs or [c.replace(".", "") for c in manifest.get("capabilities", [])]   # "10.0a" -> nvcc's "100a"
     out, _, _ = kbuild.build(kernel_id, archs=archs, root=root)
-    binaries = [p for p in out.rglob("*") if p.suffix in (".so", ".pyd", ".cubin", ".fatbin", ".o")]
-    records = []
-    for b in binaries:
-        run = subprocess.run([tool, "--dump-resource-usage", str(b)], capture_output=True, text=True)
+    records, errors, readable = [], [], False
+    for b in sorted(p for p in out.rglob("*") if p.suffix in (".so", ".pyd", ".cubin", ".fatbin", ".o")):
+        run = subprocess.run([tool, flag, str(b)], capture_output=True, text=True)
         if run.returncode == 0:
-            records.extend(resource_usage(run.stdout))
+            readable = True
+            records.extend(read(run.stdout))
+        else:
+            errors.append(f"{b.name}: {(run.stderr or run.stdout).strip()[:300]}")
+    return manifest, records, [] if readable else errors
+
+
+def gate_limits(kernel_id, archs=None, root=None):
+    _, records, _ = _read_build(kernel_id, archs, root, "--dump-resource-usage", resource_usage)
+    if records is None:
+        return _na("limits", "a Triton kernel compiles on first use")
     if not records:
         return _na("limits", "no device functions found in the build")
     failures, spills = check_limits(records)
@@ -340,6 +362,115 @@ def gate_limits(kernel_id, archs=None, root=None):
     result["functions"] = len(records)
     if spills:
         result["spills"] = spills[:16]
+    return result
+
+
+# The opcodes (without their suffixes) that read or write global memory, as cuobjdump -sass prints them from sm_80 to
+# sm_121: generic loads and stores count, since they may reach it. A wait on the kernel before it is ACQBULK.
+_LOADS = frozenset(("LDG", "LD", "LDGSTS", "LDGMC", "UTMALDG", "UTMAPF", "UBLKCP", "CCTL"))
+_WRITES = frozenset(("STG", "ST", "RED", "REDG", "ATOM", "ATOMG", "UTMASTG", "UTMAREDG", "UBLKRED"))
+_INSTRUCTION = re.compile(r"/\*([0-9a-f]{4,})\*/\s+([^;]*);")
+_PREDICATE = re.compile(r"^@!?U?P\w+\s+")
+_CODE_FOR = re.compile(r"code for sm_(\w+)")
+
+
+def function_name(symbol):
+    """A device function's name as written, from its symbol: the last name of an Itanium-mangled nested name, without
+    namespaces or template arguments (fp4_kernel from _ZN4crit7kernels8mma_rows..10fp4_kernelILi8E..); an extern "C"
+    function's symbol is its name."""
+    head = re.match(r"_Z(N?)[LK]*", symbol)
+    if not head:
+        return symbol
+    at, name = head.end(), symbol
+    while True:
+        length = re.match(r"L?(\d+)", symbol[at:])
+        if not length:
+            return name
+        start = at + length.end()
+        name, at = symbol[start:start + int(length.group(1))], start + int(length.group(1))
+        if not head.group(1):   # _Z<length><name>: a function at namespace scope
+            return name
+
+
+def _before_wait(arch, symbol, body):
+    wait, loads, writes = None, [], []
+    for found in _INSTRUCTION.finditer(body):
+        offset, text = found.group(1), " ".join(found.group(2).split())
+        op = _PREDICATE.sub("", text).split(" ")[0].split(".")[0]
+        if op == "ACQBULK":
+            wait = f"0x{offset}"
+            break
+        if op in _LOADS:
+            loads.append((f"0x{offset}", text))
+        elif op in _WRITES:
+            writes.append((f"0x{offset}", text))
+    return (arch, symbol, wait, loads, writes) if wait else (arch, symbol, None, [], [])
+
+
+def prewait(text):
+    """[(arch, symbol, wait, loads, writes)] for every function in cuobjdump -sass output: the offset of its first wait
+    on the kernel before it (griddepcontrol.wait, ACQBULK; None where it has none) and the global loads and writes
+    before that wait in program order, [(offset, instruction)] each."""
+    found, arch = [], None
+    for i, part in enumerate(re.split(r"\n[ \t]*Function : ", "\n" + text)):
+        if i:
+            symbol, _, body = part.partition("\n")
+            found.append(_before_wait(arch, symbol.strip(), body))
+        marks = _CODE_FOR.findall(part)   # an ELF's architecture, named before its first function
+        if marks:
+            arch = marks[-1]
+    return found
+
+
+def check_pdl(records, declared):
+    """(failures, lost) of prewait() records against declared, the functions kernel.json's loads_before_wait names. A
+    function that writes global memory before its wait fails (the kernel before it may still read or write there), as
+    does one that loads before it and is not declared (it may read what that kernel has not written yet), and a
+    declared name no waiting function has. A declared function that loads nothing before its wait has lost the
+    overlap it was written for (the compiler moved the wait up): reported, not failed. One line an architecture and
+    function, with how many of its builds (template instances) it holds for."""
+    builds, failures, lost, waiting = {}, {}, {}, set()
+    for arch, symbol, wait, loads, writes in records:
+        if wait is None:
+            continue
+        name = function_name(symbol)
+        where = f"sm_{arch} {name}"
+        waiting.add(name)
+        builds[where] = builds.get(where, 0) + 1
+        if writes:
+            reason = f"writes global memory before its wait ({writes[0][1]} at {writes[0][0]}, the wait at {wait})"
+        elif loads and name not in declared:
+            reason = (f"loads global memory before its wait ({loads[0][1]} at {loads[0][0]}, the wait at {wait}) and "
+                      "loads_before_wait does not name it")
+        else:
+            reason = None
+        if reason:
+            failures.setdefault(where, [reason, 0])[1] += 1
+        elif name in declared and not loads:
+            lost.setdefault(where, [f"declared to load before its wait, and loads nothing before it (the wait at "
+                                    f"{wait}): the overlap with the kernel before it is lost", 0])[1] += 1
+    found = [f"{w}: {r} in {n} of its {builds[w]} builds" for w, (r, n) in failures.items()]
+    found += [f"loads_before_wait names {n}, and no function of the build by that name waits on the kernel before it"
+              for n in sorted(set(declared) - waiting)]
+    return found, [f"{w}: {r} in {n} of its {builds[w]} builds" for w, (r, n) in lost.items()]
+
+
+def gate_pdl(kernel_id, archs=None, root=None):
+    manifest, records, unread = _read_build(kernel_id, archs, root, "-sass", prewait)
+    if records is None:
+        return _na("pdl", "a Triton kernel compiles on first use")
+    if unread:   # cuobjdump -sass runs nvdisasm, which it finds beside itself or on PATH
+        raise RuntimeError("cuobjdump -sass read none of the binaries: " + "; ".join(unread[:3]))
+    records = list({(r[0], r[1]): r for r in records}.values())   # a function in an object and in its library: once
+    waiting = [r for r in records if r[2] is not None]
+    if not waiting:
+        return _na("pdl", "no function waits on the kernel before it (griddepcontrol.wait)")
+    failures, lost = check_pdl(records, manifest.get("loads_before_wait") or {})
+    result = _verdict("pdl", not failures, "; ".join(failures[:8]))
+    result["functions"] = len(waiting)
+    result["early"] = sum(1 for r in waiting if r[3])
+    if lost:
+        result["lost"] = lost[:16]
     return result
 
 
@@ -363,7 +494,7 @@ def run_structure(bench, module, spec, shape):
 def gates(kernel_id, *, model=None, shapes=None, structures=None, tuning=None, archs=None, root=None, limits=True,
           log=print):
     """Run the gates over kernel_id's structures. Returns {"kernel", "structures": {structure: [{"shape", "gates"}]},
-    "limits", "passed"}."""
+    "limits", "pdl", "passed"}. limits: also the gates read from a build for every architecture (limits and pdl)."""
     from .model import Model
     from .sweep import _bench_class
     folder, manifest = kbuild.find(kernel_id, root)
@@ -392,16 +523,30 @@ def gates(kernel_id, *, model=None, shapes=None, structures=None, tuning=None, a
         report["structures"][s] = rows
         _RESTORE.clear()
     if limits:
-        try:
-            report["limits"] = gate_limits(kernel_id, archs, root)
-        except Exception as error:  # noqa: BLE001
-            report["limits"] = _verdict("limits", False, f"{type(error).__name__}: {str(error).splitlines()[0][:300]}")
-        log(f"{kernel_id} limits: {report['limits']['verdict']}")
+        report.update(build_gates(kernel_id, archs, root, log))
     verdicts = [g["verdict"] for rows in report["structures"].values() for r in rows for g in r["gates"]]
-    if limits:
-        verdicts.append(report["limits"]["verdict"])
+    verdicts += [report[g]["verdict"] for g in BUILD_GATES if g in report]
     report["passed"] = "fail" not in verdicts
     return report
+
+
+
+def build_gates(kernel_id, archs=None, root=None, log=print):
+    """{"limits": verdict, "pdl": verdict}: the gates read from kernel_id's build for every architecture. The build
+    and cuobjdump serve both (built once, cached): where the first gate could not build or read it, the second fails
+    with the same reason without trying again."""
+    found, failed = {}, None
+    for gate, call in (("limits", gate_limits), ("pdl", gate_pdl)):
+        if failed:
+            found[gate] = _verdict(gate, False, failed)
+        else:
+            try:
+                found[gate] = call(kernel_id, archs, root)
+            except Exception as error:  # noqa: BLE001 - a build or a read that failed, reported with its reason
+                failed = f"{type(error).__name__}: {str(error).splitlines()[0][:300] if str(error) else ''}"
+                found[gate] = _verdict(gate, False, failed)
+        log(f"{kernel_id} {gate}: {found[gate]['verdict']}")
+    return found
 
 
 # Planted controls: each a bench whose kernel breaks one gate (torch ops stand in for the kernel). controls() runs every
@@ -601,9 +746,45 @@ Resource usage:
 """
 
 
+# The pdl gate's control: SASS of five functions under a declaration {control_declared, control_lost, control_gone}.
+# Two fail (a store before the wait; an undeclared load before it), control_gone is declared and does not exist (a
+# third failure), control_lost is declared and its wait comes first (lost), and the rest pass.
+PDL_CONTROL = """
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,8]
+
+    code for sm_120a
+        Function : _Z20control_writes_earlyPfPKf
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;                     /* 0x0000df00ff017b82 */
+        /*0010*/                   STG.E desc[UR4][R2.64], RZ ;                /* 0x000000ff02007986 */
+        /*0020*/                   ACQBULK ;                                   /* 0x000000000000782e */
+        /*0030*/                   EXIT ;                                      /* 0x000000000000794d */
+        Function : _ZN4crit7kernels7control19control_loads_earlyILi4EEEvPfPKf
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;                     /* 0x0000df00ff017b82 */
+        /*0010*/               @P0 LDG.E.128 R4, desc[UR4][R2.64] ;            /* 0x0000000402040981 */
+        /*0020*/                   ACQBULK ;                                   /* 0x000000000000782e */
+        /*0030*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
+        Function : _ZN4crit7kernels7control16control_declaredILi4EEEvPfPKf
+        /*0000*/                   LDG.E.128 R4, desc[UR4][R2.64] ;            /* 0x0000000402047981 */
+        /*0010*/                   ACQBULK ;                                   /* 0x000000000000782e */
+        /*0020*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
+        Function : _ZN4crit7kernels7control12control_lostILi4EEEvPfPKf
+        /*0000*/                   ACQBULK ;                                   /* 0x000000000000782e */
+        /*0010*/                   LDG.E.128 R4, desc[UR4][R2.64] ;            /* 0x0000000402047981 */
+        /*0020*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
+        Function : control_never_waits
+        /*0000*/                   LDG.E R4, desc[UR4][R2.64] ;                /* 0x0000000402047981 */
+        /*0010*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
+"""
+PDL_CONTROL_DECLARED = {"control_declared": "weights", "control_lost": "weights", "control_gone": "weights"}
+
+
 def controls():
     """Every planted control through every gate: {control: {"failed": [gates], "expected": gate or None, "ok": bool}},
-    and "limits": the limits control. A control is ok when it fails exactly the gate it was built for."""
+    and "control-limits" and "control-pdl": the build gates' controls. A control is ok when it fails exactly the gate
+    it was built for."""
     spec = {"rows": [1, 64], "tune_rows": [64]}
     report = {}
     for name, (cls, expected) in CONTROLS.items():
@@ -613,4 +794,6 @@ def controls():
                         "ok": failed == ([expected] if expected else [])}
     failures, spills = check_limits(resource_usage(LIMITS_CONTROL))
     report["control-limits"] = {"failed": failures, "spills": spills, "ok": len(failures) == 2 and len(spills) == 1}
+    failures, lost = check_pdl(prewait(PDL_CONTROL), PDL_CONTROL_DECLARED)
+    report["control-pdl"] = {"failed": failures, "lost": lost, "ok": len(failures) == 3 and len(lost) == 1}
     return report

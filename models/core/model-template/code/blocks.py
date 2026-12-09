@@ -17,6 +17,15 @@ recurrence's projection layout, shared experts, the router's rule) and what a fa
 offset, an attention output gate). An engine adds a kind of block by passing its class to compose() under a name its
 layout uses (README: adding a block).
 
+Exactness (crit_plugins.exactness). The model plugin states the level of the arithmetic its blocks do outside the
+slots (ComposedModel.exactness): a block that computes rows' numbers itself (its own products, a module of its own)
+states its levels in exactness() ({"decode": level, "prompt": level}, None for a phase it computes none of), and
+where it has more than one way to compute them it takes its strict path where the model's rows_alone says the engine
+asks more than relaxed's floor (each row on its own, as a decode row is) and its fast path otherwise. Everything else
+a block does between the slots is element-wise glue: adds, products, casts, square roots and tanh, which give a value
+the same bits whatever the call holds, so it states nothing. torch's CPU sigmoid, SiLU and softplus do not (a call's
+last values take another formula): glue takes sigmoid() below, and the norms slot's calls for the others.
+
 A block that keeps state of its own beside its layer's pool declares it before anything is made, so the model plans
 its bytes with every other tensor: the class method `pools(model, spec, layers)` gives [{key, kind, layers, ...}] for
 the layers that run it, kind "keys" (a pool of keys only, a row a position: heads, dim) or "window" (the last inputs
@@ -24,6 +33,13 @@ of a causal depthwise convolution: channels, kernel, dilation), which the model 
 rounds and the prompt cache as it does its KV and state pools; `tables(model, prefix, spec)` gives {plan name: bytes}
 for lookup tables it reads rows of, which may lie off the device. A `before` block (the layout's `before`) has
 `forward(residual, ctx)` and returns the residual with its rows added."""
+
+# The blocks and residuals of crit's library whose own arithmetic between the slots is element-wise glue (Exactness
+# above): they state no level, the slots' plugins state their rows'. Every other block and residual of the library
+# states its levels in exactness(), on each of its paths; tests/test_plugin.py holds each to one or the other, so a new
+# block is placed here or states its levels. Drafters' rows are drafts, which the target's verify rows decide.
+GLUE = frozenset({"attention", "gated-delta", "swiglu", "moe", "parallel-moe", "ngram-rows", "pre-norm", "sandwich",
+                  "streams"})
 
 
 class Context:
@@ -37,6 +53,9 @@ class Context:
         self.model, self.batch, self.groups, self.slots = model, batch, groups, slots
         self.ids, self.windows, self.shared = ids, windows, {}
         self.residual = None   # the stream a layer's FFN output is added to (a residual that gives it: sandwich)
+        # Whether the call the FFN's output goes to next takes an experts block's routes uncombined (crit_plugins.fused's
+        # Routes): set by a residual around the FFN it adds that way (streams: the next stream_add_norm)
+        self.takes_routes = False
         # A draft tree's rows (a tree verify, the MTP head's own tree): each node's rotary position and its parent
         # column, which attention reads as ancestor masks; else the batch's positions and no tree
         tree = getattr(batch, "tree_positions_t", None)
@@ -44,8 +63,54 @@ class Context:
         self.parents = getattr(batch, "tree_parents_t", None)
         self.prompt = bool(getattr(batch, "prompt", False)) or (not batch.round and any(p for _, _, p in groups))
 
-    def mm(self, x, matrix, out_dtype=None):
-        return self.model.rows.matmul(x, matrix, self.groups, out_dtype)
+    def mm(self, x, matrix, out_dtype=None, **hook):
+        """The product of rows x and matrix over the step's row groups; hook: prologue=NAME or epilogue=(NAME, *args)
+        where fuses(matrix, NAME) said yes (crit_plugins.fused)."""
+        return self.model.rows.matmul(x, matrix, self.groups, out_dtype, **hook)
+
+    def beside(self, fn, *args):
+        """fn(*args) as a branch (crit_plugins.branches): on a second stream beside what the step queues next, where
+        the model takes branches and this is a decode step; in line otherwise. join() on the result waits for it and
+        returns fn's result. fn may call only the projections (ctx.mm) and the norms slots, which provide their lanes
+        facts where the model takes branches."""
+        from crit_plugins.branches import Branch, InLine
+        if self.model.branches and not self.prompt:
+            return Branch(self.model.torch, self.model.device, fn, *args)
+        return InLine(fn, *args)
+
+    def fuses(self, matrix, hook):
+        """Whether this step's product with `matrix` does the hook's element-wise work in its own launch (a fused
+        call, crit_plugins.fused): the norms plugin lists the hook as fusable and every group's call takes it. The
+        fused call gives the separate calls' bits, so a block that asks here computes the same rows either way."""
+        from crit_plugins.fused import hook_name
+        if hook_name(hook) not in self.model.fusable:
+            return False
+        key = ("fuses", hook, id(matrix))
+        if key not in self.shared:
+            self.shared[key] = self.model.rows.fuses(matrix, hook, self.groups)
+        return self.shared[key]
+
+    def experts_fuse(self, layer, hook):
+        """Whether this step's call of the experts slot over `layer` (its slot id) finishes the block's rows with the
+        hook's element-wise work in its own last launch (crit_plugins.fused's EXPERT_HOOKS): the norms plugin lists
+        the hook as fusable and the experts plugin takes it for this step's rows. The same bits either way."""
+        if hook not in self.model.experts_fusable:
+            return False
+        key = ("experts_fuse", hook, layer)
+        if key not in self.shared:
+            self.shared[key] = bool(self.model.experts.fuses(layer, hook, self.prompt))
+        return self.shared[key]
+
+    def attention_fuses(self, hook):
+        """Whether this step's attention calls finish their output with the hook's element-wise work in their own last
+        launch (crit_plugins.fused's ATTENTION_HOOKS): the norms plugin lists the hook as fusable and the attention
+        plugin takes it for this step's phase. The same bits either way."""
+        if hook not in getattr(self.model, "attention_fusable", ()):
+            return False
+        key = ("attention_fuses", hook)
+        if key not in self.shared:
+            self.shared[key] = bool(self.model.attention.fuses(hook, self.prompt))
+        return self.shared[key]
 
     def quantize(self, *matrices):
         """The keyword a norms call takes to write its rows also in the form these matrices multiply them in
@@ -85,6 +150,13 @@ def row_sum(x):
         pairs = x[..., 0:n - n % 2:2] + x[..., 1:n:2]
         x = torch.cat([pairs, x[..., n - 1:]], dim=-1) if n % 2 else pairs
     return x[..., 0]
+
+
+def sigmoid(x):
+    """sigmoid of a tensor in its dtype: torch's on CUDA, 1 / (1 + exp(-x)) on the CPU, where torch's own computes a
+    call's last values by another formula, so a row's values would follow the row count (the module's exactness)."""
+    import torch
+    return torch.sigmoid(x) if x.is_cuda else 1.0 / (1.0 + torch.exp(-x))
 
 
 def _tensor(model, name, required=True):

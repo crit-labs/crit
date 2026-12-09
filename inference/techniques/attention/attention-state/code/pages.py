@@ -211,6 +211,8 @@ class KVPool:
         self._room = None                     # on_exhausted's callback: frees pages when none is left
         self.tables, self.lengths = {}, {}
         self.kernels = kernels if self.device.type == "cuda" and dtype in KERNEL_KINDS else None
+        # A round's KV slots in one launch (paged-kv-attention's round_slots; a kernel package without it: torch).
+        self._round_slots = getattr(kernels, "round_slots", None) if self.device.type == "cuda" else None
         # A prompt chunk's keys and values as write() got them (pools of FP8 or INT8 pages with a fresh buffer): the
         # attention reads its chunk's own positions from them, the earlier ones from the pages.
         self.fresh_k = self.fresh_v = None
@@ -257,8 +259,11 @@ class KVPool:
         self.round_tables = torch.full((slots, self.table_pages), self.dump, dtype=torch.int32, device=self.device)
         self.round_capacity = torch.zeros(slots, dtype=torch.int64, device=self.device)
         self.round_lengths = torch.zeros(slots, dtype=torch.int64, device=self.device)
-        self._start = torch.zeros(slots, dtype=torch.int64, device=self.device)
-        self._moved = torch.zeros(slots, dtype=torch.int64, device=self.device)   # a round's tree path moved already
+        # The lengths start_round found and whether a round's tree path moved already, two rows of one buffer:
+        # start_round sets both in one launch: the lengths times _round_start's [2][1] factors (1, then 0).
+        self._round = torch.zeros(2, slots, dtype=torch.int64, device=self.device)
+        self._start, self._moved = self._round[0], self._round[1]
+        self._round_start = torch.tensor([[1], [0]], dtype=torch.int64, device=self.device)
         # Captured prompt chunks (prompts:kv_cache): the staged chunk's KV slots (made for the largest bucket at the
         # first stage_prompt) and its sequence's page table, at fixed addresses.
         self.prompt_slots = None
@@ -588,26 +593,32 @@ class KVPool:
             return (k.float() * ks[..., None]).to(self.compute), (v.float() * vs[..., None]).to(self.compute)
         return k.to(self.compute), v.to(self.compute)
 
-    def rows_at(self, layer, slots):
-        """The keys and values at `slots` (any shape of int64 slots) of a layer, dequantized to FP32: [..., kv_heads,
+    def rows_at(self, layer, slots, dtype=None):
+        """The keys and values at `slots` (any shape of int64 slots) of a layer, dequantized to FP32, or to `dtype`
+        (the FP32 values rounded to it; a pool storing that dtype gives its rows with no conversion): [..., kv_heads,
         dim] each (values [..., kv_heads, 0] in a pool of keys only). Device work only, so a captured round reads
         rows through it (kv:keys)."""
         i = self.layers[layer]
         flat = slots.reshape(-1)
-        k = self._values(self._rows(self.k, i, self.k_width).index_select(0, flat), self.head_dim).float()
-        v = self._values(self._rows(self.v, i, self.v_width).index_select(0, flat), self.value_dim).float()
+        k = self._values(self._rows(self.k, i, self.k_width).index_select(0, flat), self.head_dim)
+        v = self._values(self._rows(self.v, i, self.v_width).index_select(0, flat), self.value_dim)
         if self.dtype == "fp8":
-            k, v = k * self.scales[i, 0], v * self.scales[i, 1]
+            k, v = k.float() * self.scales[i, 0], v.float() * self.scales[i, 1]
         elif self.dtype in ROW_SCALED:
-            k = k * self.k_scales[i].view(self.stored_slots, self.kv_heads).index_select(0, flat)[..., None]
-            v = v * self.v_scales[i].view(self.stored_slots, self.kv_heads).index_select(0, flat)[..., None]
+            k = k.float() * self.k_scales[i].view(self.stored_slots, self.kv_heads).index_select(0, flat)[..., None]
+            v = v.float() * self.v_scales[i].view(self.stored_slots, self.kv_heads).index_select(0, flat)[..., None]
+        to = dtype or self.torch.float32
+        k, v = k.to(to), v.to(to)
         shape = tuple(slots.shape)
         return k.view(*shape, self.kv_heads, self.head_dim), v.view(*shape, self.kv_heads, self.value_dim)
 
-    def slots_at(self, round_slots, positions):
-        """The KV slots of `positions` of the sequences bound to `round_slots` (both int64 tensors of one shape): a
-        captured round's own reservation for rows it places itself (a per-block row cache's block numbers); a
-        position outside its slot's capacity gets the dump page's slot, which no sequence reads. round_slots None:
+    def slots_at(self, round_slots, positions, rows=None):
+        """The KV slots of `positions` of the sequences bound to `round_slots` (both int64 tensors of one shape, or
+        round_slots of positions' leading dimensions: each position takes the slot at its leading index; with rows,
+        int64 of the leading dimensions, the slot at a leading index i is round_slots[rows[i]]): a captured round's
+        own reservation for rows it places itself (a per-block row cache's block numbers); a position outside its
+        slot's capacity gets the dump page's slot, which no sequence reads. One launch on CUDA, with no slot repeated
+        for the positions that share it. round_slots None:
         the positions of the sequence stage_prompt staged, from its prompt table (a captured prompt chunk's own
         reservation: the chunk's positions and the ones before it; a position the table does not hold gets the dump
         page's slot). Device work only (kv:keys)."""
@@ -618,7 +629,12 @@ class KVPool:
             inside = (flat >= 0) & (flat < self.table_pages * self.page)
             return self.torch.where(inside, page.long() * self.page + flat % self.page,
                                     self.dump * self.page).view(shape)
-        return self._slots_at(round_slots.reshape(-1).long(), flat).view(shape)
+        index = round_slots if rows is None else rows
+        if tuple(index.shape) != shape[:index.dim()]:
+            raise ValueError(f"{'rows' if rows is not None else 'round slots'} of shape {list(index.shape)} for "
+                             f"positions of shape {list(shape)}: give positions' shape or its leading dimensions")
+        return self._slots_at(round_slots.reshape(-1).long(), flat,
+                              rows=None if rows is None else rows.reshape(-1).long()).view(shape)
 
     def table(self, sequence):
         """The sequence's page ids, in order: one a logical page it is reserved through (a sliding pool's ring
@@ -745,8 +761,7 @@ class KVPool:
         """A round begins: each row's valid length as the round finds it (a held row keeps it), and no row's draft-tree
         path moved yet (commit_round moves it once). Capture-safe."""
         rows = view.rows
-        self._start[:rows].copy_(self.round_lengths[:rows])
-        self._moved[:rows].zero_()
+        self.torch.mul(self.round_lengths[:rows], self._round_start, out=self._round[:, :rows])
 
     def commit_round(self, view):
         """After a round's acceptance, from what start_round(view) found: each row's valid length becomes its frontier
@@ -761,19 +776,27 @@ class KVPool:
         path = getattr(view, "tree_path", None)
         if path is not None:
             self._compact(rows, emitted, path[:rows])
-        self.round_lengths[:rows].copy_(torch.where(emitted > 0, view.frontier[:rows], self._start[:rows]))
+        torch.where(emitted > 0, view.frontier[:rows], self._start[:rows], out=self.round_lengths[:rows])
 
     def _reserve_round(self, batch):
         if batch.rows > self.round_rows:
             raise ValueError(f"a round of {batch.rows} rows reads round slots 0 .. {batch.rows - 1}; this KV pool has "
                              f"{self.round_rows} (attention-state's round_rows)")
-        slot = batch.slots_t.index_select(0, batch.rows_t)
-        return self._slots_at(slot, batch.positions_t)
+        return self._slots_at(batch.slots_t, batch.positions_t, rows=batch.rows_t)
 
-    def _slots_at(self, slot, positions):
-        """The KV slots of `positions` of the sequences in round slots `slot` (both [n] int64), the dump page's first
-        slot where a position lies outside its slot's capacity."""
+    def _slots_at(self, slot, positions, rows=None):
+        """The KV slots of `positions` of the sequences in round slots `slot` (both [n] int64; with rows [n], the
+        round slot of each position's row: slot[rows]; slot, or rows, of [n / k] entries: one a group of k consecutive
+        positions), the dump page's first slot where a position lies outside its slot's capacity: in one launch of
+        paged-kv-attention's round_slots on CUDA, else through torch, the same slots."""
+        if self._round_slots is not None:
+            return self._round_slots(self.round_capacity, self.round_tables, slot, positions, self.page, self.dump,
+                                     rows=rows)
         torch = self.torch
+        if rows is not None:
+            slot = slot.index_select(0, rows)
+        if slot.numel() != positions.numel():
+            slot = slot.repeat_interleave(positions.numel() // slot.numel())
         capacity = self.round_capacity.index_select(0, slot)
         page = self.round_tables[slot, (positions // self.page).clamp(0, self.table_pages - 1)]
         inside = (positions >= 0) & (positions < capacity)

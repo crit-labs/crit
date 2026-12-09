@@ -23,6 +23,12 @@ multiplier), decoded on the device by torch into rows of `dtype`, or stored in a
 device by crit's kernel gguf-rows (its dequantize: the format's own values, one rounding to `dtype`), or where that
 kernel does not build by Core's host decoders, which a captured round cannot run (round_problems says so).
 
+How a table is held is HostRows' `rows` (table_encoding: the embeddings plugins' `rows` option): BF16 by default, a
+table stored in 16 or 32 bits re-encoded once as it is stored or opened (BF16, or for capacity FP8 with a scale a row,
+format "fp8:row", or NVFP4). A table in files that is held otherwise than stored is written re-encoded once into the
+host's cache (`cache`) and read from there; where no cache can take it, its files are read as stored and each lookup's
+rows rounded to the held dtype (the facts say why).
+
 A lookup's rows stay valid until `ring` later lookups of the same size: each size has `ring` sets of pinned and device
 buffers, allocated at its first lookup (outside a capture), used in turn.
 
@@ -39,12 +45,20 @@ import threading
 from crit_plugins.files import pread
 
 try:
-    from . import row_reader
+    from . import row_reader, table_encoding
 except ImportError:   # run from code/
     import row_reader
+    import table_encoding
 
 
 SITE_ROWS = 64   # the fewest rows a buffer set holds: sets are sized by powers of two
+
+
+def held_name(format, dtype):
+    """A table's rows as the facts name them: the format, else the dtype's name (bfloat16, float32, ...)."""
+    if format is not None:
+        return format
+    return str(dtype).replace("torch.", "") if dtype is not None else None
 
 
 class _Site:
@@ -147,7 +161,8 @@ class _PythonReader:
 
 
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
-FORMATS = (None, "nvfp4", "fp8")   # and "gguf:<TYPE>" (gguf_type)
+FORMATS = (None, "nvfp4", "fp8", "fp8:row")   # and "gguf:<TYPE>" (gguf_type)
+ENCODED_VERSION = 1   # of the files a re-encoded table is cached in: another version is another file
 
 
 def gguf_type(format):
@@ -193,6 +208,15 @@ class _Part:
     def from_mapped(self, path, rows):
         self._mapping = self.owner._need_memory().map_file(path)
         self._view(rows * self.row_bytes, read_only=True)
+
+    def into_memory(self, nbytes):
+        """A fresh region of host memory for `nbytes` of rows, returned as a flat uint8 tensor to fill in order; then
+        held(nbytes) makes it the part's rows."""
+        self._mapping = self.owner._need_memory().map_anonymous(nbytes)
+        return self.owner.memory.host_tensor(self._mapping.address, nbytes)
+
+    def held(self, nbytes):
+        self._view(nbytes, read_only=False)
 
     def from_resident(self, files):
         """The files' rows read once into registered host memory (no reader, no file kept open): a table held in
@@ -328,9 +352,11 @@ class Table:
     """One table's rows for a device step: lookup(ids) -> [tokens][width] of dtype on the device, prefetch(ids),
     drain(), stats(), close()."""
 
-    def __init__(self, parts, width, dtype, device, format=None, scale=1.0, kernel=None):
+    def __init__(self, parts, width, dtype, device, format=None, scale=1.0, kernel=None, cast=None, held=None):
         self.parts, self.width, self.dtype, self.device = parts, int(width), dtype, device
         self.format, self.scale = format, float(scale)
+        self.cast = cast if cast is not None and cast != dtype else None   # rows of dtype rounded to it on lookup
+        self.held = held or {}   # how it is held: {stored, held, bytes, note}
         self.rows_count = min(p.rows_count for p in parts)
         self._lut = None
         self.gguf = gguf_type(format)
@@ -356,7 +382,7 @@ class Table:
     def device_table(self):
         """A device or host-memory table of one dtype as [rows][width] (what index_select reads), else None."""
         part = self.parts[0]
-        if self.format is not None or part.rows_u8 is None:
+        if self.format is not None or part.rows_u8 is None or self.cast is not None:
             return None
         return part.rows_u8.view(self.dtype).view(part.rows_count, self.width)
 
@@ -370,11 +396,15 @@ class Table:
         if ids.numel() and not capturing and bool(((ids < 0) | (ids >= self.rows_count)).any()):
             raise IndexError("a row outside the table")
         if self.format is None:
-            return self.parts[0].gather(ids, capturing).view(self.dtype).view(-1, self.width)
+            rows = self.parts[0].gather(ids, capturing).view(self.dtype).view(-1, self.width)
+            return rows.to(self.cast) if self.cast is not None else rows
         if self.gguf is not None:
             return self._gguf(self.parts[0].gather(ids, capturing))
         if self.format == "fp8":
             return self._fp8(self.parts[0].gather(ids, capturing))
+        if self.format == "fp8:row":
+            codes, scales = (p.gather(ids, capturing) for p in self.parts)
+            return self._fp8(codes, scales)
         codes, scales = (p.gather(ids, capturing) for p in self.parts)
         return self._nvfp4(codes, scales)
 
@@ -406,14 +436,19 @@ class Table:
             out = out * self.scale
         return out.to(self.dtype)
 
-    def _fp8(self, codes):
-        """E4M3 codes [n][width] times the table's scale, in FP32 (an E4M3 value times an FP32 scale rounds once),
-        then rounded to dtype."""
+    def _fp8(self, codes, scales=None):
+        """E4M3 codes [n][width] times the row's FP32 scale (fp8:row: scales [n][4] bytes) and the table's scale, in
+        FP32 (an E4M3 value times an FP32 scale rounds once), then rounded to dtype: the last product's launch writes
+        dtype itself (an E4M3 value is one of dtype's own where no scale applies)."""
         import torch
-        out = codes.view(torch.uint8).view(-1, self.width).view(torch.float8_e4m3fn).float()
-        if self.scale != 1.0:
-            out = out * self.scale
-        return out.to(self.dtype)
+        values = codes.view(torch.uint8).view(-1, self.width).view(torch.float8_e4m3fn)
+        factors = ([scales.contiguous().view(torch.float32).view(-1, 1)] if scales is not None else [])             + ([self.scale] if self.scale != 1.0 else [])
+        if not factors:
+            return values.to(self.dtype)
+        out = values.float()
+        for factor in factors[:-1]:
+            out = out * factor
+        return torch.mul(out, factors[-1], out=torch.empty(values.shape, dtype=self.dtype, device=values.device))
 
     def prefetch(self, ids):
         """Rows of host ids known ahead (a list, or a CPU tensor) read into the hot-row cache in the background."""
@@ -453,9 +488,13 @@ class Table:
 
 
 class HostRows:
-    def __init__(self, readers=64, cache_rows=262144, ring=4, memory=None, native=True, gguf_kernel=None):
+    def __init__(self, readers=64, cache_rows=262144, ring=4, memory=None, native=True, gguf_kernel=None,
+                 rows="bf16", cache=None):
         self.readers, self.cache_rows, self.ring = int(readers), int(cache_rows), int(ring)
         self.memory, self.use_native = memory, native
+        table_encoding.held(rows, None, None, 0)   # checked now: an unknown encoding fails at the plugin's creation
+        self.encoding = rows   # how a table stored in 16 or 32 bits is held (table_encoding)
+        self.cache = cache     # the folder a file table held otherwise than stored is re-encoded into, or None
         self.gguf_kernel = gguf_kernel   # () -> gguf-rows' package or None: loaded at the first GGUF table
         self.tables, self.last = [], None
 
@@ -466,7 +505,6 @@ class HostRows:
 
     @staticmethod
     def _sizes(width, dtype, format):
-        import torch
         type_id = gguf_type(format)
         if type_id is not None:
             from crit_core.model.gguf_blocks import row_bytes
@@ -479,13 +517,15 @@ class HostRows:
             return [width // 2, width // 16]
         if format == "fp8":
             return [width]
-        return [width * torch.empty(0, dtype=dtype).element_size()]
+        return table_encoding.row_bytes(format, width, dtype)
 
-    def _table(self, parts, width, dtype, device, format, scale):
+    def _table(self, parts, width, dtype, device, format, scale, cast=None, held=None):
         kernel = None
         if gguf_type(format) is not None and self.gguf_kernel is not None:
             kernel = self.gguf_kernel()
-        table = Table(parts, width, dtype, device, format, scale, kernel)
+        table = Table(parts, width, dtype, device, format, scale, kernel, cast,
+                      dict(held or {}, held=held_name(format, cast or dtype),
+                           bytes=sum(p.rows_count * p.row_bytes for p in parts)))
         self.tables.append(table)
         self.last = table
         return table
@@ -494,15 +534,28 @@ class HostRows:
         """A table on the device: rows [ids][width] (of its dtype), or format "nvfp4": rows the codes [ids][width / 2]
         uint8, scales the E4M3 scales [ids][width / 16] (uint8 or float8), dtype the rows' decoded dtype (BF16 by
         default), scale the global scale (a multiplier); format "fp8": rows the E4M3 codes [ids][width] (uint8 or
-        float8_e4m3fn), scale the table's multiplier, dtype the decoded rows' (BF16 by default); or format
-        "gguf:<TYPE>": rows the stored blocks uint8 [ids][row bytes]. device: the device it serves, by default the one
-        rows are on. Returns the Table."""
+        float8_e4m3fn), scale the table's multiplier, dtype the decoded rows' (BF16 by default); format "fp8:row": rows
+        the E4M3 codes, scales one FP32 scale a row ([ids] float32, or [ids][4] uint8); or format "gguf:<TYPE>": rows
+        the stored blocks uint8 [ids][row bytes]. device: the device it serves, by default the one rows are on. Rows of
+        a 16 or 32-bit dtype are held as `rows` says (table_encoding), re-encoded here on their device. Returns the
+        Table."""
         import torch
         if rows.dim() != 2 or rows.shape[0] < 1:
             raise ValueError("a table of rows of one width")
         if device is not None and torch.device(device) != rows.device:
             rows = rows.to(device)
             scales = scales.to(device) if scales is not None else None
+        stored = held_name(format, rows.dtype if format is None else None)
+        if format is None and table_encoding.changes(self.encoding, rows.dtype, None, rows.shape[1]):
+            width = rows.shape[1]
+            format, dtype = table_encoding.held(self.encoding, rows.dtype, None, width)
+            found = [[] for _ in table_encoding.row_bytes(format, width, dtype)]
+            scale = table_encoding.encoded(table_encoding.tensor_chunks(rows), format, dtype,
+                                           [part.append for part in found])
+            found = [torch.cat(part) for part in found]
+            rows, scales = found[0], (found[1] if len(found) > 1 else None)
+            if format is None:
+                rows = rows.view(dtype)
         if format is None:
             width, dtype, sources = rows.shape[1], rows.dtype, [rows]
         elif gguf_type(format) is not None:
@@ -513,6 +566,11 @@ class HostRows:
             width, dtype, sources = rows.shape[1] // size * values, dtype or torch.bfloat16, [rows]
         elif format == "fp8":
             width, dtype, sources = rows.shape[1], dtype or torch.bfloat16, [rows.view(torch.uint8)]
+        elif format == "fp8:row":
+            if scales is None or scales.shape[0] != rows.shape[0]:
+                raise ValueError("fp8:row rows need their scales, one FP32 scale a row")
+            width, dtype = rows.shape[1], dtype or torch.bfloat16
+            sources = [rows.view(torch.uint8), scales.contiguous().view(torch.uint8).view(rows.shape[0], 4)]
         else:
             width, dtype, sources = rows.shape[1] * 2, dtype or torch.bfloat16, [rows, scales]
         sizes = self._sizes(width, dtype, format)
@@ -524,7 +582,7 @@ class HostRows:
             part = _Part(self, size, rows.device)
             part.from_device(source)
             parts.append(part)
-        return self._table(parts, width, dtype, rows.device, format, scale)
+        return self._table(parts, width, dtype, rows.device, format, scale, held={"stored": stored})
 
     def open(self, source, width, dtype, device, mapped=False, format=None, scales=None, scale=1.0, resident=False):
         """The table in host memory or files: source a CPU tensor of rows, a file path, a list of paths (each holding
@@ -535,9 +593,22 @@ class HostRows:
         format "nvfp4": source holds the code rows (width / 2 bytes each), scales the E4M3 scale rows (width / 16 bytes)
         in the same kinds of source, scale the global scale (a multiplier); format "fp8": source holds E4M3 code rows
         (width bytes each), scale the table's multiplier; format "gguf:<TYPE>": source holds the stored rows (whole
-        blocks of the type for width values); rows decode to dtype. Returns the Table."""
+        blocks of the type for width values); rows decode to dtype. Rows of a 16 or 32-bit dtype are held as `rows`
+        says (table_encoding): re-encoded as they are copied into host memory (a mapped file is then read instead),
+        or for a reader into files of the host's cache. Returns the Table."""
         import torch
         device = torch.device(device)
+        # Host memory regions map through libc (host_memory), which Windows does not have: there a table the plan
+        # holds in host memory is read from its files instead.
+        resident = resident and os.name != "nt"
+        stored = held_name(format, dtype if format is None else None)
+        if format is None and table_encoding.changes(self.encoding, dtype, None, width):
+            return self._open_held(source, width, dtype, device, mapped or resident, stored)
+        return self._open(source, width, dtype, device, mapped, format, scales, scale, resident, stored)
+
+    def _open(self, source, width, dtype, device, mapped, format, scales, scale, resident, stored):
+        """open() of the rows as they are stored."""
+        import torch
         sizes = self._sizes(width, dtype, format)
         if format == "nvfp4" and scales is None:
             raise ValueError("NVFP4 rows need their scales")
@@ -563,7 +634,99 @@ class HostRows:
             for part in parts:
                 part.close()
             raise
-        return self._table(parts, width, dtype, device, format, scale)
+        return self._table(parts, width, dtype, device, format, scale, held={"stored": stored})
+
+    def _open_held(self, source, width, dtype, device, memory, stored):
+        """open() of rows of a 16 or 32-bit dtype held otherwise (table_encoding.held): a tensor's rows, or (memory)
+        a file source's, re-encoded into registered host memory; a file source served by a reader re-encoded into
+        files of the host's cache, else read as stored and each lookup's rows rounded to the held dtype."""
+        import torch
+        format, held = table_encoding.held(self.encoding, dtype, None, width)
+        sizes = table_encoding.row_bytes(format, width, held)
+        if isinstance(source, torch.Tensor):
+            if source.dim() != 2 or source.shape[1] != width:
+                raise ValueError(f"a table of rows of {width} values")
+            chunks, count = table_encoding.tensor_chunks(source.detach().cpu()), source.shape[0]
+        else:
+            files = self._files(source, width * torch.empty(0, dtype=dtype).element_size())
+            chunks, count = table_encoding.file_chunks(files, width, dtype), sum(rows for _, _, rows in files)
+            if not memory:
+                found, scale, note = self._encoded_files(files, width, dtype, format, held)
+                if found is None:   # read as stored, rounded to the held dtype a lookup
+                    table = self._open(source, width, dtype, device, False, None, None, 1.0, False, stored)
+                    table.cast = held if held != dtype else None
+                    table.held.update(held=held_name(None, held), note=f"read as stored: {note}")
+                    return table
+                parts = []
+                try:
+                    for files, size in zip(found, sizes):
+                        parts.append(_Part(self, size, device))
+                        parts[-1].from_files(files)
+                except BaseException:
+                    for part in parts:
+                        part.close()
+                    raise
+                return self._table(parts, width, held, device, format, scale, held={"stored": stored, "note": note})
+        parts = [_Part(self, size, device) for size in sizes]
+        try:
+            targets = [part.into_memory(count * size) for part, size in zip(parts, sizes)]
+            at = [0] * len(parts)
+
+            def sink(i):
+                def write(rows):
+                    flat = rows.contiguous().view(-1)
+                    targets[i][at[i]:at[i] + flat.numel()].copy_(flat)
+                    at[i] += flat.numel()
+                return write
+            scale = table_encoding.encoded(chunks, format, held, [sink(i) for i in range(len(parts))])
+            for part, size in zip(parts, sizes):
+                part.held(count * size)
+        except BaseException:
+            for part in parts:
+                part.close()
+            raise
+        return self._table(parts, width, held, device, format, scale, held={"stored": stored})
+
+    def _encoded_files(self, files, width, dtype, format, held):
+        """A file table re-encoded once into files of the host's cache (`cache`), reopened by later loads while its
+        source files are unchanged, each kept within crit_plugins.disk_cache's cap and free-space floor: ([files of
+        each part], scale, note), or (None, 1.0, why not)."""
+        import hashlib
+        import json
+        from pathlib import Path
+        if self.cache is None:
+            return None, 1.0, "no folder for re-encoded tables (the run's cache, or the plugin's directory option)"
+        from crit_plugins import disk_cache
+        identity = [[str(Path(p).resolve()), int(o), int(r), os.stat(p).st_size, os.stat(p).st_mtime_ns]
+                    for p, o, r in files] + [str(dtype), int(width), format, str(held), ENCODED_VERSION]
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+        folder = Path(self.cache)
+        sizes = table_encoding.row_bytes(format, width, held)
+        count = sum(rows for _, _, rows in files)
+        paths = [folder / f"table-{key}.{i}.bin" for i in range(len(sizes))]
+        index = folder / f"table-{key}.json"
+        found = [[(str(path), 0, count)] for path in paths]
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if index.is_file() and all(path.is_file() for path in paths):
+                disk_cache.touch(paths[0], paths[1:] + [index])
+                return found, float(json.loads(index.read_text(encoding="utf-8"))["scale"]), f"reopened from {folder}"
+            admitted, reason = disk_cache.admit(paths[0], count * sum(sizes), paths[1:] + [index])
+            if not admitted:
+                return None, 1.0, reason
+            handles = [open(path, "wb") for path in paths]
+            try:
+                scale = table_encoding.encoded(table_encoding.file_chunks(files, width, dtype), format, held,
+                                               [lambda rows, h=h: h.write(rows.cpu().numpy().tobytes())
+                                                for h in handles])
+            finally:
+                for handle in handles:
+                    handle.close()
+            index.write_text(json.dumps({"identity": identity, "scale": scale}), encoding="utf-8")
+        except OSError as error:
+            disk_cache.forget(paths[0])
+            return None, 1.0, f"the host's cache is not usable ({error})"
+        return found, scale, f"re-encoded into {folder}"
 
     @staticmethod
     def _files(source, row_bytes):

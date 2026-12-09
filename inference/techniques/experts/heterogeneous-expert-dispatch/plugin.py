@@ -296,9 +296,8 @@ class SplitExperts:
         """The level its rows keep (crit_plugins.exactness; Core compares it with the level the configuration asks):
         the declared order, the CPU tier's bits, on the CPU and on the device part alike; with prompt_arithmetic
         tensor a call past max_tokens that sends no route to the CPU runs the kernel's tensor arithmetic, so a prompt
-        row's bits follow the call it is in (repeatable). Nothing before an expert is loaded."""
-        if self.shape is None:
-            return {}
+        row's bits follow the call it is in (repeatable). The same before an expert is loaded: the options and the
+        kernel that decide it are known then, and the host form (run()) is the declared order."""
         return {"decode": "declared", "prompt": "repeatable" if self._prompt_arithmetic() == "tensor" else "declared"}
 
     def facts(self):

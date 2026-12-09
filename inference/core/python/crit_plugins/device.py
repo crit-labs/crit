@@ -90,8 +90,8 @@ KV_POOL = {
     "length": "length(sequence) -> its valid positions",
     "reserve": "reserve(batch) -> slots: the KV slot of each of the StepBatch's tokens at its position ([tokens] int64)",
     "write": "write(layer, slots, keys, values): a layer's keys [tokens][kv_heads][head_dim] and values "
-             "[tokens][kv_heads][value_dim] at their slots; a slot below 0 is skipped (no KV a sequence reads "
-             "changes)",
+             "[tokens][kv_heads][value_dim] at their slots, views of any strides (a projection's columns); a slot "
+             "below 0 is skipped (no KV a sequence reads changes)",
     "keep": "keep(sequence, length): the valid KV after a step (a verify's accepted rows kept, the rest rolled back)",
     "gather": "gather(layer, sequence, count) -> (keys, values): the sequence's first count positions of a layer, "
               "keys [count][kv_heads][head_dim] and values [count][kv_heads][value_dim] in the compute dtype",
@@ -111,6 +111,11 @@ DEVICE_EXTENSIONS = {
     # a reason refuses the round, and the model decodes through step().
     # A pool of a rounds:<slot> fact with a fixed number of round slots says how many as round_rows (an int);
     # crit_plugins.rounds.Rounds refuses rounds of more rows when it is built.
+    # packed:<slot> (no methods of its own): the plugin's device form, and the pool it returns, also take a packed
+    # round's RoundBatch (fill_packed: each row a prefix of its columns, read from starts_t and counts_t, never as
+    # rows x (width + 1)); one configured so that it cannot says why through round_problems(packed=True). A driver
+    # asked for packed rounds runs rectangular ones where a slot the model's verify calls lacks it
+    # (crit_plugins.rounds.packed_problems).
     "rounds:kv_cache": {
         "bind": "bind(slot, sequence, capacity): round slot `slot` holds `sequence`; its pages are reserved up to "
                 "`capacity` positions, so a captured round never allocates",
@@ -134,11 +139,14 @@ DEVICE_EXTENSIONS = {
     # Rows at chosen positions, on the pool: a pool of keys only (pool(..., value_dim=0): an indexer's keys) and a
     # per-block row cache (a pool whose positions are block numbers: pooled block keys written once per block).
     "kv:keys": {
-        "rows_at": "rows_at(layer, slots) -> (keys, values): the rows at KV slots (int64, any shape), FP32 "
-                   "[..., kv_heads, dim] each (values [..., kv_heads, 0] in a pool of keys only); device work only",
-        "slots_at": "slots_at(round_slots, positions) -> slots: the KV slots of `positions` of the sequences bound to "
-                    "`round_slots` (both int64, one shape; a position outside its slot's capacity gets a slot no "
-                    "sequence reads), for writing and reading rows inside a captured round; round_slots None: of the "
+        "rows_at": "rows_at(layer, slots, dtype=None) -> (keys, values): the rows at KV slots (int64, any shape), "
+                   "FP32 [..., kv_heads, dim] each (values [..., kv_heads, 0] in a pool of keys only), or the FP32 "
+                   "values rounded to `dtype`; device work only",
+        "slots_at": "slots_at(round_slots, positions, rows=None) -> slots: the KV slots of `positions` of the "
+                    "sequences bound to `round_slots` (both int64, one shape, or round_slots of positions' leading "
+                    "dimensions, each position taking the slot at its leading index; with rows, int64 of the leading "
+                    "dimensions, that slot is round_slots[rows[i]]; a position outside its slot's capacity gets a slot "
+                    "no sequence reads), for writing and reading rows inside a captured round; round_slots None: of the "
                     "sequence stage_prompt staged, inside a captured prompt chunk (a pool with prompts:kv_cache); "
                     "device work only",
     },
@@ -410,9 +418,18 @@ class RoundBatch(StepBatch):
     """The tokens of a captured decode round (crit_plugins.rounds) at fixed device addresses: `rows` rows (the round's
     slots 0 .. rows - 1, packed at the front) of `width + 1` columns each, the pending token then the drafts, at positions
     frontier[r] + c. Its host lists (sequences, starts, positions) are None: a plugin reads the device tensors only
-    (tokens_t, positions_t, rows_t, starts_t, slots_t, frontier_t), and follows a sequence through the round slot its
-    pools bound it to (DEVICE_EXTENSIONS "rounds:<slot>"). fill() runs inside the captured round; every buffer is
-    allocated once, for up to rows_max rows at up to widest drafts."""
+    (tokens_t, positions_t, rows_t, starts_t, slots_t, frontier_t, columns_t; counts_t and column_t in a packed round),
+    and follows a sequence through the round slot its pools bound it to (DEVICE_EXTENSIONS "rounds:<slot>"). fill()
+    runs inside the captured round; every buffer is allocated once, for up to rows_max rows at up to widest drafts.
+
+    A packed round (fill_packed: crit_plugins.rounds' ragged verify) holds only a prefix of each row's columns: row r
+    its first counts_t[r] (one or more), `total` tokens in all, row after row, so tokens_t, positions_t and rows_t are
+    [total], starts_t is each row's first token, column_t each token's column and counts_t each row's count. A plugin
+    that reads a row's tokens reads them from starts_t and counts_t (a window row of its own count), never as
+    rows x (width + 1); unpack() gives a packed output back as [rows][width + 1] (zero at a column the round did not
+    pack) and pack() a [rows][width + 1] tensor's packed tokens. columns_t is the round's [rows][width + 1] input
+    tokens in either form. A plugin whose device form cannot read packed rows provides no packed:<slot>, or says why
+    through its round_problems(packed=True) (crit_plugins.rounds.round_problems)."""
 
     round = True
 
@@ -423,36 +440,119 @@ class RoundBatch(StepBatch):
         cols = widest + 1
         long = dict(dtype=torch.int64, device=device)
         super().__init__(None, None, None, device)
+        self.torch = torch
         self.rows_max, self.widest, self.width, self._count = rows_max, widest, 0, 0
+        self.packed, self.total = False, 0
         self._tokens = torch.zeros(rows_max * cols, **long)
         self._positions = torch.zeros(rows_max * cols, **long)
+        self._columns = torch.arange(cols, **long)
+        # Each width's row of every token and first token of every row: constants whose prefix is a round's at that
+        # width (row r's tokens are r * (width + 1) on), so fill() launches nothing for them
+        self._rows_at = [torch.arange(rows_max, **long).repeat_interleave(c) for c in range(1, cols + 1)]
+        self._starts_at = [torch.arange(rows_max + 1, dtype=torch.int32, device=device) * c for c in range(1, cols + 1)]
+        self._slots = torch.arange(rows_max, **long)
+        # A packed round's tables, which the round computes once inside its graph and every plugin reads: its tokens
+        # (apart from _tokens, which columns() lends as the round's [rows][width + 1] inputs), each token's row, each
+        # row's first token, each token's column and place in the [rows][width + 1] layout, each row's last token + 1
+        # and its count.
+        self._packed_tokens = torch.zeros(rows_max * cols, **long)
         self._rows = torch.zeros(rows_max * cols, **long)
         self._starts = torch.zeros(rows_max + 1, dtype=torch.int32, device=device)
-        self._row_index = torch.arange(rows_max, **long)[:, None].expand(rows_max, cols).contiguous()
-        self._columns = torch.arange(cols, **long)
-        self._start_index = torch.arange(rows_max + 1, dtype=torch.int32, device=device)
-        self._slots = torch.arange(rows_max, **long)
-        self.tokens_t = self.frontier_t = self.slots_t = None
+        self._column = torch.zeros(rows_max * cols, **long)
+        self._place = torch.zeros(rows_max * cols, **long)
+        self._ends = torch.zeros(rows_max, **long)
+        self._counts = torch.zeros(rows_max, dtype=torch.int32, device=device)
+        self._token_index = torch.arange(rows_max * cols, **long)
+        self.tokens_t = self.frontier_t = self.slots_t = self.columns_t = self.counts_t = self.column_t = None
 
-    def fill(self, rows, width, frontier, columns):
+    def columns(self, rows, width):
+        """The batch's own token buffer for a round of `rows` rows at `width` drafts ([rows][width + 1], row major):
+        columns written there before fill() take no copy (fill's copy of a tensor onto itself launches nothing)."""
+        if not 1 <= rows <= self.rows_max or not 0 <= width <= self.widest:
+            raise ValueError(f"a round of 1..{self.rows_max} rows at width 0..{self.widest}")
+        return self._tokens[:rows * (width + 1)].view(rows, width + 1)
+
+    def fill(self, rows, width, frontier, columns, fresh=False):
         """The round of `rows` rows at `width` drafts: frontier [rows] (the position of each row's column 0) and
-        columns [rows][width + 1] (its input tokens), both device tensors; capture-safe. Returns the batch."""
+        columns [rows][width + 1] (its input tokens), both device tensors; capture-safe. Returns the batch. fresh: the
+        frontier and the columns are the caller's own, which nothing changes while the batch is read (tensors made for
+        the call, or a buffer written only after the batch's last reader), so the batch reads contiguous int64
+        columns as its tokens and, one column a row, the frontier as its positions, with no launch."""
         if not 1 <= rows <= self.rows_max or not 0 <= width <= self.widest:
             raise ValueError(f"a round of 1..{self.rows_max} rows at width 0..{self.widest}")
         cols = width + 1
         n = rows * cols
-        self._count, self.width = rows, width
-        self.tokens_t = self._tokens[:n]
-        self.tokens_t.view(rows, cols).copy_(columns[:rows, :cols])
+        self._count, self.width, self.packed, self.total = rows, width, False, n
+        import torch
+        given = columns[:rows, :cols]
+        if fresh and given.dtype == torch.int64 and given.is_contiguous():
+            self.tokens_t = given.reshape(n)
+        else:
+            self.tokens_t = self._tokens[:n]
+            self.tokens_t.view(rows, cols).copy_(given)
+        if fresh and cols == 1 and frontier.dtype == torch.int64 and frontier[:rows].is_contiguous():
+            self.positions_t = frontier[:rows]
+        else:
+            self.positions_t = self._positions[:n]
+            torch.add(frontier[:rows, None], self._columns[None, :cols], out=self.positions_t.view(rows, cols))
+        self.rows_t = self._rows_at[width][:n]
+        self.starts_t = self._starts_at[width][:rows + 1]
+        self.columns_t = self.tokens_t.view(rows, cols)
+        self.frontier_t = frontier[:rows]
+        self.slots_t = self._slots[:rows]
+        self.counts_t = self.column_t = None
+        return self
+
+    def fill_packed(self, rows, width, frontier, columns, counts, total):
+        """A packed round of `rows` rows at `width` drafts and `total` tokens (a host int: the captured bucket): row r's
+        first counts[r] columns ([rows] int64 on the device, each in 1 .. width + 1, together `total`) of columns
+        [rows][width + 1], at positions frontier[r] + c; capture-safe. Returns the batch."""
+        torch = self.torch
+        cols, n = width + 1, int(total)
+        if not 1 <= rows <= self.rows_max or not 0 <= width <= self.widest or not rows <= n <= rows * cols:
+            raise ValueError(f"a packed round of 1..{self.rows_max} rows at width 0..{self.widest} holds rows .. "
+                             f"rows x (width + 1) tokens, not {total}")
+        self._count, self.width, self.packed, self.total = rows, width, True, n
+        counts = counts[:rows]
+        ends = self._ends[:rows]
+        torch.cumsum(counts, 0, out=ends)
+        starts = self._starts[:rows + 1]
+        starts[1:].copy_(ends)
+        starts[:1].zero_()
+        row = self._rows[:n]
+        torch.searchsorted(ends, self._token_index[:n], right=True, out=row)
+        row.clamp_(max=rows - 1)
+        column = self._column[:n]
+        torch.sub(self._token_index[:n], (ends - counts).index_select(0, row), out=column)
+        place = self._place[:n]
+        torch.add(row * cols, column, out=place)
+        self.columns_t = columns[:rows, :cols]
+        self.tokens_t = self._packed_tokens[:n]
+        torch.index_select(self.columns_t.reshape(-1), 0, place, out=self.tokens_t)
         self.positions_t = self._positions[:n]
-        self.positions_t.view(rows, cols).copy_(frontier[:rows, None] + self._columns[None, :cols])
-        self.rows_t = self._rows[:n]
-        self.rows_t.view(rows, cols).copy_(self._row_index[:rows, :cols])
-        self.starts_t = self._starts[:rows + 1]
-        self.starts_t.copy_(self._start_index[:rows + 1] * cols)
+        torch.add(frontier[:rows].index_select(0, row), column, out=self.positions_t)
+        self.rows_t, self.column_t, self.starts_t = row, column, starts
+        self.counts_t = self._counts[:rows]
+        self.counts_t.copy_(counts)
         self.frontier_t = frontier[:rows]
         self.slots_t = self._slots[:rows]
         return self
+
+    def unpack(self, x):
+        """[rows][width + 1][...] of a tensor of one entry per token ([tokens][...]): a packed round's tokens at their
+        rows and columns, zero at the columns it did not pack; a full round's a view. Capture-safe."""
+        rows, cols = self._count, self.width + 1
+        if not self.packed:
+            return x.view(rows, cols, *x.shape[1:])
+        out = x.new_zeros((rows * cols, *x.shape[1:]))
+        out.index_copy_(0, self._place[:self.total], x)
+        return out.view(rows, cols, *x.shape[1:])
+
+    def pack(self, x):
+        """[tokens][...] of a [rows][width + 1][...] tensor: a packed round's tokens; a full round's, a view."""
+        rows, cols = self._count, self.width + 1
+        flat = x.reshape(rows * cols, *x.shape[2:])
+        return flat.index_select(0, self._place[:self.total]) if self.packed else flat
 
     @property
     def rows(self):
@@ -460,7 +560,7 @@ class RoundBatch(StepBatch):
 
     @property
     def tokens(self):
-        return self._count * (self.width + 1)
+        return self.total
 
     def row(self, r):
         raise ValueError("a round batch has no host rows: read its device tensors, and a sequence through its round slot")

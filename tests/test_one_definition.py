@@ -52,7 +52,7 @@ class OneDefinitionTests(unittest.TestCase):
         self.assertNoCopies(r"^(LEVELS|QUALITY_MODES|EXACTNESS_LEVELS)\s*=\s*\(", ["**/*.py"],
                             ("inference/core/python/crit_plugins/exactness.py", "tests/test_one_definition.py"),
                             "crit_plugins.exactness defines the levels and modes")
-        self.assertNoCopies(r'^DEFAULT_QUALITY_MODE\s*=\s*"', ["**/*.py"],
+        self.assertNoCopies(r'^(DEFAULT_QUALITY_MODE|DEFAULT_EXACTNESS)\s*=\s*"', ["**/*.py"],
                             ("inference/core/python/crit_plugins/exactness.py",), "crit_plugins.exactness")
         self.assertNoCopies(r"^(GRACE|CANCEL_GRACE_SECONDS)\s*=\s*\d", ["**/*.py"],
                             ("inference/core/python/crit_plugins/steps.py",), "crit_plugins.steps.GRACE")

@@ -220,9 +220,9 @@ class HostProjections:
         prompt row among them, but W4A4 prompt rows on CUDA through gemm-native (prompt_gemm native), whose sums
         follow the tile and the row count: repeatable. A 16-bit matrix multiplies through torch one row at a time,
         in an order torch chooses: a row's bits its own (row-exact), and a prompt row those of the same row decoded
-        (exact). Nothing before a matrix is loaded."""
+        (exact). None for both phases before a matrix is loaded."""
         if not self.loaded:
-            return {}
+            return {"decode": None, "prompt": None}   # no rows computed yet
         if self.native_prompts:
             prompt = "repeatable"
         else:

@@ -28,12 +28,6 @@ using kc::quad_transpose;
 
 __device__ __forceinline__ size_t blocked_offset(int n, int j, int ct) { return kc::blocked_scale_offset(n, j, ct); }
 
-__device__ __forceinline__ void wait_prior() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-}
-
 // A sum with the row's inverse global scale, then one over the input scale.
 __device__ __forceinline__ float fp4_scaled(const Problem& p, int n, float v) {
   v *= p.row_scale[n];
@@ -121,7 +115,7 @@ __global__ void __launch_bounds__(kMaxWarps * 32, 4) fp4_kernel(const Problem p)
     }
   };
   if (s_lo < s_hi) load(s_lo);   // weights do not depend on the previous kernel (the pre-pass): read them first
-  wait_prior();
+  kc::griddep_wait();
   for (int st0 = s_lo; st0 < s_hi; st0 += U) {
 #pragma unroll
     for (int u = 0; u < U; ++u) {
@@ -215,21 +209,10 @@ __global__ void fp4_mma_kernel(int* found) { *found = CRIT_FP4_MMA; }
 
 template <int T, int U>
 cudaError_t launch_fp4(const Problem& p, cudaStream_t stream) {
-  int major = 0, device = 0;
-  cudaGetDevice(&device);
-  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  cudaLaunchAttribute attribute[1];
-  cudaLaunchConfig_t config{};
-  config.gridDim = dim3((p.N + tile_rows(1, p.warps) - 1) / tile_rows(1, p.warps), p.splits);
-  config.blockDim = dim3(32 * p.warps);
-  config.stream = stream;
-  if (major >= 9) {   // the quantizer before it lets it start: the weights load while it runs
-    attribute[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attribute[0].val.programmaticStreamSerializationAllowed = 1;
-    config.attrs = attribute;
-    config.numAttrs = 1;
-  }
-  return cudaLaunchKernelEx(&config, fp4_kernel<T, U>, p);
+  // Programmatic where the device has it and CRIT_PDL is on: the quantizer before it lets it start, and the kernel
+  // waits for it before reading the tokens' codes.
+  const dim3 grid((p.N + tile_rows(1, p.warps) - 1) / tile_rows(1, p.warps), p.splits);
+  return kc::launch_programmatic(fp4_kernel<T, U>, grid, dim3(32 * p.warps), 0, stream, p);
 }
 
 template <int U>
@@ -341,7 +324,7 @@ __global__ void __launch_bounds__(32 * (PW + 1), 1)
     kc::fence_barrier_init();
   }
   __syncthreads();
-  wait_prior();   // the quantizer before this kernel writes the tokens' codes and scales
+  kc::griddep_wait();   // the quantizer before this kernel writes the tokens' codes and scales
 
   if (warp == PW) {
     // The producer: every step in order, each into its ring slot once the consumers have released the slot.
@@ -664,22 +647,8 @@ cudaError_t launch_prompt_fp4(const Problem& p, const PromptMaps& maps, int knob
   static kc::PerDevice<cudaError_t> optin, optin_parts;
   const cudaError_t set = kc::shared_memory_optin(grid.z > 1 ? optin_parts : optin, kernel, C::kSmem);
   if (set != cudaSuccess) return set;
-  int major = 0, device = 0;
-  cudaGetDevice(&device);
-  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  cudaLaunchAttribute attribute[1];
-  cudaLaunchConfig_t config{};
-  config.gridDim = grid;
-  config.blockDim = dim3(C::kThreads);
-  config.dynamicSmemBytes = C::kSmem;
-  config.stream = stream;
-  if (major >= 9) {   // queued behind the quantizer without a gap: the kernel waits for it itself
-    attribute[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attribute[0].val.programmaticStreamSerializationAllowed = 1;
-    config.attrs = attribute;
-    config.numAttrs = 1;
-  }
-  return cudaLaunchKernelEx(&config, kernel, p, maps);
+  // Queued behind the quantizer without a gap (programmatic, as launch_fp4's): the kernel waits for it itself.
+  return kc::launch_programmatic(kernel, grid, dim3(C::kThreads), static_cast<size_t>(C::kSmem), stream, p, maps);
 }
 
 // The launch's tensor maps (the driver's encoding: host arithmetic, no device call), then the kernel. The copies want

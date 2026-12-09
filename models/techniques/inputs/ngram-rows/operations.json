@@ -1,0 +1,26 @@
+{
+  "kind": "crit-technique-operations",
+  "technique": "ngram-rows",
+  "operations": [
+    {
+      "id": "ngram-hash",
+      "what": "each token's hashed n-grams as table rows: its n-grams of 2 .. size ids ending at it, each id times one multiplier, XORed (int64 products wrapping), every id from the first end token back read as the end token, modulo each of the n-gram's heads' sizes (the divisor's sign) plus the head's offset",
+      "reference": {
+        "path": "models/techniques/inputs/ngram-rows/code/reference.py",
+        "symbol": "ngram_hash"
+      },
+      "verify": "on the target against the reference, bit for bit (integer arithmetic)",
+      "invariance": "a row's rows independent of the rows beside it and of the row count"
+    },
+    {
+      "id": "root-gate",
+      "what": "a token's value row times sigmoid(g) for each of its rows, g = sign(d) * sqrt(max(|d|, 1e-6)) and d the row's dot product with its key times a scale, the output in the value's dtype",
+      "reference": {
+        "path": "models/techniques/inputs/ngram-rows/code/reference.py",
+        "symbol": "root_gate"
+      },
+      "verify": "on the target against the FP64 reference: within FP32 arithmetic through the square root plus one rounding of a 16-bit output",
+      "invariance": "a row's bits independent of the rows beside it and of the row count"
+    }
+  ]
+}

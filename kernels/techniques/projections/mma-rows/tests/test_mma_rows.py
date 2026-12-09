@@ -1,7 +1,8 @@
 """mma-rows against an FP64 reference of the stored values: every weight format within FP32 accumulation, with and
 without splits of K, each row's bits the same alone and among up to 63 others (and whatever `groups` and `warps`), the
 quantized activations the bits of torch quantizers written as a prompt's are, and the calls captured in a CUDA graph
-(the split counters left zero for the next replay); a build with other knobs than the defaults takes its plan from the
+(the split counters left zero for the next replay; up to kFoldRows rows a row tile's last CTA adds the parts, the
+bits of the split sums' launch past them); a build with other knobs than the defaults takes its plan from the
 tuning and gives the default build's bits for the same plan.
 
 The kernel is built for this GPU by crit_kernels.build (default knobs; the cache is CRIT_KERNEL_CACHE)."""
@@ -240,7 +241,7 @@ def test_rows_the_caller_quantized_keep_the_pre_passs_bits_without_a_scratch(n, 
 def test_a_captured_call_replays_the_eager_bits(fmt):
     weights, acts, blocked = fmt
     stored, _ = matrix(weights, 640, 1024, blocked)
-    for rows, splits in ((1, 1), (16, 2), (40, 2)):
+    for rows, splits in ((1, 1), (3, 4), (16, 2), (40, 2)):   # 3 rows: the tiles' last CTAs add the parts
         static = activations(rows, 1024)
         out = torch.empty(rows, 640, dtype=torch.float32, device=dev)
         bufs = buffers(rows, 640, 1024, splits)

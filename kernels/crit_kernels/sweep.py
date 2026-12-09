@@ -57,7 +57,6 @@ import itertools
 import json
 import os
 import statistics
-import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path

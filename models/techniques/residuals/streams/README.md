@@ -16,7 +16,9 @@ reads. The streams start as S copies of the embedding row. Layout keys (beside `
 S, hc_count by default), mixer, ffn and final (the three mixes' prefixes: attn_hyper_connection.,
 mlp_hyper_connection., hyper_connection_mixer.), norm, down, up and inject (their tensors' names: hc_norm,
 input_mix_weight_down, input_mix_weight_up, block_inject_weight). A draft layer's feature is the streams before
-the last mix, [S * hidden] a row.
+the last mix, [S * hidden] a row. The streams keep no single running row, so a published hidden-state drafter
+(DFlash, EAGLE-3: `taps:hidden-states`) taps the row a tapped layer's mixer reads, its first mix of the streams, as
+the layer runs (`advance_tapped`, which model-template's residual step calls).
 
 ## Launches
 
@@ -29,7 +31,7 @@ product:
 | down product | the low-rank down matrix (with the injection weights' rows) over a token's streams as one row; its FP8 rows are quantized by the product's own pre-pass, because four streams of 2,048 values are two programs of the norm |
 | activation and gates | `norms.silu_gates`: `silu(down / S)` for the up product, already in the form it multiplies, and `2 * sigmoid(inject / S)`. Without the fused form (a norms plugin written before it): torch's cast, divide and fill around two `sigmoid_mul` calls, the same bits in five launches and a pre-pass |
 | up product | the low-rank up matrix |
-| gated stream sum | `norms.stream_sum`, its row in the form the block's first product reads |
+| gated stream sum | `norms.stream_sum`, its row in the form the block's first product reads. In the up product's own launch where the projections plugin takes the `stream_sum` hook for the mix's stream count and the block reads 16-bit rows ([fused calls](../../../../docs/PLUGINS.md#fused-calls)): the same bits, one launch less |
 
 The mix stays above [one launch a block](../../../../docs/CONTRIBUTION_CRITERIA.md#one-launch-a-block) because its
 steps each need the whole result of the step before: a kernel that runs them all holds a barrier between its

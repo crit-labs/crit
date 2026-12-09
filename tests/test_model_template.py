@@ -786,6 +786,21 @@ class OffDeviceTablesTests(q4.StreamsTests):
         self.assertNotEqual(model.embed.mode, "device")
         self.assertNotEqual(model.decoder[1].before[0].table.mode, "device")
 
+    def test_the_embeddings_plugins_place_puts_every_table_where_it_names_and_the_replies_hold(self):
+        # lookup-table-rows' place: files reads every table where the checkpoint stores it (the plan's host memory
+        # left unused), device keeps every table on the device though off_device names tables.
+        prompts = self.prompts(2, 9)
+        plain = [self.engine.generate(p, 12, stop_tokens=[], sampling=GREEDY)[0] for p in prompts]
+        for place, mode in (("files", "file"), ("device", "device")):
+            with self.subTest(place=place):
+                engine = self.load(plugins={"lookup-table-rows": {"place": place}})
+                model = engine.model
+                tables = {name: where for name, where in model.placed.items() if name.startswith("tables.")}
+                self.assertTrue(tables)
+                self.assertEqual(tables, dict.fromkeys(tables, place))
+                self.assertEqual((model.embed.mode, model.decoder[1].before[0].table.mode), (mode, mode))
+                self.assertEqual([engine.generate(p, 12, stop_tokens=[], sampling=GREEDY)[0] for p in prompts], plain)
+
 
 @unittest.skipIf(torch is None, "torch")
 @unittest.skipIf(sys.platform == "win32", "host memory regions need libc's mmap")
@@ -803,6 +818,15 @@ class OffDeviceMemoryTablesTests(q4.StreamsTests):
                          {name: "host" for name in model.placed if name.startswith("tables.")})
         self.assertEqual(model.embed.mode, "mapped")
         self.assertEqual(model.decoder[1].before[0].table.mode, "mapped")
+
+    def test_place_host_holds_every_table_in_host_memory_without_off_device(self):
+        engine = self.load(plugins={"device-placement": {"off_device": ""}, "memory-table-rows": {"place": "host"}})
+        tables = {name: where for name, where in engine.model.placed.items() if name.startswith("tables.")}
+        self.assertEqual(tables, dict.fromkeys(tables, "host"))
+        self.assertEqual(engine.model.decoder[1].before[0].table.mode, "mapped")
+        prompt = self.prompts(1, 9)[0]
+        self.assertEqual(engine.generate(prompt, 12, stop_tokens=[], sampling=GREEDY)[0],
+                         self.engine.generate(prompt, 12, stop_tokens=[], sampling=GREEDY)[0])
 
 
 @unittest.skipIf(torch is None, "torch")

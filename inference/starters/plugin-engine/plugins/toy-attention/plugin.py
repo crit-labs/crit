@@ -36,6 +36,12 @@ class Attention:
                 out[first + t] = torch.einsum("hp,phd->hd", weights, values[:seen])
         return out
 
+    def exactness(self):
+        """The level its rows keep (crit_plugins.exactness): each token attends alone over the positions up to its
+        own, in one order whether it is decoded or one of a prompt's rows, so a prompt row has the bits of the same
+        token decoded (exact) and a decode row's bits are its own (row-exact)."""
+        return {"decode": "row-exact", "prompt": "exact"}
+
 
 def create(context, options, parts):
     return Attention(parts.get("kv_cache"))

@@ -2,7 +2,7 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `moe`
 and composes the block moe, parallel-moe a layout names (README.md)."""
-from ..template.blocks import _tensor
+from ..template.blocks import _tensor, sigmoid
 from ..swiglu.swiglu import SwiGLU
 
 
@@ -120,41 +120,86 @@ class MoE:
             else:
                 m.experts.load(self.slot, e, gate_up, down, fmt)
 
-    def routed(self, h, ids, weights, ctx):
-        """The experts' block of rows h over their routes (FP32), through the experts slot."""
+    def _split(self, ctx):
+        """Where the step's prompt rows start when the experts slot takes decode rows and prompt chunks apart (a
+        decode row keeps its decode arithmetic whatever shares the step: a step's decode rows come first, StepLayout;
+        experts:phases plugins may give prompt rows another), else None: one call over every row."""
+        m = self.m
+        if not (m.offload or getattr(m, "phased_experts", False)):
+            return None
+        split = next((first for first, _, prompt in ctx.groups if prompt), None)
+        return split if ctx.prompt and split and not getattr(ctx.batch, "prompt", False) else None
+
+    def routed(self, h, ids, weights, ctx, epilogue=None, route=None):
+        """The experts' block of rows h over their routes (FP32), through the experts slot; with an epilogue the
+        experts plugin took (Context.experts_fuse), one call over every row, out the epilogue's. route: _route's (ids
+        and weights then None), the experts slot routing the rows itself."""
         torch, m = self.m.torch, self.m
+        split = self._split(ctx)
+        extra = {} if epilogue is None else {"epilogue": epilogue}
+        if route is not None:
+            extra["route"] = route
+        if split:
+            return torch.cat([m.experts.forward(self.slot, h[:split], ids[:split], weights[:split], prompt=False),
+                              m.experts.forward(self.slot, h[split:], ids[split:], weights[split:], prompt=True)])
         if m.offload or getattr(m, "phased_experts", False):
-            # decode rows and prompt chunks apart: a decode row keeps its decode arithmetic whatever shares the step
-            # (a step's decode rows come first, StepLayout); experts:phases plugins may give prompt rows another
-            split = next((first for first, _, prompt in ctx.groups if prompt), None)
-            if ctx.prompt and split and not getattr(ctx.batch, "prompt", False):
-                routed = torch.cat([m.experts.forward(self.slot, h[:split], ids[:split], weights[:split], prompt=False),
-                                    m.experts.forward(self.slot, h[split:], ids[split:], weights[split:],
-                                                      prompt=True)])
-            else:
-                # Each token's row for the cache's per-row reads and hits, which a round's count_round hands to its
-                # requests: a round's rows only (a step's rows are not round slots, and their counts would wait in
-                # the cache for the next round's requests).
-                routed = m.experts.forward(self.slot, h, ids, weights, prompt=ctx.prompt,
-                                           rows=ctx.batch.rows_t if ctx.batch.round else None)
-        else:
-            routed = m.experts.forward(self.slot, h, ids, weights)
-        return routed
+            # Each token's row for the cache's per-row reads and hits, which a round's count_round hands to its
+            # requests: a round's rows only (a step's rows are not round slots, and their counts would wait in the
+            # cache for the next round's requests).
+            return m.experts.forward(self.slot, h, ids, weights, prompt=ctx.prompt,
+                                     rows=ctx.batch.rows_t if ctx.batch.round else None, **extra)
+        return m.experts.forward(self.slot, h, ids, weights, **extra)
+
+    def shared_rows(self, h, ctx):
+        """The shared expert's rows of h and its gate's logits (None without a gate): the layer's work that reads h
+        alone, which a decode step runs beside the router and the routed experts (Context.beside)."""
+        shared = self.shared.forward(h, ctx)
+        return shared, (ctx.mm(h, self.shared_gate) if self.shared_gate is not None else None)
 
     def forward(self, h, ctx):
-        torch, m = self.m.torch, self.m
-        ids, weights = self.routes(ctx.mm(h, self.router), h.dtype)
-        routed = self.routed(h, ids, weights, ctx)
-        if self.shared is None:
+        m = self.m
+        beside = ctx.beside(self.shared_rows, h, ctx) if self.shared is not None else None
+        logits = ctx.mm(h, self.router)
+        route = self._route(logits, h.dtype, ctx)
+        ids, weights = (None, None) if route is not None else self.routes(logits, h.dtype)
+        if beside is not None and not self._split(ctx) and ctx.experts_fuse(self.slot, "gated_add"):
+            # routed + sigmoid(logits) * shared in the experts' combine (crit_plugins.fused: the norms' gated_add's
+            # bits, one launch less), the shared rows joined as the combine needs them; a step whose rows the experts
+            # take in two calls (decode rows and prompt chunks apart) adds them after. Where the call after the block
+            # takes routes (ctx.takes_routes: a streams residual's stream_add_norm), the experts hand them over
+            # uncombined and that call combines them in its own launch, the same bits again (one launch less still)
+            activation = "none" if self.shared_gate is None else "sigmoid"
+            takes = getattr(ctx, "takes_routes", False) and not ctx.prompt
+            hook = "routes" if takes and ctx.experts_fuse(self.slot, "routes") else "gated_add"
+            return self.routed(h, ids, weights, ctx, epilogue=(hook, beside.join, activation, h.dtype),
+                               route=route)
+        routed = self.routed(h, ids, weights, ctx, route=route)
+        if beside is None:
             return routed.to(h.dtype)
-        shared = self.shared.forward(h, ctx)
-        logits = ctx.mm(h, self.shared_gate) if self.shared_gate is not None else None
+        shared, logits = beside.join()
         fused = getattr(m.norms, "gated_add", None)
         if fused is not None:   # routed + sigmoid(logits) * shared in FP32, rounded: one launch, torch's bits
             return fused(routed, shared, logits, activation="none" if logits is None else "sigmoid", out_dtype=h.dtype)
-        gate = None if logits is None else torch.sigmoid(logits.float())
+        gate = None if logits is None else sigmoid(logits.float())   # the CPU's too a value's own (blocks.py)
         shared = shared.float()
         return (routed + (shared if gate is None else gate * shared)).to(h.dtype)
+
+    def _route(self, logits, dtype, ctx):
+        """The experts slot's route= for a decode call that hands it the router's logits instead of routes (its plugin
+        routes them in its own launch where the call allows it, by the router plugin's rule bit for bit:
+        topk-router's device_rule, grouped-experts' takes_routes), else None: a prompt call, rows the experts take
+        through a cache (offload), or a router or experts plugin without the device form. Its fallback is routes()."""
+        m = self.m
+        if (ctx.prompt or m.offload
+                or not getattr(m.experts, "takes_routes", False) or not getattr(m.router, "typed", False)
+                or not hasattr(m.router, "device_rule")):
+            return None
+        found = m.router.device_rule(logits, self.top, bias=self.bias,
+                                     weights_dtype=None if self.fp32_weights else dtype)
+        if found is None:
+            return None
+        bias, rule = found
+        return logits, bias, rule, self.top, lambda: self.routes(logits, dtype)
 
     def routes(self, logits, dtype):
         """(ids, weights FP32) of the router's rows: the weights at the hidden dtype, as most references round them

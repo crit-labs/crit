@@ -33,7 +33,7 @@ class RecurrenceSlot:
     prompt = "two_pass"   # prompt rows: recurrent-scans' chunked prefill (the prefill option's), else the scan
 
     def __init__(self, owner, folder, exact_rows=device_states.DEFAULT_EXACT_ROWS, commit="deferred", kernels=True,
-                 prefill="tensor_cores", scan="pool-delta-pipe", chunk_fp32=True, decode="scan"):
+                 prefill="auto", scan="pool-delta-pipe", chunk_fp32=True, decode="scan"):
         if decode not in ("scan", "chunk"):
             raise ValueError(f"decode is scan or chunk, not {decode!r}")
         self.owner, self.folder, self.decode = owner, folder, decode
@@ -87,7 +87,7 @@ class RecurrenceSlot:
         graph: prompt rows of up to that many tokens run the scan, longer ones the chunked kernel (0: every prompt
         row). The two give other bits, so the configuration chooses, never a timing; device_states.scan_rows measures a
         value to recommend. The chunked kernel's arithmetic is the prefill option's (pool.prefill)."""
-        pool.prefill = self.arithmetic
+        pool.prefill = device_states.asked_prefill(self.arithmetic)
         pool.pipelined = self.scan == "pool-delta-pipe"
         chunked = device_states.chunked_kind(pool, device_states.STANDARD, self.prompt)
         pool.scan_rows = pool.scan_rows_captured = int(self.exact_rows)
@@ -103,6 +103,16 @@ class RecurrenceSlot:
                              "source": "exact_rows", "default": device_states.DEFAULT_EXACT_ROWS,
                              "scan": self.scan if pool.kernels is not None else None})
 
+    def round_problems(self, packed=False):
+        """Why its pools cannot run as configured inside a captured round (none), and with packed, why they cannot
+        verify a captured packed round's rows (crit_plugins.rounds' ragged verify): a CUDA pool on the torch formula,
+        which runs a round's rows one by one at host offsets (recurrent-scans reads a packed round's from the device)."""
+        if not packed:
+            return []
+        torch = [made for made in self.made if made.kernels is None and getattr(made.device, "type", "") == "cuda"]
+        return ["a pool runs the torch formula (recurrent-scans does not load or cover its shape), which reads a packed "
+                "round's rows on the host"] if torch else []
+
     def facts(self):
         """Where prompt rows run (the scan up to scan_rows tokens eagerly, scan_rows_captured in a captured graph, then
         the chunked kernel) and how far each path's state after a prompt is from the exact recurrence's (scan: the bits
@@ -112,11 +122,14 @@ class RecurrenceSlot:
         return {"recurrence_prompts": {"pools": list(self.prompts), "scan": device_states.SCAN_AGREEMENT,
                                        "chunked": device_states.CHUNKED_AGREEMENT, "captured": device_states.CAPTURED}}
 
+    # The host form's level (its prefill()), which a plugin states before its device form makes a pool: each plugin's own
+    HOST_EXACTNESS = {"decode": "row-exact", "prompt": "exact"}
+
     def exactness(self):
         """The level its rows keep (device_states.prompt_exactness): prompt rows exact where every one runs the scan
         (prompt_rows scan, or no chunked kernel for the pools' shapes), repeatable where long ones reach a chunked
-        kernel."""
-        return device_states.prompt_exactness(self.prompts)
+        kernel. Before a pool is made, the host form's (HOST_EXACTNESS)."""
+        return device_states.prompt_exactness(self.prompts) if self.prompts else dict(self.HOST_EXACTNESS)
 
     def forward(self, layer, query, key, value, log_decay, beta, pool, batch, geometry, out=None):
         return device_states.forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, None,

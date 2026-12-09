@@ -616,6 +616,20 @@ class ModelConfigTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(mc.ConfigError, message):
                 mc.parse_model_config({**config, **bad})
 
+    def test_whole_stack_layer_passes(self):
+        """A config that loops its whole stack (Ouro's total_ut_steps): every layer runs once a pass, the stack
+        repeated in a row, with a KV cache per pass; one pass is a plain decoder's order."""
+        config = {"num_hidden_layers": 3, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+                  "total_ut_steps": 4}
+        parsed = mc.parse_model_config(config)
+        self.assertEqual(parsed.layer_passes, ((0, 3, 4),))
+        self.assertEqual(parsed.layer_applications(), (0, 1, 2) * 4)
+        self.assertEqual(parsed.kv_elements_per_token(), 4 * 3 * 2 * 2 * 8)
+        self.assertEqual(mc.parse_model_config({**config, "total_ut_steps": 1}).layer_applications(), (0, 1, 2))
+        for bad, message in (({"total_ut_steps": 0}, "is empty"), ({"total_ut_steps": "4"}, "total_ut_steps")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(mc.ConfigError, message):
+                mc.parse_model_config({**config, **bad})
+
     def test_effective_head_dim_and_kv_heads_validate_the_division(self):
         self.assertEqual(mc.effective_head_dim({"head_dim": 80, "hidden_size": 4096, "num_attention_heads": 32}), 80)
         self.assertEqual(mc.effective_head_dim({"head_dim": 0, "hidden_size": 4096, "num_attention_heads": 32}), 128)

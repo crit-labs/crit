@@ -2,10 +2,10 @@
   "schema": "crit-kernel-v1",
   "id": "paged-kv-attention",
   "family": "attention",
-  "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8, NVFP4), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, and a CUDA flash tile (queries in shared memory, 16 rows a warp) for both",
+  "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8, NVFP4), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, a CUDA flash tile (queries in shared memory, 16 rows a warp) for both, and low-precision prompt chunks (INT8 or FP4 queries times smoothed keys, FP8 P V) for quality mode speed",
   "package": "paged_kv_attention",
   "language": "triton",
-  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_merge_kernel", "_prefill_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_merge", "cw_merge2", "cw_window"],
+  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_gate_kernel", "_low_prefill_kernel", "_merge_kernel", "_prefill_kernel", "_round_slots_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_merge", "cw_merge2", "cw_window"],
   "capabilities": [
     "8.0",
     "8.6",
@@ -646,6 +646,68 @@
         "library": "FlashInfer BatchPrefillWithPagedKVCacheWrapper, causal, over the same windows; per-position-scaled FP8 and INT8 pages widened once to BF16 (FlashInfer reads 16-bit pages and FP8 pages with one scale a layer)"
       },
       "bench": "bench.py:FlashFused"
+    },
+    "low-prefill": {
+      "what": "a causal prompt chunk of one sequence in low precision (prefill_low; quality mode speed only): the chunk's tokens times a KV head's query heads in tiles of BLOCK_M rows, the positions in groups of GROUP (the call's, not a knob) from position 0 in one online softmax (FP32 row sums), each group a row sees wholly with its INT8 queries times the group's smoothed INT8 keys (QK 8; QK 4: MXFP4 through dot_scaled) and FP8 probabilities times FP8 values summed per group (PV 8; PV 16: 16-bit), the group holding its own position in 16 bits: a row's bits follow its own position only (SageAttention2's 8-bit method)",
+      "operations": [
+        "paged-attention"
+      ],
+      "call": "prefill_low",
+      "rows": [
+        1,
+        1048576
+      ],
+      "tune_rows": [
+        256,
+        2048,
+        8192
+      ],
+      "key": [
+        "D",
+        "HQ",
+        "HKV",
+        "PAGE",
+        "KIND",
+        "QK",
+        "PV",
+        "GROUP"
+      ],
+      "exactness": "row-exact",
+      "knobs": {
+        "BLOCK_M": {
+          "values": [
+            32,
+            64,
+            128
+          ],
+          "default": 64,
+          "order": true,
+          "what": "rows a tile, tokens times the KV head's query heads (a row's sums follow its own position whatever the tile; on GPUs with warpgroup MMA another tile may take another instruction)"
+        },
+        "WARPS": {
+          "values": [
+            4,
+            8
+          ],
+          "default": 4,
+          "order": true,
+          "what": "warps a tile (on GPUs with warpgroup MMA the instruction follows them)"
+        },
+        "STAGES": {
+          "values": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "default": 0,
+          "what": "pipeline stages of a group's loads (0: two)"
+        }
+      },
+      "yardstick": {
+        "library": "the 16-bit prompt chunk this structure sits beside (structure prefill or cuda-prefill, whichever the engine's prompt reader takes over its pages): the low form is worth its drift only where it beats that one"
+      },
+      "bench": "bench.py:LowPrefill"
     },
     "flash-prefill": {
       "what": "the flash prompt chunk (prefill(..., flash=True)): the chunk's tokens times a KV head's query heads packed into tiles, its positions split on the device over SPLITS programs a tile (merged by their states) or read in one range (written directly), blocks a tile sees in full without the causal mask, exp2 with the scale folded in, FP32 row sums; a token's bits follow the chunk's length",

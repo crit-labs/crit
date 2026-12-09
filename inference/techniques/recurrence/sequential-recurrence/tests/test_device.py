@@ -858,7 +858,8 @@ class DeviceRecurrenceTests(PluginTestCase):
             kernels.use_exactness(asked and {"decode": "row-exact", "prompt": asked})
             plugin = self.assemble(options={})["recurrence"]
             self.assertEqual(plugin.prompt, prompt, asked)
-            self.assertEqual(plugin.exactness(), {})   # no pool made: it states no level yet
+            # no pool made: the host form's level, the token-by-token recurrence
+            self.assertEqual(plugin.exactness(), {"decode": "row-exact", "prompt": "exact"})
         # An option set to one way is that way, whatever is asked; fla, where the option names it, is kept by auto.
         self.assertEqual(self.assemble(options={"prompt_rows": "chunked"})["recurrence"].prompt, "two_pass")
         self.assertEqual(self.assemble(options={"fla": True})["recurrence"].prompt, "fla")

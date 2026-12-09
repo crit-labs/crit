@@ -583,6 +583,59 @@ def test_a_captured_graph_replays_the_fused_forms_bits():
         assert torch.equal(a, b)
 
 
+def test_programmatic_launch_changes_no_bit_in_a_captured_chain():
+    # The kernels without a PDL knob launch as programmatic dependents (fn.PDL): each reads what the one before it
+    # wrote, so a chain of them, captured with and without PDL, replays to the same bits.
+    if not fn._pdl(dev):
+        pytest.skip("no programmatic dependent launch on this device")
+    g = gen(41)
+    T = 4
+    x, residual, w = normal(g, T, 2048, dtype=torch.bfloat16), normal(g, T, 2048), normal(g, 2048) + 1
+    q, k = normal(g, T, 16, 128, dtype=torch.bfloat16), normal(g, T, 2, 128, dtype=torch.bfloat16)
+    positions = torch.randint(0, 1 << 16, (T,), generator=g).to(dev)
+    freqs = inv_freq(64, 1e7)
+    rate, bias = normal(g, 32).exp(), normal(g, 32)
+    streams, sw = normal(g, T, 4, 2048), normal(g, 4, 2048) * 0.2
+
+    def run():
+        y, kept = fn.rms_norm(x, w, 1e-6, residual=residual, out_dtype=torch.bfloat16)
+        qn, kn = fn.rms_norm_rope_pair(q, k, None, None, 1e-6, positions, freqs, 0.0, 64)
+        mixed = fn.stream_sum(streams, streams, "silu", out_dtype=torch.bfloat16)
+        added = fn.gated_add(y, mixed, y[:, 0], "sigmoid")
+        decay, beta = fn.softplus_decay(added[:, :32], bias, rate, added[:, 32:64])
+        z, _ = fn.stream_add_norm(streams, added, None, sw, 1e-6, 1.0, torch.bfloat16)
+        return [y, kept.clone(), qn, kn, mixed, added, decay, beta, z,
+                fn.rms_norm_rope(qn, None, 1e-6, positions, freqs)]
+
+    found = {}
+    start = (residual.clone(), streams.clone())
+
+    def reset():
+        residual.copy_(start[0])
+        streams.copy_(start[1])
+    try:
+        for pdl in (True, False):
+            fn.PDL = pdl
+            reset()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                run()
+            torch.cuda.current_stream().wait_stream(stream)
+            reset()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = run()
+            reset()
+            graph.replay()
+            torch.cuda.synchronize()
+            found[pdl] = [t.clone() for t in captured]
+    finally:
+        fn.PDL = True
+    for a, b in zip(found[True], found[False]):
+        assert same_bits(a, b)
+
+
 # -- knobs ---------------------------------------------------------------------------------------------------------
 # A configuration away from every default: fewer values a program and more warps for the rows, more heads a program
 # and fewer warps for rope, short chunks for the two passes, small and large blocks for the elementwise kernels.
@@ -656,3 +709,88 @@ def test_other_knobs_keep_the_bounds_and_a_rows_bits(width, heads, dim, rotary):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def routes_of(g, T, top, D, experts, rows=True, gated=True, dtype=torch.bfloat16, slots=False):
+    """An experts plugin's routes (y, ids, route weights, slots, experts, rows, gate, activation, dtype): skipped
+    routes (id -1, an id past experts, an expert of no slot) among them."""
+    ids = torch.randint(0, experts, (T, top), generator=g)
+    ids[0, 1] = -1
+    if top > 2:
+        ids[-1, 2] = experts + 3
+    table = None
+    if slots:
+        table = torch.arange(experts, dtype=torch.int32)
+        table[ids[0, 0]] = -1
+        table = table.to(dev)
+    shared = normal(g, T, D, dtype=torch.bfloat16) if rows else None
+    gate = normal(g, T, 1, dtype=torch.bfloat16) if rows and gated else None
+    return (normal(g, T * top, D), ids.to(dev), torch.rand(T, top, generator=g).to(dev), table, experts, shared, gate,
+            "sigmoid" if gated else "none", dtype)
+
+
+def test_an_experts_routes_combine_and_join_the_streams_with_the_combine_then_the_norms_bits():
+    # routed_add: grouped-experts' combine (with its gated add) bit for bit; routed_stream_add_norm: that combine and
+    # then stream_add_norm, in the fused launch and in the paths that make the two calls (unaligned, quantized)
+    ge = load("grouped-experts")
+    g = gen(41)
+    for T, top, D, S in ((1, 8, 2048, 4), (3, 8, 2048, 4), (9, 4, 2560, 2), (100, 8, 2048, 4), (2, 2, 4100, 3)):
+        for rows, gated, dtype, slots in ((True, True, torch.bfloat16, False), (True, False, torch.float32, True),
+                                          (False, False, torch.bfloat16, False), (False, False, torch.float32, True)):
+            routes = routes_of(g, T, top, D, 64, rows, gated, dtype, slots)
+            y, ids, rw, table, experts, shared, gate, activation, out_dtype = routes
+            add = None if shared is None else (shared, gate, activation)
+            if add is None:   # the plain combine's FP32 sums, rounded as the routed launch stores them
+                combined = ge.combine(y, ids, rw, table, experts, True).to(out_dtype)
+            else:
+                combined = ge.combine(y, ids, rw, table, experts, True, add=add,
+                                      out=torch.empty(T, D, dtype=out_dtype, device=dev))
+            assert same_bits(fn.routed_add(routes), combined), (T, top, D, rows, gated, dtype)
+            streams = normal(g, T, S, D, scale=2, dtype=torch.bfloat16)
+            weights, weight = normal(g, T, S), normal(g, S, D) * 0.2
+            kept = streams.clone()
+            expected, _ = fn.stream_add_norm(kept, combined, weights, weight, 1e-6, 1.0)
+            found = streams.clone()
+            out, same = fn.routed_stream_add_norm(found, routes, weights, weight, 1e-6, 1.0)
+            assert same is found and same_bits(found, kept) and same_bits(out, expected), (T, top, D, rows, dtype)
+    routes = routes_of(g, 4, 8, 2048, 64)
+    combined = fn.routed_add(routes)
+    odd = normal(g, 4, 3 * 2048 + 1, dtype=torch.bfloat16)[:, 1:].view(4, 3, 2048)   # unaligned: the two calls
+    kept = odd.clone()
+    expected, _ = fn.stream_add_norm(kept, combined, None, None, 1e-6)
+    out, _ = fn.routed_stream_add_norm(odd, routes, None, None, 1e-6)
+    assert same_bits(odd, kept) and same_bits(out, expected)
+    streams = normal(g, 4, 4, 2048, dtype=torch.bfloat16)
+    kept = streams.clone()
+    expected = fn.stream_add_norm(kept, combined, None, None, 1e-6, quantize="fp8_rows")[0]
+    out = fn.routed_stream_add_norm(streams, routes, None, None, 1e-6, quantize="fp8_rows")[0]
+    found, want = getattr(out, "quantized", {}).get("fp8_rows"), getattr(expected, "quantized", {}).get("fp8_rows")
+    assert same_bits(out, expected) and (found is None) == (want is None)
+    assert found is None or all(same_bits(a, b) for a, b in zip(found, want))
+    y, ids, rw, table, experts, shared, gate, activation, out_dtype = routes
+    for bad in ((y[:-1], ids, rw, table, experts, shared, gate, activation, out_dtype),
+                (y, ids.float(), rw, table, experts, shared, gate, activation, out_dtype),
+                (y, ids, rw, table, experts, shared, gate, "silu", out_dtype),
+                (y, ids, rw, table, experts, None, gate, activation, out_dtype)):
+        with pytest.raises(ValueError):
+            fn.routed_add(bad)
+
+
+def test_a_captured_graph_replays_the_routed_launchs_bits():
+    g = gen(43)
+    routes = routes_of(g, 2, 8, 2048, 64)
+    streams = normal(g, 2, 4, 2048, dtype=torch.bfloat16)
+    weights, weight = normal(g, 2, 4), normal(g, 4, 2048) * 0.2
+    start = streams.clone()
+    eager = fn.routed_stream_add_norm(streams.clone(), routes, weights, weight, 1e-6, 1.0)[0]
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        fn.routed_stream_add_norm(streams.clone(), routes, weights, weight, 1e-6, 1.0)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        found = fn.routed_stream_add_norm(streams, routes, weights, weight, 1e-6, 1.0)[0]
+    streams.copy_(start)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert same_bits(found, eager)

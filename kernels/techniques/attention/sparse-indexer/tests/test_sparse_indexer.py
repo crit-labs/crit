@@ -244,3 +244,118 @@ def test_the_cuda_select_picks_what_the_triton_programs_pick(n, k, t):
         assert torch.equal(got, triton_only.topk(s, ends, k)), (n, k, t, cut)
     if n <= 33000:
         assert torch.equal(got.long(), ref.sparse_index(s, ends, k))
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("fp8", [False, True])
+def test_no_weights_score_as_weights_of_one(fp8):
+    q, keys, scales, _, w, ends = problem(9, 32, 128, 900, seed=21, fp8=fp8)
+    ones = torch.ones_like(w)
+    want = si.scores(q, keys, ones, ends, key_scales=scales)
+    assert torch.equal(si.scores(q, keys, None, ends, key_scales=scales).view(torch.int32), want.view(torch.int32))
+    assert torch.equal(si.select(q, keys, None, ends, 64, key_scales=scales),
+                       si.select(q, keys, ones, ends, 64, key_scales=scales))
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("size,k", [(4, 6), (64, 512), (128, 2048)])
+def test_own_block_follows_the_picks_as_torch_places_it(size, k):
+    # torch's form (indexed-attention's): the token's own block where it is not complete, scattered after its picks
+    g = torch.Generator().manual_seed(size + k)
+    t = 97
+    positions = torch.randint(-2 * size, 300 * size, (t,), generator=g)
+    positions[:6] = torch.tensor([0, size - 1, size, 2 * size - 1, -1, -size - 1])
+    ends = ((positions + 1) // size).clamp(min=0)
+    picked = torch.full((t, k), -1, dtype=torch.int32)
+    for i in range(t):
+        chosen = torch.randperm(int(ends[i]), generator=g)[:k].sort().values
+        picked[i, :len(chosen)] = chosen.to(torch.int32)
+    tail = torch.where((positions + 1) % size != 0, positions // size, -1).to(torch.int32)
+    both = torch.cat([picked, torch.full_like(tail, -1)[:, None]], dim=1)
+    want = both.scatter_(1, (picked >= 0).sum(dim=1, keepdim=True), tail[:, None])
+    for kind in (torch.int64, torch.int32):
+        got = si.own_block(picked.to(dev), positions.to(kind).to(dev), size)
+        assert got.dtype == torch.int32 and torch.equal(got.cpu(), want), kind
+    assert si.own_block(picked[:0].to(dev), positions[:0].to(dev), size).shape == (0, k + 1)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("size,d", [(4, 128), (64, 128), (2, 64), (128, 576)])
+def test_pooled_keys_are_the_norms_stream_sum_of_the_stacked_rows(size, d):
+    # indexed-attention's form: the rows at the earlier slots gathered, the own rows stacked after them, fused-norms'
+    # stream_sum of the stack; own rows read through `at` too (a step's block ends), and the gathered copy's bits
+    from crit_kernels.build import load as load_kernel
+    fn = load_kernel("fused-norms")
+    g = torch.Generator().manual_seed(size + d)
+    store = (torch.randn(5000, d, generator=g) * 3).bfloat16().to(dev)
+    t = 37
+    slots = torch.randint(0, 5000, (t, size - 1), generator=g).to(dev)
+    raw = (torch.randn(t + 5, d, generator=g) * 3).bfloat16().to(dev)
+    at = torch.randint(0, t + 5, (t,), generator=g).to(dev)
+    for own, where in ((raw[:t], None), (raw, at)):
+        mine = own if where is None else own.index_select(0, where)
+        group = torch.cat([store.index_select(0, slots.reshape(-1)).view(t, size - 1, d), mine[:, None, :]], dim=1)
+        for out_dtype in (torch.bfloat16, torch.float32):
+            want = fn.stream_sum(group.contiguous(), scale=1.0 / size, out_dtype=out_dtype)
+            for kind in (torch.int64, torch.int32):
+                got = si.pooled_keys(store, slots.to(kind), own, 1.0 / size, out_dtype, at=where)
+                assert got.dtype == out_dtype and torch.equal(got, want), (out_dtype, kind, where is None)
+    assert si.pooled_keys(store, slots[:0], raw[:0], 0.5).shape == (0, d)
+    with pytest.raises(ValueError):
+        si.pooled_keys(store.float(), slots, raw[:t], 0.5)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("n,k,t", [(50000, 512, 1), (9000, 64, 3), (20000, 2048, 200), (5, 16, 2)])
+def test_a_select_with_its_own_block_writes_own_blocks_list(n, k, t):
+    # own=(positions, block): the picks and the token's own block in the select's last launch, own_block's list, on
+    # the CUDA kernel (one launch and slices), the Triton programs (one pass and slices) and select's groups
+    triton_only = load("sparse-indexer", knobs={"topk": {"CUDA": 0}})
+    g = torch.Generator().manual_seed(n + k + t)
+    s = torch.randn(t, n, generator=g)
+    s[:, torch.randint(0, n, (n // 3,), generator=g)] = 0.0
+    s = s.to(dev)
+    size = 4
+    positions = torch.randint(-2 * size, 4 * n, (t,), generator=g)
+    positions[0] = 4 * n - 1 if t > 1 else 4 * n - 2   # a complete block's last position, or within one
+    positions[-1] = -1 if t > 2 else positions[-1]
+    ends = ((positions + 1) // size).clamp(0, n).to(torch.int32).to(dev)
+    for kernel in (si, triton_only):
+        for kind in (torch.int64, torch.int32):
+            where = positions.to(kind).to(dev)
+            want = si.own_block(kernel.topk(s, ends, k), where, size)
+            got = kernel.topk(s, ends, k, own=(where, size))
+            assert got.shape == (t, k + 1) and torch.equal(got, want), (kernel is si, kind)
+    d, h = 128, 8
+    q = (torch.randn(t, h, d, generator=g) * 0.5).bfloat16().to(dev)
+    keys = (torch.randn(min(n, 3000), d, generator=g) * 0.5).bfloat16().to(dev)
+    ends = ((positions + 1) // size).clamp(0, keys.shape[0]).to(torch.int32).to(dev)
+    where = positions.to(dev)
+    want = si.own_block(si.select(q, keys, None, ends, k, workspace_bytes=1 << 16), where, size)
+    assert torch.equal(si.select(q, keys, None, ends, k, workspace_bytes=1 << 16, own=(where, size)), want)
+    assert torch.equal(si.select(q, keys[:0], None, ends * 0, k, own=(where, size)),
+                       si.own_block(torch.full((t, k), -1, dtype=torch.int32, device=dev), where, size))
+    assert "topk" in si.OWN_BLOCK and "select" in si.OWN_BLOCK
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("size", [1, 4, 64, 128])
+@pytest.mark.parametrize("t", [1, 7, 300])
+def test_block_plan_is_torchs_arithmetic(size, t):
+    # torch's form (indexed-attention's round plan): negative positions too, int32 or int64 positions and slots
+    g = torch.Generator().manual_seed(size * 1000 + t)
+    positions = torch.randint(-3 * size, 400 * size, (t,), generator=g)
+    positions[:min(t, 5)] = torch.tensor([size - 1, 0, -1, 2 * size - 1, -size])[:min(t, 5)]
+    slots = torch.randint(0, 1 << 40, (t,), generator=g)
+    back = torch.arange(size - 1, 0, -1, dtype=torch.int64)
+    want = (positions[:, None] - back[None, :], (positions - (size - 1)).clamp(min=0),
+            torch.where((positions + 1) % size == 0, slots, -1), ((positions + 1) // size).to(torch.int32))
+    for kind in (torch.int64, torch.int32):
+        found = si.block_plan(positions.to(kind).to(dev), slots.to(dev), size)
+        for name, got, expect in zip(("earlier", "starts", "target", "ends"), found, want):
+            assert got.dtype == expect.dtype and torch.equal(got.cpu(), expect), (name, kind)
+    small = slots % 1000
+    assert torch.equal(si.block_plan(positions.to(dev), small.to(torch.int32).to(dev), size)[2].cpu(),
+                       torch.where((positions + 1) % size == 0, small.to(torch.int32), -1))
+    assert [tuple(x.shape) for x in si.block_plan(positions[:0].to(dev), slots[:0].to(dev), size)] == \
+        [(0, size - 1), (0,), (0,), (0,)]

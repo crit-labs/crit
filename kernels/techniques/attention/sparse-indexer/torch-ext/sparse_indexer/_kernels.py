@@ -15,19 +15,43 @@ one group), so no gathered copy of a sequence's keys is made; the arithmetic and
 topk_kernel: program (one token). The scores' order-preserving 32-bit keys (a NaN below every number, -inf included)
 over the token's valid keys; four passes of 8-bit digit histograms find the k-th largest key and how many of its ties
 to keep, then one pass writes the chosen keys' positions in ascending order (every key above the threshold, the
-threshold's ties from the lowest position), -1 past the token's valid keys."""
+threshold's ties from the lowest position), -1 past the token's valid keys.
+
+own_block_kernel: program (one token). Its picks, then the block its position lies in where that block is not complete,
+then -1 (own_block); topk_kernel's OWN writes the same list in the select's last program.
+
+block_plan_kernel: program (BT tokens). Each token as the end of the block of positions up to it: the positions
+before it in that span, the span's first position, its slot where it does end a block, and the complete blocks it
+sees, torch's integer arithmetic (block_plan).
+
+pooled_keys_kernel: program (one token). The store's rows at the token's earlier slots, then its own row, summed in
+that order in FP32 from 0, times the scale (pooled_keys: the norms' stream_sum of those rows stacked)."""
 import triton
 import triton.language as tl
 
 from crit_kcore import radix   # the keys: a NaN as 0, below every number
+from crit_kcore.load import gdc_launch_dependents, gdc_wait   # programmatic dependent launch
 
 
+@triton.jit
+def _dependent(PDL: tl.constexpr):
+    """A programmatic dependent's start (PDL 1, the launch's launch_pdl): wait for the kernel before it in the stream
+    (its writes visible), then let the next kernel start its programs, which wait the same way. Speed only."""
+    if PDL != 0:
+        gdc_wait()
+        gdc_launch_dependents()
+
+
+# ends, and the ends standing in for key scales and weights a call has not (ks_ptr, w_ptr), are a slice of a request's
+# at any offset; slots a row's slice of a step's: one specialization whatever their offsets, so a call after load
+# compiles nothing its round or prompt chunk did not (the reads are gathers, no vector load follows their alignment)
 @triton.jit(do_not_specialize=["T", "N", "GROUP", "stride_ot", "stride_sg"],
-            do_not_specialize_on_alignment=["end_ptr"])   # ends: a slice of a request's, any offset
+            do_not_specialize_on_alignment=["end_ptr", "ks_ptr", "w_ptr", "slot_ptr"])
 def score_kernel(q_ptr, k_ptr, ks_ptr, w_ptr, end_ptr, out_ptr, slot_ptr, T, N, GROUP, scale, stride_qt, stride_qh,
                  stride_kn, stride_wt, stride_ot, stride_sg, H: tl.constexpr, D: tl.constexpr, TM: tl.constexpr,
                  BN: tl.constexpr, FP8: tl.constexpr, HW_FP8: tl.constexpr, LOG_H: tl.constexpr, SLOTS: tl.constexpr,
-                 PAST: tl.constexpr):
+                 PAST: tl.constexpr, WEIGHTS: tl.constexpr, PDL: tl.constexpr = 0):
+    _dependent(PDL)
     tb = tl.program_id(0)
     nb = tl.program_id(1)
     t2 = tb * TM + tl.arange(0, TM)
@@ -58,7 +82,10 @@ def score_kernel(q_ptr, k_ptr, ks_ptr, w_ptr, end_ptr, out_ptr, slot_ptr, T, N, 
         s = tl.dot(q, tl.trans(kv))                        # [TM * H, BN] FP32
         if FP8:
             s = s * tl.load(ks_ptr + at, mask=nm, other=0.0)[None, :]
-        f = tl.load(w_ptr + tok.to(tl.int64) * stride_wt + head, mask=live, other=0.0) * scale
+        if WEIGHTS:
+            f = tl.load(w_ptr + tok.to(tl.int64) * stride_wt + head, mask=live, other=0.0) * scale
+        else:   # every head's weight 1: its factor the scale (1 x scale, the same bits)
+            f = tl.full((TM * H,), scale, tl.float32)
         s = tl.maximum(s, 0.0) * f[:, None]
         # The head sum as an explicit tree: heads 2 i and 2 i + 1 added, then the pairs' sums, and so on (tl.sum's
         # tree follows the tile's register layout, so TM, BN and the warps changed a token's bits; this order is the
@@ -76,14 +103,20 @@ def score_kernel(q_ptr, k_ptr, ks_ptr, w_ptr, end_ptr, out_ptr, slot_ptr, T, N, 
                      tl.full((TM, BN), float("-inf"), tl.float32), mask=tm[:, None] & nm[None, :])
 
 
+# ends, and select's out and own_block positions, are slices of a call's at any offset (select's groups of tokens):
+# one specialization whatever their offsets, so a call after load compiles nothing its round or prompt chunk did not
 @triton.jit(do_not_specialize=["N", "SLICE", "stride_st", "stride_ot"],
-            do_not_specialize_on_alignment=["end_ptr"])   # ends: a slice of a request's, any offset
-def topk_kernel(s_ptr, pos_ptr, end_ptr, out_ptr, sout_ptr, N, K, SLICE, stride_st, stride_ot, BLOCK: tl.constexpr,
-                KB: tl.constexpr, POS: tl.constexpr, ENDS: tl.constexpr, SOUT: tl.constexpr):
+            do_not_specialize_on_alignment=["end_ptr", "out_ptr", "own_ptr"])
+def topk_kernel(s_ptr, pos_ptr, end_ptr, out_ptr, sout_ptr, own_ptr, N, K, SLICE, stride_st, stride_ot, block,
+                BLOCK: tl.constexpr, KB: tl.constexpr, POS: tl.constexpr, ENDS: tl.constexpr, SOUT: tl.constexpr,
+                OWN: tl.constexpr = False, PDL: tl.constexpr = 0):
     """Program (token t, slice p): the k best of the token's valid scores in positions p x SLICE .. (p + 1) x SLICE
     - 1, written at out[t][p x K ..] (ascending, then -1). POS: the scores are candidates whose positions pos_ptr holds
     ([tokens][N], -1 for none): a candidate's position is written, not its index, and its order among equal scores is
-    its index's (candidates come in position order). SOUT: the chosen scores too, beside their positions."""
+    its index's (candidates come in position order). SOUT: the chosen scores too, beside their positions. OWN (one
+    slice): own_block's list, K + 1 columns: the picks, then the block token t's position (own_ptr) lies in where that
+    one is not complete, then -1. PDL: _dependent."""
+    _dependent(PDL)
     t = tl.program_id(0)
     p = tl.program_id(1)
     end = N
@@ -144,6 +177,73 @@ def topk_kernel(s_ptr, pos_ptr, end_ptr, out_ptr, sout_ptr, N, K, SLICE, stride_
             tl.store(srow + at, x, mask=take)
         written += tl.sum(take.to(tl.int32), 0)
         ties += tl.sum(tie.to(tl.int32), 0)
-    for k0 in range(0, K, KB):
+    width = K
+    if OWN:   # own_block_kernel's column: the token's block where it is not complete, right after the picks
+        q = tl.load(own_ptr + t).to(tl.int64)
+        under = q // block
+        under = tl.where((q < 0) & (under * block != q), under - 1, under)   # torch's floor (Triton's // truncates)
+        tl.store(orow + written, tl.where((q + 1) % block != 0, under, -1).to(tl.int32))
+        written += 1
+        width = K + 1
+    for k0 in range(0, width, KB):
         j = k0 + tl.arange(0, KB)
-        tl.store(orow + j, tl.full((KB,), -1, tl.int32), mask=(j >= written) & (j < K))
+        tl.store(orow + j, tl.full((KB,), -1, tl.int32), mask=(j >= written) & (j < width))
+
+
+@triton.jit(do_not_specialize=[],   # the tokens are the grid; k and the block the model's
+            do_not_specialize_on_alignment=["pos_ptr"])   # positions: a row's slice of a step's, any offset
+def own_block_kernel(pick_ptr, pos_ptr, out_ptr, K, block, stride_pt, stride_ot, KB: tl.constexpr,
+                     PDL: tl.constexpr = 0):
+    _dependent(PDL)
+    t = tl.program_id(0)
+    j = tl.arange(0, KB)
+    picks = tl.load(pick_ptr + t.to(tl.int64) * stride_pt + j, mask=j < K, other=-1)
+    count = tl.sum((picks >= 0).to(tl.int32), 0)   # picks come first, then -1
+    p = tl.load(pos_ptr + t).to(tl.int64)
+    # p's block rounded down (torch's floor: a negative position's too; Triton's // truncates)
+    under = p // block
+    under = tl.where((p < 0) & (under * block != p), under - 1, under)
+    own = tl.where((p + 1) % block != 0, under, -1).to(tl.int32)   # a complete block is among the picks' keys
+    out = tl.where(j < count, picks, tl.where(j == count, own, -1))
+    tl.store(out_ptr + t.to(tl.int64) * stride_ot + j, out, mask=j <= K)
+
+
+@triton.jit(do_not_specialize=["T"],   # the tokens a call's; the block the model's
+            do_not_specialize_on_alignment=["pos_ptr", "slot_ptr"])   # a step's slices, any offset
+def block_plan_kernel(pos_ptr, slot_ptr, earlier_ptr, start_ptr, target_ptr, end_ptr, T, block, BT: tl.constexpr,
+                      BB: tl.constexpr, PDL: tl.constexpr = 0):
+    _dependent(PDL)
+    t = tl.program_id(0) * BT + tl.arange(0, BT)
+    live = t < T
+    p = tl.load(pos_ptr + t, mask=live, other=0).to(tl.int64)
+    slot = tl.load(slot_ptr + t, mask=live, other=0)
+    after = p + 1
+    rest = after % block
+    rest = tl.where(rest < 0, rest + block, rest)   # torch's remainder (the divisor's sign; Triton's the dividend's)
+    tl.store(end_ptr + t, ((after - rest) // block).to(tl.int32), mask=live)   # an exact division: torch's floor
+    tl.store(target_ptr + t, tl.where(rest == 0, slot, -1), mask=live)
+    first = p - (block - 1)
+    tl.store(start_ptr + t, tl.maximum(first, 0), mask=live)
+    j = tl.arange(0, BB)
+    tl.store(earlier_ptr + t.to(tl.int64)[:, None] * (block - 1) + j[None, :], first[:, None] + j[None, :],
+             mask=live[:, None] & (j[None, :] < block - 1))
+
+
+@triton.jit(do_not_specialize=[],   # the tokens are the grid; the dim and the block the model's
+            do_not_specialize_on_alignment=["slot_ptr", "own_ptr", "at_ptr"])   # a step's slices, any offset
+def pooled_keys_kernel(store_ptr, slot_ptr, own_ptr, at_ptr, out_ptr, D, stride_store, stride_slot, stride_own,
+                       stride_out, scale, EARLIER: tl.constexpr, AT: tl.constexpr, BD: tl.constexpr,
+                       PDL: tl.constexpr = 0):
+    _dependent(PDL)
+    t = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, BD)
+    m = d < D
+    acc = tl.zeros([BD], tl.float32)   # fused-norms' stream_sum_kernel: from 0, each row's FP32 value in order
+    for s in tl.static_range(EARLIER):
+        slot = tl.load(slot_ptr + t * stride_slot + s).to(tl.int64)
+        acc += tl.load(store_ptr + slot * stride_store + d, mask=m & (slot >= 0), other=0.0).to(tl.float32)
+    row = t
+    if AT:
+        row = tl.load(at_ptr + t).to(tl.int64)
+    acc += tl.load(own_ptr + row * stride_own + d, mask=m, other=0.0).to(tl.float32)
+    tl.store(out_ptr + t * stride_out + d, (acc * scale).to(out_ptr.dtype.element_ty), mask=m)

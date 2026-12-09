@@ -115,7 +115,10 @@ class HostTierDeviceTests(PluginTestCase):
                 self.assertTrue(torch.equal(rows.view(torch.int32), interleaved.view(torch.int32)))
 
     def test_a_token_alone_gives_its_bits_beside_other_rows(self):
+        # What exactness() states, declared for both phases: a prompt chunk's token (beside other rows) has the bits
+        # of the same token decoded alone, each route in the declared order (the test above)
         experts, _ = self.experts()
+        self.assertEqual(experts.exactness(), {"decode": "declared", "prompt": "declared"})
         x, ids, weights = self.routes(seed=3, tokens=8, top=6)
         batched = experts.forward(3, x, ids, weights)
         for t in range(8):
