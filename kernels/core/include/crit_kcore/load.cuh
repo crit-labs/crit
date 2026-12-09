@@ -9,6 +9,7 @@
 #include "crit_kcore/arch.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cudaTypedefs.h>
@@ -334,6 +335,12 @@ __device__ __forceinline__ void griddep_launch_dependents() {
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
+// A programmatic dependent's start, ahead of any read or write of global memory: wait for the kernel before it (its
+// writes visible), then let the next one start its blocks, which wait the same way.
+__device__ __forceinline__ void griddep_start() {
+    griddep_wait();
+    griddep_launch_dependents();
+}
 
 // Whether the current device has programmatic dependent launch (compute capability 9.0 on), cached per device.
 inline bool programmatic_device() {
@@ -345,6 +352,19 @@ inline bool programmatic_device() {
     return major[device] >= 9;
 }
 
+// An ablation's switch: on unless the environment variable `name` is "0", read at each call so one process can
+// capture a round each way (crit_kcore.load.switch_on is the Python launches' reading). CRIT_PDL: programmatic
+// launches; CRIT_FOLD: a split product's parts added in its own launch (mma-rows, decode-gemv); CRIT_MERGE: two
+// launches' work merged into one (grouped-experts' plan beside its inputs); CRIT_PERSISTENT: a persistent launch's
+// tasks (tasks.cuh) in place of the launches they replace (grouped-experts' FP4 layer).
+inline bool switch_on(const char* name) {
+    const char* value = std::getenv(name);
+    return !(value && value[0] == '0' && value[1] == '\0');
+}
+
+// Whether programmatic launches are on (CRIT_PDL).
+inline bool programmatic_enabled() { return switch_on("CRIT_PDL"); }
+
 // A launch on `stream`, as the programmatic dependent of the kernel before it where the device has it.
 template <class... Params, class... Args>
 cudaError_t launch_programmatic(void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
@@ -355,7 +375,7 @@ cudaError_t launch_programmatic(void (*kernel)(Params...), dim3 grid, dim3 block
     config.blockDim = block;
     config.dynamicSmemBytes = smem;
     config.stream = stream;
-    if(programmatic_device()) {
+    if(programmatic_device() && programmatic_enabled()) {
         attribute[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         attribute[0].val.programmaticStreamSerializationAllowed = 1;
         config.attrs = attribute;

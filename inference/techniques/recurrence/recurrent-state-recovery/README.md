@@ -130,7 +130,7 @@ from its own state, writing a stash, per-column checkpoints or its start state;
 causal convolution over pooled windows) and its chunked prefill (`gated_delta_prefill`: on
 tensor cores, structure `delta-prefill-tc`, the chunked WY form with FP16 operands and FP32
 accumulation and state; or in FP32 on CUDA cores, `delta-prefill-rb`; both plugins' `prefill`
-option, `tensor_cores` by default). What this entry adds is the speculative part: which state a
+option, `auto`: `fp32` by default). What this entry adds is the speculative part: which state a
 verify keeps, and how the accepted prefix becomes the live state without a host read
 (below), and the pool that ties a slot's rows to them.
 
@@ -203,9 +203,14 @@ ms per 2,048-token chunk in BF16 and 0.77 ms in FP32 (3.2 ms per 8,192), the plu
 with its FP32 casts 0.88 ms; recurrent-scans' two-pass prefill (FP32 SIMT) 1.32 ms (5.2 ms per
 8,192), this plugin's path with its normalization 1.55 ms; the column scan over the whole
 chunk 2.05 ms; the convolution 0.03 ms. recurrent-scans' prefill on tensor cores (`prefill:
-tensor_cores`, the default) takes 0.21 ms per 2,048-token chunk and 0.78 ms per 8,192 on FP32
+tensor_cores`) takes 0.21 ms per 2,048-token chunk and 0.78 ms per 8,192 on FP32
 inputs, ahead of fla and of FlashInfer's `chunk_gated_delta_rule` on BF16 inputs (0.29 and
-0.84 ms; the kernel's README has the sweep). `prefill: fp32` keeps the FP32 two-pass prefill.
+0.84 ms; the kernel's README has the sweep). `prefill: auto` (the default) takes `fp32`, the
+FP32 two-pass prefill: another summation order and nothing more. `tensor_cores` rounds the
+operands to FP16 once a chunk, a precision lever a configuration names: on Qwen4-35B-A3B NVFP4
+(RTX 5090, exactness `relaxed`) a 14k-token prefill ran at 13,139 tok/s against `fp32`'s 11,681
+and the scan's 9,765, but 15 of 254 rows of a 255-token prefix chose another top-1 than the
+whole 583-token prompt, over crit smoke's `causal` share, where `fp32` kept 10.
 `sequential-recurrence` runs fla where it is installed and the same prefill otherwise. Every
 chunked kernel sums in another order than the scan, so a prompt row's bits follow the prompt's
 length and chunking: the facts' `recurrence_prompts` pools say which kernel runs

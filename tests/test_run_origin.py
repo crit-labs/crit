@@ -150,17 +150,18 @@ class OriginTests(RunFixture, unittest.TestCase):
             records.validate_origin(origin)
 
     def test_a_results_row_exactness_is_kept_and_a_lower_level_than_the_runs_is_named(self):
-        # The run is in preserve, which gives exact prompt rows; the origin was measured asking repeatable ones.
+        # The run is strict (the default, whatever its mode), which asks exact prompt rows; the origin was measured
+        # asking repeatable ones.
         self.start(self.hub_engine(quality_mode="preserve", exactness={"decode": "row-exact", "prompt": "repeatable"}),
                    quality_mode="preserve")
         evidence = self.run["spec"]["origin_engine"]["evidence"]
         self.assertEqual(evidence[0]["exactness"], {"decode": "row-exact", "prompt": "repeatable"})
         request = (self.directory / "segments/segment-0001/agent_request.md").read_text(encoding="utf-8")
-        self.assertIn("quality mode preserve, decode rows row-exact, prompt rows repeatable)", request)
+        self.assertIn("quality mode preserve, decode rows row-exact, prompt rows repeatable (relaxed))", request)
         self.assertIn("It was measured asking prompt rows repeatable, below the row-exact decode rows and exact prompt "
-                      "rows this run's mode gives", request)
-        # One level for both phases is written per phase, the decode rows' exact as row-exact; a level the run's mode
-        # gives or keeps is not flagged, and a card that states none is read as before.
+                      "rows of this run's exactness setting strict: a candidate asking its level is refused", request)
+        # One level for both phases is written per phase, the decode rows' exact as row-exact; a level the run's
+        # setting asks or keeps is not flagged, and a card that states none is read as before.
         origin = hub.describe_engine(self.hub_engine(name="exact-engine", exactness="exact"))
         self.assertEqual(origin["evidence"][0]["exactness"], {"decode": "row-exact", "prompt": "exact"})
         self.assertNotIn("exactness", hub.describe_engine(self.hub_engine(name="plain-engine"))["evidence"][0])

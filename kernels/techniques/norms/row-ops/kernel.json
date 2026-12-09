@@ -2,15 +2,17 @@
   "schema": "crit-kernel-v1",
   "id": "row-ops",
   "family": "norms",
-  "title": "Row operations around a model's blocks: head clips, small products, sink-gated outputs, scaled adds, summary mixes, gated joins with low-rank gates, span attention and grouped dynamic convolutions, one Triton launch a call (two where a reduction spans programs)",
+  "title": "Row operations around a model's blocks: head clips, small products, sink-gated outputs, scaled adds, hashed n-gram rows, root gates, summary mixes, gated joins with low-rank gates, span attention and grouped dynamic convolutions, one Triton launch a call (two where a reduction spans programs)",
   "package": "row_ops",
   "language": "triton",
-  "launches": ["dynamic_conv_kernel", "gate_down_kernel", "gate_up_kernel", "gated_join_kernel", "head_clip_kernel", "mix_kernel", "mix_parts_kernel", "pair_norm_kernel", "scaled_add_kernel", "sink_gate_kernel", "small_product_kernel", "span_merge_kernel", "span_part_kernel"],
+  "launches": ["dynamic_conv_kernel", "gate_down_kernel", "gate_up_kernel", "gated_join_kernel", "head_clip_kernel", "mix_kernel", "mix_parts_kernel", "ngram_hash_kernel", "pair_norm_kernel", "root_gate_kernel", "scaled_add_kernel", "sink_gate_kernel", "small_product_kernel", "span_merge_kernel", "span_part_kernel"],
   "operations": [
     "head-clip",
     "small-product",
     "sink-gate",
     "scaled-add",
+    "ngram-hash",
+    "root-gate",
     "summary-mix",
     "pair-norm",
     "gated-join",
@@ -195,6 +197,82 @@
         "library": "torch on the same rows: the model technique's own torch form (its CUDA fallback), a chain of elementwise kernels"
       },
       "bench": "bench.py:ScaledAdd"
+    },
+    "ngram-hash": {
+      "what": "each token's hashed n-grams as table rows: one program a token, its n-grams in turn, BP = the heads an n-gram rounded up to a power of two; integer arithmetic (int64 products wrapping, torch.remainder), so torch's rows",
+      "call": "ngram_hash",
+      "operations": [
+        "ngram-hash"
+      ],
+      "rows": [
+        1,
+        1048576
+      ],
+      "tune_rows": [
+        1,
+        8,
+        64,
+        512,
+        4096
+      ],
+      "key": [
+        "SIZE",
+        "PER"
+      ],
+      "exactness": "row-exact",
+      "knobs": {
+        "WARPS": {
+          "values": [
+            1,
+            2,
+            4
+          ],
+          "default": 1,
+          "what": "warps a program"
+        }
+      },
+      "yardstick": {
+        "library": "torch on the same rows: the model technique's own torch form (its CUDA fallback), a chain of elementwise kernels"
+      }
+    },
+    "root-gate": {
+      "what": "a token's value row times sigmoid of a signed square root of each of its rows' dot product with a key: one program a token's row, HP = the width rounded up to a power of two, the dot product's sum in row_sum's order written out (adjacent pairs, then their sums), so no knob sets an order",
+      "call": "root_gate",
+      "operations": [
+        "root-gate"
+      ],
+      "rows": [
+        1,
+        1048576
+      ],
+      "tune_rows": [
+        1,
+        8,
+        64,
+        512,
+        4096
+      ],
+      "key": [
+        "H"
+      ],
+      "exactness": "row-exact",
+      "knobs": {
+        "WARPS": {
+          "values": [
+            1,
+            2,
+            4,
+            8,
+            16
+          ],
+          "default": 4,
+          "what": "warps a program"
+        }
+      },
+      "yardstick": {
+        "library": "torch on the same rows: the model technique's own torch form (its CUDA fallback): casts, a product, row_sum's pairwise adds, a signed square root and the norms' sigmoid_mul over the expanded rows"
+      },
+      "bench": "bench.py:RootGate"
     },
     "summary-mix": {
       "what": "softmax attention of learned queries over a token's normed summary rows and its own row: two launches over (token, CHUNK of the hidden values), the chunks' partial sums of squares and dot products, then each chunk's output from their sum in chunk order",

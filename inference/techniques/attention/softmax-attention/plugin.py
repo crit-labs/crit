@@ -35,12 +35,17 @@ class SoftmaxAttention:
 
     # -- the device form ---------------------------------------------------------------------------------------------------
     def forward(self, layer, queries, pool, batch, scale=None, blocks=None, block_size=None, parents=None, lse=False,
-                sinks=None, sliding=0, latent=0, bias=None):
+                sinks=None, sliding=0, latent=0, bias=None, epilogue=None):
         """queries [tokens][heads][dim] of a StepBatch or a RoundBatch over the pool's KV (written for this step
         already); each token sees its sequence's positions up to its own (device_attention.DeviceAttention.forward:
-        blocks, parents, lse, sinks, sliding, latent, bias)."""
+        blocks, parents, lse, sinks, sliding, latent, bias, and epilogue, a hook fuses() took)."""
         return self.device_form.forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse,
-                                        sinks=sinks, sliding=sliding, latent=latent, bias=bias)
+                                        sinks=sinks, sliding=sliding, latent=latent, bias=bias, epilogue=epilogue)
+
+    def fuses(self, hook, prompt):
+        """attention:fused: whether forward() takes the epilogue `hook` on this phase's calls
+        (device_attention.DeviceAttention.fuses; option fusion)."""
+        return self.device_form.fuses(hook, prompt)
 
     def forward_latent_layers(self, layers, queries, pool, batch, rank, scale=None):
         """attention:latent over several of the pool's layers in one call (device_attention.DeviceAttention.
@@ -93,7 +98,9 @@ def create(context, options, parts):
                                             device_attention.engine_device(context), options["workspace_mib"],
                                             options["flashinfer"], options["flashinfer_mib"],
                                             _prompt_reader(options, kernels is not None), options["reader"],
-                                            _latent(options), scratch=getattr(context, "scratch", None))
+                                            _latent(options), scratch=getattr(context, "scratch", None),
+                                            fusion=options.get("fusion", "auto"),
+                                            prompt_precision=options["prompt_precision"])
     return SoftmaxAttention(parts["kv_cache"], form)
 
 

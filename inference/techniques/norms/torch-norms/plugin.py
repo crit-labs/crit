@@ -4,7 +4,10 @@ from .norms import rows, torch_norms
 
 
 class TorchNorms(rows.Rows):
-    pass
+    def exactness(self):
+        """The level its rows keep (torch_norms.EXACTNESS): a row's bits its own at every row count, and a prompt
+        row those of the same row decoded."""
+        return dict(torch_norms.EXACTNESS)
 
 
 for _name in (*torch_norms.OPERATIONS, *torch_norms.COMPOSED):

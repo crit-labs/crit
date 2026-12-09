@@ -5,7 +5,7 @@
   "title": "RMSNorm with a residual, head norms with rotary positions, gated norms, activation products and residual-stream mixes, one Triton launch a call",
   "package": "fused_norms",
   "language": "triton",
-  "launches": ["act_mul_kernel", "gated_add_kernel", "long_rows_kernel", "pair_kernel", "rows_kernel", "rows_quant_kernel", "silu_gates_kernel", "softplus_decay_kernel", "stream_add_kernel", "stream_sum_kernel", "token_rows_kernel"],
+  "launches": ["act_mul_kernel", "gated_add_kernel", "long_rows_kernel", "pair_kernel", "rows_kernel", "rows_quant_kernel", "routed_rows_kernel", "silu_gates_kernel", "softplus_decay_kernel", "stream_add_kernel", "stream_sum_kernel", "token_rows_kernel"],
   "operations": [
     "rms-norm",
     "rotary-positions",
@@ -16,7 +16,7 @@
   ],
   "structures": {
     "rows": {
-      "what": "one-pass row norms (rms_norm with or without a residual, rms_norm_heads, gated_rms_norm, l2_norm, stream_add_norm; rms_norm_fp8_rows and rms_norm_nvfp4 on the same layout, quantized in the launch): a program holds HB rows of BD = the width rounded up to a power of two values, FP32 sums of squares in the order that layout gives them",
+      "what": "one-pass row norms (rms_norm with or without a residual, rms_norm_heads, gated_rms_norm, l2_norm, stream_add_norm; routed_stream_add_norm and routed_add, whose rows are made in the program from an experts block's routes, the combine's fmaf in route order and its gated add, rounded as the combine stores them; rms_norm_fp8_rows and rms_norm_nvfp4 on the same layout, quantized in the launch): a program holds HB rows of BD = the width rounded up to a power of two values, FP32 sums of squares in the order that layout gives them",
       "call": "rms_norm",
       "rows": [1, 1048576],
       "tune_rows": [1, 8, 64, 512, 4096],

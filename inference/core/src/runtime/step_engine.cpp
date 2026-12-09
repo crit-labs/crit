@@ -347,7 +347,17 @@ class StepModel final : public Model {
         const auto width = std::uint32_t(r->widths[n - 1]);   // native() checked it against widest
         if(r->entry_bytes != 4 && r->entry_bytes != 8) throw std::runtime_error("native round entries are 4 or 8 bytes");
         if(r->row_stride < 3 + width + 1) throw std::runtime_error("native round block rows are narrower than the round");
-        call(r->launch(r->user, std::uint32_t(n), width, logprobs_round_ ? 1 : 0), "native round launch");
+        // A packed round where the engine chose one for these rows (StepRounds' buckets), else the rectangular one.
+        const auto bucket = r->buckets && r->launch_packed ? r->buckets[n - 1] : -1;
+        if(bucket >= 0) {
+            if(std::uint32_t(bucket) >= r->max_buckets)
+                throw std::runtime_error("native round bucket " + std::to_string(bucket) + " is past the engine's " +
+                                         std::to_string(r->max_buckets));
+            call(r->launch_packed(r->user, std::uint32_t(n), width, logprobs_round_ ? 1 : 0, std::uint32_t(bucket)),
+                 "native packed round launch");
+        } else {
+            call(r->launch(r->user, std::uint32_t(n), width, logprobs_round_ ? 1 : 0), "native round launch");
+        }
         call(r->wait(r->user), "native round wait");
         const std::size_t row = settings_.row_tokens;
         const auto words = r->telemetry, per = words ? 1 + r->counters : 0;

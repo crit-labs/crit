@@ -16,8 +16,17 @@ class SwiGLU:
         self.reads = [self.gate_up]
 
     def forward(self, h, ctx):
-        m, both = self.m, ctx.mm(h, self.gate_up)
+        m = self.m
         quantize = ctx.quantize(self.down)
+        # The gated product in the down projection's own launch where it takes it, else in the gate|up product's
+        # (crit_plugins.fused): the same bits, one launch less
+        hook = "silu_mul" if m.activation == "silu" else "gelu_tanh_mul"
+        if not quantize and not ctx.fuses(self.down, hook) and ctx.fuses(self.gate_up, "act_mul"):
+            activation = "silu" if m.activation == "silu" else "gelu_tanh"
+            return ctx.mm(ctx.mm(h, self.gate_up, epilogue=("act_mul", activation)), self.down)
+        both = ctx.mm(h, self.gate_up)
+        if not quantize and ctx.fuses(self.down, hook):
+            return ctx.mm(both, self.down, prologue=hook)
         gated = m.norms.silu_mul(both, **quantize) if m.activation == "silu" else \
             m.norms.gelu_mul(both, approximate="tanh", **quantize)
         return ctx.mm(gated, self.down)

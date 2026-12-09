@@ -33,7 +33,8 @@ release's tag: records go in the folder `--project` names (default the current o
   limits and the candidate budget come from the user; reuse their decisions, ask about essential gaps, state routine
   assumptions. Set these only when the user asks: `quality_mode` (`speed`, the default, or `preserve`;
   [quality modes](docs/RUN_RECORDS.md#quality-modes)), the context (`kv_tokens` or `context_tokens`), the sampling
-  (`eval_sampling`), `weights_policy` and `exactness`. Without a user target, record one in `targets` from a
+  (`eval_sampling`), `weights_policy`, `exactness` (`strict`, the default, or `relaxed`;
+  [exactness setting](docs/RUN_RECORDS.md#exactness-setting)) and `speculative_match`. Without a user target, record one in `targets` from a
   speed-of-light estimate (section 3).
 - **Create the run** with the user's request ([request](docs/RUN_RECORDS.md#request)) in the user's workspace
   (default `<crit-repo>/runs/`). Probe the device first (`crit eval probe`, or `device` in `settings.toml`): crit
@@ -42,8 +43,13 @@ release's tag: records go in the folder `--project` names (default the current o
   its brief and honor its scope; an expired run needs an authorized resume. Building an engine never includes
   publishing repository changes.
 - **Keep work in the run.** Source, models, dependencies, builds and results go under the run's `work/`, never in
-  product folders. Never alter existing projects or sealed candidates. Linux-only work under WSL goes in
-  `wsl_run_root` from `settings.toml` (ask if unset), never in shared registries or home directories.
+  product folders. Never alter existing projects or sealed candidates. Where the user runs crit under WSL, work
+  that must run there goes in `wsl_run_root` from `settings.toml` (ask if unset), never in shared registries or
+  home directories.
+- **The platform is the user's choice.** crit builds, measures and serves engines on Linux, on native Windows and in
+  WSL2; never require WSL or Linux. On native Windows, kernels build from a shell with the MSVC developer environment
+  (Visual Studio's C++ Build Tools) and Triton comes from the `triton-windows` package. Only kernel tracing
+  (`crit run ... kernels`, `crit run ... profile`) needs Linux; say so if the user wants it, and offer WSL2 then.
 - **Start from a crit-hub engine when one exists for the model.** `create --from-engine ENGINE_DIR` records it as
   the run's origin ([origin engine](docs/RUN_RECORDS.md#origin-engine)). Its source at the pinned commit is
   candidate 1 (`"lineage": "origin-engine"`), unchanged; its small Eval is the run's baseline. When `resolve` says
@@ -132,10 +138,12 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
   [the host](docs/PLUGINS.md#the-host)). The engine's telemetry shows the cores, the pool and each handoff
   (`"host"`).
 - **Record what the plugins time at load.** A plugin that picks a path by a measurement (expert-offload's
-  `misses: auto`) can pick the other one in the next process, and the paths need not give the same bits. Before
-  sealing a candidate whose telemetry shows `decisions` with `measured` above 0, run
-  `crit plugins decisions PACKAGE --model MODEL` in its source and name the file in the configuration
-  (`"decisions": "decisions.json"`): the package then decides alike wherever it loads
+  `misses: auto`, a `rate` draft width policy's round costs) can pick the other one in the next process: the paths
+  need not give the same bits, and a drafting package without a record verified other widths from one load to the
+  next (the same greedy text in 105 to 108 rounds on Qwen4-35B-A3B). Before sealing a candidate whose telemetry shows
+  `decisions` with `measured` above 0, and before comparing packages that draft with a timed width policy, run
+  `crit plugins decisions PACKAGE --model MODEL` in its source; it names the file in the configuration
+  (`"decisions": "decisions.json"`) where none is named, and the package then decides alike wherever it loads
   ([measured decisions](docs/PLUGINS.md#measured-decisions)).
 - **Audit the device's memory before planning it.** `crit plugins memory PACKAGE --model MODEL --context TOKENS`
   loads the engine, serves two short prompt sets and says what each device buffer really holds: the ones nothing
@@ -252,6 +260,14 @@ How to judge a round:
   engine's speed. crit labels every greedy timing comparison-only (`decode_greedy`, a benchmark's
   `comparison_only`), and an Eval without a sampled suite has no decode score: fix what stopped it rather than
   quoting the greedy one.
+- **Judge a change to crit's code on drafter-off decode.** Whether a kernel or plugin change is kept is decided on
+  decode with the drafter off (one token a step, greedy, the same tokens on both sides), as time a step, two runs a
+  side alternating in one job ([measure a speed change](docs/CONTRIBUTING.md#measure-a-speed-change)). Drafted decode
+  folds in what drafting does: a width policy that times its rounds at load (`rate`, `load`) picks other widths when
+  kernel costs shift, and sampled acceptance varies between runs, so drafted tok/s moves by more than the change
+  itself. A change to drafting (a drafter, its head's precision, a width policy) is judged apart, on tokens a round at
+  fixed widths and the draft's own time. The engine's speed is still reported sampled, as above: this rule is for
+  deciding a change, not for reporting a speed.
 - **Eval sets the goals; the priority rule orders them.** `crit eval status` gives one goal per KPI (decode,
   prefill, time to first token, and long-context decode and time to first token), each from its score to its
   physical limit with its noise. The headline decode is the sampled one. Decode and prefill are each *needed* while
@@ -268,6 +284,14 @@ How to judge a round:
   by recon's placement and by Eval. Report the expert cache's `expert_reads` and `expert_hits` from candidate 1 where
   weights live off the device, and `kv_bytes_per_token`; without them Eval's floors are optimistic and named so.
   `crit eval probe` measures bandwidth and GEMM rates.
+- **Count launches, then fuse.** At decode a round's kernels are often too small to fill the GPU: compare a
+  round's time with its kernel time and its launch count (an nsys trace of a captured round, `--cuda-graph-trace=node`).
+  Where launches and gaps hold a real share, fusion is a build step: take the fused calls the plugins offer
+  ([fused calls](docs/PLUGINS.md#fused-calls): a norms plugin's `fusable` hooks inside a projection's launch), then
+  fuse further neighbours in the engine's own kernels the way [kernels that fuse](kernels/TEMPLATES.md#kernels-that-fuse)
+  says: a core loop with prologue and epilogue hooks from the kernel core, programmatic dependent launch, and
+  bit-equality tests against the separate kernels. A fusion that keeps every bit is free at any exactness; one that
+  changes arithmetic is a numerics lever under `relaxed` only, measured by Eval.
 - **Strategy first.** Working baseline, measured bottlenecks, then compare strategies, not only settings. Reach the
   highest-ceiling strategy in working form before tuning kernels: tuning does not transfer between strategies.
 - **A term is exhausted only when measured.** A kernel term is done when it runs near its floor at the arithmetic
@@ -277,8 +301,8 @@ How to judge a round:
   (share x (1 - 1/speedup)): size kernel work by that bound. An isolated benchmark is a lead; measure the integrated
   engine before building on it.
 - **Build for both decode modes.** Eval runs both on the same speed cases. Greedy, for correctness: speculative
-  output equals plain greedy when the run requires `exactness`; by default (`reported`) the drift budget judges it,
-  and in `speed` Eval judges each output fork. Sampled, at the model's sampling, the speed: verify drafts by rejection sampling
+  output equals plain greedy in the exactness setting `strict`, and in `relaxed` when the run requires
+  `speculative_match`; by default (`reported`) the drift budget judges it there, and Eval judges each output fork. Sampled, at the model's sampling, the speed: verify drafts by rejection sampling
   (accept with probability min(1, p/q), resample from max(p - q, 0) on the first rejection; a greedy draft is q
   one-hot) and sample on the device inside the captured round ([token-sampling](inference/techniques/sampling/token-sampling/README.md)'s
   `rounds:sampler`; its host oracle is [mtp-decode](inference/techniques/speculation/mtp-decode/README.md)). A drafter that only helps
@@ -292,29 +316,40 @@ How to judge a round:
   rows never depend on its length: pin the prompt GEMMs' kernels (crit's
   [pinned-gemm](kernels/techniques/projections/pinned-gemm/README.md), quantized-projections' `prompt_gemm`), or
   smoke's `causal` fails it.
+- **Speed in `relaxed` means the most tokens a second.** A run in quality mode `speed` with exactness `relaxed` asks
+  for the fastest engine the model can make on the user's GPU, held only by Eval's drift budget, as fast engines
+  that trade accuracy for speed are. Build that engine: 4-bit is its default precision, every relaxed path other
+  engines take is open to it, and anything kept wider (8 or 16 bits) is a choice a measurement has to justify, a
+  quality failure or a speed loss, never a default kept for safety. Going below 4-bit is not the aim; the drift budget
+  is the limit, not the bit count.
 - **Quality is a budget to spend.** Spend `quality_budget` on speed; drift below it is no gain. In `speed`, the
-  stored format's activations on quantized matrices, FP8 or 4-bit KV, an FP8 head and (where `weights_policy`
-  allows) re-encoded dense weights are the starting arithmetic, judged together by the Eval, not levers to justify
-  one by one. In `preserve`, measure each precision change per group of layers before building on it: `crit eval run
+  stored format's activations on quantized matrices, the KV pages, the head and (where `weights_policy` allows)
+  re-encoded dense weights at the precision the mode and setting start from (below) are the starting arithmetic,
+  judged together by the Eval, not levers to justify one by one. In `preserve`, measure each precision change per group of layers before building on it: `crit eval run
   --package P --only quality --quality-mode preserve --attribute-drift` with the model plugin's `exact_variants`.
   A difference inside the quality spread (`budget_spread`) is no measurement, in either mode: compare two variants'
   budget used against the 5th-95th percentile spread Eval prints beside it before reading one as better.
-- **Exactness is a setting.** `configuration.exactness` says how exact the engine's rows are, for the `decode` and
-  the `prompt` rows, on [the kernels' scale](kernels/README.md#exactness): `declared`, `exact`, `row-exact` or
-  `repeatable`. A candidate that sets none takes its run's quality mode's: `exact` in `preserve` (a prompt row has
-  the bits of the same token decoded, which `serve --check` judges without a tolerance), `row-exact` in `speed` (a
-  prompt row's bits its own at any prompt length, so plugins take their faster prompt paths; decoding against
-  prefilling is judged by quantized arithmetic's drift). A plugin whose option
-  is `auto` takes its fastest way that keeps the level, the engine's facts say what each plugin keeps, and Core
-  refuses an engine that keeps less than it asks ([exactness](docs/PLUGINS.md#exactness)). A phase's level is a lever
-  like any other: change it with its speed and its drift measured.
-- **Precision follows the quality mode.** A candidate's configuration states the run's `quality_mode`, and a
-  plugin's precision option left on `auto` follows it ([precision](docs/PLUGINS.md#precision)). Load the output head
-  with role `head`: in `speed` quantized-projections then holds it, and every other target matrix stored in 16 bits
-  (`trunk`), in FP8, in `preserve` as stored. Write no head or precision option of your own into the model plugin,
+- **Exactness is the user's setting.** The run's `exactness` is `strict` (the default) or `relaxed`, independent of
+  the quality mode ([exactness setting](docs/RUN_RECORDS.md#exactness-setting)). `configuration.exactness` says how
+  exact the engine's rows are, for the `decode` and the `prompt` rows, on [the kernels' scale](kernels/README.md#exactness):
+  `declared`, `exact`, `row-exact` or `repeatable`; a candidate that sets none takes its run's setting's. `strict`
+  asks `row-exact` decode rows and `exact` prompt rows, the bits of the same token decoded (its operands as well as
+  its order: no FP8 prompt projections over a 16-bit decode, no chunked recurrence), which `serve --check` and Eval
+  judge without a tolerance; crit refuses a candidate that asks less, so a faster order needs the user to amend the
+  run to `relaxed`. `relaxed` asks `repeatable`: plugins take the fastest paths other engines use, decoding against
+  prefilling is judged by the drift budget once smoke shows it is rounding, and Eval passes near-tie forks; a higher
+  level for a phase is a lever like any other, measured with its speed. A plugin whose option is `auto` takes its
+  fastest way that keeps the level, the engine's facts say what each plugin keeps and the setting it keeps, and Core
+  refuses an engine that keeps less than it asks ([exactness](docs/PLUGINS.md#exactness)).
+- **Precision follows the quality mode.** A candidate's configuration states the run's `quality_mode` and
+  `exactness`, and a plugin's precision option left on `auto` follows them ([precision](docs/PLUGINS.md#precision)).
+  Load the output head with role `head`: quantized-projections then holds it in NVFP4 in `speed` with `relaxed`, in FP8
+  in `speed` with `strict`, in `preserve` as stored, and every other target matrix stored in 16 bits (`trunk`) in FP8
+  in `speed` (weight-only NVFP4 trunks measured slower), as stored in `preserve`. Write no head or precision option of your own into the model plugin,
   and count each matrix in the memory plan at the bytes it is held in. Where `weights_policy` is `as_stored`, set
   quantized-projections' `head` and `trunk` to `stored`. In `speed` the KV pages, the MTP layer and the experts'
-  arithmetic follow the mode too (8- and 4-bit where they pay); 4-bit dense weights are a lever to measure. The plan's `prompt_activations` are
+  arithmetic follow the mode too (8- and 4-bit where they pay); the KV pages' format is the one that measures fastest
+  at the run's context. The plan's `prompt_activations` are
   written into the candidate's configuration: an activation option left on `auto` takes them, and Core refuses an
   engine that serves others at load, naming the option that chose them. Where a 4-bit format's `stored` activations
   fail quality, `fp8` (8-bit activations on the 4-bit weights) is the rung before `bf16`; measure it before giving
@@ -326,8 +361,8 @@ How to judge a round:
 - **Output differences are bugs until explained.** A drop in plain-greedy equality against an earlier candidate,
   or a difference between repeated identical requests (Eval's `repeatable` and `request_history` gates), is a bug
   until its root cause is demonstrated: the differing kernel or state located and the difference reproduced. Never
-  blame rounding, FP8 KV or accumulation order without that. In `speed`, Eval judges each difference itself
-  ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-quality-mode-speed)): one
+  blame rounding, FP8 KV or accumulation order without that. In `relaxed`, Eval judges each difference itself
+  ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)): one
   that parts at a near-tie needs no root cause; one Eval calls decisive is a bug as above.
 - **Never fit the engine to Eval's suite.** Never size or choose anything content-dependent (vocabulary or draft-head
   subsets, draft tables, n-gram or prompt caches, acceptance thresholds, routing) by its Eval score or from Eval's

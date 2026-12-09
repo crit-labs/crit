@@ -20,6 +20,7 @@ import math
 import statistics
 
 from . import build as kbuild
+from .gates import BUILD_GATES
 
 
 def _size(shape, key):
@@ -124,7 +125,7 @@ def report(model_folders, kernels=None, most=3, gates_on=True, speed=True, limit
         try:
             if gates_on and (chosen or limits):
                 g = gates(kernel_id, shapes=chosen, structures=list(chosen), limits=limits, log=log)
-                entry["gates"] = {"structures": g["structures"], **({"limits": g["limits"]} if "limits" in g else {})}
+                entry["gates"] = {"structures": g["structures"], **{b: g[b] for b in BUILD_GATES if b in g}}
                 entry["passed"] = g["passed"]
             if speed and chosen:
                 if timer is None:
@@ -163,9 +164,7 @@ def markdown(result):
         fails = [f"{s} {r['shape']}: {g['gate']} ({g.get('reason', '')[:80]})"
                  for s, rows in (e.get("gates") or {}).get("structures", {}).items() for r in rows for g in r["gates"]
                  if g["verdict"] == "fail"]
-        lim = (e.get("gates") or {}).get("limits")
-        if lim and lim.get("verdict") == "fail":
-            fails.append("limits")
+        fails += [b for b in BUILD_GATES if ((e.get("gates") or {}).get(b) or {}).get("verdict") == "fail"]
         gate_text = "error: " + e["error"][:80] if "error" in e else (
             "not run" if "passed" not in e else "pass" if not fails else f"{len(fails)} failing")
         ratios = [x["vs_library"] for rows in (e.get("speed") or {}).values() for x in rows if "vs_library" in x]

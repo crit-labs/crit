@@ -326,6 +326,110 @@ class DeviceExpertsTests(PluginTestCase):
                         eager = experts.forward(3, x.clone(), ids.clone(), w.clone())
                         self.assertTrue(torch.equal(out, eager))
 
+    def test_a_fused_gated_add_gives_the_norms_gated_adds_bits_whole_in_parts_and_captured(self):
+        # forward(epilogue=("gated_add", rows, activation, dtype)): the shared rows joined in the combine's launch
+        # (crit_plugins.fused), the bits of fused-norms' gated_add over the plain forward's rows; off without the
+        # kernel or with option fusion off
+        torch = self.torch
+        self.with_kernel()
+        experts = self.experts("nvfp4", "nvfp4", True, E=32, seed=7)
+        self.assertTrue(experts.fuses(3, "gated_add"))
+        self.assertFalse(experts.fuses(3, "silu_gates"))
+        self.assertFalse(self.experts("nvfp4", "bf16", False).fuses(3, "gated_add"))
+        norms = self.assemble({**USE, "norms": "fused-norms"})["norms"]
+        if "gated_add" not in norms.fusable:
+            self.skipTest("fused-norms' kernel does not list gated_add as fusable here")
+        for tokens, activation in ((1, "sigmoid"), (8, "none"), (300, "sigmoid"), (8, None)):
+            with self.subTest(tokens=tokens, activation=activation):
+                x, ids, w = self.routes(tokens, 4, 32, 8)
+                g = torch.Generator().manual_seed(tokens)
+                shared = torch.randn(tokens, H, generator=g).bfloat16().to(x.device)
+                gate = None if activation is None else torch.randn(tokens, 1, generator=g).bfloat16().to(x.device)
+                calls = []
+
+                def rows():
+                    calls.append(1)
+                    return shared, gate
+                epilogue = ("gated_add", rows, activation or "none", torch.bfloat16)
+                found = experts.forward(3, x, ids, w, epilogue=epilogue)
+                self.assertEqual(len(calls), 1)
+                want = norms.gated_add(experts.forward(3, x, ids, w), shared, gate,
+                                       activation=activation or "none", out_dtype=torch.bfloat16)
+                self.assertTrue(torch.equal(found, want))
+                if tokens == 8:
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        out = experts.forward(3, x, ids, w, epilogue=epilogue)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(out, want))
+
+    def test_routes_handed_over_join_and_norm_with_the_fused_gated_adds_bits(self):
+        # forward(epilogue=("routes", ...)): a decode call hands its routes over uncombined (crit_plugins.fused's
+        # Routes); join() is the gated_add epilogue's rows, and fused-norms' stream_add_norm of the Routes the bits of
+        # stream_add_norm of those rows, the streams included; a prompt call is not asked
+        from crit_plugins.fused import Routes
+        torch = self.torch
+        self.with_kernel()
+        experts = self.experts("nvfp4", "nvfp4", True, E=32, seed=7)
+        self.assertTrue(experts.fuses(3, "routes"))
+        self.assertFalse(experts.fuses(3, "routes", True))
+        norms = self.assemble({**USE, "norms": "fused-norms"})["norms"]
+        if "routes" not in norms.fusable:
+            self.skipTest("fused-norms' kernel does not list routes as fusable here")
+        for tokens, activation in ((1, "sigmoid"), (4, "none"), (64, "sigmoid")):
+            with self.subTest(tokens=tokens, activation=activation):
+                x, ids, w = self.routes(tokens, 4, 32, 8)
+                g = torch.Generator().manual_seed(tokens)
+                shared = torch.randn(tokens, H, generator=g).bfloat16().to(x.device)
+                gate = torch.randn(tokens, 1, generator=g).bfloat16().to(x.device)
+                rows = lambda: (shared, gate)  # noqa: E731
+                want = experts.forward(3, x, ids, w, epilogue=("gated_add", rows, activation, torch.bfloat16))
+                found = experts.forward(3, x, ids, w, epilogue=("routes", rows, activation, torch.bfloat16))
+                self.assertIsInstance(found, Routes)
+                streams = torch.randn(tokens, 4, H, generator=g).bfloat16().to(x.device)
+                sw = torch.rand(tokens, 4, generator=g).to(x.device)
+                weight = torch.randn(4, H, generator=g).to(x.device)
+                kept = streams.clone()
+                expected, _ = norms.stream_add_norm(kept, want, sw, weight, 1e-6, 1.0)
+                normed, _ = norms.stream_add_norm(streams, found, sw, weight, 1e-6, 1.0)
+                self.assertTrue(torch.equal(normed, expected) and torch.equal(streams, kept))
+                self.assertTrue(torch.equal(found.join(), want))
+
+    def test_a_decode_call_routes_its_tokens_in_the_layer_launch_and_others_through_select(self):
+        # forward(route=(logits, bias, rule, top, select)): a decode call the one-launch layer runs routes its tokens
+        # there (select not called) and gives forward's bits over the ids and weights it wrote; a prompt call, and a
+        # call past the layer's routes, take select()'s routes (the kernel test holds the routes to the route
+        # launch's bits).
+        torch = self.torch
+        self.with_kernel()
+        probe = self.assemble(USE)["experts"]
+        if not probe.kernel.fp4_available() or not hasattr(probe.kernel, "routes_in_layer"):
+            self.skipTest("no block-scaled FP4 tensor cores or no routed layer launch here")
+        experts = self.experts("nvfp4", "nvfp4", True, E=64, seed=21, arithmetic="fp4")
+        self.assertTrue(experts.takes_routes)
+        for tokens, prompt, routed in ((1, False, True), (4, False, True), (4, True, False), (9, False, False)):
+            with self.subTest(tokens=tokens, prompt=prompt):
+                x, _, _ = self.routes(tokens, 8, 64, 22)
+                g = torch.Generator().manual_seed(tokens)
+                logits = torch.randn(tokens, 64, generator=g).bfloat16().to(x.device)
+                calls = []
+
+                def select():
+                    calls.append(1)
+                    return torch.topk(logits.float(), 8).indices, torch.full((tokens, 8), 0.125, device=x.device)
+                rule = (True, False, True, 0.0, 0.0, 1.0, 1)
+                out = experts.forward(3, x, None, None, prompt=prompt, route=(logits, None, rule, 8, select))
+                self.assertEqual(len(calls), 0 if routed else 1)
+                if routed:
+                    from crit_kernels.build import load
+                    ids, w = load("topk-routing").route(logits, 8, None, True, False, True,
+                                                         weights_dtype=torch.bfloat16)
+                    self.assertTrue(torch.equal(out, experts.forward(3, x, ids, w)))
+                else:
+                    ids, w = select()
+                    self.assertTrue(torch.equal(out, experts.forward(3, x, ids, w, prompt=prompt)))
+
     def test_an_ungated_relu2_block_matches_the_fp64_reference_on_every_path(self):
         # relu2 blocks hold the up rows alone (crit_plugins.primitives: gated false); the torch fallback took them
         # through the gated split before the table's tier test named it
@@ -442,6 +546,93 @@ class DeviceExpertsTests(PluginTestCase):
                     got = cache.forward_bundles(layer, x, ids, w, store, slots, "nvfp4")
                     self.assertTrue(torch.equal(got, outs[layer]), layer)
                 self.assertEqual(cache.facts()["experts"]["layers"]["2"]["activations"], "bf16")
+
+    def test_a_prompt_call_in_parts_keeps_its_bits_whatever_its_last_part_and_the_decode_before_it(self):
+        # A prompt call longer than a part (the workspace's route rows) runs in parts; its last part may be a few
+        # tokens (a 513-token prompt at 512-token parts: one) whose shape decode rows already made a workspace for
+        torch = self.torch
+        from crit_plugins import kernels
+        if self.device() != "cuda":
+            self.skipTest("the kernel's workspaces")
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        E, top = 16, 8
+        experts = self.experts("nvfp4", "nvfp4", True, E=E, seed=46, layer=1, arithmetic="auto")
+        experts.workspace_bytes = 1 << 20
+        fresh = self.experts("nvfp4", "nvfp4", True, E=E, seed=46, layer=1, arithmetic="auto")
+        fresh.workspace_bytes = 1 << 20
+        arithmetic = experts._arithmetic("nvfp4", True, H, I, True)
+        if arithmetic not in ("fp4", "fp4-row"):
+            self.skipTest(f"no FP4 tensor-core arithmetic on this GPU ({arithmetic})")
+        for tail in (1, 2, 7, 31, 32, 33, 64):
+            step = experts._step(top, H, I, E, True, arithmetic, "nvfp4")
+            T = step + tail
+            x, ids, w = self.routes(T, top, E, 48 + tail)
+            experts.forward(1, x[:tail], ids[:tail], w[:tail])   # decode rows of the tail's shape first
+            torch.cuda.synchronize()
+            found = experts.forward(1, x, ids, w, prompt=True)
+            torch.cuda.synchronize()
+            parts = [fresh.forward(1, x[t0:t0 + step], ids[t0:t0 + step], w[t0:t0 + step], prompt=True)
+                     for t0 in range(0, T, step)]
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(found, torch.cat(parts)), f"tail {tail} of step {step}")
+
+    def test_an_eager_call_of_a_captured_shape_leaves_the_captures_workspace_alone(self):
+        # A capture's workspace lives in the graph memory pool the engine's captures share: an eager call of the same
+        # shape (a score of a captured bucket's tokens) runs elsewhere, with the bits the capture gives, and keeps no
+        # workspace of its own past the call
+        from crit_plugins import kernels
+        torch = self.torch
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        E, T, top = 16, 300, 8
+        experts = self.experts("nvfp4", "nvfp4", True, E=E, seed=46, layer=1, arithmetic="auto")
+        x, ids, w = self.routes(T, top, E, 50, holes=False)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = experts.forward(1, x, ids, w, prompt=True)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = out.clone()
+        keys = set(experts.workspaces)
+        captured = experts.workspaces[next(k for k in keys if k[0] == T)]
+        captured.y.fill_(7.0)
+        found = experts.forward(1, x, ids, w, prompt=True)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(found, expected))
+        self.assertTrue(bool((captured.y == 7.0).all()))
+        self.assertEqual(set(experts.workspaces), keys)
+
+    def test_a_w4a16_layer_and_a_w4a4_layer_of_one_shape_keep_their_own_prompt_workspaces(self):
+        # In quality mode speed a W4A4 layer's prompt rows run the FP4 tensor cores in 64-route tiles, while a W4A16
+        # layer of the same shape (an MTP layer re-encoded without input scales) called with as many rows outside a
+        # prompt (the MTP pass over a captured chunk's positions) runs tensor in the kernel's own items: the second
+        # call must not run in the first one's workspace
+        from crit_plugins import kernels
+        torch = self.torch
+        if self.device() != "cuda":
+            self.skipTest("the kernel's workspaces")
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        if not self.assemble(USE)["experts"].kernel.fp4_available():
+            self.skipTest("no FP4 tensor cores on this GPU")
+        E, T, top = 16, 300, 8
+        experts = self.experts("nvfp4", "auto", True, E=E, seed=46, layer=1, arithmetic="auto")
+        self.experts("nvfp4", "auto", True, E=E, seed=47, layer=2, inputs=False, into=experts)
+        fresh = self.experts("nvfp4", "auto", True, E=E, seed=46, layer=1, arithmetic="auto")
+        x, ids, w = self.routes(T, top, E, 48, holes=False)
+        expected = fresh.forward(1, x, ids, w, prompt=True)
+        experts.forward(2, x, ids, w, prompt=False)
+        found = experts.forward(1, x, ids, w, prompt=True)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(found, expected))
+        self.assertEqual(len({k[-1] for k in experts.workspaces if k[0] == T}), 2)
 
     def test_w4a4_bundles_and_stores_must_carry_what_their_layer_declares(self):
         torch = self.torch

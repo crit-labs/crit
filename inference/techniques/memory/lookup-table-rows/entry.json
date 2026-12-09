@@ -13,7 +13,8 @@
       "Parallel reads of a gather's cold rows, duplicate rows read once, request order kept",
       "An optional least-recently-used cache of hot rows and read, byte and hit counters",
       "A native gather into pinned staging slots that the engine copies to the device, each slot reused only after its copy finished",
-      "Draft-time prefetch (RowPrefetch): a token's rows started the moment the token exists, queued tokens gathered in one batch, a wait per token that blocks only for rows still in flight, wait telemetry"
+      "Draft-time prefetch (RowPrefetch): a token's rows started the moment the token exists, queued tokens gathered in one batch, a wait per token that blocks only for rows still in flight, wait telemetry",
+      "How every table is held (rows: BF16 by default; FP8 or NVFP4 re-encodings for capacity, a file table's cached once) and where it lives (place: the plan's, or device, host or files for every table), priced in the plan at the bytes it is held in"
     ],
     "engine_supplies": [
       "The table's file, offset, row count and row size, and any per-row scales",
@@ -39,6 +40,10 @@
     {
       "path": "inference/techniques/memory/lookup-table-rows/code/table_rows.py",
       "purpose": "TableRegion, random-access advice for files and mappings, and RowTable's parallel exact row gather with a hot-row cache"
+    },
+    {
+      "path": "inference/techniques/memory/lookup-table-rows/code/table_encoding.py",
+      "purpose": "How a table is held (the rows option: BF16 by default, as stored, or re-encoded to FP8 with a scale a row or NVFP4 for capacity), its held bytes, and its rows re-encoded a chunk at a time from a tensor or files"
     },
     {
       "path": "inference/techniques/memory/lookup-table-rows/code/device_rows.py",
@@ -75,7 +80,9 @@
     "advise_mapping_random",
     "RowPrefetch",
     "HostRows",
-    "Reader"
+    "Reader",
+    "held",
+    "held_bytes"
   ],
   "interactions": [
     "ssd-expert-materialization"

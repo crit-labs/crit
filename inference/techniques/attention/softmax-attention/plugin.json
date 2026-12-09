@@ -14,6 +14,7 @@
   ],
   "provides": [
     "rounds:attention",
+    "packed:attention",
     "attention:blocks",
     "attention:tree",
     "attention:lse",
@@ -22,6 +23,7 @@
     "attention:latent",
     "attention:latent-layers",
     "attention:distance-bias",
+    "attention:fused",
     "prompts:attention"
   ],
   "devices": [
@@ -61,6 +63,17 @@
         "decode"
       ],
       "description": "auto (the default): the fastest reader that keeps the level the engine's configuration asks of its prompt rows (exactness, docs/PLUGINS.md#exactness): prefill where it asks repeatable or nothing, and where it asks row-exact and reader split's own prompt reader reads the pages (crit's kernel loaded, no FlashInfer); decode where it asks exact, and where it asks row-exact with reader flash or cuda, FlashInfer or torch; prefill: prompt rows through a prompt reader (FlashInfer's prefill or crit's), fastest, another reduction than decode rows' (a scored token may differ from the served one by more than 0.001 nats); decode: prompt rows (a step's and a captured chunk's) in the decode's reduction, the split-KV reader as window rows of up to 64 columns (each program folding its partitions as the merge does) or its torch fallback over the page tables: a scored token equals the same token served, bit for bit, over every page type (window rows through the split-KV reader too, no FlashInfer); latent attention's prompt rows likewise, as window rows through latent-attention's fused launch"
+    },
+    "prompt_precision": {
+      "type": "choice",
+      "default": "16-bit",
+      "choices": [
+        "16-bit",
+        "int8",
+        "int8-fp8",
+        "fp4-fp8"
+      ],
+      "description": "prompt chunks' arithmetic, quality mode speed only (a preserve engine, or one that states no mode, refuses any but 16-bit; nothing picks one by itself: a run sets it after the drift check): 16-bit (the default): the prompt readers above; int8, int8-fp8, fp4-fp8: paged-kv-attention's low-prefill structure after SageAttention2 (INT8 queries times each 64-position group's smoothed INT8 keys, or MXFP4 with fp4; P V in 16 bits, or FP8 summed per group), the group holding a row's own position in 16 bits, so a row's bits follow its own position only (row-exact); for each pool and call the kernel's feature check serves (INT8 from compute capability 8.0, FP8 P V from 8.9, FP4 from 10.0) without a sliding window or distance bias, the 16-bit prompt reader for the others and wherever crit's kernel does not load (the facts' prompt_precision says which); not with prompt_reader decode"
     },
     "reader": {
       "type": "choice",
@@ -109,6 +122,15 @@
       "min": 16,
       "max": 65536,
       "description": "MiB of FlashInfer's scheduling workspace, allocated when the plugin is made where FlashInfer serves (memory() declares it with its wrappers' own workspaces)"
+    },
+    "fusion": {
+      "type": "choice",
+      "default": "auto",
+      "choices": [
+        "auto",
+        "off"
+      ],
+      "description": "fused calls (attention:fused, crit_plugins.fused's attention epilogues): auto, a decode or round call gives a gated attention's output times sigmoid of its gate (sigmoid_mul) itself where the model plugin asks, in the merge's launch of crit's split-KV or block-list read in a captured round and in a launch of paged-kv-attention's own elsewhere; off, the output is the plain one and the model launches the norms kernel apart. Both give the same bits (the gate's product is the kernel core's act_mul, fused-norms' sigmoid_mul's arithmetic): an ablation and a diagnosis, never a numerics choice"
     }
   },
   "kernels": [

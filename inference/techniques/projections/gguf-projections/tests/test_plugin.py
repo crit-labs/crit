@@ -45,7 +45,8 @@ class HostFormTests(PluginTestCase):
             kernels.use_exactness(asked and {"decode": "row-exact", "prompt": asked})
             plugin = self.assemble()["projections"]
             self.assertEqual(plugin.prompt, prompt, asked)
-            self.assertEqual(plugin.exactness(), {})   # no matrix loaded: it states no level yet
+            # no matrix loaded: it computes no rows yet (None)
+            self.assertEqual(plugin.exactness(), {"decode": None, "prompt": None})
         kernels.use_exactness("exact")   # an option set to one path is that path, whatever is asked
         self.assertEqual(self.assemble(options={"prompt": "dequantize"})["projections"].prompt, "dequantize")
 
@@ -195,7 +196,7 @@ def gguf_file(path, tensors):
 
 
 class DenseRowTests(PluginTestCase):
-    """A GGUF file's dense matrices (F32, F16, BF16) in an engine that asks exact rows, as preserve mode does: on the
+    """A GGUF file's dense matrices (F32, F16, BF16) in an engine that asks exact rows, as strict does: on the
     device the tests run on (the CPU here without CUDA: the one-row-a-call path; on CUDA mma-rows' tiles where it
     builds), every row's bits are the same in any composition of decode calls and prompt chunks, and the plugin keeps
     the level the configuration asks, so Core's loader takes the engine."""
@@ -206,10 +207,9 @@ class DenseRowTests(PluginTestCase):
         self.at = self.device()
         self.addCleanup(kernels.use_exactness, None)
 
-    def ask(self, mode):
-        from crit_plugins.exactness import for_quality_mode
-        kernels.use_exactness(for_quality_mode(mode))
-        return for_quality_mode(mode)
+    def ask(self, name):
+        """Ask the exactness setting `name` (strict, relaxed) of the engine's rows; returns the levels asked."""
+        return kernels.use_exactness(name)
 
     def file_matrices(self, plugin):
         """The dense matrices of a seeded GGUF file (F32 [48][2560], F16 [16][512], BF16 [64][256]) and one Q8_0
@@ -290,7 +290,7 @@ class DenseRowTests(PluginTestCase):
 
     def test_dense_rows_keep_their_bits_in_every_composition_where_exact_rows_are_asked(self):
         torch = self.torch
-        self.ask("preserve")
+        self.ask("strict")
         plugin = self.assemble()["projections"]
         self.assertEqual(plugin.prompt, "exact")
         for name, matrix in self.file_matrices(plugin).items():
@@ -313,9 +313,9 @@ class DenseRowTests(PluginTestCase):
             want = torch.mm(x.float(), matrix.dense.float().t())
             self.assertLess(float((fp32 - want).abs().max()), 1e-3 * float(want.abs().max()) + 1e-4, name)
 
-    def test_an_engine_asking_preserve_modes_exactness_takes_a_gguf_with_dense_matrices(self):
+    def test_a_strict_engine_takes_a_gguf_with_dense_matrices(self):
         from crit_plugins.assemble import exactness_shortfalls
-        asked = self.ask("preserve")
+        asked = self.ask("strict")
         plugin = self.assemble()["projections"]
         self.file_matrices(plugin)
         kept = plugin.exactness()
@@ -324,7 +324,7 @@ class DenseRowTests(PluginTestCase):
         facts = plugin.facts()
         self.assertEqual(facts["row_invariance"], {"rows": 8, "prompt_rows": True, "prompt_exact": True})
         self.assertTrue(set(facts["dense_paths"]) <= {"tile", "rows"}, facts)
-        # dequantize keeps the dense prompt rows cuBLAS's (repeatable): what preserve mode refused
+        # dequantize keeps the dense prompt rows cuBLAS's (repeatable): what strict refuses
         dequantized = self.assemble(options={"prompt": "dequantize"})["projections"]
         self.file_matrices(dequantized)
         self.assertEqual(dequantized.exactness()["prompt"], "repeatable")
@@ -376,7 +376,7 @@ class DenseRowTests(PluginTestCase):
                 calls.append(("mm_prompt", weights, splits, x.shape[0]))
                 return cls._rows(x, w, out)
 
-        self.ask("preserve")
+        self.ask("strict")
         plugin = self.assemble()["projections"]
         plugin.tile = Tile
         tiled = plugin.load({"weight": torch.randn(24, 64)}, "bf16")

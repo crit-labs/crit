@@ -4,6 +4,7 @@ A model technique: the model plugin (models/core/model-template) mounts this cod
 and composes the block ngram-rows a layout names (README.md)."""
 import math
 from ..template.blocks import _tensor, row_sum
+from .reference import ngram_hash as hashed_rows
 
 
 NGRAM = {"size": "ngram_size", "heads": "heads_per_ngram", "base": "ngram_vocab_size_base", "dim": "ple_embed_dim",
@@ -59,15 +60,21 @@ class NgramRows:
                                                the n-gram size (the recurrence slot's, its window a pool the block
                                                declares)
 
-    The table (hundreds of millions of rows where the n-gram vocabulary is large) is planned as a lookup table: on
-    the device where the placement plugin puts it there, else read where the checkpoint stores it (its shards'
-    files) through an embeddings plugin that provides embeddings:host; stored NVFP4 rows (their global scale
-    weight_scale_2) and FP8 rows (E4M3 codes with one multiplier for the table, weight_scale) are decoded on lookup. The
+    The table (hundreds of millions of rows where the n-gram vocabulary is large) is planned as a lookup table and
+    opened through the model's lookup_table: on the device, in host memory or read where the checkpoint stores it (its
+    shards' files, through an embeddings plugin that provides embeddings:host), where the plan or the embeddings plugin's
+    place option puts it, and held as that plugin's rows option says (BF16 by default; FP8 or NVFP4 for room); stored
+    NVFP4 rows (their global scale weight_scale_2) and FP8 rows (E4M3 codes with one multiplier for the table,
+    weight_scale) stay as stored and are decoded on lookup. The
     multipliers, sizes and offsets are the checkpoint's where it stores them, else derived as its reference derives
     them. Config keys (the spec's `config` renames them): ngram_size, heads_per_ngram, ngram_vocab_size_base,
     ple_embed_dim (the hidden width by default), ple_conv_kernel_size, seed, ple_layer_ids (the layers, for the
     table's turn among a model's tables), and eos_token_id. Spec: embedding (ple_embedding.) and table
-    (ngram_embedding.), the tensors' prefixes under the block's."""
+    (ngram_embedding.), the tensors' prefixes under the block's.
+
+    On CUDA the hash, the gate and the sum run crit's kernel row-ops (the model's kernel("row-ops"): ngram_hash,
+    root_gate where the norms plugin's sigmoid_mul is the kernel core's, scaled_add), one launch each with the torch
+    forms' bits; without it the torch forms here, which are its references' arithmetic."""
 
     @classmethod
     def _config(cls, model, spec):
@@ -118,6 +125,7 @@ class NgramRows:
         m = self.m = model
         torch = m.torch
         self.layer, self.pool = layer, "ngram"
+        self.ops = m.kernel("row-ops") if callable(getattr(m, "kernel", None)) else None
         found = self._config(m, spec)
         self.size, self.per, self.dim = found["size"], found["heads"], found["dim"]
         self.token_window = self.size   # the ids a token's rows are hashed from: its own and the size - 1 before it
@@ -154,73 +162,43 @@ class NgramRows:
         self.conv = _tensor(m, prefix + "conv1d.weight")[:, 0].float().contiguous()
 
     def _table(self, prefix, spec, rows):
-        """The table through the embeddings slot: on the device where its plan put it, else read in place from the
-        checkpoint's files (embeddings:host)."""
+        """The table through the embeddings slot (the model's lookup_table): on the device, in host memory or read in
+        place from the checkpoint's files, where the plan put it; held as the embeddings plugin's rows option says."""
         m, ck, torch = self.m, self.m.ck, self.m.torch
         at, names = self._names(m, prefix, spec)
         width = self.dim // ((self.size - 1) * self.per)
         if sum(ck.shape(n)[0] for n in names) < rows:
             raise ValueError(f"model-template: {at} stores {sum(ck.shape(n)[0] for n in names)} rows, its heads hash "
                              f"into {rows}")
+        plan = "tables." + at.rstrip(".")
         if getattr(ck.headers[names[0]], "stored", False):   # a GGUF's quantized rows, decoded on lookup
-            return self._gguf_table(names, width)
+            return m.gguf_table(names, width, plan)
         stored = ck.headers[names[0]].dtype
-        nvfp4, fp8 = stored == "U8", stored == "F8_E4M3"
-        scales = [n + "_scale" for n in names] if nvfp4 else []
-        scale = 1.0
-        if nvfp4 or fp8:   # NVFP4's global scale, or FP8's one multiplier for the whole table (ModelOpt's weight_scale)
-            name = at + ("weight_scale_2" if nvfp4 else "weight_scale")
-            if name not in ck or ck.headers[name].nbytes > 8:
-                raise ValueError(f"model-template: {at} stores {'NVFP4' if nvfp4 else 'FP8'} rows, read with one "
-                                 f"scale for the table ({name}), which the checkpoint does not store as one value")
-            scale = float(ck.get(name, "cpu").float().reshape(-1)[0])
         if stored not in ("U8", "F8_E4M3", "BF16", "F16", "F32"):
             raise ValueError(f"model-template: {at} stores {stored} rows; a table is BF16, F16, F32, NVFP4 or FP8")
-        if m.placed.get("tables." + at.rstrip("."), "device") == "device":
-            found = torch.cat([ck.get(n, m.device) for n in names])
-            if nvfp4:
-                return m.embeddings.store(found, format="nvfp4", scale=scale, dtype=torch.bfloat16,
-                                          scales=torch.cat([ck.get(n, m.device) for n in scales]))
-            if fp8:
-                return m.embeddings.store(found, format="fp8", scale=scale, dtype=torch.bfloat16)
-            return m.embeddings.store(found.to(torch.bfloat16))
-        if "embeddings:host" not in m.parts.facts("embeddings"):
-            raise ValueError(f"model-template: the table {at} lies off the device, and the embeddings plugin does "
-                             "not provide embeddings:host (lookup-table-rows reads a table where the checkpoint "
-                             "stores it)")
-
-        def files(tensors):
-            return {"paths": [str(ck.headers[n].shard) for n in tensors],
-                    "offsets": [int(ck.headers[n].data_begin) for n in tensors],
-                    "rows": [int(ck.shape(n)[0]) for n in tensors]}
-        if nvfp4:
-            return m.embeddings.open(files(names), width, torch.bfloat16, m.device, format="nvfp4",
-                                     scales=files(scales), scale=scale)
-        if fp8:
-            return m.embeddings.open(files(names), width, torch.bfloat16, m.device, format="fp8", scale=scale)
-        kind = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}[ck.headers[names[0]].dtype]
-        return m.embeddings.open(files(names), width, kind, m.device)
-
-    def _gguf_table(self, names, width):
-        """The table as a GGUF stores it (rows of one block format), decoded a lookup (the model's gguf_table)."""
-        at = names[0].rsplit("weight", 1)[0]
-        return self.m.gguf_table(names, width, "tables." + at.rstrip("."))
+        if stored in ("BF16", "F16", "F32"):
+            return m.lookup_table(plan, names, width, getattr(torch, {"BF16": "bfloat16", "F16": "float16",
+                                                                      "F32": "float32"}[stored]))
+        nvfp4 = stored == "U8"
+        scales = [n + "_scale" for n in names] if nvfp4 else []
+        missing = [n for n in scales if n not in ck]
+        if missing:
+            raise KeyError(f"model-template: {at} stores NVFP4 rows without their scales ({missing[0]})")
+        # NVFP4's global scale, or FP8's one multiplier for the whole table (ModelOpt's weight_scale)
+        name = at + ("weight_scale_2" if nvfp4 else "weight_scale")
+        if name not in ck or ck.headers[name].nbytes > 8:
+            raise ValueError(f"model-template: {at} stores {'NVFP4' if nvfp4 else 'FP8'} rows, read with one "
+                             f"scale for the table ({name}), which the checkpoint does not store as one value")
+        scale = float(ck.get(name, "cpu").float().reshape(-1)[0])
+        return m.lookup_table(plan, names, width, torch.bfloat16, format="nvfp4" if nvfp4 else "fp8",
+                              scales=scales, scale=scale)
 
     def rows(self, windows):
         """The table rows of each token ([tokens][heads] int64) from its window of ids ([tokens][size], the token's
-        own last, -1 before the sequence)."""
-        torch = self.m.torch
-        ids = torch.where(windows < 0, self.eos, windows)
-        mixed = ids[:, -1] * self.multipliers[0]
-        ended = torch.zeros_like(mixed, dtype=torch.bool)
-        found = []
-        for back in range(1, self.size):
-            earlier = ids[:, -1 - back]
-            ended = ended | (earlier == self.eos)   # an end token from here back: the n-gram stops at it
-            mixed = mixed ^ (torch.where(ended, self.eos, earlier) * self.multipliers[back])
-            heads = slice((back - 1) * self.per, back * self.per)
-            found.append(torch.remainder(mixed[:, None], self.sizes[None, heads]) + self.offsets[None, heads])
-        return torch.cat(found, dim=1)
+        own last, -1 before the sequence): row-ops' ngram_hash in one launch, else the torch form (reference.py), the
+        same rows."""
+        hashed = self.ops.ngram_hash if self.ops is not None and windows.is_cuda else hashed_rows
+        return hashed(windows, self.eos, self.multipliers, self.sizes, self.offsets)
 
     def forward(self, streams, ctx):
         m, norms = self.m, self.m.norms
@@ -234,14 +212,22 @@ class NgramRows:
         key = norms.rms_norm(kv[:, :count * hidden].reshape(tokens, count, hidden), self.norm_key, m.eps,
                              offset=m.norm_offset)
         query = norms.rms_norm(streams, self.norm_query, m.eps, offset=m.norm_offset)
-        gate = row_sum(key.float() * query.float()) * hidden ** -0.5
-        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-        value = norms.sigmoid_mul(kv[:, None, count * hidden:].expand(tokens, count, hidden).contiguous(),
-                                  gate[:, :, None].expand(tokens, count, hidden).contiguous(),
-                                  out_dtype=streams.dtype)
+        quick = self.ops is not None and streams.is_cuda
+        if quick and "sigmoid_mul" in getattr(norms, "fusable", ()):
+            # the gate and its product in one launch: sigmoid_mul's bits where the norms' call is the kernel core's
+            value = self.ops.root_gate(key, query, kv[:, count * hidden:], hidden ** -0.5, out_dtype=streams.dtype)
+        else:
+            gate = row_sum(key.float() * query.float()) * hidden ** -0.5
+            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+            value = norms.sigmoid_mul(kv[:, None, count * hidden:].expand(tokens, count, hidden).contiguous(),
+                                      gate[:, :, None].expand(tokens, count, hidden).contiguous(),
+                                      out_dtype=streams.dtype)
         normed = norms.rms_norm(value, self.norm_conv, m.eps, offset=m.norm_offset)
         conv = m.recurrence.convolve(self.layer, normed.reshape(tokens, count * hidden), self.conv, None,
                                      m.pools[self.pool], ctx.batch)
+        if quick:   # the same FP32 sums, in order, and one rounding: two launches for torch's six
+            joined = self.ops.scaled_add(streams, value, 1.0, m.torch.float32)
+            return self.ops.scaled_add(joined, conv.view(tokens, count, hidden), 1.0, streams.dtype)
         return (streams.float() + value.float() + conv.view(tokens, count, hidden).float()).to(streams.dtype)
 
 

@@ -12,6 +12,7 @@
   ],
   "provides": [
     "rounds:router",
+    "packed:router",
     "prompts:router"
   ],
   "options": {

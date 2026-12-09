@@ -52,7 +52,8 @@ with it. A YaRN product of 2^64 or more, or one that is not finite, raises
 else `full_attention_interval` (as Hugging Face derives for Qwen3-Next and
 Qwen3.5), else all full. `routed_layers(config)` lists the layers whose MLP routes experts and
 `layer_applications(config)` the checkpoint layer each of a token's layer
-applications runs (a looped span once a pass). Core's `effective_head_dim`,
+applications runs (a looped span once a pass; a config may loop its whole
+stack, as Ouro's `total_ut_steps` does). Core's `effective_head_dim`,
 `effective_kv_heads` and `require_int(key)` raise instead of rounding or
 defaulting.
 

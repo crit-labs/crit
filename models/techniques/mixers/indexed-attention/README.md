@@ -17,7 +17,12 @@ at the token's position, and keeps its highest-scoring blocks (crit's canonical 
 Keys: the layers keep one pool of keys only, a row a position (`pools`): a position's raw key, and at a block's
 last position, once the block is complete, the block's key in its place (the raw key of a block's last position
 is read by nothing else). So the pool follows a sequence exactly as its KV does, through steps, rounds, forks and
-truncations, and a block's key is rewritten whenever its last position is computed again.
+truncations, and a block's key is rewritten whenever its last position is computed again. The mean is the norms'
+`stream_sum` of the block's raw keys (the earlier ones read back from the pool); on crit's kernel sparse-indexer,
+where the pool holds the keys as written and the norms plugin's `stream_sum` is the kernel core's, `pooled_keys`
+gives its bits in one launch, the earlier keys read in place (no gather and no concatenation before the sum). A
+token's block list (its picks, then its own block where that one is not complete) comes from the kernel's select
+itself where its package names the call in `OWN_BLOCK` (own=), else from its own_block after it.
 
 Selection runs on crit's kernel sparse-indexer where it loads and takes the indexer's shape (the keys read in
 place through their slots), else in torch a token at a time, so a token's blocks never depend on the tokens

@@ -57,13 +57,29 @@ Prompt chunks (prefill): one sequence's chunk of queries at positions position..
 own, causal, through its page table; int8_qk quantizes the queries to INT8 per token and head for integer tensor
 cores over INT8 pages (an approximation of the queries, twice the BF16 rate).
 
+Low-precision prompt chunks (prefill_low, structure "low-prefill", quality mode speed only): the chunk's tokens times a
+KV head's query heads in tiles, the positions in groups of `group` from position 0, each group a row sees wholly
+(every position at or below its own) with INT8 queries times the group's smoothed INT8 keys (qk "int8"; "fp4": MXFP4
+through dot_scaled, where low_prompt() finds block-scaled FP4 tensor cores) and FP8 probabilities times FP8 values
+(pv "fp8", where the GPU multiplies FP8; "16": 16-bit), the group holding its own position in the queries' 16-bit
+type. SageAttention2's 8-bit method (arXiv 2411.10958); the arithmetic, host form and torch fallback are
+attention-state's code/low_precision.py (prompt_attention). A row's bits follow its own position only (row-exact):
+not the chunk's start or length, not the prompt's length.
+
 Derived keys (derive=, a Derive): a layer that caches one row per position and KV head and uses it as both value and
 key keeps value pages only (write(None, values, ...)); attend (split and fused) and prefill read each row as its value
 and derive its key on read, k = rope(rms_norm(r) * weight, position): r the row at its page kind's precision (codes
 times their scale or multiplier), rms_norm(r) = r / sqrt(mean(r * r) + eps) and the weight in FP32, rope the "half"
 rotation over the first rotary_dim values at the angle fp32(position) * freqs[i] (fused-norms' rms_norm_rope), the FP32
 key multiplied on the tensor cores as two parts in q's dtype (its rounding, then the rounding of the rest); fresh rows are derived the same way. The flash structures refuse it.
+
+Output gates (attend's gate=, sigmoid_gate): a gated attention's output times sigmoid of each head's gate, out = out *
+sigmoid(gate) in FP32 on the output as rounded to its dtype, by the kernel core's act_mul (crit_kcore.epilogue: 1 / (1
++ exp(-g)), then the product), so fused-norms' sigmoid_mul's bits: in the merge's launch where the split or block-list
+launch merges its partials, in a launch of its own (_gate_kernel) on the fused launch and the flash structures.
+EPILOGUES names what attend's launches take (crit_plugins.fused's attention hooks).
 """
+EPILOGUES = ("sigmoid_mul",)
 import contextlib
 import ctypes
 import functools
@@ -74,14 +90,33 @@ from typing import NamedTuple
 import torch
 import triton
 
-from crit_kcore import attention_softmax
+from crit_kcore import attention_softmax, fit
+from crit_kcore.load import HAS_GDC, programmatic_enabled
 
-from . import _crit_cuda, _crit_tuning, _flash, _kernels
+from . import _crit_cuda, _crit_tuning, _flash, _kernels, _low
 
-__all__ = ["KINDS", "PIECE", "MAX_COLUMNS", "Derive", "attend", "derive", "cuda_block", "cuda_chunk", "cuda_parts", "cuda_ramp",
-           "cuda_splits", "flash_block", "flash_chunk", "flash_parts", "flash_tile",
-           "owner", "partitions", "piece_size", "prefill", "prefill_rows", "release", "tile_for", "workspace_floats",
-           "write"]
+
+# The decode round's kernels (round_slots, write, sparse, merge) launch as programmatic dependents where the device
+# has it: each waits for the kernel before it, then lets the next start (tests and A/Bs set False).
+PDL = True
+_PDL_DEVICES = {}
+
+
+def _dependent(device):
+    """The launch options of a programmatic dependent where PDL, the kernel core's switch (CRIT_PDL) and the device
+    (compute capability 9.0 or newer, a Triton with griddepcontrol) allow it."""
+    pdl = 0
+    if PDL and HAS_GDC and programmatic_enabled():
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        if index not in _PDL_DEVICES:
+            _PDL_DEVICES[index] = torch.cuda.get_device_capability(index)[0] >= 9
+        pdl = int(_PDL_DEVICES[index])
+    return dict(PDL=pdl, launch_pdl=bool(pdl))
+
+__all__ = ["KINDS", "PIECE", "MAX_COLUMNS", "EPILOGUES", "Derive", "attend", "derive", "cuda_block", "cuda_chunk",
+           "cuda_parts", "cuda_ramp", "cuda_splits", "flash_block", "flash_chunk", "flash_parts", "flash_tile",
+           "low_prompt", "owner", "partitions", "piece_size", "prefill", "prefill_low", "prefill_rows", "release",
+           "sigmoid_gate", "tile_for", "workspace_floats", "write"]
 
 KINDS = {"bf16": 0, "fp16": 0, "fp8": 1, "fp8:row": 2, "int8": 3, "nvfp4": 4, "nvfp4:decoded": 5}
 # "nvfp4:decoded" (5): nvfp4 rows decoded to the queries' 16-bit type (e2m1 x e4m3, exact) beside their FP32 scales per
@@ -328,6 +363,38 @@ def piece_size(head_dim, value_dim, kind="bf16", kv_heads=None):
     return max(16, min(128, values // max(head_dim, value_dim)))
 
 
+ROUND_SLOTS_BLOCK = 256
+
+
+def round_slots(capacity, tables, slots, positions, page, dump, rows=None):
+    """The KV slots of `positions` ([n], any integer dtype, contiguous) of the sequences bound to round slots, in one
+    launch: [n] int64, page * tables[s][position // page] + position % page where 0 <= position < capacity[s], else
+    dump * page (the dump page's first slot, which no sequence reads). s is slots[i] ([n]), or with rows ([n]) the
+    round slot of each position's row, slots[rows[i]]. slots (rows, where given) may instead hold one entry a group of
+    consecutive positions (m entries, n a multiple of m: a row's positions together), position i taking entry
+    i // (n / m), so no caller repeats them. capacity [round slots] and tables [round slots][table pages] (any integer
+    dtypes; the tables' rows of any stride). The bits of attention-state's torch form."""
+    n = positions.numel()
+    out = torch.empty(n, dtype=torch.int64, device=positions.device)
+    if n == 0:
+        return out
+    positions, slots = positions.reshape(-1).contiguous(), slots.reshape(-1).contiguous()
+    if rows is not None:
+        rows = rows.reshape(-1).contiguous()
+    entries = (slots if rows is None else rows).numel()
+    if entries == 0 or n % entries:
+        raise ValueError(f"{n} positions take {'rows' if rows is not None else 'slots'} of a whole number of "
+                         f"positions each, not {entries} entries")
+    if tables.stride(-1) != 1:
+        tables = tables.contiguous()
+    grid = (triton.cdiv(n, ROUND_SLOTS_BLOCK),)
+    _kernels._round_slots_kernel[grid](capacity, tables, slots, slots if rows is None else rows, positions, out, n,
+                                       n // entries, tables.shape[1], tables.stride(0), int(page), int(dump) * int(page),
+                                       HAS_ROWS=rows is not None, BLOCK=ROUND_SLOTS_BLOCK, num_warps=4,
+                                       **_dependent(positions.device))
+    return out
+
+
 def write(keys, values, slots, key_pages, value_pages, kind, key_scales=None, value_scales=None,
           multipliers=(1.0, 1.0)):
     """A step's keys [tokens][kv_heads][dim] and values [tokens][kv_heads][value_dim] (any float dtype) into their
@@ -365,7 +432,7 @@ def write(keys, values, slots, key_pages, value_pages, kind, key_scales=None, va
             float(multipliers[0]), float(multipliers[1]))
     _launch(_kernels._write_kernel, "write", {"D": d, "DV": dv, "HKV": hkv, "KIND": k_kind}, T, lambda tuned: (
         (T, heads), args, dict(HKV=hkv, D=d, DV=dv, BD=bd, KIND=k_kind,
-                               num_warps=tuned["WARPS"] or (1 if bd <= 128 else 2))))
+                               num_warps=tuned["WARPS"] or (1 if bd <= 128 else 2), **_dependent(keys.device))))
 
 
 NARROW_ROWS = 32                 # rows of the tiles every GPU multiplies with mma.sync
@@ -441,7 +508,7 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
            offsets=None, tokens=None, key_scales=None, value_scales=None, multipliers=(1.0, 1.0), scale=None,
            partitions=None, parents=None, blocks=None, block_size=None, out=None, lse=None, workspace=None, piece=None,
            fused=False, fresh=None, vsplit=None, tile=None, num_warps=None, num_stages=None, maxnreg=None,
-           flash=False, chunk=None, ramp=None, sinks=None, sliding=0, derive=None, bias=None):
+           flash=False, chunk=None, ramp=None, sinks=None, sliding=0, derive=None, bias=None, gate=None):
     """Decode and verify windows over paged KV (see the module's description).
 
     q [tokens][heads][dim] BF16 or FP16 (FP16 for "fp16" pages); key_pages/value_pages one layer's pages, key_scales/
@@ -490,7 +557,22 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
 
     bias: FP32 [tokens][heads][extent], each token's score added (after the scale) for the positions 0 .. extent - 1
     behind its own (d = its position - the key's; nothing further back): a relative-position bias the token computes
-    for itself; on the split and fused launches without block lists (not the flash structures)."""
+    for itself; on the split and fused launches without block lists (not the flash structures).
+
+    gate: [tokens][heads][value_dim] (the token rows of q, unit stride in a head's row, 16-bit or FP32), each head's
+    output gate: out = out * sigmoid(gate) on the output as rounded to its dtype (the module's Output gates), in the
+    merge's launch on the split launch and block lists, in a launch of its own (sigmoid_gate) on the others."""
+    if gate is not None:
+        _check_gate(gate, q.shape[0], q.shape[1], _width(value_pages.shape[-1], KINDS.get(kind, 0)), q.device)
+        if fused or (flash and blocks is None):
+            out = attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, columns, page, counts=counts,
+                         offsets=offsets, tokens=tokens, key_scales=key_scales, value_scales=value_scales,
+                         multipliers=multipliers, scale=scale, partitions=partitions, parents=parents, blocks=blocks,
+                         block_size=block_size, out=out, lse=lse, workspace=workspace, piece=piece, fused=fused,
+                         fresh=fresh, vsplit=vsplit, tile=tile, num_warps=num_warps, num_stages=num_stages,
+                         maxnreg=maxnreg, flash=flash, chunk=chunk, ramp=ramp, sinks=sinks, sliding=sliding,
+                         derive=derive, bias=bias)
+            return sigmoid_gate(out, gate)
     if derive is not None:
         _refuse_flash_derive(derive, flash)
         if blocks is not None:
@@ -620,17 +702,44 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
                                       blocks, blocks.stride(0), k, int(block_size), po, pm, pl, q.stride(0),
                                       q.stride(1), tables.stride(0), tables.shape[1], parts, scale,
                                       float(multipliers[0]), float(multipliers[1]), columns, COLS=columns,
-                                      BLOCK_M=bm, num_warps=warps, num_stages=stages, **common)
+                                      BLOCK_M=bm, num_warps=warps, num_stages=stages, **common, **_dependent(q.device))
         fixed = triton.cdiv(k * int(block_size), piece)
     block_p = triton.next_power_of_2(parts)
     merge = _knobs("merge", key, columns)
     _kernels._merge_kernel[(columns, hq, R)](po, pm, pl, out, lse if lse is not None else pm, starts, count_ptr,
                                              firsts, off_ptr, sinks if sinks is not None else pm, parts, fixed,
-                                             out.stride(0), out.stride(1), columns, COLS=columns, HQ=hq, DV=dv,
+                                             out.stride(0), out.stride(1), columns,
+                                             gate if gate is not None else out,
+                                             gate.stride(0) if gate is not None else 0,
+                                             gate.stride(1) if gate is not None else 0,
+                                             COLS=columns, HQ=hq, DV=dv,
                                              PIECE=piece, COUNTS=counts is not None, OFFSETS=offsets is not None,
                                              LSE=lse is not None, BLOCK_P=block_p,
                                              CHUNK_P=min(merge["CHUNK"], block_p), num_warps=merge["WARPS"],
-                                             SINKS=sinks is not None)
+                                             SINKS=sinks is not None, GATE=gate is not None, **_dependent(q.device))
+    return out
+
+
+def _check_gate(gate, tokens, heads, value_dim, device):
+    if not isinstance(gate, torch.Tensor) or tuple(gate.shape) != (tokens, heads, value_dim) or gate.stride(-1) != 1 \
+            or gate.device != device or gate.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"a gate is [{tokens}][{heads}][{value_dim}] (16-bit or FP32) on the queries' device, unit "
+                         "stride in a head's row")
+
+
+def sigmoid_gate(out, gate):
+    """out [tokens][heads][value_dim] (BF16, FP16 or FP32, unit stride in a head's row) times sigmoid(gate) in place
+    and returned: the module's Output gates in a launch of its own (_gate_kernel), fused-norms' sigmoid_mul's bits
+    with out's dtype as its out_dtype."""
+    if out.dim() != 3 or out.stride(-1) != 1 or out.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError("out is [tokens][heads][value_dim], 16-bit or FP32, unit stride in a head's row")
+    _check_gate(gate, out.shape[0], out.shape[1], out.shape[2], out.device)
+    if out.shape[2] & (out.shape[2] - 1):
+        raise ValueError("a gated output's rows are a power of two wide")
+    if out.shape[0] and out.shape[1]:
+        _kernels._gate_kernel[(out.shape[0], out.shape[1])](out, gate, out.stride(0), out.stride(1), gate.stride(0),
+                                                           gate.stride(1), HQ=out.shape[1], DV=out.shape[2],
+                                                           **_dependent(out.device))
     return out
 
 
@@ -1683,3 +1792,110 @@ def prefill_rows(q, key_pages, value_pages, kind, tables, starts, counts, positi
                      num_stages=tuned["STAGES"] or (3 if int8_qk else 2)))
     _launch(_kernels._prefill_kernel, "prefill", key, T, call)
     return out
+
+
+# -- low-precision prompt chunks (structure "low-prefill") ------------------------------------------------------------
+LOW_QK = {"int8": 8, "fp4": 4}
+LOW_PV = {"fp8": 8, "16": 16}
+LOW_GROUPS = (32, 64, 128)   # positions a group: the FP8 products' k-step needs 32 at least
+
+
+def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
+    """None where prefill_low serves prompt chunks of these heads, query dtype, page kind and arithmetic on `device`,
+    else why not, a sentence. The feature checks: a CUDA GPU of compute capability 8.0 or newer (INT8 tensor cores);
+    pv "fp8" where the GPU multiplies FP8 (8.9 on); qk "fp4" where it multiplies block-scaled FP4 (10.0 on: elsewhere
+    Triton's dot_scaled emulates it in BF16, slower than the 8-bit form beside it). Heads of one width, a power of two
+    from 32 to 256, 16-bit queries."""
+    if qk not in LOW_QK or pv not in LOW_PV:
+        return f"qk is {' or '.join(LOW_QK)} and pv {' or '.join(LOW_PV)}, not {qk!r} and {pv!r}"
+    if group not in LOW_GROUPS:
+        return f"group is one of {LOW_GROUPS}, not {group}"
+    if kind not in KINDS:
+        return f"page kinds are {', '.join(KINDS)}, not {kind!r}"
+    if value_dim != head_dim or head_dim not in (32, 64, 128, 256):
+        return "low-precision prompt chunks read keys and values of one width, a power of two from 32 to 256"
+    if dtype not in (torch.bfloat16, torch.float16):
+        return "low-precision prompt chunks take 16-bit queries"
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return "low-precision prompt chunks run on CUDA GPUs (elsewhere: attention-state's torch form)"
+    capability = _capability(device)[0]
+    if capability < (8, 0):
+        return "INT8 tensor cores need compute capability 8.0 or newer"
+    if pv == "fp8" and not _hardware_fp8(device):
+        return "FP8 P V needs FP8 tensor cores (compute capability 8.9 or newer): pv 16"
+    if qk == "fp4" and capability[0] < 10:
+        return "FP4 queries and keys need block-scaled FP4 tensor cores (compute capability 10.0 or newer): qk int8"
+    return None
+
+
+def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="int8", pv="fp8", group=64,
+                key_scales=None, value_scales=None, multipliers=(1.0, 1.0), scale=None, out=None, lse=None,
+                fresh=None, sinks=None):
+    """A prompt chunk of one sequence as prefill() takes it (q [T][heads][dim] at positions position.., an int or a
+    one-element int64 device tensor; table [pages] int32; fresh (keys, values) or (keys, values, first); sinks; out
+    and lse), in low precision (the module's "Low-precision prompt chunks"): qk "int8" or "fp4", pv "fp8" or "16",
+    `group` positions a group (32, 64 or 128: the arithmetic's own, not a knob). No sliding window, distance bias or
+    derived keys (prefill serves those). ValueError where low_prompt() refuses the call."""
+    k_kind = _check_kind(kind, key_scales)
+    _check_sinks(sinks, q)
+    T, hq, d = q.shape
+    hkv = key_pages.shape[-2]
+    dv = _width(value_pages.shape[-1], k_kind)
+    why = low_prompt(d, dv, q.dtype, kind, qk, pv, q.device, group)
+    if why:
+        raise ValueError(f"prefill_low: {why}")
+    if hq % hkv:
+        raise ValueError("query heads are a multiple of the KV heads")
+    device = q.device
+    out = torch.empty_like(q) if out is None else out
+    kp, vp = _codes(key_pages, kind, device), _codes(value_pages, kind, device)
+    ks = key_scales if key_scales is not None else _dummy(device)
+    vs = value_scales if value_scales is not None else ks
+    on_device = torch.is_tensor(position)
+    first = 0
+    if fresh is not None:
+        fk, fv = fresh[:2]
+        first = fresh[2] if len(fresh) > 2 else position
+        if fk.shape != (T, hkv, d) or fv.shape != (T, hkv, d) or fk.stride(-1) != 1 or fv.stride(-1) != 1 or                 fk.stride(1) != d or fv.stride(1) != d:
+            raise ValueError(f"fresh keys and values are [{T}][{hkv}][{d}], each head row contiguous")
+    else:
+        fk = fv = q
+    first_t = torch.is_tensor(first)
+    args = (q, kp, vp, ks, vs, table, out, lse if lse is not None else ks, position if on_device else table, fk, fv,
+            first if first_t else table, sinks if sinks is not None else ks, T,
+            0 if on_device else int(position), 0 if first_t else int(first),
+            float(scale if scale is not None else d ** -0.5), float(multipliers[0]), float(multipliers[1]),
+            q.stride(0), q.stride(1), out.stride(0), out.stride(1), fk.stride(0), fv.stride(0))
+    fixed = dict(HQ=hq, HKV=hkv, G=hq // hkv, D=d, GROUP=int(group), PAGE=page, KIND=k_kind,
+                 HW_FP8=_hardware_fp8(device), QK=LOW_QK[qk], PV8=pv == "fp8", LSE=lse is not None, POS_T=on_device,
+                 FRESH=fresh is not None, FIRST_T=first_t, SINKS=sinks is not None)
+    key = {"D": d, "HQ": hq, "HKV": hkv, "PAGE": int(page), "KIND": k_kind, "QK": LOW_QK[qk], "PV": LOW_PV[pv],
+           "GROUP": int(group)}
+    rows = T * (hq // hkv)
+
+    def call(tuned):
+        return ((triton.cdiv(rows, tuned["BLOCK_M"]), hkv), args,
+                dict(fixed, BLOCK_M=tuned["BLOCK_M"], num_warps=tuned["WARPS"], num_stages=tuned["STAGES"] or 2))
+    selected = "low-prefill" in (getattr(_crit_tuning, "SELECTED", None) or ())
+    fit.fitted(lambda tuned: _crit_tuning.launch(_low._low_prefill_kernel, "low-prefill", key, tuned, call),
+               _knobs("low-prefill", key, T), _low_smaller, LOW_FITTED,
+               (tuple(sorted(key.items())), fixed["LSE"], fixed["POS_T"], fixed["FRESH"], fixed["SINKS"], device.index),
+               selected)
+    return out
+
+
+# (geometry, knobs) -> the low-prefill knobs that fit the device's shared memory (crit_kcore.fit)
+LOW_FITTED = {}
+
+
+def _low_smaller(knobs):
+    """The low-prefill knobs one step smaller in shared memory: a pipeline stage fewer (STAGES 0 is two), else half
+    the rows a tile (on GPUs without warpgroup MMA a row's bits do not follow the tile), or None at one stage and 32
+    rows."""
+    stages = int(knobs["STAGES"]) or 2
+    if stages > 1:
+        return {**knobs, "STAGES": stages - 1}
+    if int(knobs["BLOCK_M"]) > 32:
+        return {**knobs, "BLOCK_M": int(knobs["BLOCK_M"]) // 2}
+    return None

@@ -21,14 +21,14 @@ class PromptChunkTests(PluginTestCase):
     def setUp(self):
         self.torch = __import__("torch") if self.device() else None
         g = self.torch.Generator().manual_seed(4)
-        self.table = self.torch.randn(1000, 24, generator=g)
+        self.table = self.torch.randn(1000, 24, generator=g).to(self.torch.bfloat16)   # held as stored
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.paths = []
         for i, (first, last) in enumerate(((0, 300), (300, 301), (301, 1000))):
             path = os.path.join(self.folder.name, f"rows-{i}.bin")
             with open(path, "wb") as f:
-                f.write(self.table[first:last].numpy().tobytes())
+                f.write(self.table[first:last].view(self.torch.uint8).numpy().tobytes())
             self.paths.append(path)
 
     def selection(self, **options):
@@ -40,8 +40,8 @@ class PromptChunkTests(PluginTestCase):
         if place == "device":
             return rows.store(self.table.to(device))
         if place == "host":
-            return rows.open(self.table, 24, torch.float32, device)
-        return rows.open(self.paths, 24, torch.float32, device)
+            return rows.open(self.table, 24, torch.bfloat16, device)
+        return rows.open(self.paths, 24, torch.bfloat16, device)
 
     def prompts(self, assembly, table):
         from crit_plugins.prompt_graphs import PromptGraphs
@@ -51,7 +51,7 @@ class PromptChunkTests(PluginTestCase):
         return PromptGraphs(forward, device=self.device(), buckets=BUCKETS, parts=assembly.parts, uses=["embeddings"])
 
     def expected(self, chunk, bucket):
-        out = self.torch.zeros(bucket, 24)
+        out = self.torch.zeros(bucket, 24, dtype=self.torch.bfloat16)
         out[:len(chunk)] = self.table[chunk]
         return out
 

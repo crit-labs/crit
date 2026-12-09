@@ -3,7 +3,9 @@ and the standard serving checks against the packaged candidate (crit run serve -
 
 From Eval, each of the run's fixed gates is judged by the Eval gates its criteria name: arithmetic by quality and
 sampling; functional by coverage, repeatable, request_history, prompt_cache, retrieval, lower_context and concurrency
-(and exactness when the run requires it); resources by capacity, the device memory left free at the required
+(and speculative_match for a speculative engine when the run requires it, as a strict run does, and exactness where
+the result has it: crit-eval-v0.10.0 on, an
+engine that states its levels keeps the run's exactness setting); resources by capacity, the device memory left free at the required
 context against the run's VRAM headroom, and host_quiet where the result has it (crit-eval-v0.9.1 on: an engine that
 computes on the host was measured on a quiet one). One check per case and gate cites the retained result.
 """
@@ -21,8 +23,9 @@ from .records import digest, file_sha, ident, load_run, now, quality_mode, quali
 GATES = {"arithmetic": ("quality", "sampling"),
          "functional": ("coverage", "repeatable", "request_history", "prompt_cache", "retrieval", "lower_context",
                         "concurrency")}
-# Eval gates a result of an earlier protocol does not have, judged where it has them (crit-eval-v0.9.1's host_quiet)
-OPTIONAL = {"resources": ("host_quiet",)}
+# Eval gates a result of an earlier protocol, or an engine that states no levels, does not have, judged where it has
+# them (crit-eval-v0.9.1's host_quiet, crit-eval-v0.10.0's exactness)
+OPTIONAL = {"functional": ("exactness",), "resources": ("host_quiet",)}
 
 
 def eval_results(folder):
@@ -60,22 +63,25 @@ def from_eval(store, run_id, candidate_id, attempt=None):
     result = read_json(path)
     # The terms in force now, every resume's amendment applied: a result from before an amendment is stale.
     latest = max(p.stem for p in (root / "segments").glob("segment-*.json"))
-    budget, exactness = quality_terms(run["spec"]["correctness"], amendments(root, latest))
+    budget, exactness, match = quality_terms(run["spec"]["correctness"], amendments(root, latest))
     mode = quality_mode(run["spec"]["correctness"])
     required = result.get("requirements") or {}
-    # The mode too: two modes may share a budget, but not their forks, honesty bound and prefill limits. A result
-    # that states no mode is refused with the rest.
-    if (required.get("quality_budget") != budget or required.get("exactness") != exactness
-            or required.get("quality_mode") != mode):
+    # The mode and the exactness setting too: two modes may share a budget, but not their prefill limits, and two
+    # settings not their honesty bound and forks. A result that states either not is refused with the rest.
+    terms = {"quality_budget": budget, "exactness": exactness, "speculative_match": match, "quality_mode": mode}
+    if any(required.get(key) != value for key, value in terms.items()):
         raise ValueError(f"{path.relative_to(root).as_posix()} ran under quality terms {required}, the run's are "
-                         f"{{'quality_budget': {budget}, 'exactness': '{exactness}', 'quality_mode': '{mode}'}}: "
-                         "evaluate the candidate again")
+                         f"{terms}: evaluate the candidate again")
     gates = {g["name"]: g for g in (result.get("status") or {}).get("gates", [])}
     verdicts = {}
+    # The speculative match where the run judges it required (strict always) and the engine drafts: Eval checks a
+    # speculative engine only, so a plain engine's result has no such gate and needs none.
+    speculative = match == "required" and ("speculative_match" in gates
+                                           or bool((result.get("engine") or {}).get("speculative")))
     for gate, names in GATES.items():
-        names = names + (("exactness",) if gate == "functional" and exactness == "required" else ())
+        names = names + (("speculative_match",) if gate == "functional" and speculative else ())
         verdicts[gate] = _judge([gates.get(n) or {"name": n, "state": "unmeasured", "detail": "not in the result"}
-                                 for n in names])
+                                 for n in names] + [gates[n] for n in OPTIONAL.get(gate, ()) if n in gates])
     free = ((result.get("context") or {}).get("device_memory") or {}).get("free_bytes")
     headroom = run["spec"]["hardware_constraints"]["vram_headroom_bytes"]
     memory = ({"name": "device_memory", "state": "unmeasured", "detail": "the result holds no device memory sample"}

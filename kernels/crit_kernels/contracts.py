@@ -266,6 +266,12 @@ class Contract:
 
 
 _ATTENTION = Close(8e-3, 2e-2)   # BF16 probabilities times BF16 values, FP32 sums, one rounding of the output
+# Low-precision prompt chunks (paged-kv-attention's low-prefill, attention-state's code/low_precision.py) against the
+# FP64 attention of their 16-bit inputs: 3 to 5 times the largest error the host form gave over random rows and over
+# keys with a shared channel bias of 8 (d 128 and 256, 1,500 positions): int8 Q K^T 0.011 (0.022 of the largest
+# output), with FP8 P V 0.014 (0.043), MXFP4 Q K^T with FP8 P V 0.11 (0.25)
+_LOW_PROMPT = (("int8-qk", Close(1e-2, 1e-2, 5e-2)), ("int8-qk-fp8-pv", Close(1e-2, 2e-2, 1e-1)),
+               ("fp4-qk-fp8-pv", Close(3e-2, 5e-2, 5e-1)))
 _PROJECTION = Sums()
 # FP32 arithmetic (2e-5), one rounding to the output's 16-bit type (2^-8 of a value, 1% of it of the row's largest);
 # FP32 outputs keep the arithmetic's alone
@@ -273,7 +279,7 @@ _NORMS = Close(2e-5, 2e-5 + 2.0 ** -8, 0.01 * 2.0 ** -8)
 _NORM_VARIANTS = (("fp32-output", Close(2e-5, 2e-5)),)
 CONTRACTS = {c.id: c for c in (
     Contract("paged-attention", attention, _ATTENTION, "q, keys and values as the pages decode them",
-             (("int8-queries", Close(7e-2, 2e-2)),)),
+             (("int8-queries", Close(7e-2, 2e-2)),) + _LOW_PROMPT),
     Contract("partial-attention-merge", merge, Close(1e-6, 1e-5), "the merged rows before their output rounding"),
     Contract("latent-attention", _from_file("inference/techniques/attention/attention-state/code/latent_attention.py", "latent_attention"),
              Close(8e-3, 0.0, 2e-2), "the latent part of each cached row both key (with the rotary part) and value"),
@@ -322,6 +328,10 @@ CONTRACTS = {c.id: c for c in (
              _NORMS),
     Contract("scaled-add", _from_file("models/techniques/mixers/relative-attention/code/reference.py", "scaled_add"),
              _NORMS, "", _NORM_VARIANTS),
+    Contract("ngram-hash", _from_file("models/techniques/inputs/ngram-rows/code/reference.py", "ngram_hash"),
+             Bits("the technique's integer hash (ngram-rows' reference.py)"), "the table rows, bit for bit"),
+    Contract("root-gate", _from_file("models/techniques/inputs/ngram-rows/code/reference.py", "root_gate"),
+             Close(1e-3, 2.0 ** -8 + 1e-4), "the dot product's FP32 sum through the square root, one 16-bit rounding"),
     Contract("summary-mix", _from_file("models/techniques/residuals/block-attention/code/reference.py", "summary_mix"),
              Close(2e-5, 2e-5)),
     Contract("pair-norm", _from_file("models/techniques/residuals/block-attention/code/reference.py", "pair_norm"),

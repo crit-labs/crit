@@ -13,6 +13,7 @@ The choice of kernel or torch is made once, when the plugin is created, so a pro
 from functools import partial
 from pathlib import Path
 
+from crit_plugins.fused import Routes, joined
 from crit_plugins.kernels import load_kernel
 
 from .norms import rows, torch_norms
@@ -48,6 +49,27 @@ class FusedNorms(rows.Rows):
         # The projections' activation forms the kernel's row functions also write their rows in (quantize=form:
         # crit_plugins.quantized), none on the torch arithmetic or a kernel built before them
         self.quantize = tuple(getattr(kernel, "QUANTIZE", ())) if kernel is not None else ()
+        # The calls a projection may fuse into its own launch with their bits (crit_plugins.fused): the kernel's, none
+        # on the torch arithmetic, a kernel built before them or a fused form this kernel composes
+        self.fusable = tuple(h for h in getattr(kernel, "FUSABLE", ()) if h not in self.composed
+                             and not (h == "gated_add" and "gated_add's sigmoid" in self.composed)) \
+            if kernel is not None else ()
+        # A row handed over as an experts block's routes (crit_plugins.fused's Routes): stream_add_norm combines them
+        # in its launch where the kernel lists routes (routed_stream_add_norm, the combine's bits), every call their
+        # combined rows otherwise
+        self._stream_add_norm, self._stream_add = self.stream_add_norm, self.stream_add
+        self.stream_add_norm, self.stream_add = self._routed_add_norm, self._routed_add
+
+    def _routed_add_norm(self, streams, x, weights, weight, eps, offset=0.0, out_dtype=None, out=None, **quantize):
+        if isinstance(x, Routes):
+            if "routes" in self.fusable:
+                return self.kernel.routed_stream_add_norm(streams, x.parts(), weights, weight, eps, offset, out_dtype,
+                                                          out, **quantize)
+            x = x.join()
+        return self._stream_add_norm(streams, x, weights, weight, eps, offset, out_dtype, out, **quantize)
+
+    def _routed_add(self, streams, x, weights=None):
+        return self._stream_add(streams, joined(x), weights)
 
     def facts(self):
         """Which code serves the device form (the engine's facts carry it, beside the kernel's record: tuned, built or
@@ -59,14 +81,16 @@ class FusedNorms(rows.Rows):
             found["kernel_composes"] = self.composed
         if self.quantize:
             found["quantize"] = list(self.quantize)
+        if self.fusable:
+            found["fusable"] = list(self.fusable)
         return {"norms": found}
 
     def exactness(self):
-        """The level its rows keep where crit's kernel runs them (crit_plugins.exactness): every structure of
-        fused-norms is row-exact, its order set by the row's width alone, and decode and prompt calls run the same
-        structures, so a prompt row has the bits of the same row decoded: exact, beside row-exact decode rows. The
-        torch fallback states nothing."""
-        return {"decode": "row-exact", "prompt": "exact"} if self.kernel is not None else {}
+        """The level its rows keep (crit_plugins.exactness). On crit's kernel every structure of fused-norms is
+        row-exact, its order set by the row's width alone, and decode and prompt calls run the same structures, so a
+        prompt row has the bits of the same row decoded: exact, beside row-exact decode rows. The torch fallback
+        keeps the same levels (torch_norms.EXACTNESS: each row's bits its own, decode and prompt rows one call)."""
+        return dict(torch_norms.EXACTNESS)
 
 
 def create(context, options, parts):

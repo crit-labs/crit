@@ -85,6 +85,18 @@ extra's), installed.
 Run the tests in `tests/` that cover the changed behavior. Host fixtures don't qualify
 device arithmetic: native, quality and performance claims need their own tests.
 
+### Measure a speed change
+
+A change to a kernel or a plugin is kept or dropped on decode with the drafter off: one token a step, greedy, the
+same prompt and tokens on both sides (check the tokens' digest), at a few context lengths across Eval's speed suite.
+Compare time a step, two runs a side alternating in one job, each side in its own process on its own tree (kernels
+build from the tree on `PYTHONPATH`). Do not judge it on drafted decode: a draft width policy that times its rounds
+at load (`rate`, `load`) picks other widths when kernel costs move, and acceptance varies from run to run, so drafted
+tok/s swings by more than most kernel changes are worth. A kernel whose cost depends on the rows it takes also gets a
+workbench timing at a round's row count. A change to drafting itself (a drafter, its head's precision, a width
+policy) is judged on tokens a round at fixed widths and on the draft's own time, reported apart. The engine's decode
+speed is still Eval's sampled number ([AGENTS.md](../AGENTS.md)).
+
 ### Real checkpoints
 
 No CI runner has a GPU or a real checkpoint, and the tests' small random checkpoints hold none of the formats
@@ -124,7 +136,7 @@ and installs the wheel from a clean snapshot:
 mkdir -p build/package-source
 git archive HEAD | tar -x -C build/package-source
 python -B -c "import os; from setuptools.build_meta import build_sdist, build_wheel; os.chdir('build/package-source'); build_sdist('../dist'); build_wheel('../dist')"
-python -m pip install build/dist/crit-0.28.0-py3-none-any.whl
+python -m pip install build/dist/crit-0.29.0-py3-none-any.whl
 ```
 
 The `crit` wheel holds `crit`, `crit_api`, `crit_kernels`, `crit_mcp` and `crit_smoke`, and

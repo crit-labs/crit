@@ -25,15 +25,20 @@ import torch
 
 from ._ops import ops
 from .triton_gemv import MAX_ROWS as TRITON_ROWS, decode, decode_fp8, gemv_triton, hardware
-from .dot_gemv import MAX_ROWS as DOT_ROWS, gemv_fp8_dot, partial_elements as dot_partial_elements, \
-    tile as fp8_dot_tile
+from .dot_gemv import MAX_ROWS as DOT_ROWS, STREAM_PARTS, counter_count as dot_counter_count, gemv_fp8_dot, \
+    partial_elements as dot_partial_elements, tile as fp8_dot_tile
 from .triton_any import MAX_ROWS as ANY_ROWS, gemv_any, plan as triton_plan
 from .declared import fp8_block_table, int_block_table, row_jobs as declared_row_jobs, rows_fp8_block, rows_int_block
 
 CUDA_ROWS = 16   # rows the CUDA GEMVs take in one call
+# gemv_fp8_dot's epilogues over the matrix's rows read as parts (each output column's values in one program):
+# act_mul and softplus_decay (the halves) and stream_sum (STREAM_PARTS streams)
+GROUPED_EPILOGUES = ("act_mul", "stream_sum", "softplus_decay")
 WEIGHTS = {"nvfp4": 0, "fp8": 1, "mxfp8": 2, "bf16": 3, "int4_zp": 4}   # gemv-cuda's weight formats (its key)
 
-__all__ = ["ANY_ROWS", "CUDA_ROWS", "DOT_ROWS", "TRITON_ROWS", "WEIGHTS", "dot_partial_elements", "fp8_dot_tile", "gemv",
+__all__ = ["ANY_ROWS", "CUDA_ROWS", "DOT_ROWS", "GROUPED_EPILOGUES", "STREAM_PARTS", "TRITON_ROWS", "WEIGHTS",
+           "dot_counter_count", "dot_partial_elements",
+           "fp8_dot_tile", "gemv",
            "gemv_any", "gemv_fp8", "gemv_fp8_dot", "gemv_bf16", "gemv_int4", "gemv_triton", "decode", "decode_fp8",
            "hardware_decode", "hardware", "repack_awq", "repack_gptq", "triton_plan", "declared_row_jobs",
            "fp8_block_table", "int_block_table", "rows_fp8_block", "rows_int_block"]

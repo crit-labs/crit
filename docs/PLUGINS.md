@@ -221,7 +221,7 @@ slot's device form as the plugin is created: the host form is an oracle, and dec
 
 | Slot | Device form |
 | --- | --- |
-| `projections` | `load(tensors, format, role=None, encode=None)` (bf16, fp8:channel, fp8:tensor, mxfp8, nvfp4 as stored, `{weight, scale, global_scale, input_scale}`; awq and gptq as stored, `{qweight, qzeros, scales}` (gptq also `g_idx`); role, the matrix's part in the model's own words, where the model plugin gives one (`head` is the output head, which quantized-projections holds in FP8 in quality mode `speed`: [precision](#precision)); encode, for a matrix only a drafter reads, the format the plugin re-encodes it to, recorded in its facts as `draft_encoding`), `matmul(x, matrix, out_dtype=None, prompt=False)` (each row's bits those of the row alone in a call of up to `invariant_rows(plugin)` rows: [row invariance](#row-invariance); `prompt=True` for a prompt chunk, which takes the prompt rows' arithmetic at every length, so a short prompt is not multiplied as decode rows) |
+| `projections` | `load(tensors, format, role=None, encode=None)` (bf16, fp8:channel, fp8:tensor, mxfp8, nvfp4 as stored, `{weight, scale, global_scale, input_scale}`; awq and gptq as stored, `{qweight, qzeros, scales}` (gptq also `g_idx`); role, the matrix's part in the model's own words, where the model plugin gives one (`head` is the output head, which quantized-projections holds in NVFP4 in quality mode `speed` with exactness `relaxed` and in FP8 in `speed` otherwise: [precision](#precision)); encode, for a matrix only a drafter reads, the format the plugin re-encodes it to, recorded in its facts as `draft_encoding`), `matmul(x, matrix, out_dtype=None, prompt=False)` (each row's bits those of the row alone in a call of up to `invariant_rows(plugin)` rows: [row invariance](#row-invariance); `prompt=True` for a prompt chunk, which takes the prompt rows' arithmetic at every length, so a short prompt is not multiplied as decode rows) |
 | `kv_cache` | `pool(layers, kv_heads, head_dim, tokens, device, dtype, *, value_dim=None)`: a KV pool (`crit_plugins.device.KV_POOL`) with `open`, `close`, `fork`, `length`, `reserve(batch)` (each token's KV slot), `write(layer, slots, keys, values)` (a slot below 0 skipped), `keep(sequence, length)` and `gather(layer, sequence, count)` (a sequence's keys and values), and `kv_heads`, `head_dim`, `value_dim` (0: a pool of keys only, with `kv:keys`); `assertImplements` writes, forks, rolls back and gathers through it |
 | `attention` | `forward(layer, queries, pool, batch, scale=None)`: each token attends its sequence's KV up to its position, over a StepBatch or (with `rounds:attention`) a RoundBatch; with the attention facts also `blocks` and `block_size` (`attention:blocks`: each token reads only its listed KV blocks, chosen canonically by `crit_plugins.device.topk_blocks`), `parents` (`attention:tree`: a verify window's columns see their ancestors in the draft tree), `lse=True` (`attention:lse`: each token's log-sum-exp beside its output) , `sinks` (`attention:sinks`: each query head's sink logit, one more position with no value in every token's softmax), `sliding` (`attention:sliding`: a sliding window, a token's last positions), `latent=R` (`attention:latent`: latent attention over a pool of keys only whose rows are each position's latent then its rotary key, the latent the value too) and `bias` (`attention:distance-bias`: each token's scores added for the positions just behind it, by how far behind) |
 | `recurrence` | `pool(layers, heads, keys, values, device, sequences=None, widest=0, conv=None, key_heads=None, rows=None)`: a state pool with `open`, `close`, `fork`, `accept(sequence, count)` (any prefix of a row of up to widest + 1 tokens), `state`, `window` and `flush`; `forward(layer, query, key, value, log_decay, beta, pool, batch, geometry)` over a StepBatch or RoundBatch, each decode or verify row's bits its own; `convolve(layer, x, weight, bias, pool, batch, activation='silu')`, the causal depthwise convolution over each sequence's window in the pool (`conv=(channels, kernel)` or `(channels, kernel, dilation)`: the window the last (kernel - 1) * dilation inputs) |
@@ -343,6 +343,7 @@ that needs the fact may call them. The methods of a pool's facts (Core's `POOL_E
 | Fact | Methods | What it says |
 | --- | --- | --- |
 | `rounds:<slot>` | `rounds:kv_cache`: `bind(slot, sequence, capacity)`, `unbind`, `commit_round(view)`; `rounds:recurrence`: `bind`, `unbind`, `move`, `commit_round(view)`; `rounds:sampler`: `reserve`, `stage`, `laws`, `draft_device`, `predictions_device`, `logprobs_device`; `rounds:attention`, `rounds:projections`, `rounds:experts`, `rounds:router`, `rounds:embeddings`, `rounds:norms`: none beyond the slot's | The slot's device form runs inside a [captured round](#captured-rounds) over a RoundBatch, capture-safely, and its per-sequence state follows the round slots |
+| `packed:<slot>` | none beyond the slot's (`packed:attention`, `packed:kv_cache`, `packed:recurrence`, `packed:projections`, `packed:experts`, `packed:router`, `packed:embeddings`, `packed:norms`) | The slot's device form, and the pool it returns, also take a packed round's RoundBatch ([ragged verify](#captured-rounds): each row a prefix of its columns, read from `starts_t` and `counts_t`, never as rows x (width + 1)) |
 | `prompts:<slot>` | `prompts:kv_cache`, `prompts:recurrence`: `stage_prompt(batch)`, `commit_prompt(batch)`; `prompts:attention`, `prompts:projections`, `prompts:experts`, `prompts:router`, `prompts:embeddings`, `prompts:norms`: none beyond the slot's | The slot's prompt form runs inside a [captured prompt chunk](#captured-prompt-chunks) over a PromptBatch: it reads the batch's device tensors only, launches the same work for a bucket whatever the context, and its padding changes no state |
 | `draft:device` | `draft(view, head, sampler)`, `commit_round(view)` (and `reserve`, `bind`, `unbind`, `move`, `seed` where it keeps per-slot state) | A drafter that drafts inside a captured round from the model's device draft head (`draft:head-device`) |
 | `verify:device` | `accept_device(view)` | A verifier that accepts inside a captured round: each row's emitted tokens and counts, after a stop and within its allowance |
@@ -350,13 +351,17 @@ that needs the fact may call them. The methods of a pool's facts (Core's `POOL_E
 | `experts:routes` | `route_outputs(layer, x, ids, store, slots, format)`, `combine(y, ids, weights, slots=None)` | A layer's routes as rows, so another tier's rows join a token's sum in route order |
 | `experts:cache` | `cache(layers, experts, layout, slots, device, source, lend=None)` -> an expert cache (`store`, `plan`, `prompt`, `end_prompt`, `start_round`, `count_round`, `telemetry`) | A device expert cache in the expert_residency slot |
 | `experts:store` | `open_store(layout, layers, experts, device, path=None, identity=None)`, the store's `put(layer, expert, bundle, compressed=None)` | Bundles of the experts plugin's slot layout in host memory or files, which a device expert cache fills its slots from; a store file is bound to the checkpoint's identity; with the expert_source plugin's `csf_scales` option the store keeps the named scale components CSF-compressed (its own layout, a fill program the cache runs to rebuild the slot layout) |
-| `embeddings:host` | `open(source, width, dtype, device)`, `prefetch(ids)` | Lookup-table rows kept in host memory or files, staged to the device |
+| `embeddings:host` | `open(source, width, dtype, device, resident=False)`, `prefetch(ids)` | Lookup-table rows kept in host memory (`resident`) or files, staged to the device; lookup-table-rows' and memory-table-rows' `rows` and `place` options say how and where every table is held ([lookup tables](../inference/techniques/memory/lookup-table-rows/README.md#how-a-table-is-held-and-where-it-lives)) |
 | `kv:scales` | `set_scales(layer, key_scale, value_scale)` | An FP8 pool's static per-layer scales (a checkpoint's k_scale and v_scale) |
-| `kv:keys` | `rows_at(layer, slots)`, `slots_at(round_slots, positions)` | Rows at chosen positions: a pool of keys only (an indexer's keys) or a per-block row cache, read and written inside a captured round, and inside a captured prompt chunk where the pool provides `prompts:kv_cache` (`slots_at(None, positions)`: of the sequence `stage_prompt` staged). `rows_at` gathers a copy; a kernel reads the rows where they lie, from `layer_pages(layer)` through the slots (crit's sparse-indexer takes them as `slots=`), which copies nothing |
+| `kv:keys` | `rows_at(layer, slots, dtype=None)`, `slots_at(round_slots, positions, rows=None)` | Rows at chosen positions: a pool of keys only (an indexer's keys) or a per-block row cache, read and written inside a captured round, and inside a captured prompt chunk where the pool provides `prompts:kv_cache` (`slots_at(None, positions)`: of the sequence `stage_prompt` staged). `round_slots` has positions' shape or its leading dimensions (each position takes the slot at its leading index, a row's positions together), and `rows` names those slots as `round_slots[rows]`, so no caller repeats a slot. `rows_at` gathers a copy (FP32, or `dtype`: a pool storing it converts nothing); a kernel reads the rows where they lie, from `layer_pages(layer)` through the slots (crit's sparse-indexer takes them as `slots=`), which copies nothing |
 | `kv:sliding` | `pool(..., sliding=W, span=, positions=)` | A pool of sliding-window layers: each sequence a ring of pages holding its last positions, whatever its length; the attention reads it with its window |
 | `attention:blocks`, `attention:tree`, `attention:lse`, `attention:sinks`, `attention:sliding`, `attention:latent`, `attention:distance-bias` | forward's keywords | Block-sparse attention, draft-tree masks, log-sum-exps, attention sinks, sliding windows, latent attention, a relative-position bias by distance (the attention row above) |
 | `attention:latent-layers` | `forward_latent_layers(layers, queries, pool, batch, rank, scale=None)` | Latent attention over several of one pool's layers in one call (shared-KV attention's KV heads as pseudo layers), each layer's heads with the bits a forward a layer gives them; prompt rows through the decode reader's fused launch take one launch for every layer |
 | `norms:fused` | `rms_norm_rope_pair`, `rope_pair`, `stream_add_norm`, `silu_gates`, `gated_add` | One call where a layer's separate norms calls take two or more, each output with the separate calls' bits |
+| `projections:fused` | `fuses(matrix, hook, rows, prompt)`; `matmul(..., prologue=NAME)` or `matmul(..., epilogue=(NAME, *arguments))` | A matmul that does its neighbour's element-wise work in its own launch, each output with the separate calls' bits ([Fused calls](#fused-calls)) |
+| `experts:fused` | `fuses(layer, hook, prompt)`; `forward(..., epilogue=(NAME, *arguments))` | An experts call that finishes its block's rows with the norms' element-wise work that joins them to other rows in its combine's launch, the separate calls' bits ([Fused calls](#fused-calls)) |
+| `attention:fused` | `fuses(hook, prompt)`; `forward(..., epilogue=(NAME, *arguments))` | An attention call that finishes its output with the norms' element-wise work in its own last launch, the separate call's bits ([Fused calls](#fused-calls)) |
+| `projections:lanes`, `norms:lanes` | none beyond the slot's | Every call is safe on a branch's second stream: buffers the calls share in stream order are one per lane ([Branches](#branches)) |
 | `projections:draft-nvfp4`, `projections:draft-fp8` | none beyond the slot's | `load(..., encode=...)` re-encodes a matrix only a drafter reads to that format; a model plugin's draft-precision `auto` takes only one its projections plugin provides |
 
 Two optional methods let a plugin's configuration speak for it. A plugin whose configuration can keep it out of a
@@ -365,7 +370,9 @@ captured round or prompt chunk (a device expert cache over a file tier, a table 
 prompt graphs ask before any capture: a reason refuses the captures, naming the plugin and slot, and the model runs
 those rows eagerly through `step()`; an answer that is not a list of non-empty strings is the plugin's error. A pool
 that holds a fixed number of round rows says how many as `round_rows` (an int), and `crit_plugins.rounds.Rounds`
-refuses rounds of more rows when it is built.
+refuses rounds of more rows when it is built. A plugin that provides `packed:<slot>` but cannot, as configured,
+verify a packed round's rows takes the keyword: `round_problems(packed=True) -> [reason, ...]` (recurrent-state-recovery
+on a GPU where its pools run the torch formula), and the driver then runs rectangular rounds, naming it.
 
 ### Rows handed over quantized
 
@@ -387,6 +394,83 @@ quantized row in the same launch. Neither plugin knows the other; the model plug
 What rows carry is exact or absent: the tensors are bit for bit what the consumer's own quantizer writes, so a
 product is the same with and without them, and rows written in place afterwards carry nothing (the tensor's
 version). A producer may decline (it attaches nothing), and a plugin without either attribute changes nothing.
+
+### Fused calls
+
+A decode step multiplies a few rows by each matrix, and each product sits between small element-wise kernels: the
+gated product silu(gate) * up before a down projection, a low-rank mix's activation and gates after its down
+product. Each reads and writes a few kilobytes, so a decode layer's time goes to its launches, not their work. A
+fused call does that element-wise work inside the projection's own launch, as a prologue that makes the operand
+while it is loaded or an epilogue that finishes the outputs where they are complete. Core's `crit_plugins.fused`
+holds the convention, and the parties are the ones of rows handed over quantized:
+
+- **Producer**: `norms.fusable` is the tuple of hooks (`crit_plugins.fused.HOOKS`: `silu_mul`, `gelu_mul`,
+  `gelu_tanh_mul` prologues, the `silu_gates`, `act_mul`, `stream_sum` and `softplus_decay` epilogues) whose norms
+  call computes the kernel core's one definition (`crit_kcore.epilogue`), so a hook of that name gives the call's
+  bits. A plugin computing the operation another way lists nothing.
+- **Consumer**: a projections plugin with the fact `projections:fused` says per call whether it takes a hook,
+  `fuses(matrix, hook, rows, prompt)`, and takes it as `matmul(x, matrix, prompt=..., prologue=NAME)` (x the
+  norms call's input, gates then values) or `matmul(x, matrix, prompt=..., epilogue=(NAME, *arguments))`, which
+  returns the hook's outputs (a tuple where it has several). A hook whose arguments' shape decides whether a call
+  takes it is asked with that shape (`crit_plugins.fused.SHAPED`: `fuses(matrix, ("stream_sum", streams), ...)`).
+  It refuses a call `fuses` declines, and offers a hook only where it is measured faster than the separate calls.
+  quantized-projections takes `silu_gates`, `act_mul` (a gate|up product's gated product, its halves read as parts
+  so each output column's gate and value finish in one program), `stream_sum` (a mix's gated sum of its streams
+  under the up product's outputs) and `softplus_decay` (a gated delta layer's decay and beta from its b|a product's
+  halves) on its FP8 decode GEMV (decode-gemv's dot path; the GEMV's gated-product prologue measured slower than the
+  launch it saves) and has the option `fusion` (`auto`, `off`) for an ablation.
+- **Model**: model-template's `Context.fuses(matrix, hook)` is true where the norms plugin lists the hook and every
+  call of the step's row groups takes it; a block then calls `ctx.mm(x, matrix, prologue=...)` or
+  `ctx.mm(x, matrix, epilogue=...)` (an epilogue's arguments of the step's rows, `crit_plugins.fused.ROW_ARGUMENTS`,
+  cut with each row group; the others, one value a column, whole in each), and otherwise the separate calls
+  (swiglu's gated product, streams' mix gates and gated stream sum, gated-delta's decay and beta).
+- **Experts**: an experts plugin finishes its block the same way in its last launch, the combine of each token's
+  routes (`crit_plugins.fused.EXPERT_HOOKS`: the `gated_add` that joins a MoE block's shared expert to its routed
+  rows). With the fact `experts:fused` it says per call whether it takes a hook, `fuses(layer, hook, prompt)`, and
+  takes it as `forward(..., epilogue=("gated_add", rows, activation, out_dtype))`, `rows()` giving the shared rows
+  and their gate when the combine needs them (a branch's join); model-template's `Context.experts_fuse(layer, hook)`
+  asks the norms plugin's `fusable` and the experts plugin. grouped-experts takes it (option `fusion`).
+- **Attention**: an attention plugin finishes a gated attention's output in its last launch
+  (`crit_plugins.fused.ATTENTION_HOOKS`: the `sigmoid_mul` of each head's output by its gate). With the fact
+  `attention:fused` it says per phase whether it takes a hook, `fuses(hook, prompt)`, and takes it as
+  `forward(..., epilogue=("sigmoid_mul", gate))`, the output then gated in the queries' dtype; model-template's
+  `Context.attention_fuses(hook)` asks the norms plugin's `fusable` and the attention plugin, and the attention
+  block passes it where its queries are in the rows' dtype. softmax-attention and partitioned-attention take it on
+  decode rows and rounds through paged-kv-attention (option `fusion`): a round's split launch gates in its merge,
+  any other launch in one of the kernel's own.
+
+A fused call keeps every output's bits, so it is no numerics choice: it applies at every exactness level and
+setting, and the engine is the same engine with fewer launches. A fusion that changes a value's arithmetic (an RMS
+norm summed in the GEMV's order, an activation quantized in another rounding) is a different engine: it belongs to a
+plugin option that only `relaxed` allows ([Exactness](#exactness)), measured by Eval like any numerics change.
+[Kernels that fuse](../kernels/TEMPLATES.md#kernels-that-fuse) says how a kernel is written so its neighbours can
+join it.
+
+### Branches
+
+A decode step's kernels run one after another on one stream, so each waits for the one before to drain even where
+it does not read its result: a mixture of experts' shared expert reads only the layer's input, yet ran after the
+router, the routing and the routed experts. A branch runs such work on a second stream inside the same step and the
+same captured round (the fork and the join are edges of the graph), so its small kernels run beside the main
+stream's. Each kernel computes what it computes, from the same inputs, so a branch is no numerics choice: the engine
+is the same engine with its kernels overlapped. Core's `crit_plugins.branches` holds the convention:
+
+- **Lanes**: work on a branch runs in lane 1 (`crit_plugins.branches.lane()`; the main stream's is lane 0). One
+  stream's order was what kept the calls' shared buffers safe, so each such buffer is one per lane: Core's scratch
+  (`context.scratch`) takes a lane's buffers from that lane's own range, and a plugin that keeps buffers of its own
+  that its calls share (counters a call leaves zero, a workspace) keeps one set a lane and provides the fact
+  `<slot>:lanes`. A plugin without such buffers provides the fact as it is. quantized-projections keeps its tile
+  counters one set a lane; projections-dense, torch-norms and fused-norms share none.
+- **Model**: model-template's `Context.beside(fn, *args)` runs `fn(*args)` as a branch in a decode step where the
+  model takes branches (option `branches`, true by default, on CUDA, where the projections and norms plugins provide
+  `projections:lanes` and `norms:lanes`) and in line otherwise; `join()` on its result waits for it and returns what
+  fn returned. The moe technique runs its shared expert and the shared expert's gate beside the router and the
+  routed experts; gated-delta runs its ba projection and the decay from it beside the qkvz projection and the
+  convolution. Work on a branch calls only the projections and norms slots.
+
+On Qwen4-35B-A3B (RTX 5090; 41 MoE and 30 gated-delta layers) a decode round with both branches took 6.92 to 7.04 ms
+over five loads, against 7.18 to 7.45 ms without (2.5 to 7 % faster in each load), with the same tokens. The
+one-stream round's time varies from load to load more than the branched round's; forms compare inside one load.
 
 ### Kernels and plugins
 
@@ -449,14 +533,39 @@ two rules:
    `crit_plugins.kernels.asks("prompt")` is the level, or None where the configuration asks nothing, and
    `allows("prompt", "repeatable")` says whether rows of a level may run there. An option set to one way is that way,
    whatever is asked.
-2. Its object's `exactness()` states what its rows keep as it is loaded, `{"decode": level, "prompt": level}` (a
-   phase it computes nothing in left out): the level of the kernel structures it runs
-   (`crit_kernels.exactness.level`), or of its provider's path.
+2. Its object's `exactness()` states what its rows keep as it is loaded, `{"decode": level, "prompt": level}`, with
+   None for a phase it computes none of the rows' numbers in (a KV pool that only holds rows): the level of the kernel
+   structures it runs (`crit_kernels.exactness.level`), or of its provider's path.
+
+**Who states a level.** Every plugin in a slot that computes the rows' numbers states one for each phase: projections,
+attention, kv_cache, experts, norms, recurrence, router and model. Silence is not strict: a plugin there whose
+`exactness()` is missing or leaves a phase out proves nothing about those rows, so Core labels the engine `relaxed`
+(its facts' `exactness.unstated` names the plugin and the phases) and a configuration that asks more than
+`repeatable` for such a phase is refused, naming the plugin. The slots that compute none of the rows' numbers state
+nothing, and Core keeps them in one table (`crit_plugins.exactness.COMPUTES_NO_ROWS`, `computes_rows()`):
+
+| Slot | Why it states no level |
+|---|---|
+| `placement` | decides where each tensor lives |
+| `embeddings` | looks a token's row up: the stored row, or its one re-encoding at load (the `rows` option) |
+| `expert_residency` | keeps and moves expert tensors between places |
+| `expert_source` | reads expert tensors from their storage |
+| `sampler` | chooses tokens from the logits, after the rows the phases compare |
+| `drafter` | drafts tokens the target's verify rows, which are decode rows, accept or reject |
+| `verifier` | accepts drafts by the target's verify rows, which are decode rows |
+
+A plugin states what it computes as it stands: before it loads a matrix or makes a pool, None where it computes no
+rows yet (the projections and expert plugins) and its host form's level where that computes them (expert-offload's
+reference block, the recurrences' host prefill: the token-by-token scan `exact`, the two-pass chunks `repeatable`).
+`crit_plugins.testing.PluginTestCase.assertImplements`, which every plugin's tests call, holds a plugin in a
+computing slot to it: as assembled, and made again beside the same plugins with each value of each of its choice and
+bool options under each setting an engine may ask (strict, relaxed, none).
 
 The engine's facts carry both under `exactness`: `asked` (the configuration's levels, or null), the lowest level any
-plugin keeps in each phase, and each plugin's own. Core refuses an engine whose plugin keeps less than the
-configuration asks, naming the plugin, so an engine never serves below the level it states. A configuration that asks
-nothing is served as its plugins' options say, and its facts still state what the plugins keep.
+plugin keeps in each phase, each plugin's own and the plugins that state none (`unstated`). Core refuses an engine
+whose plugin keeps less than the configuration asks, or states nothing for a phase asked above `repeatable`, naming
+the plugin, so an engine never serves below the level it states. A configuration that asks nothing is served as its
+plugins' options say, and its facts still state what the plugins keep.
 
 The library's plugins that follow the level, each through the option it leaves open (`auto`, the default), and what
 that option becomes for the prompt rows:
@@ -470,44 +579,93 @@ that option becomes for the prompt rows:
 | expert-offload | `prompt_arithmetic` | `tensor` when `repeatable` is asked, `declared` with nothing asked | `tensor` | `declared` |
 | heterogeneous-expert-dispatch | `prompt_arithmetic` | `declared` (`tensor` when `repeatable` is asked and the device kernel is there) | `declared` | `declared` |
 | sequential-recurrence, recurrent-state-recovery | `prompt_rows` | `chunked` | `scan` | `scan` |
+| projections-dense | `prompt` | `gemm` (one cuBLAS GEMM a chunk: `repeatable`) | `rows` | `rows` (each prompt row the decode row's call: `exact`) |
 
 With nothing asked each is what it was before the option had an `auto`. The others state what they keep and have one
-way: projections-dense (decode `row-exact`, prompt `repeatable`: its prompt GEMM is the library's), fused-norms
-(decode `row-exact`, prompt `exact`), grouped-experts (decode `row-exact` and prompt `exact` with tensor arithmetic,
-`declared` with the declared one, which is another precision and so never chosen for a level), attention-state
-(`repeatable` prompt rows while a quantized pool keeps fresh chunk keys, `fresh_mib`). An engine over one of these
-that cannot keep the level it is asked is refused with the plugin named, and asks the level it keeps instead.
+way:
+
+| Plugin | Slot | Decode | Prompt | Why |
+|---|---|---|---|---|
+| torch-norms, fused-norms (kernel and its torch fallback) | norms | `row-exact` | `exact` | each row's own reduction, the same formula in both phases (the CPU's sigmoid, SiLU and softplus computed by one formula for every value) |
+| grouped-experts | experts | `row-exact` | `exact` with tensor arithmetic, `declared` with the declared one | the declared arithmetic is another precision, so never chosen for a level |
+| experts-reference | experts | `row-exact` | `exact` | each token through its experts on its own |
+| host-expert-tier | experts | `declared` | `declared` | the host's declared arithmetic |
+| topk-router | router | `row-exact` | `exact` | each token's scores and its group ranks summed in a fixed order, the CPU's sigmoid one formula |
+| attention-state | kv_cache | None | `repeatable` while a quantized pool keeps fresh chunk keys (`fresh_mib`), None otherwise | it holds the rows; fresh keys are a prompt chunk's own |
+| a model built on model-template | model | the lowest its blocks state, None where its own arithmetic is glue | the same | [the model's own blocks](#the-models-own-blocks) |
+
+An engine over one of these that cannot keep the level it is asked is refused with the plugin named, and asks the
+level it keeps instead.
+
+<a id="the-models-own-blocks"></a>
+
+**The model's own blocks.** A model plugin built on [model-template](../models/core/model-template/README.md) states
+the level of the arithmetic its blocks do outside the slots (`ComposedModel.exactness()`): the lowest a block of its
+target's layers states, None where only element-wise glue is its own (adds, products, casts, square roots and tanh,
+which give a value the same bits whatever the call holds; the glue's sigmoid is `blocks.sigmoid`, one formula on the
+CPU). Where the engine asks a phase above `repeatable` (the model's `rows_alone`) each block takes its strict path:
+
+| Block | Strict path (`rows_alone`) | Relaxed path |
+|---|---|---|
+| latent-attention | the absorbed per-head products of a prompt row a row at a time, as decoded: decode `row-exact`, prompt `exact` | the chunk's one product: prompt `repeatable` |
+| relative-attention | the positional bias a token at a time where row-ops' BF16 product is not there: `row-exact`, `exact` | one product of all the rows: `repeatable` |
+| indexed-attention | without the sparse-indexer kernel, every token scored against every block the pool can hold (one shape for every row): `row-exact`, `exact` | the row's own blocks: `repeatable` (the kernel: `row-exact`, `exact` on both) |
+| block-attention | prompt rows' gates through row-ops' fused low_rank_gates, as decode rows': `row-exact`, `exact` | the step's products for prompt rows: `row-exact`; without row-ops it states None |
+| the transformers fallback | the module called a row at a time: `row-exact`, `exact` | one call over the step's rows: `repeatable` |
+
+The blocks that state no level are named in one place, `blocks.GLUE` (attention, gated-delta, swiglu, moe,
+parallel-moe, ngram-rows, pre-norm, sandwich, streams): their arithmetic goes through the slots, whose plugins state
+it. model-template's tests hold every block and residual of the library to one or the other. Drafters state nothing:
+their rows are drafts, which the target's verify rows decide.
 
 A plugin whose prompt rows run the arithmetic of its decode rows, in an order that never follows the row count,
 states its prompt rows `exact`, not `row-exact`: a prompt row then has the bits of the same row decoded, which is
 what `exact` asks. fused-norms on its kernel, grouped-experts' tensor arithmetic and host-expert-arithmetic's 16-bit
-matrices are such, so an engine of a `preserve` run loads over them. `row-exact` is for prompt rows with an order of
+matrices are such, so an engine of a `strict` run loads over them. `row-exact` is for prompt rows with an order of
 their own (a pinned GEMM beside a decode GEMV, the split reader's prompt launch).
 
-An engine whose configuration states a quality mode always asks: the levels resolve in one place
-(`crit_core.engine.exactness_levels`), the configuration's own for a phase it names and the
-[quality mode's](RUN_RECORDS.md#quality-modes) level for a phase it leaves out (`exact` in `preserve`, `row-exact`
-in `speed`). `crit run ... candidate` writes what it gives into every candidate's configuration, and Core's loader
-asks the same wherever a package loads (crit serve, Eval, a package made outside a run), so no load takes every
-plugin's least exact way because a file left the levels out. `preserve` starts exact because the serving checks then
-compare a prefix with its prompt and decoding with prefilling without a tolerance. `speed` starts at `row-exact`, so
-every plugin takes its faster prompt path (a pinned GEMM, the split reader's prompt launch, FP4 experts at each
-route's own scale: a 4,096-token prefill of an NVFP4 MoE 671 -> 562 ms on an RTX 5090): a prefix is still judged
-against its prompt without a tolerance, decoding against prefilling by the drift quantized arithmetic rounds by
-(crit smoke's decode tolerance). An engine whose rows multiply quantized activations can pass that drift there (a
-Qwen3.8-Flash-Next engine at `row-exact` failed `decode_matches_prefill` at 0.57 nats; at `exact` it measured 0.0000,
-its prefill and decode 2 to 3% slower than at `repeatable`). Such a gap no longer fails in `speed` once smoke's
-rounding diagnosis shows the prompt path reproduces prefill: it passes, stated with the suspect plugins, and Eval's
-drift budget prices it ([smoke: rounding or fault](../smoke/README.md#rounding-or-fault)); an engine asks `exact`
-prompt rows where it wants the gap gone. `repeatable` is
-a lever an engine takes where an ablation measures the gain and `serve --check` still passes (the same engine failed
-`causal` there at 0.38 nats).
+Exact is a matter of the operands as well as the order: a prompt row is `exact` only when it multiplies what the
+decode row of the same token multiplies, in the decode row's order. A prompt path that quantizes its activations
+where decode keeps them in 16 bits (FP8 prompt projections), or a chunked recurrence that reassociates the state
+update (the chunked delta rule in prefill), keeps `repeatable` however small its drift, and a plugin states it so
+([precision](#precision)).
+
+**The exactness setting.** A user selects an engine in one of two settings, independent of its
+[quality mode](RUN_RECORDS.md#quality-modes) (`crit_plugins.exactness.SETTING_LEVELS`):
+
+| Setting | Levels | What it promises | What it costs |
+|---|---|---|---|
+| `strict` (the default) | decode `row-exact`, prompt `exact` | A prompt row has the bits of the same token decoded, and a decode row does not depend on what else the batch holds: the serving checks compare a prefix with its prompt and decoding with prefilling without a tolerance, and Eval holds its honesty check to 1e-3 nats and fails every output difference | The faster prompt paths that reorder or narrow the arithmetic: a pinned GEMM, the split reader's prompt launch, FP8 prompt projections, the chunked delta rule, FP4 experts at each route's own scale (a 4,096-token prefill of an NVFP4 MoE 671 -> 562 ms on an RTX 5090 at `row-exact`; a Qwen3.8-Flash-Next engine at `exact` prefilled and decoded 2 to 3% slower than at `repeatable`) |
+| `relaxed` | decode `repeatable`, prompt `repeatable` | The same request gives the same output; a prompt row may round apart from the decode row of its token and a decode row with its batch. Decoding is judged against prefilling by the drift quantized arithmetic rounds by (crit smoke's decode tolerance), Eval bounds its honesty check and lets output differences that part at a near-tie pass | Bit-for-bit agreement between the served and the scored paths; every real fault (a stale cache, a race, a wrong prefix) still fails |
+
+An engine's configuration names a setting or its own levels (`"exactness": "relaxed"`, or a level per phase), and the
+levels resolve in one place (`crit_core.engine.exactness_levels`, `crit_plugins.exactness.setting`): the
+configuration's own for a phase it names, `strict`'s for a phase it leaves out, and `strict` where it names nothing,
+whatever its quality mode. `crit run ... candidate` writes the run's setting into every candidate's configuration
+([the run's exactness](RUN_RECORDS.md#exactness-setting)), and Core's loader asks the same wherever a package loads
+(crit serve, Eval, a package made outside a run), so no load takes every plugin's least exact way because a file left
+the levels out. The engine's facts label what it keeps (`exactness.setting`, `crit_plugins.exactness.label`):
+`strict` when every phase keeps strict's level, `relaxed` otherwise. A strict run refuses a candidate that asks less,
+naming the phase and level; a relaxed run takes any levels. An engine whose rows multiply quantized activations can
+pass smoke's drift between decoding and prefilling (a Qwen3.8-Flash-Next engine at `row-exact` failed
+`decode_matches_prefill` at 0.57 nats; at `exact` it measured 0.0000): in `relaxed` such a gap passes once smoke's
+rounding diagnosis shows the prompt path reproduces prefill, stated with the suspect plugins, and Eval's drift budget
+prices it ([smoke: rounding or fault](../smoke/README.md#rounding-or-fault)); in `strict` it fails. Through crit 0.27 a
+quality mode gave the levels (`exact` in `preserve`, `row-exact` in `speed`); it now sets only precision and the drift
+budget.
+
+A `strict` run also judges the speculative match `required` (Eval's `speculative_match` gate: every difference from
+plain greedy fails), whatever the run chose: a strict engine's verify rows have the bits of the same tokens decoded,
+so its speculative greedy output is its plain greedy output. A `relaxed` run keeps its own choice
+([the run's speculative match](RUN_RECORDS.md#exactness-setting)).
 
 <a id="precision"></a>
 
 ### Precision
 
-Exactness is the order of a row's sums. The precision of what is summed follows the engine's
+Precision is part of exactness: a row is `exact` only when it multiplies the operands of the decode row of its token,
+so a lower-precision prompt path is a lower level, and the exactness setting decides whether an engine may take it.
+Within that, the precision of what is summed follows the engine's
 [quality mode](RUN_RECORDS.md#quality-modes), which its configuration states:
 
 ```json
@@ -517,9 +675,14 @@ Exactness is the order of a row's sums. The precision of what is summed follows 
 `crit run ... candidate` writes the run's mode into every candidate's configuration, beside its `exactness`, and the
 package carries it. Core's loader reads it before any plugin is made (`crit_plugins.kernels.use_quality_mode`), and a
 plugin whose precision option is left to choose (`auto`) reads `crit_plugins.kernels.quality_mode()`: in `speed` it
-takes the lower precision the mode's budget starts from, in `preserve` the stored one. An option set to one way is
+takes the lower precision the mode's budget starts from, in `preserve` the stored one. A precision option may read the
+exactness setting beside it (`crit_plugins.kernels.exactness_setting()`, the label of the levels the configuration
+asks): `speed` with `relaxed` is a build for the most tokens a second, and starts from 4-bit weights wherever a plugin
+re-encodes them. An option set to one way is
 that way in every mode, and an engine whose configuration states no mode (one built outside a run, or before the
-setting) keeps the stored precision.
+setting) keeps the stored precision. A precision the mode chooses for both phases (an FP8 head that decode rows
+multiply too) keeps the prompt rows `exact`; one for the prompt rows alone lowers them, and the plugin states the
+level it keeps, which a `strict` engine refuses.
 
 The prompt activations are asked as the levels are. A build plan declares what its candidate's prompt rows multiply
 (`prompt_activations`, [the plan](RUN_RECORDS.md#plan)); `crit run ... candidate` writes it into the candidate's
@@ -536,7 +699,7 @@ activations than its plan declared. An ablation's variants ask none: they measur
 
 | Plugin | Option | `speed` | `preserve`, or no mode stated |
 |---|---|---|---|
-| quantized-projections | `head` | `fp8` | `stored` |
+| quantized-projections | `head` | `nvfp4` with exactness `relaxed`, else `fp8` | `stored` |
 | quantized-projections | `trunk` (every other target matrix stored in 16 bits) | `fp8` | `stored` |
 | quantized-projections | `mxfp8_activations` | `mxfp8` (W8A8, the checkpoint's own activations) | `bf16` (W8A16) |
 | model-template | `kv` (without the checkpoint's static KV scales) | `fp8:row` | `bf16` |
@@ -556,14 +719,22 @@ half the bytes), and from then on it is an FP8 matrix like a stored one, under `
 `head_encoding` (stored and encoded format, bytes before and after, what chose it), and the model plugin's memory plan
 counts the head at the bytes it is held in. Three things to know:
 
-- An FP8 head re-encodes target weights. In a run whose `weights_policy` is `as_stored`, set `head` to `stored`.
+- With `head` `nvfp4` (its `auto` in `speed` with exactness `relaxed`) the head stored in 16 bits is re-encoded to
+  NVFP4 at load instead (E2M1 codes, an E4M3 scale per 16 values and one FP32 global scale: a quarter of the 16-bit
+  bytes). No activation scale is calibrated for it, so it multiplies weight only: 16-bit decode rows, and prompt rows
+  in the plugin's `prompt` arithmetic. Its facts' `prompt_activations` say so (`nvfp4` the `prompt` arithmetic where
+  every NVFP4 matrix is re-encoded, else the re-encoded roles under `nvfp4_by_role`), and a plan declares them.
+- An FP8 or NVFP4 head re-encodes target weights. In a run whose `weights_policy` is `as_stored`, set `head` to
+  `stored`.
 - A model whose embeddings share the head's tensor keeps its 16-bit table for the lookup beside the FP8 head, so
   there the option saves time and no memory.
 - A model plugin with a head option of its own drops it: the library's option does the same with the FP64 encoder.
 
 The other target matrices stored in 16 bits (attention, dense and shared-expert projections a model plugin loads with
-a role other than `head`) follow `trunk` the same way: in `speed` re-encoded to FP8 rows at load, half the bytes
-every decode step reads of them and W8A8 prompt rows at the FP8 rate; recorded under `trunk_encoding`. The roles
+a role other than `head`) follow `trunk`: in `speed`, with exactness `relaxed` too, re-encoded to FP8 rows at load,
+half the bytes every decode step reads of them and W8A8 prompt rows at the FP8 rate; recorded under `trunk_encoding`.
+`trunk` `nvfp4` (weight only, as the head's) is a lever, not relaxed's default: on Qwen4-35B-A3B it took the
+drafter-off decode step about 4 % longer than FP8 and prefill 16 % longer. The roles
 `trunk_keep` names stay as stored (by default `router`, `shared_gate`, `index_qk`: small matrices whose outputs pick an
 expert or a key), and so does a matrix whose shape cuBLASLt's FP8 does not take (`trunk_kept`). Like the head these
 are target weights: where `weights_policy` is `as_stored`, set `trunk` to `stored` too.
@@ -1232,7 +1403,8 @@ A model plugin `needs` the architectures it implements, `requires` the slots its
 required ones, fills only `model`, and is created last; the facts it `provides` (`draft:head`, `taps:hidden-states`)
 are the engine's, which the drafter and verifier read. Its own tests compare it with the transformers reference on a
 small checkpoint and check that a batch of requests decodes what each decodes alone. A model plugin over the models
-core provides `taps:hidden-states` wherever its residual gives its running row: a published hidden-state drafter
+core provides `taps:hidden-states` wherever its residual gives its running row (or, over several streams, the row a
+tapped layer's mixer reads, `advance_tapped`): a published hidden-state drafter
 (EAGLE-3, DFlash, ... in the folder its option `draft_folder` names) is then its device draft head, through the
 library's drafter technique of the drafter's format, and the target's verify and prompt chunks keep the residual
 stream at the drafter's taps for it ([model-template](../models/core/model-template/README.md)).
@@ -1247,7 +1419,7 @@ pass, and a shorter one keeps a pass of its own. Decode rows may always share on
 
 `row_invariance.prompt_exact` (quantized-projections' `prompt_gemm: tile`, with `gemv: mma`): every prompt row's
 output has the bits the same row gets as a decode row, alone or batched, at every prompt length, so a token scored
-in a prompt has the served token's log-probability exactly. A preserve-mode engine that must pass exact honesty
+in a prompt has the served token's log-probability exactly. A `strict` engine, whose honesty check is exact,
 selects `prompt_gemm: tile`, `gemv: mma` (weight-only NVFP4: `activations: bf16`, `prompt: bf16`) and
 softmax-attention's `prompt_reader: decode`; a Nanbeige4.3-33B engine prefills about 2,300 tok/s that way
 (395 with prompt rows through the decode GEMV in 16-row calls).
@@ -1331,7 +1503,11 @@ column, `[rows][width + 1][vocabulary]` FP32. One round of R rows at width W the
 The parts are the model, sampler, drafter, head, verifier, every pool, the plugins of the slots the round uses
 (expert-offload in the experts slot) and the extra parts the model registers (`extra_parts`: a device expert cache
 the model made itself), each once; with no Python between native rounds, a part's per-round
-bookkeeping runs in its two hooks. `bind(slot, sequence, frontier, token, allowance, capacity, stops=, params=,
+bookkeeping runs in its two hooks. The driver's own steps (the start's copies, the chain accept, each row's advance,
+the acceptance counts, the judged rows, the readback block and the next widths) run in three launches of Core's
+round-steps CUDA extension (`crit_plugins/round_steps.cu`, built like the round clock), the same integers as its
+torch steps, which run where it does not (off CUDA, ROCm, past 63 drafts a round, no build) and with the ablation
+switch `CRIT_ROUND_STEPS=0`. `bind(slot, sequence, frontier, token, allowance, capacity, stops=, params=,
 session=, tokens=, outputs=)` puts a sequence into a round slot in every pool (a KV pool reserves its pages up to
 `capacity`, so a captured round never allocates; pools and the drafter with `seed(slot, tokens)` get its tokens so
 far; the sampler stages its rules), `unbind` and `move` keep the decoding rows packed at the front, and a row a step
@@ -1361,6 +1537,30 @@ model's own launches ask `rounds.width(rows)`. The width changes which drafts ar
 greedy rounds emit the target's greedy tokens at any width, and sampled rounds keep the target's law. A model plugin
 sizes every buffer and grant for the widest round and puts `rounds.width_facts()` (`draft_widths`, `width_policy`)
 in its info; the driver's telemetry gives the policy and the rounds run at each width (`drafts.rounds_by_width`).
+
+Ragged verify (`packed=True`, model-template's option `ragged_verify`; off by default, rectangular rounds unchanged):
+a rectangular round verifies width + 1 columns of every row, a row that keeps fewer drafts included. A packed round
+verifies only the columns each row drafts (one for a row that does not draft, is held or has finished), packed row
+after row into a bucket of total tokens captured as a graph of its own (`RoundBatch.fill_packed`: a table the round
+computes once gives each packed token its round slot, column and position). Only the model's verify is packed: the
+model computes the packed tokens and hands its logits and draft features back as [rows][width + 1]
+(`RoundBatch.unpack`), the driver marks the predictions of the columns it did not verify cut, and the draft,
+sampler, accept, score, advance and commit steps keep their rectangular views, so a row's tokens are the same as in a
+rectangular round, greedy and sampled (the race draw too). Each round's pack chooses the next round's bucket per row
+count, the cheapest captured round holding what its rows draft (`host_buckets`, which Core's native rounds read with
+the widths and launch through `launch_packed`). The buckets and their count come from the driver's measurements at
+load (`pack_rounds`): the rectangular rounds' calibrated times name the candidates (the totals of the same row count's
+narrower captured widths whose rounds measured cheaper), best saving first, captured while the packed captures have
+taken less device memory than the rectangular ones took, then timed (`packed-costs`, a recorded decision as
+`width-costs`). With `LoadWidth` the policy prices a packed round by its packed rows: it adds the rows' next draft
+depths likeliest first while tokens per unit of round time rise and gives each row the depths it took as its own
+width (`row_limits()`), so a row whose drafts keep failing costs one column. Every slot the model's verify calls
+provides `packed:<slot>` and the model's own `round_problems(packed=True)` gives no reason (model-template names a
+layer block that reads a round's rows as rows x (width + 1): indexed-attention where it selects blocks); else, and for
+a verifier that accepts on the device (trees keep their own packing), the rounds stay rectangular and
+`rounds.packed_refused` (the facts' `rounds.packed`, the info's `ragged_verify`) names why. The telemetry's
+`rounds.packed` counts the packed rounds, the columns they verified and the columns their rectangular rounds would
+have.
 
 Before capturing, the driver checks the selection (`rounds.problems`, `crit_plugins.rounds.round_problems`): every slot
 the model's verify calls (`uses`, by default every computing slot) provides `rounds:<slot>`, the sampler
@@ -1544,7 +1744,7 @@ where none does, each with its torch fallback ([kernels and plugins](#kernels-an
 | Slot | Library plugin | Device form |
 | --- | --- | --- |
 | `kv_cache` | `attention-state` | A paged KV pool of every sequence: BF16, FP16, FP32 and FP8 E4M3 pages with the layer's scales (static ones from the checkpoint through `kv:scales`), FP8 E4M3 (`fp8:row`), INT8 or NVFP4 (`nvfp4`, quality mode speed's: E2M1 codes with an E4M3 scale per 16 values) pages with one scale per position and KV head, copy-on-write forks, pools of keys only and rows at chosen slots (`kv:keys`); rows of up to its `window` tokens read as window rows; with `step_rows`, a step's slots and window rows' metadata in device buffers at fixed addresses, so a model replays its decode steps from CUDA graphs; round slots for captured rounds (up to `round_rows`, pages reserved at bind, slots computed and lengths committed on the device) and prompt buffers for captured prompt chunks; over FP8 and INT8 pages a fresh buffer of a prompt chunk's own 16-bit keys and values (`fresh_mib`, off by default: 0 reads the chunk from the pages, which keeps a scored continuation on the served decode's reads; facts `prompt_kv`, `prompt_kv_fresh_tokens`); its unused pages lent to a device expert cache (`spare`, `lendable()`, `on_reserve()`); pools of sliding-window layers whose sequences are rings of pages (`kv:sliding`: `sliding`, `span`, `positions`; fact `kv_sliding_bytes_per_sequence`); pages written by crit's kernel paged-kv-attention where it loads; `kv_bytes_per_token` in its facts |
-| `attention` | `softmax-attention` (base), `partitioned-attention` | Each row's queries over its sequence's pages read in place (one device form, attention-state's code/device_attention.py): FlashInfer's paged prefill over 16-bit and FP8 prompt rows when FlashInfer is installed (the KV split pinned, so a row does not depend on the rows beside it); decode and verify windows of every page type through crit's kernel paged-kv-attention's split-KV reader (KV partitions walking each row's length on the device, merged by their log-sum-exps; block lists take PIECE_PARTITIONS in every launch, so prompt, step and round rows sum a list in one order), in a step as in a captured round, so a decode row's bits are the same in both and plain, log-probability and replay requests decode what a drafted round decodes (softmax-attention's `decode: flashinfer` reads a step's window rows with FlashInfer's decode instead, for engines that decode in steps only), with tree masks and block lists; fp8:row and INT8 prompt rows through its prompt reader; otherwise the rows gathered and torch's SDPA, or a masked softmax over the page tables that captures in a CUDA graph. Captured prompt chunks read the staged prompt table on the device. `prompt_reader`: `prefill` (the default) reads prompt rows through a prompt reader, the fastest and another reduction than decode rows'; `decode` reads a step's prompt rows and captured chunks in the decode's reduction (window rows of up to 64 columns through the split-KV reader, or its torch fallback), so a scored token equals the same token served, bit for bit (facts `prompt_reads`, `served_vs_scored`) partitioned-attention is the same on one GPU, with log-sum-exps and `merge` for partials of other devices |
+| `attention` | `softmax-attention` (base), `partitioned-attention` | Each row's queries over its sequence's pages read in place (one device form, attention-state's code/device_attention.py): FlashInfer's paged prefill over 16-bit and FP8 prompt rows when FlashInfer is installed (the KV split pinned, so a row does not depend on the rows beside it); decode and verify windows of every page type through crit's kernel paged-kv-attention's split-KV reader (KV partitions walking each row's length on the device, merged by their log-sum-exps; block lists take PIECE_PARTITIONS in every launch, so prompt, step and round rows sum a list in one order), in a step as in a captured round, so a decode row's bits are the same in both and plain, log-probability and replay requests decode what a drafted round decodes (softmax-attention's `decode: flashinfer` reads a step's window rows with FlashInfer's decode instead, for engines that decode in steps only), with tree masks and block lists; fp8:row and INT8 prompt rows through its prompt reader; otherwise the rows gathered and torch's SDPA, or a masked softmax over the page tables that captures in a CUDA graph. Captured prompt chunks read the staged prompt table on the device. `prompt_reader`: `prefill` (the default) reads prompt rows through a prompt reader, the fastest and another reduction than decode rows'; `decode` reads a step's prompt rows and captured chunks in the decode's reduction (window rows of up to 64 columns through the split-KV reader, or its torch fallback), so a scored token equals the same token served, bit for bit (facts `prompt_reads`, `served_vs_scored`). `prompt_precision` (default `16-bit`; `int8`, `int8-fp8`, `fp4-fp8` in quality mode speed only, never chosen by itself) reads prompt chunks through paged-kv-attention's `low-prefill` (SageAttention2's INT8 Q K^T over smoothed keys and FP8 P V, row-exact) where its feature check serves the pool, the 16-bit prompt reader elsewhere (attention-state's README, "Low-precision prompt chunks"); a model plugin takes it through the attention slot, with no option of its own. partitioned-attention is the same on one GPU, with log-sum-exps and `merge` for partials of other devices |
 | `projections` | `projections-dense` (base), `quantized-projections`, `host-expert-arithmetic` (cpu) | BF16 matrices (`out_dtype` FP32 for logits, on the CPU too). quantized-projections: stored BF16, FP8 (per channel or tensor), MXFP8, NVFP4 and AWQ / GPTQ INT4 matrices (INT4 with a zero point a group, repacked at load); with `prompt_gemm: native` the quantized prompt GEMMs on crit's own kernels, and with `auto` (the default) only where they measured faster than the provider path; MXFP8 checkpoints' own activations with `mxfp8_activations: mxfp8`; prompt rows through cuBLASLt (torch's scaled matmul) with FP8 or NVFP4 activations, or with 16-bit activations on the matrix decoded a chunk of rows at a time (BF16, FP16 accumulation or FP8 rows by `prompt` and `prompt_roles`; FP8 matrices' W8A16 with `fp8_activations: bf16`); with `prompt_gemm: pinned` every format's prompt GEMMs on one split-K-free cuBLASLt algorithm per shape and format, chosen at load (pinned-gemm), and with `fixed_tiles` the BF16 and weight-only ones through fixed-tile-gemm, so a prompt row's bits are the same at every prompt length, chunk and padded bucket (`row_invariance` `prompt_rows`); decode rows (up to `decode_rows`, 16) through mma-rows' tensor-core tile or decode-gemv's GEMVs at the prompt rows' activations (`decode_activations: prompt`) or 16-bit ones, each row's bits alone and batched; short prompts through the tile as far as it measured faster (`tile_rows: auto`); every call path of a matrix run once at load, so no request compiles; the prompt arithmetic of every format in its facts (`prompt_arithmetic`); draft-only matrices re-encoded at load (`encode`). host-expert-arithmetic: stored NVFP4 / INT4 matrices weight only (the FP32 order) or W4A4 / W4A8 (the integer block order) on the CPU, BF16 a row at a time, every row's bits those of the row alone at any count |
 | `recurrence` | `sequential-recurrence` (base), `recurrent-state-recovery` | Every sequence's FP32 state and convolution window in a pool; decode tokens and verify windows of a step or a captured round in one column-scan launch (recurrent-scans where installed, else torch), the accepted prefix kept on the device (`commit`: deferred, checkpoints or recompute); prompt rows of up to `exact_rows` tokens (a stated value, 512 by default: the largest default prompt bucket; 0: none) through the same scan, so their bits are a decode's, and longer ones through fla's chunked kernel (sequential-recurrence; each of its autotuned Triton kernels pinned to one stated tile, `FLA_TILES`, since fla's autotune picks among tiles of other bits) or recurrent-scans' two-pass prefill (recurrent-state-recovery); which one a chunk runs and on which tiles follows from the configuration, never from a timing (a model whose chunk grid stays within `exact_rows` keeps every prompt row exact and a prefix's rows equal to the whole prompt's) |
 | `router` | `topk-router` (base) | Softmax or sigmoid routing, correction bias, group limits, renormalization: one launch of crit's kernel topk-routing where it loads and the rule has no group limit, torch otherwise; capture-safe (a row of NaN logits still picks valid distinct experts, NaN ranking below -inf) |

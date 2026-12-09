@@ -9,6 +9,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "inference/core/python"))
+sys.path.insert(0, str(ROOT / "cli"))
 
 from crit_plugins import decisions, policy  # noqa: E402
 
@@ -120,6 +121,23 @@ class Decisions(unittest.TestCase):
         self.assertEqual(decisions.record_file(), self.path.resolve())
         with self.assertRaises(PluginError):
             package_decisions(package, {"decisions": "../decisions.json"})  # outside the package
+
+    def test_the_record_command_names_its_record_in_the_configuration(self):
+        from crit.decisions import name_record
+        from crit_core.engine import package_decisions, read_configuration
+        package = Path(self.tmp.name) / "package"
+        package.mkdir()
+        (package / "configuration.json").write_text(json.dumps({"plugins": {}}), encoding="utf-8")
+        self.assertFalse(name_record(package, Path(self.tmp.name) / "elsewhere.json"))   # outside the package
+        self.assertNotIn("decisions", read_configuration(package))
+        self.settle(50.0)
+        decisions.write(package / "decisions.json")
+        self.assertTrue(name_record(package, package / "decisions.json"))
+        configuration = read_configuration(package)
+        self.assertEqual(configuration, {"plugins": {}, "decisions": "decisions.json"})
+        self.assertEqual(package_decisions(package, configuration), (package / "decisions.json").resolve())
+        self.assertFalse(name_record(package, package / "other.json"))   # a named record stays the user's
+        self.assertEqual(read_configuration(package)["decisions"], "decisions.json")
 
 
 if __name__ == "__main__":

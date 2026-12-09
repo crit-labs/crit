@@ -48,7 +48,7 @@ Eval reads the same `settings.toml` as the run.
 
 | Action | Arguments / effect |
 | --- | --- |
-| `create` | `--record request.json [--from-engine ENGINE_DIR]`; new run and first segment; with an engine folder of a crit-hub checkout, the run starts from that engine ([origin engine](#origin-engine)) |
+| `create` | `--record request.json [--from-engine ENGINE_DIR] [--exactness strict\|relaxed]`; new run and first segment (`--exactness` over the request's: the run's [exactness setting](#exactness-setting), frozen); with an engine folder of a crit-hub checkout, the run starts from that engine ([origin engine](#origin-engine)) |
 | `preflight` | `[--budget-minutes 15] [--gpu-lock FILE] [--plugin-tests]`; before the build, on a created run: cuts the run's own checkpoint, packages the library's plugins at their defaults for it and serves it as `serve --check` does, with the scenarios its facts make meaningful, every size from the run; keeps the report in `preflight/KEY/` and records nothing else ([preflight](#preflight)) |
 | `resolve` | `--record inputs.json`; freezes verified model and input identities |
 | `next` | Prints the run's one next step: where the run and its open candidate stand ([states](#states)), the command to run and why; before the first candidate, `preflight` while the run has no [preflight](#preflight) report for this crit and checkpoint, and the newest report's counts and failed scenarios beside every step |
@@ -71,7 +71,7 @@ Eval reads the same `settings.toml` as the run.
 | `record-routes` | `--candidate ID --corpus FILE [--out PATH] [--routes N] [--max-tokens N] [--seconds N]`; serves an unsealed candidate under a check attempt with its routing plugin recording routes (the plugin of its selection declaring `record_routes` and `trace_path`), answers every prompt of a general corpus (a JSON list of texts, `{"text"}` or `{"messages"}`, unrelated to Eval) once and keeps the trace, default `work/routes/CANDIDATE.json`, as the attempt's evidence |
 | `switch-check` | `[--candidate ID] [--other ID] [--prompt TEXT] [--max-tokens N]`; after sealing, serves the candidate (default the selected one) through crit serve, switches to another sealed one (default the newest) and back, a greedy reply each, and fails where the candidate's two replies differ; written to `work/switch-check.json` |
 | `stop` | `--record stop.json` |
-| `resume` | `--candidates N [--minutes N] [--attempt-limit N] [--external-agent-stopped]`; new segment for N more candidates on the ladder (`--minutes`: its safety window). `--quality-budget JSON`, `--exactness MODE`, `--approved-by NAME` amend quality terms from this segment on, recorded as the segment's `amendment` |
+| `resume` | `--candidates N [--minutes N] [--attempt-limit N] [--external-agent-stopped]`; new segment for N more candidates on the ladder (`--minutes`: its safety window). `--quality-budget JSON`, `--exactness strict|relaxed`, `--speculative-match reported|required`, `--approved-by NAME` amend quality terms from this segment on, recorded as the segment's `amendment` |
 | `cost` | `--transcript PATH [--transcript PATH ...] [--agent NAME] [--prices JSON] [--until TIMESTAMP]`; accounts the run's build cost from the agent's transcripts and writes `cost.json` ([cost](#cost)) |
 | `replay` | `--at CANDIDATE` or `--before PLAN`, `--out DIR [--count N] [--agent CMD]`; copies the run as it stood when the candidate's Eval finished (or just before the plan was recorded) into `DIR/replay-1` ... `DIR/replay-N`, for an agent to say what it would do next with today's crit and crit-eval; `--agent CMD` starts any harness on every replay at once and collects; `--collect` checks and lists the plans the replays wrote ([replays](#replays)) |
 | `show`, `recover` | Inspect (with the newest [preflight](#preflight) report's counts, `preflight`); or prove abandoned ownership and rebuild active projections |
@@ -102,7 +102,8 @@ hashes; add them only where a field below requires one.
 | `targets` | Optional positive `decode_tps`, `prefill_tps`, `request_ms` thresholds |
 | `weights_policy` | Optional: what the engine may do to the stored target weights, the weights that compute every published token, a choice separate from the quality mode: `as_stored` (used as stored) or `transformable` (re-encoded or transformed, [below](#inputs-proposal-and-package)); omitted means `transformable` when `quality_mode` is `speed` (the default), else unspecified (no declaration required, no transform announced). Draft-only weights are outside it in every run |
 | `quality_budget` | Optional drift budget against Eval's reference: any of `ppl_ratio_max` (≥ 1), `kld_mean_max`, `kld_p99_max` (≥ 0); defaults Eval's for the run's quality mode: 1.4, 0.4, 4.0 in `speed`, 1.05, 0.05, 0.5 in `preserve`. Agents spend it on speed |
-| `exactness` | `reported` (default: speculative output may differ from plain greedy; the drift budget judges it) or `required` (any difference fails Eval's gate) |
+| `exactness` | `strict` (the default) or `relaxed`: the run's [exactness setting](#exactness-setting), independent of the quality mode. `create` records it in every run; `reported` and `required`, the speculative check's values under this name through crit 0.27, are refused with a message naming `speculative_match` |
+| `speculative_match` | In a `relaxed` run, `reported` (default: speculative output may differ from plain greedy; the drift budget judges it) or `required` (any difference fails Eval's `speculative_match` gate). A `strict` run judges it `required` whatever it names: a strict engine's verify rows have the bits of the same tokens decoded, so its speculative greedy output is its plain greedy output ([exactness setting](#exactness-setting)) |
 | `quality_mode` | `speed` (the default) or `preserve`: how much output drift from the checkpoint the user selected the engine may trade for speed ([quality modes](#quality-modes)). The user's choice, from the request or `settings.toml`'s `quality_mode`; `create` records it in every run, and a run record that states none, or another mode, is refused. `crit run ... eval` judges in it |
 | `eval_sampling` | Optional, the user's only: `{settings, approved_by}`, settings `temperature` (> 0, required) and any of `top_p`, `top_k`, `min_p`, as an object or `"temperature=0.6,top_p=0.95"`. Eval's sampled suite then measures at these settings instead of the model's `generation_config.json`: `crit run ... eval` requires data prepared with `crit eval prepare --sampling` and the same settings (and refuses overridden data without it), recon applies them to the served default, and results label them as an override |
 | `origin_engine` | Written by `create --from-engine`, never by hand: the crit-hub engine the run starts from ([origin engine](#origin-engine)) |
@@ -121,29 +122,45 @@ checkpoint. Both modes judge against the same reference, the checkpoint's stored
 activations ([Eval's quality](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#quality)).
 
 - `speed`, the default everywhere (new runs, `settings.toml`, crit eval): a budget that only keeps out a broken engine
-  (perplexity ratio 1.4, mean KL 0.4, p99 KL 4.0), output differences that part at near-ties allowed, and prefill's
+  (perplexity ratio 1.4, mean KL 0.4, p99 KL 4.0), and prefill's
   limits priced at the fastest prompt activations the mode admits on the quantized matrices (the stored format's own,
   FP8 or 16-bit) or a faster arithmetic quality shows passing, and the 16-bit matrices at FP8 in prefill and decode
   alike. The stored format's activations on quantized matrices, each format on its own tensor cores, FP8 KV, and,
-  where `weights_policy` allows, every 16-bit target matrix in FP8 (the head among them) are its starting arithmetic,
-  judged together by the candidate's Eval; 4-bit dense weights or KV are levers it measures.
+  where `weights_policy` allows, every 16-bit target matrix in FP8 (the head in NVFP4 with exactness `relaxed`), are its starting arithmetic, judged together by the candidate's Eval. `speed` with `relaxed` is a build
+  for the most tokens a second the model makes on the GPU, held only by this budget: 4-bit is its default precision,
+  and anything kept wider is a choice a measurement justifies.
 - `preserve`: a budget that keeps the output close to the checkpoint's (1.05, 0.05, 0.5), every precision change
   measured against it, and prefill's limits priced at 16-bit prompt activations.
 
-The mode also gives the exactness of the rows of an engine that asks for none
-([exactness](PLUGINS.md#exactness)): crit completes every candidate's `configuration.exactness` to a level for the
-decode rows and one for the prompt rows, taking the configuration's own where it states one and the mode's otherwise.
-`preserve` asks `exact` (decode rows `row-exact`, each prompt row the bits of the same token decoded). `speed` asks
-`row-exact` for both (a prompt row's bits follow nothing but the row, at any prompt length, but may differ from the
-same token decoded), so every plugin takes its faster prompt path and crit smoke judges decoding against prefilling
-by the drift quantized arithmetic rounds by. `repeatable` is a lever an engine takes with its speed measured and its
-checks passed. The package carries the completed configuration, so the engine is held to the
-level it was measured at wherever it is served.
+The mode gives no exactness: that is the run's [exactness setting](#exactness-setting) (through crit 0.27 the mode
+gave the levels, `exact` prompt rows in `preserve` and `row-exact` in `speed`, and allowed near-tie forks in
+`speed`).
+
+#### Exactness setting
+
+A run's exactness setting says what the engine's rows promise, apart from how far its output may drift
+([exactness](PLUGINS.md#exactness)). The user chooses it in the request (`exactness`) or at `create --exactness`; it is
+frozen there and changes only by a `resume --exactness ... --approved-by NAME` amendment.
+
+| Setting | What it promises | What it costs |
+|---|---|---|
+| `strict` (the default) | Decode rows `row-exact` and prompt rows `exact`: each prompt row has the bits of the same token decoded, its operands as well as its order. crit smoke, `serve --check` and Eval hold decoding against prefilling, a prefix against its prompt, the prompt cache, the request history and batched replies without a tolerance, and Eval's honesty check to 1e-3 nats | Every prompt path that reorders or narrows the arithmetic: the chunked delta rule in prefill, FP8 prompt projections, decode without its per-row activation pass |
+| `relaxed` | Repeatable rows: the same request gives the same output, but a prompt row may round apart from its decode row and a decode row with its batch. A decode gap is priced by the drift budget once smoke shows it is rounding; Eval bounds its honesty check and passes output differences that part at near-ties | Bit-for-bit agreement of the served and the scored paths. A real fault (a stale state, a race, a wrong prefix) fails in either setting |
+
+crit completes every candidate's `configuration.exactness` to a level for the decode rows and one for the prompt
+rows, taking the configuration's own where it states one and the setting's otherwise. A strict run refuses a
+candidate that asks less than strict, naming the phase and the level and how to amend the run; a relaxed run takes
+any levels, `repeatable` where nothing is asked. The package carries the completed configuration, so the engine is
+held to the level it was measured at wherever it is served, and its facts label the setting it keeps
+(`exactness.setting`). `crit run ... eval` passes the setting to Eval (`--exactness`), whose result records it, and
+`check --from-eval` refuses a result of another setting; ablations and smoke judge by it too. A strict run judges
+the speculative match `required` (Eval's `speculative_match` gate: every difference from plain greedy fails), a
+relaxed run by its own `speculative_match`. The run's records, its summary and its hub export state it.
 
 It gives the precision the plugins start from as well ([precision](PLUGINS.md#precision)): crit writes the mode into
 every candidate's configuration as `quality_mode`, whatever the configuration named, and a plugin's precision option
 left on `auto` follows it. In `speed` quantized-projections holds the output head and every other 16-bit target
-matrix in FP8, the KV pages and the MTP layer's are FP8 and its matrices NVFP4, and NVFP4 and FP8 experts run W4A4 and
+matrix in FP8 (the head in NVFP4, weight only, where the exactness setting is `relaxed`), the KV pages and the MTP layer's are FP8 and its matrices NVFP4, and NVFP4 and FP8 experts run W4A4 and
 W8A8 on their own tensor cores; in `preserve` everything stays as stored.
 
 Every run record, Eval result and crit-hub result states its mode, and one that states none, or another (the speed
@@ -263,7 +280,8 @@ Provider spend limits are the caller's responsibility.
 | Payload | Fields |
 | --- | --- |
 | Inputs | Nonempty `hardware_manifest`, `environment_manifest`; `case_manifests` mapping **every** fixed case ID to an ordered nonempty list of `{path, bytes, sha256}` under the run's `captured/`. In a run with an origin engine, crit adds `origin_checkpoint`: whether the model is the exact checkpoint the engine was measured on |
-| Proposal | `label`, `rationale`, `strategy`, `configuration` object, `store_decisions` object; `plan_id` (the [plan](#plan) it is built from); `lever_fates` (every lever of the plan `built`, `pruned` or `deferred`, with the reason unless built); optional `parent_candidate_id` (the plan's parent where the proposal leaves it out; another one is refused), `origin_candidate_id` (earlier retained candidates); `weights` (`as_stored` or `transformed`, required when `weights_policy` is `as_stored`); `lineage` (`origin-engine`: the candidate is the origin engine's source as imported, in a run created with `--from-engine`). A run whose model is a folder needs `work/recon.json` (`recon`) before its first candidate; crit adds its `frozen` block as `configuration.recon` (a supplied `recon` must equal it) and `extensions.recon` with its path and SHA-256. crit also completes a plugin package's `configuration.exactness` to `{"decode": level, "prompt": level}`: the levels it states, and the [quality mode's](#quality-modes) for a phase it leaves out; and it writes the run's mode as `configuration.quality_mode` and the plan's `prompt_activations` as `configuration.prompt_activations` (a configuration that states others is refused), which Core holds the engine to wherever it loads, and the run's `vram_headroom_bytes` as `configuration.vram_headroom_bytes` (another value is refused), which the device keeps free at every moment of the engine's steps |
+| Proposal | `label`, `rationale`, `strategy`, `configuration` object, `store_decisions` object; `plan_id` (the [plan](#plan) it is built from); `lever_fates` (every lever of the plan `built`, `pruned` or `deferred`, with the reason unless built); optional `parent_candidate_id` (the plan's parent where the proposal leaves it out; another one is refused), `origin_candidate_id` (earlier retained candidates); `weights` (`as_stored` or `transformed`, required when `weights_policy` is `as_stored`); `lineage` (`origin-engine`: the candidate is the origin engine's source as imported, in a run created with `--from-engine`). A run whose model is a folder needs `work/recon.json` (`recon`) before its first candidate; crit adds its `frozen` block as `configuration.recon` (a supplied `recon` must equal it) and `extensions.recon` with its path and SHA-256. crit also completes a plugin package's `configuration.exactness` to `{"decode": level, "prompt": level}`: the levels it states, and the [exactness setting's](#exactness-setting) for a phase it leaves out (below a strict run's setting it is
+refused); and it writes the run's mode as `configuration.quality_mode` and the plan's `prompt_activations` as `configuration.prompt_activations` (a configuration that states others is refused), which Core holds the engine to wherever it loads, and the run's `vram_headroom_bytes` as `configuration.vram_headroom_bytes` (another value is refused), which the device keeps free at every moment of the engine's steps |
 | Package recipe | `build: {toolchain: {...}, dependencies: [...], command: [...]}`, nothing else: Core's loader runs the package and says what it serves |
 
 In an `as_stored` run, a candidate declaring `transformed` weights (requantized,
@@ -381,7 +399,7 @@ There is one set of plan rules. Every run follows it, whatever crit release crea
 | `needed` | `{"decode": {"needed": bool, "evidence": text}, "prefill": {...}}` |
 | `gaps` | `[{kpi, gap, answer, detail}]` with optional `evidence` (a file in the run) and `cause_terms`. `gap` is an Eval gap's `name`, or one of crit's own: `limit` (why the rest of a family's limit is out of reach, answer `cause`), `activation:FORMAT` (a prompt activation format rejected on a quality measurement), `activation:served` (answer `cause`: what the parent served beside its plan's `prompt_activations`, none at `bf16`, and why) or `placement:cpu` (the CPU expert tier rejected). `answer` is `cause` (its physical cause) or `rejected` (measured and rejected) |
 | `strategy` | `{current: {name, ceiling, evidence}, alternative: {name, ceiling, evidence, limits?}, choice, reason}`; `ceiling` is text: a number, its unit and where it comes from; `choice` is `current` or `alternative`; `limits` below |
-| `levers` | `[{id, technique, description, changes, group, confidence, provider, yardstick?, kind?, serves?}]`. `changes` maps KPIs (`decode`, `prefill`, `ttft`, `context_decode`, `context_ttft`) to `{change, source}`: the projected relative change in the KPI's improving direction (0.12 = 12% better), its source `measured:PATH` (a file of the run that measured it, such as an ablation report of the lever as an option variant), `eval-gap:NAME` or `estimate`. `group` names levers that only pay together; `confidence` is `low`, `medium` or `high`. `provider` says what supplies a speed lever's code: `inference:ENTRY`, `hub:ORG/NAME`, `lib:NAME` ([Kernels' sources](../kernels/SOURCES.md)) or `own: ...`, which carries `yardstick` `{evidence, detail}`: the measured best existing provider for the operation, or the providers checked and why none fits. `kind` `requirement` marks work a rule requires that Eval does not score, with `serves` naming it (`gate:NAME` or `check:NAME` for the repair of a gate or check the parent failed); its `changes` may be empty |
+| `levers` | `[{id, technique, description, changes, group, confidence, provider, yardstick?, kind?, serves?}]`. `changes` maps KPIs (`decode`, `prefill`, `ttft`, `context_decode`, `context_ttft`) to `{change, source}`: the projected relative change in the KPI's improving direction (0.12 = 12% better), its source `measured:PATH` (a file of the run that measured it, such as an ablation report of the lever as an option variant), `eval-gap:NAME` or `estimate`. `group` names levers that only pay together; `confidence` is `low`, `medium` or `high`. `provider` says what supplies a speed lever's code: `inference:ENTRY`, `hub:ORG/NAME`, `lib:NAME` ([Kernels' libraries](../kernels/README.md#libraries)) or `own: ...`, which carries `yardstick` `{evidence, detail}`: the measured best existing provider for the operation, or the providers checked and why none fits. `kind` `requirement` marks work a rule requires that Eval does not score, with `serves` naming it (`gate:NAME` or `check:NAME` for the repair of a gate or check the parent failed); its `changes` may be empty |
 | `rejected` | `[{name, reason, bound_by?, evidence?}]`: alternatives considered and not planned; `bound_by` `{family, term}` names the round term that bound the measurement |
 | `forecast` | `{KPI: {low, expected, high}}` in Eval's units (tok/s; ms for `ttft` and `context_ttft`) for `decode`, `prefill`, `ttft`, and `context_decode`, `context_ttft` when the parent's Eval measured them |
 | `forecast_justification` | Optional: why a forecast that expects more gain on p2 than on p1, or lets a p1 KPI fall, is worth building |
@@ -567,10 +585,11 @@ are bound, not that crit repeated the computation.
 
 `check --from-eval` judges each gate by the Eval gates its criteria name, from the retained result
 of a `crit run eval` attempt on the current package under the run's current quality terms (its quality
-mode, drift budget and exactness, every resume's amendment applied):
+mode, drift budget, exactness setting and speculative match, every resume's amendment applied):
 `arithmetic` by `quality` and `sampling`; `functional` by `coverage`, `repeatable`, `request_history`,
 `prompt_cache`, `retrieval`, `lower_context` and `concurrency` (every engine batches: batched replies equal serial
-ones and more clients serve more tokens a second) (and `exactness` when the run requires it); `resources`
+ones and more clients serve more tokens a second), `exactness` where the result has it (an engine that states its
+levels keeps the run's setting, crit-eval-v0.10.0 on) and `speculative_match` when the run requires it; `resources`
 by `capacity` and the device memory left free at the required context against `vram_headroom_bytes`
 (host memory comes from `measure`). A failed Eval gate fails the check, an unmeasured one leaves it
 `unverified`; the check cites the result at `artifact_verified`.
@@ -784,7 +803,8 @@ quality mode it was judged in (a card's result that states none is refused) and,
 each for `decode` and `prompt`, kept as `{decode, prompt}`), which are copied into the run
 under `captured/origin/` as the numbers before the run's work; the agent request names each one's mode and levels,
 says that a result judged in another mode than the run's does not compare with its Evals, and names a level the
-engine was measured at that is below the one the run's mode gives. The agent request tells the
+engine was measured at that is below the levels of the run's exactness setting, which a strict run refuses as
+asked. The agent request tells the
 agent to check the source out at that commit and make it the first candidate, declared with
 `"lineage": "origin-engine"` in its proposal: its rung takes a small Eval (stage 1), so the run has a baseline
 measured in its own mode before any change. At

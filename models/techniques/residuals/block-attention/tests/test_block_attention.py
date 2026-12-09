@@ -28,7 +28,7 @@ class PhaseTests(unittest.TestCase):
         from crit.models import mounted
         module = mounted("block_attention")
         residual = module.BlockAttention.__new__(module.BlockAttention)
-        residual.ops = object()
+        residual.ops, residual.m = object(), SimpleNamespace(rows_alone=False)
         messages, gates = SimpleNamespace(shape=(20,)), {"down": None}
 
         def ctx(groups):
@@ -37,5 +37,12 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(residual._fused_rows(messages, gates, ctx([(0, 3, False), (3, 4, True), (4, 20, True)])), 3)
         self.assertEqual(residual._fused_rows(messages, gates, ctx([(0, 20, True)])), 0)
         self.assertEqual(residual._fused_rows(None, gates, ctx([(0, 20, False)])), 0)
+        self.assertEqual(residual.exactness(), {"decode": "row-exact", "prompt": "row-exact"})
+        # strict (exactness): a prompt row's gates take the decode rows' fused kernel too, so it has their bits.
+        residual.m.rows_alone = True
+        self.assertEqual(residual._fused_rows(messages, gates, ctx([(0, 3, False), (3, 4, True), (4, 20, True)])), 20)
+        self.assertEqual(residual._fused_rows(messages, gates, ctx([(0, 20, True)])), 20)
+        self.assertEqual(residual.exactness(), {"decode": "row-exact", "prompt": "exact"})
         residual.ops = None
+        self.assertEqual(residual.exactness(), {"decode": None, "prompt": None})
         self.assertEqual(residual._fused_rows(messages, gates, ctx([(0, 20, False)])), 0)

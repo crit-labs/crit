@@ -43,11 +43,12 @@ def head_chain(view, head, sampler=None):
         if not callable(draw):
             raise ValueError("a sampled round draws its drafts from their laws: the sampler gives draft_device "
                              "(rounds:sampler)")
-    tokens = view.pending[:rows]
+    tokens, drafted = view.pending[:rows], []
     for depth in range(width):
         logits = head.logits(depth, tokens, view)
         tokens = draw(view, logits, depth) if draw is not None else torch.argmax(logits, dim=-1)
-        view.drafts[:rows, depth] = tokens
+        drafted.append(tokens)
+    torch.stack(drafted, dim=1, out=view.drafts[:rows, :width])   # every depth's drafts in one launch
 
 
 class HistoryCopies:
@@ -67,15 +68,23 @@ class HistoryCopies:
         long = dict(dtype=torch.int64, device=self.device)
         self.ring = torch.full((slots, capacity), PAD, **long)
         self.prompt_end = torch.zeros(slots, **long)
+        # Recalled tokens a slot holds before its own (bind's recall): ring position = sequence position + shift.
+        self.shift = torch.zeros(slots, **long)
+        self.ends = torch.zeros(slots, **long)   # each slot's tokens so far in the ring (recall included)
         self.offsets = torch.arange(capacity, **long)
         self.back = torch.arange(1, max(longest, history_window) + 1, **long)
 
     # Slots ------------------------------------------------------------------------------------------------------
-    def bind(self, slot, tokens):
+    def bind(self, slot, tokens, recall=()):
         """Round slot `slot` holds a sequence whose tokens so far are `tokens` (the pending token last): its
-        prompt for the copies' prompt rule (outside a capture)."""
-        tokens = list(tokens)
+        prompt for the copies' prompt rule, after `recall` (past text held before it, prompt to the rule too; outside
+        a capture)."""
+        room = max(0, self.span - len(tokens) - self.window)
+        recall = list(recall)[len(recall) - room:] if recall and room else []   # the nearest the context
+        self.shift[slot] = len(recall)
+        tokens = recall + list(tokens)
         n = len(tokens)
+        self.ends[slot] = n
         found = torch.full((self.capacity,), PAD, dtype=torch.int64)
         if n:
             keep = tokens[-self.capacity:]
@@ -87,6 +96,18 @@ class HistoryCopies:
     def move(self, source, target):
         self.ring[target].copy_(self.ring[source])
         self.prompt_end[target] = self.prompt_end[source]
+        self.shift[target] = self.shift[source]
+        self.ends[target] = self.ends[source]
+
+    def history(self, slot):
+        """The slot's own tokens (recall left out) as the ring holds them, read back to the host (outside a capture;
+        the most recent `capacity` of them)."""
+        end, shift = int(self.ends[slot]), int(self.shift[slot])
+        start = max(shift, end - self.capacity)
+        if end <= start:
+            return []
+        positions = torch.arange(start, end, device=self.device) % self.capacity
+        return self.ring[slot].index_select(0, positions).tolist()
 
     def commit(self, view):
         """The round's emitted tokens into each row's history: positions frontier - n_emitted + 1 .. frontier (the
@@ -94,7 +115,8 @@ class HistoryCopies:
         rows, cols = view.rows, view.width + 1
         count = view.n_emitted[:rows]
         column = self.offsets[None, :cols]
-        positions = (view.frontier[:rows] - count + 1)[:, None] + column
+        positions = (view.frontier[:rows] + self.shift[:rows] - count + 1)[:, None] + column
+        self.ends[:rows] = view.frontier[:rows] + self.shift[:rows] + 1
         keep = column < count[:, None]
         index = positions.clamp(min=0) % self.capacity
         current = self.ring[:rows].gather(1, index)
@@ -106,7 +128,7 @@ class HistoryCopies:
         from their histories up to the pending token at view.frontier; capture-safe."""
         rows, cap, w, span = view.rows, self.capacity, self.window, self.span
         long = dict(dtype=torch.int64, device=self.device)
-        length = view.frontier[:rows] + 1                            # tokens so far, the pending one included
+        length = view.frontier[:rows] + 1 + self.shift[:rows]        # tokens so far, the pending one included
         first = (length - span).clamp(min=0)                         # the oldest position a round reads
         positions = first[:, None] + self.offsets[None, :span]       # [rows][span]: absolute positions, ascending
 

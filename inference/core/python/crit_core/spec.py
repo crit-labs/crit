@@ -14,7 +14,7 @@ for a user's choice when it crosses from one tool to another:
                 `provenance` says which of its values those are
     package     the package's configuration names it (an engine built outside a run, or a value whose provenance the
                 configuration does not record)
-    mode        the quality mode's default for it (a precision or exactness left to the mode)
+    mode        the default of the quality mode and exactness setting (a precision left to the mode)
     default     crit's default, the configuration naming none
     resolved    derived from the checkpoint and the selection by the plugin `by` names (its resolve())
     core        Core's own bound, the same for every engine (the cancel grace)
@@ -56,10 +56,11 @@ def _named(configuration, key, provenance, default=None, default_source="default
     return value(default, default_source)
 
 
-def _options(registry, chosen, mode, provenance):
+def _options(registry, chosen, mode, provenance, setting=None):
     """{plugin: {option: spec value}}: each selected plugin's options, set by the configuration (its provenance, else
     package) or left at the manifest's default (default, or mode where the default is auto and a quality mode is
-    stated: the mode resolves it)."""
+    stated: the mode resolves it, with the exactness setting the configuration's levels keep, `setting`: speed with
+    relaxed starts a precision lower than speed with strict)."""
     out = {}
     named = chosen.get("options") or {}
     for plugin in sorted({p for p in list(chosen["use"].values()) + list(chosen.get("base", {}).values()) if p}):
@@ -70,7 +71,8 @@ def _options(registry, chosen, mode, provenance):
             if name in own:
                 found[name] = value(own[name], provenance.get(f"options.{plugin}.{name}", "package"))
             elif option["default"] == "auto" and mode is not None:
-                found[name] = value("auto", "mode", note=f"resolved by quality mode {mode}")
+                note = f"resolved by quality mode {mode}" + (f" with exactness {setting}" if setting else "")
+                found[name] = value("auto", "mode", note=note)
             else:
                 found[name] = value(option["default"], "default")
         out[plugin] = found
@@ -95,13 +97,15 @@ def spec_of(package, model, configuration, resolved, *, context_tokens=None, con
     """engine_spec() over facts already resolved ({"facts", "by"}: crit_core.engine.resolve_package's, or the
     loader's own resolution), so a load records the spec it was held to without resolving again."""
     from pathlib import Path
+    from crit_plugins.exactness import label
     from crit_plugins.memory import HEADROOM, HOST_HEADROOM
     from crit_plugins.steps import GRACE, SECONDS
     from .engine import exactness_levels, quality_mode_of, registry_of, selection
     provenance = provenance_of(configuration)
     chosen, registry = selection(configuration, speculative), registry_of(package)
     mode = quality_mode_of(configuration)
-    options = _options(registry, chosen, mode, provenance)
+    levels = exactness_levels(configuration)
+    options = _options(registry, chosen, mode, provenance, label(levels))
     model_plugin = chosen["use"]["model"]
     values = {
         "quality_mode": _named(configuration, "quality_mode", provenance),
@@ -112,11 +116,11 @@ def spec_of(package, model, configuration, resolved, *, context_tokens=None, con
         "prompt_step_seconds": value(SECONDS, "core", note="the default bound of a prompt step; a model plugin's "
                                                            "span_seconds may set a tighter one"),
     }
-    levels = exactness_levels(configuration)
     if configuration.get("exactness") is not None:
         values["exactness"] = value(levels, provenance.get("exactness", "package"))
     else:
-        values["exactness"] = value(levels, "mode" if levels is not None else "default")
+        values["exactness"] = value(levels, "default", note="the strict setting's, which a configuration stating no "
+                                                            "exactness asks")
     if context_tokens:
         values["context_tokens"] = value(int(context_tokens),
                                          context_source or provenance.get("context_tokens", "user"))

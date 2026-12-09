@@ -114,11 +114,10 @@ def ablate(store, run_id, candidate_id, seconds=None, names=None, repetitions=RE
         found = ablation.variants(selection, registry, names=set(names) if names else {"full"})
         found += ablation.option_variants(selection, sets, registry)
         # A variant that sets the engine's exactness is served asking those levels over the candidate's own (which a
-        # candidate recorded before crit stated them takes from the run's quality mode).
+        # candidate recorded before crit stated them takes from the strict setting).
         if any(variant.get("exactness") for variant in found):
             from crit_plugins.exactness import setting
-            from .records import quality_mode
-            own = setting(configuration.get("exactness"), quality_mode(run["spec"]["correctness"]))
+            own = setting(configuration.get("exactness"))
             for variant in found:
                 if variant.get("exactness"):
                     variant["exactness"] = setting({**own, **variant["exactness"]})
@@ -619,10 +618,14 @@ def _bench(store, run_id, served, engine, port, load_ms, cases, smoke, smoke_tes
     row.update(state="measured", load_ms=round(load_ms, 1), cases=per_case, kpis=kpis)
     if smoke:
         from .recon import smoke_reference_of
-        from .records import quality_mode
+        from .records import exactness_setting
+        from .store import amendments
+        root = store.directory(run_id)
+        segment_id = max(p.stem for p in (root / "segments").glob("segment-*.json"))
         items = smoke_module.run(client, set(smoke_tests or ()), log=lambda line: log("crit smoke: " + line.strip()),
-                                 reference=smoke_reference_of(store.directory(run_id)),
-                                 quality_mode=quality_mode(load_run(store.directory(run_id))["spec"]["correctness"]))
+                                 reference=smoke_reference_of(root),
+                                 exactness=exactness_setting(load_run(root)["spec"]["correctness"],
+                                                             amendments(root, segment_id)))
         row["smoke"] = {"passed": sum(i["state"] == "passed" for i in items),
                         "failed": [i["name"] for i in items if i["state"] == "failed"],
                         "skipped": sum(i["state"] == "skipped" for i in items),

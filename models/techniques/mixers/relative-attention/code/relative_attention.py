@@ -3,7 +3,7 @@
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `relative_attention`
 and composes the block relative-attention a layout names (README.md)."""
 import math
-from ..template.blocks import _tensor, row_sum
+from ..template.blocks import _tensor, row_sum, sigmoid
 
 
 def _clipped(torch, x, threshold, scale=None, tau=None, out_dtype=None, ops=None):
@@ -240,6 +240,15 @@ class RelativeAttention:
         conv = m.recurrence.convolve(self.layer, xf, weight, None, m.pools[key], ctx.batch, activation=None)
         return self.ops.scaled_add(conv, xf, 1.0 / math.sqrt(self.kernel + 1), x.dtype)
 
+    def exactness(self):
+        """The level of its positional bias (crit_plugins.exactness): crit's row-ops small_product (BF16 rows: a
+        row's bits its own, decode and prompt rows the same structure) or, in torch, the rows a token at a time where
+        row-ops is there or the model's rows_alone: decode rows row-exact, prompt rows exact. torch's one product of
+        all the rows otherwise (no row-ops, relaxed): its sums may follow the row count (repeatable)."""
+        if self.ops is not None or self.m.rows_alone:
+            return {"decode": "row-exact", "prompt": "exact"}
+        return {"decode": "repeatable", "prompt": "repeatable"}
+
     def forward(self, h, ctx):
         m, torch = self.m, self.m.torch
         q_in, k_in, v_in = h if isinstance(h, tuple) else (h, h, h)
@@ -261,6 +270,9 @@ class RelativeAttention:
         q = q.to(dtype).contiguous()
         if self.ops is not None and dtype == torch.bfloat16:
             bias = self.ops.small_product(r, self.proj)
+        elif m.rows_alone or self.ops is not None:   # a token at a time, as it is decoded (exactness)
+            bias = torch.cat([r[i:i + 1].to(dtype).float() @ self.proj for i in range(t)])
+            bias = bias.to(dtype).float().contiguous()
         else:
             bias = (r.to(dtype).float() @ self.proj).to(dtype).float().contiguous()      # [t][heads][extent]
         sink = rows[:, 2 * qw:2 * qw + self.heads].float()
@@ -282,8 +294,8 @@ class RelativeAttention:
         if self.ops is not None and dtype == torch.bfloat16:
             gated = self.ops.sink_gate(a, lse, rows[:, 2 * qw:2 * qw + self.heads], rows[:, qw:2 * qw])
             return ctx.mm(gated, self.o)
-        a = a.float() * torch.sigmoid(lse - sink)[..., None]                              # the sink: no value
-        gated = (a.reshape(t, qw) * torch.sigmoid(rows[:, qw:2 * qw].float())).to(dtype)
+        a = a.float() * sigmoid(lse - sink)[..., None]                                    # the sink: no value
+        gated = (a.reshape(t, qw) * sigmoid(rows[:, qw:2 * qw].float())).to(dtype)
         return ctx.mm(gated, self.o)
 
 BLOCKS = {"relative-attention": RelativeAttention}

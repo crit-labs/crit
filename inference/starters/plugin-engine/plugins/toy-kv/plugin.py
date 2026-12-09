@@ -31,6 +31,11 @@ class Rows:
         self.committed.pop(sequence, None)
         self.pending.pop(sequence, None)
 
+    def exactness(self):
+        """None in both phases (crit_plugins.exactness): its pool holds each row as written, in FP32, and computes
+        none of the rows' numbers."""
+        return {"decode": None, "prompt": None}
+
     def pool(self, layers, kv_heads, head_dim, tokens, device, dtype="fp32", value_dim=None):
         """The device form: every sequence's KV as one [kv_heads][dim] tensor per layer and position (FP32)."""
         return Pool(layers, kv_heads, head_dim, device, value_dim)

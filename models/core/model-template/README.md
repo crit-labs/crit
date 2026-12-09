@@ -27,6 +27,7 @@ residuals the core has.
 | A drafter technique | A draft block stored beside the checkpoint (the layout's draft `{block, prefix}` and the technique's own keys, a block a model technique's `DRAFTERS` gives: [block-drafter](../../techniques/drafters/block-drafter/README.md)) as the device draft head instead of an MTP layer: the core asks it whether the checkpoint stores it, the layer applications it taps (the core keeps their entry rows for any residual that gives its running row: residual.py), its bytes and spare cache positions, and makes its head (`feature_head`), which reads each prompt's feature rows (the tapped rows, then the final-normed row) as its chunks run, eager or captured; a captured chunk computes the head's cache rows of its positions inside its graph (`chunk_rows`: a head that reads no token after a position), so a replay leaves the host slices to copy and takes no step memory; a head that keeps its own cache of the committed positions extends `FeatureCache` (each verify column's feature rows, per draft layer the keys and values it makes of them, a ring for a layer that reads a window, written from a prompt's chunks and each round's catch-up) and gives its rows (`cache_rows`, placed by `keep`) | [code/model.py](code/model.py) `draft_block`, `feature_head`; [code/draft_cache.py](code/draft_cache.py) |
 | A companion drafter | A draft model published in a folder of its own beside the checkpoint (its config.json its own model_type) that a drafter technique reads: the layout's draft `{block, companion: MODEL_TYPE, names}`; the folder is option `draft_folder` (a run's `--drafter`), else the one beside the checkpoint that holds that model_type and that the technique's `fits(config, shape)` accepts; the technique reads it through `model.draft_companion` and is the device draft head as any drafter technique is (its facts add `draft_folder`) | [code/companion.py](code/companion.py) |
 | A published hidden-state drafter | A drafter in a published format Core's reader describes (`crit_core.model.drafters.read_drafter`: EAGLE-3, DFlash, DFlash 2, ...) in the folder option `draft_folder` names, which any model plugin drafts from whatever its layout's draft names (the selection's drafter: hidden-state-drafters, or greedy-head-drafter): the library's drafter technique registered under its format (`Drafter.format`, models/techniques/drafters) reads it through `model.draft_companion` (its tensors under the layout's `companions` `{FORMAT: {names}}` rules), and its taps, Core's residual-stream indices (tap k: the hidden state after k layers), are the rows on entry to layer applications k (`entry_taps`), which the target's verify and prompt chunks keep for the head (the fact `taps:hidden-states`, which every finished model plugin whose residual gives its running row provides) | [code/companion.py](code/companion.py) `published`, `entry_taps` |
+| Vocabulary shortlists | The output head's rows of a frequency shortlist (FR-Spec), gathered once at load in the head's encoding and multiplied alone, the other tokens' logits -inf: `draft_vocab` for the draft head (an MTP layer's, and a drafter technique's that predicts through the target's head, `raw_logits`), which the full head verifies, so strict keeps it; `head_vocab` for the target's emitted rows (decode, verify, sampling; a prompt's scores keep the full head), exactness relaxed only. The special and end tokens are always in; the rest ranks by `vocab_counts` (counts by id, `python code/shortlist.py MODEL OUT.json TEXT...`), else the lowest ids. The facts state each under `vocab_shortlists`. Measured (Qwen4-35B-A3B NVFP4, relaxed, RTX 5090, evidence wsl-evidence/2026-12-08-make-the-vocab-head-cheaper): generic shortlists (lowest ids or corpus counts, 16K to 64K rows) made decode 3 to 9 % slower through lost acceptance, mostly on non-English prompts, and `head_vocab` 32768 with a generic list looped German and Chinese output; counts of the engine's own outputs on its workload gave +8 % (`draft_vocab` alone, exact) and +12 % (with `head_vocab`, relaxed). Both stay 0 by default and pay only with counts that cover what the deployment emits | [code/shortlist.py](code/shortlist.py); [code/model.py](code/model.py) `_shortlists`, `_logits_rows` |
 | Kernels | A block asks the model for crit's kernel by its id (`model.kernel(id)`: built for this machine with the engine's tuning, or None and the block runs its torch form); the model plugin's plugin.json declares it, else the core's: the core declares [row-ops](../../../kernels/techniques/norms/row-ops/README.md), the row operations between the techniques' products (head clips, small products, sink-gated outputs, scaled adds, summary mixes, gated joins, span attention, grouped dynamic convolutions), whose FP64 references are the techniques' operations (their operations.json) | [code/model.py](code/model.py) `kernel` |
 | The serving contracts | Exact rows and prompt spans ([below](#the-serving-contracts)) | [code/rows.py](code/rows.py) |
 | The step model | Core's model interface over the blocks: the placement plan of every device tensor, the pools, `step`, `commit`, `retire`, `score`, admission, Core's captured rounds (greedy and sampled, drafted), captured prompt chunks, Core's prompt cache, constrained, replayed and plain requests, info, facts and telemetry | [code/model.py](code/model.py) |
@@ -56,6 +57,15 @@ rows and its prompt chunks are separate calls. The one exception is a debug requ
 ([decode through the prompt path](../../../docs/PLUGINS.md#decode-through-the-prompt-path), crit smoke's rounding or
 fault): its decode rows run as one-token prompt chunks in step(), after the step's other decode rows, never in a
 round slot (info `decode_via_prompt: true`).
+
+**The level of the model's own arithmetic.** The model plugin states it as every plugin that computes the rows'
+numbers does (`exactness()`, [Exactness](../../../docs/PLUGINS.md#the-models-own-blocks)): the lowest level a block of
+the target's layers states, None for a phase where only element-wise glue is its own. Where the engine asks a phase
+above `repeatable` (`rows_alone`), latent-attention's absorbed products, relative-attention's bias, indexed-attention's
+torch scores, block-attention's gates and the transformers fallback take their strict paths, each prompt row computed
+as the same row decoded (prompt `exact`); in `relaxed` their faster paths, stated `repeatable` (block-attention's
+`row-exact`). The blocks whose arithmetic is all the slots' are named in `blocks.GLUE`, and `tests/test_plugin.py`
+(`ExactnessTests`) holds every library block to stating its levels or being named there.
 
 **Prompt spans within the cancel grace.** Core cancels a request between steps, and crit serve retires the engine
 whose cancel does not settle within its grace (one second): `serve --check` fails a candidate whose slowest prompt
@@ -144,10 +154,15 @@ sweep is shared.
 (weights by name, the KV and state pools and the pools its blocks declare, `activations_mib` for a step's
 temporaries); the routed experts are left out of the plan where the experts plugin places them itself
 (`experts:offload`), which is begun with the device bytes the model still allocates and opened after its pools. A
-lookup table a block reads rows of (the token embeddings, a hashed n-gram table) is planned as `tables.<name>`, which
-a placement plugin may put off the device (device-placement's `off_device: "tables."`): the block then reads it where
-the checkpoint stores it through an embeddings plugin with `embeddings:host` (lookup-table-rows, from the files;
-memory-table-rows, read once into registered host memory). A prompt or a score that ends hands torch's cached blocks
+lookup table a block reads rows of (the token embeddings, a hashed n-gram table) is planned as `tables.<name>` at the
+bytes the embeddings plugin holds it in (its `held_bytes`: BF16 by default, its `rows` option), and every table goes
+through one path (`lookup_table`): on the device, in host memory or in files, where the plan put it. A placement plugin
+may put tables off the device (device-placement's `off_device: "tables."`: host memory while it holds them, else
+files), or the embeddings plugin's `place` option names one place for every table (device, host or files) whatever the
+placement's prefixes. A table off the device is read where the checkpoint stores it through an embeddings plugin with
+`embeddings:host`: in host memory (lookup-table-rows and memory-table-rows read it once into registered memory) or in
+files (lookup-table-rows' native row reader; memory-table-rows refuses a table it cannot hold). Every table's lookups
+give BF16 rows, the dtype every block computes with. A prompt or a score that ends hands torch's cached blocks
 back through Core's step plan (`LoadContext.steps.release()`) when the device has less free than the next step needs
 (the headroom and the step arena; the configuration's `release_below_mib` overrides it)
 ([step settings](../../../docs/PLUGINS.md#step-settings)).
@@ -172,11 +187,15 @@ with 20 alternatives, fixed-text and query scores, replays and Core's sampling f
 selection it drafts from the checkpoint's MTP layer in captured rounds (a drafter that asks the model's draft head:
 `greedy-head-drafter` for the layer's chain, `mtp-decode` with an `override` for long prompt copies over it; one that
 never asks it, mtp-decode at its default, is refused), decodes plainly on request, and states
-`draft_bytes_per_step`. Requests decode in Core's native rounds once their prompt is in, a greedy constrained
+`draft_bytes_per_step`. The draft steps predict through the target's own head (`draft_head` shared, the default; a drafter technique's `raw_logits` likewise), so a 4-bit or FP8 head the projections plugin holds is the drafts' head too and no copy is made; `draft_vocab` shortlists it for the drafts alone. Requests decode in Core's native rounds once their prompt is in, a greedy constrained
 request at width 0 where the sampler's rounds mask (token-constraints: Core stages its allowed set between rounds);
 other constrained requests, long replays and rows the rounds cannot hold decode through `step()`. Its info names the round counters its rounds'
 parts count (`round_counters`: an expert cache's `expert_reads` and `expert_hits`), which the round driver collects
-from the parts themselves.
+from the parts themselves. With option `ragged_verify` (off by default) a drafting engine's rounds are packed: the
+verify computes only the columns each row drafts and hands its logits and draft features back as [rows][width + 1],
+so a row's tokens are the rectangular round's ([ragged verify](../../../docs/PLUGINS.md#captured-rounds)); where a
+block reads a round's rows as rows x (width + 1) (indexed-attention selecting blocks) the rounds stay rectangular and
+the facts' `rounds.packed` says why.
 
 **Devices.** CUDA, and the CPU: there every block runs the same arithmetic over the slots' CPU forms, decoding goes
 through `step()` (captured rounds and prompt chunks are a GPU's) and no span is timed. It is how the plugin's tests
@@ -359,7 +378,9 @@ Each block checks its parity at load (seeded probe rows as served against the mo
 rounding, naming the layer). It serves stateless blocks; a module whose tensors the checkpoint stores otherwise is
 refused naming them (transformers fuses an MoE layer's experts where checkpoints keep them per expert: its conversion
 mapping is not read here yet), and stateful mixers need an adapter to Core's pools (the retro's fallback-design.md).
-transformers is imported only when a layout names the block. Tests: tests/test_model_template.py
+transformers is imported only when a layout names the block. An engine that asks a phase above `repeatable` calls
+the module a row at a time, as each row is decoded (decode `row-exact`, prompt `exact`); in `relaxed` one call over
+the step's rows (`repeatable`). Tests: tests/test_model_template.py
 `TransformersFallbackTests` (the Llama engine with every MLP through transformers keeps the reference) and
 `TransformersFallbackRefusalTests`.
 

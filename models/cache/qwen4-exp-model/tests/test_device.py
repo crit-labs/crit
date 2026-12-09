@@ -91,11 +91,18 @@ class StreamsTests(t.Layout):
             return {"projections": "quantized-projections"}
         return None
 
+    def _chunk_exactness(self):
+        """What the padded chunks ask of their rows with quantized-projections: row-exact prompts, each row's bits the
+        same at every prompt length (its pinned GEMMs), which is what a padded bucket needs (with the test's 16-bit
+        matrices quantized-projections keeps its prompt rows below strict's exact, and Core refuses that engine). None:
+        the class's."""
+        return {"decode": "row-exact", "prompt": "row-exact"} if self._exact_prompts() else None
+
     def _bucketed(self, **options):
         """An engine with prompt buckets and its captured chunks (model.prompts). A host device has no graphs: there
         the same padded chunks run with their calls made one by one (PromptGraphs.run_eager), counted as graph chunks."""
         cuda = self.device == "cuda"
-        engine = self.load(self._exact_prompts(), **options)
+        engine = self.load(self._exact_prompts(), exactness=self._chunk_exactness(), **options)
         graphs = engine.model.prompts
         if graphs is not None and not cuda:
             def run(sequence, frontier, tokens, before=()):
@@ -131,7 +138,7 @@ class StreamsTests(t.Layout):
             graphed.close()
             self.engines.remove(graphed)
             return
-        eager = self.load(self._exact_prompts(), prefill_chunk=16)
+        eager = self.load(self._exact_prompts(), exactness=self._chunk_exactness(), prefill_chunk=16)
         if self.device == "cuda":
             self.assertEqual((graphs.problems, sorted(graphs.graphs)), ([], [8, 16]))
         (long,) = self.prompts(1, 90)

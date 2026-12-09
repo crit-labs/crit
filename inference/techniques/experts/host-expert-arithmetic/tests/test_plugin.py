@@ -28,7 +28,8 @@ class HostExpertArithmeticTests(PluginTestCase):
             kernels.use_exactness(asked and {"decode": "row-exact", "prompt": asked})
             p = self.assemble()["projections"]
             self.assertEqual(p.prompt_gemm, gemm, asked)
-            self.assertEqual(p.exactness(), {})   # no matrix loaded: it states no level yet
+            # no matrix loaded: it computes no rows yet (None)
+            self.assertEqual(p.exactness(), {"decode": None, "prompt": None})
         kernels.use_exactness("declared")   # an option set to one GEMM is that GEMM, whatever is asked
         self.assertEqual(self.assemble(options={"prompt_gemm": "native"})["projections"].prompt_gemm, "native")
 

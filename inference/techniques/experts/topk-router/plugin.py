@@ -19,6 +19,21 @@ NAN_KEY, MASKED_KEY = -(1 << 31) + 1, -(1 << 31)   # selection keys: NaN below -
 BIASES = 256   # device copies of biases kept
 
 
+def _sigmoid(torch, x):
+    """sigmoid of an FP32 tensor: torch's on CUDA; on the CPU 1 / (1 + exp(-x)), since torch's CPU sigmoid computes a
+    call's last few values by another formula than the rest, so a row's values would move with the row count."""
+    return torch.sigmoid(x) if x.is_cuda else 1.0 / (1.0 + torch.exp(-x))
+
+
+def _row_sum(values):
+    """The sum over the last dimension as adds in its order, so a row's sum never follows the tensor's other
+    dimensions (a reduction kernel's layout can)."""
+    total = values[..., 0]
+    for j in range(1, values.shape[-1]):
+        total = total + values[..., j]
+    return total
+
+
 def order_keys(torch, values):
     """values (FP32) as int32 keys of the same order (-0 and +0 equal), NaN below every number, -inf included."""
     bits = torch.where(values == 0, torch.zeros_like(values), values).view(torch.int32)
@@ -99,6 +114,37 @@ class TopKRouter:
         ids, weights = self._torch_select(logits.float(), top, b, rule)
         return ids, weights if weights_dtype is None else weights.to(weights_dtype).float()
 
+    def device_rule(self, logits, top, bias=None, weights_dtype=None):
+        """(bias, rule) where select() would run crit's kernel on these logits as they are (their dtype one the kernel
+        reads, its weights rounding in its launch): the device bias (or None) and the rule as topk-routing's route
+        arguments (softmax, before, renormalize, epsilon, floor, scaling, round), for a launch that routes the rows
+        itself by the kernel core's routine (the experts slot's route=: the same ids and weights bit for bit). None
+        where select() would take another path (a group limit, torch, a cast of the logits)."""
+        import torch
+        if weights_dtype is torch.float32:
+            weights_dtype = None
+        rule = replace(self.routing, correction_bias=bias is not None)
+        tokens, experts = logits.shape
+        rule.validate(experts, top)
+        kernel = self.kernel
+        if (kernel is None or not logits.is_cuda or rule.selected_groups < rule.groups or experts > kernel.MAX_EXPERTS
+                or top > kernel.MAX_TOP or logits.dtype not in getattr(kernel, "DTYPES", ()) or logits.stride(-1) != 1
+                or weights_dtype not in (None, torch.bfloat16, torch.float16)):
+            return None
+        b = self._device_bias(bias, logits.device) if bias is not None else None
+        rounding = {None: 0, torch.bfloat16: 1, torch.float16: 2}[weights_dtype]
+        return b, (rule.scoring == "softmax", rule.score_before_selection, rule.renormalize, rule.renormalize_epsilon,
+                   rule.renormalize_floor, rule.scaling, rounding)
+
+    def exactness(self):
+        """The level its rows keep (crit_plugins.exactness): crit's kernel routes a token row in a warp of its own, and
+        torch's select reduces along each row only (a softmax and a top-k over the row, its sums as adds in column
+        order: _row_sum) and computes the CPU's sigmoid from exp (_sigmoid: one formula for every value whatever the
+        row count), so a token's ids and weights are its own at any row count (row-exact) and a prompt token, through
+        the same call, routes as the same token decoded (exact); the device tests hold a token alone to its bits in
+        calls of other lengths."""
+        return {"decode": "row-exact", "prompt": "exact"}
+
     def _torch_select(self, x, top, b, rule):
         """select() in torch operations: a rule with a group limit, the CPU, or no kernel."""
         import torch
@@ -106,14 +152,14 @@ class TopKRouter:
         if not rule.score_before_selection:
             scores = x
         else:
-            scores = torch.softmax(x, -1) if rule.scoring == "softmax" else torch.sigmoid(x)
+            scores = torch.softmax(x, -1) if rule.scoring == "softmax" else _sigmoid(torch, x)
         choice = scores + b if b is not None else scores
         keys = order_keys(torch, choice)   # NaN below every number, -inf included: a junk row still routes
         if rule.selected_groups < rule.groups:
             size = experts // rule.groups
             low = torch.full_like(choice, float("-inf"))
             ranked = torch.where(torch.isnan(choice), low, choice)   # a group's score counts a NaN as -inf
-            rank = ranked.view(tokens, rule.groups, size).topk(rule.group_score_top, -1).values.sum(-1)
+            rank = _row_sum(ranked.view(tokens, rule.groups, size).topk(rule.group_score_top, -1).values)
             kept = torch.sort(order_keys(torch, rank), dim=-1, descending=True, stable=True).indices
             kept = kept[:, :rule.selected_groups]
             allowed = torch.zeros(tokens, rule.groups, dtype=torch.bool, device=x.device).scatter_(1, kept, True)
@@ -124,9 +170,9 @@ class TopKRouter:
         elif rule.scoring == "softmax":
             weights = torch.softmax(x.gather(1, ids), -1)
         else:
-            weights = torch.sigmoid(x.gather(1, ids))
+            weights = _sigmoid(torch, x.gather(1, ids))
         if rule.renormalize:
-            weights = weights / torch.clamp(weights.sum(-1, keepdim=True) + rule.renormalize_epsilon,
+            weights = weights / torch.clamp(_row_sum(weights)[..., None] + rule.renormalize_epsilon,
                                             min=rule.renormalize_floor)
         weights = weights * rule.scaling
         return ids, torch.where(torch.isnan(weights), torch.zeros_like(weights), weights)

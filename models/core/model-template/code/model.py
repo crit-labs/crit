@@ -15,6 +15,7 @@ run through step(); fixed-text scores run the prompt path in the same spans; Cor
 ended requests' sequences in the pools. Every tensor kept on the device is planned through the placement plugin
 first, the experts excepted where the experts plugin places them itself (experts:offload)."""
 import time
+from pathlib import Path
 
 from crit_core.batch import DECODE, DEFERRED, PREFILL, READY, PageReservations, StepLayout, step_item
 from crit_core.native import Scores, StepResult
@@ -31,6 +32,7 @@ from .passes import Pass
 from .shape import PAGE, Shape
 from crit_plugins.steps import CONTRACT, GRACE, QUANTUM, StepBudget
 from .rows import RowGroups
+from . import shortlist as shortlists
 
 CORE_SAMPLING = ("temperature", "top_p", "top_k", "min_p", "seed")
 CONTINUATION = 8192   # replayed tokens a round slot holds
@@ -121,6 +123,17 @@ class Layer:
         self.kind, self.mixer, self.ffn, self.res, self.before = kind, mixer, ffn, res, list(before)
 
 
+def _gather_rows(torch, into, source, index):
+    """into[r] = source[r, index[r]] (into [rows][w], source [rows][n][w], index [rows] int64): one gather, written
+    in place where the dtypes agree."""
+    rows, width = into.shape
+    index = index[:, None, None].expand(rows, 1, width)
+    if into.dtype == source.dtype:
+        torch.gather(source, 1, index, out=into[:, None])
+    else:
+        into.copy_(source.gather(1, index).squeeze(1))
+
+
 class MtpHead:
     """The model's device draft head (draft:head-device) over the checkpoint's MTP layer, for captured rounds of up to
     `rows` rows at up to `widest` drafts. features[r][c] is the target's draft feature (the residual's: its
@@ -173,25 +186,31 @@ class MtpHead:
     def keep_features(self, view, hidden):
         rows, cols = view.rows, view.width + 1
         held = (view.hold[:rows] > 0)[:, None, None]
-        kept = self.verified if self.tree_mode else self.features
-        kept[:rows, :cols] = self.torch.where(held, kept[:rows, :cols], hidden)
+        kept = (self.verified if self.tree_mode else self.features)[:rows, :cols]
+        if hidden.dtype == kept.dtype:   # in place: one launch
+            self.torch.where(held, kept, hidden, out=kept)
+        else:
+            kept.copy_(self.torch.where(held, kept, hidden))
 
     def catch_up(self, view):
         rows, cols, w = view.rows, self.cols, self.width
         count = view.catch_up_count[:rows]
         base = view.frontier[:rows] - count
-        batch = self.catch.fill(rows, self.widest, base, view.catch_up_tokens[:rows])
+        # the previous round's tokens, which the round's advance rewrites only after the catch-up read them
+        batch = self.catch.fill(rows, self.widest, base, view.catch_up_tokens[:rows], fresh=True)
         out, feature = self.m._mtp(batch.tokens_t, self.features[:rows].reshape(rows * cols, w), batch)
-        last = (count - 1).clamp(min=0)[:, None, None]
-        self.hidden[:rows] = feature.view(rows, cols, w).gather(1, last.expand(rows, 1, w)).squeeze(1)
-        self.out[:rows] = out.view(rows, cols, -1).gather(1, last.expand(rows, 1, out.shape[-1])).squeeze(1)
+        last = (count - 1).clamp(min=0)
+        _gather_rows(self.torch, self.hidden[:rows], feature.view(rows, cols, w), last)
+        _gather_rows(self.torch, self.out[:rows], out.view(rows, cols, -1), last)
 
     def logits(self, depth, tokens, view, parents=None):
         rows = view.rows
         if parents is not None:
             return self._tree_logits(depth, tokens, view, parents)
         if depth:
-            batch = self.chain.fill(rows, 0, view.frontier[:rows] + (depth - 1), tokens[:rows, None])
+            # depth 1 reads the frontier itself as its positions (no add): the round's advance moves it only later
+            frontier = view.frontier[:rows] if depth == 1 else view.frontier[:rows] + (depth - 1)
+            batch = self.chain.fill(rows, 0, frontier, tokens[:rows, None], fresh=True)
             self.out[:rows], self.hidden[:rows] = self.m._mtp(batch.tokens_t, self.hidden[:rows], batch)
         return self.m._logits_rows(self.out[:rows], draft=True)
 
@@ -263,6 +282,9 @@ def _host_available():
 
 
 class ComposedModel(Shape):
+    head_shortlist = draft_shortlist = None   # the heads' vocabulary shortlists (head_vocab, draft_vocab): none
+    shortlist_facts = {}
+
     def __init__(self, context, options, parts, layout, blocks=None, folder=None, residuals=None):
         import torch
         from crit_core.model import parse_model_config
@@ -281,8 +303,23 @@ class ComposedModel(Shape):
         self.fused_norms = "norms:fused" in parts.facts("norms")
         # The projections' activation forms the norms plugin's row functions also write (crit_plugins.quantized)
         self.quantize_forms = tuple(getattr(self.norms, "quantize", ()) or ())
-        from crit_plugins.kernels import quality_mode
+        # The element-wise calls the projections may do in their own launch, which the blocks ask Context.fuses about
+        from crit_plugins.fused import attention_fusable, experts_fusable, fusable
+        self.fusable = fusable(self.norms, parts.facts("projections"))
+        # ... the experts' epilogues the experts plugin may do in its combine (Context.experts_fuse)
+        self.experts_fusable = experts_fusable(self.norms, parts.facts("experts")) if self.experts is not None else ()
+        # ... and the attention's epilogues the attention plugin may do in its last launch (Context.attention_fuses)
+        self.attention_fusable = attention_fusable(self.norms, parts.facts("attention"))
+        # Whether a block's independent work may run on a second stream (crit_plugins.branches, Context.beside)
+        from crit_plugins.branches import usable
+        self.branches = (bool(options["branches"]) and self.device.type == "cuda"
+                         and usable(parts, ("projections", "norms")))
+        from crit_plugins.kernels import exactness as asked_exactness, quality_mode
         self.speed = quality_mode() == "speed"
+        # The blocks' strict paths (blocks.py: exactness): each row computed on its own, as a decode row is, where the
+        # engine asks its rows more than relaxed's floor; their fast paths where it asks nothing or relaxed
+        asked = asked_exactness()
+        self.rows_alone = asked is not None and any(level != "repeatable" for level in asked.values())
         # Speed mode: short convolutions read their 16-bit rows as they are (their outputs in 16 bits), not FP32 copies
         self.conv_rows_as_stored = self.speed
         self.offload = "experts:offload" in parts.facts("experts")
@@ -433,7 +470,7 @@ class ComposedModel(Shape):
         # The token embeddings: a lookup table a placement may put off the device where they can be read in place,
         # else a device weight like any other.
         self.embed_plan = "tables.embed_tokens" if self._embed_in_place(embed_name) else "embed_tokens"
-        tensors[self.embed_plan] = ck.nbytes(embed_name)
+        tensors[self.embed_plan] = self._table_bytes([embed_name], ck.nbytes(embed_name))
         # A head of padded rows: in speed mode up to a multiple of 16 where the file stores that many (an FP8 head's
         # rows, quantized-projections' cuBLASLt shape), the logits cut back to the vocabulary
         head_name = self.head_base if not tied else prefix + "embed_tokens"
@@ -441,7 +478,8 @@ class ComposedModel(Shape):
         if self.speed and self.vocabulary % 16:
             self.head_rows = min(-(-self.vocabulary // 16) * 16, self.matrices.rows(head_name))
         self._held_bytes(tensors, head_name, tied, tuple(experts_prefixes))
-        tensors.update({name: nbytes for name, (nbytes, _) in tables.items()})
+        tensors.update({name: self._table_bytes(sorted(n for n in ck.names() if n.startswith(at) and n.endswith("weight")),
+                                                nbytes) for name, (nbytes, at) in tables.items()})
         tensors.update({"kv": kv_bytes, "states": state_bytes, "activations": self.activations})
         # A drafter technique's cache positions a round slot: the KV's, a round's width and the rows its pass writes
         # past the pending token (spare)
@@ -451,6 +489,12 @@ class ComposedModel(Shape):
         if self.mtp and options["draft_head"] != "shared":
             head_bytes = ck.nbytes(self.head_base + ".weight" if not tied else embed_name)
             tensors["draft_head"] = head_bytes // 2 if options["draft_head"] == "nvfp4" else head_bytes
+        # The vocabulary shortlists (shortlist.py): each the head's rows of its ids, a copy beside the full head
+        self.shortlist_asked = self._shortlists_asked(options, asked)
+        for key, size in self.shortlist_asked.items():
+            stored = ck.nbytes(self.head_base + ".weight" if not tied else embed_name)
+            tensors[key] = -(-stored * min(-(-size // shortlists.ROWS_MULTIPLE) * shortlists.ROWS_MULTIPLE,
+                                           self.vocabulary) // max(self.vocabulary, 1))
         if self.mtp and self._draft_moe():
             self.expert_ids[self.layers] = self.expert_slots
             self.expert_slots += 1
@@ -484,7 +528,7 @@ class ComposedModel(Shape):
                                device_bytes=kv_bytes + state_bytes + self.activations,
                                decode_rows=self.concurrency * rows, top=moe.experts_per_token, **stored)
         free = self._free()   # after the load's own temporaries go back to the device
-        placed = self.placed = parts["placement"].plan(tensors, {"device": free, "host": _host_available()})
+        placed = self.placed = self._place_groups(tensors, free)
         if any(place != "device" for name, place in placed.items() if not name.startswith("tables.")):
             raise ValueError("model-template keeps every weight, the KV and the states on the device (routed experts "
                              "off it through an experts plugin that places them: expert-offload)")
@@ -525,6 +569,7 @@ class ComposedModel(Shape):
                 self.draft_matrix = self._head_slices(int(options["draft_head_slices"]), options["draft_head"],
                                                       head_name)
         self.draft_bytes = self._draft_bytes(tied, embed_name) if self.mtp else 0
+        self.head_shortlist, self.draft_shortlist = self._shortlists(context, head_name)
         # A drafter technique's head (feature_head: it reads the prompts' feature rows, the residual's tapped rows
         # then the final-normed row): its weights and the head folded through ours, while the checkpoint is open
         self.feature_head = None
@@ -652,7 +697,8 @@ class ComposedModel(Shape):
                                 width_policy=width_policy(options["width_policy"]))
             self.rounds = Rounds(self, self.sampler, rows=self.concurrency, widest=self.width, device=self.device,
                                  pools=pools, parts=parts, uses=uses, stops=STOPS, logprobs=TOP,
-                                 vocabulary=self.vocabulary, sampled=True, continuation=CONTINUATION, **drafting)
+                                 vocabulary=self.vocabulary, sampled=True, continuation=CONTINUATION,
+                                 packed=bool(options.get("ragged_verify")) and bool(drafting), **drafting)
 
         # -- captured prompt chunks ----------------------------------------------------------------------------------------
         self.prompts, self.prompts_refused, self.chunk_rows = None, None, False
@@ -865,24 +911,93 @@ class ComposedModel(Shape):
         return (rows and hasattr(info, "data_begin") and len(info.shape) == 2
                 and "embeddings:host" in self.parts.facts("embeddings"))
 
+    def _table_bytes(self, names, nbytes):
+        """The plan's bytes of a lookup table (its row tensors `names`, stored in `nbytes`): what the embeddings plugin
+        holds it in (its held_bytes: lookup-table-rows' `rows` option, BF16 by default), else as stored."""
+        held = getattr(self.parts["embeddings"], "held_bytes", None)
+        if held is None or not names:
+            return nbytes
+        info = self.ck.headers[names[0]]
+        if len(info.shape) != 2:
+            return nbytes
+        stored = "gguf" if getattr(info, "stored", False) else info.dtype
+        return held(stored, sum(int(self.ck.shape(n)[0]) for n in names), int(info.shape[1]), nbytes)
+
+    def _place_groups(self, tensors, free):
+        """Where each planned group lives: the placement plugin's plan, with every lookup table (a `tables.` group)
+        where the embeddings plugin's `place` option puts them when it names a place (device, host or files): a table
+        on the device is planned as a device group whatever the placement's off_device; one off it is left out of the
+        device's plan, and in host memory must fit what the host has available."""
+        place = getattr(self.parts["embeddings"], "place", "auto") or "auto"
+        if place == "auto":
+            return self.parts["placement"].plan(tensors, {"device": free, "host": _host_available()})
+        if place not in ("device", "host", "files"):
+            raise ValueError(f"model-template: the embeddings plugin places tables on the device, host or files, not "
+                             f"{place!r}")
+        tables = {name: tensors.pop(name) for name in [n for n in tensors if n.startswith("tables.")]}
+        if place == "device":   # a name no off_device prefix matches, so the plan keeps it on the device
+            tensors.update({"device-" + name: nbytes for name, nbytes in tables.items()})
+        elif place == "host" and sum(tables.values()) > _host_available():
+            raise MemoryError(f"model-template: the lookup tables need {sum(tables.values()) / 2**30:.2f} GiB of host "
+                              f"memory (the embeddings plugin's place host), {_host_available() / 2**30:.2f} GiB is "
+                              "available")
+        placed = self.parts["placement"].plan(tensors, {"device": free, "host": _host_available()})
+        if place == "device":
+            for name in tables:
+                placed[name] = placed.pop("device-" + name)
+        else:
+            placed.update(dict.fromkeys(tables, place))
+        return placed
+
+    def lookup_table(self, plan, names, width, dtype, format=None, scales=(), scale=1.0):
+        """A lookup table (token embeddings, a block's hashed n-gram rows) through the embeddings slot, where the plan
+        put `plan`: on the device (store), in host memory (open, resident) or read in place from the checkpoint's
+        files (open). names: its row tensors in row order, as stored; scales: an NVFP4 table's scale tensors beside
+        them; dtype: a 16 or 32-bit table's stored dtype, else the dtype its rows decode to. How the table is held
+        (BF16, as stored, re-encoded) is the embeddings plugin's `rows` option, not the model's."""
+        torch, ck = self.torch, self.ck
+        gguf = format is not None and format.startswith("gguf:")
+        if gguf and "embeddings:gguf" not in self.parts.facts("embeddings"):
+            raise ValueError(f"model-template: {names[0]} is stored {format[5:]} (a GGUF block format), and the "
+                             "embeddings plugin does not provide embeddings:gguf (lookup-table-rows decodes them)")
+        place = self.placed.get(plan, "device")
+        kind = {} if format is None else {"format": format, "scale": scale}
+        if place == "device":
+            def joined(tensors):
+                if gguf:
+                    return torch.cat([torch.from_numpy(ck.rows(n)) for n in tensors]).to(self.device)
+                return torch.cat([ck.get(n, self.device) for n in tensors])
+            if format is not None:
+                kind["dtype"] = dtype
+            if scales:
+                kind["scales"] = joined(scales)
+            return self._bf16_rows(self.embeddings.store(joined(names), **kind))
+        if "embeddings:host" not in self.parts.facts("embeddings"):
+            raise ValueError(f"model-template: the table {names[0]} lies off the device, and the embeddings plugin "
+                             "does not provide embeddings:host (lookup-table-rows reads a table where the checkpoint "
+                             "stores it)")
+
+        def files(tensors):
+            return {"paths": [str(ck.headers[n].shard) for n in tensors],
+                    "offsets": [int(ck.headers[n].data_begin) for n in tensors],
+                    "rows": [int(ck.shape(n)[0]) for n in tensors]}
+        if scales:
+            kind["scales"] = files(scales)
+        return self._bf16_rows(self.embeddings.open(files(names), width, dtype, self.device, resident=place == "host",
+                                                    **kind))
+
+    def _bf16_rows(self, table):
+        """A table whose lookups give rows of another dtype than BF16 (the rows option stored on an F32 or F16 table:
+        its bytes kept as stored) gives them rounded to BF16, the dtype every block computes with (the Table's cast)."""
+        if getattr(table, "format", True) is None and getattr(table, "dtype", None) not in (None, self.torch.bfloat16):
+            table.cast = self.torch.bfloat16
+        return table
+
     def gguf_table(self, names, width, plan):
         """A table of GGUF stored rows (one block format: `names` its parts, their rows in order) through the
-        embeddings slot, which decodes the rows a lookup reads (embeddings:gguf): on the device where the plan put
-        `plan`, else read in place from the file (embeddings:host)."""
-        torch, ck = self.torch, self.ck
-        fmt = "gguf:" + ck.headers[names[0]].dtype
-        if "embeddings:gguf" not in self.parts.facts("embeddings"):
-            raise ValueError(f"model-template: {names[0]} is stored {fmt[5:]} (a GGUF block format), and the "
-                             "embeddings plugin does not provide embeddings:gguf (lookup-table-rows decodes them)")
-        if self.placed.get(plan, "device") == "device":
-            rows = torch.cat([torch.from_numpy(ck.rows(n)) for n in names]).to(self.device)
-            return self.embeddings.store(rows, format=fmt, dtype=torch.bfloat16)
-        if "embeddings:host" not in self.parts.facts("embeddings"):
-            raise ValueError(f"model-template: {names[0]} lies off the device, and the embeddings plugin does not "
-                             "provide embeddings:host (lookup-table-rows reads a table where the checkpoint stores it)")
-        files = {"paths": [str(ck.headers[n].shard) for n in names],
-                 "offsets": [int(ck.headers[n].data_begin) for n in names], "rows": [int(ck.shape(n)[0]) for n in names]}
-        return self.embeddings.open(files, width, torch.bfloat16, self.device, format=fmt)
+        embeddings slot, which decodes the rows a lookup reads (embeddings:gguf): lookup_table's."""
+        fmt = "gguf:" + self.ck.headers[names[0]].dtype
+        return self.lookup_table(plan, names, width, self.torch.bfloat16, format=fmt)
 
     def _held_bytes(self, tensors, head_name, tied, experts):
         """The plan's bytes of each target matrix stored in 16 bits as the projections slot holds it (its held_bytes:
@@ -924,14 +1039,16 @@ class ComposedModel(Shape):
         torch, ck = self.torch, self.ck
         if self._stored_rows(name):
             return self.gguf_table([name], int(ck.shape(name)[1]), self.embed_plan)
-        if self.placed.get(self.embed_plan, "device") == "device":
+        dtype = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}.get(ck.headers[name].dtype)
+        if dtype is None or self.placed.get(self.embed_plan, "device") == "device" and \
+                not hasattr(self.embeddings, "held_bytes"):
+            # rows the slot cannot hold as stored (a quantized embedding read as BF16 values), or a plugin without
+            # the rows option: BF16 on the device, as every model computes with them
             rows = ck.get(name, self.device).to(torch.bfloat16)
             found = self.embeddings.store(rows)
             del rows
             return found
-        info = ck.headers[name]
-        source = {"paths": [str(info.shard)], "offsets": [int(info.data_begin)], "rows": [int(info.shape[0])]}
-        return self.embeddings.open(source, int(info.shape[1]), torch.bfloat16, self.device)
+        return self.lookup_table(self.embed_plan, [name], int(ck.shape(name)[1]), dtype)
 
     def _draft_bytes(self, tied, embed_name):
         """The bytes one draft step reads: the draft layer's tensors (its routed experts at the share a token routes
@@ -1221,7 +1338,8 @@ class ComposedModel(Shape):
                         "draft_head": self.options["draft_head"],
                         **({"experts": self.draft_experts} if getattr(self, "draft_experts", None) else {})}
                 if self.mtp else None,
-                "rounds": None if self.rounds is None else {"rows": self.rounds.rows, "problems": self.rounds.problems},
+                "rounds": None if self.rounds is None else {"rows": self.rounds.rows, "problems": self.rounds.problems,
+                                                            "packed": self.rounds.packed_facts()},
                 # the engine's info states prompt_cache (a boolean), which a plugin's fact of that name would not
                 # reach past: the cache's entries and its tiers under keys of their own
                 "prompt_cache_entries": self.kept,
@@ -1233,7 +1351,28 @@ class ComposedModel(Shape):
                 "block_selection": next((("sparse-indexer" if layer.mixer.kernel is not None else "torch")
                                          for layer in self.decoder if getattr(layer.mixer, "sparse", False)), None),
                 # the layer kinds whose mixer runs the layout's `otherwise` block, and why (Shape._spec)
-                "mixers_instead": dict(self.instead) or None}
+                "mixers_instead": dict(self.instead) or None,
+                # the heads' vocabulary shortlists (options head_vocab, draft_vocab), None for a full head
+                "vocab_shortlists": {k: v for k, v in (("head", self.shortlist_facts.get("head_vocab")),
+                                                       ("draft", self.shortlist_facts.get("draft_vocab"))) if v}
+                or None}
+
+    def exactness(self):
+        """The level of the arithmetic the model's own blocks do outside the slots (crit_plugins.exactness): for each
+        phase the lowest level a block of the target's layers states (its exactness(): latent attention's per-head
+        products, relative attention's bias, an indexer's scores, a transformers module, block attention's gates),
+        None where none computes that phase's numbers itself (element-wise glue only: blocks.py). The slots' plugins
+        state their own; a draft layer's and a drafter's rows are drafts, which the target's verify rows decide."""
+        from crit_plugins.exactness import LEVELS, PHASES
+        found = dict.fromkeys(PHASES)
+        blocks = [self.residual] + [block for layer in self.decoder
+                                    for block in (layer.mixer, layer.ffn, *layer.before)]
+        for block in {id(b): b for b in blocks if b is not None}.values():
+            stated = getattr(block, "exactness", None)
+            for phase, level in (stated() if callable(stated) else {}).items():
+                if level is not None:
+                    found[phase] = level if found[phase] is None else min(found[phase], level, key=LEVELS.index)
+        return found
 
     def telemetry(self):
         found = self.rounds.telemetry() if self.rounds is not None else {}
@@ -1279,6 +1418,8 @@ class ComposedModel(Shape):
                 windows = batch.windows(self.window_tokens)
             elif not batch.round or self.ring is None:
                 raise RuntimeError("model-template: a step of a model whose blocks read token windows gives them")
+            elif getattr(batch, "packed", False):   # a packed round: its columns' windows, packed as its tokens are
+                windows = batch.pack(self.ring.windows(batch.columns_t, self.window_tokens))
             else:
                 windows = self.ring.windows(ids.view(batch.rows, -1),
                                             self.window_tokens).reshape(-1, self.window_tokens)
@@ -1383,24 +1524,93 @@ class ComposedModel(Shape):
         b = self.mtp_layer
         b["layer"].mixer.write(self.residual.draft_keys(b["res"], x, ctx), ctx)
 
-    def raw_logits(self, h):
-        """FP32 head rows of h before the family's cap (a block drafter adds its own term first)."""
-        return self.rows.matmul(h, self.head, self.rows.rows(h.shape[0])).float()[..., :self.vocabulary]
+    def _shortlists_asked(self, options, asked):
+        """{option: rows} of the shortlists the options ask (head_vocab, draft_vocab; 0 asks none). head_vocab drops
+        tokens the target could emit, so only an engine whose exactness setting is relaxed (both phases repeatable)
+        takes it; draft_vocab changes drafts alone, which the full head verifies, and needs a draft head."""
+        found = {k: int(options.get(k) or 0) for k in ("head_vocab", "draft_vocab") if int(options.get(k) or 0) > 0}
+        if "head_vocab" in found and (asked is None or any(level != "repeatable" for level in asked.values())):
+            raise ValueError(f"model-template: head_vocab {found['head_vocab']} scores a shortlist of the vocabulary "
+                             "with the target's head, so a token off it is never emitted: only an engine whose "
+                             "exactness setting is relaxed takes it (set exactness relaxed, or head_vocab 0); "
+                             "draft_vocab shortlists the draft head alone, which strict keeps")
+        if "draft_vocab" in found and not (self.mtp or self.draft_block is not None):
+            raise ValueError(f"model-template: draft_vocab {found['draft_vocab']} shortlists the draft head, and the "
+                             "engine has none (no MTP layer, no drafter technique): set draft_vocab 0")
+        return found
 
-    def _logits_rows(self, h, draft=False):
+    def _shortlists(self, context, head_name):
+        """(head shortlist, draft shortlist) as shortlist.Shortlist or None: the asked rows of the head gathered
+        once in its stored format and loaded through the projections slot, the head's role for the target's (its
+        encoding) and the draft head's (shared: the target's encoding; fp8, nvfp4: re-encoded draft-only)."""
+        self.shortlist_facts = {}
+        asked = getattr(self, "shortlist_asked", {})
+        if not asked:
+            return None, None
+        source = str(self.options.get("vocab_counts") or "")
+        if source and not Path(source).is_absolute() and self.folder is not None and (Path(self.folder) / source).is_file():
+            source = str(Path(self.folder) / source)   # a count file kept beside the engine's plugin
+        counts = shortlists.read_counts(source, self.vocabulary) if source else None
+        model = getattr(context, "model", None)
+        required = shortlists.special_ids(model, context.config)
+        if model is not None:
+            required |= set(stop_tokens(model, context.config))
+        made = {}
+        for key, size in asked.items():
+            ids = shortlists.shortlist_rows(self.vocabulary, size, counts, required)
+            draft = key == "draft_vocab" and self.options["draft_head"] != "shared"
+            matrix = self._gathered_head(head_name, ids, "draft_head" if draft else "head",
+                                         self.options["draft_head"] if draft else None)
+            made[key] = shortlists.Shortlist(self.torch, ids, matrix, self.vocabulary, self.device)
+            self.shortlist_facts[key] = made[key].facts(
+                f"vocab_counts {source}" if source else "the lowest ids (no vocab_counts)", self.vocabulary)
+            self.torch.cuda.empty_cache()
+        return made.get("head_vocab"), made.get("draft_vocab")
+
+    def _gathered_head(self, base, ids, role, encode=None):
+        """The head's rows `ids` as one matrix in the projections slot: its stored codes and scales gathered by
+        row (FP8 in blocks, which groups rows, through its BF16 values), loaded under `role` (re-encoded to `encode`
+        for a draft-only copy)."""
+        fmt, tensors = self.matrices.stored(base)
+        rows = tensors["weight"].shape[0]
+        shaped = shortlists.gatherable(fmt, tensors, rows)
+        if shaped is None:
+            fmt, tensors = self.matrices.reformat(base, "bf16")
+            shaped = shortlists.gatherable(fmt, tensors, rows)
+        index = self.torch.tensor(list(ids), dtype=self.torch.int64, device=tensors["weight"].device)
+        part = {k: (v.index_select(0, index.to(v.device)).contiguous() if k in shaped else v)
+                for k, v in tensors.items()}
+        del tensors
+        if encode is not None:
+            return self.proj.load(part, fmt, role=role, encode=encode)
+        return self.proj.load(part, fmt, role=role)
+
+    def raw_logits(self, h):
+        """FP32 head rows of h before the family's cap (a block drafter adds its own term first). Only drafter
+        techniques ask it: over the draft shortlist where option draft_vocab gives one (-inf off it)."""
+        groups = self.rows.rows(h.shape[0])
+        if self.draft_shortlist is not None:
+            return self.draft_shortlist.scatter(self.rows.matmul(h, self.draft_shortlist.matrix, groups))
+        return self.rows.matmul(h, self.head, groups).float()[..., :self.vocabulary]
+
+    def _logits_rows(self, h, draft=False, full=False):
         """FP32 logits of rows h, each multiplied as a decode row is; a draft head of row slices gives the slices'
-        columns side by side."""
+        columns side by side. A head's shortlist (draft_vocab for draft=True, head_vocab for the target's emitted
+        rows) scores its rows alone, -inf off it; full: the whole head (a prompt's scores)."""
         groups = self.rows.rows(h.shape[0])
         matrix = self.draft_matrix if draft else self.head
+        short = None if full else self.draft_shortlist if draft else self.head_shortlist
+        if short is not None:
+            matrix = short.matrix
         if isinstance(matrix, list):
             logits = self.torch.cat([self.rows.matmul(h, m, groups) for m in matrix], dim=-1).float()
         else:
             logits = self.rows.matmul(h, matrix, groups).float()
-        if logits.shape[-1] > self.vocabulary:
+        if short is None and logits.shape[-1] > self.vocabulary:
             logits = logits[..., :self.vocabulary]
         if self.softcap:   # the family's cap on its logits: cap * tanh(logits / cap), one FP32 copy, not two
             logits = (logits / self.softcap).tanh_().mul_(self.softcap)
-        return logits
+        return logits if short is None else short.scatter(logits)
 
     def step_bytes(self):
         """The most device bytes a step at a position no warm request reaches takes, for Core's step arena (info's
@@ -1448,7 +1658,9 @@ class ComposedModel(Shape):
         """The round's target pass (crit_plugins.rounds): logits of every column of the RoundBatch, [rows][width + 1]
         [vocabulary]; the recurrence and the KV follow the round slots their pools bind; the draft head keeps every
         column's hidden state for its next catch-up. A tree round's nodes are read under their ancestor masks
-        (_tree_batch)."""
+        (_tree_batch). A packed round (ragged verify) computes only its packed tokens, and its logits and features
+        reach the driver and the head as [rows][width + 1] (RoundBatch.unpack: zero at the columns it did not pack,
+        which the driver cuts and no catch-up reads)."""
         batch.tree_positions_t = batch.tree_parents_t = None
         if getattr(self, "trees", False) and getattr(view, "tree_parents", None) is not None:
             self._tree_batch(view, batch)
@@ -1456,8 +1668,18 @@ class ComposedModel(Shape):
             h = self._hidden(batch.tokens_t, batch)
         else:
             h, feature = self._hidden(batch.tokens_t, batch, feature=True)
-            self.draft_head.keep_features(view, feature.view(view.rows, view.width + 1, -1))
-        return self._logits_rows(h).view(view.rows, view.width + 1, -1)
+            self.draft_head.keep_features(view, batch.unpack(feature.reshape(feature.shape[0], -1)))
+        return batch.unpack(self._logits_rows(h))
+
+    def round_problems(self, packed=False):
+        """Why this model's verify cannot run inside a captured round as configured (none: its slots' plugins say),
+        and with packed, why it cannot verify a packed round's rows: a block of its layers that reads a round's rows
+        as rows x (width + 1) (its class's packs_rounds False; crit_plugins.device.RoundBatch's packed form)."""
+        if not packed:
+            return []
+        blocks = sorted({type(block).__name__ for layer in self.decoder for block in (layer.mixer, *layer.before)
+                         if not getattr(block, "packs_rounds", True)})
+        return [f"{name} reads a round's rows as rows x (width + 1), not as packed rows" for name in blocks]
 
     # -- Core's step model -----------------------------------------------------------------------------------------------
     def admission(self, request):
@@ -1851,7 +2073,7 @@ class ComposedModel(Shape):
             """The scores of the scored positions among [start, end), from their head rows h."""
             for lo in range(max(start, wanted.start), end, slice_rows):
                 hi = min(lo + slice_rows, end)
-                logp = torch.log_softmax(self._logits_rows(h[lo - start:hi - start]), -1)
+                logp = torch.log_softmax(self._logits_rows(h[lo - start:hi - start], full=True), -1)
                 nxt = torch.tensor(ids[lo + 1:hi + 1], dtype=torch.int64, device=self.device)
                 target.extend(logp.gather(1, nxt[:, None])[:, 0].tolist())
                 argmax.extend(logp.argmax(-1).tolist())

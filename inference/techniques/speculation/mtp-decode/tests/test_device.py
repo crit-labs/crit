@@ -18,11 +18,16 @@ class DeviceCopyTests(PluginTestCase):
     def test_device_copies_follow_the_host_index(self):
         torch = __import__("torch") if self.device() else None
         long = dict(dtype=torch.int64, device=self.device())
-        for window, history in ((2, 4), (3, 6)):
-            drafter = self.assemble(options={"window": window, "history_window": history, "capacity": 256})["drafter"]
+        for window, history, recall in ((2, 4, 0), (3, 6, 0), (3, 6, 48)):
+            drafter = self.assemble(options={"window": window, "history_window": history, "capacity": 256,
+                                             "recall": recall})["drafter"]
             rows, width, vocab = 3, 4, 5
             drafter.reserve(rows, width, vocab, self.device())
             rng = random.Random(window)
+            if recall:   # past requests' texts, which recall holds before each new request's own
+                for past in range(4):
+                    drafter.start(("past", past), [rng.randrange(vocab) for _ in range(30)])
+                    drafter.release(("past", past))
             view = round_view(rows, width, "greedy", self.device())
             for r in range(rows):
                 prompt = [rng.randrange(vocab) for _ in range(rng.randrange(3, 40))]
@@ -44,3 +49,18 @@ class DeviceCopyTests(PluginTestCase):
                 view.n_emitted.copy_(torch.tensor([len(t) for t in emitted], **long))
                 view.frontier += view.n_emitted
                 drafter.commit_round(view)
+
+    def test_an_unbound_slots_history_joins_the_recall_store(self):
+        torch = __import__("torch") if self.device() else None
+        drafter = self.assemble(options={"window": 3, "capacity": 256, "recall": 64})["drafter"]
+        drafter.reserve(1, 2, 10, self.device())
+        view = round_view(1, 2, "greedy", self.device())
+        drafter.seed(0, [9, 1, 2, 3])
+        view.frontier[0] = 3
+        view.emitted.fill_(-1)
+        view.emitted[0, :3] = torch.tensor([4, 5, 6])
+        view.n_emitted[0] = 3
+        view.frontier[0] = 6
+        drafter.commit_round(view)
+        drafter.unbind(0)
+        self.assertEqual(drafter.recall.texts[-1][1], (9, 1, 2, 3, 4, 5, 6))

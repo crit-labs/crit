@@ -332,8 +332,10 @@ class DecodeTests(unittest.TestCase):
                     self.assertEqual(sum(by_width.values()), max(len(r) for r in ran))
                     if name == "fixed":
                         self.assertEqual(set(by_width), {"3"})
-                    else:
+                    elif not getattr(policy, "timed", False):
                         self.assertGreater(len(by_width), 1, ("the policy chose more than one width", by_width))
+                    # a timed policy (load) chooses by the toy's round times on this device, which may keep one
+                    # width for the whole decode: its outputs are still plain greedy decoding's
 
     def test_sampled_rounds_are_the_host_forms_rounds_at_the_widths_they_ran(self):
         rules = [{"temperature": 0.8, "top_k": 12, "seed": 3}, {"temperature": 1.0, "seed": 9},

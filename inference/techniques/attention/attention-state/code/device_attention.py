@@ -49,6 +49,7 @@ import itertools
 import math
 import sys
 
+from . import low_precision
 from . import pages as kv_pages
 
 SPLIT_TOKENS = 1024     # positions per KV split of FlashInfer's decode, whatever the batch
@@ -198,14 +199,34 @@ class OwnedKernels:
         self._kernels.release(self._key)
 
 
+def check_prompt_precision(precision, prompt_reader="prefill"):
+    """ValueError unless `precision` is one of low_precision.PRECISIONS that the engine may take: a low one only in
+    quality mode speed (crit_plugins.kernels.quality_mode(): preserve, or no mode stated, measures each precision
+    change first, and nothing picks one by itself) and never with prompt_reader decode (whose prompt rows are decode
+    rows, exact)."""
+    if precision not in low_precision.PRECISIONS:
+        raise ValueError(f"prompt_precision is one of {', '.join(low_precision.PRECISIONS)}, not {precision!r}")
+    if precision == "16-bit":
+        return
+    from crit_plugins.kernels import quality_mode
+    if quality_mode() != "speed":
+        raise ValueError(f"prompt_precision {precision} is quality mode speed's (its prompt rows' attention drifts "
+                         "from the 16-bit one's): state quality speed, or keep prompt_precision 16-bit")
+    if prompt_reader == "decode":
+        raise ValueError(f"prompt_precision {precision} is a prompt chunk's: prompt_reader decode reads prompt rows as "
+                         "decode rows (exact); keep prompt_precision 16-bit or ask repeatable or row-exact prompt rows")
+
+
 class DeviceAttention:
     _sinks = None   # forward()'s sinks, sliding window and distance bias for the call it is in
     _sliding = 0
     _bias = None
+    _gate = None    # forward()'s output gate where a round's launch takes it (epilogue=), None once it took it
 
     def __init__(self, kernels=None, mode="auto", int8_qk=False, decode="split", partitions=0, piece=0, device=None,
                  kernels_mib=128, flashinfer="off", flashinfer_mib=128, prompt_reader="prefill", reader="split",
-                 latent=None, scratch=None):
+                 latent=None, scratch=None, sparse_partitions=0, fusion="auto",
+                 prompt_precision="16-bit"):
         """decode: what reads a step's window rows: "split" (the split-KV reader, as captured rounds read them: a
         decode row's bits the same in a step and in a round) or "flashinfer" (FlashInfer's decode and prefill over
         16-bit and FP8 pages where it serves, another reduction than a round's). prompt_reader: "prefill" (prompt rows
@@ -219,7 +240,16 @@ class DeviceAttention:
         cuda-fused and cuda-prefill, one chunk and block per pool, cuda_chunk(); int8_qk prompt chunks stay on the
         Triton flash prompt chunk). latent: a callable giving crit's latent-attention module (built on first use), or
         None: latent attention (forward's latent) in torch. kernels_mib: the most partials a launch of the split-KV
-        reader takes from `scratch`, the engine's (crit_plugins.memory's Scratch; one of the form's own without)."""
+        reader takes from `scratch`, the engine's (crit_plugins.memory's Scratch; one of the form's own without).
+        fusion: "auto", forward takes the output gate's epilogue where fuses() says so (attention:fused); "off", never
+        (the model launches the norms' sigmoid_mul apart: the same bits, an ablation).
+        prompt_precision: "16-bit" (the default: the prompt readers above) or a low-precision prompt chunk of
+        low_precision.FORMS ("int8", "int8-fp8", "fp4-fp8": paged-kv-attention's low-prefill, quality mode speed only)
+        for each pool and call it serves (_low_form: the kernel's feature check, no sliding window or distance bias),
+        the 16-bit prompt reader for the others."""
+        if fusion not in ("auto", "off"):
+            raise ValueError(f"fusion is auto or off, not {fusion!r}")
+        self.fusion = fusion
         if decode not in ("split", "flashinfer"):
             raise ValueError(f"decode is split or flashinfer, not {decode!r}")
         if prompt_reader not in ("prefill", "decode"):
@@ -229,6 +259,9 @@ class DeviceAttention:
         if prompt_reader == "decode" and int8_qk:
             raise ValueError("int8_qk is the prompt reader's (INT8 query-key products): prompt_reader decode reads "
                              "prompt rows as decode rows")
+        check_prompt_precision(prompt_precision, prompt_reader)
+        self.prompt_precision = prompt_precision
+        self._lows = {}                 # (head width, value width, query dtype, page kind, device) -> low form or why
         # crit's paged-kv-attention module (launching in this reader's own workspaces where the build has owners), or
         # None
         self.kernels = OwnedKernels(kernels) if hasattr(kernels, "owner") else kernels
@@ -243,6 +276,12 @@ class DeviceAttention:
             decode, flashinfer = "split", "off"
         self.mode, self.int8_qk, self.decode = mode, int8_qk, decode
         self.partitions, self.piece, self.device = int(partitions), int(piece), device
+        # KV partitions of the block-sparse launches of decode and verify rows (prompt rows keep PIECE_PARTITIONS:
+        # their launches hold hundreds of tokens, which fill the GPU at 4 and slow down at more): 0 takes
+        # PIECE_PARTITIONS, a decoded row then keeping the bits of the same row in a prompt
+        self.sparse_partitions = int(sparse_partitions) or PIECE_PARTITIONS
+        if not 1 <= self.sparse_partitions <= 64:
+            raise ValueError(f"sparse_partitions is 1 to 64 (0: {PIECE_PARTITIONS}), not {sparse_partitions}")
         if self.piece and not (_power_of_two(self.piece) and 16 <= self.piece <= 128):
             raise ValueError(f"a piece is a power of two of 16 to 128 positions (0: the kernel's own), not {piece}")
         self._steps = {}                # what a step plans at its first layer, by kind: kind -> (key, plan)
@@ -297,6 +336,19 @@ class DeviceAttention:
                                      "differ from the served one's by more than 0.001 nats: prompt_reader decode for "
                                      "served == scored",
                      "served_vs_scored": "within the readers' rounding"}
+        if self.prompt_precision != "16-bit":
+            qk, pv = low_precision.FORMS[self.prompt_precision]
+            found["prompt_precision"] = (
+                f"{self.prompt_precision} (quality mode speed): prompt chunks through paged-kv-attention's low-prefill "
+                f"({qk} Q K^T over each {low_precision.GROUP}-position group's smoothed keys, {pv} P V, the group "
+                "holding a row's own position in 16 bits; SageAttention2's method), row-exact, where the kernel "
+                "serves the pool's heads, query dtype and page kind on this GPU (its low_prompt feature check) and the "
+                "call has no sliding window or distance bias; the 16-bit prompt reader for the others"
+                + ("" if self.kernels is not None else ": crit's kernel is not loaded, so every prompt chunk reads in "
+                   "16 bits"))
+            if self._lows:
+                found["prompt_precision_pools"] = {f"{key[3]} d{key[0]}": ("low-prefill" if isinstance(form, dict)
+                                                                         else form) for key, form in self._lows.items()}
         if self.flash == "auto":
             found["reader"] = ("auto (reader auto): each pool through crit's CUDA flash tile where it takes the pool's "
                                "heads, query dtype and page kind on this GPU (as reader cuda, faster than the split-KV "
@@ -356,15 +408,21 @@ class DeviceAttention:
         reader, where crit's kernel reads the pages: decode rows row-exact (the split-KV reader, or a flash tile:
         a column's bits the same alone, in any window, in a step and in a round) unless FlashInfer decodes them
         (another reduction than a round's: repeatable); prompt rows row-exact through reader split's prompt reader
-        and repeatable through a flash prompt chunk or FlashInfer's prefill, whose sums follow the chunk. The torch
-        path through a prompt reader states nothing: no test holds its rows to a level."""
+        and repeatable through a flash prompt chunk or FlashInfer's prefill, whose sums follow the chunk. On the torch
+        path through a prompt reader (no kernel, mode torch, or the CPU) a decode row is its own call (torch's SDPA
+        over its own positions, or the window rows' FP32 online softmax, one row and column at a time): row-exact,
+        unless FlashInfer decodes it; a prompt chunk is one SDPA over the chunk's queries, whose sums may follow the
+        chunk's length: repeatable. sparse_partitions other than PIECE_PARTITIONS reads a decode row's listed blocks
+        in another partition count than a prompt row's: a prompt row then keeps its own bits (row-exact), not the
+        decoded token's."""
         if self.prompt_reader == "decode":
-            return {"decode": "row-exact", "prompt": "exact"}
-        if self.kernels is None or self.mode == "torch" or not str(self.device).startswith("cuda"):
-            return {}
+            return {"decode": "row-exact",
+                    "prompt": "exact" if self.sparse_partitions == PIECE_PARTITIONS else "row-exact"}
         library = self.flashinfer_workspace is not None
-        return {"decode": "repeatable" if library and self.decode == "flashinfer" else "row-exact",
-                "prompt": "repeatable" if library or self.flash not in (False, "auto") else "row-exact"}
+        decode = "repeatable" if library and self.decode == "flashinfer" else "row-exact"
+        if self.kernels is None or self.mode == "torch" or not str(self.device).startswith("cuda"):
+            return {"decode": decode, "prompt": "repeatable"}
+        return {"decode": decode, "prompt": "repeatable" if library or self.flash not in (False, "auto") else "row-exact"}
 
     def close(self):
         self.flashinfer_workspace = None
@@ -381,8 +439,18 @@ class DeviceAttention:
         self._warmed.clear()
 
     # -- the device form -------------------------------------------------------------------------------------------------
+    def fuses(self, hook, prompt):
+        """attention:fused: whether forward() takes the epilogue `hook` (crit_plugins.fused's ATTENTION_HOOKS) on the
+        calls of this phase: sigmoid_mul (a gated attention's output times sigmoid of its gate) on decode rows and
+        rounds where crit's paged-kv-attention serves with output gates, unless the option fusion is off. A round's
+        split-KV or block-list launch takes the gate in its merge's launch; every other launch gates its output in a
+        launch of the kernel's own (sigmoid_gate): the norms' sigmoid_mul's bits either way."""
+        return (hook == "sigmoid_mul" and not prompt and self.fusion == "auto" and self.mode != "torch"
+                and self.device is not None and str(self.device).startswith("cuda")
+                and "sigmoid_mul" in getattr(self.kernels, "EPILOGUES", ()))
+
     def forward(self, layer, queries, pool, batch, scale=None, blocks=None, block_size=None, parents=None, lse=False,
-                sinks=None, sliding=0, latent=0, bias=None):
+                sinks=None, sliding=0, latent=0, bias=None, epilogue=None):
         """See _forward; sinks: FP32 [heads] on the queries' device, each query head's sink logit (natural log, in
         the scaled scores' units; -inf: none), one more position with no value in every token's softmax (crit's
         kernels take it on every reader; FlashInfer and torch's SDPA do not, so a call with sinks reads through the
@@ -397,7 +465,22 @@ class DeviceAttention:
         crit's CUDA flash prompt chunk where it takes the pool (cuda_prompt: one range a token, row-invariant), else
         as pieces of up to 64 tokens in the split-KV reader's fused launch (prompt_reader decode: a token's bits the
         same in a step, a round and a prompt chunk); the masked softmax in torch over the same page tables where the
-        kernels do not load. FlashInfer, SDPA and the flash structures take no bias."""
+        kernels do not load. FlashInfer, SDPA and the flash structures take no bias. epilogue (attention:fused, where
+        fuses() takes it): ("sigmoid_mul", gate [tokens][heads][value dim], unit stride in a head's row), the output
+        times sigmoid(gate) in the queries' dtype, the norms' sigmoid_mul's bits (fuses())."""
+        if epilogue is not None:
+            name, gate = epilogue
+            if not self.fuses(name, bool(getattr(batch, "prompt", False))) or latent:
+                raise ValueError(f"attention-state: this call takes no fused {name} (ask fuses() first)")
+            self._gate = gate
+            try:
+                found = self.forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse, sinks,
+                                     sliding, latent, bias)
+                if self._gate is not None:   # no round launch took it: a launch of its own
+                    self.kernels.sigmoid_gate(found[0] if lse else found, gate)
+                return found
+            finally:
+                self._gate = None
         if bias is not None:
             torch = _torch()
             if bias.dtype != torch.float32 or bias.dim() != 3 or tuple(bias.shape[:2]) != tuple(queries.shape[:2]) \
@@ -539,10 +622,10 @@ class DeviceAttention:
                 kernels.prefill(q, cache, pool.prompt_table[0], batch.frontier_t, pool.page, out=out, lse=found,
                                 **common)
             return (out, found) if lse else out
-        if batch.round:
+        if batch.round:   # a packed round's rows (RoundBatch.fill_packed) of their own counts
             rows, cols = batch.rows, batch.width + 1
             kernels.attend(q, cache, pool.round_tables, batch.slots_t, batch.starts_t[:rows], batch.frontier_t, cols,
-                           pool.page, out=out, lse=found, **common)
+                           pool.page, counts=batch.counts_t, out=out, lse=found, **common)
             return (out, found) if lse else out
         windows = [r for r in range(batch.rows) if not batch.prompt_row(r)]
         if any(batch.row(r)[2] > kernels.MAX_COLUMNS for r in windows):
@@ -693,12 +776,14 @@ class DeviceAttention:
         if tables is None:
             raise ValueError("a round reads the KV pool's round tables (rounds:kv_cache): this pool has none")
         q = self._queries(queries, pool) if paged else queries
-        # In the queries' dtype, as a step's rows are: a round's column equals the step's row bit for bit.
+        # In the queries' dtype, as a step's rows are: a round's column equals the step's row bit for bit. A packed
+        # round's rows (RoundBatch.fill_packed) are window rows of their own counts, in launches of the round's width.
         out = queries.new_empty(queries.shape[0], queries.shape[1], pool.value_dim)
         found = queries.new_empty(queries.shape[0], queries.shape[1], dtype=torch.float32) if lse else None
-        meta = Windows(tables, batch.slots_t, batch.starts_t[:rows], None, batch.frontier_t, cols)
-        self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found,
-                      paged and self._split_reads(pool, q))
+        meta = Windows(tables, batch.slots_t, batch.starts_t[:rows], batch.counts_t, batch.frontier_t, cols)
+        split = paged and self._split_reads(pool, q)
+        gate, self._gate = (self._gate, None) if split else (None, self._gate)   # the kernel's launches take it
+        self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, gate=gate)
         return (out, found) if lse else out
 
     # -- captured prompt chunks -----------------------------------------------------------------------------------------
@@ -735,15 +820,8 @@ class DeviceAttention:
             return (out, found) if lse else out
         if paged and blocks is None and self._split_reads(pool, q) and pool.value_dim == pool.head_dim \
                 and (self._bias is None or biased):
-            pages = pool.layer_pages(layer)
-            scaled = len(pages) == 4
-            multipliers = pool.scale_values[pool.layers[layer]] if pool.dtype == "fp8" else (1.0, 1.0)
-            self.kernels.prefill(q, pages[0], pages[1], pool.dtype, table[0], batch.frontier_t, pool.page,
-                                 key_scales=pages[2] if scaled else None, value_scales=pages[3] if scaled else None,
-                                 multipliers=multipliers, scale=scale, out=out, lse=found,
-                                 int8_qk=self.int8_qk and pool.dtype == "int8", fresh=fresh,
-                                 sinks=self._sinks, sliding=self._sliding, **self._prompt_kernel(pool, q, out),
-                                 **({"bias": self._bias} if biased else {}))
+            self._chunk(layer, q, pool, table[0], batch.frontier_t, scale, out, found, fresh,
+                        bias=self._bias if biased else None)
             return (out, found) if lse else out
         meta = self._prompt_windows(table, batch, q.device)
         extent = None if capturing() else batch.frontier + batch.bucket
@@ -788,10 +866,10 @@ class DeviceAttention:
         self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, extent)
 
     def _windows(self, layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, extent=None,
-                 partitions=None, fresh=None):
+                 partitions=None, fresh=None, gate=None):
         """Window rows through the split-KV reader, or the torch fallback over the same tables (extent: the positions
         the rows reach, None: every position the tables hold; fresh: a prompt chunk's own keys and values, the torch
-        fallback's)."""
+        fallback's; gate: the output gate the kernel's launches take, split only)."""
         if not split:
             windows_torch(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, extent, fresh,
                           sinks=self._sinks, sliding=self._sliding, bias=self._bias)
@@ -810,7 +888,7 @@ class DeviceAttention:
                                              pool.dtype, meta.tables.shape[1] * pool.page, chunk)
                      if flash == "cuda" else self.kernels.flash_parts(meta.tables.shape[1] * pool.page, chunk))
         else:
-            parts = partitions or (PIECE_PARTITIONS if blocks is not None else self._partitions(pool, q.device))
+            parts = partitions or (self.sparse_partitions if blocks is not None else self._partitions(pool, q.device))
         capacity = workspace = None
         if self.partial_bytes:
             per = self.kernels.workspace_floats(1, q.shape[1], parts, pool.value_dim)   # floats a partial row
@@ -832,7 +910,10 @@ class DeviceAttention:
                                 multipliers=multipliers, scale=scale, partitions=parts, piece=self.piece or None,
                                 parents=parents, blocks=blocks, block_size=block_size, out=out, lse=found,
                                 workspace=workspace, flash=flash, chunk=chunk, sinks=self._sinks,
-                                sliding=self._sliding, **({"bias": self._bias} if self._bias is not None else {}))
+                                sliding=self._sliding, **({"bias": self._bias} if self._bias is not None else {}),
+                                **({"gate": gate} if gate is not None and not flash else {}))
+        if gate is not None and flash:   # the flash structures have no merge to take it: once, over every launch's rows
+            self.kernels.sigmoid_gate(out, gate)
 
     def _step_windows(self, pool, batch, chosen, device):
         """The chosen short rows' metadata and extent for one step (made at its first layer, kept for the others)."""
@@ -881,7 +962,7 @@ class DeviceAttention:
             self._eager(layer, q, pool, batch, rows, scale, blocks, block_size, parents, out, found)
             return
         if self._flashinfer_reads(pool, q) and found is None and self._sinks is None and not self._sliding \
-                and self._bias is None:
+                and self._bias is None and (not prefill or self._low_form(pool, q, out) is None):
             self._flashinfer_rows(layer, q, pool, batch, rows, scale, out)
             return
         if prefill:
@@ -985,9 +1066,6 @@ class DeviceAttention:
                         self._fused(layer, q, pool, meta, scale, out, found, None)
         if self.prompt_reader != "decode" and q.shape[-1] == pool.value_dim and \
                 (self._bias is None or self._bias_prompts(pool, q, out)):
-            pages = pool.layer_pages(layer)
-            scaled = len(pages) == 4
-            multipliers = pool.scale_values[pool.layers[layer]] if pool.dtype == "fp8" else (1.0, 1.0)
             table = torch.full((1,), pool.dump, dtype=torch.int64, device=device)
             given = []
             if not (self._flashinfer_reads(pool, q) and found is None and self._sinks is None and not self._sliding
@@ -996,12 +1074,7 @@ class DeviceAttention:
             if getattr(pool, "fresh_k", None) is not None:
                 given.append((pool.fresh_k[:1], pool.fresh_v[:1]))
             for fresh in given:
-                self.kernels.prefill(q, pages[0], pages[1], pool.dtype, table, 0, pool.page,
-                                     key_scales=pages[2] if scaled else None,
-                                     value_scales=pages[3] if scaled else None, multipliers=multipliers, scale=scale,
-                                     out=out, lse=found, int8_qk=self.int8_qk and pool.dtype == "int8", fresh=fresh,
-                                     sinks=self._sinks, sliding=self._sliding, **self._prompt_kernel(pool, q, out),
-                                     **({"bias": self._bias} if self._bias is not None else {}))
+                self._chunk(layer, q, pool, table, 0, scale, out, found, fresh, bias=self._bias)
 
     def _warm_blocks(self, layer, queries, pool, blocks, block_size, lse):
         """Compile at load what a step's block-sparse rows launch. The first call with block lists over a pool, query
@@ -1035,7 +1108,10 @@ class DeviceAttention:
                 width = self._launch_columns(q, pool, meta)
                 if width not in launched:
                     launched.add(width)
-                    self._windows(layer, q, pool, meta, scale, none, int(block_size), None, out, found, True)
+                    # decode rows' partitions and prompt rows' (Triton specializes a count divisible by 16 apart)
+                    for parts in sorted({self.sparse_partitions, PIECE_PARTITIONS}):
+                        self._windows(layer, q, pool, meta, scale, none, int(block_size), None, out, found, True,
+                                      partitions=parts)
 
     def _launch_columns(self, q, pool, meta, fused=False, flash=False):
         """The width a launch of window rows takes: rows packed by their tokens (meta.offsets) take their widest row's
@@ -1113,6 +1189,42 @@ class DeviceAttention:
             self._decode_buffer = self.kernels.DecodeBuffer(self.partial_bytes, lambda kb, vb: scratch.take(kb, vb))
         return {"decoded": self._decode_buffer}
 
+    def _low_form(self, pool, q, out):
+        """The low-prefill arguments ({qk, pv, group}) for a prompt chunk over `pool` (prompt_precision), or None: the
+        16-bit prompt reader, where none is asked, crit's kernel has no prefill_low, the call has a sliding window or
+        a distance bias, the outputs are not in the queries' dtype, or the kernel's low_prompt() refuses the pool's
+        heads, query dtype and page kind on this GPU (the reason kept for the facts)."""
+        if self.prompt_precision == "16-bit" or self._sliding or self._bias is not None or out.dtype != q.dtype:
+            return None
+        serves = getattr(self.kernels, "low_prompt", None)
+        if serves is None:
+            return None
+        key = (pool.head_dim, pool.value_dim, q.dtype, pool.dtype, str(q.device))
+        form = self._lows.get(key)
+        if form is None:
+            qk, pv = low_precision.FORMS[self.prompt_precision]
+            why = serves(pool.head_dim, pool.value_dim, q.dtype, pool.dtype, qk, pv, q.device, low_precision.GROUP)
+            form = self._lows[key] = why or {"qk": qk, "pv": pv, "group": low_precision.GROUP}
+        return form if isinstance(form, dict) else None
+
+    def _chunk(self, layer, q, pool, table, position, scale, out, lse, fresh, reader=None, bias=None):
+        """One sequence's prompt chunk q at `position` (an int or a device tensor) over its page table: through
+        low-prefill where _low_form() serves it, else crit's 16-bit prompt reader (reader: _prompt_kernel()'s, which
+        it computes where not given; bias: a distance bias, which only the 16-bit reader takes)."""
+        pages = pool.layer_pages(layer)
+        scaled = len(pages) == 4
+        common = dict(key_scales=pages[2] if scaled else None, value_scales=pages[3] if scaled else None,
+                      multipliers=pool.scale_values[pool.layers[layer]] if pool.dtype == "fp8" else (1.0, 1.0),
+                      scale=scale, out=out, lse=lse, fresh=fresh, sinks=self._sinks)
+        low = self._low_form(pool, q, out) if bias is None else None
+        if low is not None:
+            return self.kernels.prefill_low(q, pages[0], pages[1], pool.dtype, table, position, pool.page, **low,
+                                            **common)
+        return self.kernels.prefill(q, pages[0], pages[1], pool.dtype, table, position, pool.page,
+                                    int8_qk=self.int8_qk and pool.dtype == "int8", sliding=self._sliding,
+                                    **(self._prompt_kernel(pool, q, out) if reader is None else reader),
+                                    **({"bias": bias} if bias is not None else {}), **common)
+
     def _prefill_rows(self, layer, q, pool, batch, rows, scale, out, found, fresh):
         """Prompt rows through crit's prompt reader: reader split's Triton prompt chunk takes every row in one launch
         (prefill_rows: each token the bits its row's own launch gives it), the CUDA and flash prompt chunks a row a
@@ -1123,7 +1235,8 @@ class DeviceAttention:
         multipliers = pool.scale_values[pool.layers[layer]] if pool.dtype == "fp8" else (1.0, 1.0)
         reader = self._prompt_kernel(pool, q, out)
         ragged = getattr(self.kernels, "prefill_rows", None)
-        if reader.get("flash") is False and ragged is not None and not capturing() and self._bias is None:
+        if reader.get("flash") is False and ragged is not None and not capturing() and self._bias is None and \
+                self._low_form(pool, q, out) is None:
             # crit's Triton prompt reader: every row in one launch (each token the bits its row's own launch gives
             # it), the rows' page tables made once a step.
             planned = [batch.row(r) for r in rows]
@@ -1138,14 +1251,10 @@ class DeviceAttention:
         for r in rows:
             sequence, first, count, position = batch.row(r)
             span = slice(first, first + count)
-            self.kernels.prefill(q[span], pages[0], pages[1], pool.dtype, pool.device_tables.get(sequence), position,
-                                 pool.page, key_scales=pages[2] if scaled else None,
-                                 value_scales=pages[3] if scaled else None, multipliers=multipliers, scale=scale,
-                                 out=out[span], lse=found[span] if found is not None else None,
-                                 int8_qk=self.int8_qk and pool.dtype == "int8",
-                                 fresh=(fresh[0][span], fresh[1][span]) if fresh is not None else None,
-                                 sinks=self._sinks, sliding=self._sliding, **reader,
-                                 **({"bias": self._bias[span]} if self._bias is not None else {}))
+            self._chunk(layer, q[span], pool, pool.device_tables.get(sequence), position, scale, out[span],
+                        found[span] if found is not None else None,
+                        (fresh[0][span], fresh[1][span]) if fresh is not None else None, reader,
+                        self._bias[span] if self._bias is not None else None)
 
     def _prompt_tables(self, pool, rows, device):
         """The page tables of a step's prompt rows (sequence, first token, count, first position) as one int32

@@ -101,12 +101,14 @@ class Manifest(PluginTestCase):
 
     def test_it_provides_the_draft_head_exactly_where_it_can_draft(self):
         # A draft layer of its layout, or a published hidden-state drafter's taps (companion.py: any residual that
-        # gives its running row writes the residual stream at the drafter's taps, taps:hidden-states)
+        # gives its running row, or the row a layer reads as it runs it, writes the residual stream at the drafter's
+        # taps, taps:hidden-states)
         from crit_models.plugin import composing, layout
         provides = self.registry()[self.plugin_id()]["provides"]
         found, compose = layout(self.plugin), composing(self.plugin)
         _, residuals, _ = compose.library()
-        taps = callable(getattr(residuals[(found.get("residual") or {"block": compose.DEFAULT})["block"]], "row", None))
+        residual = residuals[(found.get("residual") or {"block": compose.DEFAULT})["block"]]
+        taps = any(callable(getattr(residual, name, None)) for name in ("row", "advance_tapped"))
         drafts = "draft" in found or taps
         self.assertEqual(("draft:head" in provides, "draft:head-device" in provides), (drafts, drafts))
         self.assertEqual("taps:hidden-states" in provides, taps)
@@ -140,6 +142,9 @@ class Engines(PluginTestCase):
     # of the host's memory at every load: a class's engines stay open together until it ends, so they load without it
     # (share 0) unless the class tests the tiers (True: the model plugin's default) or an engine's options set it.
     prompt_tiers = False
+    # The levels the class's engines ask of their rows (the configuration's exactness, docs/PLUGINS.md#exactness): None
+    # names none, so they ask the strict setting's, as a built engine does by default.
+    exactness = None
 
     @classmethod
     def checkpoint(cls, root):
@@ -188,7 +193,8 @@ class Engines(PluginTestCase):
             if lacking:
                 add(cls.package / "plugins", lacking)
         cls.declared = set(Registry.discover(cls.package / "plugins")[cls.model_id].get("options") or {})
-        (cls.package / "configuration.json").write_text(json.dumps({"plugins": cls.selection()}), encoding="utf-8")
+        (cls.package / "configuration.json").write_text(json.dumps(cls.configuration(cls.selection(), cls.exactness)),
+                                                        encoding="utf-8")
         cls._serve_layout()
         cls.engines = []
         cls.engine = cls.load()
@@ -224,12 +230,19 @@ class Engines(PluginTestCase):
             own.setdefault("prompt_cache_host_share", 0.0)
         return {"use": chosen, "base": {"norms": "torch-norms"}, "options": {cls.model_id: own, **others}}
 
+    @staticmethod
+    def configuration(selection, exactness):
+        return {"plugins": selection, **({"exactness": exactness} if exactness is not None else {})}
+
     @classmethod
-    def load(cls, use=None, plugins=None, **options):
+    def load(cls, use=None, plugins=None, exactness=None, **options):
+        """An engine of the class's package: `use`, `plugins` and the model plugin's `options` over the class's
+        selection (selection()), asking `exactness` of its rows where given, else the class's."""
         from crit_core.engine import load
-        changed = use or plugins or options
-        engine = load(cls.package, cls.model, {"plugins": cls.selection(use, plugins, **options)} if changed else None,
-                      device=cls.device)
+        changed = use or plugins or options or exactness is not None
+        engine = load(cls.package, cls.model, cls.configuration(cls.selection(use, plugins, **options),
+                                                                cls.exactness if exactness is None else exactness)
+                      if changed else None, device=cls.device)
         cls.engines.append(engine)
         return engine
 
@@ -429,6 +442,11 @@ class GgufEngines:
     with `arch` the GGUF architecture."""
     arch = None
     dense = ()   # Hugging Face name endings of matrices the file keeps F32 (write_gguf's dense)
+    # Prompt rows through gguf-projections' dequantize path (the matrix decoded to BF16, then cuBLAS's GEMM), which
+    # the classes' score limits against the reference's values measure: strict's exact prompt rows multiply the decode
+    # rows' activations, each row quantized to int8 per 32 values, which moves their scores further (gemma 4's 0.27
+    # nats a position on average against dequantize's 0.21). gguf-projections' own tests hold the exact prompt rows.
+    exactness = {"decode": "row-exact", "prompt": "repeatable"}
 
     @classmethod
     def checkpoint(cls, root):

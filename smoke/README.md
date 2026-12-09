@@ -67,7 +67,7 @@ changes with the row count can fail crit Eval's honesty gate, and a limit above 
 moves a few rows, so pin the prompt kernels (one algorithm for every row count, or fixed row slabs) and the rows
 match exactly. Decoding may run other kernels than prefilling (GEMV against GEMM), so it can never match exactly: the
 loose decode limits sit above the 0.12 to 0.43 nats that the same engine's decode measured. `--strict` fits an engine
-that keeps one arithmetic on every path, `preserve`. Greedy replies may part only at a near-tie (strict: not at all).
+that keeps one arithmetic on every path, as a `strict` engine does. Greedy replies may part only at a near-tie (strict: not at all).
 A stale cache, a position offset or a mask a decode step gets wrong moves rows by nats. A test that fails on an
 engine known to be right means a limit needs to move, so report it.
 
@@ -76,7 +76,8 @@ An engine that states the [exactness](../docs/PLUGINS.md#exactness) it asks of i
 whatever the profile. Prompt rows asked `row-exact` or higher never change with the prompt's length, so `causal` and
 `causal_long` are judged strict; prompt rows asked `exact` (or `declared`), beside decode rows asked `row-exact` or
 higher, have the bits of the same token decoded, so `decode_matches_prefill` and `decode_long` are judged strict too.
-A lower level, or an engine that states none, is judged by the profile: the drift a path may round by. A failed item
+A lower level is judged by the profile: the drift a path may round by. An engine that states none is held to the
+setting smoke is given (`--exactness`, or the run's): `strict`'s levels make those comparisons strict. A failed item
 names the level that made it strict.
 
 ## Against the checkpoint's reference
@@ -120,27 +121,53 @@ arithmetic. The failed item then names a verdict:
 - `fault`: the rows still move, so the fault is in what decode shares with the prompt path: KV cache writes or reads,
   positions, masking.
 
-In quality mode speed a `rounding` verdict passes the test instead, with the measured gap, the limit it is over and
-the suspect plugins in the item ("passed as rounding priced by crit Eval's drift budget in quality mode speed").
+Prompt rows that follow the prompt's length (a chunked recurrence past its scan rows, a GEMM picked by row count, both
+`repeatable`) round a long prefill apart from those rows however right the cache is: a Qwen4-35B-A3B engine's chunked
+delta-rule prefill read as `fault` this way. So in `relaxed`, where the prompt rows may be repeatable, a failed
+compare against the long prefill is followed by one against the same tokens prefilled alone (the prompt and the
+decoded tokens as one prompt): rows that match it are `rounding` by the prompt's length, which the KV cache, positions
+and masking cannot cause; rows that match neither stay `fault`, and the item names both comparisons.
+
+In the exactness setting `relaxed` a `rounding` verdict passes the test instead, with the measured gap, the limit it
+is over and the suspect plugins in the item ("passed as rounding priced by crit Eval's drift budget in exactness
+relaxed"). The setting is the engine's own label where its facts state one (`engine_facts.exactness.setting`), else
+the one smoke is given, else the label of the levels it asks; the quality mode does not decide it.
 The prompt path reproducing prefill proves KV, positions and masking right, so what is left is the decode
 arithmetic's drift, and Eval's drift budget already prices that drift on the rows the engine serves; a decode limit
 on top of it only blocked approximations the budget allows (three builds: 0.57 and 0.60 nats on one model, 0.43 on
-another with all its routes). A real bug still fails in every mode:
+another with all its routes). A real bug still fails in every setting:
 
 - `fault`: the prompt path does not reproduce prefill;
 - no verdict: the engine has no `decode_via_prompt`, or the second decode failed;
 - top-1 disagreements beyond the limit's share, even with a `rounding` verdict.
 
-Every other mode keeps the limit, and so does a comparison judged strictly (`--strict`, or an engine that asks the
-bits of its decode rows). `crit run ... serve --check` and `crit run ... ablate` pass the run's quality mode;
-`crit smoke` takes `--quality-mode` and, without it, keeps every limit.
+`strict` keeps the limit, and so does a comparison judged strictly (`--strict`, or an engine that asks the bits of
+its decode rows).
+
+`causal` prices the same rounding in `relaxed`. Repeatable prompt rows may round a prompt apart from its prefixes (the
+whole prompt chunked past `exact_rows`, its prefixes scanned): on a Qwen4-35B-A3B NVFP4 engine (RTX 5090) the 583-token
+prose moved its prefixes' rows by 0.25 to 0.82 nats on average, up to 166 of 512 rows over 1 nat. Such a gap passes
+when it has neither fault's shape and keeps the top-1 limit:
+
+- it does not lean: the text's own tokens are as likely on either path (a signed mean within 3 standard errors or
+  within a quarter of the mean |difference|; that engine measured -0.06 to +0.06 nats). A position offset or a stale
+  cache makes the text more or less likely on one path;
+- it does not sit at the prefix's end: the last 4 rows hold no more of the large deltas than all the rows before them
+  (with none large, the rows before them fail too). A mask that shows a row later tokens moves the rows that could see
+  past the prefix's end;
+- top-1 disagreements stay within the share: the same engine with the delta rule's prefill on tensor cores (FP16
+  operands) chose another top-1 on 15 of 254 rows, over it, and failed; in FP32 it kept 10 and passed.
+
+The item then says how many prefixes passed as rounding and the widest one's measures. A prompt asked `row-exact` or
+higher, `strict`, and `--strict` keep the limit. `crit run ... serve --check` and `crit run ... ablate` pass the run's exactness setting; `crit smoke`
+takes `--exactness` and, without it or a stated label, judges by the levels the engine asks.
 
 An engine without the hook says so in the item, which stays a failure without a verdict. The attention plugin picks
 its reader from the rows it is given, so a one-token prompt chunk may still read the KV as a decode row does; at
 `exact` the prompt rows already read through the decode reader. `tests/test_smoke.py` plants both: a decode rounding
 of a W4A4 engine's size, failed strictly, comes back `rounding`, and a decode reading the position before comes back
-`fault`. It also plants a decode gap over the loose limit with the same top-1 (passed in speed alone, with
-the hook) and one that moves every decode row's top-1 (failed in speed too).
+`fault`. It also plants a decode gap over the loose limit with the same top-1 (passed in relaxed alone, with
+the hook) and one that moves every decode row's top-1 (failed in relaxed too).
 
 ## What it does not check
 

@@ -12,14 +12,17 @@ k = rope(rms_norm(r) * w, position) in FP32 (_derived_keys), multiplied as two 1
 in k_mult, which a derived launch does not read otherwise.
 
 The online softmax's steps, row sums and folds are the kernel core's (crit_kcore.attention_softmax, natural
-exponents: BASE2 False), the E4M3 conversions too (crit_kcore.formats).
+exponents: BASE2 False), the E4M3 conversions too (crit_kcore.formats), and an output gate's product (GATE: the
+output rounded to its dtype, then times sigmoid(gate) in FP32) the kernel core's act_mul (crit_kcore.epilogue), which
+fused-norms' sigmoid_mul computes: its bits.
 """
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
 from crit_kcore import attention_softmax as asm
-from crit_kcore import formats
+from crit_kcore import epilogue, formats
+from crit_kcore.load import gdc_launch_dependents, gdc_wait   # programmatic dependent launch
 
 
 @triton.jit
@@ -162,12 +165,50 @@ def _derived_scores(qrow, live, vrow, frow, onp, isf, rsc, pos, dt_ptr, eps, BLO
     return s
 
 
+@triton.jit
+def _dependent(PDL: tl.constexpr):
+    """A programmatic dependent's start (PDL 1, the launch's launch_pdl): wait for the kernel before it in the stream
+    (its writes visible), then let the next kernel start its programs, which wait the same way. Speed only."""
+    if PDL != 0:
+        gdc_wait()
+        gdc_launch_dependents()
+
+
+# -- round slots ------------------------------------------------------------------------------------------------------
+@triton.jit(do_not_specialize=["n", "per"],   # a round's positions; its slots, rows and positions: slices of a round's
+            do_not_specialize_on_alignment=["slot_ptr", "row_ptr", "pos_ptr"])
+def _round_slots_kernel(cap_ptr, table_ptr, slot_ptr, row_ptr, pos_ptr, out_ptr, n, per, table_pages, stride_table,
+                        page, dump_slot, HAS_ROWS: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0):
+    """Each position's KV slot through its round slot's page table: page * table[slot][position // page] + position %
+    page where 0 <= position < the slot's capacity, else the dump page's first slot (round_slots). Position i takes
+    entry i // per of the slots (of the rows with HAS_ROWS). PDL: _dependent."""
+    _dependent(PDL)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = i < n
+    entry = i // per
+    if HAS_ROWS:   # the round slot of each position's row
+        row = tl.load(row_ptr + entry, mask=live, other=0).to(tl.int64)
+        slot = tl.load(slot_ptr + row, mask=live, other=0).to(tl.int64)
+    else:
+        slot = tl.load(slot_ptr + entry, mask=live, other=0).to(tl.int64)
+    p = tl.load(pos_ptr + i, mask=live, other=0).to(tl.int64)
+    capacity = tl.load(cap_ptr + slot, mask=live, other=0).to(tl.int64)
+    # Below 0 every page index clamps to 0, so the quotient's rounding there does not matter; a position past the
+    # table clamps to its last page (both are outside the capacity and give the dump slot anyway).
+    index = tl.minimum(tl.maximum(p // page, 0), table_pages - 1)
+    found = tl.load(table_ptr + slot * stride_table + index, mask=live, other=0).to(tl.int64)
+    inside = (p >= 0) & (p < capacity)
+    tl.store(out_ptr + i, tl.where(inside, found * page + p % page, dump_slot), mask=live)
+
+
 # -- writes -----------------------------------------------------------------------------------------------------------
 @triton.jit(do_not_specialize=[])
 def _write_kernel(k_ptr, v_ptr, slot_ptr, kp_ptr, vp_ptr, ks_ptr, vs_ptr, stride_kt, stride_kh, stride_vt, stride_vh,
                   k_div, v_div, HKV: tl.constexpr, D: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr,
-                  KIND: tl.constexpr):
-    """One token's KV head (axis 1: keys 0..HKV-1, values HKV..2HKV-1) into its slot; a slot below 0 is skipped."""
+                  KIND: tl.constexpr, PDL: tl.constexpr = 0):
+    """One token's KV head (axis 1: keys 0..HKV-1, values HKV..2HKV-1) into its slot; a slot below 0 is skipped. PDL:
+    _dependent."""
+    _dependent(PDL)
     t = tl.program_id(0)
     head = tl.program_id(1)
     slot = tl.load(slot_ptr + t).to(tl.int64)
@@ -580,11 +621,12 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
                    HQ: tl.constexpr, HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, DV: tl.constexpr,
                    BLOCK_M: tl.constexpr, PIECE: tl.constexpr, PAGE: tl.constexpr, KIND: tl.constexpr,
                    HW_FP8: tl.constexpr, TREE: tl.constexpr, COUNTS: tl.constexpr, OFFSETS: tl.constexpr,
-                   DC: tl.constexpr):
+                   DC: tl.constexpr, PDL: tl.constexpr = 0):
     """Program (partition b, KV head, row x column): one token's query heads of the KV head over the positions of its
     listed KV blocks (blocks[token][0 .. n_blocks - 1], -1 for none), read as one run of n_blocks * block_size
     positions in list order, its tiles b, b + n_parts, ...; positions past the token's own (or outside its tree) are
     not seen. Writes partials for every b below the tile count, empty ones included."""
+    _dependent(PDL)
     b = tl.program_id(0)
     kvh = tl.program_id(1)
     rc = tl.program_id(2)
@@ -654,13 +696,17 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
 
 @triton.jit(do_not_specialize=[])
 def _merge_kernel(po_ptr, pm_ptr, pl_ptr, out_ptr, lse_ptr, start_ptr, count_ptr, first_ptr, off_ptr, sink_ptr, n_parts,
-                  n_fixed, stride_ot, stride_oh, count_all, COLS: tl.constexpr, HQ: tl.constexpr, DV: tl.constexpr,
-                  PIECE: tl.constexpr, COUNTS: tl.constexpr, OFFSETS: tl.constexpr, LSE: tl.constexpr,
-                  BLOCK_P: tl.constexpr, CHUNK_P: tl.constexpr, SINKS: tl.constexpr):
+                  n_fixed, stride_ot, stride_oh, count_all, gate_ptr, stride_gt, stride_gh, COLS: tl.constexpr,
+                  HQ: tl.constexpr, DV: tl.constexpr, PIECE: tl.constexpr, COUNTS: tl.constexpr,
+                  OFFSETS: tl.constexpr, LSE: tl.constexpr, BLOCK_P: tl.constexpr, CHUNK_P: tl.constexpr,
+                  SINKS: tl.constexpr, GATE: tl.constexpr = False, PDL: tl.constexpr = 0):
     """Program (column, query head, row): the partials of the partitions that hold the column's keys folded in
     partition order (asm.fold: a running maximum, the sum and output rescaled to it), into the output row (and its
     log-sum-exp). The loop takes CHUNK_P partitions a turn (their loads issued together), each folded in order, so a
-    column's bits are the fused window kernel's too. SINKS: the head's sink logit folded in last."""
+    column's bits are the fused window kernel's too. SINKS: the head's sink logit folded in last. GATE: the output
+    row, rounded to its dtype, times sigmoid of the token's gate row (gate_ptr, strides stride_gt and stride_gh, unit
+    stride in the row) as _gate_kernel does it. PDL: _dependent."""
+    _dependent(PDL)
     c = tl.program_id(0)
     h = tl.program_id(1)
     r = tl.program_id(2)
@@ -696,9 +742,27 @@ def _merge_kernel(po_ptr, pm_ptr, pl_ptr, out_ptr, lse_ptr, start_ptr, count_ptr
             acc = acc * keep
         ok = l_run != 0   # 0 for a row with no position; a NaN sum (a NaN query) stays NaN
         o = tl.where(ok, acc / l_run, 0.0)
+        if GATE:
+            g = tl.load(gate_ptr + (start + c) * stride_gt + h * stride_gh + dv).to(tl.float32)
+            o = epilogue.act_mul(g, o.to(out_ptr.dtype.element_ty).to(tl.float32), 3)   # 3: sigmoid
         tl.store(out_ptr + (start + c) * stride_ot + h * stride_oh + dv, o.to(out_ptr.dtype.element_ty))
         if LSE:
             tl.store(lse_ptr + (start + c) * HQ + h, asm.lse(m_run, l_run, False))
+
+
+@triton.jit(do_not_specialize=[])   # its strides: the model's widths
+def _gate_kernel(out_ptr, gate_ptr, stride_ot, stride_oh, stride_gt, stride_gh, HQ: tl.constexpr, DV: tl.constexpr,
+                 PDL: tl.constexpr = 0):
+    """Program (token, query head): the output row times sigmoid of its gate row, in place, in FP32 (the kernel core's
+    act_mul with the sigmoid, fused-norms' sigmoid_mul's arithmetic) and rounded to the output's dtype: attend's gate
+    where the launch writing the output has no merge to take it. PDL: _dependent."""
+    _dependent(PDL)
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1)
+    dv = tl.arange(0, DV)
+    at = out_ptr + t * stride_ot + h * stride_oh + dv
+    g = tl.load(gate_ptr + t * stride_gt + h * stride_gh + dv).to(tl.float32)
+    tl.store(at, epilogue.act_mul(g, tl.load(at).to(tl.float32), 3).to(out_ptr.dtype.element_ty))
 
 
 # -- prompt chunks ----------------------------------------------------------------------------------------------------

@@ -30,6 +30,35 @@ class TokenConstraintsTests(PluginTestCase):
         made = module.create(types.SimpleNamespace(scratch=scratch), {"rounds": "torch"}, {})
         self.assertIs(made._round_sampling().inner.scratch, scratch)
 
+    def test_a_rounds_mask_blocks_what_each_slots_staged_set_leaves_out_and_every_column_past_the_vocabulary(self):
+        # The round form finds each column's block in the words alone (an open slot's words every token's): the
+        # logits it masks are the ones the allowed sets and the vocabulary give, wider logits than the words too.
+        import sys
+        import types
+        import torch
+        from crit_plugins import Allowed
+        module = sys.modules[type(self.assemble()["sampler"]).__module__]
+
+        class Inner:
+            def reserve(self, *args):
+                return None
+        vocabulary, sets = 70, {0: [3, 31, 32, 69], 2: [0, 64]}
+        masks = module.RoundMasks(Inner())
+        masks.reserve(4, 1, vocabulary, "cpu")
+        for slot, tokens in sets.items():
+            masks.stage_mask(slot, Allowed.of(tokens, vocabulary))
+        masks.stage_mask(3, Allowed.of([5], vocabulary))
+        masks.stage_mask(3, None)                       # staged, then cleared: open again
+        for width in (vocabulary, 100):
+            logits = torch.randn(4, 2, width, generator=torch.Generator().manual_seed(width))
+            found = masks._masked(types.SimpleNamespace(rows=4), logits.reshape(8, width))
+            want = logits.clone()
+            want[:, :, vocabulary:] = float("-inf")
+            for slot, tokens in sets.items():
+                blocked = [t for t in range(vocabulary) if t not in tokens]
+                want[slot, :, blocked] = float("-inf")
+            self.assertTrue(torch.equal(found.view(4, 2, width), want), width)
+
     def test_a_rejected_draft_is_repaired_inside_the_language(self):
         sampler = self.assemble()["sampler"]
         rule = {"temperature": 1.0, "seed": 2, "allowed": [0, 2, 5]}

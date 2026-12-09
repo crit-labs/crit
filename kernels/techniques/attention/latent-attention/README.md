@@ -45,7 +45,9 @@ are FP32 at the rank's width for every query head, column and partition (a 64-co
 their tokens' decode bits (a chunk as rows of 64 columns: a served token and the same token scored in a prompt then
 agree bit for bit, which `prefill`'s reduction does not give). For a decode row it is the wrong launch: one program
 walks every piece the partitions' programs share out. `fused=None` (the default) takes it where the partials would
-pass `PARTIAL_BYTES` (512 MB).
+pass `PARTIAL_BYTES` (512 MB). As a prompt reader it is structure `fused` (exactness `exact`, `bits_of` `window`: it
+runs at the window structure's knobs, so its order is the window's), the reader attention-state takes for an engine
+that asks exact prompt rows (prompt_reader `decode`, the strict setting's).
 
 **Prompt chunks** (`prefill(q, cache, table, position, page, rank=R)`, structure `prompt`): a chunk of one sequence
 at positions `position ..` (an int or a one-element device tensor: one CUDA graph for every position), causal. The
@@ -116,7 +118,11 @@ heads: 0.93 ms (512 x 0), 9.9 ms (2,048 x 0), 26.1 ms (1,024 x 7,168), against `
 same day; at 16 heads 0.19, 1.82 and 4.55 ms against 0.10, 0.87 and 3.52: 1.1 to 2.1 times `prefill`'s time, the most
 on short contexts, where a tile's 42 (or 128) partitions hold a piece or two each. A verify window of 64 columns at
 8,192 positions and 128 heads takes 2.11 ms fused and 2.19 ms split (with its 675 MB of partials); at 16 columns 1.06
-against 0.56 ms, at one column 1.06 ms against 45 us.
+against 0.56 ms, at one column 1.06 ms against 45 us. A later run (the `fused` and `prompt` benches, rank 512, a rotary
+width of 64, 8,192 cached positions, median of 20 after 5 warmups) measured the strict reader at 1.27 to 1.37 times
+`prefill`'s time at 16 heads (2,048 tokens: 7.93 against 5.88 ms over BF16 pages, 9.90 against 7.23 ms over E4M3) and
+1.10 to 1.21 times at 128 heads (2,048 tokens: 48.7 against 43.4 ms, 63.4 against 52.8 ms), every token checked
+equal to the same position decoded alone.
 
 That is 0.78 to 0.92 times FlashInfer. Both run the absorbed form, about 1,090 multiply-adds a head and position;
 engines that expand the latents into per-head keys and values for prompts (192-wide keys, 128-wide values) do about

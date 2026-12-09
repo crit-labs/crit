@@ -47,8 +47,9 @@ OFF_DEVICE = ("sparse_device_host", "sparse_device_host_disk", "dense_device_hos
 
 def summary(store, run_id, outcome):
     """What crit run ... eval prints once Eval has run (outcome: evaluate's, whose status it takes): Eval's status,
-    the priorities the run's rule gives while decode and prefill are both needed, how far each KPI stands from its
-    limit, and the host_bytes_warning."""
+    the terms it was judged under (the exactness setting, the quality mode and the speculative match), the priorities
+    the run's rule gives while decode and prefill are both needed, how far each KPI stands from its limit, and the
+    host_bytes_warning."""
     from crit_eval.reports.status import render
     from .plans import extract, priorities, standing
     status = outcome.pop("status")
@@ -62,7 +63,13 @@ def summary(store, run_id, outcome):
     lines += ["  " + line for line in standing(status)]
     path = (outcome.get("result") or {}).get("path")
     root = store.directory(run_id)
-    warning = host_bytes_warning(root, read_json(safe_path(root, path))) if path else None
+    result = read_json(safe_path(root, path)) if path else None
+    if result is not None:
+        from crit_eval.quality.fixed import exactness_of, speculative_match_of
+        required = result.get("requirements") or {}
+        lines.append(f"judged in exactness {exactness_of(required)}, quality mode {required.get('quality_mode')}, "
+                     f"speculative match {speculative_match_of(required)}")
+    warning = host_bytes_warning(root, result) if result is not None else None
     return lines + ([warning] if warning else [])
 
 
@@ -246,10 +253,11 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     attempt = Attempt(store, run_id, candidate_id, "eval", seconds, "eval", "Eval", "Eval")
     reservation = attempt.reservation
     changes = amendments(root, reservation["segment_id"])
-    _, exactness = quality_terms(run["spec"]["correctness"], changes)
+    _, exactness, match = quality_terms(run["spec"]["correctness"], changes)
     # Only the limits the user set: Eval applies its mode's own, and the checkpoint's stored allowance where none is set.
     budget = user_quality_budget(run["spec"]["correctness"], changes) or None
     options = dict(label=label, device=device, baseline=baseline, quality_budget=budget, exactness=exactness,
+                   speculative_match=match,
                    quality_mode=quality_mode(run["spec"]["correctness"]),
                    context_tokens=constraints["kv_tokens"], context_basis=basis,
                    # The run's VRAM headroom, which every candidate's configuration states and Core's loader leaves

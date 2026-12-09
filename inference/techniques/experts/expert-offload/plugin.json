@@ -23,6 +23,7 @@
     "experts:offload",
     "experts:activations",
     "rounds:experts",
+    "packed:experts",
     "experts:gguf"
   ],
   "sources": {

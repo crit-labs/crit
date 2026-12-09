@@ -27,7 +27,8 @@ class ExpertOffloadTests(PluginTestCase):
             kernels.use_exactness(asked and {"decode": "row-exact", "prompt": asked})
             experts = self.assemble(USE)["experts"]
             self.assertEqual(experts._asked_arithmetic(), arithmetic, asked)
-            self.assertEqual(experts.exactness(), {})   # before open() it states no level
+            # before open() its rows are the host form's, a token at a time
+            self.assertEqual(experts.exactness(), {"decode": "row-exact", "prompt": "exact"})
         kernels.use_exactness("exact")   # an option set to one arithmetic is that arithmetic, whatever is asked
         self.assertEqual(self.assemble(USE, {"prompt_arithmetic": "tensor"})["experts"]._asked_arithmetic(), "tensor")
 

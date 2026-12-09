@@ -43,6 +43,11 @@ def check_routes(x, ids, weights):
     return top
 
 
+def _rows(tensor, part):
+    """A part's rows of a [tokens]... tensor, or None."""
+    return None if tensor is None else tensor[part]
+
+
 def capturing():
     """Whether the current CUDA stream is capturing a graph."""
     import torch
@@ -77,6 +82,9 @@ class GroupedExperts:
         self.items_chosen = {}   # (hidden, inter, tokens) -> the structure an FP4 prompt call's items run, and why
         self.activation, self.caps = "silu", None   # the blocks' gate (activate)
         self.workspace_bytes = int(options["workspace_mib"]) << 20
+        # fused calls (crit_plugins.fused's experts' epilogues): auto, a decode or prompt call's combine finishes its
+        # rows with the gated add after them where the model asks (fuses()); off, the model launches it apart
+        self.fusion = options.get("fusion", "auto") == "auto"
         self.device = getattr(context, "device", None)
         self.layers = {}         # layer -> {"format", "bytes", "bundles": {expert: uint8}, "store", "captured"}
         self.workspaces = {}
@@ -263,12 +271,62 @@ class GroupedExperts:
         return store, entry["format"]
 
     # -- device form ----------------------------------------------------------------------------------------------------
-    def forward(self, layer, x, ids, weights, prompt=None, rows=None):
+    def fuses(self, layer, hook, prompt=False):
+        """Whether forward() takes the epilogue `hook` (crit_plugins.fused's EXPERT_HOOKS) and does it in its combine's
+        launch: gated_add, on crit's kernel where it has the combine's add (COMBINE_ADDS), unless option fusion is off.
+        The fused call gives the separate gated_add's bits (the kernel core's gated_add). routes (a decode call, the
+        same kernel): forward() hands the routes over uncombined (crit_plugins.fused's Routes), which the norm after
+        the block combines with the combine's bits."""
+        if not self.fusion or self.kernel is None or not hasattr(self.kernel, "COMBINE_ADDS"):
+            return False
+        return hook == "gated_add" or (hook == "routes" and not prompt)
+
+    @property
+    def takes_routes(self):
+        """Whether forward() takes route= (the router's logits, routed in the experts' own launch where the call allows
+        it): crit's kernel with routes_in_layer, unless option fusion is off."""
+        return self.fusion and self.kernel is not None and hasattr(self.kernel, "routes_in_layer")
+
+    def forward(self, layer, x, ids, weights, prompt=None, rows=None, epilogue=None, route=None):
         """out [tokens][hidden] FP32: the routed SwiGLU block over the layer's loaded bundles. prompt: whether the rows
         are a prompt chunk's (experts:phases: the model calls decode rows and prompt rows apart), which
-        prompt_arithmetic computes where it is set; rows: not read (an expert cache's per-row counts)."""
+        prompt_arithmetic computes where it is set; rows: not read (an expert cache's per-row counts). epilogue: a
+        hook fuses() took, ("gated_add", rows, activation, out_dtype): the block's rows finished in the combine's
+        launch, out [tokens][hidden] out_dtype (crit_plugins.fused); ("routes", ...) the same arguments: a Routes
+        instead where the call runs as one (else the gated_add's rows). route (where takes_routes; ids and weights then
+        None): (logits, bias, rule, top, select), the router's logits [tokens][experts], its bias, its rule as
+        topk-routing's (softmax, before, renormalize, epsilon, floor, scaling, round) and a callable giving (ids,
+        weights) as the router slot's select() does: a decode call that runs the kernel's one-launch layer routes its
+        tokens there (the route launch's bits: the kernel core's route_row), any other call through select()."""
         store, format = self._own(layer, x.device)
-        return self.forward_bundles(layer, x, ids, weights, store, None, format, prompt=bool(prompt))
+        if route is not None:
+            ids, weights, route = self._routes(layer, x, store, format, bool(prompt), route)
+        return self.forward_bundles(layer, x, ids, weights, store, None, format, prompt=bool(prompt),
+                                    epilogue=epilogue, route=route)
+
+    def _routes(self, layer, x, store, format, prompt, route):
+        """(ids, weights, the kernel's route= or None) of forward's route: output buffers the one-launch layer writes
+        where the call runs it (routes_in_layer), else select()'s routes."""
+        import torch
+        logits, bias, rule, top, select = route
+        if self.takes_routes and x.is_cuda and not prompt:
+            format = self._named_format(layer, format)
+            hidden = x.shape[1]
+            inter = bundles.inter_of(format, hidden, store.shape[1], gated(self.activation))
+            found = bundles.layout(format, hidden, inter, gated(self.activation))
+            experts = store.shape[0]
+            a4 = self._a4(layer, store, None, found)
+            arithmetic = self._arithmetic(format, a4, hidden, inter, prompt)
+            tokens = x.shape[0]
+            if (logits.shape == (tokens, experts) and
+                    tokens <= self._step(top, hidden, inter, experts, a4, arithmetic, format) and
+                    self.kernel.routes_in_layer(self._workspace(tokens, top, experts, hidden, inter, x.device,
+                                                                arithmetic), arithmetic)):
+                ids = torch.empty(tokens, top, dtype=torch.int64, device=x.device)
+                weights = torch.empty(tokens, top, dtype=torch.float32, device=x.device)
+                return ids, weights, (logits, bias, rule, weights)
+        ids, weights = select()
+        return ids, weights, None
 
     def _named_format(self, layer, format):
         """A store's bundle format: awq and gptq stand for the int4_zp:<group> bundles the layer's loads packed."""
@@ -280,25 +338,63 @@ class GroupedExperts:
             return entry["format"]
         return format
 
-    def forward_bundles(self, layer, x, ids, weights, store, slots, format, prompt=False):
+    def forward_bundles(self, layer, x, ids, weights, store, slots, format, prompt=False, epilogue=None, route=None):
         """out [tokens][hidden] FP32: the routed SwiGLU block over a store [S][bundle_bytes] of `format` bundles, each
         expert in its slot (slots [experts] int32; None: expert e in slot e); routes to negative slots skipped. A long
         prompt chunk runs in parts (route_outputs' parts), each part's routes combined into its tokens' rows as it
         goes, so no call holds every route's row at once (a token's sum is over its own routes in route order: the
-        same bits whole or in parts)."""
+        same bits whole or in parts). epilogue: forward's. route: route_outputs' (a call of one part)."""
         import torch
         format = self._named_format(layer, format)
         tokens = ids.shape[0]
         step = self._part_tokens(layer, x, ids, store, slots, format, prompt)
         if tokens > step:
-            out = torch.empty(tokens, x.shape[1], dtype=torch.float32, device=x.device)
+            if route is not None:
+                raise ValueError("grouped-experts: a call in parts routes its tokens apart (forward's route)")
+            out = add = None
             for t0 in range(0, tokens, step):
                 part = slice(t0, t0 + step)
                 y = self.route_outputs(layer, x[part], ids[part], store, slots, format, prompt=prompt)
-                out[part] = self.combine(y, ids[part], weights[part], slots)
+                if add is None:   # the rows to add, once the routes before them are queued (a branch's join)
+                    add = self._add(epilogue)
+                    out = torch.empty(tokens, x.shape[1], dtype=torch.float32 if add is False else add[3],
+                                      device=x.device)
+                found = self.combine(y, ids[part], weights[part], slots,
+                                     add=None if add is False else (add[0][part], _rows(add[1], part), add[2]),
+                                     out_dtype=None if add is False else add[3])
+                out[part] = found
             return out
-        y = self.route_outputs(layer, x, ids, store, slots, format, prompt=prompt)
-        return self.combine(y, ids, weights, slots)
+        y = self.route_outputs(layer, x, ids, store, slots, format, prompt=prompt, route=route)
+        add = self._add(epilogue)
+        if add is not False and epilogue[0] == "routes" and y.is_cuda:
+            return self._handed(y, ids, weights, slots, add)
+        if add is False:
+            return self.combine(y, ids, weights, slots)
+        return self.combine(y, ids, weights, slots, add=add[:3], out_dtype=add[3])
+
+    def _handed(self, y, ids, weights, slots, add):
+        """The routes of a single call handed over uncombined (crit_plugins.fused's Routes): the combine's operands as
+        combine() passes them to the kernel, and the combine itself as join()."""
+        import torch
+        from crit_plugins.fused import Routes
+        weights = weights if weights.dtype == torch.float32 and weights.is_contiguous() else weights.float().contiguous()
+        ids = ids.contiguous()
+        s = None if slots is None else (slots if slots.dtype == torch.int32 else slots.int()).contiguous()
+        experts = slots.numel() if slots is not None else ANY_EXPERT
+        rows, gate, activation, out_dtype = add
+        out_dtype = out_dtype or rows.dtype
+        return Routes(y, ids, weights, s, experts, rows, gate, activation, out_dtype,
+                      lambda: self.combine(y, ids, weights, slots, add=(rows, gate, activation), out_dtype=out_dtype))
+
+    def _add(self, epilogue):
+        """An epilogue's gated add as (rows, gate, activation, out_dtype), its rows asked for now; False without one."""
+        if epilogue is None:
+            return False
+        name, rows, activation, out_dtype = epilogue
+        if name not in ("gated_add", "routes") or not self.fuses(None, name):
+            raise ValueError(f"grouped-experts: an epilogue it does not take ({name!r}): ask fuses() first")
+        y, gate = rows()
+        return y, gate, activation, out_dtype
 
     def _part_tokens(self, layer, x, ids, store, slots, format, prompt=False):
         """Tokens per part of a call of these routes over this store (_step's)."""
@@ -333,10 +429,11 @@ class GroupedExperts:
             return "fp4-row"
         return "tensor"
 
-    def route_outputs(self, layer, x, ids, store, slots, format, prompt=False):
+    def route_outputs(self, layer, x, ids, store, slots, format, prompt=False, route=None):
         """Each route's unweighted output row, [tokens * top][hidden] FP32 (a workspace: valid until the next call of
         the shape); routes with id -1 or a negative slot keep the rows they had. prompt: a prompt chunk's rows
-        (prompt_arithmetic)."""
+        (prompt_arithmetic). route: the kernel's (logits, bias, rule, weights), ids and weights then its outputs
+        (forward's route, where _routes found the one-launch layer)."""
         import torch
         format = self._named_format(layer, format)
         if not bundles.known(format):
@@ -371,23 +468,32 @@ class GroupedExperts:
         ws = self._workspace(tokens, top, experts, hidden, inter, x.device, arithmetic)
         if self.kernel is not None and x.is_cuda:
             xb = x if x.dtype == torch.bfloat16 and x.is_contiguous() else x.to(torch.bfloat16).contiguous()
-            return self.kernel.route_outputs(xb, ids.contiguous(), store, slots,
+            return self.kernel.route_outputs(xb, ids if route is not None else ids.contiguous(), store, slots,
                                              bundles.kernel_layout(found, self.activation, self.caps), ws,
-                                             a4 and arithmetic not in ROW_SCALED, arithmetic)
+                                             a4 and arithmetic not in ROW_SCALED, arithmetic,
+                                             **({} if route is None else {"route": route}))
+        if route is not None:
+            raise ValueError("grouped-experts: a call routes its tokens itself on crit's kernel alone")
         if declared or arithmetic in ROW_SCALED:
             raise ValueError(f"grouped-experts: arithmetic {arithmetic} runs on crit's kernel {KERNEL}: CUDA "
                              f"activations, not {x.device}")
         return fallback.route_outputs(x, ids, store, slots, found, a4, ws.y, self.activation, self.caps)
 
-    def combine(self, y, ids, weights, slots=None):
+    def combine(self, y, ids, weights, slots=None, add=None, out_dtype=None):
         """out [tokens][hidden] FP32: each token's routes in route order, fmaf(weight, row, sum), over the routes with
-        id >= 0 (and a slot >= 0 when slots are given)."""
+        id >= 0 (and a slot >= 0 when slots are given). add (rows, gate, activation): the sums finished by the kernel
+        core's gated add in the same launch (fused-norms' gated_add's bits), out out_dtype (rows' by default)."""
         import torch
         weights = weights if weights.dtype == torch.float32 and weights.is_contiguous() else weights.float().contiguous()
         if self.kernel is not None and y.is_cuda:
             experts = slots.numel() if slots is not None else ANY_EXPERT
             s = None if slots is None else (slots if slots.dtype == torch.int32 else slots.int()).contiguous()
-            return self.kernel.combine(y, ids.contiguous(), weights, s, experts, True)
+            if add is None:
+                return self.kernel.combine(y, ids.contiguous(), weights, s, experts, True)
+            out = torch.empty(ids.shape[0], y.shape[1], dtype=out_dtype or add[0].dtype, device=y.device)
+            return self.kernel.combine(y, ids.contiguous(), weights, s, experts, True, out=out, add=add)
+        if add is not None:
+            raise ValueError("grouped-experts: a combine's gated add runs on crit's kernel alone (fuses())")
         return fallback.combine(y, ids, weights, slots)
 
     def _a4(self, layer, store, slots, found):
@@ -468,8 +574,23 @@ class GroupedExperts:
 
     def _workspace(self, tokens, top, experts, hidden, inter, device, arithmetic=None):
         """The kept workspace of a call's shape, made at its first call, its items as _prompt_items gives the call's
-        arithmetic."""
-        key = (tokens, top, experts, hidden, inter, str(device))
+        arithmetic. The key holds the items (width, tile) too: an FP4 prompt call's items (64-route tiles) and
+        another arithmetic's of the same shape (a W4A16 MTP layer beside W4A4 trunk layers) are other buffers, and a
+        call on a workspace made for other items reads and writes past them. A call outside a capture never runs in
+        a workspace a capture made: the capture's buffers live in the graph memory pool the engine's captures share,
+        theirs for the replays alone, and an eager call of a captured shape (a score of a bucket's tokens) reading and
+        writing them faulted on an RTX 5090 (an illegal address in fp4_inputs, the items' count read back as
+        28,949,309 at a 512-token score of a 512-token bucket's engine). Such a call runs in a kept prompt workspace's
+        leading rows where one fits, else in one of its own for that call alone (kept, it would hold step memory
+        past the step: Core's step arena)."""
+        cuda = self.kernel is not None and str(device).startswith("cuda")
+        items = self._prompt_items(tokens, top, experts, hidden, inter, arithmetic) if cuda else (None, False)
+        key = (tokens, top, experts, hidden, inter, str(device), items)
+        if key in self.captured and not capturing():
+            found = self._within(tokens, key, arithmetic) if tokens * top > 1024 else None
+            if found is None:
+                found = self._made(tokens, top, experts, hidden, inter, device, items, cuda)
+            return found
         found = self.workspaces.get(key)
         if found is None and tokens * top > 1024 and not capturing():
             # A prompt-sized call of fewer tokens than a kept prompt workspace of its shape runs in that one's buffers
@@ -477,12 +598,7 @@ class GroupedExperts:
             # last part, keep one workspace rather than one each.
             found = self._within(tokens, key, arithmetic)
         if found is None:
-            if self.kernel is not None and str(device).startswith("cuda"):
-                width, tile = self._prompt_items(tokens, top, experts, hidden, inter, arithmetic)
-                found = self.kernel.Workspace(tokens, top, experts, hidden, inter, device, width=width, tile=tile)
-            else:
-                found = _TorchWorkspace(tokens, top, hidden, device)
-            self.workspaces[key] = found
+            found = self.workspaces[key] = self._made(tokens, top, experts, hidden, inter, device, items, cuda)
             if tokens * top > 1024:
                 self.prompt_shapes.append(key)
         if key not in self.captured and capturing():
@@ -492,6 +608,13 @@ class GroupedExperts:
         while len(self.prompt_shapes) > PROMPT_KEEP:
             self.workspaces.pop(self.prompt_shapes.pop(0), None)
         return found
+
+    def _made(self, tokens, top, experts, hidden, inter, device, items, cuda):
+        """A new workspace of a call's shape and items."""
+        if cuda:
+            width, tile = items
+            return self.kernel.Workspace(tokens, top, experts, hidden, inter, device, width=width, tile=tile)
+        return _TorchWorkspace(tokens, top, hidden, device)
 
     def _within(self, tokens, key, arithmetic=None):
         """A view of the smallest kept prompt workspace of key's shape with at least `tokens` tokens, or None."""
@@ -553,9 +676,9 @@ class GroupedExperts:
         arithmetic declared is crit's integer block order, the CPU expert tier's bits, for every row. arithmetic
         tensor: decode rows row-exact and a prompt row the bits of the same route decoded (exact). On the kernel the
         prompt structures have the decode structure's bits; the torch arithmetic is one computation for both, which
-        keeps a route's bits at every row count. Nothing before a layer is loaded, packed for or read."""
+        keeps a route's bits at every row count. None for both phases before a layer is loaded, packed for or read."""
         if not (self.layers or self.declared or self.paths):
-            return {}
+            return {"decode": None, "prompt": None}   # no rows computed yet
         if self.arithmetic == "declared":
             return {"decode": "declared", "prompt": "declared"}
         if self._prompts_apart():   # a prompt row's bits its own, not the decoded route's
@@ -570,7 +693,8 @@ class GroupedExperts:
 
 class _KernelWithin:
     """The kernel's Workspace for `tokens` tokens over the leading rows of a larger one's buffers: the same
-    items (capacity covers fewer routes at the same width), h, y, ones and the W4A4 operands sliced to its routes."""
+    items (capacity covers fewer routes at the same width), h, y, ones, the W4A4 operands sliced to its routes and the
+    one-launch layer's ints."""
 
     def __init__(self, parent, tokens):
         self.parent, self.tokens, self.top = parent, int(tokens), parent.top
@@ -603,6 +727,9 @@ class _KernelWithin:
 
     def fp8(self):
         return {k: v[:self.routes] for k, v in self.parent.fp8().items()}
+
+    def layer_sync(self):   # the kernel's one-launch layer (runs_layer): the parent's ints, zero between calls
+        return self.parent.layer_sync()
 
 
 class _TorchWorkspace:

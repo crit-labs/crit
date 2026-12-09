@@ -3,7 +3,7 @@
   "category": "attention",
   "summary": "Transactional KV state: staged rows, commit of an accepted prefix and rollback, on the device a paged pool with copy-on-write forks, round slots and the attention over it",
   "implementation_status": "reference",
-  "implementation_scope": "Dense Python KV transaction with a stable-softmax formula; rotary tables from config.json; on the device a paged pool in torch (BF16, FP16, FP32, FP8 and INT8 pages, copy-on-write forks, sliding-window rings, round slots and prompt buffers for captured graphs, one allocation or an elastic range) and the attention slot's device form over it (crit's paged-kv-attention kernels, then torch); float64 references of latent attention and sparse key selection",
+  "implementation_scope": "Dense Python KV transaction with a stable-softmax formula; rotary tables from config.json; on the device a paged pool in torch (BF16, FP16, FP32, FP8 and INT8 pages, copy-on-write forks, sliding-window rings, round slots and prompt buffers for captured graphs, one allocation or an elastic range) and the attention slot's device form over it (crit's paged-kv-attention kernels, then torch); float64 references of latent attention and sparse key selection; low-precision prompt attention (SageAttention2's 8-bit method: INT8 queries times smoothed INT8 keys, FP8 P V; an MXFP4 Q K^T form) for quality mode speed, its FP64 host form and torch fallback",
   "agent_guidance": {
     "use_when": "Share committed causal prefixes, branch speculative KV and keep every sequence's keys and values in pages on the device",
     "avoid_when": "The model has no KV attention, or prefix reuse lacks complete sibling-state identity",
@@ -13,7 +13,8 @@
       "A paged device pool: page types BF16, FP16, FP32, FP8 E4M3 (layer or row scales) and INT8 (row scales), page tables, copy-on-write forks, sliding-window rings, lending of unused pages, an elastic range backed only where sequences hold pages",
       "Round slots for captured decode rounds and prompt buffers for captured prompt chunks, with slots and lengths computed on the device",
       "The attention slot's device form over the pool: crit's paged-kv-attention kernels with tree masks and block lists, then torch fallbacks",
-      "Float64 references of latent attention and of a sparse attention's key selection"
+      "Float64 references of latent attention and of a sparse attention's key selection",
+      "Low-precision prompt attention for quality mode speed (code/low_precision.py: the arithmetic of paged-kv-attention's low-prefill structure, its FP64 host form and its FP32 torch fallback; a row's bits follow its own position only)"
     ],
     "engine_supplies": [
       "Model projections, head geometry, RoPE layout/position IDs (frequencies from rope_table or its own), attention scale and allowed causal prefixes",
@@ -58,6 +59,10 @@
     {
       "path": "inference/techniques/attention/attention-state/code/sparse_index.py",
       "purpose": "The float64 reference of a sparse attention's key selection (operation sparse-index): index heads' weighted ReLU scores of each query over the compressed keys it may see, and its k best keys; what crit's kernel sparse-indexer is checked against"
+    },
+    {
+      "path": "inference/techniques/attention/attention-state/code/low_precision.py",
+      "purpose": "Low-precision prompt attention (quality mode speed only): the arithmetic of paged-kv-attention's low-prefill structure after SageAttention2's 8-bit method (INT8 queries times group-smoothed INT8 keys with the mean's scores added back, FP8 probabilities times FP8 values summed per group; an MXFP4 Q K^T form), the group holding a row's own position in 16 bits; prompt_attention is its FP64 host form (the kernel's oracle) and, in FP32 on the device, its torch fallback"
     }
   ],
   "requires": {
@@ -88,7 +93,8 @@
     "windows_torch",
     "latent_attention",
     "sparse_scores",
-    "sparse_index"
+    "sparse_index",
+    "prompt_attention"
   ],
   "interactions": [
     "mtp-decode",
@@ -100,7 +106,7 @@
     "checkpoint-storage"
   ],
   "validation": {
-    "host": "Python fixtures retain the dense transaction/formula example and check rope_table.py against Hugging Face's ROPE_INIT_FUNCTIONS",
+    "host": "Python fixtures retain the dense transaction/formula example and check rope_table.py against Hugging Face's ROPE_INIT_FUNCTIONS; tests/test_low_precision.py checks the low-precision host form against exact attention within the contract's variants, its smoothing, a row's bits following its own position only, the quantizers' rules and the FP32 fallback beside the FP64 form",
     "native": "No native code; the plugin's tests cover the device pool (pages, forks, lending, round slots, prompt buffers, facts) and the attention plugins' tests its attention on the device",
     "performance": "No engine throughput/latency claim; page sharing is a functional property"
   }

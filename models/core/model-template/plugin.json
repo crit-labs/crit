@@ -7,7 +7,7 @@
   "kernels": [
     {
       "name": "row-ops",
-      "fallback": "the model techniques' own torch forms of the row operations (relative-attention's clips, bias, sink and gate, convolution joins; block-attention's mixes and message gates; block-drafter's span attention, dflash-drafter's span attention over full non-causal layers and its grouped dynamic convolutions), which are its references' arithmetic"
+      "fallback": "the model techniques' own torch forms of the row operations (relative-attention's clips, bias, sink and gate, convolution joins; ngram-rows' hash, root gate and stream sum; block-attention's mixes and message gates; block-drafter's span attention, dflash-drafter's span attention over full non-causal layers and its grouped dynamic convolutions), which are its references' arithmetic"
     }
   ],
   "sources": {
@@ -154,6 +154,11 @@
       "default": true,
       "description": "decode rows through Core's captured rounds (native rounds); false: every row through step()"
     },
+    "branches": {
+      "type": "bool",
+      "default": true,
+      "description": "decode steps run a block's independent work on a second stream beside the rest of its layer (crit_plugins.branches): a mixture of experts' shared expert and its gate beside the router and the routed experts, its kernels overlapping theirs inside the captured round; the same kernels on the same inputs, so the same bits. Taken where the projections and norms plugins provide projections:lanes and norms:lanes, on CUDA; false: every call in line on one stream (an ablation)"
+    },
     "prompt_buckets": {
       "type": "str",
       "default": "",
@@ -186,6 +191,11 @@
         "load"
       ],
       "description": "crit_plugins.rounds width policy"
+    },
+    "ragged_verify": {
+      "type": "bool",
+      "default": false,
+      "description": "packed rounds (crit_plugins.rounds' ragged verify): each round verifies only the columns each row drafts, captured by total-token bucket (the buckets and their count chosen at load from the rounds' measured times and the device memory their captures take), so a row that drafts less, or not at all, costs less; the load width policy then prices each round by its packed rows and gives each row a width of its own. A row's tokens are the same as in rectangular rounds. Where a part of the verify cannot run packed rows, or the selection drafts trees, the rounds stay rectangular and the facts name why (rounds.packed.refused)"
     },
     "mtp_encode": {
       "type": "choice",
@@ -224,6 +234,25 @@
       "min": 1,
       "max": 64,
       "description": "row slices of a re-encoded draft head"
+    },
+    "draft_vocab": {
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 1048576,
+      "description": "rows of a frequency shortlist the draft steps' head scores (code/shortlist.py): the draft head (an MTP layer's, a drafter technique's that predicts through the target's head) multiplies only those rows of the head, gathered once at load in the head's encoding (draft_head's), the other tokens' logits -inf; 0 (the default): the whole vocabulary. The target verifies every draft over its full head, so no published token changes and strict keeps it: a draft off the shortlist is rejected, which costs acceptance. Rounded up to a multiple of 128; the special tokens and end tokens are always in; which rows by vocab_counts. FR-Spec's sizes are 16K to 32K rows of a 128K to 250K vocabulary; size it by tokens a second on held-out prompts in several languages, never by a benchmark's score. Measured on Qwen4-35B-A3B (RTX 5090): generic shortlists (lowest ids or corpus counts, 16K to 64K) cost 3 to 9 % of decode through lost acceptance, mostly on non-English prompts; counts of the engine's own outputs on its workload gave +8 %. Leave it 0 unless vocab_counts covers what the deployment emits (wsl-evidence/2026-12-08-make-the-vocab-head-cheaper)"
+    },
+    "head_vocab": {
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 1048576,
+      "description": "rows of a frequency shortlist the target's own head scores for the tokens it emits (decode, verify, sampling), as draft_vocab's: every decode step reads that share of the head's bytes, and a token off the shortlist is never emitted. Exactness relaxed only (refused otherwise); a prompt's scores keep the full head; 0 (the default): the whole vocabulary. A constrained request whose allowed tokens are all off the shortlist has no token to take: keep the grammar's tokens in vocab_counts. Measured on Qwen4-35B-A3B (RTX 5090): head_vocab 32768 with a generic list looped German and Chinese output; with counts of the engine's own outputs on its workload it gave +12 % together with draft_vocab. Leave it 0 unless vocab_counts covers what the deployment emits (wsl-evidence/2026-12-08-make-the-vocab-head-cheaper)"
+    },
+    "vocab_counts": {
+      "type": "str",
+      "default": "",
+      "description": "the token-count file draft_vocab and head_vocab rank the vocabulary by (code/shortlist.py's read_counts: a JSON list of counts by id, or {id: count}), counted with the model's tokenizer on a broad multilingual, multi-domain corpus unrelated to any benchmark (code/shortlist.py's count_tokens: python shortlist.py MODEL OUT.json TEXT...); empty: the lowest ids, which approximate frequency in a merge-ordered (BPE) vocabulary and are weakest for late-merged languages"
     },
     "kernel_tuning": {
       "type": "str",

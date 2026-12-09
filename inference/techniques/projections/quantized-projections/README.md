@@ -418,6 +418,20 @@ A model plugin may pass each matrix's role (`load(tensors, format, role)`, in th
 `prompt_roles` gives the roles it names their own prompt arithmetic over `prompt`: `prompt: fp16_acc` with
 `prompt_roles: gate_up=fp8` runs the widest matrix on FP8 rows and the rest with FP16 accumulation.
 
+**Fused calls.** The plugin provides `projections:fused` ([fused calls](../../../../docs/PLUGINS.md#fused-calls)):
+an FP8 matrix's decode rows on decode-gemv's dot GEMV take the `silu_gates` epilogue, a low-rank mix's activation
+and gates finished in the product's own launch, with fused-norms' bits (a matrix padded at load too: its own rows'
+outputs, views of the padded call's), and the epilogues over a matrix's row parts where the GEMV has them
+(`GROUPED_EPILOGUES`): `act_mul` (a gate|up stack's gated product, `silu_mul` or `gelu_mul` of its halves),
+`stream_sum` (a mix's gated sum of its streams, asked as `("stream_sum", streams)`, 2, 4 or 8 of them) and
+`softplus_decay` (a gated delta layer's b|a stack: the decay and beta, FP32, `norms.softplus_decay`'s), on matrices
+of their own rows. `fuses(matrix, hook, rows, prompt)` says which calls; prompt rows and the other paths do the work
+apart. The GEMV's gated-product prologue (`silu_mul` before a down projection) is not
+offered: it measured 2 to 4 times the plain GEMV's time at decode shapes, slower than the act_mul launch it saves.
+Option `fusion: off` turns the hook off for an ablation (the same bits). On a relaxed Qwen4-35B engine (RTX 5090,
+one load, both forms captured and replayed in turn) the hooks and decode-gemv's programmatic launch took a decode
+round from 7,343 to 7,208 us (-1.8 %; programmatic launch alone -0.7 %).
+
 **Draft-only re-encoding.** A matrix only a drafter reads (an MTP layer, a draft head) may be re-encoded at load:
 `load(tensors, format, role, encode="nvfp4")` takes a stored BF16 or FP8 matrix to NVFP4 (one FP32 global scale `g =
 6 * 448 / amax`, E4M3 scales per 16 values and E2M1 codes by this entry's rule, code for code with nvfp4.py's
@@ -434,9 +448,11 @@ head of a 27B model (hidden 5,120, vocabulary 248,320) moves about 0.95 GB as NV
 **The output head in FP8.** The model's own output head, the matrix the model plugin loads with role `head`, is held
 as option `head` says: `stored`, as the checkpoint stores it; `fp8`, a head stored in 16 bits re-encoded at load by
 the same FP64 encoder as `encode="fp8"` (E4M3 codes, one FP32 scale a row), after which it is an FP8 target matrix
-like a stored one, under `fp8_activations` and `decode_activations`; `auto`, the default, `fp8` where the engine's
-configuration states quality mode `speed` and `stored` in `preserve` or where it states none
-([precision](../../../../docs/PLUGINS.md#precision)). Every decode step reads the whole head, so the 27B model's head
+like a stored one, under `fp8_activations` and `decode_activations`; `nvfp4`, a head stored in 16 bits re-encoded at load by
+the same encoder as `encode="nvfp4"` (E2M1 codes, an E4M3 scale per 16 values, one FP32 global scale), weight only;
+`auto`, the default, `nvfp4` where the engine's configuration states quality mode `speed` with exactness `relaxed`
+(a build for the most tokens a second), `fp8` in `speed` otherwise and `stored` in `preserve` or where it states
+none ([precision](../../../../docs/PLUGINS.md#precision)). Every decode step reads the whole head, so the 27B model's head
 moves about 1.3 GB a step in FP8 instead of 2.5 GB in BF16, and the device holds that much less: the encoder's
 slices and the load's warm-up go back to the device when the head's load returns, and the 16-bit copy at the plugin's
 next call after the model plugin dropped it (`release_dropped`), rather than staying in torch's cache, so what
@@ -446,11 +462,12 @@ draft-only matrix this is a target weight: every published token is computed wit
 the `speed` mode's starting arithmetic, is a measured precision change in `preserve`, and is set to `stored` in a
 run whose `weights_policy` is `as_stored`. A head stored quantized stays as stored.
 
-**The other 16-bit target matrices in FP8.** Option `trunk` holds every other target matrix stored in 16 bits (one a
+**The other 16-bit target matrices in FP8 or NVFP4.** Option `trunk` holds every other target matrix stored in 16 bits (one a
 model plugin loads with a role other than `head` and without `encode`) the same way: `stored`; `fp8`, re-encoded at
 load by the same encoder (E4M3 codes, one FP32 scale a row), from then on FP8 target matrices under `fp8_activations`
-and `decode_activations`; `auto`, the default, `fp8` in quality mode `speed` and `stored` in `preserve` or where no
-mode is stated. Every decode step reads each of these matrices, so a model whose attention, shared or dense
+and `decode_activations`; `nvfp4`, re-encoded as head `nvfp4` is; `auto`, the default, `fp8` in `speed` (with exactness
+`relaxed` too: weight-only NVFP4 trunk matrices took Qwen4-35B-A3B's drafter-off decode step about 4 % longer than
+FP8 ones and its prefill 16 % longer), `stored` in `preserve` or where no mode is stated. Every decode step reads each of these matrices, so a model whose attention, shared or dense
 projections are stored in BF16 reads half their bytes, and a W8A8 prompt row multiplies at the FP8 rate (twice the
 BF16 rate on a device with FP8 tensor cores). The roles option `trunk_keep` names stay as stored (default
 `router,shared_gate,index_qk`: the small matrices whose outputs pick an expert or a key, where a 3-bit mantissa turns
@@ -463,6 +480,14 @@ stays as stored under the facts' `trunk_kept`; the re-encoded ones are recorded 
 of them at `held_bytes(format, rows, columns, stored, role)`: the bytes `load()` will hold it in, re-encoded, padded or
 as stored by the same rules (a role it does not know priced as a trunk role). Like the FP8 head these are target
 weights, so a run whose `weights_policy` is `as_stored` sets `trunk` to `stored`.
+
+**4-bit target matrices are weight only.** A matrix re-encoded to NVFP4 from 16 bits (head or trunk `nvfp4`) has no
+calibrated activation scale, so it multiplies 16-bit activations: its decode rows read a quarter of the 16-bit bytes
+(half of FP8's) through the NVFP4 GEMV, and its prompt rows run in its role's `prompt` arithmetic, as a stored
+weight-only NVFP4 matrix's do. NVFP4 takes no row padding; a matrix whose columns are not a multiple of 16 stays as
+stored under `trunk_kept`. The facts' `prompt_activations` say what they serve: `nvfp4` the `prompt` arithmetic where
+every NVFP4 matrix was re-encoded, else (beside a checkpoint's W4A4 matrices) each re-encoded role's under
+`nvfp4_by_role`.
 
 ## Worked example
 

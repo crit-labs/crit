@@ -641,3 +641,184 @@ def test_the_triton_gemv_captures_in_a_cuda_graph():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("shape,plan", [((512, 1024), (32, 256, 4, 1)), ((1024, 2048), (32, 256, 4, 4)),
+                                        ((272, 2048), None)])
+def test_the_fp8_dot_gemv_fused_hooks_give_the_separate_kernels_bits(shape, plan):
+    """The dot path's prologue act_mul and epilogue silu_gates against fused-norms' separate launches, with and without
+    programmatic dependent launch, split and unsplit, at every row count: the same bits."""
+    triton_any = any_module
+    norms = kbuild.load("fused-norms")
+    n, k = shape
+    plan = plan or nr.fp8_dot_tile(n, k, torch.cuda.get_device_properties(dev).multi_processor_count)
+    w, s = fp8_dot_matrix(n, k)
+    partial = torch.empty(nr.dot_partial_elements(16, n, plan[3]) or 1, dtype=torch.float32, device=dev)
+    both = activations(16, 2 * k) * 3
+    rank = n - 16
+    saved = triton_any.PDL
+    try:
+        for pdl in (False, True):
+            triton_any.PDL = pdl
+            for m in (1, 3, 8, 16):
+                for act, code in (("silu", 0), ("gelu_tanh", 2)):
+                    gated = norms.silu_mul(both[:m]) if act == "silu" else norms.gelu_mul(both[:m], approximate="tanh")
+                    separate = nr.gemv_fp8_dot(gated, w, s, torch.empty(m, n, dtype=torch.bfloat16, device=dev), plan,
+                                               partial)
+                    fused = nr.gemv_fp8_dot(both[:m], w, s, torch.empty(m, n, dtype=torch.bfloat16, device=dev), plan,
+                                            partial, prologue=("act_mul", code))
+                    assert torch.equal(fused, separate), (pdl, m, act)
+                x = both[:m, :k].contiguous()
+                low = nr.gemv_fp8_dot(x, w, s, torch.empty(m, n, dtype=torch.bfloat16, device=dev), plan, partial)
+                y, g = norms.silu_gates(low, rank, 4.0, 2.0)
+                fy = torch.empty(m, rank, dtype=torch.bfloat16, device=dev)
+                fg = torch.empty(m, n - rank, dtype=torch.float32, device=dev)
+                nr.gemv_fp8_dot(x, w, s, fy, plan, partial, epilogue=("silu_gates", rank, 4.0, 2.0, fg))
+                assert torch.equal(fy, y) and torch.equal(fg, g), (pdl, m)
+    finally:
+        triton_any.PDL = saved
+
+
+def test_the_fp8_dot_gemv_with_programmatic_launch_captures_and_keeps_its_bits():
+    triton_any = any_module
+    w, s = fp8_dot_matrix(512, 4096)
+    plan = (32, 256, 4, 4)
+    partial = torch.empty(nr.dot_partial_elements(16, 512, 4), dtype=torch.float32, device=dev)
+    x = activations(9, 4096)
+    saved = triton_any.PDL
+    try:
+        triton_any.PDL = False
+        expected = nr.gemv_fp8_dot(x, w, s, torch.empty(9, 512, dtype=torch.float32, device=dev), plan, partial)
+        triton_any.PDL = True
+        out = torch.empty(9, 512, dtype=torch.float32, device=dev)
+        chained = torch.empty(9, 512, dtype=torch.float32, device=dev)
+        nr.gemv_fp8_dot(x, w, s, out, plan, partial)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):   # two products back to back, the second reading the first's input
+            nr.gemv_fp8_dot(x, w, s, out, plan, partial)
+            torch.mul(out, 1.0, out=chained)
+            nr.gemv_fp8_dot(x, w, s, out, plan, partial)
+        out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, expected) and torch.equal(chained, expected)
+    finally:
+        triton_any.PDL = saved
+
+
+@pytest.mark.parametrize("weights", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("shape,plan", [((300, 1024), (32, 256, 4, 2)), ((1000, 5120), (16, 128, 4, 4)),
+                                        ((272, 2048), (32, 128, 4, 8))])
+def test_the_dot_path_adds_its_parts_in_its_own_launch_with_the_reduce_kernels_bits(weights, shape, plan):
+    """FOLD: given tile counters, the last program of an output tile adds the parts (no reduce launch): every format,
+    every row count, the same bits as the reduce kernel, the counters left zero for the next call, the silu_gates
+    epilogue too; calls back to back in a captured graph replay to the same bits."""
+    n, k = shape
+    kw, _ = any_matrix(weights, n, k)
+    codes = kw["codes"] if weights == 3 else kw["codes"].view(torch.uint8)
+    scales = kw.get("scales")
+    if scales is not None:
+        scales = scales.view(torch.int16) if weights == 4 else scales.view(torch.uint8)
+    partial = torch.empty(nr.dot_partial_elements(16, n, plan[3]), dtype=torch.float32, device=dev)
+    counters = torch.zeros(any_module.counter_count(n, plan) + 5, dtype=torch.int32, device=dev)
+
+    def call(x, out, fold, epilogue=None):
+        return any_module.dot(weights, x, codes, scales, kw.get("zeros"), kw.get("factor"), out, kw.get("group", 0),
+                              plan, partial, counters=counters if fold else None, epilogue=epilogue)
+
+    for m in (1, 2, 3, 8, 16):
+        x = activations(m, k, seed=m)
+        for out_dtype in (torch.float32, torch.bfloat16):
+            separate = call(x, torch.empty(m, n, dtype=out_dtype, device=dev), False)
+            folded = call(x, torch.empty(m, n, dtype=out_dtype, device=dev), True)
+            assert torch.equal(folded, separate), (m, out_dtype)
+            assert not counters.any()
+        rank = n - 16
+        for fold in (False, True):
+            y = torch.empty(m, rank, dtype=torch.bfloat16, device=dev)
+            g = torch.empty(m, n - rank, dtype=torch.float32, device=dev)
+            call(x, y, fold, epilogue=("silu_gates", rank, 4.0, 2.0, g))
+            if not fold:
+                expected = (y, g)
+        assert torch.equal(y, expected[0]) and torch.equal(g, expected[1]), m
+        assert not counters.any()
+    x = activations(9, k)
+    expected = call(x, torch.empty(9, n, device=dev), False)
+    out, chained = torch.empty(9, n, device=dev), torch.empty(9, n, device=dev)
+    call(x, out, True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):   # two products back to back sharing the counters, the second's input the first's
+        call(x, out, True)
+        torch.mul(out, 1.0, out=chained)
+        call(x, out, True)
+    out.zero_()
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected) and torch.equal(chained, expected) and not counters.any()
+
+
+@pytest.mark.parametrize("weights", [0, 1, 3, 4])
+@pytest.mark.parametrize("shape,plan", [((512, 1024), (32, 256, 4, 1)), ((1024, 2048), (32, 256, 4, 4)),
+                                        ((2048, 512), (64, 128, 4, 2))])
+def test_the_grouped_epilogues_give_the_separate_kernels_bits(weights, shape, plan):
+    """EPI 2, 3 and 4 read the matrix's rows as parts (a tile holds each part's rows of its output columns): act_mul's
+    gated product of the halves, stream_sum's gated sum of the streams and softplus_decay's decay and beta against the
+    plain product and fused-norms' silu_mul, gelu_mul, stream_sum and softplus_decay, every row count, unsplit, split with the reduce kernel and folded, with and
+    without programmatic launch: the same bits, the counters left zero."""
+    triton_any = any_module
+    norms = kbuild.load("fused-norms")
+    n, k = shape
+    kw, _ = any_matrix(weights, n, k)
+    codes = kw["codes"] if weights == 3 else kw["codes"].view(torch.uint8)
+    scales = kw.get("scales")
+    if scales is not None:
+        scales = scales.view(torch.int16) if weights == 4 else scales.view(torch.uint8)
+    partial = torch.empty(nr.dot_partial_elements(16, n, plan[3]) or 1, dtype=torch.float32, device=dev)
+    counters = torch.zeros(any_module.counter_count(n, plan) + 5, dtype=torch.int32, device=dev)
+
+    def call(x, out, fold, epilogue=None):
+        return any_module.dot(weights, x, codes, scales, kw.get("zeros"), kw.get("factor"), out, kw.get("group", 0),
+                              plan, partial, counters=counters if fold else None, epilogue=epilogue)
+
+    saved = triton_any.PDL
+    try:
+        for pdl in (False, True):
+            triton_any.PDL = pdl
+            for m in (1, 3, 8, 16):
+                x = activations(m, k, seed=40 + m)
+                v = call(x, torch.empty(m, n, dtype=torch.bfloat16, device=dev), False)
+                for fold in ((False, True) if plan[3] > 1 else (False,)):
+                    for act, code in (("silu", 0), ("gelu_tanh", 2)):
+                        want = norms.silu_mul(v) if act == "silu" else norms.gelu_mul(v, approximate="tanh")
+                        got = call(x, torch.empty(m, n // 2, dtype=torch.bfloat16, device=dev), fold,
+                                   ("act_mul", code))
+                        assert torch.equal(got, want), (pdl, m, fold, act)
+                    for s in (2, 4, 8):
+                        streams = activations(m * s, n // s, seed=60 + m + s).view(m, s, n // s)
+                        for act, code in (("sigmoid", 3), ("none", 4), ("silu", 0)):
+                            want = norms.stream_sum(streams, gate=v.view(m, s, n // s), activation=act,
+                                                    scale=1.0 / s, out_dtype=torch.bfloat16)
+                            got = call(x, torch.empty(m, n // s, dtype=torch.bfloat16, device=dev), fold,
+                                       ("stream_sum", streams, code, 1.0 / s))
+                            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (pdl, m, fold, s, act)
+                    g = torch.Generator().manual_seed(m + n)
+                    bias = (torch.randn(n // 2, generator=g) * 2).to(dev)
+                    rate = torch.rand(n // 2, generator=g).to(dev) * 8
+                    want = norms.softplus_decay(v[:, n // 2:], bias, rate, v[:, :n // 2])
+                    beta = torch.empty(m, n // 2, dtype=torch.float32, device=dev)
+                    got = call(x, torch.empty(m, n // 2, dtype=torch.float32, device=dev), fold,
+                               ("softplus_decay", bias, rate, beta))
+                    for found, expect, what in ((got, want[0], "decay"), (beta, want[1], "beta")):
+                        assert torch.equal(found.view(torch.int32), expect.view(torch.int32)), (pdl, m, fold, what)
+                    assert not counters.any()
+    finally:
+        triton_any.PDL = saved
+    with pytest.raises(ValueError, match="stream_sum"):
+        x = activations(2, k)
+        call(x, torch.empty(2, n // 3, dtype=torch.bfloat16, device=dev), False,
+             ("stream_sum", activations(6, n // 3).view(2, 3, n // 3), 3, 1.0))
+    with pytest.raises(ValueError, match="softplus_decay"):   # FP32 vectors and outputs
+        half = torch.zeros(n // 2, dtype=torch.bfloat16, device=dev)
+        call(activations(2, k), torch.empty(2, n // 2, dtype=torch.float32, device=dev), False,
+             ("softplus_decay", half, half, torch.empty(2, n // 2, dtype=torch.float32, device=dev)))

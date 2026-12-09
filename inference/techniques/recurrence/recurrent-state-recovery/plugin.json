@@ -8,6 +8,7 @@
   ],
   "provides": [
     "rounds:recurrence",
+    "packed:recurrence",
     "prompts:recurrence"
   ],
   "devices": [
@@ -43,9 +44,9 @@
     },
     "prefill": {
       "type": "choice",
-      "default": "tensor_cores",
-      "choices": ["tensor_cores", "fp32"],
-      "description": "recurrent-scans' chunked prefill for prompt rows past exact_rows: tensor_cores (structure delta-prefill-tc, the chunked WY form with FP16 operands rounded once a chunk and FP32 accumulation and state, dk 64 or 128 and dv a multiple of 16; several times faster than fp32, numbers in recurrent-scans' README) or fp32 (delta-prefill-rb, the two-pass prefill in FP32 on CUDA cores, dv a multiple of 64). Both are another summation order than the scan, within the chunked tolerance, so a prompt row's bits follow the prompt's length and chunking either way (facts: recurrence_prompts)"
+      "default": "auto",
+      "choices": ["auto", "tensor_cores", "fp32"],
+      "description": "auto (the default) is fp32. recurrent-scans' chunked prefill for prompt rows past exact_rows: tensor_cores (structure delta-prefill-tc, the chunked WY form with FP16 operands rounded once a chunk and FP32 accumulation and state, dk 64 or 128 and dv a multiple of 16; several times faster than fp32, numbers in recurrent-scans' README) or fp32 (delta-prefill-rb, the two-pass prefill in FP32 on CUDA cores, dv a multiple of 64). Both are another summation order than the scan, within the chunked tolerance, so a prompt row's bits follow the prompt's length and chunking either way (facts: recurrence_prompts); tensor_cores also rounds the operands to FP16, a precision lever a configuration names and Eval's drift budget judges (on Qwen4-35B-A3B NVFP4 it chose another top-1 on 6% of a prefix's rows, over crit smoke's causal share, where fp32 kept 4%; device_states.asked_prefill)"
     },
     "scan": {
       "type": "choice",

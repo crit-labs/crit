@@ -54,26 +54,43 @@ class GatedDelta:
         return {"keys": linear.key_head_dim, "values": linear.value_head_dim, "epsilon": 1e-6,
                 "query_scale": linear.key_head_dim ** -0.5, "normalize_keys": True, "normalize_queries": True}
 
+    @staticmethod
+    def _product(torch, h, found, ctx):
+        return torch.cat([ctx.mm(h, w) for w in found], -1) if len(found) > 1 else ctx.mm(h, found[0])
+
+    def gates(self, h, ctx):
+        """(decay, beta) from the ba projection: the layer's work that reads h alone, which a decode step runs beside
+        the qkvz projection and the convolution (Context.beside)."""
+        torch, t, nk, nv = self.m.torch, h.shape[0], self.nk, self.nv
+        if not self.grouped and len(self.ba) == 1 and ctx.fuses(self.ba[0], "softplus_decay"):
+            # the decay and beta in the b|a product's own launch (crit_plugins.fused): softplus_decay's bits, one
+            # launch less
+            return ctx.mm(h, self.ba[0], epilogue=("softplus_decay", self.dt_bias, self.rate))
+        ba = self._product(torch, h, self.ba, ctx)
+        if self.grouped:   # per key head: its value heads' b, then a
+            beta, a = torch.split(ba.view(t, nk, 2 * (nv // nk)), [nv // nk, nv // nk], dim=-1)
+            beta, a = beta.reshape(t, nv), a.reshape(t, nv)
+        else:
+            beta, a = ba[:, :nv], ba[:, nv:]
+        return self.m.norms.softplus_decay(a, self.dt_bias, self.rate, beta)
+
     def forward(self, h, ctx):
         torch, m, t = self.m.torch, self.m, h.shape[0]
         nk, nv, dk, dv = self.nk, self.nv, self.dk, self.dv
         r = nv // nk
-        qkvz, ba = (torch.cat([ctx.mm(h, w) for w in found], -1) if len(found) > 1 else ctx.mm(h, found[0])
-                    for found in (self.qkvz, self.ba))
+        gates = ctx.beside(self.gates, h, ctx)
+        qkvz = self._product(torch, h, self.qkvz, ctx)
         if self.grouped:
             q, k, v, z = torch.split(qkvz.view(t, nk, 2 * dk + 2 * dv * r), [dk, dk, r * dv, r * dv], dim=-1)
             qkv = torch.cat([q.reshape(t, -1), k.reshape(t, -1), v.reshape(t, -1)], -1)
-            beta, a = torch.split(ba.view(t, nk, 2 * r), [r, r], dim=-1)
-            beta, a = beta.reshape(t, nv), a.reshape(t, nv)
         else:
             width = 2 * nk * dk + nv * dv
             qkv, z = qkvz[:, :width], qkvz[:, width:]   # views: the slots' kernels read rows of any stride
-            beta, a = ba[:, :nv], ba[:, nv:]
         states = m.pools["states"]
         mixed = m.recurrence.convolve(self.layer, qkv, self.conv, None, states, ctx.batch)
         q, k, v = torch.split(mixed, [nk * dk, nk * dk, nv * dv], dim=-1)
         q, k, v = q.reshape(t, nk, dk), k.reshape(t, nk, dk), v.reshape(t, nv, dv)   # value head h reads key head h // r
-        decay, beta = m.norms.softplus_decay(a, self.dt_bias, self.rate, beta)
+        decay, beta = gates.join()
         out = m.recurrence.forward(self.layer, q, k, v, decay, beta, states, ctx.batch, m.geometry)
         gated = m.norms.gated_rms_norm(out.reshape(t, nv, dv), z.reshape(t, nv, dv), self.norm, m.eps,
                                        activation=self.norm_gate, out_dtype=h.dtype, **ctx.quantize(self.out))

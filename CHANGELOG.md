@@ -9,6 +9,442 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-09
+
+### Overview
+
+crit 0.29.0 makes a decode round shorter with the same tokens and adds an exactness setting a user chooses apart from
+the quality mode. Half of a decode round's kernel launches are gone, each cut generic and the same bits: on a
+Qwen4-35B-A3B NVFP4 engine on an RTX 5090 a round runs 1,129 kernels instead of 2,281, and 5.5 % faster. A MoE layer's
+routed experts run as one persistent launch that routes its tokens itself (4.7 to 5.2 % a round), an experts block's
+combine runs in the norm after it, a layer's independent work runs on a second stream inside the captured round
+(branches, 2.5 to 7 %), and projections do their neighbours' element-wise work in their own launches (fused calls).
+Kernels launch as programmatic dependents where the GPU has them. The exactness setting `strict | relaxed` (`strict` by
+default) says which rows must keep the bits of the same token decoded; every plugin states its level for every phase,
+and a `strict` run judges the speculative match `required`. New and off by default: ragged verify (packed rounds that
+verify only the columns each row drafts), low-precision prompt chunks for quality mode speed (`prompt_precision`,
+paged-kv-attention's `low-prefill`), output-head vocabulary shortlists and drafts recalled from earlier requests
+(mtp-decode's `recall`); published hidden-state drafters (DFlash, EAGLE-3) now draft through the streams residual too.
+`crit mcp` now runs on the official MCP Python SDK. Fixed: sparse-indexer kernels that compiled again while serving, an
+eager call that faulted in a captured graph's workspace, and tuning launches that failed on GPUs with less shared
+memory. crit 0.29.0 ships with crit-eval 0.10.0 (protocol crit-eval-v0.10.0, which starts a new series).
+
+### Added
+
+- An experts block's combine runs in the norm after it: a decode call of grouped-experts may hand its routes over
+  uncombined (`crit_plugins.fused`'s new `routes` expert hook and `Routes`), and fused-norms' new
+  `routed_stream_add_norm` makes the block's row from them in its own launch (the combine's fmaf in route order and its
+  gated add of the shared expert, rounded as the combine stores them) before the stream add and the streams' norms, so
+  a MoE layer's decode under a streams residual has no combine launch. The MoE asks for routes where the residual says
+  the next call takes them (model-template's `Context.takes_routes`, set by streams around its FFN); `Routes.join()`
+  is the experts' own combine for any other caller, and prompt calls, calls in parts and other residuals combine as
+  before. `routed_add` is the combine alone in fused-norms. Same rows and streams bit for bit (kernel tests against
+  grouped-experts' `combine(add=)` then `stream_add_norm`) and the same greedy tokens. At the decode shape (hidden
+  2048, 8 routes, 4 streams) 4.12 / 4.24 µs a layer become 2.76 / 2.80 in a graph of 40 layers. Qwen4-35B-A3B relaxed
+  engine (df-w4), drafter-off decode on an RTX 5090, mean of 60/2K/4K/14K prompts, two alternating rounds: base
+  4171.8 / 4168.4 µs a step, change 4141.7 / 4145.0 (−0.72 % / −0.56 %)
+  (wsl-evidence/2026-12-08-add-the-engine-reviews-quick-wins-to-crit/items/combnorm).
+- grouped-experts' one-launch FP4 layer routes a decode round's tokens itself: each block computes the call's top-k from
+  the router's logits (a warp a token) before it plans, by topk-routing's routine moved into the kernel core
+  (`crit_kcore/routing.cuh` `route_row`, core test `routing_tests.cu`), and block 0 writes the ids and weights the
+  combine reads, so a MoE layer's decode has no route launch before its experts (`fp4_layer_routed`, `route_outputs(...,
+  route=)` where `routes_in_layer`; its own instantiation of the layer kernel, so the plain launch keeps its registers).
+  The MoE hands a decode call's router logits to the experts slot where both plugins take that (topk-router's
+  `device_rule`, grouped-experts' `takes_routes` and `forward(route=)`); prompt calls and expert caches route as before.
+  Same ids, weights and rows bit for bit (kernel tests) and the same greedy tokens. Qwen4-35B-A3B relaxed engine
+  (df-w4), drafter-off decode on an RTX 5090, mean of 60/2K/4K/14K prompts, two alternating rounds: base 4220.5 / 4220.9
+  µs a step, change 4186.5 / 4200.5 (−0.81 % / −0.48 %)
+  (wsl-evidence/2026-12-08-add-the-engine-reviews-quick-wins-to-crit/items/route).
+- A `pdl` kernel gate beside `limits`, read from the same build for every architecture a kernel claims
+  (`cuobjdump -sass`, no GPU): a function that waits on the kernel before it (`griddep_wait`, ACQBULK in SASS) writes
+  no global memory before its first wait, and loads none before it unless kernel.json's new `loads_before_wait` names
+  it with what it reads (data no kernel of a run writes, such as weights); every name there must be a function that
+  waits. A named function whose build loads nothing before its wait (the compiler moved the wait up) is reported, not
+  failed. Its planted control (`crit kernels gates --controls`) holds a store before the wait, an undeclared load
+  before it, a declared name no function has and a lost overlap; host tests in test_gates.py, and a test that every
+  declared name is a kernel of its sources. `--limits-only` runs both build gates, so CI's kernels workflow runs it,
+  with nvdisasm (13.2.86) installed for `-sass`. mma-rows declares `mma_kernel`, `prompt_kernel` and `fp4_kernel`.
+  Over the default builds of the six kernels that wait (sm_90a, sm_100a, sm_120a, 1,026 waiting functions) nothing
+  fails; `fp4_kernel` loads nothing before its wait on all three, so the overlap with the quantizer its source asks
+  for is lost (crit-references/build/refresh-20261208).
+- Hidden-state taps through the streams residual (hyper-connections), so a published hidden-state drafter (DFlash,
+  EAGLE-3) drafts for a model over several residual streams: the streams residual keeps no single running row, so a
+  tapped layer's row is the mixer's input row it reads from the streams (`advance_tapped`, which model-template's
+  residual step calls where a layer is tapped and the residual has it); the dflash and eagle drafters accept a
+  residual with a row or with `advance_tapped`, and qwen4-exp-model provides `taps:hidden-states`. On the relaxed
+  Qwen4-35B-A3B engine (RTX 5090) the DFlash 2 drafter (hidden-state-drafters, width 7, width policy rate) took
+  3.19 tokens a round over widths 2,4,7 and crit Eval's decode went from MTP's 392.4 to 438.3 and 434.3 tok/s sampled
+  in two runs (396.5 to 441.8 and 432.2 greedy; widths 1,2,4,7: 429.9; 3,7: 402.2; 2,7: 371.1), its greedy tokens
+  and the quality part's drift the same as MTP's (wsl-evidence/2026-12-08-find-why-crits-qwen4-is-half-as-fast).
+- partitioned-attention's `sparse_partitions`: the KV partitions of a sparse attention's block-sparse decode and
+  verify launches (0, the default: attention-state's PIECE_PARTITIONS, 4, as before; up to 64), a relaxed engine's
+  choice, since a decode row then rounds apart from the same row in a prompt (DeviceAttention.exactness says
+  row-exact for such prompt rows). A build of the relaxed Qwen4-35B-A3B engine had it in its own package copy at 16; at
+  64 one row's read of its 513 listed blocks took 8.7 us against 14.2 at 16 (RTX 5090) and crit Eval's decode went
+  from 384.9 to 392.4 tok/s sampled (387.6 to 396.5 greedy), the quality part's drift unchanged
+  (wsl-evidence/2026-12-08-find-why-crits-qwen4-is-half-as-fast).
+- Vocabulary shortlists of the output head, generic across model-template's models: `draft_vocab` (rows the draft head
+  scores: an MTP layer's and a drafter technique's that predicts through the target's head) and `head_vocab` (rows the
+  target's head scores for the tokens it emits, exactness relaxed only; refused otherwise). The shortlist's rows of the
+  head are gathered once at load in the head's encoding and multiplied alone through the projections slot, so a step
+  reads that share of the head's bytes; the other tokens' logits are -inf. The full head still verifies every draft, so
+  `draft_vocab` changes no published token, and a prompt's scores keep the full head. The special and end tokens are
+  always in; the rest ranks by `vocab_counts`, a count file made with `python
+  models/core/model-template/code/shortlist.py MODEL OUT.json TEXT...` on a broad corpus, else by the lowest ids. Facts:
+  `vocab_shortlists` ([model-template](models/core/model-template/README.md#what-it-is-made-of)). Tests:
+  model-template's tests/test_plugin.py (`LogitTests`). Both default to 0: on Qwen4-35B-A3B NVFP4 (relaxed, RTX 5090)
+  generic shortlists (lowest ids or corpus counts, 16K to 64K rows) made decode 3 to 9 % slower through lost acceptance,
+  mostly on non-English prompts, and `head_vocab` 32768 with a generic list looped German and Chinese output; counts of
+  the engine's own outputs on its workload gave +8 % (`draft_vocab` alone, exact) and +12 % (with `head_vocab`,
+  relaxed). They pay only with counts that cover what the deployment emits
+  (wsl-evidence/2026-12-08-make-the-vocab-head-cheaper).
+- grouped-experts runs a decode round's MoE layer as one persistent launch: an `fp4` call of up to 32 routes in
+  decode items plans its routes, quantizes their operands and runs every routed expert's gate/up and down rows in one
+  launch (`fp4_layer`, `runs_layer`) on the kernel core's new tasks (`tasks.cuh`: the device's resident blocks take
+  tasks from one queue in order, a task waits on a counter of the tasks it reads, and the last block out sets the
+  launch's ints to zero, so a captured graph replays it as it is). A row tile issues its weights before it waits, a
+  gate/up tile on the operands and a down tile on its own expert's gate/up tiles, so an expert's down rows start while
+  other experts' gate/up rows run and no launch boundary waits for the slowest expert. Each row tile is fp4-decode's
+  block (4 warps, two blocks a multiprocessor), so the items, operands, intermediate and rows keep the three launches'
+  bits. A Qwen4-35B-A3B decode round on an RTX 5090 takes 5,359 us instead of 5,635 (4.7 to 5.2 % faster, three
+  captures of each form in one load) and 1,049 kernels instead of 1,129, same greedy tokens; a MoE layer's routed
+  experts end 6 us sooner after its routing (trace, 42 layers a round). `CRIT_PERSISTENT=0` (the kernel core's switch)
+  runs the three launches; a call of more routes, prompt items or a workspace without the launch's ints always does.
+- Half the kernel launches of a decode round, each cut generic (a plugin, kernel package, contract or fact any
+  engine takes) with the same bits, and its earlier form kept as the fallback: a Qwen4-35B-A3B decode round on an
+  RTX 5090 runs 1,129 kernels instead of 2,281, of which 60 torch glue kernels instead of 667, and in one load takes
+  5,615 us with every cut on against 5,942 with the cuts that have a switch off (-5.5 %), same greedy tokens. The cuts,
+  largest first:
+  - Round glue as one kernel's work or written in place (-472): paged-kv-attention's `round_slots` reads one slot
+    or row for each group of positions and attention-state's `slots_at` takes `rows=`, so indexed-attention's round
+    plan gathers and repeats nothing; attention-state's round start and commit, recurrent-state-recovery's commit,
+    token-constraints' mask, token-sampling's draw positions, model-template's draft features and catch-up rows, and
+    Core's verify tokens and token ring are written in place; a round batch's rows and row starts are constants of
+    each width, and a one-column or fresh round batch takes its positions and tokens where they are;
+    sparse-indexer's `block_plan` makes a round's block bookkeeping in one launch; row-ops' `ngram_hash` and
+    `root_gate` take ngram-rows' hash, gate and stream sum to three launches from about 45; lookup-table-rows
+    decodes an FP8 table's rows in one launch; mtp-decode writes every depth's drafts in one launch, and the draft
+    chain's first step reads the frontier itself as its positions.
+  - Folds (-316): decode-gemv's split dot product and mma-rows' decode tiles of up to 4 rows add their parts in
+    their own launch, the tile's last program in part order (the reduce kernel's bits), where quantized-projections
+    passes tile counters; `CRIT_FOLD=0` (the kernel core's `switch_on`) keeps the reduce launch. The one cut that
+    costs time: about 0.3 % of the round (three captures of each form in each of two loads).
+  - decode-gemv's epilogues over a matrix's row parts, `act_mul` and `stream_sum` (-123): the gated product of a
+    gate|up product and a mix's gated stream sum in the product's launch ([fused calls](docs/PLUGINS.md#fused-calls)),
+    the round 1.2 % faster.
+  - Core's round bookkeeping in three kernels (round_steps.cu, -81); `CRIT_ROUND_STEPS=0` keeps the torch form, as
+    does a build without the extension or a round past 63 drafts.
+  - The experts' fused gated add (-42): a MoE block's shared rows joined to its routed rows in grouped-experts'
+    combine, through Core's new `EXPERT_HOOKS` and `experts_fusable` and the fact `experts:fused` (`fuses(layer,
+    hook, prompt)`, `forward(..., epilogue=)`); model-template's `Context.experts_fuse` asks both, and the moe
+    technique uses it wherever one experts call takes the step's rows.
+  - grouped-experts' plan in the FP4 and FP8 inputs' launch (-40); `CRIT_MERGE=0` keeps two launches.
+  - decode-gemv's `softplus_decay` epilogue (-30): a gated-delta layer's decay and beta in its b|a product's launch.
+  - sparse-indexer's `pooled_keys` (-24) and `own=` (-12): a block key's sum with its earlier rows in one launch, and
+    topk and select writing each token's own-block list in their last launch.
+  - The attention's output gate (-12): paged-kv-attention's `attend(..., gate=)` multiplies each finished row by
+    sigmoid of its gate in the merge's launch (`sigmoid_gate` in a launch of its own elsewhere), through Core's new
+    `ATTENTION_HOOKS` and `attention_fusable` and the fact `attention:fused` (`fuses(hook, prompt)`, `forward(...,
+    epilogue=("sigmoid_mul", gate))`), which softmax-attention and partitioned-attention provide on decode rows and
+    rounds (option `fusion`, `auto | off`); model-template's `Context.attention_fuses` asks both. It alone takes the
+    round 1.6 % faster (three captures of each form in one load).
+  - Programmatic dependent launch for fused-norms' kernels, the experts' routing, plan, inputs, experts and combine,
+    recurrent-scans' pool kernels and the round's paged-KV and indexer kernels (the kernel core's `griddep_start`;
+    `CRIT_PDL=0` off): no launch fewer, the round about 2.7 % faster.
+
+- Branches: a decode layer's independent work runs on a second stream inside the same captured round
+  ([branches](docs/PLUGINS.md#branches)). Core's `crit_plugins.branches` (`Branch`, `lane()`, `usable`) forks and
+  joins, and Core's scratch is one range a lane; plugins whose calls are safe on the second stream provide the new
+  facts `projections:lanes` and `norms:lanes` (quantized-projections keeps its tile counters one set a lane).
+  model-template's `Context.beside` and option `branches` (true by default; false for an ablation) run the moe
+  technique's shared expert and its gate beside the router and the routed experts, and gated-delta's ba projection
+  and decay beside its qkvz projection and convolution: a Qwen4-35B-A3B decode round 6.92 to 7.04 ms against 7.18
+  to 7.45 ms on an RTX 5090 (2.5 to 7 % faster in each load), same tokens.
+- Fewer torch launches in a decode round: attention-state computes a round's KV slots in one launch of
+  paged-kv-attention's new `round_slots` (in place of 11 torch kernels a call, and a gather of the rows' slots), and
+  indexed-attention builds each token's block list in one launch of sparse-indexer's new `own_block` (in place of 11
+  torch kernels a call); sparse-indexer's `scores` and `select` take `weights=None` for every head weight 1, so
+  indexed-attention fills no tensor of ones a call. Both fall back to the torch forms with a kernel package without
+  them. A Qwen4-35B-A3B decode round on an RTX 5090 holds 389 torch kernels instead of 667 and takes 6,505 us
+  instead of 6,850 (-5.0 %, measured in one load), same tokens.
+- Fused calls: a projection does its neighbour's element-wise work in its own launch, each output with the separate
+  calls' bits, so it applies at every exactness setting ([fused calls](docs/PLUGINS.md#fused-calls)). Core's
+  `crit_plugins.fused` holds the contract (`HOOKS`, `fusable`): a norms plugin lists the hooks its calls compute by
+  the kernel core's definition (`fusable`; fused-norms: `silu_mul`, `gelu_mul`, `gelu_tanh_mul`, `silu_gates`), a
+  projections plugin provides the new device extension `projections:fused` (`fuses(matrix, hook, rows, prompt)`,
+  `matmul(..., prologue=NAME)` or `epilogue=(NAME, *arguments)`), and model-template's `Context.fuses` and `ctx.mm`
+  join them: streams' mix gates run in the down product's epilogue, and swiglu asks for its gated product in the
+  down projection's prologue where a projections plugin offers it. quantized-projections offers `silu_gates` on its
+  FP8 decode GEMV (a matrix padded at load too) and has the option `fusion` (`auto`, `off`) for an ablation; it
+  does not offer the GEMV's gated-product prologue, measured 2 to 4 times the plain GEMV's time at decode shapes.
+- decode-gemv's FP8 dot GEMV takes `prologue=("act_mul", ACT)` and `epilogue=("silu_gates", R, divisor, scale, w)`
+  around its dot loop (the epilogue in the split sum's kernel where the plan splits K), and launches as a
+  programmatic dependent on 9.0 and newer (`triton_any.PDL`), its first weight block loaded before the wait. Tests:
+  every hook against fused-norms' separate kernels bit for bit at 1 to 16 rows, split and unsplit, with and without
+  programmatic launch, and inside a captured graph.
+- The kernel core's `crit_kcore.load` has programmatic dependent launch for Triton (`gdc_wait`,
+  `gdc_launch_dependents`, `HAS_GDC`), and `crit_kcore.epilogue` the shared steps `act_mul` and `silu_gates`, which
+  fused-norms' kernels now call. kernels/TEMPLATES.md says how to write [kernels that
+  fuse](kernels/TEMPLATES.md#kernels-that-fuse); AGENTS.md, BUILDING_ENGINES' speed levers and the contribution
+  criteria make fusion a build step.
+- Lookup tables (token embeddings read in place, a block's hashed n-gram rows) are a choice of the embeddings plugin,
+  generic across models: lookup-table-rows and memory-table-rows take `rows` (how every table is held: `bf16`, the
+  default; `stored`; `fp8`, E4M3 codes with an FP32 scale a row; `nvfp4`) and `place` (where every table lives: `auto`,
+  the placement plugin's plan; `device`; `host`; `files`, lookup-table-rows only). A lookup reads a few rows a token,
+  so a smaller format buys room, not speed: BF16 is the default, a table stored quantized stays as stored and is
+  decoded on lookup, and FP8 or NVFP4 re-encode a 16 or 32-bit table at load (crit_plugins.encodings' rules) for a
+  table that then fits a faster place or reads fewer disk pages. A file table held otherwise than stored is
+  re-encoded once into the host's cache (`directory`, else the run's, under crit_plugins.disk_cache) and reopened
+  from it, else read as stored and rounded on lookup. The plan prices each table at the bytes it is held in
+  (`held_bytes`), and the facts list every table's stored and held form (`embeddings.held`)
+  ([lookup-table-rows](inference/techniques/memory/lookup-table-rows/README.md#how-a-table-is-held-and-where-it-lives)).
+  model-template opens every table through one path (`lookup_table`: token embeddings, GGUF tables, n-gram tables).
+  Tests: lookup-table-rows' tests/test_encoding.py, memory-table-rows' tests, tests/test_model_template.py
+  (`OffDeviceTablesTests`, `OffDeviceMemoryTablesTests`).
+- A looped decoder may loop its whole stack: a `layer_passes` entry of `crit_models/config_keys.json` whose `start` and
+  `end` are null spans `[0, num_hidden_layers)`, and Ouro's `total_ut_steps` is read as one. Every layer runs once a
+  pass with its own KV and windows over weights loaded once, as a looped span's do (`layer_applications`).
+  Tests: tests/test_core_model.py.
+- An exactness setting, `strict | relaxed`, which a user chooses apart from the quality mode
+  ([exactness setting](docs/RUN_RECORDS.md#exactness-setting), [plugins](docs/PLUGINS.md#exactness)). `strict`, the
+  default everywhere, asks decode rows `row-exact` and prompt rows `exact`: a prompt row has the bits of the same
+  token decoded, and every serving check and Eval's honesty check hold it without a tolerance. `relaxed` asks
+  `repeatable` rows, so an engine may take what other engines do (the chunked delta rule in prefill, FP8 prompt
+  projections, decode without its per-row activation pass), a rounding decode gap is priced by the drift budget and
+  Eval passes near-tie forks; a real fault fails in either. Core defines the settings
+  (`crit_plugins.exactness.EXACTNESS_SETTINGS`, `SETTING_LEVELS`, `DEFAULT_EXACTNESS`); `setting()` completes a
+  configuration's levels from a setting, `label()` names the setting a set of levels keeps and `short_of()` the phases
+  below one. An engine's facts label what it keeps (`exactness.setting`).
+- `crit run create --exactness strict|relaxed` freezes the run's setting (the request's `exactness`, strict where it
+  names none); `crit run ... resume --exactness ... --approved-by NAME` amends it. crit writes it into every
+  candidate's configuration, a strict run refuses a candidate that asks less (naming the phase, the level and how to
+  amend the run), `crit run ... eval` passes it to Eval, `check --from-eval` refuses a result of another setting and
+  judges Eval's new `exactness` gate where the result has it, and `crit run ... eval` prints the terms a result was
+  judged in. crit smoke (`--exactness`), `serve --check` and `ablate` judge by the setting or the engine's levels.
+  Tests: tests/test_run_records.py, test_run_actions.py, test_run_eval.py, tests/test_smoke.py,
+  kernels/crit_kernels/tests/test_exactness.py.
+- quantized-projections: a CPU test that a prompt row stated `exact` multiplies the decode rows' activations, the
+  operands as well as the order (`ExactOperandTests`).
+- Every plugin that computes the rows' numbers states their level for every phase, and silence is no longer strict
+  ([who states a level](docs/PLUGINS.md#exactness)). Core keeps the slots that compute none in one table
+  (`crit_plugins.exactness.COMPUTES_NO_ROWS`: placement, embeddings, expert residency, expert sources, sampler,
+  drafter, verifier; `computes_rows()`, `unstated()`); a plugin elsewhere whose `exactness()` is missing or leaves a
+  phase out labels the engine `relaxed` (facts `exactness.unstated`), a configuration that asks more than
+  `repeatable` of that phase is refused naming the plugin, and crit smoke counts it a rounding suspect. A plugin
+  states None for a phase it computes nothing in (attention-state's pool, the plugin-engine's toy-kv).
+  `PluginTestCase.assertImplements` holds every plugin in a computing slot to it, as assembled and made again with
+  each value of each choice and bool option under strict, relaxed and no setting. Tests: tests/test_plugins.py,
+  tests/test_core_engine.py, tests/test_smoke.py.
+- The library's plugins that stated nothing state their levels, each checked on the CPU: torch-norms and fused-norms'
+  torch fallback (decode `row-exact`, prompt `exact`), softmax-attention's torch path (decode `row-exact`, prompt
+  `repeatable` through the chunk's SDPA, `exact` with `prompt_reader` `decode`), attention-state (None, `repeatable`
+  prompt rows while it keeps fresh chunk keys), topk-router (`row-exact`, `exact`), experts-reference (`row-exact`,
+  `exact`) and host-expert-tier (`declared`). Before they load anything, the projection and expert plugins state None
+  (no rows computed yet), expert-offload and the recurrences their host form's level and heterogeneous-expert-dispatch
+  the level its options decide; each stated nothing then, which the sweep in `assertImplements` found.
+- projections-dense: option `prompt` (`auto | gemm | rows`). `auto` takes `rows` (each prompt row the decode row's
+  call: `exact`) where the engine asks exact prompt rows and the cuBLAS GEMM (`repeatable`) otherwise.
+  Tests: inference/techniques/projections/projections-dense/tests.
+- The model plugin states the level of its own blocks' arithmetic (`ComposedModel.exactness()`: the lowest a block
+  states, None where its own arithmetic is glue), and each block with a faster path takes its strict one where the
+  engine asks more than `relaxed` (`rows_alone`): latent-attention's absorbed per-head products, relative-attention's
+  torch bias, indexed-attention's torch scores (every block the pool can hold, one shape for every row),
+  block-attention's prompt gates through row-ops' fused kernel, and the transformers fallback a row at a time
+  ([the model's own blocks](docs/PLUGINS.md#the-models-own-blocks)). `blocks.GLUE` names the library blocks that
+  state nothing. Tests: models/core/model-template/tests/test_plugin.py (`ExactnessTests`) and each technique's.
+- latent-attention's kernel states its exact prompt reader as structure `fused` (`exactness` `exact`, `bits_of`
+  `window`, bench `Fused`): a prompt chunk as windows of 64 columns, each token the bits of its position decoded. On
+  an RTX 5090 (rank 512, rotary 64, 8,192 cached positions) it takes 1.27 to 1.37 times the `prompt` structure's time
+  at 16 heads and 1.10 to 1.21 times at 128 (2,048 tokens: 48.7 against 43.4 ms over BF16 pages).
+  Tests: kernels/techniques/attention/latent-attention/tests (21 passed on the GPU).
+
+- mtp-decode gains recall (`recall`, off at 0; `recall_store`): drafts copied from earlier requests. A host store of
+  past requests' texts (`prompt_copy.RecallStore`: prompt and output, bounded, oldest first out, `reset_recall()`)
+  gives a new request the texts that share the most windows with its tail, held before its own tokens in the host
+  index and in the device ring (a per-slot shift, so copies from them need no host between rounds); a slot's history
+  joins the store as it unbinds. Copies stay verified, so text is unchanged (tests: the device copies equal the host
+  index with recall, a past request's continuation drafted, reset, the store's budget and ranking).
+
+- paged-kv-attention gains the `low-prefill` structure (`prefill_low`, beside `prefill`, `flash-prefill` and
+  `cuda-prefill`, none of which changes): low-precision prompt chunks for quality mode speed, after SageAttention2's
+  8-bit method (arXiv 2411.10958). Positions go in groups of `group` (32, 64 or 128) from position 0; a group a row
+  sees wholly takes the row's INT8 queries times the group's smoothed INT8 keys (its mean key subtracted, the row's
+  query times the mean added back) and FP8 probabilities times FP8 values summed per group in FP32, and the group
+  holding the row's own position stays in 16 bits. So a row's bits follow its own position only, not the chunk's start
+  or length or the prompt's (`exactness: row-exact`). Arithmetics `qk` int8 or fp4 (MXFP4 through Triton's
+  `dot_scaled`, SageAttention3's direction with MX scales) and `pv` fp8 or 16; `low_prompt()` is the feature check
+  (INT8 from compute capability 8.0, FP8 P V from 8.9, FP4 from 10.0) and names what a GPU lacks. Knobs `BLOCK_M`,
+  `WARPS`, `STAGES` for the sweep (`bench.py:LowPrefill`). attention-state's `code/low_precision.py`
+  (`prompt_attention`) is the arithmetic, its FP64 host form (the kernel's oracle) and its FP32 torch fallback.
+  crit_kernels' paged-attention contract gains the variants `int8-qk`, `int8-qk-fp8-pv` and `fp4-qk-fp8-pv`, each 3
+  to 5 times the largest error the host form gave against exact attention. Tested on the CPU: the host form's tests,
+  and the kernel in Triton's interpreter against the host form (20 checks: every arithmetic over 16-bit, INT8 and
+  fp8:row pages, fresh rows, sinks, log-sum-exps, and a row's bits the same in one chunk, two chunks split
+  elsewhere, a shorter chunk, another tile and at a device position). `tests/test_low_prefill.py` holds the GPU
+  tests.
+
+- softmax-attention and partitioned-attention gain option `prompt_precision` (default `16-bit`, unchanged): `int8`,
+  `int8-fp8` or `fp4-fp8` read prompt chunks through paged-kv-attention's `low-prefill` in quality mode speed only (a
+  preserve engine, or one that states no mode, refuses it, and nothing picks it by itself), never with
+  `prompt_reader: decode`. attention-state's device form takes it for each pool and call the kernel's feature check
+  serves, with no sliding window or distance bias, and reads every other one, and every chunk where crit's kernel
+  does not load, through the 16-bit prompt reader beside it (`DeviceAttention._low_form`). Captured prompt chunks, a
+  step's prompt rows and the load's warm-up share one dispatch (`_chunk`), and FlashInfer gives way to the low form
+  where it serves. Facts `prompt_precision` and `prompt_precision_pools` say which pools read it, or why not. A model
+  plugin takes it through the attention slot, with no option of its own.
+
+- Core's round driver gains ragged verify (`crit_plugins.rounds`, `packed=True`; model-template option
+  `ragged_verify`, off by default, rectangular rounds unchanged): a packed round verifies only the columns each row
+  drafts (one for a row that does not draft, is held or finished), row after row in a bucket of total tokens captured
+  as a graph of its own, so a row that drafts less costs less and a round can stay under a cost step. Only the
+  model's verify is packed (`RoundBatch.fill_packed`, `unpack`, `pack`: each packed token's round slot, column and
+  position, computed once a round); the sampler, accept, score, advance and commit steps keep their rectangular views
+  and the columns a row did not verify are cut, so a row's tokens are the rectangular round's, greedy and sampled
+  under both draws. The buckets come from the measured round times and the device memory the captures take
+  (`pack_rounds`: candidates from the calibrated rectangular rounds, captured while they take less memory than the
+  rectangular captures, timed as the recorded decision `packed-costs`), and each round's pack chooses the next
+  round's bucket per row count (`host_buckets`). The load width policy prices a packed round by its packed rows and
+  gives each row a draft width of its own (`LoadWidth.row_limits`). Core's native rounds take the packed graphs
+  (`StepRounds.buckets`, `max_buckets`, `launch_packed`; `crit_rounds_cuda_packed`,
+  `crit_rounds_cuda_launch_packed`) and launch the bucket the engine chose, else the rectangular round. The verify's
+  slots say they read packed rows with `packed:<slot>` (attention-state, softmax-attention, partitioned-attention, the
+  recurrence, projections, norms, embeddings, router and experts plugins), a plugin configured so that it cannot
+  through `round_problems(packed=True)` (recurrent-state-recovery on the torch formula on a GPU), and model-template
+  through its own (indexed-attention where it selects blocks); else, and for trees, the rounds stay rectangular and
+  `rounds.packed_refused` names why. attention-state reads a packed round's rows as window rows of their own counts,
+  the recurrence pools read them from the round's starts (the torch formula at host offsets, eager only), and
+  model-template's verify hands back its logits and draft features as [rows][width + 1]. Tested on the CPU
+  (`tests/test_ragged_rounds.py`, softmax-attention's `test_packed_rounds.py`, recurrent-state-recovery's
+  packed-round test); the GPU tests and measurements are the validation run's. A packed driver runs the torch
+  round steps, not round_steps.cu's (the cut, each row's draft width and the next buckets are torch's).
+
+### Changed
+
+- README: a "llama.cpp comparison" case study, second after the quality modes comparison, which now leads the case
+  studies (the architecture case studies follow in their earlier order). The Qwen4-35B-A3B speed engine (candidate 12)
+  and llama.cpp (`9f3bd2c`, MTP drafts of 2, its best setting) on the same checkpoint (`b5e5f103`, converted to a GGUF
+  whose experts stay NVFP4 bit for bit, the rest Q8_0) and the same RTX 5090, measured by the same crit Eval run: 439.8
+  against 232.8 tok/s sampled decode (1.89x; 442.1 certified), 410.8 against 232.7 greedy, 9,680 against 7,587 tok/s
+  prefill, 51 against 213 ms to a chat prompt's first token, 0.51 against 0.93 J a token; llama.cpp stays closer to BF16
+  (58% of the drift budget against 79%, both pass). A decode chart (docs/assets/case-crit-vs-llamacpp.svg) and a row in
+  the case-study table (wsl-evidence/2026-12-09-compare-crit-vs-llama-cpp).
+- README: every case study has a chart. The Inkling, Qwen3.8-Flash-Next, Nemotron and Qwen4-35B-A3B case studies gain
+  one of sampled decode and prefill per Eval-measured candidate, drawn by `docs/assets/case_charts.py` from their
+  candidate tables. The case studies' prose is shorter and reads the same way in each: a setup paragraph, the chart,
+  the candidate table, what shaped the engine, the run, the Eval results.
+- README: the Qwen4-35B-A3B case study ("MoE that fits VRAM, built for speed") is the speed engine built with
+  exactness `relaxed` (candidate 12, certified at 200,000 tokens): 442.1 tok/s sampled decode, 9,824 tok/s prefill and
+  a 161 ms first token, from 2,048-token prompt chunks on the exact scan captured as CUDA graphs and draft widths
+  chosen by rate; it replaces the earlier engine's figures in the summary and the case-study table
+  (wsl-evidence/2026-12-09-build-qwen4-relaxed-speed-engine).
+- `crit plugins decisions` names the record it writes in the package's configuration.json (`"decisions"`) where
+  the record is inside the package and the configuration names none, instead of asking for that edit; a package
+  without a record times its decisions at every load. On the relaxed Qwen4-35B-A3B DFlash package (`rate` width
+  policy, widths 2, 4, 7; RTX 5090) five loads without a record decoded the same greedy text (three prompts, 256
+  tokens each) in 273 to 278 rounds; five loads replaying the record took 273 rounds every time. AGENTS.md's record
+  step now names the width policy's round costs. Test: tests/test_decisions.py
+  (`test_the_record_command_names_its_record_in_the_configuration`).
+- AGENTS.md and CONTRIBUTING.md: a change to crit's code is kept or dropped on drafter-off decode (time a step,
+  greedy, the same tokens on both sides, two runs a side), never on drafted tok/s, which a timed width policy's choice
+  and acceptance move by more than most kernel changes; a change to drafting is judged on tokens a round at fixed
+  widths and the draft's time, apart. The engine's reported speed stays sampled Eval.
+- `crit mcp` is served by the official MCP Python SDK (`mcp>=2.3,<3`, now a dependency of crit): its `MCPServer`,
+  which was FastMCP until mcp 2, in place of crit's own JSON-RPC over stdio. The tools, their schemas and
+  annotations, jobs, resources, options and the command line stay as they were; crit's commands keep their schemas
+  read from their parsers, and the server's own tools (`crit_job_*`, `crit_jobs`, `crit_serve_status`) take theirs
+  from their signatures. The SDK now negotiates the protocol version, answers an unknown tool with an error result
+  and an unknown resource with -32602 (was -32002), and drops a line that is not JSON instead of answering -32700. A
+  cancelled `crit_job_wait` ends its wait at once and leaves the job running, as before. Tests: tests/test_mcp.py
+  (`test_a_cancelled_wait_leaves_its_job_running`, `test_a_wait_reports_progress_to_a_client_that_asks`).
+- A lookup table stored in F32 or F16 is held in BF16 wherever it lives (lookup-table-rows' and memory-table-rows'
+  `rows` default): a table off the device was read in its stored dtype and gave its rows in it, one on the device in
+  BF16; every table's lookups now give BF16 rows, and an F32 table off the device takes half the bytes.
+- A run in quality mode `speed` with exactness `relaxed` is a build for the most tokens a second, and 4-bit is its
+  default precision. quantized-projections' `head` and `trunk` take `nvfp4` (a 16-bit matrix re-encoded to NVFP4 at
+  load, weight only: no activation scale is calibrated for it), and `head`'s `auto` is `nvfp4` there, `fp8` in `speed`
+  with `strict` as before and `stored` in `preserve`; `trunk`'s `auto` stays `fp8` in `speed` with `relaxed` too,
+  because a drafter-off A/B measured weight-only NVFP4 trunk matrices slower (Qwen4-35B-A3B NVFP4, RTX 5090: the decode
+  step 3.6-4.3 % longer over two loads a side, head NVFP4 both sides; the 27B hybrid the same within 0.3 %).
+  `crit_plugins.kernels.exactness_setting()` gives a plugin the setting the configuration's levels keep. The facts'
+  `prompt_activations` name what the re-encoded matrices serve (`nvfp4_by_role` beside a checkpoint's W4A4 matrices),
+  and `held_bytes` prices them. AGENTS.md says what the pair is for: the fastest engine the drift budget allows,
+  anything kept wider than 4 bits a choice a measurement justifies, below 4 bits not the aim; docs/PLUGINS.md#precision,
+  docs/RUN_RECORDS.md#quality-modes and the plugin's README follow. The engine spec's note on an `auto` option names the
+  exactness setting beside the quality mode (`resolved by quality mode speed with exactness relaxed`). Tests:
+  quantized-projections/tests/test_plugin.py, test_device.py, tests/test_core_engine.py.
+- AGENTS.md and the README's limitations: the platform is the user's choice. crit runs natively on Windows (MSVC
+  Build Tools for the kernels, `triton-windows` for Triton) as well as in WSL2 and on Linux, and an agent never
+  requires WSL; only kernel tracing (`crit run ... kernels`, `profile`) needs Linux. AGENTS.md read "Linux-only work
+  under WSL", which agents took to mean that Windows users must use WSL.
+- sequential-recurrence and recurrent-state-recovery: option `prefill` is `auto` by default, the FP32 two-pass
+  chunked prefill (another summation order and nothing more), where it was `tensor_cores`, which also rounds the
+  operands to FP16: a precision lever a configuration now names. On Qwen4-35B-A3B NVFP4 (RTX 5090, exactness
+  `relaxed`) a 14k-token prefill ran at 11,681 tok/s with `fp32` and 13,139 with `tensor_cores` against the scan's
+  9,765, and only `fp32` passed crit smoke's `causal` (`tensor_cores` chose another top-1 on 15 of 254 rows). Only
+  prompt rows past `exact_rows` in a chunked configuration change; `strict` scans them. Test:
+  recurrent-state-recovery/tests/test_plugin.py.
+- A `strict` run judges the speculative match `required` whatever it names (`records.quality_terms` through crit
+  Eval's `judged_speculative_match`); a `relaxed` run keeps its own choice. `check --from-eval` asks the
+  `speculative_match` gate of a speculative engine only. Tests: tests/test_run_records.py, tests/test_run_actions.py.
+
+- The quality mode no longer gives exactness levels: a configuration that asks none asks strict's whatever its mode
+  (through 0.27 `preserve` gave `exact` prompt rows and `speed` `row-exact` ones, and `speed` allowed near-tie forks and
+  priced a decode gap by drift). A `speed` run that relied on those now names `exactness: relaxed`. The mode sets
+  precision and the drift budget only. `crit_plugins.exactness.MODE_LEVELS` and `for_quality_mode()` are gone, and
+  `crit_plugins.kernels.use_exactness()` takes the levels alone.
+- Precision is part of exact: docs/PLUGINS.md#exactness and #precision, kernels/README.md and AGENTS.md now say that
+  a prompt row is `exact` only when it multiplies the operands of the decode row of its token. The library's plugins
+  already stated their levels so; none changed.
+- The run's speculative check is `speculative_match` (`reported | required`, `--speculative-match`), its field in the
+  request, the spec, amendments and Eval's result; a request or amendment that still gives `exactness: reported` or
+  `required` is refused with a message naming the new field. crit's run code needs crit-eval with protocol
+  crit-eval-v0.10.0 (the setting and `speculative_match`).
+
+### Fixed
+
+- lookup-table-rows on Windows: a table the plan holds in host memory (the embeddings plugin's place `host`, or a
+  placement's off_device `tables.`) is read from its files, as before 0.29.0, since host memory regions map
+  through libc, which Windows does not have; the engine no longer fails at load there.
+- grouped-experts: an eager call of a shape a CUDA graph captured (a score of a captured bucket's tokens) no
+  longer runs in the capture's workspace, which lives in the graph pool the engine's captures share: it faulted on an
+  RTX 5090 (an illegal address in `fp4_inputs`, a 512-token score of a 512-token bucket's Qwen4-35B-A3B engine). Such a
+  call runs in a kept prompt workspace's leading rows where one fits, else in one made for that call alone (a kept one
+  held step memory past the step). A workspace's key now holds its items (width, tile), so a W4A16 layer and a W4A4
+  layer of one shape keep their own. Device tests for both, and for a prompt call in parts after decode rows of its
+  last part's shape.
+- mma-rows' FP4 kernels (`fp4_kernel`, `fp4_prompt_kernel`) launch through the kernel core's `launch_programmatic` and
+  wait with its `griddep_wait`, in place of their own copies of both, so `CRIT_PDL=0` turns their programmatic launch
+  off as it does every other kernel's (they set the attribute on every 9.0-on device, so an ablation with PDL off still
+  ran these two with it). Found by reading the SASS of every PDL kernel (crit-references/build/refresh-20261208).
+- model-template keeps a plan's host memory and files apart for a lookup table: a table the plan put in host memory is
+  read once into registered memory by lookup-table-rows too (it was read from the files), and memory-table-rows
+  refuses a table the plan put in files, which host memory cannot hold (it read it into memory anyway).
+- crit smoke's `causal` failed every `relaxed` engine whose prompt rows follow the prompt's length (the chunked delta
+  rule past `exact_rows` moved a Qwen4-35B-A3B engine's prefixes by 0.25 to 0.82 nats). In `relaxed` such a gap now
+  passes as rounding priced by Eval's drift budget when it keeps the top-1 share and has neither fault's shape: no
+  lean of the text's tokens (`compare.lean`: a position offset, a stale cache) and not concentrated in the prefix's
+  last rows (`compare.at_end`: a leaking mask) ([rounding or fault](smoke/README.md#rounding-or-fault)). Test:
+  tests/test_smoke.py.
+- crit smoke's rounding diagnosis read a long prefill that rounds by its length as a fault, so an engine whose prompt
+  rows follow the prompt's length (the chunked delta rule past its scan rows) failed `decode_matches_prefill` in every
+  setting. In `relaxed` a failed compare against the long prefill is now followed by one against the same tokens
+  prefilled alone; rows that match it are rounding ([rounding or fault](smoke/README.md#rounding-or-fault)). Test:
+  tests/test_smoke.py.
+- topk-router's torch path routed a token by scores that followed how many tokens shared the call: torch's CPU sigmoid
+  computes a call's tail by another formula. It now takes one formula for every value and sums group ranks and
+  renormalizations in a fixed order; the MoE shared expert's gate and relative-attention's sink and output gates take
+  model-template's `blocks.sigmoid` for the same reason.
+- A kernel's generated tuning launch no longer loads, beside the knob set it launches, a variant whose tiles the
+  device's shared memory cannot hold (a structure's default on a GPU of less shared memory than the one it was set
+  on): loading it raised Triton's OutOfResources, so the launch failed even where its own knobs fit. The variant
+  is skipped; a call that asks for it fails, or fits itself (`crit_kcore.fit`, latent-attention's shared-memory
+  fallback moved into the kernel core so every template takes the one copy).
+- sparse-indexer's `score` and `topk` kernels no longer compile again after load: Triton specialized them on the
+  16-byte alignment of the end, slot, pick and stand-in pointers a call slices, so a request whose offsets fell
+  otherwise than the warm-up's compiled a new specialization while serving (the stress tier's `compiles_after_load`
+  failed on every Qwen3.8-Flash-Next load). They take `do_not_specialize_on_alignment` for those pointers: one
+  specialization whatever the offsets, the same bits.
+
 ## [0.28.0] - 2026-12-06
 
 ### Overview

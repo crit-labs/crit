@@ -111,7 +111,8 @@
   ],
   "provides": [
     "experts:bundles",
-    "rounds:experts"
+    "rounds:experts",
+    "packed:experts"
   ],
   "kernels": [
     {

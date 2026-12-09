@@ -167,9 +167,20 @@ class BlockAttention:
         the kernel or the gates' low-rank form is not there, or there are no messages."""
         if messages is None or self.ops is None or "down" not in gates:
             return 0
-        if not ctx.prompt:
+        if not ctx.prompt or self.m.rows_alone:   # strict: prompt rows' gates as decode rows' are (exactness)
             return messages.shape[0]
         return next(first for first, _, prompt in ctx.groups if prompt)
+
+    def exactness(self):
+        """The level of a looped layer's gates (crit_plugins.exactness): row-ops' fused low_rank_gates computes a
+        decode row's (one program a row: row-exact) and, where the model's rows_alone, a prompt row's too, which then
+        has the bits of the same token decoded (exact); else prompt rows take them as the step's products, another
+        arithmetic than a decode row's, whose own sums keep each row's bits at any chunk (row-exact; the projections
+        slot states its products' level). Without row-ops every row takes the products (the slots' levels), and its
+        mixes, norms and tanh are row sums and element-wise glue: None."""
+        if self.ops is None:
+            return {"decode": None, "prompt": None}
+        return {"decode": "row-exact", "prompt": "exact" if self.m.rows_alone else "row-exact"}
 
     def _norm(self, x, weight, dtype):
         x = x.float()

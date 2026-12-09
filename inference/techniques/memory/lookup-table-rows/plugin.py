@@ -1,7 +1,9 @@
 """File-backed table rows in the embeddings slot. Host form: lookup-table-rows' RowTable (table_rows.py) over FP32 rows
 in a file. Device form: device_rows.HostRows, the table on the device (store), in registered host memory gathered over
 the link, or in files read by the native row reader (row_reader.cpp) as a host function on the stream, with prefetch
-of rows known ahead (the "embeddings:host" and "rounds:embeddings" extensions)."""
+of rows known ahead (the "embeddings:host" and "rounds:embeddings" extensions). How every table is held is the `rows`
+option (table_encoding: BF16 by default), where it lives the `place` option (a model plugin reads it: auto, its
+placement plugin's plan; device, host or files for every table)."""
 import os
 import struct
 import tempfile
@@ -9,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .memory import host_memory
-from .table import device_rows, table_rows
+from .table import device_rows, table_encoding, table_rows
 
 HERE = Path(__file__).resolve().parent
 
@@ -21,14 +23,30 @@ def _gguf_kernel():
     return load_kernel("gguf-rows", folder=HERE)
 
 
+def encoded_folder(directory, context):
+    """The folder a file table held otherwise than stored is re-encoded into: the `directory` option, else the host's
+    cache for files a plugin can build again (context.cache, which crit run gives every run), else None."""
+    if directory:
+        return Path(directory).expanduser() / "encoded-tables"
+    cache = getattr(context, "cache", None)
+    return Path(cache) / "lookup-table-rows" if cache is not None else None
+
+
 class FileTableRows:
-    def __init__(self, options):
+    def __init__(self, options, context=None):
         self.workers, self.cache_rows = options["workers"], options["cache_rows"]
         self.directory = options["directory"] or None
+        self.encoding, self.place = options["rows"], options["place"]
         self.table, self.path, self.width = None, None, 0
         self.device_rows = device_rows.HostRows(options["readers"], options["prefetch_rows"], options["ring"],
                                                 memory=host_memory, native=options["native"],
-                                                gguf_kernel=_gguf_kernel)
+                                                gguf_kernel=_gguf_kernel, rows=self.encoding,
+                                                cache=encoded_folder(self.directory, context))
+
+    def held_bytes(self, stored, rows, width, nbytes):
+        """The bytes a table of `rows` rows of `width` values stored as `stored` (BF16, F16, F32, or another name for
+        a table stored quantized) in `nbytes` is held in under the `rows` option: what a model's plan prices it at."""
+        return table_encoding.held_bytes(self.encoding, stored, rows, width, nbytes)
 
     # -- host form -----------------------------------------------------------------------------------------------
     def load(self, table):
@@ -54,9 +72,10 @@ class FileTableRows:
         prefetch, close)."""
         return self.device_rows.store(rows, format, scales, scale, dtype, device)
 
-    def open(self, source, width, dtype, device, mapped=False, format=None, scales=None, scale=1.0):
-        """A table in host memory or files; returns its handle (device_rows.Table)."""
-        return self.device_rows.open(source, width, dtype, device, mapped, format, scales, scale)
+    def open(self, source, width, dtype, device, mapped=False, format=None, scales=None, scale=1.0, resident=False):
+        """A table in host memory or files (resident: a file source's rows read once into host memory, where a plan
+        put the table in host memory); returns its handle (device_rows.Table)."""
+        return self.device_rows.open(source, width, dtype, device, mapped, format, scales, scale, resident)
 
     def prefetch(self, ids):
         self.device_rows.prefetch(ids)
@@ -77,7 +96,8 @@ class FileTableRows:
         reader = ("native" if rows.native else "python") if rows.mode == "file" else None
         why = rows.native_unavailable if reader == "python" else None
         return {"embeddings": {"table": rows.mode, **({"reader": reader} if reader else {}),
-                               **({"native_unavailable": why} if why else {})}}
+                               **({"native_unavailable": why} if why else {}),
+                               "rows": self.encoding, "held": [t.held for t in rows.tables]}}
 
     def telemetry(self):
         return {"table_rows": self.device_rows.stats()} if self.device_rows.mode == "file" else {}
@@ -99,4 +119,4 @@ class FileTableRows:
 
 
 def create(context, options, parts):
-    return FileTableRows(options)
+    return FileTableRows(options, context)

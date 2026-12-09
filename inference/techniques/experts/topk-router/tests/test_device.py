@@ -33,6 +33,27 @@ class DeviceRouterTests(PluginTestCase):
                         for row, (_, expected) in zip(weights.tolist(), host):
                             self.assertClose(row, expected, atol=1e-5)
 
+    def test_a_token_routes_alone_as_beside_other_rows_which_its_stated_levels_say(self):
+        # exactness() states row-exact decode rows and exact prompt rows on the kernel (a warp a row) and in torch
+        # (every reduction along a row, the CPU's sigmoid from exp): a token's ids and weights alone, as a decode
+        # row has them, are its ids and weights in a prompt chunk of any length, the rows of an odd count among them
+        torch = __import__("torch") if self.device() else None
+        g = torch.Generator().manual_seed(9)
+        logits = (torch.randn(77, 60, generator=g) * 3).to(self.device())   # 60: a row no multiple of a vector
+        bias = (torch.randn(60, generator=g) * 0.5).to(self.device())
+        for rule in RULES:
+            for router in self.routers(rule):
+                self.assertEqual(router.exactness(), {"decode": "row-exact", "prompt": "exact"})
+                for b in (None, bias):
+                    whole = router.select(logits, 6, b)
+                    for count in (1, 3, 5, 13, 40):
+                        for first in (0, 77 - count):
+                            part = router.select(logits[first:first + count].clone(), 6, b)
+                            with self.subTest(rule=rule, kernel=router.kernel is not None, bias=b is not None,
+                                              first=first, count=count):
+                                self.assertTrue(torch.equal(part[0], whole[0][first:first + count]))
+                                self.assertTrue(torch.equal(part[1], whole[1][first:first + count]))
+
     def test_16_bit_logits_and_rounded_weights_are_the_casts_around_the_call(self):
         torch = __import__("torch") if self.device() else None
         rng = random.Random(7)

@@ -165,8 +165,11 @@ launch a block, and no framework operations between the blocks.
 - **Not a megakernel.** A block is the unit because a block is what another model reuses: a norm, a mix or a
   product fused with its neighbour ties two techniques together and has to be written again for the next
   architecture. Two blocks share a launch only through an interface both already have (a kernel that writes its
-  rows in the form the next block's product reads, `crit_plugins.quantized`), and only where a measurement shows
-  the shared launch is faster: fewer launches is not the measure, the round's time is.
+  rows in the form the next block's product reads, `crit_plugins.quantized`; a projection that does the norms
+  call's element-wise step in its own launch, `crit_plugins.fused`), and only where a measurement shows the shared
+  launch is faster: fewer launches is not the measure, the round's time is. A kernel written to be joined is a core
+  loop with prologue and epilogue hooks from the kernel core ([kernels that
+  fuse](../kernels/TEMPLATES.md#kernels-that-fuse)), each hook the bits of the kernel it replaces.
 - **Where one launch stops.** A launch is saved only where its work does not wait on the launch before it. Steps
   that each need the whole result of the step before (a product whose rows feed a second product) need a barrier
   between them inside one kernel, and a barrier costs what a launch costs; a matrix product also belongs to the

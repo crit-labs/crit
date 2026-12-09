@@ -67,6 +67,10 @@ allowed set Core staged. `stage_mask(slot, allowed)` replaces only the slot's
 set (one copy of its bitmask words), which Core's step engine calls between two
 rounds once the request's matcher took the last round's token
 ([native decode rounds](../../../core/src/runtime/README.md#native-decode-rounds)).
+An unconstrained slot's words hold every token of the vocabulary and a staged
+set's bits past it are cleared, so a round finds each column's block in the
+words alone: three launches (an AND with each bit's value, a compare, the
+fill), whatever the slots stage.
 So selecting token-constraints keeps captured rounds for every request: the
 round driver's `Rounds.masks` is true with it, and a model plugin binds a
 constrained request at width 0.

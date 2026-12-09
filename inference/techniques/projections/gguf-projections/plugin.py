@@ -216,9 +216,9 @@ class GgufProjections:
         sums follow the row count: repeatable. A dense matrix (bf16, and every matrix where the kernel does not
         build) keeps its decode rows' bits its own (row-exact: mma-rows' decode tile, or one row a call through
         torch), and its prompt rows those of the rows decoded with prompt exact (exact: mma-rows' prompt tile, or one
-        row a call) or cuBLAS's GEMM's with dequantize (repeatable). Nothing before a matrix is loaded."""
+        row a call) or cuBLAS's GEMM's with dequantize (repeatable). None for both phases before a matrix is loaded."""
         if not self.formats:
-            return {}
+            return {"decode": None, "prompt": None}   # no rows computed yet
         dense = bool(self.dense_paths)
         if self.prompt != "exact":
             prompt = "repeatable"

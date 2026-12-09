@@ -146,6 +146,13 @@ class ReferenceExperts:
             total = total + contributions[:, j]
         return total
 
+    def exactness(self):
+        """The level its rows keep (crit_plugins.exactness): each route's products in FP64 batched in chunks of one
+        size fixed by the shape (so one kernel and one order whatever the call holds), its routes summed in route
+        order: a token's bits are its own at any row count (row-exact), and a prompt token, through the same call,
+        has the bits of the same token decoded (exact). A yardstick, not a path served for speed."""
+        return {"decode": "row-exact", "prompt": "exact"}
+
 
 def create(context, options, parts):
     return ReferenceExperts(parts["expert_source"])

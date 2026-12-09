@@ -294,8 +294,8 @@ between two identical requests. A miss the host computes is not admitted to the
 device cache, so the miss rate rises with the host share; weigh that against the
 transfer it saves.
 
-**In quality mode `speed` the split need not be exact.** Eval passes an output
-difference that parts at a near-tie there ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-quality-mode-speed)), which is all that rounding
+**In the exactness setting `relaxed` the split need not be exact.** Eval passes an output
+difference that parts at a near-tie there ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)), which is all that rounding
 apart on two processors can cause. So host workers may compute misses with their own
 fastest rows (8-bit activations on integer dot products, for example, where the device
 runs 4-bit ones), and prompt chunks may put an expert on the host because it is not

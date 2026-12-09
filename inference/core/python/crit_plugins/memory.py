@@ -504,20 +504,29 @@ class Scratch:
     """An engine's scratch on a device (the module's description; DeviceMemory.scratch()): take(nbytes) gives the
     first nbytes of one growing buffer, take(a, b, ...) a buffer of each size from its start on, 64-byte aligned.
     Where the device has no elastic ranges a take of each size class is a buffer of its own (fixed addresses too,
-    at the sum's cost). poison: fill every take with 0xFF bytes (by default where the environment asks)."""
+    at the sum's cost). poison: fill every take with 0xFF bytes (by default where the environment asks). A call in a
+    branch's lane (crit_plugins.branches) takes from that lane's own scratch, so the two streams never share bytes."""
 
-    def __init__(self, memory, owner="core", poison=None):
-        self.memory, self.owner = memory, owner
+    def __init__(self, memory, owner="core", poison=None, lane=0):
+        self.memory, self.owner, self.lane = memory, owner, lane
         self.poison = os.environ.get(POISON) == "1" if poison is None else bool(poison)
         self.buffer, self.fixed, self.most = None, {}, 0   # most: the largest take
+        self.lanes = {}   # lane -> its Scratch, made at its first take
 
     @property
     def bytes(self):
-        """The device bytes the scratch takes now."""
-        return self.buffer.bytes if self.buffer is not None else sum(self.fixed)
+        """The device bytes the scratch takes now, every lane's."""
+        own = self.buffer.bytes if self.buffer is not None else sum(self.fixed)
+        return own + sum(s.bytes for s in self.lanes.values())
 
     def take(self, *sizes):
         import torch
+        from .branches import lane
+        which = lane()
+        if which != self.lane:
+            if which not in self.lanes:
+                self.lanes[which] = Scratch(self.memory, f"{self.owner}.lane{which}", self.poison, which)
+            return self.lanes[which].take(*sizes)
         ends, at = [], 0
         for size in sizes:
             at = -(-at // 64) * 64 + int(size)
@@ -550,6 +559,9 @@ class Scratch:
         buffer, self.buffer, self.fixed = self.buffer, None, {}
         if buffer is not None:
             buffer.close()
+        lanes, self.lanes = self.lanes, {}
+        for scratch in lanes.values():
+            scratch.close()
 
 
 _NVML = {}   # the management library and each device's handle, found once (None: not there)

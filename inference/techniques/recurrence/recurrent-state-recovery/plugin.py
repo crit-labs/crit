@@ -17,9 +17,12 @@ HERE = Path(__file__).resolve().parent
 class ChunkedRecurrence(RecurrenceSlot):
     """The device form (slot.RecurrenceSlot) with the commit strategy of the `commit` option; the host form the
     two-pass chunked prefill."""
+    # the host form: a token alone is its own (row-exact); a prompt's chunks sum the state in another order than the
+    # tokens decoded one by one (repeatable)
+    HOST_EXACTNESS = {"decode": "row-exact", "prompt": "repeatable"}
 
     def __init__(self, chunk_size, exact_rows=device_states.DEFAULT_EXACT_ROWS, commit="deferred", kernels=True,
-                 folder=HERE, prefill="tensor_cores", scan="pool-delta-pipe", decode="scan"):
+                 folder=HERE, prefill="auto", scan="pool-delta-pipe", decode="scan"):
         super().__init__("recurrent-state-recovery", folder, exact_rows, commit, kernels, prefill, scan, decode=decode)
         self.chunk_size = chunk_size
 

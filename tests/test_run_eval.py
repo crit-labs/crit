@@ -147,7 +147,9 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         self.assertEqual((lower["context"], set(lower["cases"])), (2048, {"chat"}))
         self.assertIsNotNone(lower["cases"]["chat"]["decode_tps"])
         self.assertTrue(result["context"]["points"])  # the long-context curve, served at the run's context
-        self.assertEqual(result["requirements"]["exactness"], "reported")
+        # strict judges the speculative match required, whatever the run names (records.quality_terms)
+        self.assertEqual((result["requirements"]["exactness"], result["requirements"]["speculative_match"]),
+                         ("strict", "required"))
         # The fixture's request names no quality mode: the run, and so its Eval, judge in speed.
         self.assertEqual(result["requirements"]["quality_mode"], "speed")
         self.assertEqual(result["requirements"]["quality_budget"]["kld_mean_max"], 0.4)
@@ -305,6 +307,7 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         self.assertEqual(read_json(self.directory / printed["result"]["path"])["label"], "served")
         # Beside Eval's status, the priorities the run's rule gives (evaluation.summary).
         self.assertIn("priorities while decode and prefill are both needed: ", err.getvalue())
+        self.assertIn("judged in exactness strict, quality mode speed, speculative match required", err.getvalue())
 
     def test_a_terminated_eval_settles_as_interrupted_and_exits(self):
         """crit run turns SIGTERM into SystemExit (run/cli.py): the attempt settles as interrupted, as Ctrl+C does,

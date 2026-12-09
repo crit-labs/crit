@@ -89,6 +89,28 @@ form when one of its rows (held rows aside) asks for log-probabilities (start_ro
 continuation, else its plain form; Core's native rounds choose the same way from their requests (a request asking for
 log-probabilities, a replay). Both forms emit the same tokens for the same rows, and the telemetry counts the rounds of
 each form; the device memory both captures take is measured (captured_bytes, by form in captured_bytes_by_form).
+
+Packed rounds (ragged verify; packed=, off by default, rectangular rounds unchanged): a rectangular round verifies
+width + 1 columns of every row, a row that keeps fewer drafts (its own width, a request that does not draft, a held
+or finished row) included. A packed round of (rows, width) verifies `total` tokens instead, a bucket captured as a
+graph of its own: each row its first counts[r] columns, one for a held or finished row and 1 + min(width, its draft
+width) for a decoding one, the bucket's rest given to rows' further columns in slot order (computed and cut, as a
+rectangular round computes and cuts a narrower row's). Only the model's verify is packed: the round computes the
+counts and its RoundBatch's packed tables (fill_packed: each token's round slot, column and position) once, the
+model computes those tokens and returns its logits as [rows][width + 1] (RoundBatch.unpack), the driver marks the
+predictions of the columns it did not verify cut (-1), and the draft, sampler, accept, score, advance and commit steps
+run on their rectangular views as before, each row keeping at most min(its draft width, counts - 1) drafts
+(view.limit). A row's tokens therefore do not depend on the packing: each verified column is the rectangular
+round's (crit's arithmetic keeps a column's bits whatever shares its pass), greedy and sampled (draws keyed by
+position) alike. A bucket that holds fewer columns than the rows draft cuts drafts, which narrows a width and changes
+no text. Each round's pack chooses the next round's bucket per row count and width (the cheapest captured round that
+holds what its rows draft: use_buckets' tables), which Core's native rounds read with the widths (host_buckets) and
+a model's own launches read through _total. pack_rounds() chooses the buckets from the measured round times and the
+device memory the captures take; the load width policy prices a packed round by its packed rows and gives each row a
+draft width of its own (LoadWidth, row_limits). The verify's slots provide packed:<slot> (packed_problems; a plugin
+configured so that it cannot says why in round_problems(packed=True)), as does the model through its own
+round_problems(packed=True); else, and for a verifier that accepts on the device (trees keep their own packing), the
+driver runs rectangular rounds and names why (packed_refused, the facts' rounds.packed).
 """
 import gc
 import inspect
@@ -103,7 +125,8 @@ from .memory import of as memory_of
 MODES = ("greedy", "sampled", "replay", "forced")
 FOLLOW = {None: 0, "replay": 1, "forced": 2}   # a row's own continuation inside a greedy or sampled round
 WARM_SECONDS = 0.5                             # rounds replayed before calibrate() times any (times_in_turn)
-FORMS = ("plain", "logprobs")                  # a round's forms, by its key's last entry (False, True)
+FORMS = ("plain", "logprobs")                  # a round's forms, by its key's fourth entry (False, True)
+PACKED = ("rounds", "columns", "full_columns")  # the packed rounds' telemetry: rounds, columns verified, rectangular's
 # Each row of the result block: tokens emitted, drafts matched, the frontier after the round, then the emitted tokens
 # (widest + 1 entries, -1 past the count), then the drafts it accepted and the engine's own counters of the round
 # (counters=, named in the model's info as round_counters: crit_core.native.NativeRounds sums them into each request's
@@ -186,16 +209,15 @@ def round_fact(slot):
     return {"drafter": "draft:device", "verifier": "verify:device"}.get(slot, "rounds:" + slot)
 
 
-def round_problems(parts, uses=None, drafts=True):
+def round_problems(parts, uses=None, drafts=True, packed=False):
     """Why a round over the plugins of `parts` (a factory's parts, crit_plugins.assemble) cannot be captured, or []:
     each slot of `uses` (the slots the model's verify calls; by default every filled computing slot) provides
     rounds:<slot>, the sampler rounds:sampler, and when the round drafts the drafter draft:device; and each of those
     plugins that has round_problems() (no arguments: the reasons its configuration keeps it out of a captured round, []
     when none) gives none. A tree drafter needs its verifier's accept_device (verify:device) and the attention
-    plugin's ancestor masks (attention:tree); a chain needs neither, Core's chain accept stands in."""
-    filled = [slot for slot in parts.slots() if parts.plugin(slot)]
-    if uses is None:
-        uses = [slot for slot in filled if slot != "model" and not policy_slot(parts, slot)]
+    plugin's ancestor masks (attention:tree); a chain needs neither, Core's chain accept stands in. packed: also why
+    the verify cannot run packed rows (packed_problems)."""
+    uses = _verify_slots(parts, uses)
     wanted = list(dict.fromkeys(list(uses) + ["sampler"] + (["drafter"] if drafts and parts.plugin("drafter") else [])))
     problems = []
     for slot in wanted:
@@ -216,21 +238,70 @@ def round_problems(parts, uses=None, drafts=True):
             and "attention:tree" not in parts.facts("attention"):
         problems.append(f"{parts.plugin('drafter')} drafts trees, and {parts.plugin('attention') or 'no attention'} "
                         "provides no attention:tree to verify them under ancestor masks")
+    if packed:
+        problems += packed_problems(parts, uses)
     return problems
 
 
-def _own_problems(parts, slot, plugin):
-    """The reasons the plugin filling `slot` gives (its optional round_problems()), asked of the plugin itself, past the
+def _verify_slots(parts, uses):
+    """The slots the model's verify calls: `uses`, by default every filled computing slot."""
+    if uses is not None:
+        return list(uses)
+    return [slot for slot in parts.slots() if parts.plugin(slot) and slot != "model" and not policy_slot(parts, slot)]
+
+
+def packed_fact(slot):
+    """The fact a slot's plugin provides when its device form verifies a packed round's rows (one per slot, as
+    rounds:<slot>: an engine has each fact once)."""
+    return "packed:" + slot
+
+
+def packed_problems(parts, uses=None):
+    """Why the model's verify cannot run a packed round's rows (the module's docstring, Packed rounds), or []: each
+    slot of `uses` (as round_problems') whose plugin provides no packed:<slot> (its device form is not known to read
+    rows of their own column counts), or says why not as configured through round_problems(packed=True)."""
+    problems = []
+    for slot in _verify_slots(parts, uses):
+        plugin = parts.plugin(slot)
+        if plugin is None or slot in ("sampler", "drafter", "verifier"):
+            continue   # round_problems names a missing one; these run on the round's rectangular views
+        if packed_fact(slot) not in parts.facts(slot):
+            problems.append(f"{plugin} in {slot} does not provide {packed_fact(slot)}: its device form is not known to "
+                            "verify packed rows")
+        else:
+            problems += [f"{plugin} in {slot} cannot verify packed rows as configured: {reason}"
+                         for reason in _own_problems(parts, slot, plugin, packed=True)]
+    return problems
+
+
+def _own_problems(parts, slot, plugin, packed=False):
+    """The reasons the plugin filling `slot` gives (its optional round_problems(); packed: round_problems(packed=True)
+    where it takes the keyword, the reasons it cannot verify packed rows), asked of the plugin itself, past the
     loader's counting proxy."""
     from .observe import unwrap
     found = parts.get(slot) if callable(getattr(parts, "get", None)) else None
     ask = _method(unwrap(found) if found is not None else None, "round_problems")
     if ask is None:
         return []
-    reasons = ask()
+    if packed:
+        return _reasons(ask(packed=True), plugin) if _takes(ask, "packed") else []
+    return _reasons(ask(), plugin)
+
+
+def _reasons(reasons, plugin):
     if not isinstance(reasons, (list, tuple)) or not all(isinstance(r, str) and r for r in reasons):
         raise PluginError(f"{plugin}'s round_problems() returns a list of reasons, not {reasons!r}")
     return list(reasons)
+
+
+def _takes(function, keyword):
+    """Whether a callable takes the keyword argument `keyword`, read past the loader's counting proxy."""
+    from .observe import unwrap
+    try:
+        parameters = inspect.signature(unwrap(function)).parameters
+    except (TypeError, ValueError):
+        return False
+    return keyword in parameters or any(p.kind == p.VAR_KEYWORD for p in parameters.values())
 
 
 def _arguments(function):
@@ -280,6 +351,8 @@ class RoundView:
         self.counters = rounds.counters[:rows]              # [rows, counters]: zero at the round's start
         self.counter_names = rounds.counter_names
         self.slots = rounds.slot_index[:rows]               # == arange(rows): each row's round slot
+        self.limit = rounds.row_width[:rows]                # the most drafts each row keeps this round
+        self.counts = self.total = None                     # a packed round's columns per row and in all
         self.batch = None
         self.tree_path = None   # a tree verifier's accepted nodes ([rows, width + 1]): emitted j is node path[j]'s
 
@@ -459,9 +532,15 @@ class LoadWidth(RateWidth):
       `cost_decay` an observation, shrunk toward the mean of its row count's widths, of its bucket and of every round
       with `cost_weight` observations' worth;
     - each decoding row also gets a width of its own (row_widths()): the captured width with the most tokens per unit
-      of round time for that row alone, at the round's row count and context. A round that packs each row's own
-      columns (ragged verify) computes only those; a rectangular round verifies every row at the round's width, so
-      the policy narrows no row's drafts itself.
+      of round time for that row alone, at the round's row count and context. A rectangular round verifies every row
+      at the round's width, so there the policy narrows no row's drafts itself;
+    - a packed driver (ragged verify, the module's docstring) prices a round by its packed rows: for the row count of
+      the rows that decode next, it offers every row's next draft depth by its chance of landing (c_r1 ... c_rd, a
+      row's depths within its own width), adds them likeliest first while tokens per unit of round time rise, a
+      round of t columns at width w costing the cheapest captured round of that row count and width that holds t
+      (the driver's packed_cost: calibrated times, corrected as above), and gives each row the depths it took as its
+      draft width (row_limits(), which the driver drafts and packs by) and the row count the widest of them. Rows that
+      do not draft, and rows whose drafts keep failing, then cost one column each.
 
     Like every width policy it changes which drafts are verified, never what a row emits. Without a device clock (a
     CPU, a backend without one) the costs stay the calibrated ones and the rest holds."""
@@ -494,9 +573,14 @@ class LoadWidth(RateWidth):
                 "observed": self.observed, "observations": self.observations, "own": self.own}
 
     def start_row(self, slot):
-        """A new request in `slot`: its acceptance starts from the pooled rates again."""
+        """A new request in `slot`: its acceptance starts from the pooled rates again, and its width from the widest."""
         self.row_reached[slot].zero_()
         self.row_accepted[slot].zero_()
+        self.own[slot] = self.values[-1]
+
+    def row_limits(self):
+        """Each slot's own width ([rows] long on the device), which a packed driver drafts and packs each row by."""
+        return self.own.long()
 
     def move(self, source, target):
         for tensor in (self.row_reached, self.row_accepted, self.own):
@@ -521,17 +605,18 @@ class LoadWidth(RateWidth):
             found.append(before)
         return self.torch.stack(found, dim=1)
 
-    def correct(self, rows, width, bucket, ms):
+    def correct(self, rows, width, bucket, ms, cost=None):
         """One round of `rows` rows at `width` in context bucket `bucket` (tensors or ints) took `ms` (a [1] FP64
-        tensor on the device, or a float) on the device: the correction of its table cost learns from it
-        (capture-safe with tensors)."""
+        tensor on the device, or a float) on the device: the correction of its table cost (`cost`, a packed round's
+        entry of the driver's packed_cost; by default the round's in costs) learns from it (capture-safe with
+        tensors)."""
         torch = self.torch
         if width not in self.width_index:
             return
         flat = (torch.as_tensor(bucket, device=self.observed.device).long().view(1) * self.observed.shape[1]
                 + (rows - 1)) * self.observed.shape[2] + self.width_index[width]
         ratio = torch.as_tensor(ms, dtype=torch.float64, device=self.observed.device).view(1) \
-            / self.costs[rows - 1, self.width_index[width]]
+            / (self.costs[rows - 1, self.width_index[width]] if cost is None else cost)
         seen = ratio > 0
         decay = torch.where(seen, self.cost_decay, 1.0)
         for table, value in ((self.observed, ratio), (self.observations, torch.ones_like(ratio))):
@@ -560,8 +645,10 @@ class LoadWidth(RateWidth):
         span = getattr(rounds, "round_ms", None)
         if span is not None:
             deepest = torch.where(decoded, rounds.start["frontier"][:rows], 0).max()
+            packed = view.total is not None and getattr(rounds, "packed_cost", None) is not None
             self.correct(rows, width, context_bucket(deepest.view(1)),
-                         torch.where(decoded.any(), span, torch.zeros_like(span)))
+                         torch.where(decoded.any(), span, torch.zeros_like(span)),
+                         rounds.packed_cost[rows - 1, rounds.round_widths.index(width), view.total] if packed else None)
         # Next rounds: every slot's expected tokens at each captured width (its own width caps what it keeps), summed
         # over the first r decoding rows, over the cost of r rows at that width in their deepest row's bucket.
         decoding = (rounds.allowance > 0) & (rounds.follow < FOLLOW["forced"])
@@ -580,6 +667,49 @@ class LoadWidth(RateWidth):
             self.corrections()[context_bucket(torch.where(decoding, rounds.frontier, 0)), n.expand(rounds.rows), :]
         own = self.values.index_select(0, torch.argmax(expected / own_costs, dim=1))
         self.own.copy_(torch.where(decoding & (count > 0), own, self.own.long()).int())
+        if getattr(rounds, "packed", False) and getattr(rounds, "packed_cost", None) is not None:
+            self._packed_choice(rounds, decoding, decoded.any())
+
+    def _packed_choice(self, rounds, decoding, ran):
+        """A packed driver's next round for the rows that decode next (the class docstring; capture-safe): their
+        draft depths likeliest first, the prefix with the most tokens per unit of the packed round's cost, each row's
+        depths in it its own width and the widest the row count's width. A round with a forced row keeps the choice
+        above (its columns are its text's)."""
+        torch = self.torch
+        slots, depths, widths = rounds.rows, self.depths, len(rounds.round_widths)
+        top = rounds.packed_top
+        n = decoding.sum()
+        row = (n - 1).clamp(min=0)
+        valid = decoding[:, None] & (self.depth[None, :] <= rounds.row_width[:, None])
+        gains = torch.where(valid, torch.cumprod(self.row_rates(), 1), -1.0).reshape(-1)
+        order = torch.sort(gains, descending=True, stable=True).indices
+        gain = gains.index_select(0, order)
+        ok = gain >= 0
+        zero = gain.new_zeros(1)
+        expected = n + torch.cat([zero, torch.cumsum(torch.where(ok, gain, 0.0), 0)])
+        depth = torch.cat([order.new_zeros(1), torch.where(ok, order % depths + 1, 0).cummax(0).values])
+        usable = torch.cat([ok.new_ones(1), ok])
+        values = self.values.long()
+        at = torch.searchsorted(values, depth).clamp(max=widths - 1)
+        fits = values.index_select(0, at) >= depth
+        totals = (n + torch.arange(order.numel() + 1, device=order.device)).clamp(max=top)
+        cost = rounds.packed_cost.index_select(0, row.view(1))[0].reshape(-1).index_select(0, at * (top + 1) + totals)
+        # Untimed rounds (packed_timed 0): the default cost of a round of that many columns (RateWidth's).
+        cost = torch.where(rounds.packed_timed | ~torch.isfinite(cost), cost, 1.0 + self.column_cost * totals.double())
+        bucket = context_bucket(torch.where(decoding, rounds.frontier, 0).max().view(1))
+        correction = self.corrections().reshape(-1, widths).index_select(0, bucket * slots + row).reshape(widths)
+        cost = cost * correction.index_select(0, at)
+        score = torch.where(usable & fits & torch.isfinite(cost), expected / cost, -torch.inf)
+        best = torch.argmax(score).view(1)
+        taken = (torch.arange(order.numel(), device=order.device) < best).long()
+        own = torch.zeros(slots, dtype=torch.long, device=order.device).index_add_(0, order // depths, taken)
+        forced = ((rounds.allowance > 0) & (rounds.follow >= FOLLOW["forced"])).any()
+        go = (n > 0) & ran & ~forced
+        self.own.copy_(torch.where(go & decoding, own, self.own.long()).int())
+        table = rounds.width_table
+        entry = table.index_select(0, row.view(1))
+        chosen = self.values.index_select(0, at.index_select(0, best))
+        table.index_copy_(0, row.view(1), torch.where(go & (entry >= 0), chosen, entry))
 
     def row_widths(self):
         """Each slot's own width as last chosen (host ints; reads the device)."""
@@ -614,21 +744,83 @@ class RoundClock:
         self.module.stamp(self.stamps, self.ms, int(index))
 
 
-_CLOCK = []
+_BUILT = {}
+
+
+def _core_extension(name, source):
+    """One of Core's own CUDA extensions (`source`, beside this module), built once a process, or None where it does
+    not build."""
+    if name not in _BUILT:
+        from pathlib import Path
+        from .native import NativeUnavailable, extension
+        try:
+            _BUILT[name] = extension(name, [Path(__file__).resolve().parent / source])
+        except NativeUnavailable:
+            _BUILT[name] = None
+    return _BUILT[name]
 
 
 def _clock_module():
-    """Core's round clock extension (round_clock.cu), built once a process, or None where it does not build."""
-    if _CLOCK:
-        return _CLOCK[0]
-    from pathlib import Path
-    from .native import NativeUnavailable, extension
-    try:
-        found = extension("crit_round_clock", [Path(__file__).resolve().parent / "round_clock.cu"])
-    except NativeUnavailable:
-        found = None
-    _CLOCK.append(found)
-    return found
+    """Core's round clock extension (round_clock.cu), or None where it does not build."""
+    return _core_extension("crit_round_clock", "round_clock.cu")
+
+
+ROUND_STEPS = "CRIT_ROUND_STEPS"   # "0": a round's bookkeeping in torch's steps (an ablation's switch)
+STEPS_WIDEST = 63                  # the widest round RoundSteps keeps (round_steps.cu's kMaxDepths - 1)
+
+
+class RoundSteps:
+    """A round's bookkeeping in three launches of Core's round_steps.cu, where the torch steps take about a hundred
+    small ones: start (the round's start state and its counters zeroed), end (the chain accept where the driver
+    accepts, each row's advance, the acceptance counts and the rows the width policy judges) and pack (the readback
+    block and each row count's next width). They compute what SpeculativeRounds' torch steps compute (_accept,
+    _advance, _count, _judged, _block, _narrow), in integers alone: the same values. A driver runs the torch steps
+    where these do not: off CUDA (ROCm included), past STEPS_WIDEST drafts a round, where the extension does not build,
+    for a packed driver (ragged verify: its cut, per-row draft widths and next buckets are torch steps), and with
+    CRIT_ROUND_STEPS=0 (read at each round, so one process can capture a round each way)."""
+
+    def __init__(self, rounds, module):
+        self.rounds, self.module = rounds, module
+        self.judged = rounds.torch.zeros(rounds.rows, dtype=rounds.torch.long, device=rounds.device)
+        self._start = (tuple(getattr(rounds, name) for name in rounds.start),
+                       tuple(rounds.start.values()))
+
+    @staticmethod
+    def of(rounds):
+        """The driver's round steps where they run (the class docstring), else None."""
+        import os
+        torch = rounds.torch
+        if (os.environ.get(ROUND_STEPS, "1") == "0" or rounds.device.type != "cuda"
+                or getattr(torch.version, "hip", None) or rounds.widest > STEPS_WIDEST
+                or getattr(rounds, "packed", False)):
+            return None
+        if rounds._round_steps is None:
+            module = _core_extension("crit_round_steps", "round_steps.cu")
+            rounds._round_steps = RoundSteps(rounds, module) if module is not None else False
+        return rounds._round_steps or None
+
+    def start(self, rows):
+        """The round's start state (rounds.start) from the rows' state, their counters zeroed."""
+        self.module.start(rows, list(self._start[0]), list(self._start[1]), self.rounds.counters)
+
+    def end(self, view, logprobs, chain):
+        """After the verify (and the verifier's own accept unless `chain`): the chain accept if `chain`, each row's
+        advance, the round in the acceptance counts and the judged rows, which it returns ([rows] int64)."""
+        r = self.rounds
+        s = r.start
+        self.module.end(view.rows, view.width, int(bool(chain)), int(bool(logprobs)), FOLLOW["forced"],
+                        max(r.widest, 1), r.widest,
+                        [r.predictions, r.drafts, r.stops, r.row_width, r.hold, r.follow, s["pending"], s["frontier"],
+                         s["allowance"], s["out_count"], r.allowance, r.n_emitted, r.n_matched, r.emitted, r.pending,
+                         r.frontier, r.out_count, r.catch_up, r.catch_up_count, r.draft_counts, self.judged])
+        return self.judged[:view.rows]
+
+    def pack(self, rows):
+        """The readback block of the round's rows and every row count's next width (next_widths)."""
+        r = self.rounds
+        self.module.pack(rows, len(HEAD), r.words_at, len(r.counter_names), r.n_emitted, r.n_matched, r.frontier,
+                         r.emitted, r.counters, r.block, r.allowance, r.row_width, r.width_values, r.width_table,
+                         r.next_widths)
 
 
 WIDTH_POLICIES = {"fixed": FixedWidth, "step": StepWidth, "rate": RateWidth, "load": LoadWidth}
@@ -715,7 +907,7 @@ class SpeculativeRounds:
     policy choosing each round's (FixedWidth by default; the module's docstring)."""
 
     def __init__(self, hooks, rows, widest, device, stops=4, continuation=0, logprobs=False, share_pool=None,
-                 counters=(), widths=None, width_policy=None):
+                 counters=(), widths=None, width_policy=None, packed=False):
         import torch
         if rows < 1 or widest < 0 or stops < 0 or continuation < 0:
             raise ValueError("at least one row, and non-negative widths, stop and continuation counts")
@@ -764,14 +956,17 @@ class SpeculativeRounds:
         # Acceptance by draft depth over every row of every round (held and finished rows not counted), on the
         # device: row rounds, then per depth the rows drafted there and those whose draft there was accepted, then
         # per width the rounds run there (with a decoding row), then per form (plain, log-probabilities) the rounds
-        # run in it (with a decoding row). Each round's pack copies them to host memory, which telemetry() reads.
+        # run in it (with a decoding row), then the packed rounds' counts (PACKED: rounds, the columns they verified,
+        # the columns their rectangular rounds would have). Each round's pack copies them to host memory, which
+        # telemetry() reads.
         depths = max(widest, 1)
-        self.draft_counts = torch.zeros(1 + 2 * depths + widest + 1 + len(FORMS), **long)
+        self.draft_counts = torch.zeros(1 + 2 * depths + widest + 1 + len(FORMS) + len(PACKED), **long)
         self.row_rounds = self.draft_counts[:1]
         self.offered_by_depth = self.draft_counts[1:1 + depths]
         self.accepted_by_depth = self.draft_counts[1 + depths:1 + 2 * depths]
         self.rounds_by_width = self.draft_counts[1 + 2 * depths:1 + 2 * depths + widest + 1]
-        self.rounds_by_form = self.draft_counts[1 + 2 * depths + widest + 1:]
+        self.rounds_by_form = self.draft_counts[1 + 2 * depths + widest + 1:1 + 2 * depths + widest + 1 + len(FORMS)]
+        self.packed_counts = self.draft_counts[len(self.draft_counts) - len(PACKED):]
         # The readback block: n_emitted, n_matched, frontier after the round, the emitted tokens, accepted, counters.
         self.words_at = len(HEAD) + cols
         self.block = torch.zeros(rows, self.words_at + 1 + len(self.counter_names), **long)
@@ -797,6 +992,32 @@ class SpeculativeRounds:
         # width that holds every decoding row's own width (rows that do not draft ride a narrower round).
         self.width_values = torch.tensor(self.round_widths, **long)
         self.next_widths = torch.zeros(rows, dtype=torch.int32, device=self.device)
+        # Ragged verify (packed, the module's docstring, Packed rounds): each row's width the next round drafts (its
+        # own, or the policy's narrower one for it), a packed round's columns per row and the most drafts each keeps,
+        # the packed totals captured per (rows, width) and the tables the next round's total is chosen from.
+        self.packed, self.packed_refused = bool(packed), []
+        self.draft_width = torch.full((rows,), widest, **long)
+        self.counts = torch.ones(rows, **long)
+        self.limit = torch.full((rows,), widest, **long)
+        self.buckets = {}         # (rows, width) -> the packed totals captured below rows x (width + 1), ascending
+        self.packed_graphs = {}   # (rows, width, mode, logprobs, total) -> graph
+        self.packed_times = {}    # (rows, width, total) -> the calibrated time of a packed round (ms), its mode's
+        self.round_total = torch.full((1,), -1, **long)   # the total of the round packed last (-1: rectangular)
+        self.host_total = torch.full((1,), -1, dtype=torch.long, pin_memory=pinned)
+        self.next_buckets = torch.full((rows,), -1, dtype=torch.int32, device=self.device)
+        self.host_buckets = torch.full((rows,), -1, dtype=torch.int32, pin_memory=pinned)
+        self.next_bucket_table = torch.full((rows, len(found)), -1, dtype=torch.int32, device=self.device)
+        self.host_bucket_table = torch.full((rows, len(found)), -1, dtype=torch.int32, pin_memory=pinned)
+        # The tables use_buckets fills, allocated once: captured rounds read them at these addresses, so a calibration
+        # after the captures (pack_rounds) reaches every graph. packed_timed: 1 where every cost is a measured time.
+        self.packed_top = top = rows * (widest + 1)
+        self.packed_cost = torch.full((rows, len(found), top + 1), float("inf"), dtype=torch.float64,
+                                      device=self.device) if self.packed else None
+        self.packed_choice = torch.full((rows, len(found), top + 1), -1, dtype=torch.int32,
+                                        device=self.device) if self.packed else None
+        self.packed_offsets = torch.arange(rows * len(found), **long).view(rows, -1) * (top + 1)
+        self.packed_timed = torch.zeros((), dtype=torch.bool, device=self.device)
+        self.use_buckets({})
         self.width_policy.reserve(self)
         # A policy that learns from round times (timed: LoadWidth) gets each round's device time where the device has
         # a clock (RoundClock), else none: round_ms None.
@@ -814,6 +1035,7 @@ class SpeculativeRounds:
         self._held, self._last_held = False, None   # a hold staged for the round in flight; the last round's
         self._observer = None   # Rounds: the loader's call counter, which counts each replay (graph_calls)
         self.graph_calls = {}   # key -> the slots its capture called
+        self._round_steps = None   # RoundSteps (False: its extension does not build here), made at the first round
 
     # Rows -----------------------------------------------------------------------------------------------------------
 
@@ -845,6 +1067,8 @@ class SpeculativeRounds:
             raise ValueError(f"a row's width lies in 0 .. widest ({self.widest}), not {width}")
         self.row_width[slot] = width
         self.own_widths[slot] = width
+        self.draft_width[slot] = width
+        self._unpack_from(slot)
         fresh = _method(self.width_policy, "start_row")
         if fresh is not None:
             fresh(slot)
@@ -876,15 +1100,18 @@ class SpeculativeRounds:
         self.follow[slot] = 0
         self.row_width[slot] = self.widest
         self.own_widths[slot] = self.widest
+        self.draft_width[slot] = self.widest
         self.scoring[slot] = False
 
     def move(self, source, target):
         """Row `source`'s state moves to slot `target` (to keep the decoding rows at the front)."""
         for tensor in (self.pending, self.frontier, self.allowance, self.out_count, self.n_emitted, self.n_matched,
                        self.catch_up_count, self.catch_up, self.emitted, self.stops, self.continuation, self.predictions,
-                       self.drafts, self.hold, self.follow, self.row_width, *self.start.values(), *[t for t in (self.logprobs,) if t is not None]):
+                       self.drafts, self.hold, self.follow, self.row_width, self.draft_width, *self.start.values(),
+                       *[t for t in (self.logprobs,) if t is not None]):
             tensor[target] = tensor[source]
         self.allowance[source] = 0
+        self._unpack_from(min(source, target))
         self.own_widths[target], self.own_widths[source] = self.own_widths[source], self.widest
         self.scoring[target], self.scoring[source] = self.scoring[source], False
         follows = _method(self.width_policy, "move")
@@ -916,14 +1143,115 @@ class SpeculativeRounds:
         index = (self.out_count[:rows, None] + self.columns[None, :count]).clamp(max=self.continuation.shape[1] - 1)
         out.copy_(self.torch.where(self.follow[:rows, None] >= level, self.continuation[:rows].gather(1, index), out))
 
-    def _round(self, rows, width, mode, logprobs):
+    # Packed rounds -------------------------------------------------------------------------------------------------
+
+    def _unpack_from(self, slot):
+        """Rows from `slot` on changed between rounds (a row bound or moved there may draft more than the next
+        round's total holds): their row counts' next rounds run rectangular, and the pack after them packs again."""
+        if self.packed:
+            self.host_bucket_table[slot:].fill_(-1)
+            self.host_buckets[slot:].fill_(-1)
+
+    def use_buckets(self, buckets, tables=True):
+        """The packed rounds a packed driver runs: buckets {(rows, width): totals}, each total in rows .. rows x
+        (width + 1) - 1 (the rectangular round holds the full total), whose graphs capture(rows, width, mode, total)
+        captures. The tables the next round's total is chosen from follow (capture-safe reads): for each row count,
+        width and total a round needs, the cheapest round that holds it (packed_cost, packed_choice: the bucket's index,
+        -1 the rectangular round), by the calibrated times where every round of that row count and width has one
+        (calibrate(), packed_times), else by the columns each verifies."""
+        torch = self.torch
+        kept = {}
+        for (rows, width), totals in dict(buckets).items():
+            if not 1 <= rows <= self.rows or width not in self.round_widths:
+                raise ValueError(f"packed rounds of {rows} rows at width {width}: the driver's rows and widths")
+            found = sorted({int(t) for t in totals})
+            if any(not rows <= t < rows * (width + 1) for t in found):
+                raise ValueError(f"a packed round of {rows} rows at width {width} holds {rows} .. "
+                                 f"{rows * (width + 1) - 1} tokens (the rectangular round holds the rest), not {found}")
+            if found:
+                kept[(rows, width)] = found
+        self.buckets = kept
+        if self.packed_cost is None or not tables:
+            return
+        top = self.packed_top
+        rect = getattr(self, "rect_times", None)
+        cost = [[[float("inf")] * (top + 1) for _ in self.round_widths] for _ in range(self.rows)]
+        choice = [[[-1] * (top + 1) for _ in self.round_widths] for _ in range(self.rows)]
+        timed = True   # every round's cost a calibrated time (else the policy prices columns itself)
+        for rows in range(1, self.rows + 1):
+            for index, width in enumerate(self.round_widths):
+                full = rows * (width + 1)
+                options = [(-1, full, rect[rows - 1][index] if rect else None)] + [
+                    (k, t, self.packed_times.get((rows, width, t))) for k, t in enumerate(kept.get((rows, width), ()))]
+                if any(time is None or time == float("inf") for _, _, time in options):
+                    options = [(k, t, float(t)) for k, t, _ in options]   # untimed: by the columns verified
+                    timed = False
+                for total in range(full + 1):
+                    k, _, time = min((o for o in options if o[1] >= total), key=lambda o: (o[2], o[1]))
+                    cost[rows - 1][index][total], choice[rows - 1][index][total] = time, k
+        self.packed_cost.copy_(torch.tensor(cost, dtype=torch.float64))
+        self.packed_choice.copy_(torch.tensor(choice, dtype=torch.int32))
+        self.packed_timed.fill_(timed)
+
+    def _allocate(self, view, total):
+        """A packed round's columns per row (capture-safe): each row one column, then the columns its width drafts
+        (1 + min(width, its draft width) for a decoding row, 1 for a held or finished one) in slot order, then the
+        rest of `total` (the captured bucket, at least the rows' columns when the driver chose it) to the rows' other
+        columns in slot order, which the round computes and cuts as a rectangular round of a narrower row cuts them.
+        A total below what the rows draft cuts their drafts in slot order: a narrower width, the same text. Sets
+        view.counts, view.total and view.limit, the most drafts each row keeps: min(draft width, columns - 1)."""
+        torch, rows, cols = self.torch, view.rows, view.width + 1
+        decoding = (self.hold[:rows] == 0) & (self.allowance[:rows] > 0)
+        need = torch.where(decoding, 1 + self.draft_width[:rows].clamp(max=view.width), 1)
+        wants, extras = need - 1, cols - need
+        rest = total - rows
+        drafted = torch.minimum((rest - (torch.cumsum(wants, 0) - wants)).clamp(min=0), wants)
+        left = (rest - wants.sum()).clamp(min=0)
+        padded = torch.minimum((left - (torch.cumsum(extras, 0) - extras)).clamp(min=0), extras)
+        self.counts[:rows] = 1 + drafted + padded
+        self.limit[:rows] = torch.minimum(self.draft_width[:rows], self.counts[:rows] - 1)
+        view.counts, view.limit, view.total = self.counts[:rows], self.limit[:rows], int(total)
+
+    def _cut(self, view):
+        """The predictions of the columns a packed round did not verify: -1, which no draft or stop matches."""
+        cols = view.width + 1
+        view.predictions[:, :cols].masked_fill_(self.columns[None, :cols] >= view.counts[:, None], -1)
+
+    def _next_buckets(self):
+        """The next round's packed bucket per row count and width (capture-safe): the cheapest round holding what the
+        first r slots draft at each captured width (packed_choice), then each row count's at its next width."""
+        torch = self.torch
+        decoding = self.allowance > 0
+        need = torch.where(decoding[:, None], 1 + torch.minimum(self.draft_width[:, None], self.width_values[None, :]),
+                           1)
+        totals = torch.cumsum(need, 0).clamp(max=self.packed_top)
+        table = self.packed_choice.view(-1).index_select(0, (self.packed_offsets + totals).view(-1))
+        self.next_bucket_table.copy_(table.view_as(self.next_bucket_table))
+        at = torch.searchsorted(self.width_values, self.next_widths.long().clamp(min=0)).clamp(
+            max=len(self.round_widths) - 1)
+        self.next_buckets.copy_(self.next_bucket_table.gather(1, at[:, None]).squeeze(1))
+
+    def _total(self, rows, width):
+        """The total of the next packed round of (rows, width) as the last round chose it, or None (rectangular)."""
+        if not self.packed or width not in self.round_widths:
+            return None
+        index = int(self.host_bucket_table[rows - 1, self.round_widths.index(width)])
+        found = self.buckets.get((rows, width), ())
+        return found[index] if 0 <= index < len(found) else None
+
+    def _round(self, rows, width, mode, logprobs, total=None):
         """One round of (rows, width, mode) in its log-probability form (logprobs True: the emitted tokens scored,
-        rows following their continuations) or its plain form (neither)."""
+        rows following their continuations) or its plain form (neither); `total`: a packed round's tokens (None: the
+        rectangular round)."""
         view = self.view(rows, width, mode, logprobs)
         fresh = dict(vars(view))
-        for name, tensor in self.start.items():
-            tensor[:rows].copy_(getattr(self, name)[:rows])
-        self.counters[:rows].zero_()
+        steps = RoundSteps.of(self)   # the bookkeeping in three kernels where they run, else in torch's steps
+        if steps is not None:
+            steps.start(rows)
+        else:
+            for name, tensor in self.start.items():
+                tensor[:rows].copy_(getattr(self, name)[:rows])
+            self.counters[:rows].zero_()
         if self.clock is not None:
             self.clock.stamp(0)
         self._start(view)
@@ -933,31 +1261,45 @@ class SpeculativeRounds:
             self._draft(view)
             if logprobs:   # forced rows: their text is the draft
                 self._follow(rows, view.drafts[:, :width], width, FOLLOW["forced"])
+        if total is not None:
+            self._allocate(view, total)
         self._verify(view)
         if mode in ("replay", "forced"):
             self._from_continuation(rows, view.predictions[:, :width + 1], width + 1)
         elif logprobs:   # rows that follow their text: it is their prediction
             self._follow(rows, view.predictions[:, :width + 1], width + 1, FOLLOW["replay"])
-        self._accept_view(view)
-        if logprobs:
-            self._scored(view)
-        self._advance(rows, width)
-        self._count(view, logprobs)
+        if steps is not None:
+            chain = self._chain_accepts()
+            if not chain:
+                self._accept_view(view)
+            judged = steps.end(view, logprobs, chain)
+            if logprobs:
+                self._scored(view)   # reads the accept's emitted tokens alone, which the advance and counts keep
+        else:
+            if total is not None:
+                self._cut(view)
+            self._accept_view(view)
+            if logprobs:
+                self._scored(view)
+            self._advance(rows, width)
+            self._count(view, logprobs)
+            judged = self._judged(view)
         if self.clock is not None:
             self.clock.stamp(1)
-        self._choose(view)
+        self._choose(view, judged)
         self._commit(view)
         self._counted(view)
-        self._pack(rows, logprobs)
+        self._pack(rows, logprobs, steps, total)
         # What the plugins set on the view (a tree verifier's tree_path, a tree drafter's parents): a truncation's
         # commit reads them again. Tensors a captured round made live in its graph's pool, rewritten by each replay.
-        self.kept[(rows, width, mode, logprobs)] = {name: value for name, value in vars(view).items()
-                                                    if name != "batch" and fresh.get(name, fresh) is not value}
+        self.kept[(rows, width, mode, logprobs, total)] = {name: value for name, value in vars(view).items()
+                                                           if name != "batch" and fresh.get(name, fresh) is not value}
 
-    def _kept_view(self, rows, width, mode, logprobs):
-        """The view of the last round of (rows, width, mode) in its form again, with what its plugins set on it."""
+    def _kept_view(self, rows, width, mode, logprobs, total=None):
+        """The view of the last round of (rows, width, mode) in its form (and packed total) again, with what its
+        plugins set on it."""
         view = self.view(rows, width, mode, logprobs)
-        view.__dict__.update(self.kept.get((rows, width, mode, logprobs), {}))
+        view.__dict__.update(self.kept.get((rows, width, mode, logprobs, total), {}))
         return view
 
     # The parts of a round a subclass composes otherwise: SpeculativeRounds calls its hooks.
@@ -977,7 +1319,11 @@ class SpeculativeRounds:
         for its chain's columns, which are in emitted order)."""
 
     def _accept_view(self, view):
-        self._accept(view.rows, view.width)
+        self._accept(view.rows, view.width, view.limit)
+
+    def _chain_accepts(self):
+        """Whether the round's accept is the driver's chain accept (_accept), which RoundSteps' end computes too."""
+        return True
 
     def _commit(self, view):
         self.hooks.commit(view)
@@ -1001,22 +1347,30 @@ class SpeculativeRounds:
         decoded = (active.sum() > 0).long()
         self.rounds_by_width[width] += decoded
         self.rounds_by_form[int(bool(logprobs))] += decoded
+        if view.total is not None:   # a packed round: the columns it verified, and its rectangular round's
+            self.packed_counts[0:1] += decoded
+            self.packed_counts[1:2] += decoded * view.total
+            self.packed_counts[2:3] += decoded * (rows * (width + 1))
         if width:
             drafted = active * (self.follow[:rows] < FOLLOW["forced"]).long()   # a forced row's drafts are its text
-            # A row offers the drafts its own width keeps (start_row's width).
-            offered = (self.row_width[:rows, None] > self.columns[None, :width]).long() * drafted[:, None]
+            # A row offers the drafts its own width keeps (start_row's width; a packed round's limit).
+            offered = (view.limit[:, None] > self.columns[None, :width]).long() * drafted[:, None]
             kept = (self.n_matched[:rows, None] > self.columns[None, :width]).long() * offered
             self.accepted_by_depth[:width] += kept.sum(0)
             self.offered_by_depth[:width] += offered.sum(0)
 
-    def _choose(self, view):
-        """The width policy's choice of the next round's widths (capture-safe), from this round's judged rows: those
-        that decoded (not held, not finished) with allowance for every column, so a row's last tokens do not count as
+    def _judged(self, view):
+        """The round's judged rows ([rows] int64, capture-safe): those that decoded (not held, not finished) with
+        allowance for every column, not forced, at the round's width or wider, so a row's last tokens do not count as
         rejected drafts."""
         rows, width = view.rows, view.width
-        judged = ((self.hold[:rows] == 0) & (self.start["allowance"][:rows] > width)
-                  & (self.follow[:rows] < FOLLOW["forced"]) & (self.row_width[:rows] >= width)).long()
-        self.width_policy.observe(self, view, judged)
+        return ((self.hold[:rows] == 0) & (self.start["allowance"][:rows] > width)
+                & (self.follow[:rows] < FOLLOW["forced"]) & (view.limit >= width)).long()
+
+    def _choose(self, view, judged=None):
+        """The width policy's choice of the next round's widths (capture-safe), from this round's judged rows (None:
+        _judged's)."""
+        self.width_policy.observe(self, view, self._judged(view) if judged is None else judged)
 
     def telemetry(self):
         """The rounds so far, for the engine's telemetry ({"drafts": ..., "rounds": ...}, docs/PLUGINS.md, Facts and
@@ -1029,13 +1383,17 @@ class SpeculativeRounds:
         offered = counts[1:1 + self.widest]
         accepted = counts[1 + depths:1 + depths + self.widest]
         by_width = counts[1 + 2 * depths:1 + 2 * depths + self.widest + 1]
-        by_form = counts[1 + 2 * depths + self.widest + 1:]
-        return {"drafts": {"rounds": counts[0], "drafted": sum(offered), "offered_by_depth": offered,
-                           "accepted_by_depth": accepted, "width_policy": self.width_policy.name,
-                           "widths": list(self.round_widths),
-                           "rounds_by_width": {str(w): by_width[w] for w in range(len(by_width)) if by_width[w]}},
-                "rounds": {"by_form": dict(zip(FORMS, by_form)), "forms": [FORMS[f] for f in self.forms],
-                           "captured_bytes": dict(self.captured_bytes_by_form)}}
+        by_form = counts[1 + 2 * depths + self.widest + 1:1 + 2 * depths + self.widest + 1 + len(FORMS)]
+        found = {"drafts": {"rounds": counts[0], "drafted": sum(offered), "offered_by_depth": offered,
+                            "accepted_by_depth": accepted, "width_policy": self.width_policy.name,
+                            "widths": list(self.round_widths),
+                            "rounds_by_width": {str(w): by_width[w] for w in range(len(by_width)) if by_width[w]}},
+                 "rounds": {"by_form": dict(zip(FORMS, by_form)), "forms": [FORMS[f] for f in self.forms],
+                            "captured_bytes": dict(self.captured_bytes_by_form)}}
+        if self.packed or self.packed_refused:
+            found["rounds"]["packed"] = {**dict(zip(PACKED, counts[len(counts) - len(PACKED):])),
+                                         **self.packed_facts()}
+        return found
 
     def width(self, rows):
         """The width the policy chose for the next round of `rows` rows (as of the last round read; before any round
@@ -1045,18 +1403,31 @@ class SpeculativeRounds:
         return int(self.host_widths[rows - 1])
 
     def width_facts(self):
-        """The widths and policy for the engine's info (draft_widths, width_policy)."""
-        return {"draft_widths": list(self.round_widths), "width_policy": self.width_policy.name}
+        """The widths and policy for the engine's info (draft_widths, width_policy), and a driver asked for packed
+        rounds its packing (ragged_verify: packed_facts())."""
+        found = {"draft_widths": list(self.round_widths), "width_policy": self.width_policy.name}
+        if self.packed or self.packed_refused:
+            found["ragged_verify"] = self.packed_facts()
+        return found
 
-    def _accept(self, rows, width):
+    def packed_facts(self):
+        """Whether rounds run packed, why not (the parts that cannot, packed_refused), the packed totals captured per
+        rows x width, and the device memory their captures took."""
+        return {"on": self.packed, "refused": list(self.packed_refused),
+                "buckets": {f"{rows}x{width}": list(totals) for (rows, width), totals in sorted(self.buckets.items())},
+                "captured_bytes": int(getattr(self, "packed_bytes", 0))}
+
+    def _accept(self, rows, width, limit=None):
         """Chain acceptance for every row on the device: the drafts that match the predictions, then the correction
         or bonus token, ending after the first predicted stop token and bounded by the allowance; a held row emits
-        nothing. Writes n_emitted, n_matched and emitted, as a verifier's accept_device does."""
+        nothing. Writes n_emitted, n_matched and emitted, as a verifier's accept_device does. limit: the most drafts
+        each row keeps (its own width: start_row's, by default; a packed round's view.limit)."""
         torch = self.torch
         predictions = self.predictions[:rows, :width + 1]
         if width:
             matched = (self.drafts[:rows, :width] == predictions[:, :width]).long().cumprod(1).sum(1)
-            matched = torch.minimum(matched, self.row_width[:rows])   # each row keeps at most its own width's drafts
+            # each row keeps at most its own width's drafts
+            matched = torch.minimum(matched, self.row_width[:rows] if limit is None else limit)
         else:
             matched = torch.zeros_like(self.n_emitted[:rows])
         stop = (predictions[:, :, None] == self.stops[:rows, None, :]).any(2)
@@ -1087,14 +1458,27 @@ class SpeculativeRounds:
     def _narrow(self):
         """The next round's width per row count (capture-safe): the policy's (width_table), narrowed to the narrowest
         captured width that holds the widest own width of the decoding rows among that many slots, so a round whose
-        rows keep fewer drafts (requests that do not draft) runs a narrower capture; no decoding row: the policy's."""
+        rows keep fewer drafts (requests that do not draft) runs a narrower capture; no decoding row: the policy's.
+        A packed driver first takes each row's draft width (the policy's own width for it where the policy gives one,
+        row_limits(), within the row's own; a forced row its own) and narrows by those, then chooses each row count's
+        next packed bucket (_next_buckets)."""
         torch = self.torch
-        own = torch.where(self.allowance > 0, self.row_width, -1).cummax(0).values
+        widths = self.row_width
+        if self.packed:
+            limits = _method(self.width_policy, "row_limits")
+            if limits is not None:
+                widths = torch.where(self.follow >= FOLLOW["forced"], self.row_width,
+                                     torch.minimum(self.row_width, limits()))
+            self.draft_width.copy_(widths)
+        own = torch.where(self.allowance > 0, widths, -1).cummax(0).values
         at = torch.searchsorted(self.width_values, own.clamp(min=0)).clamp(max=len(self.round_widths) - 1)
         need = torch.where(own >= 0, self.width_values[at], self.width_values[-1])
         self.next_widths.copy_(torch.minimum(self.width_table.long(), need).int())
+        if self.packed:
+            self._next_buckets()
 
-    def _pack(self, rows, logprobs):
+    def _block(self, rows):
+        """The readback block of the round's rows (capture-safe)."""
         block = self.block[:rows]
         block[:, 0] = self.n_emitted[:rows]
         block[:, 1] = self.n_matched[:rows]
@@ -1103,12 +1487,24 @@ class SpeculativeRounds:
         block[:, self.words_at] = self.n_matched[:rows]
         if self.counter_names:
             block[:, self.words_at + 1:] = self.counters[:rows, :len(self.counter_names)]
+
+    def _pack(self, rows, logprobs, steps=None, total=None):
+        if steps is not None:
+            steps.pack(rows)
+        else:
+            self._block(rows)
+            self._narrow()
         # The copies to host memory last and together, after everything the round computes: in a captured round a
         # copy to host memory stops the device until the host has served it (about 45 us on an RTX 5090 under WSL,
         # and again before the next kernel), so one between the block and the next widths cost a second stop.
-        self._narrow()
+        block = self.block[:rows]
         self.host[:rows].copy_(block, non_blocking=True)
         self.host_widths.copy_(self.next_widths, non_blocking=True)
+        if self.packed:   # the next rounds' buckets, and this round's total (adopt: the round Core launched)
+            self.host_buckets.copy_(self.next_buckets, non_blocking=True)
+            self.host_bucket_table.copy_(self.next_bucket_table, non_blocking=True)
+            self.round_total.fill_(-1 if total is None else int(total))
+            self.host_total.copy_(self.round_total, non_blocking=True)
         if self.host_counts is not None:
             self.host_counts.copy_(self.draft_counts, non_blocking=True)
         self.host_form.copy_(self.form_values[int(bool(logprobs)):int(bool(logprobs)) + 1], non_blocking=True)
@@ -1118,20 +1514,28 @@ class SpeculativeRounds:
                 self.host_top_ids[:rows].copy_(self.top_ids[:rows], non_blocking=True)
                 self.host_top_logprobs[:rows].copy_(self.top_logprobs[:rows], non_blocking=True)
 
-    def capture(self, rows, width, mode):
+    def capture(self, rows, width, mode, total=None):
         """Capture the round of (rows, width, mode) as a CUDA graph in each of the driver's forms (the module's
         docstring, Forms; two warm-ups first, every row held, so a bound sequence's state stays as it was), the
         driver's buffers put back around each and the hooks' own by their reset_capture(). Each captured round gets
         its own memory pool, which its forms share, unless share_pool. The device memory the captures took (their
         warm-ups' lasting allocations, the pool, the capture stream's workspaces) is in self.captured_bytes, by form in
-        self.captured_bytes_by_form. Returns the graphs, {logprobs: graph} by form."""
+        self.captured_bytes_by_form (a packed driver's packed rounds' also in self.packed_bytes). `total`: a packed
+        round of that many tokens (one of use_buckets' totals for (rows, width)). Returns the graphs, {logprobs: graph}
+        by form."""
         if self.device.type != "cuda":
             raise ValueError("CUDA graphs need a CUDA device")
         self._check(rows, width, mode)
+        self._check_total(rows, width, total)
         self._refuse()
-        return {logprobs: self._capture(rows, width, mode, logprobs) for logprobs in self.forms}
+        return {logprobs: self._capture(rows, width, mode, logprobs, total) for logprobs in self.forms}
 
-    def _capture(self, rows, width, mode, logprobs):
+    def _check_total(self, rows, width, total):
+        if total is not None and (not self.packed or int(total) not in self.buckets.get((rows, width), ())):
+            raise ValueError(f"no packed round of {rows} rows at width {width} holds {total} tokens: a packed driver's "
+                             f"totals for it are {list(self.buckets.get((rows, width), ()))} (use_buckets)")
+
+    def _capture(self, rows, width, mode, logprobs, total=None):
         torch = self.torch
         saved = {name: tensor.clone() for name, tensor in self._state().items()}
 
@@ -1147,7 +1551,7 @@ class SpeculativeRounds:
             for _ in range(2):
                 restore()
                 self.hold.fill_(1)
-                self._round(rows, width, mode, logprobs)
+                self._round(rows, width, mode, logprobs, total)
             stream.synchronize()
             restore()
             graph = torch.cuda.CUDAGraph()
@@ -1174,11 +1578,11 @@ class SpeculativeRounds:
             try:
                 capture_workspaces(stream)
                 with memory.capturing(pool, graph), torch.cuda.graph(graph, pool=pool, stream=stream):
-                    self._round(rows, width, mode, logprobs)
+                    self._round(rows, width, mode, logprobs, total)
             finally:
                 if collecting:
                     gc.enable()
-            key = (rows, width, mode, logprobs)
+            key = (rows, width, mode, logprobs) if total is None else (rows, width, mode, logprobs, int(total))
             self.graph_calls[key] = self._observer.called_since(observed) if observed is not None else []
         torch.cuda.current_stream(self.device).wait_stream(stream)
         torch.cuda.synchronize(self.device)
@@ -1187,7 +1591,11 @@ class SpeculativeRounds:
                     torch.cuda.memory_reserved(self.device) - reserved, 0)
         self.captured_bytes += grown
         self.captured_bytes_by_form[FORMS[logprobs]] += grown
-        self.graphs[key] = graph
+        if total is None:
+            self.graphs[key] = graph
+        else:
+            self.packed_bytes = getattr(self, "packed_bytes", 0) + grown
+            self.packed_graphs[key] = graph
         return graph
 
     def warm(self, mode, widths=None):
@@ -1220,7 +1628,7 @@ class SpeculativeRounds:
         # Nothing of theirs stays: the views their plugins set (a truncation reads only a real round's) and the last
         # round's logits, then their intermediates back to the device, as the loader measures what the engine holds.
         for rows, width, logprobs in todo:
-            self.kept.pop((rows, width, mode, logprobs), None)
+            self.kept.pop((rows, width, mode, logprobs, None), None)
         if getattr(self, "_logits", None) is not None:
             self._logits = None
         torch.cuda.empty_cache()
@@ -1231,7 +1639,8 @@ class SpeculativeRounds:
 
     def _state(self):
         names = ("pending", "frontier", "allowance", "out_count", "n_emitted", "n_matched", "catch_up_count", "catch_up",
-                 "emitted", "drafts", "predictions", "hold", "counters", "width_table", "draft_counts")
+                 "emitted", "drafts", "predictions", "hold", "counters", "width_table", "draft_counts") + (
+                     ("draft_width", "counts", "limit") if self.packed else ())
         return {**{name: getattr(self, name) for name in names}, **{"start_" + k: v for k, v in self.start.items()},
                 **{"width_policy_" + k: v for k, v in self.width_policy.state().items()}}
 
@@ -1254,16 +1663,22 @@ class SpeculativeRounds:
             self.hold[:rows].copy_(self.torch.tensor(mask, dtype=self.torch.long))
             self._held = True
         key = (rows, width, mode, self.logprob_form(rows, hold))
-        graph = self.graphs.get(key)
+        # A packed driver's round runs packed at the total the last round chose for it (_total): its graph where
+        # captured; else the rectangular graph where that one is; else eagerly, packed.
+        total = self._total(rows, width)
+        if total is not None and key + (total,) not in self.packed_graphs and (
+                key in self.graphs or self.device.type == "cuda"):
+            total = None   # a GPU runs a packed round from its graph only (warm() compiles the rectangular ones)
+        graph = self.graphs.get(key) if total is None else self.packed_graphs.get(key + (total,))
         if graph is not None:
             graph.replay()
             if self._observer is not None:
-                self._observer.replayed(self.graph_calls[key])
+                self._observer.replayed(self.graph_calls[key if total is None else key + (total,)])
         else:
-            self._round(*key)
+            self._round(*key, total)
         if self.event is not None:
             self.event.record()
-        self.launched = key
+        self.launched = key + (total,)
 
     def read(self):
         """The round in flight's results, after one wait: per row {"tokens", "matched", "frontier", "accepted"}, its
@@ -1331,11 +1746,24 @@ class SpeculativeRounds:
                       top_ids=self.host_top_ids.data_ptr() if self.top else 0,
                       top_logprobs=self.host_top_logprobs.data_ptr() if self.top else 0) \
             if self.logprobs is not None else {}
+        # A packed driver's packed rounds (pack_rounds): Core launches the bucket each round's pack chose for its row
+        # count (host_buckets: an index into the totals of (rows, width), -1 the rectangular round).
+        packed = {}
+        if self.packed and self.packed_graphs:
+            self.host_buckets.fill_(-1)
+            packed = dict(buckets=self.host_buckets.data_ptr(),
+                          max_buckets=max(len(totals) for totals in self.buckets.values()),
+                          packed_graphs={logprobs: {(rows, width, self.buckets[(rows, width)].index(total)):
+                                                    graph.raw_cuda_graph_exec()
+                                                    for (rows, width, graph_mode, form, total), graph
+                                                    in self.packed_graphs.items()
+                                                    if graph_mode == mode and form == logprobs}
+                                         for logprobs in self.forms})
         return NativeRounds.cuda(library, stream, graphs[False], self.host.data_ptr(), self.host.shape[1],
                                  self.host.element_size(), self.rows, self.widest, self.host_widths.data_ptr(),
                                  max([w for _, w in needed] or [0]), telemetry=self.words_at,
                                  counters=len(self.counter_names), logprob_graphs=graphs.get(True),
-                                 stage=self.stage_allowed if self.masks else None, **ranked)
+                                 stage=self.stage_allowed if self.masks else None, **ranked, **packed)
 
     # Whether the rounds mask a constrained request's slot (Rounds.masks); an engine's own hooks do not.
     masks = False
@@ -1410,12 +1838,91 @@ class SpeculativeRounds:
         torch.cuda.synchronize(self.device)
         return table
 
+    def pack_rounds(self, mode, widths):
+        """A packed driver's packed rounds for Core's native rounds over `widths` (native_rounds'), chosen from the
+        driver's measured round times and the device memory their captures take, no constant of the code's: the
+        rectangular rounds' measured times (calibrate's) name the candidates, each packed total r x (w' + 1) of a narrower
+        captured width w' of the same row count whose rectangular round measured cheaper than the round's own,
+        best saving first; they are captured while the packed captures have taken less device memory than the
+        rectangular ones took (the memory the engine already gave its rounds), then timed (a measured decision, as
+        calibrate's), and the tables the next round's total is chosen from use those times (use_buckets). Returns the
+        buckets {(rows, width): totals}."""
+        from crit_plugins import decisions
+        table = self.calibrate(mode)
+        # The rounds' measured times, not the fit the width policy weighs: the packed rounds' times sit beside them.
+        found = decisions.settled("rounds", f"width-costs:{mode}") or {}
+        measured = (found.get("measurement") or {}).get("table")
+        table = self.rect_times = _timed(measured) if measured else table
+        budget, spent = self.captured_bytes, 0
+        candidates = []
+        for rows, width in self._native_graphs(widths):
+            if not width:
+                continue
+            full = table[rows - 1][self.round_widths.index(width)]
+            for narrower in (w for w in self.round_widths if w < width):
+                cost = table[rows - 1][self.round_widths.index(narrower)]
+                if cost < full:
+                    candidates.append((full - cost, rows, width, rows * (narrower + 1)))
+        chosen = {}
+        for _, rows, width, total in sorted(candidates, key=lambda c: (-c[0], c[1], c[2], c[3])):
+            if budget and spent >= budget:
+                break
+            if total in chosen.get((rows, width), ()):
+                continue
+            chosen.setdefault((rows, width), []).append(total)
+            self.use_buckets(chosen, tables=False)
+            before = self.captured_bytes
+            self.capture(rows, width, mode, total)
+            spent += self.captured_bytes - before
+        self.use_buckets(chosen, tables=False)
+        self.packed_times = self._calibrate_packed(mode)
+        self.use_buckets(chosen)
+        return dict(self.buckets)
+
+    def _calibrate_packed(self, mode, repeats=3, trials=5):
+        """The packed rounds' times {(rows, width, total): ms}, a measured decision as calibrate()'s (the same
+        spans, every row held, the state put back), so a reopen chooses its packed totals by the recorded times."""
+        torch = self.torch
+        from crit_plugins import decisions
+        graphs = sorted((r, w, t) for (r, w, m, lp, t) in self.packed_graphs if m == mode and not lp)
+        if not graphs:
+            return {}
+        key = {"device": torch.cuda.get_device_name(self.device), "rows": self.rows, "widths": list(self.round_widths),
+               "mode": mode, "packed": [list(g) for g in graphs]}
+
+        def measure():
+            saved = {name: tensor.clone() for name, tensor in self._state().items()}
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            found = []
+            for rows, width, total in graphs:
+                graph = self.packed_graphs[(rows, width, mode, False, total)]
+                self.hold.fill_(1)
+                graph.replay()
+                spans = []
+                for _ in range(max(1, trials)):
+                    start.record()
+                    for _ in range(repeats):
+                        graph.replay()
+                    end.record()
+                    end.synchronize()
+                    spans.append(start.elapsed_time(end) / repeats)
+                found.append([rows, width, total, sorted(spans)[len(spans) // 2]])
+            for name, tensor in self._state().items():
+                tensor.copy_(saved[name])
+            self._reset()
+            torch.cuda.synchronize(self.device)
+            return {"table": found}
+        found = decisions.settle("rounds", f"packed-costs:{mode}", key=key, measure=measure,
+                                 decide=lambda found: found["table"])
+        return {(int(r), int(w), int(t)): float(ms) for r, w, t, ms in found}
+
     def adopt(self, rows, width):
         """A native round of (rows, width) ran (NativeRounds.last): it is the round a truncate() applies to, in the
         form Core launched it in (the round's pack left its form in host memory). Native rounds hold no row."""
         mode = getattr(self, "_native_mode", "greedy")
         self._check(rows, width, mode)
-        self.last, self._last_held = (rows, width, mode, bool(self.host_form[0])), None
+        total = int(self.host_total[0]) if self.packed else -1
+        self.last, self._last_held = (rows, width, mode, bool(self.host_form[0]), total if total >= 0 else None), None
 
     def truncate(self, keep):
         """Core kept fewer tokens of the last round than it emitted (a stop it did not know, an output limit): each
@@ -1423,7 +1930,7 @@ class SpeculativeRounds:
         is selected again from the round's start."""
         if self.last is None:
             raise ValueError("no round read to truncate")
-        rows, width, mode, logprobs = self.last
+        rows, width, mode, logprobs, total = self.last
         torch = self.torch
         keep = torch.as_tensor(list(keep), dtype=torch.long, device=self.device)
         count = torch.minimum(self.n_emitted[:rows], keep.clamp(min=0))
@@ -1434,12 +1941,12 @@ class SpeculativeRounds:
         if held is not None:
             self.hold.copy_(held)
         self._advance(rows, width)
-        self._recommit(rows, width, mode, logprobs)
+        self._recommit(rows, width, mode, logprobs, total)
         if held is not None:
             self.hold.zero_()
 
-    def _recommit(self, rows, width, mode, logprobs):
-        self._commit(self._kept_view(rows, width, mode, logprobs))
+    def _recommit(self, rows, width, mode, logprobs, total=None):
+        self._commit(self._kept_view(rows, width, mode, logprobs, total))
 
 
 class Rounds(SpeculativeRounds):
@@ -1470,13 +1977,14 @@ class Rounds(SpeculativeRounds):
 
     def __init__(self, model, sampler, *, rows, widest, device, drafter=None, verifier=None, head=None, pools=(),
                  extra_parts=(), parts=None, uses=None, logprobs=0, stops=4, continuation=0, vocabulary=None,
-                 sampled=False, share_pool=None, counters=(), widths=None, width_policy=None):
+                 sampled=False, share_pool=None, counters=(), widths=None, width_policy=None, packed=False):
         if isinstance(pools, dict):
             raise ValueError("pools is a list of the round's pools")
         counters = self._counters(counters, (model, sampler, drafter, head, verifier, *pools, *extra_parts,
                                              *self._used(parts, uses)))
         super().__init__(None, rows, widest, device, stops=stops, continuation=continuation, logprobs=logprobs,
-                         share_pool=share_pool, counters=counters, widths=widths, width_policy=width_policy)
+                         share_pool=share_pool, counters=counters, widths=widths, width_policy=width_policy,
+                         packed=packed)
         self._engine_pool = getattr(getattr(parts, "context", None), "graphs", None)
         if drafter is not None and head is None:
             raise ValueError("a drafter drafts from the model's draft head (draft:head-device): give the head")
@@ -1495,12 +2003,15 @@ class Rounds(SpeculativeRounds):
                                      f"({type(pool).__name__}) has {slots} round rows: give it {rows} or more")
         self.extra_parts = list(extra_parts)
         self.batch = RoundBatch(rows, widest, device)
-        self.inputs = self.torch.zeros(rows, self.cols, dtype=self.torch.long, device=self.device)
         self._checked = (parts, uses, drafter is not None)
         self.problems = self._problems()
         self._placement = parts.get("placement") if parts is not None and callable(getattr(parts, "get", None)) else None
         self._observer = getattr(parts, "observer", None) if parts is not None else None
         self._accepts = _method(verifier, "accept_device") is not None
+        if self.packed:   # a part that cannot verify packed rows keeps the rounds rectangular, named in the facts
+            self.packed_refused = self._packed_problems()
+            self.packed = not self.packed_refused
+            self.use_buckets({})
         self._logits = None
         self.vocabulary = vocabulary
         self.bound = {}         # slot -> (sequence, capacity, session, params)
@@ -1663,20 +2174,28 @@ class Rounds(SpeculativeRounds):
 
     def _verify(self, view):
         rows, width = view.rows, view.width
-        self.inputs[:rows, 0] = view.pending
+        inputs = self.batch.columns(rows, width)   # written in place: fill copies nothing
+        inputs[:, 0] = view.pending
         if width:
             # A cut draft (-1: no prediction matches it, so nothing past it is kept) is token 0 in the batch: the
             # model looks every column up, and a lookup inside a capture cannot check its ids.
-            self.torch.clamp(view.drafts[:, :width], min=0, out=self.inputs[:rows, 1:width + 1])
-        view.batch = self.batch.fill(rows, width, view.frontier, self.inputs)
+            self.torch.clamp(view.drafts[:, :width], min=0, out=inputs[:, 1:])
+        if view.total is None:
+            view.batch = self.batch.fill(rows, width, view.frontier, inputs)
+        else:   # a packed round: each row's first view.counts columns, view.total tokens (RoundBatch.fill_packed)
+            view.batch = self.batch.fill_packed(rows, width, view.frontier, inputs, view.counts, view.total)
         logits = self._logits = self.model.verify(view, view.batch)
         if tuple(logits.shape[:2]) != (rows, width + 1) or logits.dim() != 3:
-            raise ValueError(f"verify returns the logits of every column, [{rows}][{width + 1}][vocabulary], "
-                             f"not {list(logits.shape)}")
+            raise ValueError(f"verify returns the logits of every column, [{rows}][{width + 1}][vocabulary] (a packed "
+                             f"round's through RoundBatch.unpack), not {list(logits.shape)}")
         if NONFINITE in view.counter_names:
             # The engine counts the columns whose logits hold a NaN or +inf (a row's largest value is then not
-            # finite): Core fails a request that saw one, since its tokens are not the model's.
-            view.counter(NONFINITE).add_((~self.torch.isfinite(logits.float().amax(-1))).sum(1))
+            # finite): Core fails a request that saw one, since its tokens are not the model's. A packed round counts
+            # the columns it verified.
+            bad = ~self.torch.isfinite(logits.float().amax(-1))
+            if view.total is not None:
+                bad = bad & (self.columns[None, :width + 1] < view.counts[:, None])
+            view.counter(NONFINITE).add_(bad.sum(1))
         if view.mode in ("greedy", "sampled"):
             laws = view.draft_laws if view.mode == "sampled" else None
             found = self.sampler.predictions_device(view, logits, laws)
@@ -1716,7 +2235,10 @@ class Rounds(SpeculativeRounds):
         if self._accepts:
             self.verifier.accept_device(view)   # writes n_emitted, n_matched and emitted; the driver advances
         else:
-            self._accept(view.rows, view.width)
+            self._accept(view.rows, view.width, view.limit)
+
+    def _chain_accepts(self):
+        return not self._accepts
 
     def _start(self, view):
         for part in self._parts():
@@ -1741,11 +2263,13 @@ class Rounds(SpeculativeRounds):
             if count is not None:
                 count(view)
 
-    def _recommit(self, rows, width, mode, logprobs):
+    def _recommit(self, rows, width, mode, logprobs, total=None):
         # A replayed graph's round left the batch's host attributes at the last eager fill: refill it as the round
-        # had it (its inputs and frontier are the round's start) before the pools read it again.
-        view = self._kept_view(rows, width, mode, logprobs)
-        view.batch = self.batch.fill(rows, width, self.start["frontier"], self.inputs)
+        # had it (its tokens, which the round wrote in the batch's own buffer, and its start's frontier) before the
+        # pools read it again. A commit reads the round's inputs as [rows][width + 1] (columns_t), the same in a packed
+        # round (whose packed tokens live apart from that buffer).
+        view = self._kept_view(rows, width, mode, logprobs, total)
+        view.batch = self.batch.fill(rows, width, self.start["frontier"], self.batch.columns(rows, width))
         self._commit(view)
 
     def _reset(self):
@@ -1760,13 +2284,33 @@ class Rounds(SpeculativeRounds):
         parts, uses, drafts = self._checked
         return [] if parts is None else round_problems(parts, uses, drafts=drafts)
 
+    def _packed_problems(self):
+        """Why the round's verify cannot run packed rows (the module's docstring, Packed rounds), each naming its
+        part: a verifier that accepts on the device (a tree keeps its own packing), a slot the model's verify calls
+        whose plugin provides no packed:<slot> or says why through round_problems(packed=True), and the model's own
+        round_problems(packed=True)."""
+        from .observe import unwrap
+        found = []
+        if self._accepts:
+            found.append(f"{type(unwrap(self.verifier)).__name__} accepts on the device (a draft tree), and trees keep "
+                         "their own packing")
+        parts, uses, _ = self._checked
+        if parts is not None:
+            found += packed_problems(parts, uses)
+        ask = _method(unwrap(self.model), "round_problems")
+        if ask is not None and _takes(ask, "packed"):
+            name = parts.plugin("model") if parts is not None and callable(getattr(parts, "plugin", None)) else None
+            found += [f"{name or type(unwrap(self.model)).__name__} (the model) cannot verify packed rows: {reason}"
+                      for reason in _reasons(ask(packed=True), name or "the model")]
+        return found
+
     def _refuse(self):
         self.problems = self._problems()
         if self.problems:
             raise RoundsRefused("the round cannot be captured: " + "; ".join(self.problems))
 
-    def capture(self, rows, width, mode):
-        graphs = super().capture(rows, width, mode)
+    def capture(self, rows, width, mode, total=None):
+        graphs = super().capture(rows, width, mode, total)
         self._plan()
         return graphs
 
@@ -1802,7 +2346,9 @@ class Rounds(SpeculativeRounds):
         for rows, width in self._native_graphs(widths):
             if any((rows, width, mode, logprobs) not in self.graphs for logprobs in self.forms):
                 self.capture(rows, width, mode)
-        if _method(self.width_policy, "set_costs") is not None:
+        if self.packed:
+            self.pack_rounds(mode, widths)   # calibrates the rectangular rounds too
+        elif _method(self.width_policy, "set_costs") is not None:
             self.calibrate(mode)   # a policy weighing the rounds' times gets them before the first round
         self.warmed = self.warm(mode)   # the rounds a model's step() may launch without a graph, compiled now
         self.native = super().native_rounds(library, widths, mode)
@@ -1852,15 +2398,16 @@ class TokenRing:
         self.start[:view.rows] = self.ring[:view.rows]
 
     def commit_round(self, view):
-        rows, cols = view.rows, view.width + 1
-        inputs = view.batch.tokens_t.view(rows, cols)
+        rows = view.rows
+        inputs = view.batch.columns_t   # the round's [rows][width + 1] inputs, a packed round's too
         joined = self.torch.cat([self.start[:rows], inputs], dim=1)
-        self.ring[:rows] = joined.gather(1, self.offsets[None, :] + view.n_emitted[:, None])
+        self.torch.gather(joined, 1, self.offsets[None, :] + view.n_emitted[:, None], out=self.ring[:rows])
 
     def windows(self, tokens, count):
         """[rows, k, count]: for each of `tokens` ([rows, k], the inputs that follow each row's ring: a round's columns,
         a draft step's token), the `count` tokens ending at it (count - 1 of history, `fill` before the sequence's
-        start); count at most size + 1."""
+        start); count at most size + 1. A packed round's tokens' windows are its columns' (batch.columns_t), packed
+        (batch.pack)."""
         if not 1 <= count <= self.size + 1:
             raise ValueError(f"windows of 1 to {self.size + 1} tokens")
         rows = tokens.shape[0]
@@ -1871,4 +2418,4 @@ class TokenRing:
 __all__ = ["CONTEXT_BUCKETS", "FORMS", "HEAD", "MODES", "WIDTH_POLICIES", "FixedWidth", "LoadWidth", "RateWidth",
            "RoundClock", "context_bucket", "RoundView", "Rounds", "RoundsRefused",
            "SpeculativeRounds", "StepWidth", "TokenRing", "capture_stream", "capture_workspaces", "round_fact",
-           "round_problems", "width_policy"]
+           "packed_fact", "packed_problems", "round_problems", "width_policy"]

@@ -382,3 +382,8 @@ OPERATIONS = ("rms_norm", "rms_norm_heads", "rms_norm_rope", "gated_rms_norm", "
               "rope_pair", "stream_add_norm")
 # Fused forms a kernel may lack (one built before them): the plugin then composes them from its separate calls
 COMPOSED = ("silu_gates", "gated_add")
+# The level these operations' rows keep (crit_plugins.exactness): each row's bits are its own at every row count and
+# layout (elementwise steps, torch's rms_norm one row at a time, the CPU's sigmoid and softplus from exp: the
+# conformance's rows_alone and odd_layouts hold them to it on the CPU and on CUDA), and a decode row and a prompt row
+# run the same calls, so a prompt row has the bits of the same row decoded: exact, beside row-exact decode rows.
+EXACTNESS = {"decode": "row-exact", "prompt": "exact"}

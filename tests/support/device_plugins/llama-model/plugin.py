@@ -149,6 +149,11 @@ class LlamaModel:
                 **({"draft_bytes_per_step": 2 * self.vocabulary * max(1, int(getattr(self, "hidden", 1)))} if drafts else {}),
                 **({"prompt_cache": True} if self.cache is not None else {})}
 
+    def exactness(self):
+        """None in both phases (crit_plugins.exactness): every product, norm, attention and recurrence of the rows is a
+        slot's, which states its own level; the model's own arithmetic is element-wise glue, each value its own."""
+        return {"decode": None, "prompt": None}
+
     def telemetry(self):
         """The round driver's counters (rounds, drafts by depth) when the model decodes in rounds."""
         return {**(self.rounds.telemetry() if self.rounds is not None else {}),

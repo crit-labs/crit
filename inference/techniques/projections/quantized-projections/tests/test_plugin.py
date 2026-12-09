@@ -52,7 +52,8 @@ class QuantizedProjectionsTests(PluginTestCase):
             kernels.use_exactness(asked and {"decode": "row-exact", "prompt": asked})
             p = self.assemble()["projections"]
             self.assertEqual((p.gemm, p.gemv), (gemm, gemv), asked)
-            self.assertEqual(p.exactness(), {})   # no matrix loaded: it states no level yet
+            # no matrix loaded: it computes no rows yet (None)
+            self.assertEqual(p.exactness(), {"decode": None, "prompt": None})
         kernels.use_exactness("exact")
         # An option set to one way is that way (the loader then compares what it keeps with what is asked); a decode
         # kernel named with it is kept where the prompt tile takes it and refused, naming the level, where it cannot.
@@ -128,6 +129,50 @@ class QuantizedProjectionsTests(PluginTestCase):
         self.assertEqual(found["stored_matrix_bytes"], 2 * 32 * 96)
         self.assertEqual(found["held_matrix_bytes"], pricer.held_bytes("bf16", 32, 96, 32 * 96 * 2)
                          + pricer.held_bytes("bf16", 40, 96, 40 * 96 * 2, "head"))
+
+    def test_head_auto_is_4_bit_and_trunk_auto_fp8_in_speed_with_exactness_relaxed(self):
+        # speed with exactness relaxed is built for the most tokens a second: auto starts from an NVFP4 head and FP8
+        # trunk matrices (weight-only NVFP4 trunks measured slower, asked_trunk); speed in strict keeps both FP8,
+        # preserve and no mode keep them as stored; an option set is that way
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        cases = (("speed", "relaxed", "nvfp4", "fp8"), ("speed", "strict", "fp8", "fp8"),
+                 ("speed", None, "fp8", "fp8"), ("preserve", "relaxed", "stored", "stored"),
+                 (None, "relaxed", "stored", "stored"))
+        for mode, setting, head, trunk in cases:
+            with self.subTest(mode=mode, setting=setting):
+                kernels.use_quality_mode(mode)
+                kernels.use_exactness(setting)
+                p = self.assemble()["projections"]
+                self.assertEqual((p.head, p.trunk), (head, trunk))
+                if head == "nvfp4":
+                    self.assertEqual(p.head_by, "speed with exactness relaxed")
+        kernels.use_quality_mode("speed")
+        kernels.use_exactness("relaxed")
+        p = self.assemble(options={"head": "fp8", "trunk": "stored"})["projections"]
+        self.assertEqual((p.head, p.trunk, p.head_by), ("fp8", "stored", None))
+        kernels.use_quality_mode("preserve")
+        p = self.assemble(options={"head": "nvfp4", "trunk": "nvfp4"})["projections"]
+        self.assertEqual((p.head, p.trunk), ("nvfp4", "nvfp4"))
+
+    def test_a_plan_prices_a_4_bit_matrix_at_the_bytes_its_encoding_takes(self):
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        torch = __import__("torch")
+        kernels.use_quality_mode("speed")
+        kernels.use_exactness("relaxed")
+        p = self.assemble(options={"trunk": "nvfp4"})["projections"]   # head auto: nvfp4
+        codec = p.held_bytes.__globals__["device_matrices"]
+        w = torch.randn(40, 96, generator=torch.Generator().manual_seed(3), dtype=torch.float32).to(torch.bfloat16)
+        encoded = codec.stored_bytes(*codec.reencode({"weight": w}, "bf16", "nvfp4"))
+        stored = 40 * 96 * 2
+        self.assertEqual(p.held_bytes("bf16", 40, 96, stored, "o"), encoded)   # no padding: rows are free
+        self.assertEqual(p.held_bytes("bf16", 40, 96, stored, "head"), encoded)
+        self.assertEqual(p.held_bytes("bf16", 40, 96, stored, "router"), stored)   # trunk_keep
+        self.assertEqual(p.held_bytes("bf16", 40, 90, 40 * 90 * 2, "gate"), 40 * 90 * 2)   # 90 columns
+        self.assertLess(encoded, 40 * 96 + 4 * 40)   # under FP8's bytes
 
     def test_a_plan_prices_each_matrix_at_the_bytes_load_holds_it_in(self):
         # quality mode speed: trunk and head auto are fp8, trunk_keep's default leaves the router as stored

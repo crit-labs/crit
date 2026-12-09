@@ -119,6 +119,15 @@ struct StepRounds {
     // request's matcher and stages the slot's next set there, before Core launches the next round. 0: a constrained
     // request decodes through `step`.
     std::uint32_t masks = 0;
+    // Optional packed rounds (ragged verify: each round verifies only the columns its rows draft, captured per total).
+    // buckets[r - 1], read with widths[r - 1] before each round of r rows, is the packed round Core launches through
+    // launch_packed (an index below max_buckets that the engine's own table resolves), -1 the rectangular round through
+    // `launch`; the engine rewrites it between steps as it does widths. Null buckets or launch_packed: every round
+    // through `launch`. Core counts a packed round's token work as the rectangular round's (its width + 1 a row).
+    const std::int32_t* buckets = nullptr;
+    std::uint32_t max_buckets = 0;
+    int (*launch_packed)(void* user, std::uint32_t rows, std::uint32_t width, std::uint32_t logprobs,
+                         std::uint32_t bucket) = nullptr;
 };
 
 // Every callback but release returns 0 on success; any other value fails the engine, with error()'s message. Optional
@@ -158,6 +167,9 @@ struct StepCallbacks {
 //   void* crit_rounds_cuda_open(uint64_t stream, const uint64_t* graphs, const uint64_t* logprob_graphs,
 //                               uint32_t max_rows, uint32_t max_width)
 //   int crit_rounds_cuda_launch(void* user, uint32_t rows, uint32_t width, uint32_t logprobs)   // a StepRounds::launch
+//   int crit_rounds_cuda_packed(void* user, uint32_t max_buckets, const uint64_t* graphs, const uint64_t* logprob_graphs)
+//   int crit_rounds_cuda_launch_packed(void* user, uint32_t rows, uint32_t width, uint32_t logprobs, uint32_t bucket)
+//                                                                            // a StepRounds::launch_packed
 //   int crit_rounds_cuda_wait(void* user)                                    // a StepRounds::wait
 //   void crit_rounds_cuda_close(void* user)
 //   int crit_rounds_cuda_error(char* out, int capacity)                      // the last failure's message
@@ -165,7 +177,9 @@ struct StepCallbacks {
 // of the log-probability rounds (null: none; an engine whose rounds have one form gives its graphs twice), and stream a
 // CUstream, as a framework reports them (torch.cuda.CUDAGraph's raw_cuda_graph_exec(), torch.cuda.Stream's
 // cuda_stream). launch replays the form's graph on the stream; wait synchronizes the stream. open returns null when
-// the driver or a symbol is missing.
+// the driver or a symbol is missing. crit_rounds_cuda_packed registers packed rounds (ragged verify):
+// graphs[((rows - 1) * (max_width + 1) + width) * max_buckets + bucket] (0: none), logprob_graphs the same (null:
+// none); launch_packed replays one.
 
 // A NativeEngine (concurrent_requests set) around a step model. The configuration JSON holds "engine", Core's
 // settings: "implementation", "vocabulary" and "context" (required), "valid_vocabulary", "prefill_chunk" (default

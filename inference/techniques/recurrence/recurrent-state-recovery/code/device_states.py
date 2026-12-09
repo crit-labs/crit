@@ -184,6 +184,13 @@ class StatePool:
             self._conv_none = (torch.zeros(0, channels, **f32), torch.zeros(0, channels, **f32),
                                torch.zeros(channels, width, **f32))
         self.table = torch.full((self.round_rows,), -1, **i32)
+        # The commit's own tables, kept beside the table so a captured commit launches no conversions: each round
+        # slot's sequence as an index (the spare sequence where none is bound), the rows' counts as the kernels and
+        # the counts' scatter take them (int32), and the bounds a count is clamped to (0 .. columns, as tensors: a
+        # clamp of tensor bounds writes another dtype in its one launch).
+        self.targets = torch.full((self.round_rows,), self.spare, dtype=torch.int64, device=self.device)
+        self._counts = torch.zeros(self.round_rows, **i32)
+        self._bounds = torch.arange(self.capacity + 1, dtype=torch.int64, device=self.device)
         self.slot_ids = torch.arange(self.round_rows, dtype=torch.int64, device=self.device)
         size = heads * keys * values
         self.checkpoints = (torch.zeros(count, self.round_rows, self.capacity + 1, size, **f32)
@@ -405,12 +412,15 @@ class StatePool:
         """Round slot `slot` holds `sequence`'s state and window."""
         if not 0 <= slot < self.round_rows:
             raise ValueError(f"round slot {slot} is outside the pool's {self.round_rows}")
-        self.table[slot:slot + 1].fill_(self._index(sequence))
+        index = self._index(sequence)
+        self.table[slot:slot + 1].fill_(index)
+        self.targets[slot:slot + 1].fill_(index)
         self.bound[slot] = sequence
 
     def unbind(self, slot):
         if 0 <= slot < self.round_rows:
             self.table[slot:slot + 1].fill_(-1)
+            self.targets[slot:slot + 1].fill_(self.spare)
         self.bound.pop(slot, None)
 
     def move(self, source, target):
@@ -426,17 +436,18 @@ class StatePool:
         torch = self.torch
         rows, columns = view.rows, view.width + 1
         self._round_rows(rows)
-        count = view.n_emitted[:rows].clamp(0, columns)
-        sequences = self.table[:rows].long()
-        rows_at = torch.where(sequences < 0, self.spare, sequences)   # unbound rows write the spare sequence
+        if columns > self.capacity:
+            raise ValueError(f"a round of {columns} columns in a pool of verify rows up to {self.capacity} (widest)")
+        count = torch.clamp(view.n_emitted[:rows], self._bounds[0], self._bounds[columns], out=self._counts[:rows])
+        rows_at = self.targets[:rows]   # unbound rows write the spare sequence
         slots = self.slot_ids[:rows]
-        counts = count.to(torch.int32)[None, :, None]
+        counts = count[None, :, None]
         if self.chunk is not None:
-            self.chunk.commit(rows_at, count.to(torch.int64))
+            self.chunk.commit(rows_at, count.long())
         elif self.commit == "deferred":
             self.control[:, rows_at, :self.blocks] = counts
         elif self.commit == "checkpoints":
-            chosen = self.checkpoints[:, slots, count]
+            chosen = self.checkpoints[:, slots, count.long()]
             self.states[:, rows_at] = chosen.view(len(self.layers), rows, self.heads, self.keys, self.values)
         elif self.kernels is not None:
             accepted = view.n_emitted[:rows]
@@ -447,7 +458,7 @@ class StatePool:
                                            key_heads=self.key_heads, mode=REPLAY)
         else:
             for r in range(rows):
-                _torch_recompute(self, rows_at[r:r + 1], r, count[r])
+                _torch_recompute(self, rows_at[r:r + 1], r, count[r].long())
         if self.channels:
             self.conv_pending[:, rows_at] = counts
 
@@ -665,11 +676,21 @@ def asked_prompt(prompt_rows, prompt, pinned=False):
     return prompt
 
 
+def asked_prefill(prefill):
+    """The plugins' prefill option as a pool takes it: auto (the default) is fp32, the two-pass prefill in FP32, which
+    sums in another order than the scan and rounds nothing more; tensor_cores rounds the operands to FP16 once a chunk,
+    a precision lever a configuration names (on a 35B hybrid MoE NVFP4 engine, RTX 5090: prefill of 14k tokens 13,139 tok/s
+    against fp32's 11,681, but 15 of 254 rows of a 255-token prefix chose another top-1 than the whole 583-token prompt,
+    over crit smoke's causal share, where fp32 kept 10)."""
+    return "fp32" if prefill == "auto" else prefill
+
+
 def prompt_exactness(prompts):
     """The level a recurrence plugin's rows keep, from its pools' prompt records (a plugin's exactness() returns it;
     crit_plugins.exactness): decode and verify rows row-exact; prompt rows exact where every pool's run the scan
     (the bits of decoding their tokens one by one) and repeatable where a pool's long rows reach a chunked kernel,
-    whose sums follow the prompt's length and chunking. Nothing before a pool is made."""
+    whose sums follow the prompt's length and chunking. Nothing before a pool is made (the plugin states its host
+    form's then: slot.RecurrenceSlot.HOST_EXACTNESS)."""
     if not prompts:
         return {}
     chunked = any(pool["chunked"] is not None and pool.get("decode") != "chunk" for pool in prompts)
@@ -782,10 +803,25 @@ def _costs(torch, fn, reps=3):
     return gpu, host
 
 
-def _unbound_zero(torch, out, sequences, rows, cols):
-    """A round's outputs with the rows of unbound slots (sequence -1) zero, capture-safe."""
-    view = out.view(rows, cols, -1)
-    view.copy_(torch.where((sequences >= 0)[:, None, None], view, torch.zeros((), dtype=out.dtype, device=out.device)))
+def _unbound_zero(torch, out, sequences, batch):
+    """A round's outputs with the tokens of unbound slots (sequence -1) zero, capture-safe (a packed round's too)."""
+    view = out.view(out.shape[0], -1)
+    bound = (sequences >= 0).index_select(0, batch.rows_t)
+    view.copy_(torch.where(bound[:, None], view, torch.zeros((), dtype=out.dtype, device=out.device)))
+
+
+def _round_spans(batch):
+    """(first token, tokens) of each row of a round for the torch formula, which runs them one by one at host offsets:
+    rows x (width + 1), or a packed round's own counts (read from the device, so not inside a capture: the plugin's
+    round_problems(packed=True) keeps a captured packed round off the torch formula)."""
+    cols = batch.width + 1
+    if not getattr(batch, "packed", False):
+        return [(r * cols, cols) for r in range(batch.rows)]
+    if capturing():
+        raise RuntimeError("the recurrence's torch formula reads a packed round's rows on the host: it runs packed "
+                           "rounds eagerly only (recurrent-scans runs them captured)")
+    starts = [int(v) for v in batch.starts_t.tolist()]
+    return [(starts[r], starts[r + 1] - starts[r]) for r in range(batch.rows)]
 
 
 def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, exact_rows=None, chunk_fp32=True,
@@ -830,9 +866,9 @@ def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, ex
             return out
         sequences = pool.table[:batch.rows].long()
         rows_at = torch.where(sequences < 0, pool.spare, sequences)
-        for r in range(batch.rows):
-            _torch_state(pool, li, rows_at[r:r + 1], kind, r * cols, cols, (q, k, v, g, b), args, out, scratch, r)
-        _unbound_zero(torch, out, sequences, batch.rows, cols)
+        for r, (first, count) in enumerate(_round_spans(batch)):
+            _torch_state(pool, li, rows_at[r:r + 1], kind, first, count, (q, k, v, g, b), args, out, scratch, r)
+        _unbound_zero(torch, out, sequences, batch)
         return out
     chunked = chunked_kind(pool, geometry, prompt)
     plan = pool._plan(batch)
@@ -895,7 +931,7 @@ def _chunk_forward(pool, li, q, k, v, g, b, batch, geometry, out):
         seq = torch.where(sequences < 0, chunk.spare, sequences)
         start = batch.starts_t.to(torch.int64)
         chunk.rows(li, q, k, v, g, b, seq, start, start[1:] - start[:-1], scale, out)
-        _unbound_zero(torch, out, sequences, batch.rows, cols)
+        _unbound_zero(torch, out, sequences, batch)
         return out
     plan = pool._plan(batch)
     rows = plan["rows"]
@@ -1046,9 +1082,9 @@ def convolve(layer, x, weight, bias, pool, batch, activation="silu", out=None):
             return out
         sequences = pool.table[:batch.rows].long()
         rows_at = torch.where(sequences < 0, pool.spare, sequences)
-        for r in range(batch.rows):
-            _torch_window(pool, li, rows_at[r:r + 1], STASH, r * cols, cols, x, weight, bias, silu, out)
-        _unbound_zero(torch, out, sequences, batch.rows, cols)
+        for r, (first, count) in enumerate(_round_spans(batch)):
+            _torch_window(pool, li, rows_at[r:r + 1], STASH, first, count, x, weight, bias, silu, out)
+        _unbound_zero(torch, out, sequences, batch)
         return out
     plan = pool._plan(batch)
     rows, meta, prompts, index = plan["rows"], plan["conv"], plan["prompts"], plan["index"]

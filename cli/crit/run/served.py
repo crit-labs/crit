@@ -12,7 +12,7 @@ from crit_core.serving import (JSON_CAPABILITY, LOGPROBS_CAPABILITY, RESIDENT_CA
                                STREAM_CAPABILITY)
 
 from .attempt import Attempt, Expired, packaged, remaining, unsealed
-from .records import file_sha, load_run, now, quality_mode, read_json
+from .records import exactness_setting, file_sha, load_run, now, quality_mode, read_json
 
 # What a measurement needs crit serve to offer, which Core's contract gives every engine (crit_core.engine): a resident
 # chat engine that streams.
@@ -295,8 +295,10 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
                 if smoke:
                     from .recon import smoke_reference_of
                     reference = smoke_reference_of(root)
-                    mode = quality_mode(run["spec"]["correctness"])
-                    report += _smoke(served, bound, log, reference, lower=False, mode=mode)
+                    from .store import amendments
+                    setting = exactness_setting(run["spec"]["correctness"],
+                                                amendments(root, attempt.reservation["segment_id"]))
+                    report += _smoke(served, bound, log, reference, lower=False, exactness=setting)
                 if not external:
                     from crit_api.residency import CANCEL_GRACE_SECONDS
                     report += full_context_checks(bound, engine, kv_tokens,
@@ -306,7 +308,7 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
                 if data is not None:
                     report += _precheck(served, run, root, data, bound, log)
                 if smoke and not _smoke_skipped(report):
-                    report += _smoke(served, bound, log, reference, full=False, mode=mode)
+                    report += _smoke(served, bound, log, reference, full=False, exactness=setting)
                 if not external:   # what Core counted over every load the check served (checks.core_items)
                     from .checks import core_counts, core_items
                     report += core_items(served.counted + [core_counts(engine)], log)
@@ -400,14 +402,15 @@ def _smoke_skipped(report):
     return bool(found) and all(item["state"] == "skipped" for item in found)
 
 
-def _smoke(served, port, log, reference=None, full=True, lower=True, mode=None):
+def _smoke(served, port, log, reference=None, full=True, lower=True, exactness=None):
     """crit smoke (smoke/README.md) on the served engine at the run's context (`full`) and at the lower context
     (`lower`, smoke_lower()), reopened in the same resident host, its items in the serving checks' shape: smoke_TEST,
     and smoke_TEST@TOKENS at the lower context. It starts at the context the engine is open at and leaves the engine at
     the last context it ran at (it is not opened again only to go back). A package that offers none of what the suite
     reads skips it at once, without reopening. `reference`: the checkpoint's smoke reference recon recorded
-    (recon.smoke_reference_of), which fluent is judged against; None judges it by smoke's absolute limit. `mode`:
-    the run's quality mode, in which smoke judges a decode gap (crit_smoke.run's quality_mode)."""
+    (recon.smoke_reference_of), which fluent is judged against; None judges it by smoke's absolute limit.
+    `exactness`: the run's exactness setting, in which smoke judges an engine that states no levels and a decode gap
+    (crit_smoke.run's exactness)."""
     try:
         from crit_smoke import Client, run
     except ImportError:   # a checkout installed before smoke/ existed
@@ -430,7 +433,7 @@ def _smoke(served, port, log, reference=None, full=True, lower=True, mode=None):
                 at = tokens
             found = run(Client(f"http://127.0.0.1:{port}", timeout=min(served.timeout, 120)),
                         log=lambda line: log("crit smoke" + suffix + ": " + line.strip()), reference=reference,
-                        quality_mode=mode)
+                        exactness=exactness)
         except Exception as error:   # an engine that cannot open or answer fails the suite, the item says why
             found = [{"name": "open", "state": "failed",
                       "detail": f"at {tokens:,} tokens: {type(error).__name__}: {error}"[:2000]}]
@@ -442,7 +445,8 @@ def _smoke(served, port, log, reference=None, full=True, lower=True, mode=None):
 
 def _precheck(served, run, root, data, port, log):
     """crit-eval's gate pre-check on the served engine (Reopening), its items in the serving checks' shape: the
-    quality texts judged by the run's drift budget, every resume's amendment applied (as crit run eval judges them)."""
+    quality texts judged by the run's drift budget, the honesty replies and the request history's forks by its
+    exactness setting, every resume's amendment applied (as crit run eval judges them)."""
     from pathlib import Path
     from crit_eval import load_json
     from crit_eval.quality.prepare import PREPARED
@@ -455,10 +459,12 @@ def _precheck(served, run, root, data, port, log):
     headroom = run["spec"]["hardware_constraints"]["vram_headroom_bytes"]   # every run records it (records.request_spec)
     latest = max(p.stem for p in (root / "segments").glob("segment-*.json"))
     budget = user_quality_budget(run["spec"]["correctness"], amendments(root, latest)) or None   # as crit run eval
+    exactness = exactness_setting(run["spec"]["correctness"], amendments(root, latest))
     try:   # its verdicts are hints (crit_eval.run.precheck), never a gate: reported, the status left alone
         return [{**item, "hint": True} for item in run_precheck(
             Reopening(served, load_json(data / PREPARED), port), run["spec"]["model_path"], data, served.kv_tokens,
-            quality_mode(run["spec"]["correctness"]), log=log, vram_headroom_bytes=headroom, quality_budget=budget)]
+            quality_mode(run["spec"]["correctness"]), log=log, vram_headroom_bytes=headroom, quality_budget=budget,
+            exactness=exactness)]
     except Exception as error:   # a pre-check that cannot run is a failed check, the report says why
         return [{"name": "precheck", "state": "failed", "detail": f"{type(error).__name__}: {error}"[:2000]}]
 

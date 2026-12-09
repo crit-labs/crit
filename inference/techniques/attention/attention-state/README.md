@@ -55,6 +55,7 @@ factors past the original length. Other types and missing parameters are refused
 | [rope_table.py](code/rope_table.py) | `rope_table`, `rotary_dim`, `RopeTable`: rotary frequencies and attention factor from `config.json`'s rope parameters |
 | [pages.py](code/pages.py) | `KVPool`: the device form, a paged pool in torch ([below](#on-the-device)) |
 | [device_attention.py](code/device_attention.py) | The attention slot's device form over the pool |
+| [low_precision.py](code/low_precision.py) | `prompt_attention`: low-precision prompt attention for quality mode speed (SageAttention2's 8-bit method, an MXFP4 Q K^T form), the arithmetic of paged-kv-attention's `low-prefill`, its FP64 host form and its FP32 torch form ([below](#low-precision-prompt-chunks)) |
 
 Device attention over paged KV can also come from a provider
 ([Kernels' libraries](../../../../kernels/README.md#libraries)): FlashInfer's paged and ragged attention
@@ -226,6 +227,53 @@ a warp, each warp's online softmax in registers, one chunk and block per pool fr
 `cuda_chunk()`): a column's bits are again the same alone, in a window, in a step and
 in a round (its own reduction), its prompt chunk not row-invariant as the flash
 one's; int8_qk prompt chunks stay on the Triton flash prompt chunk.
+
+A gated attention's output gate (each head's output times sigmoid of its gate) is a
+fused call ([Fused calls](../../../../docs/PLUGINS.md#fused-calls)): with the fact
+`attention:fused` the device form's `fuses("sigmoid_mul", prompt)` is true on decode
+rows and rounds where crit's kernel serves with output gates, and `forward(...,
+epilogue=("sigmoid_mul", gate))` returns the gated output. A round's split-KV or
+block-list launch gates each row in its merge's launch; any other launch gates its
+output in one launch of the kernel's own (`sigmoid_gate`). The bits are the norms'
+`sigmoid_mul`'s either way, and the attention plugins' option `fusion` (`auto`,
+`off`) turns it off for an ablation.
+
+### Low-precision prompt chunks
+
+The attention plugins' option `prompt_precision` (default `16-bit`) reads prompt
+chunks in low precision for quality mode speed: `int8` (INT8 queries times smoothed
+INT8 keys, P V in 16 bits), `int8-fp8` (and P V in FP8) or `fp4-fp8` (MXFP4 queries
+and keys). The arithmetic is [low_precision.py](code/low_precision.py)'s, after
+SageAttention2 (Zhang et al., ICML 2025, arXiv 2411.10958) and, for FP4,
+SageAttention3 (arXiv 2505.11594):
+
+- positions go in groups of 64 from position 0;
+- a group a row sees wholly takes the row's queries at their own scale times the
+  group's keys with the group's mean key subtracted (the row's query times the mean
+  added back to its scores, which the group-by-group online softmax needs);
+- probabilities times 448 and the group's values per channel as E4M3, summed per
+  group in FP32;
+- the group holding the row's own position stays in 16 bits.
+
+So a prompt row's bits follow its own position only: not where its chunk starts,
+the chunk's length or the prompt's (row-exact, as the 16-bit prompt reader).
+
+- **Where it runs:** each pool and call that paged-kv-attention's `low_prompt()`
+  feature check serves (INT8 from compute capability 8.0, FP8 P V from 8.9, FP4 from
+  10.0), with no sliding window or distance bias (`DeviceAttention._low_form`).
+  Captured prompt chunks, a step's prompt rows (one launch a row instead of
+  `prefill_rows`'s one launch a step) and the load's warm-up take it alike
+  (`_chunk`).
+- **Elsewhere:** every other pool or call, and every chunk where crit's kernel does
+  not load, reads through the 16-bit prompt reader beside it. An engine then reads
+  each row one way in its eager steps and its captured chunks alike. The torch form
+  (`prompt_attention` in FP32) is the arithmetic's definition and the kernel's
+  oracle, not an engine path.
+- **What it refuses:** any precision but `16-bit` outside quality mode speed (no
+  stated mode included), and with `prompt_reader: decode`, whose prompt rows are
+  decode rows.
+- **Facts:** `prompt_precision` (what is asked) and `prompt_precision_pools` (per
+  pool kind and head width: `low-prefill`, or why the 16-bit reader reads it).
 
 The plugin's `facts()` report `kv_bytes_per_token`: the device bytes one token's
 slot takes in every page tensor of the pools the plugin made (keys, values and an

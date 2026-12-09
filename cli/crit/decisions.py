@@ -4,8 +4,10 @@ A plugin that chooses between two ways by timing them at load (crit_plugins.deci
 next process. This command loads the package's engine twice: the first load pays what only a first load does (stores
 built, the checkpoint's pages read cold, kernels compiled) and its measurements are dropped; the second, warm load lets
 every such decision measure, and what it decided is written to a record inside the package, each decision with how it
-was measured. The configuration's "decisions" names that file, and every later load
-replays it instead of timing again, so the package Eval measures decides as the package served does.
+was measured. The configuration's "decisions" names that file (the command names it there when the record is
+inside the package and the configuration names none), and every later load replays it instead of timing again, so
+the package Eval measures decides as the package served does. A package without a record times its decisions at each
+load: a timed draft width policy (`rate`) then picks other widths from one load to the next.
 
 Run it on the machine and model the engine serves, with nothing else on the device, before the candidate is sealed.
 A decision's key (the device, the shapes, the options that bound it) is recorded with it: on another device or
@@ -39,7 +41,27 @@ def record(package, model, context=None, out=None, log=None):
         engine.close()
     decisions.write(path, rows)
     named = isinstance(name, str) and (package / name).resolve() == path.resolve()
+    if not named and name is None:
+        named = name_record(package, path)
     return {"path": path, "rows": rows, "named": named}
+
+
+def name_record(package, path):
+    """Name the record at path in the package's configuration.json ("decisions": its path inside the package), so
+    every load replays it. Returns whether it did: not for a record outside the package, nor where the configuration
+    already names a record (the user's choice)."""
+    from crit_core.engine import CONFIGURATION, read_configuration
+    package = Path(package)
+    try:
+        relative = Path(path).resolve().relative_to(package.resolve())
+    except ValueError:
+        return False
+    configuration = read_configuration(package)
+    if configuration.get("decisions") is not None:
+        return False
+    configuration["decisions"] = relative.as_posix()
+    (package / CONFIGURATION).write_text(json.dumps(configuration, indent=2) + "\n", encoding="utf-8")
+    return True
 
 
 def render(found):

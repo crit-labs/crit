@@ -28,7 +28,7 @@ WORKLOAD = (("prompt_tokens", 512, 1, 1_000_000), ("output_tokens", 128, 1, 1_00
 WORKLOAD_MODES = ("resident", "cold")
 TARGETS = ("decode_tps", "prefill_tps", "request_ms")  # a run's speed objectives, each a positive number
 VERIFICATION_LEVELS = ("reported", "artifact_verified")
-EXACTNESS_MODES = {"reported", "required"}  # must speculative output equal plain greedy?
+SPECULATIVE_MATCH = ("reported", "required")  # must speculative output equal plain greedy?
 # The quality modes (Core's, crit_plugins.exactness; crit Eval judges each by its budget): how much output drift from
 # the checkpoint the user selected the engine may trade for speed, never how that checkpoint is quantized or stored.
 # Both are judged against the same reference, that checkpoint's stored weights with exact activations. speed: a budget
@@ -37,6 +37,10 @@ EXACTNESS_MODES = {"reported", "required"}  # must speculative output equal plai
 from crit_plugins.exactness import QUALITY_MODES  # noqa: E402
 # The quality mode of a run whose request (and settings.toml) names none.
 from crit_plugins.exactness import DEFAULT_QUALITY_MODE   # noqa: E402 - Core's, one definition
+# The exactness setting (Core's, crit_plugins.exactness), independent of the quality mode: strict, a prompt row the bits
+# of the same token decoded and every serving check without a tolerance; relaxed, the levels' floor, the checks a level
+# no longer promises judged by the drift budget. Every new run records its setting, strict unless the request names one.
+from crit_plugins.exactness import DEFAULT_EXACTNESS, EXACTNESS_SETTINGS   # noqa: E402 - Core's, one definition
 # Every run follows the current rules: a plan for every candidate, the plan rules of crit.run.plans, lever fates in
 # every proposal and a candidate budget counted on the candidate ladder (crit.run.ladder). Runs created by earlier crit
 # releases recorded which version of those rules they followed in these spec keys; crit still reads such runs (to
@@ -191,20 +195,45 @@ def quality_budget(budget):
     return budget
 
 
+def exactness_value(value, what):
+    """The exactness setting `value` (strict or relaxed), or ValueError naming `what`. A record written before the
+    setting used exactness for the speculative check (reported, required), which is now speculative_match: such a
+    record is refused, as a quality mode no longer named is, so no value is read for another."""
+    if value in SPECULATIVE_MATCH:
+        raise ValueError(f"{what} {value!r} is the speculative check, which is now speculative_match (reported or "
+                         "required); exactness is the run's exactness setting, strict or relaxed")
+    if value not in EXACTNESS_SETTINGS:
+        raise ValueError(f"{what} requires {' or '.join(EXACTNESS_SETTINGS)}")
+    return value
+
+
+def exactness_setting(correctness, amendments=()):
+    """The run's exactness setting (strict or relaxed) with each resume's amendment applied in order: what every
+    candidate's configuration is completed from and held to. A run recorded before the setting states none: strict."""
+    found = correctness.get("exactness", DEFAULT_EXACTNESS)
+    for change in amendments:
+        found = change.get("exactness", found)
+    return found
+
+
 def quality_terms(correctness, amendments=()):
-    """The run's drift budget over its quality mode's defaults, and its exactness mode, with each resume's
-    amendment applied in order."""
+    """The run's drift budget over its quality mode's defaults, its exactness setting and the speculative match mode
+    it judges in, with each resume's amendment applied in order: (budget, exactness, speculative_match). A strict run
+    judges the speculative match required whatever it chose (crit Eval's protocol speculative_match.settings: a
+    strict engine's speculative greedy output is its plain greedy output); a relaxed run its own choice."""
     mode, budgets = quality_mode(correctness), default_quality_budgets()
     if mode not in budgets:
         from ..cli import eval_install
         raise ValueError(f"crit Eval's protocol has no budget for quality mode {mode}: install the crit Eval this crit "
                          f"works with ({eval_install()})")
     budget = {**budgets[mode], **correctness.get("quality_budget", {})}
-    exactness = correctness.get("exactness", "reported")
+    match = correctness.get("speculative_match", "reported")
     for change in amendments:
         budget |= change.get("quality_budget", {})
-        exactness = change.get("exactness", exactness)
-    return budget, exactness
+        match = change.get("speculative_match", match)
+    from crit_eval.quality.fixed import judged_speculative_match
+    exactness = exactness_setting(correctness, amendments)
+    return budget, exactness, judged_speculative_match(exactness, match)
 
 
 def user_quality_budget(correctness, amendments=()):
@@ -220,13 +249,15 @@ def user_quality_budget(correctness, amendments=()):
 
 def amendment(value):
     """A resume's change to the run's quality terms, with who approved it."""
-    keys(value, {"approved_by"}, {"quality_budget", "exactness"})
+    keys(value, {"approved_by"}, {"quality_budget", "exactness", "speculative_match"})
     text(value["approved_by"], "Amendment approval", 400)
-    if not {"quality_budget", "exactness"} & set(value):
-        raise ValueError("An amendment changes quality_budget or exactness")
+    if not {"quality_budget", "exactness", "speculative_match"} & set(value):
+        raise ValueError("An amendment changes quality_budget, exactness or speculative_match")
     quality_budget(value.get("quality_budget", {}))
-    if value.get("exactness", "reported") not in EXACTNESS_MODES:
-        raise ValueError("exactness requires reported or required")
+    if "exactness" in value:
+        exactness_value(value["exactness"], "An amendment's exactness")
+    if value.get("speculative_match", "reported") not in SPECULATIVE_MATCH:
+        raise ValueError("speculative_match requires reported or required")
     return value
 
 
@@ -376,8 +407,8 @@ def request_spec(data):
     keys(data, {"model_path", "correctness_criteria"}, {"kv_tokens", "device", "vram_headroom_gib", "ram_headroom_gib",
          "context_reserve_gib", "context_tokens", "drafters",
          "budget_minutes", "workload", "cases", "benchmark_protocol", "targets", "verification_level", "attempt_limit",
-         "weights_policy", "candidate_budget", "quality_budget", "exactness", "quality_mode", "eval_sampling",
-         "origin_engine"})
+         "weights_policy", "candidate_budget", "quality_budget", "exactness", "speculative_match", "quality_mode",
+         "eval_sampling", "origin_engine"})
     path = Path(text(data["model_path"], "Model path")).expanduser().resolve()
     if not path.exists():
         raise ValueError("Model path does not exist on this computer")
@@ -420,7 +451,10 @@ def request_spec(data):
                             "required_gates": ["arithmetic", "functional", "resources"],
                             **({"weights_policy": policy} if policy else {}),
                             **({"quality_budget": data["quality_budget"]} if "quality_budget" in data else {}),
-                            **({"exactness": data["exactness"]} if "exactness" in data else {}),
+                            **({"speculative_match": data["speculative_match"]}
+                               if "speculative_match" in data else {}),
+                            # The exactness setting, frozen at create (a resume may amend it, approved).
+                            "exactness": exactness_value(data.get("exactness", DEFAULT_EXACTNESS), "exactness"),
                             "quality_mode": mode},
             "objectives": {"targets": targets, "verification_level": level},
             "resource_limits": resource_limits(data),
@@ -522,13 +556,15 @@ def validate_spec(value):
                 " (prompt plus output for each of its concurrent requests)" if case["workload"]["concurrency"] > 1 else ""))
     text(value["benchmark_protocol"], "protocol", 200)
     keys(value["correctness"], {"criteria", "required_gates"}, {"weights_policy", "quality_budget", "exactness",
-                                                                  "quality_mode"})
+                                                                  "speculative_match", "quality_mode"})
     text(value["correctness"]["criteria"], "criteria", 8000)
     if value["correctness"].get("weights_policy", "as_stored") not in WEIGHTS_POLICIES:
         raise ValueError("weights_policy requires as_stored or transformable")
     quality_budget(value["correctness"].get("quality_budget", {}))
-    if value["correctness"].get("exactness", "reported") not in EXACTNESS_MODES:
-        raise ValueError("exactness requires reported or required")
+    if "exactness" in value["correctness"]:
+        exactness_value(value["correctness"]["exactness"], "exactness")
+    if value["correctness"].get("speculative_match", "reported") not in SPECULATIVE_MATCH:
+        raise ValueError("speculative_match requires reported or required")
     if value["correctness"].get("quality_mode") not in QUALITY_MODES:
         raise ValueError(f"quality_mode requires {' or '.join(QUALITY_MODES)}: every run states its quality mode")
     if value["correctness"]["required_gates"] != ["arithmetic", "functional", "resources"]:

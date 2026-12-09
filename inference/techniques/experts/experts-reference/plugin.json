@@ -15,6 +15,7 @@
   ],
   "provides": [
     "rounds:experts",
+    "packed:experts",
     "prompts:experts",
     "experts:activations"
   ],

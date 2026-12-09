@@ -152,22 +152,29 @@ class RunRecordTests(RunFixture, unittest.TestCase):
 
     def test_a_candidate_states_the_exactness_of_its_rows(self):
         """crit completes a candidate's configuration with the exactness of its rows: what it asks, and the run's
-        quality mode's level for a phase it leaves out (row-exact in speed: a prompt row's bits its own at any prompt
-        length; exact in preserve), and a level it asks."""
+        exactness setting's level for a phase it leaves out (strict by default, whatever the quality mode: exact
+        prompt rows, the bits of the same token decoded, beside row-exact decode rows). A strict run refuses a
+        candidate that asks less, naming the phase and level."""
         first = self.candidate()
-        self.assertEqual(first["configuration"]["exactness"], {"decode": "row-exact", "prompt": "row-exact"})
-        asked = self.candidate(configuration={"batch": 2, "exactness": {"prompt": "repeatable"}})
-        self.assertEqual(asked["configuration"]["exactness"], {"decode": "row-exact", "prompt": "repeatable"})
-        whole = self.candidate(configuration={"batch": 3, "exactness": "exact"})   # a decode row's exact is row-exact
-        self.assertEqual(whole["configuration"]["exactness"], {"decode": "row-exact", "prompt": "exact"})
-        for wrong, said in (("bitwise", "not one of"), ({"verify": "exact"}, "per phase"), (3, "is a level"),
+        self.assertEqual(first["configuration"]["exactness"], {"decode": "row-exact", "prompt": "exact"})
+        self.assertEqual(self.run["spec"]["correctness"]["exactness"], "strict")
+        with self.assertRaisesRegex(ValueError, "configuration.exactness asks prompt rows repeatable, below the run's "
+                                                "exactness setting strict \\(prompt rows exact\\).*resume --exactness relaxed"):
+            self.candidate(configuration={"batch": 2, "exactness": {"prompt": "repeatable"}})
+        with self.assertRaisesRegex(ValueError, "below the run's exactness setting strict"):
+            self.candidate(configuration={"batch": 2, "exactness": "relaxed"})
+        asked = self.candidate(configuration={"batch": 2, "exactness": "strict"})
+        self.assertEqual(asked["configuration"]["exactness"], {"decode": "row-exact", "prompt": "exact"})
+        whole = self.candidate(configuration={"batch": 3, "exactness": "declared"})   # more than strict asks
+        self.assertEqual(whole["configuration"]["exactness"], {"decode": "declared", "prompt": "declared"})
+        for wrong, said in (("bitwise", "not one of"), ({"verify": "exact"}, "per phase"), (3, "is a setting"),
                             ({"prompt": "fast"}, "not one of")):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "configuration.exactness.*" + said):
                 self.candidate(configuration={"batch": 4, "exactness": wrong})
         # The package carries the levels: a supplied configuration.json without them is not the candidate's.
         self.package(whole)
         folder = self.directory / "candidates" / whole["candidate_id"] / "package"
-        self.assertEqual(read_json(folder / "configuration.json")["exactness"], {"decode": "row-exact", "prompt": "exact"})
+        self.assertEqual(read_json(folder / "configuration.json")["exactness"], {"decode": "declared", "prompt": "declared"})
         source = with_plugins(self.root / "package-without-levels")
         (source / "configuration.json").write_text(json.dumps(
             {k: v for k, v in asked["configuration"].items() if k != "exactness"}), encoding="utf-8")
@@ -178,10 +185,11 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         from crit.run.store import with_exactness
         external = {"engine": {"kind": "external", "launch": {"command": ["serve"]}}}
         with patch("crit.run.external.spec_of", lambda configuration: object()):
-            self.assertEqual(with_exactness(external, "preserve"), external)
+            self.assertEqual(with_exactness(external, "preserve", "strict"), external)
         brief = (self.directory / "agent_request.md").read_text(encoding="utf-8")
-        self.assertIn("decode rows row-exact and prompt rows row-exact, so each prompt row's bits follow nothing but "
-                      "the row at any prompt length", brief)
+        self.assertIn("Exactness strict (the run's setting, apart from the quality mode; configuration.exactness): a "
+                      "candidate that sets none asks decode rows row-exact and prompt rows exact, so each prompt row "
+                      "has the bits of the same token decoded", brief)
         # It states the run's quality mode too, whatever it named: the plugins' precision options follow it.
         self.assertEqual(first["configuration"]["quality_mode"], "speed")
         named = self.candidate(configuration={"batch": 5, "quality_mode": "preserve"})
@@ -189,19 +197,26 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         self.assertIn("quantized-projections' head and trunk options (the head; every other target matrix stored in 16 "
                       "bits), left on auto, hold them in FP8 in this mode", brief)
 
-    def test_a_preserve_run_asks_exact_rows_of_a_candidate_that_sets_none(self):
+    def test_a_relaxed_run_takes_any_levels_and_the_mode_gives_none(self):
+        # The quality mode sets precision and the budget, not the levels: a preserve run asks strict's like a speed one.
         run = self.store.create(self.data | {"quality_mode": "preserve"})["run"]
         self.run, self.run_id, self.directory = run, run["run_id"], self.store.directory(run["run_id"])
-        kept = {"decode": "row-exact", "prompt": "exact"}
         first = self.candidate()
-        self.assertEqual(first["configuration"]["exactness"], kept)
+        self.assertEqual(first["configuration"]["exactness"], {"decode": "row-exact", "prompt": "exact"})
         self.assertEqual(first["configuration"]["quality_mode"], "preserve")
-        lower = self.candidate(configuration={"batch": 2, "exactness": {"prompt": "repeatable"}})
-        self.assertEqual(lower["configuration"]["exactness"], {"decode": "row-exact", "prompt": "repeatable"})
         brief = (self.directory / "agent_request.md").read_text(encoding="utf-8")
-        self.assertIn("decode rows row-exact and prompt rows exact, so each prompt row has the bits of the same token "
-                      "decoded", brief)
         self.assertIn("left on auto, keep them as stored in this mode", brief)
+        # A relaxed run (frozen at create) gives a candidate that sets none the floor, and takes any level asked.
+        run = self.store.create(self.data | {"exactness": "relaxed"})["run"]
+        self.run, self.run_id, self.directory = run, run["run_id"], self.store.directory(run["run_id"])
+        self.assertEqual(run["spec"]["correctness"]["exactness"], "relaxed")
+        floor = self.candidate()
+        self.assertEqual(floor["configuration"]["exactness"], {"decode": "repeatable", "prompt": "repeatable"})
+        higher = self.candidate(configuration={"batch": 2, "exactness": {"prompt": "exact"}})
+        self.assertEqual(higher["configuration"]["exactness"], {"decode": "repeatable", "prompt": "exact"})
+        brief = (self.directory / "agent_request.md").read_text(encoding="utf-8")
+        self.assertIn("Exactness relaxed (the run's setting", brief)
+        self.assertIn("--exactness relaxed --speculative-match reported", brief)
 
     def test_a_candidate_and_its_package_are_plugin_packages(self):
         """crit run takes an engine only as Core's loader runs it: plugins/ and a configuration whose plugins
@@ -571,17 +586,27 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         # preserve's, and the brief says what the mode means: drift from the selected checkpoint traded for speed.
         prompt = (self.directory / "agent_request.md").read_text(encoding="utf-8")
         self.assertIn("PPL ratio ≤ 1.4, mean KLD ≤ 0.4, p99 KLD ≤ 4.0", prompt)
-        self.assertIn("exactness reported", prompt)
+        # A strict run judges the speculative match required whatever it names; a relaxed one keeps its choice.
+        self.assertIn("exactness strict; speculative match required", prompt)
+        relaxed = self.store.create(self.data | {"exactness": "relaxed"})["run"]["run_id"]
+        self.assertIn("exactness relaxed; speculative match reported",
+                      (self.store.directory(relaxed) / "agent_request.md").read_text(encoding="utf-8"))
         self.assertIn("Spend it on speed", prompt)
         self.assertIn("Quality mode speed", prompt)
         self.assertIn("--quality-mode speed", prompt)
-        self.assertIn("output forks at near-ties pass", prompt)
-        data = self.data | {"quality_budget": {"ppl_ratio_max": 1.0, "kld_mean_max": 0.0}, "exactness": "required"}
+        self.assertIn("the mode sets precision and the drift budget, never the exactness", prompt)
+        data = self.data | {"quality_budget": {"ppl_ratio_max": 1.0, "kld_mean_max": 0.0},
+                            "speculative_match": "required"}
         run_id = self.store.create(data)["run"]["run_id"]
         strict = (self.store.directory(run_id) / "agent_request.md").read_text(encoding="utf-8")
         self.assertIn("PPL ratio ≤ 1.0, mean KLD ≤ 0.0, p99 KLD ≤ 4.0", strict)
-        self.assertIn("--exactness required", strict)
+        self.assertIn("--exactness strict --speculative-match required", strict)
+        # The speculative check's old name is refused, naming the new field.
+        for old in ("reported", "required"):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "speculative_match"):
+                self.store.create(self.data | {"exactness": old})
         for bad in ({"quality_budget": {"ppl_ratio_max": 0.9}}, {"quality_budget": {"kld_max": 1}}, {"exactness": "maybe"},
+                    {"speculative_match": "strict"},
                     {"quality_mode": "fast"}, {"quality_mode": None}, {"quality_mode": "as_quantized"}):
             with self.assertRaises(ValueError):
                 self.store.create(self.data | bad)
@@ -598,13 +623,17 @@ class RunRecordTests(RunFixture, unittest.TestCase):
     def test_resume_amends_quality_terms_for_later_segments(self):
         self.store.stop(self.run_id, "cancelled", critique="critique")
         with self.assertRaisesRegex(ValueError, "approved_by"):
-            self.store.resume(self.run_id, external_cleanup_confirmed=True, candidates=2, amend={"exactness": "reported"})
-        amend = {"quality_budget": {"ppl_ratio_max": 1.1}, "exactness": "required", "approved_by": "Yan"}
+            self.store.resume(self.run_id, external_cleanup_confirmed=True, candidates=2, amend={"exactness": "relaxed"})
+        with self.assertRaisesRegex(ValueError, "speculative_match"):
+            self.store.resume(self.run_id, external_cleanup_confirmed=True, candidates=2,
+                              amend={"exactness": "required", "approved_by": "Yan"})
+        amend = {"quality_budget": {"ppl_ratio_max": 1.1}, "exactness": "relaxed", "speculative_match": "required",
+                 "approved_by": "Yan"}
         result = self.store.resume(self.run_id, external_cleanup_confirmed=True, candidates=2, amend=amend)
         segment_id = result["segment"]["segment_id"]
         prompt = (self.directory / "segments" / segment_id / "agent_request.md").read_text(encoding="utf-8")
         self.assertIn("PPL ratio ≤ 1.1, mean KLD ≤ 0.4", prompt)   # over the run's mode's budget (speed)
-        self.assertIn("--exactness required", prompt)
+        self.assertIn("--exactness relaxed --speculative-match required", prompt)
         self.assertIn("approved by Yan", prompt)
         self.store.stop(self.run_id, "cancelled", critique="critique")
         later = self.store.resume(self.run_id, external_cleanup_confirmed=True, candidates=1)

@@ -158,10 +158,10 @@ class FromEvalTests(RunFixture, unittest.TestCase):
         reservation = self.store.reserve(self.run_id, candidate, "eval")
         path = self.directory / "candidates" / candidate / "eval" / (reservation["attempt_id"] + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The run's terms: its request names no quality mode, so speed and Eval's budget for it.
+        # The run's terms: its request names no quality mode or exactness, so speed, Eval's budget for it and strict.
         path.write_text(json.dumps({"requirements": requirements or {"quality_budget": {
-            "ppl_ratio_max": 1.4, "kld_mean_max": 0.4, "kld_p99_max": 4.0}, "exactness": "reported",
-            "quality_mode": "speed"},
+            "ppl_ratio_max": 1.4, "kld_mean_max": 0.4, "kld_p99_max": 4.0}, "exactness": "strict",
+            "speculative_match": "required", "quality_mode": "speed"},
             "context": {"device_memory": {"free_bytes": free}}, "status": {"gates": gate_list}}), encoding="utf-8")
         self.store.settle(self.run_id, reservation, {"outcome": "completed", "ended_at": now(), "exit_code": 0,
                                                      "cleanup_settled": True, "logs": [], "failure": None})
@@ -180,6 +180,20 @@ class FromEvalTests(RunFixture, unittest.TestCase):
         self.assertEqual(view["errors"], [])
         self.assertEqual(view["candidates"][0]["gates"], {"arithmetic": "passed", "functional": "passed",
                                                           "resources": "passed"})
+
+    def test_a_strict_run_judges_a_speculative_engines_match_and_needs_none_from_a_plain_one(self):
+        # A plain engine's result has no speculative_match gate (Eval checks speculative engines only): passed.
+        candidate, path = self.evaluated(gates())
+        checks = {c["gate"]: c["status"] for c in from_eval(self.store, self.run_id, candidate)}
+        self.assertEqual(checks["functional"], "passed")
+        for state, expected in (("fail", "failed"), ("pass", "passed")):
+            with self.subTest(state=state):
+                self.run_id = self.store.create(self.data)["run"]["run_id"]
+                self.directory = self.store.directory(self.run_id)
+                candidate, _ = self.evaluated(gates() + [{"name": "speculative_match", "state": state,
+                                                          "detail": "1/2 cases equal plain greedy"}])
+                checks = {c["gate"]: c["status"] for c in from_eval(self.store, self.run_id, candidate)}
+                self.assertEqual(checks["functional"], expected)
 
     def test_a_failed_or_unmeasured_gate_and_low_memory_carry_over(self):
         candidate, _ = self.evaluated(gates(sampling="fail", retrieval="unmeasured"), free=2**20)
@@ -201,19 +215,25 @@ class FromEvalTests(RunFixture, unittest.TestCase):
                     self.assertIn("speed a 5.8 CPU cores", checks["resources"]["rationale"])
 
     def test_a_result_under_other_quality_terms_is_refused(self):
-        candidate, _ = self.evaluated(gates(), requirements={"quality_budget": {"ppl_ratio_max": 1.5}, "exactness": "reported"})
+        candidate, _ = self.evaluated(gates(), requirements={"quality_budget": {"ppl_ratio_max": 1.5}, "exactness": "strict",
+                                                             "speculative_match": "reported"})
         with self.assertRaisesRegex(ValueError, "ran under quality terms .* evaluate the candidate again"):
             from_eval(self.store, self.run_id, candidate)
-        # The run's budget judged in the other mode, or in no stated mode, is refused: the modes' forks, honesty bounds
-        # and prefill limits differ.
+        # The run's budget judged in the other mode, in no stated mode or in the other exactness setting is refused:
+        # the modes' prefill limits differ, and the settings' forks and honesty bounds; so is a result from before the
+        # setting, which states the speculative check as its exactness.
         budget = {"ppl_ratio_max": 1.4, "kld_mean_max": 0.4, "kld_p99_max": 4.0}
-        for requirements in ({"quality_budget": budget, "exactness": "reported", "quality_mode": "preserve"},
-                             {"quality_budget": budget, "exactness": "reported"}):
+        terms = {"quality_budget": budget, "exactness": "strict", "speculative_match": "required"}
+        # ... and a strict result that judged the speculative match reported: strict judges it required.
+        for requirements in (terms | {"quality_mode": "preserve"}, terms,
+                             terms | {"quality_mode": "speed", "exactness": "relaxed"},
+                             terms | {"quality_mode": "speed", "speculative_match": "reported"},
+                             {"quality_budget": budget, "exactness": "reported", "quality_mode": "speed"}):
             # Each in a run of its own: every candidate's first plan starts a run without a candidate on the ladder.
             self.run_id = self.store.create(self.data)["run"]["run_id"]
             self.directory = self.store.directory(self.run_id)
             other, _ = self.evaluated(gates(), requirements=requirements)
-            with self.assertRaisesRegex(ValueError, "the run's are .*'quality_mode': 'speed'"):
+            with self.assertRaisesRegex(ValueError, "the run's are .*'exactness': 'strict'.*'quality_mode': 'speed'"):
                 from_eval(self.store, self.run_id, other)
         with self.assertRaisesRegex(ValueError, "no retained Eval result for attempt-0009"):
             from_eval(self.store, self.run_id, other, "attempt-0009")
@@ -557,11 +577,11 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
         candidate = self.served()
         calls = []
 
-        modes = []
+        settings = []
 
-        def smoke(served_, port, log, reference=None, full=True, lower=True, mode=None):
+        def smoke(served_, port, log, reference=None, full=True, lower=True, exactness=None):
             calls.append(("run" if full else "") + ("lower" if lower else ""))
-            modes.append(mode)   # the run's quality mode, in which smoke judges a decode gap
+            settings.append(exactness)   # the run's exactness setting, in which smoke judges a decode gap
             return ([{"name": "smoke_causal", "state": "passed", "detail": "13 prefixes"}] if full else []) + (
                 [{"name": "smoke_causal@49152", "state": "failed", "detail": "prefix of 17 tokens"}] if lower else [])
 
@@ -577,7 +597,7 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
             result = served.serve(self.store, self.run_id, candidate, port=0, check=True, data=self.directory)
         (check,) = result["checks"]
         self.assertEqual(calls, ["run", "full context", "precheck", "lower"])
-        self.assertEqual(modes, ["speed", "speed"])   # the run's request names no mode: speed
+        self.assertEqual(settings, ["strict", "strict"])   # the run's request names no setting: strict
         self.assertEqual(check["status"], "failed")
         self.assertIn("smoke_causal@49152 failed", check["rationale"])
         calls.clear()
@@ -591,21 +611,21 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
         fake = SimpleNamespace(kv_tokens=262144, opened_at=65536, timeout=60,
                                open=lambda tokens=None: opened.append(tokens) or (None, None, 9))
         ran = []
-        with patch("crit_smoke.run", lambda client, log=None, reference=None, quality_mode=None: ran.append(reference) or
+        with patch("crit_smoke.run", lambda client, log=None, reference=None, exactness=None: ran.append(reference) or
                    [{"name": "causal", "state": "passed", "detail": ""}]):
             items = served._smoke(fake, 9, lambda line: None, {"texts": "recon's"})
         self.assertEqual([item["name"] for item in items], ["smoke_causal@65536", "smoke_causal"])
         self.assertEqual(ran, [{"texts": "recon's"}] * 2)   # recon's smoke reference judges both passes
         self.assertEqual(opened, [262144])                 # once, to the run's context; not back to the lower one
         fake.opened_at, opened[:] = 262144, []
-        with patch("crit_smoke.run", lambda client, log=None, reference=None, quality_mode=None: [{"name": "causal", "state": "passed",
+        with patch("crit_smoke.run", lambda client, log=None, reference=None, exactness=None: [{"name": "causal", "state": "passed",
                                                                                "detail": ""}]):
             items = served._smoke(fake, 9, lambda line: None)
         self.assertEqual([item["name"] for item in items], ["smoke_causal", "smoke_causal@65536"])
         self.assertEqual(opened, [65536])
         # serve --check's two passes: the run's context where the engine is, then the lower one, opened once
         fake.opened_at, opened[:] = 262144, []
-        with patch("crit_smoke.run", lambda client, log=None, reference=None, quality_mode=None: [{"name": "causal", "state": "passed",
+        with patch("crit_smoke.run", lambda client, log=None, reference=None, exactness=None: [{"name": "causal", "state": "passed",
                                                                                "detail": ""}]):
             first = served._smoke(fake, 9, lambda line: None, lower=False)
             self.assertEqual(opened, [])

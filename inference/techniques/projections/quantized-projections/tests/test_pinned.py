@@ -201,7 +201,7 @@ class PinnedTests(PluginTestCase):
         plugin = self.registry()["quantized-projections"]
         from crit_plugins.assemble import load_module
         memory = load_module(plugin).memory(OnCuda(), {})
-        self.assertEqual(memory, {"device": self.matrices.BUFFER_BYTES})
+        self.assertEqual(memory, {"device": self.matrices.BUFFER_BYTES + self.matrices.LANE_BYTES})
         self.assertGreaterEqual(self.matrices.BUFFER_BYTES, self.matrices.GEMM_BYTES + self.matrices.WORKSPACE_BYTES)
 
 

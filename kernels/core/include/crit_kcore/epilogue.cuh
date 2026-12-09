@@ -64,6 +64,20 @@ __device__ __forceinline__ float softcapped_swiglu(float gate, float up, float g
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
+// torch's sigmoid on CUDA, bit for bit: 1 / (1 + exp(-x)) by the CUDA math library's expf and IEEE operations.
+__device__ __forceinline__ float sigmoid_torch(float x) { return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x))); }
+
+// A gated add's value, x + act(g) y in FP32 with the product rounded before the sum (never one fused multiply-add):
+// act kGateSigmoid torch's sigmoid of g (sigmoid_torch), kGateItself g, kNoGate x + y. The bits of torch's
+// x.float() + act(g.float()) * y.float() for these activations (fused-norms' gated_add, whose Triton kernel computes
+// crit_kcore.epilogue.gated_add: the same operations).
+constexpr int kNoGate = -1, kGateSigmoid = 3, kGateItself = 4;
+__device__ __forceinline__ float gated_add(float x, float y, float g, int act) {
+    if(act == kGateSigmoid) y = __fmul_rn(sigmoid_torch(g), y);
+    else if(act == kGateItself) y = __fmul_rn(g, y);
+    return __fadd_rn(x, y);
+}
+
 // ------------------------------------------------------------------------------------------- stores
 
 // The output types an epilogue stores in, by a runtime kind.
@@ -76,6 +90,13 @@ __device__ __forceinline__ void store(void* out, Out kind, size_t at, float v) {
     if(kind == Out::f32) static_cast<float*>(out)[at] = v;
     else if(kind == Out::bf16) static_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16_rn(v);
     else static_cast<__half*>(out)[at] = __float2half_rn(v);
+}
+
+// A value of a tensor of a runtime kind (FP32, BF16, FP16) as FP32: an epilogue's other operand.
+__device__ __forceinline__ float load(const void* in, Out kind, size_t at) {
+    if(kind == Out::f32) return static_cast<const float*>(in)[at];
+    if(kind == Out::bf16) return __bfloat162float(static_cast<const __nv_bfloat16*>(in)[at]);
+    return __half2float(static_cast<const __half*>(in)[at]);
 }
 
 // An m16 x n8 accumulator fragment (c[i] at row r0 + gid + 8 (i >> 1), column c0 + 2 tig + (i & 1), mma.cuh) into a

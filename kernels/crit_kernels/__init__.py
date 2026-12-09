@@ -29,7 +29,7 @@ def parser():
     make.add_argument("--column-invariant", choices=("yes", "no"))
     make.add_argument("--repeatable", choices=("yes", "no"), default="yes",
                       help="no: the kernel may give other bits on a repeat (atomics, a split the workload chooses); "
-                           "the check judges repeats within the tolerance. For quality mode speed engines")
+                           "the check judges repeats within the tolerance. For engines in the exactness setting relaxed")
     make.add_argument("--tolerance", type=float)
     make.add_argument("--root", type=Path, default=Path("work/kernels"))
     make.add_argument("--starter", action="store_true",
@@ -84,11 +84,13 @@ def parser():
     gate.add_argument("--shapes", type=Path, help="instead of --model: a JSON file {structure: [shape, ...]}")
     gate.add_argument("--structure", action="append", help="only this structure (repeatable)")
     gate.add_argument("--tuning", type=Path, help="a tuning file crit kernels sweep wrote (default: the default knobs)")
-    gate.add_argument("--arch", action="append", help="the limits gate's architectures (default: the kernel.json "
-                                                      "capabilities; nvcc names)")
-    gate.add_argument("--no-limits", action="store_true", help="leave out the limits gate (it builds for every architecture)")
-    gate.add_argument("--limits-only", action="store_true", help="only the limits gate: build for every architecture "
-                                                                  "and check each one's limits, with no GPU (CI's check)")
+    gate.add_argument("--arch", action="append", help="the limits and pdl gates' architectures (default: the "
+                                                      "kernel.json capabilities; nvcc names)")
+    gate.add_argument("--no-limits", action="store_true", help="leave out the limits and pdl gates (they build for "
+                                                                "every architecture)")
+    gate.add_argument("--limits-only", action="store_true", help="only the limits and pdl gates: build for every "
+                                                                  "architecture and read each one's limits and waits, "
+                                                                  "with no GPU (CI's check)")
     gate.add_argument("--controls", action="store_true", help="run the planted controls instead: each must fail its gate")
     ranked = sub.add_parser("rank", help="crit's kernels by the share of a kernel trace's time they took (crit eval "
                                          "kernels, crit run ... profile), from each kernel.json's launches: what to "
@@ -175,10 +177,10 @@ def main(argv=None):
             if not args.kernel:
                 raise ValueError("name the kernel (or --controls)")
             if args.limits_only:
-                from .gates import gate_limits
-                limits = gate_limits(args.kernel, args.arch)
-                result = {"kernel": args.kernel, "structures": {}, "limits": limits,
-                          "passed": limits["verdict"] != "fail"}
+                from .gates import build_gates
+                found = build_gates(args.kernel, args.arch, log=lambda line: print(line, file=sys.stderr))
+                result = {"kernel": args.kernel, "structures": {}, **found,
+                          "passed": all(g["verdict"] != "fail" for g in found.values())}
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
                 return 0 if result["passed"] else 1
             if not args.model and not args.shapes:

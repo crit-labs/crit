@@ -199,10 +199,41 @@ __device__ __forceinline__ float split_sum(const float* base, size_t stride, int
   return v;
 }
 
-// splits > 1: every output's partial sums added in split order and finished, one thread an output (a glu pair: gate
-// rows n % 16 < 8, each up row 8 past it), launched after the tiles' kernel as its programmatic dependent. A launch of
-// its own because a tile's last CTA doing it (after a fence, a counter and a barrier, 32 warps' worth of loads in one
-// CTA) took as long as the products of a narrow matrix: 4 of 10 us for 272 x 8192 at 8 rows, 33 of 47 us at 64.
+// splits > 1 at up to kFoldRows rows (p.fold): the row tile's last CTA to store its parts (a fence, its tile's counter,
+// which it sets back to zero, and a barrier) adds every output's parts of the tile in split order and finishes them,
+// as split_sums_kernel does: the same bits, one launch less a call.
+template <int WF, int ACT>
+__device__ __forceinline__ void fold_tile(const Problem& p, int first, int rows) {
+  __shared__ int last;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(p.counters + blockIdx.x, 1) == p.splits - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  if (threadIdx.x == 0) p.counters[blockIdx.x] = 0;   // every part has counted: ready for the next call
+  const size_t stride = (size_t)p.M * p.N;
+  if (p.glu) {   // one thread a (gate, up) pair: gate rows n % 16 < 8, each up row 8 past it
+    const int pairs = rows / 2;
+    for (int i = threadIdx.x; i < p.M * pairs; i += blockDim.x) {
+      const int tok = i / pairs, h = i - tok * pairs, n = first + (h >> 3) * 16 + (h & 7);
+      if (n >= p.N) continue;
+      const float* base = p.partial + (size_t)tok * p.N + n;
+      finish_glu<WF, ACT>(p, tok, n, split_sum(base, stride, p.splits), split_sum(base + 8, stride, p.splits));
+    }
+    return;
+  }
+  for (int i = threadIdx.x; i < p.M * rows; i += blockDim.x) {
+    const int tok = i / rows, n = first + (i - tok * rows);
+    if (n < p.N) finish<WF, ACT>(p, tok, n, split_sum(p.partial + (size_t)tok * p.N + n, stride, p.splits));
+  }
+}
+
+// splits > 1 past kFoldRows rows: every output's partial sums added in split order and finished, one thread an output
+// (a glu pair: gate rows n % 16 < 8, each up row 8 past it), launched after the tiles' kernel as its programmatic
+// dependent. A launch of its own there because a tile's last CTA doing it (after a fence, a counter and a barrier, 32
+// warps' worth of loads in one CTA) took as long as the products of a narrow matrix: 4 of 10 us for 272 x 8192 at 8
+// rows, 33 of 47 us at 64.
 template <int WF, int ACT>
 __global__ void __launch_bounds__(256) split_sums_kernel(const Problem p) {
   wait_prior();
@@ -293,6 +324,7 @@ __global__ void __launch_bounds__(kMaxWarps * 32, T <= 2 ? 4 : 1) mma_kernel(con
   }
 
   sums_out<WF, ACT, R, T>(p, c, split, r0, gid, tig);
+  if (p.splits > 1 && p.fold) fold_tile<WF, ACT>(p, tile * rows, rows);
 }
 
 // ---- the staged decode tile (structure decode-tile, knob SW > 0) ----
@@ -426,6 +458,7 @@ __global__ void __launch_bounds__(SW * 32, (T <= 1 ? 16 : 8) / SW) staged_kernel
     for (int st = s_lo; st < s_hi; ++st) step(st, wa, wb, wa, wb);
   }
   sums_out<WF, ACT, R, T>(p, c, split, r0, gid, tig);
+  if (p.splits > 1 && p.fold) fold_tile<WF, ACT>(p, tile * rows, rows);
 }
 
 template <int WF, int ACT, int R, int T>
@@ -479,11 +512,14 @@ constexpr bool tuned_staged() {
 template <int WF, int ACT>
 cudaError_t tiles(const Problem& p, cudaStream_t stream);
 
-// The tiles' kernel, then with splits > 1 the launch that adds their partial sums.
+// The tiles' kernel, then with splits > 1 past kFoldRows rows the launch that adds their partial sums (up to
+// kFoldRows, the tiles' last CTAs add them: fold_tile).
 template <int WF, int ACT>
-cudaError_t by_tile(const Problem& p, cudaStream_t stream) {
+cudaError_t by_tile(const Problem& given, cudaStream_t stream) {
+  Problem p = given;
+  p.fold = p.splits > 1 && p.M <= kFoldRows && crit::kcore::switch_on("CRIT_FOLD");
   const cudaError_t e = tiles<WF, ACT>(p, stream);
-  if (e != cudaSuccess || p.splits == 1) return e;
+  if (e != cudaSuccess || p.splits == 1 || p.fold) return e;
   const int64_t outputs = (int64_t)p.M * (p.glu ? p.N / 16 * 8 : p.N);
   return launch_kernel(split_sums_kernel<WF, ACT>, dim3((unsigned)((outputs + 255) / 256)), dim3(256), stream, p);
 }

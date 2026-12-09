@@ -50,7 +50,11 @@ Read the plugins in this order:
 3. **Every step holds many requests' rows.** `step(rows)` computes prompt chunks and decode rows together, and a row's
    token never depends on the rows beside it, so a reply is the same batched as alone. Its `info()` declares
    `max_concurrency` and its limits.
-4. **Drafting is two more slots.** With `toy-drafter` and `toy-verifier` in the selection, a decode round emits the
+4. **Every plugin that computes the rows' numbers states their level.** `exactness()` in `toy-model`,
+   `toy-projections` and `toy-attention` says how exact their rows are per phase, and `toy-kv` states None for both:
+   its pool only holds the rows. A plugin in such a slot that states nothing labels the engine relaxed, and a strict
+   engine refuses it ([Exactness](../../../docs/PLUGINS.md#exactness)).
+5. **Drafting is two more slots.** With `toy-drafter` and `toy-verifier` in the selection, a decode round emits the
    drafter's tokens per round, the shape a real drafter and verifier take.
 
 `toy-model`'s `prompt_cache` keeps that many ended requests' sequences in Core's

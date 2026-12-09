@@ -60,6 +60,10 @@ namespace crit::kernels::mma_rows {
 constexpr int kMaxRows = 64;     // activation rows a call takes (8 MMA columns at a time)
 constexpr int kMaxWarps = 4;     // warps a CTA (decode tiles keep four CTAs a multiprocessor)
 constexpr int kMaxSplits = 32;
+// Rows up to which a decode tile's parts of K are added by the row tile's last CTA (the counters' fold) rather than
+// by a launch of their own: its loads grow with the rows (measured at 8 rows, 4 of 10 us for 272 x 8192), and a
+// decode call of a few rows has few.
+constexpr int kFoldRows = 4;
 constexpr int kStep = 32;        // K is a multiple of it (a lane's sub-step)
 #ifndef CRIT_MMA_LANE_BYTES
 #define CRIT_MMA_LANE_BYTES 64
@@ -103,7 +107,10 @@ struct Problem {
   std::uint8_t* scratch = nullptr;   // quantized activations: scratch_bytes(M, K), 16-byte aligned
   float* partial = nullptr;          // splits > 1: partial_elements(M, N, splits)
   int* counters = nullptr;           // splits > 1: row_tiles(N, 1, warps) zeros (left zero; calls of more than 32
-                                     // rows take one group a warp), read by the FP4 MMA's tile alone
+                                     // rows take one group a warp), read by the FP4 MMA's tile and by the decode
+                                     // tiles' fold
+  bool fold = false;                 // set by enqueue: splits > 1 at up to kFoldRows rows, a row tile's last CTA
+                                     // adds the parts (no split sums launch)
   std::size_t partial_size = 0;      // the prompt tile: FP32 elements `partial` holds (0: its splits in one CTA)
   int counter_count = 0;             // the prompt tile: `counters` zeros (left zero)
   const float* act_scale = nullptr;  // the FP8 row scales: set by enqueue (in scratch), or the caller's (quantized)

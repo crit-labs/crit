@@ -39,11 +39,14 @@ struct Select {
     float* sout;          // the chosen scores beside them (nullptr: not written)
     int n, k, slice;
     long long stride_s, stride_o;
+    const void* own;      // own_block's list (one slice): each token's position, int64 (own_wide) or int32; nullptr: none
+    int own_wide, block;
 };
 
 // CTA (token t, slice p): the k best of the token's valid scores in positions p x slice .. (p + 1) x slice - 1, at
 // out[t][p x k ..].
 __global__ void __launch_bounds__(kThreads) select_kernel(Select a) {
+    kc::griddep_start();   // a programmatic dependent of the scores' kernel
     extern __shared__ __align__(16) uint32_t slice_smem[];   // the slice's keys, then (candidates) their positions
     __shared__ int hist[4][kBins];   // a digit pass's histogram each (bin 256: the keys that do not count)
     __shared__ int warp_sum[kWarps][2];
@@ -184,19 +187,30 @@ __global__ void __launch_bounds__(kThreads) select_kernel(Select a) {
             ++at;
         }
     }
-    const int written = all_above + min(all_ties, need);
-    for(int j = written + tid; j < a.k; j += kThreads) orow[j] = -1;
+    int written = all_above + min(all_ties, need), width = a.k;
+    if(a.own) {   // own_block_kernel's column: the token's block where it is not complete, right after the picks
+        if(tid == 0) {
+            const long long q = a.own_wide ? static_cast<const long long*>(a.own)[t] : static_cast<const int*>(a.own)[t];
+            long long under = q / a.block;
+            if(q < 0 && under * a.block != q) --under;   // torch's floor (C++ division truncates)
+            orow[written] = (q + 1) % a.block != 0 ? static_cast<int>(under) : -1;
+        }
+        ++written;
+        width = a.k + 1;
+    }
+    for(int j = written + tid; j < width; j += kThreads) orow[j] = -1;
 }
 
 }  // namespace
 
-// The select of `tokens` tokens in `parts` slices of `slice` scores each (parts x slice >= n). 0, or 2 (operands), 3
+// The select of `tokens` tokens in `parts` slices of `slice` scores each (parts x slice >= n); own (one slice): each
+// token's position (int64 where own_wide, else int32), own_block's list written, k + 1 columns. 0, or 2 (operands), 3
 // (a slice past the shared memory a block gets), 5 (the launch).
 extern "C" int crit_si_select(const float* s, const int* pos, const int* ends, int* out, float* sout, int tokens,
                               int parts, int n, int k, int slice, long long stride_s, long long stride_o,
-                              void* stream) {
+                              const void* own, int own_wide, int block, void* stream) {
     if(!s || !out || tokens < 1 || parts < 1 || n < 1 || k < 1 || slice < 1 ||
-       static_cast<long long>(parts) * slice < n || parts > 65535)
+       static_cast<long long>(parts) * slice < n || parts > 65535 || (own && (parts != 1 || block < 1)))
         return 2;
     static kc::PerDevice<int> limit;
     const int most = limit.get([] {
@@ -210,9 +224,9 @@ extern "C" int crit_si_select(const float* s, const int* pos, const int* ends, i
     if(bytes > most - kStatic || slice > kThreads * kRun) return 3;
     static kc::PerDevice<cudaError_t> optin;
     if(kc::shared_memory_optin(optin, select_kernel, most - kStatic) != cudaSuccess) return 3;
-    Select a{s, pos, ends, out, sout, n, k, slice, stride_s, stride_o};
-    select_kernel<<<dim3(tokens, parts), kThreads, static_cast<size_t>(bytes), static_cast<cudaStream_t>(stream)>>>(a);
-    return cudaGetLastError() == cudaSuccess ? 0 : 5;
+    Select a{s, pos, ends, out, sout, n, k, slice, stride_s, stride_o, own, own_wide, block};
+    return kc::launch_programmatic(select_kernel, dim3(tokens, parts), dim3(kThreads), static_cast<size_t>(bytes),
+                                   static_cast<cudaStream_t>(stream), a) == cudaSuccess ? 0 : 5;
 }
 
 // The most scores a slice holds on the current device (a candidate takes twice a score's room).

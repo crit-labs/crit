@@ -24,7 +24,9 @@ class DeviceMatrices:
     head_kept = None   # why an FP8 head stayed as stored (a shape cuBLASLt does not take), for facts()
     trunk, trunk_by, trunk_encoding = "stored", None, None   # the `trunk` option as create() resolved it (asked_trunk)
     trunk_keep = frozenset()   # the roles `trunk_keep` names: held as stored whatever `trunk` says
-    trunk_kept = {}   # role -> why its 16-bit matrices stayed as stored under trunk fp8, for facts()
+    trunk_kept = {}   # role -> why its 16-bit matrices stayed as stored under trunk fp8 or nvfp4, for facts()
+    nvfp4_stored = False   # whether a target matrix the checkpoint stores in NVFP4 is loaded (nvfp4_activations)
+    nvfp4_encoded = {}   # role -> the prompt arithmetic of the target matrices re-encoded to NVFP4 (weight only)
     stored_copies = ()   # (weak reference, device) of each stored 16-bit target matrix re-encoded here, until
     # release_dropped()
     scratch = None        # the engine's scratch (context.scratch), which the calls on its device compute in
@@ -51,7 +53,11 @@ class DeviceMatrices:
         indexer's keys), recorded under trunk_encoding; one whose rows alone the FP8 kernels do not take (not a
         multiple of 16: a stacked product with a sink's 24 rows) is padded with zero rows first (row_padding; its
         products its own rows, a view); another shape the FP8 kernels do not take stays as stored, under trunk_kept
-        (head_kept for the head). encode: for a matrix only a drafter
+        (head_kept for the head). With head or trunk nvfp4 (their auto in quality mode speed with exactness
+        relaxed) the same matrices are re-encoded to NVFP4 instead (device_matrices.reencode: E2M1 codes, an E4M3
+        scale per 16 values, one FP32 global scale; no padding, a matrix whose columns are not a multiple of 16 kept),
+        weight only: no activation scale is calibrated for them, so their rows multiply 16-bit activations, the prompt
+        rows in their role's `prompt` arithmetic (nvfp4_activations). encode: for a matrix only a drafter
         reads (an MTP layer, a draft head; the model plugin passes it only for draft-only roles), the format to
         re-encode the stored one to at load (device_matrices.ENCODINGS: nvfp4, fp8); an nvfp4 one multiplies 16-bit
         activations (no calibrated activation scale), and facts() records the group under draft_encoding (a matrix
@@ -79,6 +85,11 @@ class DeviceMatrices:
                 tensors["weight"][:rows] = weight
             tensors, format = device_matrices.reencode(tensors, format, target, self.device)
             encoded_on = tensors["weight"].device
+            if format == "nvfp4":
+                # No calibrated activation scale: weight only (W4A16), its prompt rows in the `prompt` arithmetic of
+                # its role, as a stored weight-only NVFP4 matrix's (nvfp4_activations, facts' nvfp4_by_role).
+                activations = "bf16"
+                self.nvfp4_encoded = {**self.nvfp4_encoded, role or "trunk": self.roles.get(role, self.prompt)}
             head = role == HEAD_ROLE
             option, by = ("head", self.head_by) if head else ("trunk", self.trunk_by)
             group = (self.head_encoding if head else self.trunk_encoding) or {
@@ -90,6 +101,8 @@ class DeviceMatrices:
                 self.head_encoding = group
             else:
                 self.trunk_encoding = {**group, "roles": sorted({*group.get("roles", ()), role or stored})}
+        elif format == "nvfp4" and not draft:
+            self.nvfp4_stored = True
         if draft:
             stored, before = format, device_matrices.stored_bytes(tensors, format)
             if encode != format.split(":")[0]:
@@ -169,12 +182,12 @@ class DeviceMatrices:
         return found
 
     def target_encoding(self, role):
-        """The format a target matrix of `role` stored in 16 bits is re-encoded to at load (fp8), or None to hold it
-        as stored: the `head` option for the output head (HEAD_ROLE), the `trunk` option for every other role but
-        those trunk_keep names."""
+        """The format a target matrix of `role` stored in 16 bits is re-encoded to at load (fp8, nvfp4), or None to
+        hold it as stored: the `head` option for the output head (HEAD_ROLE), the `trunk` option for every other role
+        but those trunk_keep names."""
         if role == HEAD_ROLE:
-            return "fp8" if self.head == "fp8" else None
-        return "fp8" if self.trunk == "fp8" and role not in self.trunk_keep else None
+            return self.head if self.head in device_matrices.ENCODINGS else None
+        return self.trunk if self.trunk in device_matrices.ENCODINGS and role not in self.trunk_keep else None
 
     def held_bytes(self, format, rows, columns, stored, role=None):
         """The device bytes load() holds a target matrix of `rows` x `columns` in that is stored in `format` and takes
@@ -189,6 +202,8 @@ class DeviceMatrices:
         pad = device_matrices.row_padding(target, rows, columns) if role != HEAD_ROLE else 0
         if device_matrices.encoding_problem(target, rows + pad, columns):
             return int(stored)
+        if target == "nvfp4":   # two codes a byte, an E4M3 scale per 16 values, one FP32 global scale
+            return rows * columns // 2 + rows * columns // 16 + 4
         return (rows + pad) * columns + 4 * (rows + pad)   # fp8:channel: a byte a code, an FP32 scale a row
 
     def release_dropped(self):
@@ -225,7 +240,7 @@ class DeviceMatrices:
             return {"weights": "exact", "activations": self.decode_arithmetic(format), "sums": "fp32"}
         if format == "fp8":
             return {"weights": "exact", "activations": self.fp8_activations, "sums": "fp32"}
-        if self.activations == "nvfp4":
+        if self.nvfp4_activations() == "nvfp4":
             return {"weights": "exact", "activations": "nvfp4", "sums": "fp32"}
         return {"bf16": {"weights": "exact", "activations": "bf16", "sums": "fp32"},
                 "fp16_acc": {"weights": "exact", "activations": "fp16", "sums": "fp16"},
@@ -242,8 +257,15 @@ class DeviceMatrices:
         bf16 (decode_formats' for the formats it names), else the prompt rows' quantization (fp8 rows, nvfp4
         blocks)."""
         weight_only = {"mxfp8": self.mx_activations == "bf16", "bf16": True, "int4_zp": True,
-                       "nvfp4": self.activations == "bf16", "fp8": self.fp8_activations == "bf16"}
+                       "nvfp4": self.nvfp4_activations() == "bf16", "fp8": self.fp8_activations == "bf16"}
         return "bf16" if weight_only[format] or self.decode_formats.get(format, self.decode) == "bf16" else format
+
+    def nvfp4_activations(self):
+        """The activations the target's NVFP4 matrices multiply: the `activations` option's where the checkpoint
+        stores any of them in NVFP4 (or none is loaded yet), else bf16: matrices this plugin re-encoded to NVFP4 from
+        16 bits (head or trunk nvfp4) carry no calibrated activation scale and multiply weight only. Where both are
+        loaded the facts name each re-encoded role's own under nvfp4_by_role."""
+        return self.activations if self.nvfp4_stored or not self.nvfp4_encoded else "bf16"
 
     @property
     def encodings(self):
@@ -251,14 +273,30 @@ class DeviceMatrices:
             self._encodings = {}
         return self._encodings
 
-    def matmul(self, x, matrix, out_dtype=None, *, prompt):
+    def matmul(self, x, matrix, out_dtype=None, *, prompt, prologue=None, epilogue=None):
         """y = x W^T (device_matrices.matmul). prompt (required, the rows' phase): True, a prompt chunk of any length;
-        False, decode rows, at most the facts' row_invariance rows a call (at least DECODE_ROWS)."""
+        False, decode rows, at most the facts' row_invariance rows a call (at least DECODE_ROWS). prologue, epilogue:
+        a fused hook (projections:fused, crit_plugins.fused) where fuses() says the call takes it."""
         if not prompt:
             from crit_plugins.device import DECODE_ROWS, decode_call
             decode_call(x.shape[0], max(DECODE_ROWS, self.invariant or device_matrices.GEMV_ROWS),
                         "quantized-projections")
+        if prologue is not None or epilogue is not None:
+            hook = prologue if prologue is not None else epilogue[0]
+            if hook == "stream_sum" and len(epilogue) > 1 and hasattr(epilogue[1], "shape"):
+                hook = (hook, epilogue[1].shape[1])   # asked with its streams (crit_plugins.fused.SHAPED)
+            if not self.fuses(matrix, hook, x.shape[0], prompt) or (prologue is not None and epilogue is not None):
+                raise ValueError(f"quantized-projections: this call takes no fused {hook} (ask fuses() first)")
+            if out_dtype not in (None, getattr(__import__("torch"), "bfloat16")):
+                raise ValueError("quantized-projections: a fused call writes BF16 rows")
+            return device_matrices.fused_matmul(x, matrix, prologue, epilogue)
         return device_matrices.matmul(x, matrix, out_dtype, prompt=prompt)
+
+    def fuses(self, matrix, hook, rows, prompt):
+        """Whether a matmul of `rows` rows in that phase takes the fused hook `hook` (crit_plugins.fused.HOOKS: NAME
+        or (NAME, *shape)) in its own launch, with the bits of the separate calls (projections:fused): FP8 decode rows
+        on decode-gemv's dot GEMV, unless the option fusion is off."""
+        return getattr(self, "fusion", True) and device_matrices.fuses(matrix, hook, rows, prompt)
 
     def activation_form(self, matrix, rows, prompt):
         """The form a matmul of `rows` rows in that phase reads its rows in where they carry it
@@ -272,9 +310,9 @@ class DeviceMatrices:
         facts' row_invariance rows each row has the bits of the row alone. Prompt rows are exact where every target
         matrix runs the prompt tile (the bits of the same row decoded), row-exact through the fixed-tile and pinned
         GEMMs (the same bits at every prompt length), and repeatable through the native GEMMs and the provider,
-        whose sums follow the tile or the row count. Nothing before a matrix is loaded."""
+        whose sums follow the tile or the row count. None for both phases before a matrix is loaded."""
         if not self.loaded:
-            return {}
+            return {"decode": None, "prompt": None}   # no rows computed yet
         prompt = "exact" if self.exact() else "row-exact" if getattr(self, "prompt_invariant", False) else "repeatable"
         return {"decode": "row-exact", "prompt": prompt}
 
@@ -306,9 +344,9 @@ class DeviceMatrices:
         configuration a matrix shape, row invariant; mma-rows prompt-tile, pinned-gemm, fixed-tile-gemm,
         provider, torch), and
         each draft-only role re-encoded at load (draft_encoding: stored and encoded format, matrices, bytes), and the
-        output head where it was re-encoded to FP8 at load (head_encoding: the same, and what chose it), the other
-        16-bit target matrices re-encoded to FP8 (trunk_encoding: the same, and their roles) and the roles whose
-        matrices trunk fp8 left as stored for their shape (trunk_kept)."""
+        output head where it was re-encoded to FP8 or NVFP4 at load (head_encoding: the same, and what chose it), the
+        other 16-bit target matrices re-encoded so (trunk_encoding: the same, and their roles) and the roles whose
+        matrices trunk left as stored for their shape (trunk_kept)."""
         self.release_dropped()
         exact = self.exact()
         chosen = {}   # what an option left to choose became, and by what
@@ -316,10 +354,14 @@ class DeviceMatrices:
                                     "prompt_rows": bool(self.loaded) and getattr(self, "prompt_invariant", False),
                                     "prompt_exact": exact}}
         if "nvfp4" in self.loaded:
+            acts = self.nvfp4_activations()
             found["nvfp4"] = ("stored" if self.decode_arithmetic("nvfp4") == "nvfp4" else "bf16") if exact else \
-                "stored" if self.activations == "nvfp4" else self.prompt
-            if self.activations != "nvfp4" and self.roles and not exact:
-                found["nvfp4_by_role"] = dict(self.roles)
+                "stored" if acts == "nvfp4" else self.prompt
+            by_role = dict(self.roles) if acts != "nvfp4" and self.roles and not exact else {}
+            if acts == "nvfp4" and self.nvfp4_encoded:   # stored W4A4 beside re-encoded weight-only matrices
+                by_role = {role: "bf16" if exact else prompt for role, prompt in self.nvfp4_encoded.items()}
+            if by_role:
+                found["nvfp4_by_role"] = by_role
         if "fp8" in self.loaded:
             found["fp8"] = ("stored" if self.decode_arithmetic("fp8") == "fp8" else "bf16") if exact else \
                 "stored" if self.fp8_activations == "fp8" else "bf16"
@@ -346,7 +388,8 @@ class DeviceMatrices:
                 **({"head_kept": self.head_kept} if self.head_kept else {}),
                 **({"trunk_encoding": dict(self.trunk_encoding)} if self.trunk_encoding else {}),
                 **({"trunk_kept": dict(self.trunk_kept)} if self.trunk_kept else {}),
-                **({"matrices": [{"N": n, "K": k, "format": f} for n, k, f in sorted(self.shapes)]} if self.shapes else {})}
+                **({"matrices": [{"N": n, "K": k, "format": f} for n, k, f in sorted(self.shapes)]} if self.shapes else {}),
+                "fusion": {"on": getattr(self, "fusion", True), "hooks": sorted(device_matrices.HOOKS)}}
 
 
 class GroupedIntProjections(DeviceMatrices):
@@ -378,34 +421,51 @@ class NVFP4Projections(DeviceMatrices):
 
 
 HEAD_ROLE = "head"   # the role a model plugin loads its output head with
-HEADS = ("auto", "stored", "fp8")
+HEADS = ("auto", "stored", "fp8", "nvfp4")
 
 
-def asked_head(head, mode):
-    """The `head` option under the quality mode the engine states (crit_plugins.kernels.quality_mode): auto is fp8
-    in speed, whose budget starts from an FP8 head, and stored in preserve or where no mode is stated (an engine
-    built outside a run, or before the option). A head set to one way is that way. Returns (head, the mode that
-    chose it or None)."""
+def speed_encoding(mode, setting):
+    """The format auto re-encodes a 16-bit target matrix to under the quality mode and the exactness setting the
+    engine states (crit_plugins.kernels.quality_mode, exactness_setting), and what chose it: nvfp4 in speed with
+    exactness relaxed, a build for the most tokens a second, whose head starts from 4-bit weights (half the bytes FP8
+    reads every decode step; the trunk stays FP8 there, asked_trunk); fp8 in speed otherwise; None (as stored) in
+    preserve or where no mode is stated (an engine built outside a run, or before the option)."""
+    if mode != "speed":
+        return None, None
+    return ("nvfp4", "speed with exactness relaxed") if setting == "relaxed" else ("fp8", "speed")
+
+
+def asked_head(head, mode, setting=None):
+    """The `head` option under the quality mode and exactness setting the engine states (speed_encoding): auto is
+    nvfp4 in speed with exactness relaxed, fp8 in speed otherwise, stored in preserve or where no mode is stated. A
+    head set to one way is that way. Returns (head, what chose it or None)."""
     if head not in HEADS:
         raise ValueError(f"quantized-projections: head is one of {', '.join(HEADS)}, not {head!r}")
     if head != "auto":
         return head, None
-    return ("fp8", mode) if mode == "speed" else ("stored", None)
+    encoded, by = speed_encoding(mode, setting)
+    return (encoded, by) if encoded else ("stored", None)
 
 
-TRUNKS = ("auto", "stored", "fp8")
+TRUNKS = ("auto", "stored", "fp8", "nvfp4")
 
 
-def asked_trunk(trunk, mode):
-    """The `trunk` option under the quality mode the engine states, as asked_head reads `head`: auto is fp8 in
-    speed, which starts from 8-bit target weights wherever they are stored in 16 bits (every decode step reads each
-    of them, and a W8A8 prompt row multiplies at twice the BF16 rate), and stored in preserve or where no mode is
-    stated. Returns (trunk, the mode that chose it or None)."""
+def asked_trunk(trunk, mode, setting=None):
+    """The `trunk` option under the quality mode and exactness setting the engine states: auto is fp8 in speed, with
+    exactness relaxed too, stored in preserve or where no mode is stated. A trunk set to one way is that way. Returns
+    (trunk, what chose it or None).
+
+    Relaxed keeps the trunk in FP8, where the head goes to NVFP4, because a measurement justifies it (AGENTS.md: wider
+    than 4 bits only for a quality failure or a speed loss). Drafter-off greedy decode, 35B hybrid MoE NVFP4, RTX 5090,
+    2026-12-08, two loads a side: weight-only NVFP4 trunk matrices took the step 3.6-4.3 % longer than FP8 ones (head
+    NVFP4 both sides; 4,277/4,227 against 4,103/4,082 us), and the build's ablation had them -16 % at prefill; on the
+    27B hybrid the two measured the same (+0.3 %)."""
     if trunk not in TRUNKS:
         raise ValueError(f"quantized-projections: trunk is one of {', '.join(TRUNKS)}, not {trunk!r}")
     if trunk != "auto":
         return trunk, None
-    return ("fp8", mode) if mode == "speed" else ("stored", None)
+    encoded, by = speed_encoding(mode, setting)
+    return ("fp8", "speed") if encoded else ("stored", None)
 
 
 def role_names(text):
@@ -452,7 +512,7 @@ def asked_gemm(gemm, gemv, asked):
 
 
 def create(context, options, parts):
-    from crit_plugins.kernels import activation, asks, quality_mode
+    from crit_plugins.kernels import activation, asks, exactness_setting, quality_mode
     if options["format"] == "nvfp4":
         found = NVFP4Projections(options["four_over_six"])
     else:
@@ -471,10 +531,11 @@ def create(context, options, parts):
         raise ValueError(f"quantized-projections: {how} gives prompt rows the decode tile's bits: gemv mma "
                          "or fp4, not " + gemv)
     found.roles = prompt_roles(options["prompt_roles"])
-    found.head, found.head_by = asked_head(options["head"], quality_mode())
-    found.trunk, found.trunk_by = asked_trunk(options["trunk"], quality_mode())
+    found.head, found.head_by = asked_head(options["head"], quality_mode(), exactness_setting())
+    found.trunk, found.trunk_by = asked_trunk(options["trunk"], quality_mode(), exactness_setting())
     found.trunk_keep = role_names(options["trunk_keep"])
     found.gemv = gemv
+    found.fusion = options["fusion"] == "auto"
     found.decode = options["decode_activations"]
     found.decode_formats = decode_formats(options["decode_formats"])
     found.rows = options["decode_rows"]
@@ -507,10 +568,10 @@ def resolve(context, options, dry):
     the head, a matrix beside the table (the models core does): its held bytes count, its stored bytes do not (the
     table stays a lookup table)."""
     from crit_core.model import open_model
-    from crit_plugins.kernels import quality_mode
+    from crit_plugins.kernels import exactness_setting, quality_mode
     pricer = DeviceMatrices()
-    pricer.head, _ = asked_head(options["head"], quality_mode())
-    pricer.trunk, _ = asked_trunk(options["trunk"], quality_mode())
+    pricer.head, _ = asked_head(options["head"], quality_mode(), exactness_setting())
+    pricer.trunk, _ = asked_trunk(options["trunk"], quality_mode(), exactness_setting())
     pricer.trunk_keep = role_names(options["trunk_keep"])
     tensors = getattr(open_model(context.model).weights, "tensors", None) or {}
     stored = held = 0
@@ -535,9 +596,12 @@ def resolve(context, options, dry):
 def memory(context, options):
     """The device bytes the plugin's shared buffers take at most (device_matrices.buffers: a prompt GEMM's decode
     workspace, mma-rows' activations, partial sums and counters, the pinned GEMMs' cuBLASLt workspace; each made
-    when a matrix first uses it), on a CUDA device. Matrices are the model's tensors and go through its plan."""
+    when a matrix first uses it), and a branch lane's counters (projections:lanes), on a CUDA device. Matrices are the
+    model's tensors and go through its plan."""
     device = getattr(context, "device", None)
-    return {"device": device_matrices.BUFFER_BYTES} if device is not None and str(device).startswith("cuda") else {}
+    if device is None or not str(device).startswith("cuda"):
+        return {}
+    return {"device": device_matrices.BUFFER_BYTES + device_matrices.LANE_BYTES}
 
 
 def decode_formats(text):

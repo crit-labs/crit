@@ -63,7 +63,7 @@ crit kernels list                                        # every kernel: operati
 crit kernels build ID                                    # build for this GPU with the default knobs (cached)
 crit kernels sweep ID --model CHECKPOINT --out TUNING    # tune the knobs for a model on this GPU
 crit kernels ship ID --tuning TUNING/ID.json             # merge a finished sweep into the kernel's shipped tuning
-crit kernels gates ID --model CHECKPOINT                 # NaN, repeats, tile edges, FP32 sums, every arch's limits
+crit kernels gates ID --model CHECKPOINT                 # NaN, repeats, tile edges, FP32 sums, every arch's limits, PDL waits
 crit kernels report --model A --model B --markdown R.md  # every kernel: gates and speed against its library
 "kernel_tuning": "tuning" in configuration.json            # the package's plugins build with its tuning folder
 CRIT_KERNEL_TUNING=TUNING crit serve ...                 # or, for a try, a folder no package carries
@@ -124,29 +124,35 @@ chooses between a kernel's structures by the level it asks for:
 | Level | A row's bits | Examples |
 | --- | --- | --- |
 | `declared` | the kernel's declared order: the same on the CPU tier, in the decode rows and in a prompt GEMM of that order | int-block-experts' and fp8-block-rows' `rows`, `gemm` and `gemm-staged`, gguf-rows |
-| `exact` | another structure's, named by `bits_of`: a prompt row has the bits of the same token decoded | mma-rows' `prompt-tile` (of `decode-tile`), paged-kv-attention's `fused` (of `window`), grouped-experts' `prompt` (of `decode`) |
+| `exact` | another structure's, named by `bits_of`: a prompt row has the bits of the same token decoded | mma-rows' `prompt-tile` (of `decode-tile`), paged-kv-attention's and latent-attention's `fused` (of `window`), grouped-experts' `prompt` (of `decode`) |
 | `row-exact` | fixed by the shape and the tuning: never the rows beside it, the row count or a prompt chunk's length | decode-gemv's GEMVs, fixed-tile-gemm's `mm`, pinned-gemm, paged-kv-attention's `prefill`, fused-norms |
 | `repeatable` | the same for the same call; they may follow the row count, the chunk's length or the tile | fixed-tile-gemm's `mm-split`, the `gemm-native` structures, paged-kv-attention's `flash-prefill`, recurrent-scans' chunked prefills |
 
-A level keeps what the levels below it keep, and no structure is below `repeatable`. Of the 80 structures 12 are
-declared, 12 exact, 43 row-exact and 13 repeatable; `crit kernels list` shows each one's level (`exactness`, and
+A level keeps what the levels below it keep, and no structure is below `repeatable`. Of the 101 structures 17 are
+declared, 18 exact, 53 row-exact and 13 repeatable; `crit kernels list` shows each one's level (`exactness`, and
 `bits_of` for the exact ones). An engine asks for a level per phase, `decode` (its decode and verify rows) and
-`prompt` (its prompt rows), and where it asks for none the run's quality mode gives it: both `preserve` and `speed`
-ask `exact` (Core's `crit_plugins.exactness`: the levels, `setting()` and `for_quality_mode()`; `crit_kernels.exactness`
-reads a kernel.json against them, `choices()` giving the structures of a kernel a phase may then run), so the modes differ in the precision of what is summed and a lower level is a lever an
-engine pulls itself. For the decode rows `exact` and `row-exact` are one level, the bits a
+`prompt` (its prompt rows), and where it asks for none the run's exactness setting gives it: `strict` (the default)
+asks `row-exact` decode rows and `exact` prompt rows, `relaxed` `repeatable` for both (Core's `crit_plugins.exactness`:
+the levels, the settings, `setting()`, `label()` and `short_of()`; `crit_kernels.exactness` reads a kernel.json against
+them, `choices()` giving the structures of a kernel a phase may then run). The quality mode gives no level: it sets the
+precision and the drift budget, and a strict run refuses a candidate that asks less than strict. For the decode rows `exact` and `row-exact` are one level, the bits a
 prompt row is compared with. An engine package states its levels in its configuration (`"exactness"`), Core tells
 them to the plugins before any is made, the engine's facts say what was asked and what each plugin keeps, and an
 engine that keeps less than it asks is refused ([plugins and exactness](../docs/PLUGINS.md#exactness)); a phase the
-configuration states none for takes its quality mode's level, which `crit run` writes into every candidate and Core's
-loader asks wherever a package loads. A plugin that
+configuration states none for takes its exactness setting's level, which `crit run` writes into every candidate and
+Core's loader asks wherever a package loads. A plugin that
 can run a phase's rows through more than one structure chooses by the level where its option is left `auto`
 (quantized-projections' and host-expert-arithmetic's `prompt_gemm`, the attention plugins' `prompt_reader`,
-gguf-projections' `prompt`, the expert plugins' `prompt_arithmetic`, the recurrences' `prompt_rows`), and every
-plugin states the level its loaded rows keep ([the table](../docs/PLUGINS.md#exactness)).
+gguf-projections' `prompt`, projections-dense's `prompt`, the expert plugins' `prompt_arithmetic`, the recurrences'
+`prompt_rows`), and every plugin in a slot that computes the rows' numbers states the level its loaded rows keep for
+each phase: one that states none labels its engine `relaxed`, and a strict engine refuses it
+([the table](../docs/PLUGINS.md#exactness)).
 
-The level is about the order of the sums, not the precision of the operands: W4A4 or W8A8 activations, 8-bit KV pages
-and FP16 operands are a structure's arithmetic, which its `what` and its operation state.
+A structure's level is about the order of its sums: W4A4 or W8A8 activations, 8-bit KV pages and FP16 operands are its
+arithmetic, which its `what` and its operation state. An engine's row is `exact` only when it also multiplies the
+operands of the decode row of its token: a plugin whose prompt rows quantize what decode keeps in 16 bits (FP8 prompt
+projections), or reassociate it (a chunked recurrence), states them `repeatable` whatever structure runs them
+([precision](../docs/PLUGINS.md#precision)).
 
 **Choosing by what was measured** (`crit_kernels/select.py`). A plugin that picks among structures by speed asks the
 selector instead of keeping measurements in code: `fitting(operation, asked, rows)` gives the structures kernel.json
@@ -198,8 +204,8 @@ What enforces it:
   (decode-gemv's plain sm_120 variant without the hardware E2M1 conversion), a software decode beside the hardware one,
   or the generic path called directly.
 - **Every architecture a kernel claims builds in CI.** The [kernels workflow](../.github/workflows/kernels.yml)
-  compiles every CUDA kernel for every compute capability in its `kernel.json` and runs the `limits` gate, with the CUDA
-  toolkit and no GPU. Compiling is not running: a capability whose kernels have not run on a GPU of it is
+  compiles every CUDA kernel for every compute capability in its `kernel.json` and runs the `limits` and `pdl` gates,
+  with the CUDA toolkit and no GPU. Compiling is not running: a capability whose kernels have not run on a GPU of it is
   compile-checked, and docs say so.
 - **Structures leave only on evidence from more than one GPU.** A structure is removed only when it loses on every
   GPU and shape it was measured on, more than one GPU among them, and another structure covers every GPU it ran on.
@@ -241,7 +247,7 @@ kernel in the workbench, with the library as its yardstick. Three checks catch m
 - **Exactness across column counts.** When speculative output must equal plain greedy, a kernel used for one-token
   decode and multi-column verify must reduce in the same order for every column count. Split counts or tiling that
   depend on column count or context length change greedy output; prefill-only kernels are judged by the quality
-  budget. The same holds for the whole decode step even when exactness is only reported: Eval's honesty check
+  budget. The same holds for the whole decode step even when the speculative match is only reported: Eval's honesty check
   compares a served reply's log-probabilities with the score call's replay of the same tokens, and a replay drafts and
   verifies at other widths than the reply did. Library GEMMs choose their kernel by shape, so a step whose width
   varies (plain steps, shorter verify passes near the end of a reply) gives the same token other arithmetic. Running
@@ -286,7 +292,7 @@ crit-eval measures the folder ([workbench](https://github.com/crit-labs/crit-eva
 `check` compares the kernel with the reference on every shape and column count and requires the same bits on a
 repeat and, when declared, for each column alone (`--repeatable no` declares a kernel that may round differently on a
 repeat, such as atomics or a split the workload chooses: its repeats are then judged within the tolerance, which
-suits an engine in quality mode `speed`, where Eval passes output differences that part at near-ties); `bench` times it and the yardstick on inputs cycled past the L2,
+suits an engine in the exactness setting `relaxed`, where Eval passes output differences that part at near-ties); `bench` times it and the yardstick on inputs cycled past the L2,
 against the floor; its `bench.json` is the evidence an `own` lever's `yardstick` cites.
 
 ## Integrate and verify

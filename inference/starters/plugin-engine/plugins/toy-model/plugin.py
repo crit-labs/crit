@@ -200,6 +200,12 @@ class ToyModel:
     def telemetry(self):
         return self.cache.telemetry() if self.cache is not None else {}
 
+    def exactness(self):
+        """The level of its own arithmetic (crit_plugins.exactness): a token is an integer hash of what its row sees,
+        the same whether the row decodes or prefills, so a prompt row has the bits of the same token decoded (exact)
+        and a decode row's bits are its own (row-exact). Its slots state their own."""
+        return {"decode": "row-exact", "prompt": "exact"}
+
     def score(self, ids, first_target, path="", queries=None, top_k=0):
         targets = range(first_target, len(ids))
         v = self.vocabulary

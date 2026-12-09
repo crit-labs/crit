@@ -668,3 +668,73 @@ def test_other_knobs_give_every_route_the_same_bits():
             ws = other.Workspace(37, 3, experts.E, experts.H, experts.I, dev, width)
             got = other.route_outputs(x, ids, experts.store, None, experts.layout, ws, a4)
             assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (fmt, a4, width)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("activation", ["sigmoid", "none", None])
+@pytest.mark.parametrize("dtypes", [(torch.bfloat16, torch.bfloat16, torch.bfloat16),
+                                    (torch.float16, torch.float32, torch.float32)])
+def test_a_combine_finishes_its_sums_with_the_gated_adds_bits(activation, dtypes):
+    # combine(add=(rows, gate, activation)): the kernel core's gated add in the combine's launch, the bits of
+    # fused-norms' gated_add over the combine's FP32 rows and of torch's own operations (a gate one column of a wider
+    # product's rows, as a padded matrix's product gives it)
+    norms = load("fused-norms")
+    rows_dtype, gate_dtype, out_dtype = dtypes
+    experts = Experts("nvfp4", E=8, seed=3)
+    g = torch.Generator().manual_seed(11)
+    for tokens in (1, 3, 40):
+        x = torch.randn(tokens, experts.H, generator=g).bfloat16().to(dev)
+        ids, w = routes(tokens, 3, experts.E, g)
+        y = experts.rows(x, ids)
+        base = gx.combine(y, ids, w, None, experts.E)
+        shared = (torch.randn(tokens, experts.H, generator=g) * 3).to(rows_dtype).to(dev)
+        gate = None if activation is None else (torch.randn(tokens, 16, generator=g) * 4).to(gate_dtype).to(dev)[:, :1]
+        out = torch.empty(tokens, experts.H, dtype=out_dtype, device=dev)
+        found = gx.combine(y, ids, w, None, experts.E, out=out, add=(shared, gate, activation or "none"))
+        want = norms.gated_add(base, shared, gate, activation=activation or "none", out_dtype=out_dtype)
+        assert torch.equal(found, want), (activation, dtypes, tokens)
+        factor = 1.0 if gate is None else (torch.sigmoid(gate.float()) if activation == "sigmoid" else gate.float())
+        assert torch.equal(found, (base + factor * shared.float()).to(out_dtype)), (activation, dtypes, tokens)
+    with pytest.raises(ValueError, match="activations"):
+        gx.combine(y, ids, w, None, experts.E, add=(shared, gate if gate is not None else shared[:, :1], "silu"))
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("arithmetic,fmt", [("fp4", "nvfp4"), ("fp8", "fp8:block"), ("fp8", "fp8:channel")])
+@pytest.mark.parametrize("tokens,top", [(1, 8), (8, 8), (120, 4)])
+def test_the_plan_beside_the_inputs_gives_the_separate_launches_items_and_operands(arithmetic, fmt, tokens, top,
+                                                                                   monkeypatch):
+    # The one-block plan's calls plan and quantize their inputs in one launch (plan_fp4_inputs, plan_fp8_inputs);
+    # CRIT_MERGE=0 runs the plan and the inputs' launch apart: the same items, operands and rows, bit for bit, with
+    # holes in the ids, experts moved to other slots and an expert whose slot is negative.
+    available = gx.fp4_available() if arithmetic == "fp4" else gx.fp8_available()
+    if not available:
+        pytest.skip(f"the {arithmetic} tensor cores")
+    monkeypatch.setenv("CRIT_PERSISTENT", "0")   # small fp4 calls' one launch (test_fp4.py) runs neither
+    experts = Experts(fmt, E=16, seed=21, a4=arithmetic == "fp4")
+    g = torch.Generator().manual_seed(22)
+    x = torch.randn(tokens, experts.H, generator=g).bfloat16().to(dev)
+    ids, _ = routes(tokens, top, experts.E, g)
+    perm = torch.randperm(experts.E, generator=g)
+    store = torch.zeros(experts.E + 2, experts.store.shape[1], dtype=torch.uint8, device=dev)
+    store[perm + 2] = experts.store
+    slots = (perm + 2).int().to(dev)
+    slots[int(ids.reshape(-1)[ids.reshape(-1) >= 0][0])] = -1   # an expert served elsewhere: its routes skipped
+    done = {}
+    for merge in ("1", "0"):
+        monkeypatch.setenv("CRIT_MERGE", merge)
+        ws = gx.Workspace(tokens, top, experts.E, experts.H, experts.I, dev)
+        y = gx.route_outputs(x, ids, store, slots, experts.layout, ws, arithmetic == "fp4", arithmetic).clone()
+        f = ws.fp4() if arithmetic == "fp4" else ws.fp8()
+        done[merge] = (ws, y, f["x"].clone(), f["xs"].clone())
+    (a, ya, xa, sa), (b, yb, xb, sb) = done["1"], done["0"]
+    count = int(a.item_count)
+    assert count == int(b.item_count) and count > 0
+    assert torch.equal(a.item_slot[:count], b.item_slot[:count])
+    assert torch.equal(a.item_routes, b.item_routes)
+    flat = ids.reshape(-1)
+    kept = ((flat >= 0) & (slots[flat.clamp(min=0)] >= 0)).cpu()
+    assert torch.equal(xa.cpu()[:flat.numel()][kept], xb.cpu()[:flat.numel()][kept])
+    assert torch.equal(sa.cpu()[:flat.numel()][kept], sb.cpu()[:flat.numel()][kept])
+    assert torch.equal(ya.cpu()[kept], yb.cpu()[kept])
+    assert bool(torch.isfinite(ya.cpu()[kept]).all())

@@ -29,7 +29,8 @@ residual through the functions below, which the core runs instead of the residua
 state carries the tapped rows after the residual's own (one more tensor, so a layer-by-layer prompt keeps them as it
 keeps the rest), and the feature is the tapped rows, then the head's rows. A residual gives its running row with
 `row(state)` (the row a layer reads on entry: pre-norm's stream, sandwich's and block-attention's row); one that keeps
-no single row (several streams) gives no row, and a drafter that taps refuses it.
+no single row (several streams) gives the row the layer reads as it runs it (`advance_tapped`), or none, and a
+drafter that taps refuses it.
 """
 DEFAULT = "pre-norm"
 
@@ -53,6 +54,11 @@ def advance(model, layers, i, state, ctx):
     if not model.taps:
         return model.residual.advance(layers, i, state, ctx)
     inner, taps = tuple(state[:-1]), state[-1]
+    if i in model.taps and hasattr(model.residual, "advance_tapped"):
+        # a residual that keeps no single row (several streams) gives the row layer i reads as it runs the layer
+        inner, row = model.residual.advance_tapped(layers, i, inner, ctx)
+        taps = row.clone() if taps is None else model.torch.cat([taps, row], dim=-1)
+        return tuple(inner) + (taps,)
     if i in model.taps:
         # A copy of the first tapped row: the residual may add into its stream in place (a fused add and norm) once
         # the layer has run, and the tap is the row on entry (each later row is copied by the cat).

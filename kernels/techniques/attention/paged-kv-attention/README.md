@@ -12,6 +12,12 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
   byte and an E4M3 scale per 16 values; scale = 1 / g, g = FP32(2688 / max |x|), computed in FP64 as the NVFP4 host
   codec computes it, `crit_plugins.encodings.nvfp4_kv_rows`, code for code). Slots below 0 are skipped. The codes and
   scales equal torch's encoding of the same rule bit for bit (IEEE divisions).
+- **`round_slots`**: a captured round's KV slots in one launch: each position's slot through its round slot's page
+  table (`page * table[s][p // page] + p % page` where `0 <= p <` the slot's capacity, else the dump page's first
+  slot), the round slot `s` given per position or, with `rows`, as the slot of each position's row; either may hold
+  one entry a group of consecutive positions (a row's), which the kernel reads for each of them. Integer bits, the
+  ones attention-state's torch form gives, which took 13 small launches a call (a decode round of a sparse-attention
+  model makes a dozen such calls).
 - **nvfp4 pages** are read by the split and fused launches (`attend`, block lists and fresh rows included) and the
   Triton prompt chunk (`prefill`, `prefill_rows`): a tile's codes and block scales are decoded in registers to the
   queries' 16-bit type (e2m1 * e4m3, exact), the row scale multiplying the scores and probabilities as for `fp8:row`
@@ -55,6 +61,28 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
   rows: row i's tokens `q[starts[i]:starts[i] + counts[i]]` at positions `positions[i]..` over `tables[i]`): each
   block of a row's tokens is the program the row's own launch runs, so a token has the bits `prefill` gives it; its
   block map and metadata cross to the device once a set of rows (every layer of a step takes the same).
+- **`prefill_low`** (structure `low-prefill`, `_low.py`; quality mode speed only, never a default): a causal prompt
+  chunk of one sequence in low precision, after SageAttention2's 8-bit method (Zhang et al., "SageAttention2: Efficient
+  Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization", ICML 2025, arXiv 2411.10958) and, for
+  `qk="fp4"`, SageAttention3's microscaled FP4 Q K^T (arXiv 2505.11594) with MX scales (a power of two per 32 values,
+  what Triton's `dot_scaled` takes) in place of its NVFP4 ones. A tile is `BLOCK_M` rows of the chunk's tokens times a
+  KV head's query heads, so a group's quantized keys and values serve each query head that reads them. Positions go
+  in groups of `group` (32, 64 or 128; the arithmetic's own, so a call argument and not a knob) from position 0:
+  - a group a row sees wholly (every position at or below its own): the row's queries at their own INT8 scale (`qk
+    "int8"`) or as MXFP4 (`"fp4"`), the group's keys smoothed (the group's mean key subtracted, then quantized as the
+    queries) with each row's 16-bit query times the mean added back to its scores; probabilities times 448 and the
+    group's values per channel at amax / 448 as E4M3, multiplied per group with FP32 sums (`pv "fp8"`, the two-level
+    accumulation), or in 16 bits (`pv "16"`); row sums of the FP32 probabilities;
+  - the group holding the row's own position: in the queries' 16-bit type, causal.
+
+  A row's bits therefore follow its own position only: not the chunk's start or length, the prompt's length or the
+  tile (`exactness: row-exact`), as the other prompt chunks promise. Fresh rows, a position read on the device,
+  sinks and log-sum-exps as `prefill` takes them; no sliding window, distance bias or derived keys (`prefill` serves
+  those). `low_prompt()` is the feature check: INT8 from compute capability 8.0, FP8 P V from 8.9, FP4 Q K^T from
+  10.0 (block-scaled FP4 tensor cores; elsewhere `dot_scaled` would emulate it in BF16); it names what a GPU lacks,
+  and the caller keeps the 16-bit chunk beside it. The arithmetic, its FP64 host form and its torch fallback are
+  attention-state's `code/low_precision.py` (`prompt_attention`); the contract's variants `int8-qk`,
+  `int8-qk-fp8-pv` and `fp4-qk-fp8-pv` bound its error against exact attention (crit_kernels.contracts).
 - **`attend(..., flash=True)`, `prefill(..., flash=True)`**: the flash structures (`_flash.py`, its online softmax
   the kernel core's `crit_kcore.attention_softmax`), the mechanisms of FlashInfer's batch prefill over paged KV
   (Apache-2.0) in Triton. A program's query tile packs a row's columns times a KV head's query heads (tile row `j`:
@@ -140,6 +168,14 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
   that carries no value, `out = sum p v / (sum p + e^sink)`, as attention with learned sinks computes it. It is folded
   into a row's final state once, after its partials (the kernel core's `sink` / `softmax_sink2`), so a fused launch
   keeps its split launch's bits; the log-sum-exp counts it; sinks of -inf keep every bit of a launch without them.
+- **Output gates** (`attend(..., gate=)`, `sigmoid_gate(out, gate)`, `EPILOGUES = ("sigmoid_mul",)`): a gated
+  attention's output times sigmoid of its gate, `[tokens][heads][value_dim]` (16-bit or FP32, unit stride in a head's
+  row: a view into the q|gate projection's rows serves). The split launch's merge multiplies each finished row in
+  its store (`_merge_kernel`'s `GATE`), block lists' merge too, so the gate costs no launch; the fused launch and the
+  flash structures without block lists gate their output after, in a launch of the module's own (`_gate_kernel`,
+  which `sigmoid_gate` launches on any output). Either way a row is rounded to the output's dtype first and then
+  multiplied as fused-norms' `sigmoid_mul` multiplies it (the kernel core's `act_mul`, activation 3), so the gated
+  output has the bits of the plain output through `sigmoid_mul(out, gate, out_dtype=out.dtype)`.
 - **Distance bias** (`attend(..., bias=)` split and fused, `prefill(..., flash="cuda", bias=)`): FP32
   `[tokens][heads][extent]`, each token's additive scores (natural log, after the scale) for the positions
   `0 .. extent - 1` behind its own, nothing further back: a relative-position bias the model computes per token. The
@@ -183,7 +219,7 @@ same tolerances as plain keys (`tests/test_derived_keys.py`).
 
 ## Structures and knobs
 
-`kernel.json` lists thirteen structures; their knobs are read at each call from the build's tuning
+`kernel.json` lists fourteen structures; their knobs are read at each call from the build's tuning
 (`_crit_tuning.knobs()`). Every default reproduces the kernel's hand-set rules, so an untuned build runs exactly what
 it ran before; a knob of 0 means "the rule". `write` and `prefill` read their knobs by a row count that is no constant
 of their kernels (the tokens of a step or a prompt chunk): a shape's first call compiles the kernel for every knob set
@@ -204,8 +240,10 @@ its row counts can read, so a prompt chunk of another length compiles nothing.
 | `cuda-window` | D, DV, HQ, HKV, PAGE, KIND | columns | `CHUNK` (0: the GPU's rule, below), `BLOCK_N` (0: 16 over 16-bit pages, 32 over 8-bit pages): order knobs; `WARPS` (row groups of 16 rows; 0: the rule's tile shape, below), `STAGES` (0: one over 16-bit pages and 8-bit pages read in registers, keys and values in buffers of their own; two over 8-bit pages), `VWARPS` (warps a row group; 0: the rule's), `CONVERT` (8-bit pages; 0: in registers, 1: a shared 16-bit block), `RAMP` (0: none; an order knob, below) |
 | `cuda-fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS`, `STAGES`, `VWARPS`, `CONVERT` as `cuda-window`'s, `VSPLIT` (0: one); the block and chunk `cuda-window`'s |
 | `cuda-prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_N` (0: 32), `WARPS` (0: four), `STAGES` (0: two), `SPLITS` (0: about two programs an SM); `exactness: repeatable` |
+| `low-prefill` | D, HQ, HKV, PAGE, KIND, QK, PV, GROUP | chunk tokens | `BLOCK_M` (64 rows: tokens times query heads), `WARPS` (4): order knobs (one value a shape for every chunk length: a group's mean and a row's sums may follow the tile's layout); `STAGES` (0: two) |
 
-KIND is the page kind's number (0 16-bit, 1 `fp8`, 2 `fp8:row`, 3 `int8`), INT8 whether the chunk takes `int8_qk`.
+KIND is the page kind's number (0 16-bit, 1 `fp8`, 2 `fp8:row`, 3 `int8`), INT8 whether the chunk takes `int8_qk`;
+QK 8 (INT8) or 4 (MXFP4), PV 8 (FP8) or 16, GROUP the positions a group of `prefill_low`.
 
 - `split` decides a column's bits (piece size and partition count): `partitions(device, kv_heads, kind, head_dim,
   value_dim)` and `piece_size(head_dim, value_dim, kind, kv_heads)` return the tuning's for the cache's geometry
@@ -279,6 +317,10 @@ knobs. `tests/test_cuda.py` checks the CUDA flash tile the same way (windows of 
 float64 at five head shapes and two page sizes, a column's bits alone, in windows of 2 to 64 columns, packed, fused or
 split and in tiles of 2, 4 or 8 warps, trees, fresh rows, a graph replayed over poisoned positions, prompt chunks split
 or not, at a device position, with fresh rows, and its knobs); the kernel core's `attention_tests.cu` its softmax.
+`tests/test_low_prefill.py` checks `prefill_low` in each arithmetic the GPU takes against the FP64 host form and
+against exact attention within the contract's variant, a row's bits in one chunk and in chunks split elsewhere, a
+shorter chunk, another tile, a device position and a captured graph replayed at another position, fresh rows, sinks,
+log-sum-exps and the feature checks.
 
 `bench.py` holds one bench a structure: the model's attention shape (head widths, query and KV heads, 16-position
 pages) for BF16, `fp8:row` and INT8 pages (other kinds through `--shapes`, e.g. `{"window": [{"D": 128, "DV": 128,

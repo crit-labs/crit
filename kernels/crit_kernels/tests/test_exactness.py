@@ -90,20 +90,36 @@ def test_a_real_kernels_prompt_structures_by_level():
     assert fast == {"gemm-native", "gemm-native-channel", "gemm-native-blocks"}
 
 
-def test_a_setting_takes_what_it_leaves_out_from_the_quality_mode():
-    assert exactness.for_quality_mode("preserve") == {"decode": "exact", "prompt": "exact"}
-    assert exactness.for_quality_mode("speed") == {"decode": "row-exact", "prompt": "row-exact"}
-    assert exactness.setting(quality_mode="preserve") == {"decode": "row-exact", "prompt": "exact"}
-    assert exactness.setting(quality_mode="speed") == {"decode": "row-exact", "prompt": "row-exact"}
-    assert exactness.setting({"prompt": "repeatable"}, "speed") == {"decode": "row-exact", "prompt": "repeatable"}
+def test_a_setting_takes_what_it_leaves_out_from_strict_or_relaxed():
+    assert exactness.EXACTNESS_SETTINGS == ("strict", "relaxed")
+    assert exactness.setting() == {"decode": "row-exact", "prompt": "exact"}
+    assert exactness.setting("strict") == {"decode": "row-exact", "prompt": "exact"}
+    assert exactness.setting("relaxed") == {"decode": "repeatable", "prompt": "repeatable"}
+    assert exactness.setting({"prompt": "repeatable"}) == {"decode": "row-exact", "prompt": "repeatable"}
+    assert exactness.setting({"prompt": "exact"}, "relaxed") == {"decode": "repeatable", "prompt": "exact"}
     assert exactness.setting("declared") == {"decode": "declared", "prompt": "declared"}
-    assert exactness.setting({"prompt": "repeatable"}, "preserve") == {"decode": "row-exact", "prompt": "repeatable"}
+    assert exactness.setting("exact") == {"decode": "row-exact", "prompt": "exact"}
     assert exactness.setting({"decode": "row-exact", "prompt": "exact"}) == {"decode": "row-exact", "prompt": "exact"}
-    for wrong in ({"prompt": "exact"}, {"verify": "exact"}, {"decode": "bitwise", "prompt": "exact"}, "fast"):
+    for wrong in ({"verify": "exact"}, {"decode": "bitwise", "prompt": "exact"}, "fast"):
         with pytest.raises(ValueError):
             exactness.setting(wrong)
     with pytest.raises(ValueError):
-        exactness.for_quality_mode("balanced")
+        exactness.setting(None, "balanced")
+    # The quality mode gives no level.
+    assert not hasattr(exactness, "for_quality_mode") and not hasattr(exactness, "MODE_LEVELS")
+
+
+def test_completed_levels_are_labelled_strict_or_relaxed():
+    assert exactness.label({"decode": "row-exact", "prompt": "exact"}) == "strict"
+    assert exactness.label({"decode": "declared", "prompt": "declared"}) == "strict"
+    assert exactness.label({"decode": "row-exact", "prompt": "row-exact"}) == "relaxed"
+    assert exactness.label({"decode": "repeatable", "prompt": "exact"}) == "relaxed"
+    assert exactness.label(exactness.setting("relaxed")) == "relaxed"
+    with pytest.raises(ValueError):
+        exactness.label({"prompt": "exact"})
+    from crit_plugins.exactness import short_of
+    assert short_of({"decode": "row-exact", "prompt": "row-exact"}, "strict") == {"prompt": "row-exact"}
+    assert short_of({"decode": "repeatable", "prompt": "repeatable"}, "relaxed") == {}
 
 
 @pytest.mark.parametrize("structures,word", [

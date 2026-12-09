@@ -272,6 +272,16 @@ class KeyRowsTests(PluginTestCase):
                 self.assertEqual((tuple(at.shape), tuple(empty.shape)), ((8, 5, 1, 32), (8, 5, 1, 0)))
                 # rows_at in FP32, gather in the compute dtype (BF16)
                 torch.testing.assert_close(at.view(40, 1, 32), got.float(), atol=0.02, rtol=0.01)
+                # rows_at in a dtype: the FP32 rows rounded to it (a BF16 pool's rows as stored)
+                half, _ = pool.rows_at(0, slots.view(8, 5), dtype=torch.bfloat16)
+                self.assertEqual(half.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(half.cpu(), at.to(torch.bfloat16).cpu()), (kernels, dtype))
+                # keys written from a projection's columns (a view of another stride): the same rows
+                wide = torch.randn(40, 3, 32, device=self.dev)
+                pool.write(0, slots, wide[:, 1:2], None)
+                strided, _ = pool.rows_at(0, slots)
+                pool.write(0, slots, wide[:, 1:2].contiguous(), None)
+                self.assertTrue(torch.equal(strided.cpu(), pool.rows_at(0, slots)[0].cpu()), (kernels, dtype))
 
     def test_slots_at_places_rows_of_bound_sequences_without_the_host(self):
         torch = self.torch
@@ -289,6 +299,12 @@ class KeyRowsTests(PluginTestCase):
         self.assertEqual(found[0].tolist(), want[0])
         self.assertEqual(found[1, :2].tolist(), want[1])
         self.assertEqual(int(found[1, 2]), blocks.dump * 4)   # past b's capacity: the dump page
+        # one slot for each row's positions (round_slots of positions' leading shape), or through rows: the same
+        self.assertTrue(torch.equal(blocks.slots_at(slot[:, 0], where), found))
+        bound = torch.tensor([1, 0], device=self.dev)
+        self.assertTrue(torch.equal(blocks.slots_at(bound, where, rows=torch.tensor([1, 0], device=self.dev)), found))
+        with self.assertRaises(ValueError):
+            blocks.slots_at(slot[:, :2], where)
         rows = torch.randn(6, 1, 16, device=self.dev)
         blocks.write(0, found.reshape(-1), rows, None)
         got, _ = blocks.rows_at(0, found[:, :2])

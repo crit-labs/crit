@@ -294,6 +294,7 @@ class RoundState:
         self.top_ids = torch.zeros(rows * cols, max(self.top, 1), dtype=torch.int32, **dev)
         self.top_values = torch.zeros(rows * cols, max(self.top, 1), dtype=torch.float32, **dev)
         self.lp_rows = None   # the log-probability rows (logprob_rows), made by the first round that scores
+        self.positioned = None   # the round view whose draft staged its positions (the verify after it reuses them)
         if self.native is not None:
             layout = self.native.layout()
             self.request_bytes, self.position_word = layout["request"], layout["position"] // 8
@@ -374,9 +375,14 @@ class RoundState:
         """A log-probability launch's scratch, as `scratch`."""
         return self._scratch.take(self.lp_scratch_bytes).view(torch.float64)
 
-    def positions(self, view):
-        """The draw position of each row's column 0 (view.out_count) into the staged requests, on the device."""
-        if self.native is not None:
+    def positions(self, view, verify=False):
+        """The draw position of each row's column 0 (view.out_count) into the staged requests, on the device: a
+        draft's first depth stages them, and the verify of the same round (verify=True) finds them staged (the round's
+        out_count moves only after its accept), so a round copies them once."""
+        if self.native is None:
+            return
+        staged, self.positioned = self.positioned is view, None if verify else view
+        if not (verify and staged):
             words = self.requests.view(torch.int64).view(self.rows, self.request_bytes // 8)
             words[:view.rows, self.position_word].copy_(_out_count(view)[:view.rows])
 
@@ -510,7 +516,7 @@ class RoundSampling:
         if getattr(view, "tree_depths", None) is not None:   # draft-trees' rounds (a tree's node depths)
             return self._tree_predictions(view, state, x, out)
         if state.native is not None:
-            state.positions(view)
+            state.positions(view, verify=True)
             drafts = state.drafts[:rows * width]
             if width:
                 drafts.view(rows, width).copy_(view.drafts[:rows, :width])
@@ -543,7 +549,7 @@ class RoundSampling:
         nodes = width + 1
         depths = view.tree_depths[:rows, :nodes]
         if state.native is not None:
-            state.positions(view)
+            state.positions(view, verify=True)
             index = torch.arange(nodes, device=x.device)[None, :]
             parents = torch.cat([torch.zeros_like(depths[:, :1]), view.tree_parents[:rows, :width]], dim=1)
             bit = torch.ones_like(depths) << index

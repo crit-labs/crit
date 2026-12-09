@@ -21,6 +21,12 @@ class Projections:
         y = torch.cat([x[r:r + 1].float() @ matrix.T for r in range(x.shape[0])])
         return y if out_dtype is None else y.to(out_dtype)
 
+    def exactness(self):
+        """The level its rows keep (crit_plugins.exactness): every row, decode or prompt, is its own call in one
+        order, so a decode row's bits are its own (row-exact) and a prompt row has the bits of the same row decoded
+        (exact)."""
+        return {"decode": "row-exact", "prompt": "exact"}
+
 
 def create(context, options, parts):
     return Projections()

@@ -19,7 +19,9 @@ class HeterogeneousExpertDispatchTests(PluginTestCase):
             experts = self.assemble(USE)["experts"]
             self.assertEqual(experts._prompt_arithmetic(True), arithmetic, asked)
             self.assertEqual(experts._prompt_arithmetic(False), "declared", asked)   # no kernel device part: declared
-            self.assertEqual(experts.exactness(), {})   # no expert loaded: it states no level yet
+            # no expert loaded yet: the options and the kernel already decide the level
+            prompt = "repeatable" if experts._prompt_arithmetic() == "tensor" else "declared"
+            self.assertEqual(experts.exactness(), {"decode": "declared", "prompt": prompt}, asked)
         kernels.use_exactness("exact")   # an option set to one arithmetic is that arithmetic, whatever is asked
         self.assertEqual(self.assemble(USE, {"prompt_arithmetic": "tensor"})["experts"]._prompt_arithmetic(True),
                          "tensor")

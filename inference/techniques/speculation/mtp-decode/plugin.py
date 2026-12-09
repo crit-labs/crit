@@ -15,16 +15,31 @@ def argmax(row):
 class PromptCopyDrafter:
     def __init__(self, options):
         self.options, self.indices = options, {}
+        # Recall (option recall, off at 0): past requests' texts, held before a new request's own tokens.
+        self.recall = prompt_copy.RecallStore(options["recall_store"], options["window"]) \
+            if options["recall"] else None
+        self.recalled = {}   # sequence -> how many recalled tokens its index holds before its own
         self.copies, self._threshold = None, options["override"]
         # Whether this drafter, as configured, asks the model's draft head: copy drafts alone never do, so a model
         # that loads a draft layer for it keeps that layer up for nothing (a model plugin reads this to refuse it).
         self.uses_head = bool(self._threshold)
 
+    def _recalled(self, tokens):
+        """The past text a request with these tokens holds before its own (recall), () without recall."""
+        return self.recall.recall(list(tokens), self.options["recall"]) if self.recall is not None else ()
+
     def start(self, sequence, tokens):
         window = self.options["window"]
+        recalled = self._recalled(tokens)
+        self.recalled[sequence] = len(recalled)
         self.indices[sequence] = prompt_copy.PromptCopyIndex(
-            list(tokens), window=window, history_window=max(window, self.options["history_window"]), max_draft=64,
-            max_tokens=MAX_TOKENS)
+            list(recalled) + list(tokens), window=window, history_window=max(window, self.options["history_window"]),
+            max_draft=64, max_tokens=MAX_TOKENS)
+
+    def reset_recall(self):
+        """Forget every past request's text (a new tenant, an evaluation case of its own)."""
+        if self.recall is not None:
+            self.recall.reset()
 
     def propose(self, sequence, width, head=None):
         index = self.indices[sequence]
@@ -46,7 +61,10 @@ class PromptCopyDrafter:
         self.indices[sequence].append(list(emitted))
 
     def release(self, sequence):
-        self.indices.pop(sequence, None)
+        index = self.indices.pop(sequence, None)
+        skip = self.recalled.pop(sequence, 0)
+        if index is not None and self.recall is not None:
+            self.recall.add(index.tokens[skip:])
 
     # draft:device (crit_plugins.device.DEVICE_EXTENSIONS)
     def reserve(self, rows, widest, vocab, device):
@@ -56,6 +74,7 @@ class PromptCopyDrafter:
         w = self.options["window"]
         self.copies = device_drafts.HistoryCopies(rows, self.options["capacity"], w,
                                                   max(w, self.options["history_window"]), widest, device)
+        self.bound = {}
         return self.copies
 
     def _ring(self):
@@ -70,14 +89,23 @@ class PromptCopyDrafter:
 
     def seed(self, slot, tokens):
         """Round slot `slot`'s tokens so far, positions 0 .. frontier: the prompt and the outputs, the pending token
-        last (the round driver seeds the slot as it binds it). Outside a capture."""
-        self._ring().bind(slot, list(tokens))
+        last (the round driver seeds the slot as it binds it), after the past text recall holds for them. Outside a
+        capture."""
+        tokens = list(tokens)
+        self._ring().bind(slot, tokens, self._recalled(tokens))
+        self.bound[slot] = True
 
     def unbind(self, slot):
-        self._ring().bind(slot, [])
+        """The slot's request ended: with recall its text (the ring's history, read back once) joins the store."""
+        ring = self._ring()
+        if self.recall is not None and self.bound.pop(slot, False):
+            self.recall.add(ring.history(slot))
+        ring.bind(slot, [])
 
     def move(self, source, target):
         self._ring().move(source, target)
+        if hasattr(self, "bound"):
+            self.bound[target] = self.bound.pop(source, False)
 
     def draft(self, view, head=None, sampler=None):
         """view.drafts[:, :width]: each row's copy (PAD past it), or with `override` the head's chain with long copies

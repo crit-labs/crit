@@ -571,9 +571,11 @@ class DFlashDrafter:
         return False
 
     def __init__(self, model, prefix, spec):
-        if not callable(getattr(model.residual, "row", None)):
+        if not (callable(getattr(model.residual, "row", None))
+                or callable(getattr(model.residual, "advance_tapped", None))):
             raise ValueError(f"model-template: a DFlash drafter reads the target's rows at its taps, and the "
-                             f"{model.residual.name} residual keeps no single row (residual.py: row)")
+                             f"{model.residual.name} residual keeps no single row (residual.py: row, or "
+                             f"advance_tapped)")
         self.m, self.companion = model, model.draft_companion
         self.cfg = cfg = settings(self.companion.config)
         if cfg["bias"] or cfg["act"] not in ("silu", "swish"):

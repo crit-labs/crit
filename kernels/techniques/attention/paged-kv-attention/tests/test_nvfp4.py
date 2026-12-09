@@ -5,6 +5,7 @@ attention over the decoded rows, the CUDA tile's window, fused and prompt struct
 same tolerance and invariant bit for bit as their kernel.json says, the Triton flash structures refused, and every
 structure that reads nvfp4 compiled offline for GPUs from sm_80 on (no FP4 instruction is needed: the products run
 in BF16)."""
+import inspect
 import math
 import sys
 from pathlib import Path
@@ -385,7 +386,11 @@ def _compile(kernel, signature, constants, arch, warps=4, stages=2):
     from triton.backends.compiler import GPUTarget
     names = kernel.arg_names
     full = {n: signature.get(n, "constexpr") for n in names}
-    constants = {n: v for n, v in constants.items() if n in names}
+    # A constexpr the test leaves out takes the kernel's own default (PDL 0: no griddepcontrol, which needs sm_90),
+    # as a launch that does not name it does.
+    defaults = {n: p.default for n, p in inspect.signature(kernel.fn).parameters.items()
+                if p.default is not inspect.Parameter.empty and full.get(n) == "constexpr"}
+    constants = {**defaults, **{n: v for n, v in constants.items() if n in names}}
     attrs = {(i,): [["tt.divisibility", 16]] for i, n in enumerate(names) if full[n].startswith("*")}
     source = triton.compiler.ASTSource(fn=kernel, signature=full, constexprs=constants, attrs=attrs)
     return triton.compile(source, target=GPUTarget("cuda", arch, 32), options={"num_warps": warps,

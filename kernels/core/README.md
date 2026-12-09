@@ -80,9 +80,19 @@ Moves bytes, changes no value: `smem_u32`; `ldg16` (zeros when invalid), `ld_str
 mbarrier as TMA copies do), the TMA (`tma_load_1d`, `tma_load_2d`, `tma_load_3d`, `tma_store_2d` with
 `fence_proxy_async`, `tma_store_commit` / `tma_store_wait`, `tma_prefetch_map`) and the host's `make_tensor_map_2d`
 and `make_tensor_map_3d` (a slot store's matrices, one a bundle; cuTensorMapEncodeTiled through the runtime's entry point); programmatic dependent launch (`griddep_wait`,
-`griddep_launch_dependents`, host `launch_programmatic`). Triton: `grouped_tile` (the grouped program order of an
-output's tiles, for L2 reuse). Forms after CUTLASS (BSD-3-Clause) and FlashInfer (Apache-2.0), written from the PTX
-ISA.
+`griddep_launch_dependents`, `griddep_start`: the two at a kernel's top, always safe; host `launch_programmatic`; a
+kernel that reads before its wait reads only what no kernel of a run writes, names itself in kernel.json's
+`loads_before_wait`, and the pdl gate holds its SASS to that).
+Triton: `grouped_tile` (the grouped program order of an output's tiles, for L2 reuse), and programmatic dependent
+launch as `gdc_wait` / `gdc_launch_dependents` with `HAS_GDC` (no-ops where Triton has no griddepcontrol;
+[Kernels that fuse](../TEMPLATES.md#kernels-that-fuse)). Ablation switches (`switch_on(name)`, CUDA and `crit_kcore.load.switch_on`, Python: on
+unless the environment variable is "0", read at each launch, so one process can capture a round each way):
+`CRIT_PDL=0` turns every programmatic launch off (`programmatic_enabled`); `CRIT_FOLD=0` makes a split product add
+its parts in a launch of their own again (mma-rows' decode tiles, decode-gemv's dot path); `CRIT_MERGE=0` runs work
+merged into one launch as its separate launches again (grouped-experts' plan beside its FP4 and FP8 inputs);
+`CRIT_PERSISTENT=0` runs a persistent launch's work (`tasks.cuh`) as the launches it replaces (grouped-experts' FP4
+layer).
+Forms after CUTLASS (BSD-3-Clause) and FlashInfer (Apache-2.0), written from the PTX ISA.
 
 ## device (`device.cuh`)
 
@@ -97,6 +107,22 @@ slot the launch function holds as a static, one a kernel. A kernel that launches
 memory, or sizes a grid by the device, uses these instead of a static of its own. `tests/device_tests.cu` checks them
 on the device: a launch above 48 KB is refused before the opt-in and runs after it.
 
+## tasks (`tasks.cuh`)
+
+The tasks of a persistent launch: work that would be several dependent launches (or one launch's passes with a
+device-wide step between them) as one launch whose blocks take tasks from a queue, a task waiting only on the tasks it
+reads. The grid is the blocks the device holds at once (`resident_ctas`); each block takes tasks in queue order
+(`take_task(sync, slot)`) until the queue is past its last; a task that reads earlier tasks' writes waits on their
+counter (`wait_count(counter, target)`, one thread polls with acquire loads, the block proceeds together) and a task
+counts itself done once its writes are (`count_done(counter)`: the block's barrier, a release fence, an atomic add).
+A task waits only on tasks before it in the queue, which running blocks hold, so a launch cannot deadlock, whatever
+the device holds. The launch's ints (`sync`: [`kTaskQueue`] the next task, [`kTasksOut`] the blocks done, then the
+caller's counters from `kTaskCounters`) start at zero, and the last block out (`end_tasks(sync, ints)`) sets them to
+zero again, so the next launch or a captured graph's replay needs no reset. Writes of this launch are read through L2
+(`__ldcg`), never the read-only path. A task issues the loads that need nothing of this launch (a GEMV's weights)
+before it waits, so the wait overlaps them: the launch boundaries' serial gaps go, not the work. `tests/tasks_tests.cu`
+checks a chain of dependent stages at the resident blocks and at one block, twice without a reset.
+
 ## reduce (`reduce.cuh`, `python/crit_kcore/reduce.py`)
 
 One order per reduction, fixed by its shape: `warp_sum` / `warp_max` / `warp_min` (xor butterflies over WIDTH lanes),
@@ -108,6 +134,17 @@ and `softmax_merge` (a partial (max, sum) into a running one, -inf safe). Triton
 pairwise tree of adjacent elements: the same bits for every layout and warp count, unlike tl.sum) and
 `sum_partials` (partials added in part order).
 
+## routing (`routing.cuh`)
+
+A mixture-of-experts router row's top-k, a warp per token row (`route_row<PER>`, PER the experts a lane holds;
+`route_row_any` picks PER from the experts; `route_per`): softmax or sigmoid scores before or after the selection, a
+correction bias that changes the selection only, renormalization (divide by max(sum + epsilon, floor)), scaling, and
+the weights rounded to BF16 or FP16 (`RouteRule`); the logits FP32, BF16 or FP16; the selection by `warp_argmax`
+(larger key, then the lower id; a NaN row picks the lowest ids at weight 0). Users: topk-routing's launch and
+grouped-experts' one-launch layer, which routes its decode tokens itself (no route launch before it): the same ids and
+weights bit for bit. `tests/routing_tests.cu` checks it against an FP64 reference of every rule and route_row_any
+against route_row at PER 32.
+
 ## radix (`radix.cuh`, `python/crit_kcore/radix.py`)
 
 What a selection that finds a boundary key without sorting shares: `radix_key` / `radix_key_bits` (a float as a uint32
@@ -116,7 +153,7 @@ key of the same order, -0 just below +0, a NaN as 0, below every number) and `ra
 top reaches the target, bins of no mass skipped, the total above it kept; a count or a sum of weights, added in bin
 order); `warp_digit_256(bins, need, clamp)` (one warp's search of a 256-bin count histogram for the need-th largest
 key, a lane 8 bins, no word from other warps). Users: sparse-indexer's selects (CUDA and Triton) and token-sampling's
-full law (its prefix searches). topk-routing keeps repeated warp argmax (`reduce.cuh`): a router row's few experts
+full law (its prefix searches). topk-routing keeps repeated warp argmax (`routing.cuh`): a router row's few experts
 are one warp's registers and its picks are wanted in selection order, which a radix select would sort afterwards.
 
 ## epilogue (`epilogue.cuh`, `python/crit_kcore/epilogue.py`)
@@ -124,7 +161,11 @@ are one warp's registers and its picks are wanted in selection order, which a ra
 `exp_declared` and `swiglu_declared` (crit's declared functions: every step rounded, the same bits on every device
 and on the CPU tiers), `sigmoid` / `silu`, `store` (by type or by a runtime `Out` kind) and `store_c_fragment` (an
 m16n8 accumulator into a row-major matrix, 16-bit pairs as one store, cut at the edges). Triton: `sigmoid` and
-`act(g, ACT)` (silu, gelu, gelu_tanh, sigmoid, identity).
+`act(g, ACT)` (silu, gelu, gelu_tanh, sigmoid, identity), and the element-wise steps fusing kernels share with the
+kernels they replace: `act_mul(g, u, ACT)` (a gated product), `silu_gates(x, inverse)` (a mix's activation and its
+scaled input), `gated_add`, `sigmoid_torch` (torch's sigmoid on CUDA, bit for bit) and `softplus_decay(x, bias, rate)`
+(a gated linear-attention layer's log-decay, torch's softplus), so a GEMV's prologue or epilogue gives fused-norms'
+bits.
 
 ## scan (`scan_columns.cuh`, `scan_stage.cuh`, `scan_chunk.cuh`)
 
@@ -160,6 +201,15 @@ FlashInfer (Apache-2.0).
   end), `probabilities_to_a` (two accumulators as the next m16n8k16 A operand), `softmax_fold2` / `fold_output` (a
   partial state folded in order; an empty one changes no bit), `softmax_sink2` (a sink logit folded last),
   `softmax_finish` and `softmax_lse2`.
+
+## fit (`python/crit_kcore/fit.py`)
+
+`fitted(launch, knobs, smaller, cache, key, selected)`: a Triton launch whose tiles this device's shared memory
+holds. A structure's default knobs, or a tuning made on a GPU of more shared memory, need not fit another GPU; a
+launch out of shared memory steps down along the structure's own `smaller` rule (knobs that change speed only), once a
+geometry, and keeps what it found in the caller's cache. A sweep's selection (`selected`) is launched as it is, so a
+configuration that does not fit fails and the sweep drops it. latent-attention's launches and paged-kv-attention's
+low-prefill use it. Tests: `tests/test_fit.py` (host).
 
 ## exl3 (`exl3.cuh`)
 

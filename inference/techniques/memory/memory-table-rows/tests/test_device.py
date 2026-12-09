@@ -64,9 +64,11 @@ class DeviceTableTests(PluginTestCase):
                     self.skipTest(NO_HOST_MEMORY)
                 plugin = self.assemble(options={"host": host})["embeddings"]
                 a, b = plugin.store(first.to(device)), plugin.store(second.to(device))
-                self.assertTrue(torch.equal(a.lookup(torch.tensor([6, 1], device=device)).cpu(), first[[6, 1]]))
-                self.assertTrue(torch.equal(b.lookup(torch.tensor([8], device=device)).cpu(), second[[8]]))
-                self.assertTrue(torch.equal(plugin.lookup(torch.tensor([2], device=device)).cpu(), second[[2]]))
+                # FP32 rows are held as BF16 (the rows option's default)
+                first16, second16 = first.to(torch.bfloat16), second.to(torch.bfloat16)
+                self.assertTrue(torch.equal(a.lookup(torch.tensor([6, 1], device=device)).cpu(), first16[[6, 1]]))
+                self.assertTrue(torch.equal(b.lookup(torch.tensor([8], device=device)).cpu(), second16[[8]]))
+                self.assertTrue(torch.equal(plugin.lookup(torch.tensor([2], device=device)).cpu(), second16[[2]]))
                 self.assertEqual(plugin.facts()["embeddings"]["tables"], 2)
                 a.close()
                 with self.assertRaisesRegex(ValueError, "closed"):
@@ -125,3 +127,21 @@ class DeviceTableTests(PluginTestCase):
             ids.copy_(torch.tensor([1, 2, 3, 6, 7]))
             graph.replay()
             self.assertTrue(torch.equal(out.cpu(), rows[[1, 2, 3, 6, 7]]))
+
+    def test_a_table_the_plan_put_in_files_is_refused(self):
+        # host memory cannot hold it: lookup-table-rows reads a table from its files
+        torch = __import__("torch")
+        plugin = self.assemble()["embeddings"]
+        with self.assertRaisesRegex(ValueError, "lookup-table-rows reads a table from its files"):
+            plugin.open(torch.zeros(4, 8), 8, torch.float32, self.device(), resident=False)
+
+    def test_tables_are_held_as_the_rows_option_says(self):
+        torch = __import__("torch")
+        rows = torch.randn(6, 16, generator=torch.Generator().manual_seed(7))
+        ids = torch.tensor([5, 0], device=self.device())
+        for option, expected in (("bf16", rows.to(torch.bfloat16)), ("stored", rows)):
+            with self.subTest(rows=option):
+                plugin = self.assemble(options={"rows": option})["embeddings"]
+                self.assertTrue(torch.equal(plugin.store(rows.to(self.device())).lookup(ids).cpu(), expected[[5, 0]]))
+                self.assertEqual(plugin.held_bytes("F32", 6, 16, 384), 384 if option == "stored" else 192)
+                self.assertEqual(plugin.facts()["embeddings"]["rows"], option)

@@ -129,7 +129,9 @@ several sizes and copy budgets in seconds, and with `--profile` also with a pinn
 experts (expert-offload's `pinned`, for a host short of memory: those experts are held on the device alone and the
 replay shows what the core costs in hits); expert-offload's `bench.py` times the plugin alone on the engine's store. A drafting model plugin
 may let its rounds choose their draft width among several captured ones (`Rounds(widths=..., width_policy=...)`),
-sizing every buffer for the widest.
+sizing every buffer for the widest, and verify only the columns each row drafts (`Rounds(packed=True)`,
+model-template's `ragged_verify`: [ragged verify](PLUGINS.md#captured-rounds)), so rows that draft less, or not at
+all, cost less in a batched round.
 
 In `preserve`, Eval's honesty check holds every reply token's log-probability and its alternatives within 0.001
 nats of the same reply scored as fixed text. The reply comes from decode rows and the score from prompt rows, so the
@@ -139,11 +141,11 @@ nat. The library keeps one arithmetic on both paths with three settings: the att
 decode`; attention-state's `fresh_mib: 0`, so a prompt chunk over FP8 or INT8 pages reads its own keys and values
 from the pages; and prompt calls through the projections' decode kernel (chunks of at most
 `invariant_rows(projections)` tokens, or quantized-projections' `tile_rows`). An engine that asks `exact` prompt rows
-(a `preserve` run's candidates do) gets the first and the third from the plugins' `auto` options
+(a `strict` run's candidates do, whatever the quality mode) gets the first and the third from the plugins' `auto` options
 ([plugins and exactness](PLUGINS.md#exactness)) and is refused while `fresh_mib` keeps fresh keys. Prefill then runs
 at the decode kernels'
 rate: on a 33B NVFP4 model on one RTX 5090, 385 tokens a second through the GEMV and 1,024 through the tile, against
-about 2,150 on the prompt path. A `speed` engine's honesty bound is looser, so the prompt reader, fresh chunk keys
+about 2,150 on the prompt path. A `relaxed` engine's honesty bound is looser, so the prompt reader, fresh chunk keys
 and pinned prompt GEMMs fit it.
 
 | Check | What to retain |
@@ -184,6 +186,7 @@ the engine as built on the same cases ([ablation](PLUGINS.md#ablation)).
 | Cache residency: expert-offload's `policy` (`recent`, `ranked`) | `recent` | What the device expert cache holds beside the CPU tier: the experts routed last, or decayed route counts ranked every `swap_period` rounds ([device-expert-cache](../inference/techniques/experts/device-expert-cache/README.md)) |
 | Copy budget: expert-offload's `swaps` | 512 | The most misses a round copies into the cache over the link ([expert-offload tuning](../inference/techniques/experts/expert-offload/README.md#tuning)) |
 | Prompt span: the model plugin's `prefill_chunk` | 512 | The tokens a prompt step takes; the step arena holds a full chunk at the bytes a row the load's calibration measured ([model-template](../models/core/model-template/README.md), [step settings](PLUGINS.md#step-settings-core-decides-the-model-plugin-states-its-limits)) |
+| Fused calls: quantized-projections' `fusion` (`auto`, `off`) | `auto` | Decode projections on the FP8 dot GEMV do streams' mix gates (`silu_gates`) in their own launch: fewer launches a round, the same bits; `off` measures what it is worth ([fused calls](PLUGINS.md#fused-calls)). The GEMV launches as a programmatic dependent either way (decode-gemv) |
 | Planned activations: the model plugin's `activations_mib` | Core's | The device memory the load plans for a step's temporaries before Core measures any step; it does not size the step arena, which the measured steps do ([model-template](../models/core/model-template/README.md)) |
 
 ### Serve concurrent requests
@@ -221,7 +224,7 @@ stage 2, or certified), and within that cap Eval chooses the
 [stages](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#stages) whose requests fit its 45-minute
 budget at the candidate's measured rates. Stage 1: each speed case once, short quality texts, the request history,
 the memory the required context needs. Stage 2 adds repetitions, follow-up turns, the long quality text and the
-long-context curve's first point. Stage 3 the sampled suite, exactness and the follow-up turns again. Only the
+long-context curve's first point. Stage 3 the sampled suite, the speculative match and the follow-up turns again. Only the
 certified Eval serves the required context itself and reopens the engine at a lower context, which the capacity and
 lower-context gates need.
 

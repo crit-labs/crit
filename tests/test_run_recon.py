@@ -396,7 +396,7 @@ class ReconTests(unittest.TestCase):
         self.store, self.run_id, self.directory = store, run_id, store.directory(run_id)
         self.assertEqual(self.candidate({"batch": 1})["configuration"],
                          {"batch": 1, "plugins": selection(),
-                          "exactness": {"decode": "row-exact", "prompt": "row-exact"},
+                          "exactness": {"decode": "row-exact", "prompt": "exact"},
                           "quality_mode": "speed", "prompt_activations": "stored",
                           "vram_headroom_bytes": store.get(run_id)["run"]["spec"]["hardware_constraints"][
                               "vram_headroom_bytes"],

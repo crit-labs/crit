@@ -126,6 +126,11 @@ class NextModel:
                 "replay": True, "speculative": False,
                 **({"prompt_cache": True} if self.cache is not None else {})}
 
+    def exactness(self):
+        """None in both phases (crit_plugins.exactness): every product, norm, attention and recurrence of the rows is a
+        slot's, which states its own level; the model's own arithmetic is element-wise glue, each value its own."""
+        return {"decode": None, "prompt": None}
+
     def telemetry(self):
         return self.cache.telemetry() if self.cache is not None else {}
 
