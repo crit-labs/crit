@@ -42,6 +42,15 @@ class PartitionedDeviceTests(PluginTestCase):
         self.assertEqual(self.assemble(USE, options={"prompt_reader": "decode"})["attention"].device_form.prompt_reader,
                          "decode")
 
+    def test_sparse_partitions_set_the_decode_rows_block_sparse_partitions(self):
+        # 0 keeps attention-state's PIECE_PARTITIONS; a count reaches the device form, which the block-sparse launches
+        # of decode and verify rows take (prompt rows keep PIECE_PARTITIONS)
+        import sys
+        form = self.assemble(USE)["attention"].device_form
+        self.assertEqual(form.sparse_partitions, sys.modules[type(form).__module__].PIECE_PARTITIONS)
+        self.assertEqual(self.assemble(USE, options={"sparse_partitions": 16})["attention"].device_form
+                         .sparse_partitions, 16)
+
     def test_merged_shards_equal_attention_over_the_whole_sequence(self):
         torch = self.torch
         g = torch.Generator().manual_seed(1)

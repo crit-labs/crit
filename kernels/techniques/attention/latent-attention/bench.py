@@ -146,3 +146,25 @@ class Prompt(Window):
 
     def bytes(self, shape, rows):
         return int(shape.get("N", LENGTH)) * (int(shape["R"]) + int(shape["P"])) * 2
+
+
+class Fused(Prompt):
+    """The exact prompt reader (structure fused): the same chunk of `rows` tokens as windows of up to MAX_COLUMNS
+    columns through attend(fused=True), against the same float64 reference: each token the bits of its position
+    decoded (the window structure's; tests/test_latent_attention.py holds them equal); FlashInfer's MLA wrapper with
+    causal prompt rows as the yardstick."""
+    structure = "fused"
+
+    def inputs(self, shape, rows, device):
+        st = super().inputs(shape, rows, device)
+        width = 64   # the module's MAX_COLUMNS
+        starts = torch.arange(0, rows, width, dtype=torch.int32, device=device)
+        st.update(rows_t=torch.zeros_like(starts), starts=starts, firsts=(st["n"] - rows + starts).to(torch.int64),
+                  counts=torch.clamp(rows - starts, max=width).to(torch.int32), columns=min(width, rows))
+        return st
+
+    def run(self, module, st):
+        shape = st["shape"]
+        return module.attend(st["q"], st["cache"], st["tables"], st["rows_t"], st["starts"], st["firsts"],
+                             st["columns"], PAGE, counts=st["counts"], rank=int(shape["R"]), scale=shape.get("scale"),
+                             scales=st["scales"], fused=True)

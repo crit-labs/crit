@@ -184,7 +184,7 @@ class Embeddings:
         self.rec.took("embeddings", format or str(rows.dtype).replace("torch.", ""))
         return SimpleNamespace(lookup=None)
 
-    def open(self, source, width, dtype, device, mapped=False, format=None, scales=None, scale=1.0):
+    def open(self, source, width, dtype, device, mapped=False, format=None, scales=None, scale=1.0, resident=False):
         if format not in TABLE_FORMATS:
             self.rec.refuse(f"lookup-table-rows opens rows of {TABLE_FORMATS}, not {format!r}")
         for item in (source, scales):

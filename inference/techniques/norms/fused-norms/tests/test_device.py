@@ -30,7 +30,8 @@ class FusedNormsDeviceTests(PluginTestCase):
         if record["source"] == "fallback":
             self.assertIsNone(self.norms.kernel)
             self.assertTrue(record["reason"])
-            self.assertEqual(self.norms.exactness(), {})   # the torch fallback states no level
+            # the torch fallback: torch-norms' operations, a row's bits its own and a prompt row the decoded one's
+            self.assertEqual(self.norms.exactness(), {"decode": "row-exact", "prompt": "exact"})
         else:   # tuned (the engine's tuning table) or built (the default knobs)
             self.assertEqual(record["source"] == "tuned", kernels.tuning_file(KERNEL) is not None, record)
             self.assertIsNotNone(self.norms.kernel)
@@ -44,9 +45,11 @@ class FusedNormsDeviceTests(PluginTestCase):
         # residual included, is the kernel's (or torch-norms' where the kernel does not build)
         facts = self.norms.facts()["norms"]
         self.assertEqual(facts["kernel"], KERNEL if self.norms.kernel is not None else "torch fallback")
-        self.assertEqual(set(facts) - {"kernel", "quantize"}, set())   # nothing lacking, nothing composed
-        for name in ("rms_norm", "rms_norm_heads", "silu_mul", "gelu_mul", "stream_add_norm"):
+        self.assertEqual(set(facts) - {"kernel", "quantize", "fusable"}, set())   # nothing lacking, nothing composed
+        for name in ("rms_norm", "rms_norm_heads", "silu_mul", "gelu_mul"):
             self.assertIs(getattr(self.norms, name), getattr(self.norms.source, name), name)
+        # stream_add_norm takes an experts block's routes first (crit_plugins.fused's Routes), then the source's call
+        self.assertIs(self.norms._stream_add_norm, self.norms.source.stream_add_norm)
 
     def test_every_method_follows_the_host_form(self):
         self.conformance.against_rows(self, self.norms, "cuda")

@@ -9,7 +9,7 @@ from crit.cli import default_project, named_project
 from crit.settings import SETTINGS, load as load_settings  # noqa: F401 - the machine's settings, read in crit.settings
 
 from .ladder import eval_refusal
-from .records import exploratory_reason, ineligibility, read_json, safe_path
+from .records import EXACTNESS_SETTINGS, SPECULATIVE_MATCH, exploratory_reason, ineligibility, read_json, safe_path
 from .store import RunStore
 
 
@@ -81,6 +81,11 @@ def parser():
     subs.choices["plan"].description = ("Record the next candidate's plan after the parent's Eval and before any code: "
                                         "needed flags, strategy, levers, forecast and gates; crit freezes the parent's "
                                         "newest Eval and computes the priorities")
+    subs.choices["create"].add_argument("--exactness", choices=EXACTNESS_SETTINGS,
+                                        help="The run's exactness setting, frozen at create (default strict, or the "
+                                             "request's exactness): strict holds a prompt row to the bits of the same "
+                                             "token decoded and every serving check to zero tolerance; relaxed lets a "
+                                             "candidate take the fastest arithmetic order, judged by the drift budget")
     subs.choices["create"].add_argument("--from-engine", type=Path, metavar="ENGINE_DIR",
                                         help="Start from a crit-hub engine: its engines/<owner>/<name>/ folder (card.yaml, "
                                              "card.lock.json, evidence/) is recorded as the run's origin_engine")
@@ -140,7 +145,7 @@ def parser():
                                        "run's model's scores of the fixed texts (scored once into the data)")
     sub.add_argument("--candidate", required=True)
     sub.add_argument("--data", type=Path, required=True, help="Eval data directory prepared from the run's model")
-    sub.add_argument("--only", action="append", choices=["speed", "quality", "exactness", "context", "heldout", "history", "followup"],
+    sub.add_argument("--only", action="append", choices=["speed", "quality", "speculative_match", "context", "heldout", "history", "followup"],
                      help="Run only these Eval parts (repeatable); default all")
     sub.add_argument("--baseline", metavar="RESULT", help="Earlier Eval result to show KPI changes against: a "
                      "candidate's id (its newest completed Eval), a result's path in the run folder "
@@ -258,8 +263,11 @@ def parser():
     sub.add_argument("--attempt-limit", type=int, default=64)
     sub.add_argument("--external-agent-stopped", action="store_true")
     sub.add_argument("--quality-budget", metavar="JSON", help="Amend the drift budget: any of ppl_ratio_max, kld_mean_max, kld_p99_max")
-    sub.add_argument("--exactness", choices=["reported", "required"], help="Amend the speculative exactness mode")
-    sub.add_argument("--approved-by", help="Who approved the amendment (required with --quality-budget or --exactness)")
+    sub.add_argument("--exactness", choices=EXACTNESS_SETTINGS, help="Amend the run's exactness setting")
+    sub.add_argument("--speculative-match", choices=SPECULATIVE_MATCH,
+                     help="Amend whether a speculative engine's greedy output must equal plain greedy decoding")
+    sub.add_argument("--approved-by", help="Who approved the amendment (required with --quality-budget, --exactness or "
+                                           "--speculative-match)")
     sub = subs.add_parser("cost", help="Account the run's build cost from the agent's transcripts: wall time, tokens and "
                                        "API price per candidate, written to cost.json")
     sub.add_argument("--transcript", type=Path, action="append", required=True, metavar="PATH",
@@ -335,6 +343,8 @@ def act(command, args):
                     device = Path(settings["device"]).expanduser()
                     filled["device"] = str(device if device.is_absolute() else args.project / device)
                 payload = {**filled, **payload}
+            if args.exactness is not None:
+                payload = {**(payload if isinstance(payload, dict) else {}), "exactness": args.exactness}
             result = store.create(payload, args.from_engine)
             refusal = eval_refusal(result["run"]["spec"]["model_path"])
             if refusal:
@@ -454,7 +464,9 @@ def act(command, args):
             result = store.select(args.id, args.candidate)
         elif args.action == "resume":
             amend = {key: value for key, value in (("quality_budget", json.loads(args.quality_budget) if args.quality_budget else None),
-                                                   ("exactness", args.exactness), ("approved_by", args.approved_by)) if value is not None}
+                                                   ("exactness", args.exactness),
+                                                   ("speculative_match", args.speculative_match),
+                                                   ("approved_by", args.approved_by)) if value is not None}
             result = store.resume(args.id, args.minutes, args.attempt_limit, args.external_agent_stopped, args.candidates,
                                   amend or None)
         elif args.action == "stop":

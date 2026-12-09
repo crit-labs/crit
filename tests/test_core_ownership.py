@@ -38,6 +38,8 @@ OWNED = {
                          "values": {"decode", "prompt"}, "keys": False},
     "quality modes": {"home": "inference/core/python/crit_plugins/exactness.py", "name": "QUALITY_MODES",
                       "names": ("QUALITY_MODES", "MODE_LEVELS"), "values": {"speed", "preserve"}},
+    "exactness settings": {"home": "inference/core/python/crit_plugins/exactness.py", "name": "EXACTNESS_SETTINGS",
+                           "names": ("EXACTNESS_SETTINGS",), "values": {"strict", "relaxed"}},
     "cancel grace": {"home": "inference/core/python/crit_plugins/steps.py", "name": "GRACE",
                      "names": ("GRACE", "CANCEL_GRACE", "CANCEL_GRACE_SECONDS")},
     "VRAM headroom": {"home": "inference/core/python/crit_plugins/memory.py", "name": "HEADROOM",

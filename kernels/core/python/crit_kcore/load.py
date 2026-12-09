@@ -1,6 +1,37 @@
-"""crit's kernel core for Triton: tile scheduling and loads (kernels/core/README.md, "load")."""
+"""crit's kernel core for Triton: tile scheduling, loads and programmatic dependent launch (kernels/core/README.md,
+"load")."""
+import os
+
 import triton
 import triton.language as tl
+
+try:   # programmatic dependent launch (9.0 on): griddepcontrol.wait / launch_dependents
+    from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
+    HAS_GDC = True
+except ImportError:   # an older Triton: kernels launch without it (their PDL 0), and these do nothing
+    HAS_GDC = False
+
+    @triton.jit
+    def gdc_wait():
+        pass
+
+    @triton.jit
+    def gdc_launch_dependents():
+        pass
+
+
+def switch_on(name):
+    """An ablation's switch: on unless the environment variable `name` is "0", read at each call so one process can
+    capture a round each way (the CUDA launches read it too, load.cuh's switch_on). CRIT_PDL: programmatic launches;
+    CRIT_FOLD: a split product's parts added in its own launch (mma-rows, decode-gemv); CRIT_MERGE: two launches' work
+    merged into one (grouped-experts' plan beside its inputs); CRIT_PERSISTENT: a persistent launch's tasks
+    (tasks.cuh) in place of the launches they replace (grouped-experts' FP4 layer)."""
+    return os.environ.get(name, "1") != "0"
+
+
+def programmatic_enabled():
+    """Whether programmatic launches are on (CRIT_PDL)."""
+    return switch_on("CRIT_PDL")
 
 
 @triton.jit

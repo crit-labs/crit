@@ -70,6 +70,56 @@ def test_scaled_add(ops):
     ok("scaled-add", ops.scaled_add(y, x, 0.5), contracts.reference("scaled-add")(y, x, 0.5))
 
 
+def test_ngram_hash_gives_torchs_rows(ops):
+    reference = contracts.reference("ngram-hash")       # the technique's torch form: integer arithmetic
+    g = torch.Generator(device="cpu").manual_seed(50)
+    for size, per in ((3, 8), (2, 1), (4, 3)):
+        windows = torch.randint(-1, 50, (37, size), generator=g)
+        windows[3, 0] = windows[5, size - 2] = 7          # end tokens inside a window
+        windows[:4, :2] = -1                                # ids before the sequence
+        windows = windows.cuda()
+        heads = (size - 1) * per
+        multipliers = torch.tensor([2 * int(torch.randint(1, 2 ** 40, (1,), generator=g)) + 1
+                                    for _ in range(size)], device="cuda")
+        multipliers[0] = (1 << 62) + 1                       # products past 64 bits wrap
+        sizes = torch.tensor([10007 + 2 * i for i in range(heads)], device="cuda")
+        offsets = torch.cumsum(sizes, 0) - sizes
+        got = ops.ngram_hash(windows, 7, multipliers, sizes, offsets)
+        assert contracts.check("ngram-hash", got, reference(windows, 7, multipliers, sizes, offsets)) is None
+        alone(lambda w: ops.ngram_hash(w, 7, multipliers, sizes, offsets), windows)
+        wide = torch.cat([windows, windows], dim=1)[:, size:]                    # windows at a stride
+        assert torch.equal(ops.ngram_hash(wide, 7, multipliers, sizes, offsets), got)
+
+
+def _row_sum(x):
+    """model-template's row_sum (blocks.py): adjacent pairs added, then the pairs' sums, an odd value joining the next
+    level."""
+    while x.shape[-1] > 1:
+        n = x.shape[-1]
+        pairs = x[..., 0:n - n % 2:2] + x[..., 1:n:2]
+        x = torch.cat([pairs, x[..., n - 1:]], dim=-1) if n % 2 else pairs
+    return x[..., 0]
+
+
+def test_root_gate_gives_the_torch_forms_bits(ops):
+    norms = load("fused-norms")
+    for hidden in (2048, 2000, 7):
+        key, query = randn(51, 6, 4, hidden, dtype=BF16), randn(52, 6, 4, hidden, dtype=BF16)
+        value = randn(53, 6, 2 * hidden, dtype=BF16)[:, hidden:]         # a product's columns, at a stride
+        scale = hidden ** -0.5
+        got = ops.root_gate(key, query, value, scale)
+        gate = _row_sum(key.float() * query.float()) * scale
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        want = norms.sigmoid_mul(value[:, None].expand(6, 4, hidden).contiguous(),
+                                 gate[:, :, None].expand(6, 4, hidden).contiguous(), out_dtype=BF16)
+        assert torch.equal(got, want)        # torch's casts, product, row_sum and root, and sigmoid_mul's product
+        ok("root-gate", got, contracts.reference("root-gate")(key, query, value, scale))
+        alone(lambda k, q, v: ops.root_gate(k, q, v, scale), key, query, value)
+    zero = torch.zeros(6, 4, 64, device="cuda", dtype=BF16)               # d = 0: sign 0, a gate of 0
+    v = randn(54, 6, 64, dtype=BF16)
+    assert torch.equal(ops.root_gate(zero, zero, v, 1.0), (v.float() * 0.5).to(BF16)[:, None].expand(6, 4, 64))
+
+
 def test_summary_mix(ops):
     for n, q in ((0, 1), (3, 1), (5, 3), (2, 4)):
         blocks, h, query = randn(12 + n, 7, n, 2304, dtype=BF16), randn(13, 7, 2304), randn(14 + q, q, 2304)
@@ -171,3 +221,6 @@ def test_other_knobs_keep_the_bounds():
        contracts.reference("span-attention")(q, k, v, first, last))
     h, dynamic, base = randn(41, 5, 8, 2304), randn(42, 5, 8, 2, 144), randn(43, 2, 2304)
     assert torch.equal(other.dynamic_conv(h, dynamic, base, 16), load("row-ops").dynamic_conv(h, dynamic, base, 16))
+    warps = load("row-ops", knobs={"root-gate": {"WARPS": 1}})        # the tree's order is written out: same bits
+    key, query, value = randn(55, 5, 4, 2304, dtype=BF16), randn(56, 5, 4, 2304, dtype=BF16), randn(57, 5, 2304)
+    assert torch.equal(warps.root_gate(key, query, value, 0.02), load("row-ops").root_gate(key, query, value, 0.02))

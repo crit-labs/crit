@@ -48,6 +48,28 @@
       "type": "bool",
       "default": true,
       "description": "device form: the native row reader (built at load); false: Python threads, which a CUDA graph cannot capture"
+    },
+    "rows": {
+      "type": "choice",
+      "default": "bf16",
+      "choices": [
+        "bf16",
+        "stored",
+        "fp8",
+        "nvfp4"
+      ],
+      "description": "how every table is held (table_encoding.py): bf16 (the default), a table stored in 16 or 32 bits held as BF16 (F16 and F32 rounded once; a lookup reads a few rows a token, so a smaller format buys no speed, only room), a table stored quantized (NVFP4, FP8, a GGUF block format) held as stored and decoded on lookup (decoding it once would give the same values in more bytes); stored, every table as the checkpoint stores it; fp8, a 16 or 32-bit table re-encoded at load to E4M3 codes with one FP32 scale a row (about half of BF16's bytes); nvfp4, re-encoded to NVFP4 (about a quarter; rows not whole blocks of 16 values stay BF16). fp8 and nvfp4 are for capacity: a table that then fits the device or host memory instead of files, or reads fewer disk pages. The plan prices each table at the bytes it is held in (held_bytes), and the facts list every table's stored and held form (embeddings.held)"
+    },
+    "place": {
+      "type": "choice",
+      "default": "auto",
+      "choices": [
+        "auto",
+        "device",
+        "host",
+        "files"
+      ],
+      "description": "where every lookup table lives (token embeddings read in place, a block's hashed n-gram rows), read by the model plugin: auto (the default), where its placement plugin's plan puts it (device-placement keeps tables on the device unless off_device names tables., then host memory while it holds them, else files); device, on the device (VRAM); host, in registered host memory (RAM) gathered over the link; files, read where the checkpoint stores it (SSD) by the native row reader, a re-encoded table from the host's cache. A table placed off the device is priced in host memory or left out of the device's plan"
     }
   },
   "sources": {
@@ -62,6 +84,7 @@
   "provides": [
     "embeddings:host",
     "rounds:embeddings",
+    "packed:embeddings",
     "prompts:embeddings",
     "embeddings:gguf"
   ],

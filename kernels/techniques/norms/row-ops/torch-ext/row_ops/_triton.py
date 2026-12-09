@@ -11,6 +11,9 @@ from the build's tuning (kernel.json's knobs).
 """
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
+
+from crit_kcore import epilogue   # the kernel core's activations (kernels/core): root-gate's sigmoid product
 
 
 # -- head-clip ----------------------------------------------------------------------------------------------------------
@@ -72,6 +75,61 @@ def scaled_add_kernel(y_ptr, x_ptr, out_ptr, n, scale, BLOCK: tl.constexpr):
     y = tl.load(y_ptr + i, mask=m, other=0.0).to(tl.float32)
     x = tl.load(x_ptr + i, mask=m, other=0.0).to(tl.float32)
     tl.store(out_ptr + i, ((y + x) * scale).to(out_ptr.dtype.element_ty), mask=m)
+
+
+# -- ngram-hash ---------------------------------------------------------------------------------------------------------
+@triton.jit(do_not_specialize=[])
+def ngram_hash_kernel(w_ptr, m_ptr, s_ptr, o_ptr, out_ptr, stride_w, eos, SIZE: tl.constexpr, PER: tl.constexpr,
+                      BP: tl.constexpr):
+    # One token: its n-grams of 2 .. SIZE ids ending at it hashed to table rows, PER heads an n-gram (ngram_hash's
+    # docstring). Integer arithmetic only: int64 products wrap as torch's do, and a head's remainder takes its
+    # divisor's sign (torch.remainder), so the rows are torch's.
+    r = tl.program_id(0).to(tl.int64)
+    row = w_ptr + r * stride_w
+    p = tl.arange(0, BP)
+    pm = p < PER
+    last = tl.load(row + (SIZE - 1))
+    mixed = tl.where(last < 0, eos, last) * tl.load(m_ptr)
+    ended = last != last   # false: no end token yet
+    for back in tl.static_range(1, SIZE):
+        earlier = tl.load(row + (SIZE - 1 - back))
+        earlier = tl.where(earlier < 0, eos, earlier)
+        ended = ended | (earlier == eos)   # an end token from here back: the n-gram stops at it
+        mixed = mixed ^ (tl.where(ended, eos, earlier) * tl.load(m_ptr + back))
+        heads = (back - 1) * PER + p
+        size = tl.load(s_ptr + heads, mask=pm, other=1)
+        rest = mixed % size
+        rest = tl.where((rest != 0) & ((rest < 0) != (size < 0)), rest + size, rest)
+        tl.store(out_ptr + r * ((SIZE - 1) * PER) + heads, rest + tl.load(o_ptr + heads, mask=pm, other=0), mask=pm)
+
+
+# -- root-gate ----------------------------------------------------------------------------------------------------------
+@triton.jit(do_not_specialize=[])
+def root_gate_kernel(k_ptr, q_ptr, v_ptr, out_ptr, streams, stride_kt, stride_ks, stride_qt, stride_qs, stride_vt, H,
+                     scale, HP: tl.constexpr, LEVELS: tl.constexpr):
+    # One token's row s: d = scale * the sum of key * query in row_sum's order (FP32 products, each rounded on its
+    # own; adjacent pairs added, then the pairs' sums, an odd value joining the next level: the row padded to HP with
+    # -0.0, which every sum keeps as it is), the gate sign(d) * sqrt(max(|d|, 1e-6)) (torch's sign, clamp and IEEE
+    # square root), and the token's value row times sigmoid(gate) by the kernel core's act_mul (fused-norms'
+    # sigmoid_mul), rounded to the output's dtype. The tree's order is written out, so the knobs change no bits.
+    r = tl.program_id(0)
+    t = (r // streams).to(tl.int64)
+    s = (r % streams).to(tl.int64)
+    h = tl.arange(0, HP)
+    m = h < H
+    k = tl.load(k_ptr + t * stride_kt + s * stride_ks + h, mask=m, other=0.0).to(tl.float32)
+    q = tl.load(q_ptr + t * stride_qt + s * stride_qs + h, mask=m, other=0.0).to(tl.float32)
+    x = tl.where(m, libdevice.mul_rn(k, q), -0.0)
+    for _ in tl.static_range(LEVELS):
+        left, right = tl.split(tl.reshape(x, [x.shape[0] // 2, 2]))
+        x = left + right
+    d = tl.sum(x, axis=0) * scale
+    a = tl.abs(d)
+    sign = (d > 0.0).to(tl.float32) - (d < 0.0).to(tl.float32)
+    gate = libdevice.sqrt_rn(tl.where(a < 1e-6, 1e-6, a)) * sign
+    v = tl.load(v_ptr + t * stride_vt + h, mask=m, other=0.0).to(tl.float32)
+    y = epilogue.act_mul(gate, v, 3)   # act 3: sigmoid
+    tl.store(out_ptr + r.to(tl.int64) * H + h, y.to(out_ptr.dtype.element_ty), mask=m)
 
 
 # -- summary-mix --------------------------------------------------------------------------------------------------------

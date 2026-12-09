@@ -100,7 +100,7 @@ class Attention:
         else:
             q = norms.rope(q.contiguous(), positions, rope.freqs, scale=rope.scale)
             k = norms.rope(k.contiguous(), positions, rope.freqs, scale=rope.scale)
-        return q, k, v.contiguous(), gate
+        return q, k, v, gate   # v: the projection's columns where nothing normed it (the pool writes any strides)
 
     def attend(self, q, gate, pool, batch, ctx, t, dtype, **extra):
         if self.window:
@@ -109,9 +109,15 @@ class Attention:
             extra["parents"] = ctx.parents
         if self.sinks is not None:
             extra["sinks"] = self.sinks
+        # each head's output times sigmoid(its gate): in the attention's last launch where it takes the epilogue (the
+        # output is then already in the rows' dtype), else the norms' call
+        fused = getattr(ctx, "attention_fuses", None)
+        fused = gate is not None and q.dtype == dtype and fused is not None and fused("sigmoid_mul")
+        if fused:
+            extra["epilogue"] = ("sigmoid_mul", gate)
         a = self.m.attention.forward(self.layer, q, pool, batch, scale=self.scale, **extra)
-        if gate is not None:
-            a = self.m.norms.sigmoid_mul(a, gate, out_dtype=dtype)       # each head's output times sigmoid(its gate)
+        if gate is not None and not fused:
+            a = self.m.norms.sigmoid_mul(a, gate, out_dtype=dtype)
         y = ctx.mm(a.reshape(t, -1).to(dtype), self.o)
         if self.o_bias is not None:
             y = (y.float() + self.o_bias).to(dtype)

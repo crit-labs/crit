@@ -33,6 +33,20 @@
       "max": 262144,
       "description": "tokens of each round slot's history ring on the device: copies search its last capacity - (widest + 1) (the host index holds the whole context); more than the history window and 64 past the widest round"
     },
+    "recall": {
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 65536,
+      "description": "0: copies from the request's own text only; N: also from past requests' texts (prompt and output), the ones that share the most windows with the context, at most N tokens of them held before the request's own (the device ring needs room for them: capacity)"
+    },
+    "recall_store": {
+      "type": "int",
+      "default": 1048576,
+      "min": 1,
+      "max": 1073741824,
+      "description": "tokens of past requests' texts recall keeps, the oldest leaving first"
+    },
     "override": {
       "type": "int",
       "default": 0,

@@ -237,6 +237,13 @@ class RoundBatchTests(unittest.TestCase):
         self.assertEqual(batch.slots_t.tolist(), [0, 1])
         self.assertEqual(batch.frontier_t.tolist(), [10, 20])
         self.assertEqual((batch.tokens_t.data_ptr(), batch.positions_t.data_ptr()), addresses)
+        # every width's rows and row starts (constants a fill takes a prefix of)
+        for rows, width in ((4, 3), (3, 0), (1, 1)):
+            batch.fill(rows, width, frontier, columns)
+            self.assertEqual(batch.rows_t.tolist(), [r for r in range(rows) for _ in range(width + 1)])
+            self.assertEqual(batch.starts_t.tolist(), [r * (width + 1) for r in range(rows + 1)])
+            self.assertEqual(batch.positions_t.tolist(), [int(frontier[r]) + c for r in range(rows)
+                                                          for c in range(width + 1)])
         with self.assertRaises(ValueError):
             batch.fill(5, 1, frontier, columns)
         with self.assertRaises(ValueError):

@@ -183,6 +183,7 @@ PARTIAL_BYTES = 64 << 20   # a 64-row tile call's partial sums for the splits pl
 COUNTERS = 1 << 14
 GEMM_BYTES = 32 << 20      # the pinned prompt GEMMs' cuBLASLt workspace
 BUFFER_BYTES = WORKSPACE_BYTES + SCRATCH_BYTES + PARTIAL_BYTES + 4 * COUNTERS + GEMM_BYTES
+LANE_BYTES = 4 * COUNTERS  # a branch lane's own buffers (crit_plugins.branches): its decode calls' tile counters
 
 
 def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm="provider", gemv="auto",
@@ -1128,11 +1129,12 @@ _BUFFERS = {}
 
 class _Buffers(dict):
     """A device's shared buffers by name, each made the first time it is asked for: the process's, for every engine
-    on the device (process_kept)."""
+    on the device (process_kept); one set a lane (crit_plugins.branches), so calls on a branch's stream never share
+    a buffer with the main stream's."""
 
-    def __init__(self, device):
+    def __init__(self, device, lane=0):
         super().__init__()
-        self.device = device
+        self.device, self.lane = device, lane
 
     def __missing__(self, name):
         import torch
@@ -1141,16 +1143,19 @@ class _Buffers(dict):
                 "partial": lambda: torch.empty(PARTIAL_BYTES // 4, dtype=torch.float32, device=self.device),
                 "counters": lambda: torch.zeros(COUNTERS, dtype=torch.int32, device=self.device),
                 "gemm": lambda: torch.empty(GEMM_BYTES, dtype=torch.uint8, device=self.device)}[name]
-        self[name] = process_kept(self.device, f"buffers.{name}", make)
+        self[name] = process_kept(self.device, f"buffers.{name}" + (f".lane{self.lane}" if self.lane else ""), make)
         return self[name]
 
 
 def buffers(device):
-    """The buffers every matrix on `device` shares (BUFFER_BYTES at most, which the plugin's memory() declares):
-    {name: tensor}, each made at its first use."""
-    key = device_key(device)
+    """The buffers every matrix on `device` shares in the current call's lane (crit_plugins.branches.lane):
+    {name: tensor}, each made at its first use. Lane 0's take BUFFER_BYTES at most; a branch's lane runs decode calls,
+    whose only buffer here is the tile counters (LANE_BYTES; their scratch is the engine's lane scratch). The plugin's
+    memory() declares both."""
+    from crit_plugins.branches import lane
+    key = (device_key(device), lane())
     if key not in _BUFFERS:
-        _BUFFERS[key] = _Buffers(device)
+        _BUFFERS[key] = _Buffers(device, key[1])
     return _BUFFERS[key]
 
 
@@ -1275,6 +1280,90 @@ def activation_form(m, rows, prompt):
     return QUANTIZED.get(acts) if acts in getattr(m.mma, "QUANTIZED", ()) else None
 
 
+# The fused hooks (crit_plugins.fused) a matrix's decode rows take on decode-gemv's dot GEMV: each the kernel core's
+# definition of the norms kernel's arithmetic, so a fused call has the separate calls' bits. The GEMV's act_mul
+# prologue (the gated products silu_mul, gelu_mul, gelu_tanh_mul) is not offered: measured 2 to 4 times the plain
+# GEMV's time at decode shapes (every program makes the activations of its whole K range again), slower than the
+# separate act_mul launch it saves (wsl-evidence 2026-12-07-add-kernel-fusion-to-crit). The gated product is offered
+# as the gate|up product's epilogue instead (act_mul: its halves, each output column's gate and value in one program),
+# and a mix's gated stream sum as the up product's (stream_sum), and a gated-delta layer's decay and beta as its b|a
+# product's (softplus_decay), each where the GEMV has them (GROUPED_EPILOGUES).
+HOOKS = {"silu_gates": ("silu_gates",), "act_mul": ("act_mul",), "stream_sum": ("stream_sum",),
+         "softplus_decay": ("softplus_decay",)}
+ACT_CODES = {"silu": 0, "gelu": 1, "gelu_tanh": 2, "sigmoid": 3, "none": 4}   # crit_kcore.epilogue's act codes
+
+
+def fuses(m, hook, rows, prompt):
+    """Whether a call of `rows` rows in that phase takes `hook` (HOOKS; NAME or (NAME, *shape)) in its own launch:
+    decode rows of an FP8 matrix on the dot GEMV (16-bit activations), which takes every decode row; prompt rows and
+    the other paths do the neighbour's work apart. act_mul, softplus_decay and stream_sum read the matrix's rows as
+    parts (the halves, ("stream_sum", streams)): a matrix of its own rows (none padded at load), the parts dividing
+    them and the GEMV's tile, the streams a count the GEMV takes."""
+    name, shape = (hook, ()) if isinstance(hook, str) else (hook[0], tuple(hook[1:]))
+    if name not in HOOKS or prompt or rows > m.decode_rows or getattr(m, "path", None) != "dot":
+        return False
+    if name == "silu_gates":
+        return True
+    if name not in getattr(m.dot, "GROUPED_EPILOGUES", ()) or getattr(m, "out_rows", None) is not None:
+        return False
+    parts = 2 if name in ("act_mul", "softplus_decay") else (int(shape[0]) if shape else 0)
+    if name == "stream_sum" and parts not in getattr(m.dot, "STREAM_PARTS", ()):
+        return False
+    return parts > 1 and m.rows % parts == 0 and m.dot_plan[0] % parts == 0
+
+
+def fused_matmul(x, m, prologue=None, epilogue=None):
+    """matmul()'s decode rows with a fused hook (fuses() says where), each output the bits the norms kernel gives
+    after the plain product: epilogue ("silu_gates", rank, divisor, scale): (y, w) = silu_gates of the product's rows
+    (y [tokens][rank] BF16, w FP32 [tokens][rows - rank] or None); ("act_mul", activation): y [tokens][rows / 2] BF16,
+    the gated product of its halves; ("stream_sum", streams, activation, scale): y [tokens][dim] BF16, the streams
+    [tokens][S][dim] (BF16) summed under the product as their gates; ("softplus_decay", bias, rate): (decay, beta)
+    FP32 [tokens][rows / 2] each, norms.softplus_decay of the product's halves b | a. A matrix padded at load
+    (out_rows): its own rows' outputs, views of the padded call's (w's row stride the padded rows'; the epilogues
+    over parts not offered)."""
+    import torch
+    from . import device_nvfp4
+    tokens = x.shape[0]
+    if prologue is not None:
+        raise ValueError(f"quantized-projections: no prologue {prologue}")
+    epi, w = None, None
+    width = m.rows
+    name = epilogue[0] if epilogue is not None else None
+    if name is not None and name not in HOOKS:
+        raise ValueError(f"quantized-projections: no epilogue {name}")
+    if name == "silu_gates":
+        _, rank, divisor, scale = epilogue
+        w = torch.empty(tokens, m.rows - rank, dtype=torch.float32, device=x.device) if m.rows > rank else None
+        epi, width = ("silu_gates", rank, divisor, scale, w), rank
+    elif name == "act_mul":
+        epi, width = ("act_mul", ACT_CODES[epilogue[1]]), m.rows // 2
+    elif name == "stream_sum":
+        _, streams, activation, scale = epilogue
+        if streams.dtype != torch.bfloat16 or streams.dim() != 3 or streams.shape[0] != tokens:
+            raise ValueError("quantized-projections: stream_sum's streams are BF16 [tokens][streams][dim]")
+        epi, width = ("stream_sum", streams, ACT_CODES[activation], float(scale)), m.rows // streams.shape[1]
+    elif name == "softplus_decay":
+        _, bias, rate = epilogue
+        w = torch.empty(tokens, m.rows // 2, dtype=torch.float32, device=x.device)
+        epi, width = ("softplus_decay", bias, rate, w), m.rows // 2
+    if x.dtype != torch.bfloat16 or x.stride(-1) != 1:
+        raise ValueError("quantized-projections: a fused call takes BF16 rows of unit column stride")
+    out = torch.empty(tokens, width, dtype=torch.float32 if name == "softplus_decay" else torch.bfloat16,
+                      device=x.device)
+    device_nvfp4._warmed(("dot", m.rows, m.columns, x.dtype, out.dtype, epi is not None), "the FP8 dot GEMV")
+    partial = call_buffers(x.device, "partial")[0]
+    m.dot.gemv_fp8_dot(x, m.tensors["weight"], m.tensors["scale"], out, m.dot_plan, partial, epilogue=epi,
+                       **_dot_counters(x.device, m.dot))
+    if name in ("act_mul", "stream_sum"):
+        return out
+    if name == "softplus_decay":
+        return out, w
+    rows = getattr(m, "out_rows", None)
+    if rows is not None and w is not None:
+        w = w[:, :rows - epilogue[1]] if rows > epilogue[1] else None
+    return out, w
+
+
 def matmul(x, m, out_dtype=None, prompt=False):
     """y [tokens][rows] = x [tokens][columns] W^T, in BF16 (FP16 for a weight-only matrix's fp16_acc prompt rows,
     the format they accumulate in), or in out_dtype when given (FP32 for logits: every path accumulates in FP32, so
@@ -1379,6 +1468,16 @@ def _prompt_tile(x, m, out_dtype):
     return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
 
 
+def _dot_counters(device, module):
+    """The dot GEMV's tile counters (the decode tile's, used by one call at a time in stream order: left zero), with
+    which a call's parts of K are added in the GEMV's own launch, every output's bits unchanged (no reduce launch).
+    Nothing for a build whose gemv_fp8_dot does not take them."""
+    code = getattr(getattr(module, "gemv_fp8_dot", None), "__code__", None)
+    if code is None or "counters" not in code.co_varnames:
+        return {}
+    return {"counters": buffers(device)["counters"]}
+
+
 def _prompt_parts(device, module, acts, partial):
     """mm_prompt's partial sums and counters (the call's partial buffer, taken with its scratch, and the decode
     tile's counters, used by one call at a time in stream order: they are left zero), with which a tile's splits of K
@@ -1434,7 +1533,7 @@ def _decode_rows(x, m, out_dtype):
                           device=x.device)
         device_nvfp4._warmed(("dot", m.rows, m.columns, x16.dtype, out.dtype), "the FP8 dot GEMV")
         m.dot.gemv_fp8_dot(x16, m.tensors["weight"], m.tensors["scale"], out, m.dot_plan,
-                           call_buffers(x.device, "partial")[0])
+                           call_buffers(x.device, "partial")[0], **_dot_counters(x.device, m.dot))
         return _out(out, out_dtype)
     if m.path == "cublaslt":
         return torch.cat([_prompt_rows(x[r:r + 1], m, out_dtype) for r in range(x.shape[0])])

@@ -4,7 +4,7 @@ reference too), each sequence and query row seeded by its own index, a float64 r
 
 Rows: write, tokens; split, decode rows (one column each, 16K positions); window, merge and fused, the columns of four
 rows over 4K positions (flash-window, flash-fused, cuda-window and cuda-fused too); sparse, decode tokens over 16 listed
-blocks of 64 positions; prefill, flash-prefill and cuda-prefill, a chunk's tokens after 1,024 positions. A shape may
+blocks of 64 positions; prefill, flash-prefill, cuda-prefill and low-prefill, a chunk's tokens after 1,024 positions. A shape may
 set the context (N), the batch rows (R) and the chunk's position (P).
 
 Each call is timed as an engine's captured rounds run it, a CUDA graph replay (captured once per configuration, shape
@@ -709,3 +709,40 @@ class CudaPrefill(Prefill):
 
     def valid_for(self, knobs, shape):
         return not int(shape.get("INT8", 0)) and _cuda_fits(shape, knobs["WARPS"] or 4, knobs["BLOCK_N"] or 32, 1)
+
+
+class LowPrefill(Prefill):
+    """The low-precision prompt chunk (prefill_low) over the same chunk and pages, in each arithmetic the GPU takes
+    (low_prompt: FP8 P V from compute capability 8.9, FP4 Q K^T from 10.0), at the default group of 64 positions;
+    checked against the FP64 attention of the 16-bit inputs within its arithmetic's tolerance (crit_kernels.contracts,
+    paged-attention's int8-qk, int8-qk-fp8-pv and fp4-qk-fp8-pv)."""
+    structure = "low-prefill"
+    FORMS = ((8, 16), (8, 8), (4, 8))   # (QK, PV): int8 / 16-bit, int8 / FP8, MXFP4 / FP8
+    NAMES = {8: "int8", 4: "fp4", 16: "16"}
+
+    def shapes(self, model):
+        return [dict(s, QK=qk, PV=pv, GROUP=64) for s in model_shapes(model, value_dim=False) for qk, pv in self.FORMS]
+
+    def inputs(self, shape, rows, device):
+        found = super().inputs(shape, rows, device)
+        found.update(qk=self.NAMES[int(shape["QK"])], pv="fp8" if int(shape["PV"]) == 8 else "16",
+                     group=int(shape.get("GROUP", 64)))
+        return found
+
+    def run(self, module, s):
+        p = s["pages"]
+        return self._replay(module, s, lambda: module.prefill_low(
+            s["q"], p.k, p.v, p.kind, p.tables[0], s["p0"], p.page, qk=s["qk"], pv=s["pv"], group=s["group"],
+            key_scales=p.ks, value_scales=p.vs, multipliers=p.multipliers, out=s["out"]))
+
+    def valid_for(self, knobs, shape):
+        """Where the GPU takes the shape's arithmetic. Whether a configuration's tiles fit the device's shared memory
+        is the compiler's to say: one that does not fails to build and the sweep drops it (an estimate here ruled out
+        every configuration of 256-wide heads on a GPU of 101,376 bytes a block, where the kernel's stages and tiles
+        do fit)."""
+        major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+        return not ((int(shape["PV"]) == 8 and (major, minor) < (8, 9)) or (int(shape["QK"]) == 4 and major < 10))
+
+    def check(self, got, want, s):
+        qk = "fp4" if s["qk"] == "fp4" else "int8"
+        return _close(got[self._picked(s["rows"])], want, f"{qk}-qk" + ("-fp8-pv" if s["pv"] == "fp8" else ""))

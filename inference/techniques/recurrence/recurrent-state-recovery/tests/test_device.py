@@ -66,6 +66,55 @@ class DeviceTests(PluginTestCase):
         self.assertFalse([key for key, made in device.ranges.items() if made in ranges])
         self.assertTrue(all(not made.base for made in ranges))
 
+    def test_a_packed_rounds_rows_have_the_rectangular_rounds_bits(self):
+        """A packed round (crit_plugins.rounds' ragged verify: each row a prefix of its columns) gives each row's
+        columns, its accepted prefix's state and window and the decoding after it the bits of the rectangular round, at
+        every commit strategy (recurrent-scans reads the rows from the round's starts, the torch formula at host
+        offsets outside a capture)."""
+        torch = self.torch
+        width, cols = 3, 4
+
+        def run(commit, counts, accepted):
+            plugin = self.assemble(options={"commit": commit})["recurrence"]
+            pool = plugin.pool([0], self.h, self.dk, self.dv, self.dev, 4, width, (24, 4), self.kh, 2)
+            for slot, name in enumerate("ab"):
+                pool.open(name)
+                pool.bind(slot, name)
+            batch = RoundBatch(2, width, self.dev)
+            frontier = torch.tensor([0, 0], device=self.dev)
+            columns = torch.zeros(2, cols, dtype=torch.int64, device=self.dev)
+            if counts is None:
+                batch.fill(2, width, frontier, columns)
+                index = torch.arange(2 * cols, device=self.dev)
+            else:
+                batch.fill_packed(2, width, frontier, columns, torch.tensor(counts, device=self.dev), sum(counts))
+                index = batch.rows_t * cols + batch.column_t
+            x = plugin.convolve(0, self.inputs["x"][index], self.weight, None, pool, batch)
+            out = plugin.forward(0, *(self.inputs[n][index] for n in "qkvgb"), pool, batch, self.geometry)
+            pool.commit_round(View(2, width, torch.tensor(accepted, device=self.dev)))
+            for slot in range(2):
+                pool.unbind(slot)
+            after = []
+            for name, at in (("a", 100), ("b", 110)):
+                step = StepBatch.build([(name, accepted["ab".index(name)], 1, DECODE)], self.dev)
+                span = slice(at, at + 1)
+                after.append((plugin.convolve(0, self.inputs["x"][span], self.weight, None, pool, step),
+                              plugin.forward(0, *(self.inputs[n][span] for n in "qkvgb"), pool, step, self.geometry)))
+                pool.accept(name, 1)
+            return out, x, index, after, [(pool.state(0, n), pool.window(0, n)) for n in "ab"]
+
+        for commit in ("deferred", "checkpoints", "recompute"):
+            for counts, accepted in (([2, 4], [2, 3]), ([1, 3], [1, 1]), ([4, 1], [4, 1])):
+                with self.subTest(commit=commit, counts=counts):
+                    rect = run(commit, None, accepted)
+                    packed = run(commit, counts, accepted)
+                    self.assertTrue(torch.equal(packed[0], rect[0].index_select(0, packed[2])))
+                    self.assertTrue(torch.equal(packed[1], rect[1].index_select(0, packed[2])))
+                    for (px, po), (rx, ro) in zip(packed[3], rect[3]):
+                        self.assertTrue(torch.equal(px, rx) and torch.equal(po, ro))
+                    for (ps, pw), (rs, rw) in zip(packed[4], rect[4]):
+                        self.assertTrue(torch.equal(ps, rs) and torch.equal(pw, rw))
+
     def test_decode_rows_have_the_bits_of_the_reference_plugins(self):
         torch = self.torch
         mine, base = self.assemble()["recurrence"], self.reference()["recurrence"]

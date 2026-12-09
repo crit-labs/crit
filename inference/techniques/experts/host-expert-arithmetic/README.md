@@ -17,8 +17,8 @@ memory reads faster than the host link copies (`crit eval probe`: `host_memory_g
 `host_to_device_gbs`), as it does on many desktop machines: recon's placement then prices misses computed on the
 CPU below misses copied over the link, so the CPU is a primary source of misses there, not a later refinement. The split varies with cache state,
 host load and request history, so greedy output stops repeating if host and device round differently. One
-engine saw decision forks from mixing CPU W4A8 with device W4A4. In quality mode `speed` Eval passes such
-forks when they part at near-ties ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-quality-mode-speed)), so there the exact rows are one option to measure against
+engine saw decision forks from mixing CPU W4A8 with device W4A4. In the exactness setting `relaxed` Eval passes such
+forks when they part at near-ties ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)), so there the exact rows are one option to measure against
 the host's own faster arithmetic, not a requirement.
 
 Don't use it when every expert fits on the device, or when measured dispatch gives the CPU no share on the

@@ -576,6 +576,7 @@ class Assembly:
         self.instances, self.memory = instances, memory
         self.measured = {}
         self.parts = None   # what the factories were handed (assemble's _Parts)
+        self.made_with = (None, ())   # the context and engine facts assemble() made it with
         self.policy = None  # the engine's policy (crit_plugins.policy), its context's: what its facts report
 
     def declared_device(self):
@@ -632,33 +633,51 @@ class Assembly:
     def exactness(self):
         """The exactness of the engine's rows (crit_plugins.exactness's levels): {"asked": the levels the
         configuration asks per phase (crit_plugins.kernels.exactness()) or None, "decode" and "prompt": the lowest
-        level any plugin keeps there, "plugins": {plugin id: {phase: level}}}, from each plugin object's optional
-        exactness() (the level its rows keep as it is loaded, a phase it computes nothing in left out). None where
-        the configuration asks nothing and no plugin states a level; a phase no plugin states is left out. A level
-        that does not exist is the plugin's error (PluginError)."""
+        level any plugin states there, "plugins": {plugin id: {phase: level or None}}, "unstated": {plugin id:
+        [phase]} (only where one is), "setting": strict or relaxed, the setting the engine's rows keep}, from each
+        plugin object's optional exactness() (the level its rows keep as it is loaded; None for a phase it computes
+        none of the rows' numbers in). A plugin that computes the rows' numbers (crit_plugins.exactness.computes_rows:
+        a slot outside COMPUTES_NO_ROWS) and leaves a phase out is unstated there: no level is proven for it, so the
+        setting is relaxed. Otherwise the setting is crit_plugins.exactness.label over each phase's lowest of the
+        level asked and the levels stated (a phase neither names counted at strict's level). None where the
+        configuration asks nothing and no plugin states or leaves out a level. A level that does not exist is the
+        plugin's error (PluginError)."""
+        from .exactness import LEVELS, PHASES, SETTING_LEVELS, label, unstated
         from .kernels import exactness as asked_levels
-        asked, plugins = asked_levels(), {}
+        slots = {}
+        for slot, plugin_id in self.use.items():
+            if plugin_id is not None:
+                slots.setdefault(plugin_id, []).append(slot)
+        asked, plugins, missing = asked_levels(), {}, {}
         for plugin_id in self.order:
             report = getattr(self.instances.get(plugin_id), "exactness", None)
             stated = dict(report() or {}) if callable(report) else {}
+            wrong = [f"{phase}: {level}" for phase, level in stated.items()
+                     if phase not in PHASES or (level is not None and level not in LEVELS)]
+            if wrong:
+                raise PluginError(f"{plugin_id}: exactness() states {', '.join(wrong)}: a level ({', '.join(LEVELS)}) "
+                                  f"or None per phase ({', '.join(PHASES)})")
             if stated:
                 plugins[plugin_id] = stated
-        if asked is None and not plugins:
+            left = unstated(stated, slots.get(plugin_id, ()))
+            if left:
+                missing[plugin_id] = left
+        if asked is None and not plugins and not missing:
             return None
         found = {"asked": asked}
+        for phase in PHASES:
+            levels = [stated[phase] for stated in plugins.values() if stated.get(phase) is not None]
+            if levels:
+                found[phase] = min(levels, key=LEVELS.index)
         if plugins:
-            from .exactness import LEVELS, PHASES
-            for plugin_id, stated in plugins.items():
-                wrong = [f"{phase}: {level}" for phase, level in stated.items()
-                         if phase not in PHASES or level not in LEVELS]
-                if wrong:
-                    raise PluginError(f"{plugin_id}: exactness() states {', '.join(wrong)}: a level ({', '.join(LEVELS)}) "
-                                      f"per phase ({', '.join(PHASES)})")
-            for phase in PHASES:
-                levels = [stated[phase] for stated in plugins.values() if phase in stated]
-                if levels:
-                    found[phase] = min(levels, key=LEVELS.index)
             found["plugins"] = plugins
+        if missing:
+            found["unstated"] = missing
+            found["setting"] = "relaxed"
+            return found
+        kept = {phase: min([level for level in ((asked or {}).get(phase), found.get(phase)) if level]
+                           or [SETTING_LEVELS["strict"][phase]], key=LEVELS.index) for phase in PHASES}
+        found["setting"] = label(kept)
         return found
 
     @_engine_policy
@@ -710,14 +729,20 @@ class Assembly:
 
 def exactness_shortfalls(report):
     """Where an engine's plugins keep less than its configuration asks, as sentences ([] where they keep it, or
-    nothing is asked): report is Assembly.exactness(). For the decode rows exact and row-exact are one level."""
+    nothing is asked): report is Assembly.exactness(). For the decode rows exact and row-exact are one level. A plugin
+    that leaves a phase unstated (report's "unstated") keeps no proven level there: it falls short of any level above
+    repeatable, the floor relaxed asks."""
     asked = (report or {}).get("asked")
     if not asked:
         return []
-    from .exactness import keeps
-    return [f"{plugin_id} keeps its {phase} rows {stated[phase]} where the configuration's exactness asks {asked[phase]}"
-            for plugin_id, stated in (report.get("plugins") or {}).items() for phase in asked
-            if phase in stated and not keeps(phase, stated[phase], asked[phase])]
+    from .exactness import LEVELS, keeps
+    short = [f"{plugin_id} keeps its {phase} rows {stated[phase]} where the configuration's exactness asks "
+             f"{asked[phase]}" for plugin_id, stated in (report.get("plugins") or {}).items() for phase in asked
+             if stated.get(phase) is not None and not keeps(phase, stated[phase], asked[phase])]
+    return short + [f"{plugin_id} states no level for its {phase} rows (its exactness() leaves the phase out), where "
+                    f"the configuration's exactness asks {asked[phase]}"
+                    for plugin_id, phases in (report.get("unstated") or {}).items() for phase in phases
+                    if asked.get(phase) != LEVELS[0]]
 
 
 def _measure(assembly, plugin_id, held, now, plans):
@@ -830,6 +855,7 @@ def assemble(selection, registry, context=None, facts=(), budget=None, device=No
     instances = {}
     assembly = Assembly(use, order, options, instances, memory)
     assembly.policy = getattr(context, "policy", None)
+    assembly.made_with = (context, facts)   # what it was made with (a test makes it again: testing)
     assembly.approximations = approximations(registry, options)
     parts = assembly.parts = _Parts(use, instances, observe, registry, context)
     measure = measure or device_bytes

@@ -97,7 +97,8 @@ What a run takes. Each one is the user's; crit freezes it at `crit run create` a
 | Quality mode | `speed` or `preserve` ([quality modes](RUN_RECORDS.md#quality-modes)) | `speed` |
 | Quality budget | Perplexity ratio, mean KL, p99 KL against Eval's exact reference | the mode's: 1.4 / 0.4 / 4.0 (`speed`), 1.05 / 0.05 / 0.5 (`preserve`) |
 | Weights policy | `as_stored` or `transformable` | `transformable` in `speed` |
-| Exactness | `reported` or `required` | `reported` |
+| Exactness | `strict` (prompt rows the bits of the same token decoded, no tolerance in any serving check) or `relaxed` (repeatable rows, rounding priced by the drift budget, near-tie forks allowed), independent of the quality mode ([exactness setting](RUN_RECORDS.md#exactness-setting)) | `strict` |
+| Speculative match | `reported` or `required`: whether speculative output must equal plain greedy | `reported` |
 | Sampling | The model's `generation_config.json`; only the user overrides it (`eval_sampling`) | the model's |
 | Workload and cases | Prompt and output sizes, concurrency, repetitions, mode | 512 / 128, concurrency 1 |
 | Candidate budget | Candidates on the [candidate ladder](RUN_RECORDS.md#the-candidate-ladder) | 5 |
@@ -164,7 +165,8 @@ Rules hold for every run, every model and every machine. Where crit enforces one
 8. **Limits are physical.** A limit never assumes the current implementation (not the current drafter's acceptance,
    not the current kernels). If an engine measures beyond a limit, Eval's model of the limit is wrong and gets fixed.
 9. **No blended score.** The end-to-end score is reported as a fact; no KPI is traded against another through it.
-10. **Compare like with like.** Same Eval, data, device and quality mode. Results from different modes never compare.
+10. **Compare like with like.** Same Eval, data, device, quality mode and exactness setting. Results from different
+    modes or settings never compare.
 11. **The numbers you read are the numbers you get.** Eval measures every candidate through `crit serve`, over the
     chat API a client uses.
 
@@ -187,10 +189,10 @@ These are the principles a run's procedure serves. The procedure itself lives in
 17. **Measure before you decide.** An estimate stays an estimate and is never raised to pass a check; pruning follows
     measurement.
 18. **The context is a requirement.** Speed depends on the tokens held, not the capacity.
-19. **Output differences are bugs until explained,** within what the run's quality mode judges as rounding
-    ([quality modes](RUN_RECORDS.md#quality-modes)).
-20. **The user's choices are the user's.** Quality mode, quality budget, weights policy, context, sampling and
-    exactness change only on the user's word; a resume that amends a run's terms records who approved it.
+19. **Output differences are bugs until explained,** within what the run's exactness setting judges as rounding
+    ([exactness setting](RUN_RECORDS.md#exactness-setting)): none in `strict`, near-ties in `relaxed`.
+20. **The user's choices are the user's.** Quality mode, quality budget, exactness setting, speculative match, weights
+    policy, context and sampling change only on the user's word; a resume that amends a run's terms records who approved it.
 21. **Records go through `crit run`.** Changed source, configuration or dependencies make a new candidate; sealed
     candidates and existing projects are never altered. A candidate's state, and what qualifies one, has one
     definition ([states](RUN_RECORDS.md#states)).

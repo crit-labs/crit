@@ -207,6 +207,36 @@ class ScaledAdd(_Bench):
         return rows * int(shape["N"]) * 6
 
 
+class RootGate(_Bench):
+    """root_gate of a token's four rows (residual streams) of the hidden width: BF16 keys, queries and value rows,
+    BF16 out."""
+    structure = "root-gate"
+    STREAMS = 4
+
+    def shapes(self, model):
+        return [{"H": _hidden(model)}] if _hidden(model) else []
+
+    def inputs(self, shape, rows, device):
+        h, n = int(shape["H"]), self.STREAMS
+        k, q, v = self._cached(("gate", h), lambda: (_normal((MOST, n, h), h, device, BF16),
+                                                     _normal((MOST, n, h), h + 1, device, BF16),
+                                                     _normal((MOST, h), h + 2, device, BF16)))
+        return {"k": k[:rows], "q": q[:rows], "v": v[:rows], "scale": h ** -0.5, "rows": rows, "key": ("gate", h)}
+
+    def run(self, module, s):
+        return _replay(s, lambda: module.root_gate(s["k"], s["q"], s["v"], s["scale"]))
+
+    def _reference(self, s):
+        k, q, v = self._data[s["key"]]
+        return (contracts.reference("root-gate")(k, q, v, s["scale"]).float(),)
+
+    def check(self, got, want, s):
+        return contracts.check("root-gate", got.float(), want[0])
+
+    def bytes(self, shape, rows):
+        return rows * int(shape["H"]) * (self.STREAMS * 6 + 2)
+
+
 class SummaryMix(_Bench):
     """summary_mix of a token's summaries (BF16, a few of them) and its FP32 row by one and three FP32 queries."""
     structure = "summary-mix"

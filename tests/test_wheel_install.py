@@ -135,7 +135,9 @@ class WheelInstallTests(unittest.TestCase):
     def test_an_installed_crit_mcp_serves_every_guide(self):
         # Outside every checkout, crit mcp's resources are the guides the wheel carries: AGENTS.md first, as its
         # instructions ask, the same bytes as the checkout's.
-        messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                        "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
                     {"jsonrpc": "2.0", "id": 2, "method": "resources/list"},
                     {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "crit://AGENTS.md"}}]
         server = subprocess.Popen([self.crit, "mcp", "--only", "inference"], cwd=self.work, env=ENVIRONMENT,
@@ -145,8 +147,9 @@ class WheelInstallTests(unittest.TestCase):
             for message in messages:  # one at a time: each answer before the next request, and before the input ends
                 server.stdin.write(json.dumps(message).encode() + b"\n")
                 server.stdin.flush()
-                answer = json.loads(server.stdout.readline())
-                answers[answer["id"]] = answer["result"]
+                if "id" in message:  # a notification has no answer
+                    answer = json.loads(server.stdout.readline())
+                    answers[answer["id"]] = answer["result"]
         finally:
             server.stdin.close()
             server.wait(timeout=60)

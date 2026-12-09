@@ -28,7 +28,8 @@
     "adapt": [
       "Partition layout and page size",
       "Kernel tiling, fusion and transport",
-      "All-gather normalizers with weighted reduce-scatter or another equivalent reduction"
+      "All-gather normalizers with weighted reduce-scatter or another equivalent reduction",
+      "Prompt chunks' precision (option prompt_precision: 16-bit, or low-prefill's INT8 or FP4 Q K^T with FP8 P V in quality mode speed, after the drift check)"
     ]
   },
   "path": "inference/techniques/attention/partitioned-attention/README.md",

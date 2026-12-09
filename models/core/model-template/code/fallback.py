@@ -11,6 +11,11 @@ seeded probe rows through the module as served and through an FP64 copy on the h
 naming the layer, the module and the error. Stateful mixers (KV, recurrent states, convolution windows) need an
 adapter to Core's pools and are not served here (fallback-design.md).
 
+Exactness: the module's products are torch's GEMMs over the rows it is given, whose sums follow the row count. Where
+the engine asks more than relaxed (the model's rows_alone) the block calls the module a row at a time, as a decode row
+is, so each row's bits are its own and a prompt row has those of the same token decoded (decode row-exact, prompt
+exact), at one call a row; else the step's rows in one call (repeatable).
+
 transformers is imported only when a layout names the block: an engine without it never imports it."""
 
 # A probe row's 16-bit result may leave the FP64 module's by this share of the largest value (a few BF16 ulps through
@@ -88,10 +93,20 @@ class TransformersBlock:
                              f"by {error:.3g} of its largest value (limit {PARITY:g})")
         self.parity = error
 
+    def exactness(self):
+        """The level of the module's rows (the module's description: Exactness)."""
+        if self.m.rows_alone:
+            return {"decode": "row-exact", "prompt": "exact"}
+        return {"decode": "repeatable", "prompt": "repeatable"}
+
     def forward(self, h, ctx):
         torch = self.m.torch
+        rows = h.to(torch.bfloat16)
         with torch.no_grad():
-            out = _first(self.module(h.to(torch.bfloat16)[None]))[0]
+            if self.m.rows_alone:   # a row at a time, as it is decoded (Exactness)
+                out = torch.cat([_first(self.module(rows[i:i + 1][None]))[0] for i in range(rows.shape[0])])
+            else:
+                out = _first(self.module(rows[None]))[0]
         return out.to(h.dtype)
 
 

@@ -19,8 +19,9 @@ class LatentAttention:
     slot attends the cached rows with latent=R and returns each head's mix of latents, and V_h maps it to the head's
     values; no key or value per head is ever stored. The layers keep no KV in the model's pools: one pool of keys
     only, a row [R + P] a position (`pools`). The per-head maps U_h and V_h are plain matrices (the checkpoint's
-    kv_b_proj, 16-bit or FP32), multiplied a token at a time for one-token rows and a chunk at a time for a prompt
-    chunk, so a decode row's bits are its own. Rotary pairs are interleaved where the config says so
+    kv_b_proj, 16-bit or FP32), multiplied in FP32 a token at a time for one-token rows, so a decode row's bits are
+    its own; a prompt chunk's rows too where the engine asks more than relaxed (the model's rows_alone: a prompt row
+    then has the bits of the same token decoded), else the chunk in one product (its sums may follow the chunk). Rotary pairs are interleaved where the config says so
     (rope_interleave; the spec's `interleave` renames the key), and the scale is (N + P) ** -0.5, times the squared
     YaRN magnitude scale where the config's rope parameters give mscale_all_dim. Config: kv_lora_rank,
     qk_rope_head_dim, qk_nope_head_dim, v_head_dim, q_lora_rank (none: one q_proj)."""
@@ -87,13 +88,20 @@ class LatentAttention:
         return self.m.norms.rope(x.contiguous(), ctx.positions, self.rope.freqs, style=self.style,
                                  scale=self.rope.scale)
 
+    def exactness(self):
+        """The level of its per-head products (crit_plugins.exactness): decode rows a token at a time (row-exact);
+        prompt rows the same where the model's rows_alone (exact: the bits of the same token decoded), else one
+        product a chunk (repeatable)."""
+        return {"decode": "row-exact", "prompt": "exact" if self.m.rows_alone else "repeatable"}
+
     def _each(self, equation, x, weights, ctx):
-        """The per-head products of rows x ([tokens][heads][n]) with a matrix a head (FP32): a prompt chunk in one
-        call, one-token rows a token at a time, so each such row has the bits it has alone."""
+        """The per-head products of rows x ([tokens][heads][n]) with a matrix a head (FP32): one-token rows a token at
+        a time, so each such row has the bits it has alone; a prompt chunk the same where the model's rows_alone,
+        else in one call."""
         torch = self.m.torch
         x, found = x.float(), []
         for first, end, prompt in ctx.groups:
-            if prompt:
+            if prompt and not self.m.rows_alone:
                 found.append(torch.einsum(equation, x[first:end], weights))
             else:
                 found += [torch.einsum(equation, x[i:i + 1], weights) for i in range(first, end)]

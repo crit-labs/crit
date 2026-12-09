@@ -43,11 +43,44 @@ gathered as stored, and a lookup decodes the rows it read on the device with cri
 (the format's own values, one rounding to the table's dtype), which a captured round runs as any other kernel. Where
 gguf-rows does not build, Core's host decoders decode them (`round_problems()` then says a captured round cannot).
 
+## How a table is held and where it lives
+
+**Held in BF16, re-encoded only for room.** A lookup reads a few rows a token, so a table's format does not set a
+step's speed the way a matrix's does: a row of a few kilobytes costs about the same gathered on the device, over the
+link or as one random read of a disk (which reads a whole page of at least 4 KiB), and a quantized row is decoded on
+top. What the format changes is capacity: a table a quarter of the size may live in a faster place, leaves the device's
+memory to the KV, and in files reads fewer pages and keeps more of itself in the page cache. So the `rows` option
+([`table_encoding.py`](code/table_encoding.py)) holds every table in BF16 by default and re-encodes only when asked:
+
+| `rows` | A table stored in 16 or 32 bits | A table stored quantized (NVFP4, FP8, GGUF blocks) |
+| --- | --- | --- |
+| `bf16` (default) | BF16 (F16 and F32 rounded once; an F32 table is half the bytes) | as stored, decoded on lookup |
+| `stored` | as stored | as stored |
+| `fp8` | E4M3 codes and one FP32 scale a row (`fp8:row`, about half of BF16) | as stored |
+| `nvfp4` | NVFP4: E2M1 codes, an E4M3 scale per 16 values, one global scale (about a quarter) | as stored |
+
+Decoding a quantized table once would give the very values a lookup decodes, in two to four times the bytes, so it
+stays as stored. The re-encoders are `crit_plugins.encodings`' (the projections' head and trunk re-encodings, code for
+code), run a chunk of rows at a time. A table on the device or in host memory is re-encoded as it is stored or read in;
+a table in files is re-encoded once into files of the host's cache (`directory`, else the run's cache folder, within
+`crit_plugins.disk_cache`'s cap and free-space floor) and read from there by later loads while its source files are
+unchanged; where no cache can take it, its files are read as stored and each lookup's rows rounded to BF16. The model
+plugin prices each table at `held_bytes(stored, rows, width, nbytes)`, and the facts list every table under
+`embeddings.held` (stored and held form, bytes, and a note where a file table was cached or read as stored).
+
+**Where it lives.** The `place` option names one place for every table, which the model plugin reads: `auto` (the
+default) is the placement plugin's plan (device-placement keeps tables on the device unless `off_device` names
+`tables.`, then host memory while it holds them, else files); `device` (VRAM: `store`), `host` (RAM: `open(...,
+resident=True)`, the rows read once into registered memory and gathered over the link) or `files` (SSD: `open`, read
+where the checkpoint stores it by the native row reader). memory-table-rows takes the same `rows` and `place` options
+but `files`.
+
 ## What the code supplies
 
 | File | Supplies |
 | --- | --- |
 | [`table_rows.py`](code/table_rows.py) | `TableRegion`; `advise_random` (file) and `advise_mapping_random` (mapping); `RowTable` with `gather(rows)` in request order, a worker pool for cold rows, an LRU of hot rows, and `reads`, `bytes_read`, `hits` counters; `RowPrefetch` (`start`, `ready`, `wait`) |
+| [`table_encoding.py`](code/table_encoding.py) | How a table is held (`held`, `held_bytes`, `row_bytes`) and its rows re-encoded a chunk at a time (`tensor_chunks`, `file_chunks`, `encoded`) |
 | [`device_rows.py`](code/device_rows.py) | `HostRows`, the plugin's device form ("embeddings:host", "rounds:embeddings"): `store(rows)` (a device table), `open(source, width, dtype, device, mapped=False)` (a CPU tensor's rows copied once into registered host memory, one file mapped and registered, or files read by the native reader), `prefetch(ids)`, `lookup(ids)`, `stats()` |
 | [`row_reader.cpp`](code/row_reader.cpp) / [`row_reader.py`](code/row_reader.py) | The native reader the device form reads files with, built at load (host C++; no device code): files of rows in id order opened with POSIX_FADV_RANDOM, a persistent pool of `readers` threads taking rows off an atomic counter, rows asked for twice read once, one gather or prefetch batch at a time, a hot-row cache `prefetch` fills in the background, and `enqueue`: a gather as a CUDA host function on the stream |
 

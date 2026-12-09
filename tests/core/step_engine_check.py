@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "inference" / "core
 
 from crit_core.batch import DECODE, PREFILL, PageReservations, StepLayout, step_item  # noqa: E402
 from crit_core.native import (NativeError, NativeRounds, Scores, StepEngine,  # noqa: E402
-                              StepResult, _LAUNCH, _WAIT)
+                              StepResult, _LAUNCH, _LAUNCH_PACKED, _WAIT)
 
 VOCAB, STOP = 1000, 7
 
@@ -524,6 +524,45 @@ def native_round_forms(library):
         engine.close()
 
 
+class PackedRoundModel(RoundModel):
+    """RoundModel with packed rounds (StepRounds' buckets): the engine's buckets array names the packed round of
+    each row count (-1: the rectangular one), and launch_packed records (rows, width, bucket) before it runs the
+    round as launch does (a packed round emits what the rectangular round emits)."""
+
+    def __init__(self, buckets, **options):
+        super().__init__(**options)
+        self.bucket_array = (ctypes.c_int32 * self.rows)(*buckets)
+        self.packed_launches = []
+        self._launch_packed = _LAUNCH_PACKED(self.launch_packed)
+
+    def native_rounds(self, _library):
+        self.native = NativeRounds(self._launch, self._wait, None, ctypes.addressof(self.block), self.stride,
+                                   8, self.rows, ctypes.addressof(self.width_array), self.width,
+                                   buckets=ctypes.addressof(self.bucket_array), max_buckets=2,
+                                   launch_packed=self._launch_packed)
+        return self.native
+
+    def launch_packed(self, user, rows, width, logprobs, bucket):
+        self.packed_launches.append((rows, width, bucket))
+        return self.launch(user, rows, width, logprobs)
+
+
+def native_packed_rounds(library):
+    """Core launches the packed round the engine's buckets array names for the round's row count, through
+    launch_packed, and the rectangular round through launch where it says -1; the tokens are the oracle's either way."""
+    model = PackedRoundModel([1, -1, 0, 1], width=2, rows=4)
+    engine = StepEngine(model, library)
+    try:
+        got = run_all(engine, 12)
+        expect(got == [oracle(p, 12) for p in prompts()], "packed native rounds decode the oracle's tokens")
+        launched = {rows: bucket for rows, _, bucket in model.packed_launches}
+        expect(model.packed_launches and set(launched) <= {1, 3, 4}, ("packed rounds of the row counts given a bucket",
+                                                                     model.packed_launches))
+        expect(all(bucket == (1, -1, 0, 1)[rows - 1] for rows, bucket in launched.items()), model.packed_launches)
+    finally:
+        engine.close()
+
+
 # A byte vocabulary for constrained requests over the toy's tokens: each token one of five pieces, STOP the EOS.
 PIECES = (b"a", b"b", b"c", b"ab", b"ba")
 LANGUAGE = "(a|b)(ab|ba|c){3,8}b"   # at most 18 bytes: every reply ends within 24 tokens
@@ -925,6 +964,7 @@ def main(library):
     batched_equals_serial(library)
     native_rounds(library)
     native_round_forms(library)
+    native_packed_rounds(library)
     constrained_rounds(library)
     request_facts(library)
     prefill_quantum(library)

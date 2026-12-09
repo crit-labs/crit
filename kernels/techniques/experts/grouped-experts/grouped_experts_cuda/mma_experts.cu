@@ -28,6 +28,7 @@
 // Other arithmetics than the BF16 path's (the same operands for FP4's W4A4, quantized activations for FP8): not its
 // bits.
 #include "grouped_experts.h"
+#include "plan.cuh"
 #include "crit_tuning.h"
 #include "crit_kcore/arch.cuh"
 #include "crit_kcore/device.cuh"
@@ -36,6 +37,8 @@
 #include "crit_kcore/load.cuh"
 #include "crit_kcore/mma.cuh"
 #include "crit_kcore/mma_fp8.cuh"
+#include "crit_kcore/routing.cuh"
+#include "crit_kcore/tasks.cuh"
 #include "crit_kcore/tile.cuh"
 
 namespace crit::techniques::grouped_experts {
@@ -110,18 +113,11 @@ __device__ __forceinline__ void quantize_block(const float* v, float g, uint2& c
     scale = static_cast<std::uint8_t>(s);
 }
 
-// Item u's routes' FP4 gate/up operands: x [tokens][hidden] BF16 (route r reads token r / top) quantized at the route's
-// expert's gate/up input scale. One thread a 16-value block of one route.
-__global__ void fp4_inputs_kernel(const bf16* x, int top, const std::uint8_t* store, Layout L, Items it,
-                                  std::uint8_t* codes, std::uint8_t* scales) {
-    const int u = blockIdx.x;
-    if(u >= *it.count) return;
+// Route r's FP4 gate/up operands, its 16-value block b: x [tokens][hidden] BF16 (route r reads token r / top)
+// quantized at its expert's gate/up input scale (the bundle in its slot).
+__device__ __forceinline__ void fp4_input_block(const bf16* x, int top, const std::uint8_t* bundle, const Layout& L, int r,
+                                                int b, std::uint8_t* codes, std::uint8_t* scales) {
     const int H = L.hidden, blocks = H / 16;
-    const int i = blockIdx.y * blockDim.x + threadIdx.x, j = i / blocks, b = i % blocks;
-    if(j >= it.width) return;
-    const int r = it.routes[static_cast<long long>(u) * it.width + j];
-    if(r < 0) return;
-    const std::uint8_t* bundle = store + static_cast<long long>(it.slot[u]) * L.bytes;
     const float g = input_scale(bundle, L, 0);
     const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<long long>(r / top) * H + 16 * b);
     const uint4 a = __ldg(src), c = __ldg(src + 1);
@@ -138,6 +134,39 @@ __global__ void fp4_inputs_kernel(const bf16* x, int top, const std::uint8_t* st
     quantize_block(v, g, out, s);
     *reinterpret_cast<uint2*>(codes + static_cast<long long>(r) * (H / 2) + 8 * b) = out;
     scales[static_cast<long long>(r) * blocks + b] = s;
+}
+
+// Item u's routes' FP4 gate/up operands (fp4_input_block). One thread a 16-value block of one route.
+__global__ void fp4_inputs_kernel(const bf16* x, int top, const std::uint8_t* store, Layout L, Items it,
+                                  std::uint8_t* codes, std::uint8_t* scales) {
+    kc::griddep_start();   // a programmatic dependent of the plan (grouped_experts.cu)
+    const int u = blockIdx.x;
+    if(u >= *it.count) return;
+    const int blocks = L.hidden / 16;
+    const int i = blockIdx.y * blockDim.x + threadIdx.x, j = i / blocks, b = i % blocks;
+    if(j >= it.width) return;
+    const int r = it.routes[static_cast<long long>(u) * it.width + j];
+    if(r < 0) return;
+    fp4_input_block(x, top, store + static_cast<long long>(it.slot[u]) * L.bytes, L, r, b, codes, scales);
+}
+
+// The plan (block 0, plan.cuh) and every planned route's FP4 gate/up operands (blocks 1 on: one thread a 16-value
+// block of one route, fp4_input_block at the route's own expert) in one launch: the plan and fp4_inputs_kernel's
+// values, one launch less.
+__global__ void plan_fp4_inputs_kernel(Plan p, const bf16* x, int top, const std::uint8_t* store, Layout L,
+                                       std::uint8_t* codes, std::uint8_t* scales) {
+    kc::griddep_start();
+    if(blockIdx.x == 0) {
+        plan_block(p);
+        return;
+    }
+    const int blocks = L.hidden / 16;
+    const long long i = static_cast<long long>(blockIdx.x - 1) * blockDim.x + threadIdx.x;
+    const int r = static_cast<int>(i / blocks), b = static_cast<int>(i % blocks);
+    if(r >= p.routes) return;
+    const int s = route_slot(p, r);
+    if(s < 0) return;
+    fp4_input_block(x, top, store + static_cast<long long>(s) * L.bytes, L, r, b, codes, scales);
 }
 
 // Item u's routes' FP4 operands at a scale of each route's own (no input scales): route r's row r / div of rows
@@ -206,17 +235,13 @@ __global__ void fp4_rows_kernel(const bf16* rows, int div, int K, Items it, int 
     }
 }
 
-// Item u's routes' FP8 operands, crit's declared group quantizer: each 128 values of a row (route r's row r / div of
-// rows [..][K] BF16) in E4M3 at scale amax / 448 (codes the nearest, ties to even, saturating; a zero group's scale 0
-// and codes 0; a NaN or an infinity makes the scale NaN, which its sums carry). A warp a group, four values a lane.
-__global__ void fp8_inputs_kernel(const bf16* rows, int div, int K, Items it, std::uint8_t* codes, float* scales) {
-    const int u = blockIdx.x;
-    if(u >= *it.count) return;
-    const int groups = K / kGroup, warp = (blockIdx.y * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
-    const int j = warp / groups, grp = warp % groups;
-    if(j >= it.width) return;
-    const int r = it.routes[static_cast<long long>(u) * it.width + j];
-    if(r < 0) return;
+// Route r's FP8 operands, its group grp, crit's declared group quantizer: each 128 values of a row (route r's row
+// r / div of rows [..][K] BF16) in E4M3 at scale amax / 448 (codes the nearest, ties to even, saturating; a zero group's
+// scale 0 and codes 0; a NaN or an infinity makes the scale NaN, which its sums carry). A warp a group, four values a
+// lane: every lane of the warp calls it.
+__device__ __forceinline__ void fp8_input_group(const bf16* rows, int div, int K, int r, int grp, int lane,
+                                                std::uint8_t* codes, float* scales) {
+    const int groups = K / kGroup;
     const uint2 w = __ldg(reinterpret_cast<const uint2*>(rows + static_cast<long long>(r / div) * K + kGroup * grp + 4 * lane));
     const float2 lo = __bfloat1622float2(kc::bf162_of(w.x)), hi = __bfloat1622float2(kc::bf162_of(w.y));
     const float v[4] = {lo.x, lo.y, hi.x, hi.y};
@@ -232,6 +257,34 @@ __global__ void fp8_inputs_kernel(const bf16* rows, int div, int K, Items it, st
         packed |= (scale > 0.0f ? kc::e4m3_encode_satfinite(__fdiv_rn(v[i], scale)) & 0xffu : 0u) << (8 * i);
     *reinterpret_cast<uint32_t*>(codes + static_cast<long long>(r) * K + kGroup * grp + 4 * lane) = packed;
     if(lane == 0) scales[static_cast<long long>(r) * groups + grp] = scale;
+}
+
+// Item u's routes' FP8 operands (fp8_input_group).
+__global__ void fp8_inputs_kernel(const bf16* rows, int div, int K, Items it, std::uint8_t* codes, float* scales) {
+    const int u = blockIdx.x;
+    if(u >= *it.count) return;
+    const int groups = K / kGroup, warp = (blockIdx.y * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    const int j = warp / groups, grp = warp % groups;
+    if(j >= it.width) return;
+    const int r = it.routes[static_cast<long long>(u) * it.width + j];
+    if(r < 0) return;
+    fp8_input_group(rows, div, K, r, grp, lane, codes, scales);
+}
+
+// The plan (block 0, plan.cuh) and every planned route's FP8 operands of rows read by route r / div (blocks 1 on: a
+// warp a group of one route, fp8_input_group) in one launch: the plan and fp8_inputs_kernel's values, one launch
+// less.
+__global__ void plan_fp8_inputs_kernel(Plan p, const bf16* rows, int div, int K, std::uint8_t* codes, float* scales) {
+    kc::griddep_start();
+    if(blockIdx.x == 0) {
+        plan_block(p);
+        return;
+    }
+    const int groups = K / kGroup, lane = threadIdx.x & 31;
+    const long long warp = (static_cast<long long>(blockIdx.x - 1) * blockDim.x + threadIdx.x) >> 5;
+    const int r = static_cast<int>(warp / groups), grp = static_cast<int>(warp % groups);
+    if(r >= p.routes || route_slot(p, r) < 0) return;
+    fp8_input_group(rows, div, K, r, grp, lane, codes, scales);
 }
 
 // The item's staged operands, k0 .. k0 + count of `rows` routes, into shared memory asynchronously (zero-filled past
@@ -400,6 +453,7 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
 // same MMAs and bits, with four 4-byte loads in place of one 16-byte load and the transpose's shuffles.
 template <int A, int NT, int TILES, int WARPS, int DEPTH, bool GATEUP, int FETCH = 0, int TERMS = 1>
 __global__ void __launch_bounds__((NT == 1 && WARPS < 4 ? 4 : WARPS) * 32) mma_kernel(MmaPass p) {
+    kc::griddep_start();   // a programmatic dependent of the kernel before it
     constexpr bool kHas = A == kFp4 ? kHasFp4 : kHasFp8;
     if constexpr(!kHas) {
         (void)p;
@@ -1034,6 +1088,273 @@ __global__ void __launch_bounds__((WM * WN + 1) * 32) ws_kernel(MmaPass p, const
     }
 }
 
+// ----------------------------------------------------------------------------------------------- one launch a layer
+
+// fp4-decode's calls of at most kLayerRoutes routes in items of 8 as one persistent launch (grouped_experts.h,
+// enqueue_fp4_layer; the kernel core's tasks, crit_kcore/tasks.cuh): plan_fp4_inputs, fp4_gate_up and fp4_down's
+// work without their launch boundaries. Every block plans the call's routes itself in one warp (plan_block's items;
+// block 0 also writes them out), then takes tasks in queue order: the routes' operands (fp4_input_block, a thread a
+// 16-value block), each item's gate/up row tiles, each item's down row tiles. A row tile issues its weights before it
+// waits: gate/up on every operand, down on its own item's gate/up tiles. A row tile is mma_kernel's decode block (FETCH
+// 1, the parts of K on separate warps, added in part order, then finish), so every buffer holds the three launches'
+// bits.
+// 4 warps a block (k_parts' largest count), two blocks a multiprocessor: one block's epilogue, waits and queue round
+// trips overlap the other's weight reads (a 35B hybrid MoE NVFP4 decode round 1.0 % faster than 8 warps, one block a
+// multiprocessor); 2 row tiles a warp, 3 steps of weights in flight (4 spill past 255 registers).
+constexpr int kLayerThreads = 128, kLayerWarps = kLayerThreads / 32, kLayerTiles = 2, kLayerDepth = 3;
+constexpr int kLayerWidth = 8;
+constexpr int kLayerInputs = kc::kTaskCounters, kLayerItems = kLayerInputs + 1;   // the operands', then an item's
+static_assert(kLayerItems + kLayerRoutes == kLayerSync, "the layer launch's ints (grouped_experts.h)");
+constexpr unsigned kFull = 0xFFFFFFFFu;
+
+struct LayerCall {
+    Plan plan;           // the call's ids (routes <= kLayerRoutes) and items (width 8)
+    const bf16* x;       // [tokens][hidden]: route r reads token r / top
+    int top;
+    MmaPass gate_up;     // codes, scales: the routes' operands; out, out_scales: the intermediate's
+    MmaPass down;        // codes, scales: the intermediate's; out: y
+    int* sync;           // kLayerSync ints, zero between launches
+    LayerRoute route;    // route.logits non-null: the launch routes the tokens itself (plan.ids64 its output)
+    kc::RouteRule rule;  // route's rule, as the kernel core's route_row takes it
+};
+
+// plan_block's items of at most 32 routes in one warp: the same keys through the same bitonic network, its two scans
+// as ballots. Into shared memory (slot [32], routes [32][8], *count) and, when `out`, into p.items as well. Every lane
+// of the warp calls it.
+__device__ __forceinline__ void plan_warp(const Plan& p, int* slot, int* routes, int* count, bool out) {
+    const int t = threadIdx.x & 31;
+    unsigned key = 0xFFFFFFFFu;
+    if(t < p.routes) {
+        const long long e = p.ids64 ? p.ids64[t] : static_cast<long long>(p.ids32[t]);
+        int s = -1;
+        if(e >= 0 && e < p.experts) s = p.slots ? p.slots[e] : static_cast<int>(e);
+        key = s >= 0 ? (static_cast<unsigned>(e) << 10) | static_cast<unsigned>(t) : 0xFFFFFC00u | static_cast<unsigned>(t);
+    }
+    for(int size = 2; size <= 32; size <<= 1)
+        for(int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned other = __shfl_xor_sync(kFull, key, stride);
+            key = ((t & stride) == 0) == ((t & size) == 0) ? min(key, other) : max(key, other);
+        }
+    const unsigned before = __shfl_up_sync(kFull, key, 1);
+    const bool valid = t < p.routes && key < 0xFFFFFC00u;
+    const bool first = valid && (t == 0 || (before >> 10) != (key >> 10));
+    const unsigned upto = kFull >> (31 - t);   // lanes 0 .. t
+    const unsigned firsts = __ballot_sync(kFull, first);
+    const int rank = valid ? t - (31 - __clz(firsts & upto)) : 0;   // from its expert's first route
+    const bool flag = valid && rank % kLayerWidth == 0;
+    const unsigned flags = __ballot_sync(kFull, flag);
+    const int index = __popc(flags & upto) - 1;
+    const Items& items = p.items;
+    for(int i = t; i < kLayerRoutes * kLayerWidth; i += 32) routes[i] = -1;
+    if(out)
+        for(int i = t; i < items.capacity * items.width; i += 32) items.routes[i] = -1;
+    __syncwarp();
+    if(valid) {
+        const int route = static_cast<int>(key & 1023u);
+        const int s = p.slots ? p.slots[key >> 10] : static_cast<int>(key >> 10);
+        routes[index * kLayerWidth + rank % kLayerWidth] = route;
+        if(flag) slot[index] = s;
+        if(out) {
+            items.routes[index * kLayerWidth + rank % kLayerWidth] = route;
+            if(flag) items.slot[index] = s;
+        }
+    }
+    if(t == 0) {
+        *count = __popc(flags);
+        if(out) *items.count = __popc(flags);
+    }
+}
+
+// Row tile `tile` of an item (slot, its 8 routes in shared memory) in the layer launch: mma_kernel<kFp4, 1,
+// kLayerTiles, kLayerWarps, kLayerDepth, GATEUP, 1>'s block blockIdx.x = tile. Its weights are issued first, then the
+// block waits until *counter reaches target; the operands, written in this launch, are read through L2. parts: shared
+// memory for the parts' sums. Every thread of the block calls it.
+template <bool GATEUP>
+__device__ __forceinline__ void layer_tile(const MmaPass& p, int slot, const int* routes, int tile, const int* counter,
+                                           int target, float* parts) {
+    constexpr int TILES = kLayerTiles, ROWS = 2 * TILES, DEPTH = kLayerDepth;
+    const Layout& L = p.layout;
+    const std::uint8_t* bundle = p.store + static_cast<long long>(slot) * L.bytes;
+    const int K = GATEUP ? L.hidden : L.inter, M = GATEUP ? L.inter : L.hidden;
+    const std::uint8_t* wcodes = bundle + (GATEUP ? L.gate_up : L.down);
+    const std::uint8_t* wscales = bundle + (GATEUP ? L.gate_up_scale : L.down_scale);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+    const int P = k_parts(K), G = decode_groups(kLayerWarps, P), part = warp % P, grp = warp / P;
+    const int r0 = (tile * G + grp) * (GATEUP ? 8 : 16) * TILES;
+    const bool live = grp < G && r0 < M;
+    int rows[ROWS];
+#pragma unroll
+    for(int t = 0; t < TILES; ++t) {
+        rows[2 * t] = GATEUP ? r0 + 8 * t + g : r0 + 16 * t + g;
+        rows[2 * t + 1] = GATEUP ? up_row0(L) + r0 + 8 * t + g : r0 + 16 * t + 8 + g;
+    }
+    const int rowb = K / 2, rows_s = K / 16;
+    const int sb = part * (K / kGroup) / P, se = (part + 1) * (K / kGroup) / P;   // the part's steps
+    WeightRing<DEPTH, ROWS> ring;
+    auto fetch = [&](int d, int st) {
+#pragma unroll
+        for(int r = 0; r < ROWS; ++r) {
+            const auto* w = reinterpret_cast<const std::uint32_t*>(wcodes + static_cast<long long>(rows[r]) * rowb +
+                                                                   64 * st + 4 * t4);
+            ring.w[d][r] = make_uint4(__ldg(w), __ldg(w + 4), __ldg(w + 8), __ldg(w + 12));
+        }
+#pragma unroll
+        for(int t = 0; t < TILES; ++t)
+            ring.s[d][t] = __ldg(reinterpret_cast<const uint2*>(
+                wscales + static_cast<long long>(rows[2 * t + (t4 & 1)]) * rows_s + 8 * st));
+    };
+    if(live) {
+#pragma unroll
+        for(int d = 0; d < DEPTH; ++d)
+            if(sb + d < se) fetch(d, sb + d);
+    }
+    kc::wait_count(counter, target);
+    // The route's operand words (route g of the item: the MMA's B column g), through L2.
+    const int r = routes[g];
+    const std::uint8_t* bcodes = r >= 0 ? p.codes + static_cast<long long>(r) * rowb + 4 * t4 : nullptr;
+    const std::uint8_t* bscales =
+        r >= 0 ? static_cast<const std::uint8_t*>(p.scales) + static_cast<long long>(r) * rows_s : nullptr;
+    uint4 bring[DEPTH];
+    uint2 sring[DEPTH];
+    auto fetch_b = [&](int d, int st) {
+        if(bcodes) {
+            const auto* w = reinterpret_cast<const unsigned*>(bcodes + 64 * st);
+            bring[d] = make_uint4(__ldcg(w), __ldcg(w + 4), __ldcg(w + 8), __ldcg(w + 12));
+            sring[d] = __ldcg(reinterpret_cast<const uint2*>(bscales + 8 * st));
+        } else {
+            bring[d] = make_uint4(0u, 0u, 0u, 0u);
+            sring[d] = make_uint2(0u, 0u);
+        }
+    };
+    float acc[TILES][1][4];
+#pragma unroll
+    for(int t = 0; t < TILES; ++t)
+#pragma unroll
+        for(int i = 0; i < 4; ++i) acc[t][0][i] = 0.0f;
+    if(live) {
+#pragma unroll
+        for(int d = 0; d < DEPTH; ++d)
+            if(sb + d < se) fetch_b(d, sb + d);
+        for(int s0 = sb; s0 < se; s0 += DEPTH) {
+#pragma unroll
+            for(int d = 0; d < DEPTH; ++d) {
+                const int st = s0 + d;
+                if(st >= se) break;
+                uint32_t a[ROWS][4];
+#pragma unroll
+                for(int q = 0; q < ROWS; ++q)
+                    a[q][0] = ring.w[d][q].x, a[q][1] = ring.w[d][q].y, a[q][2] = ring.w[d][q].z, a[q][3] = ring.w[d][q].w;
+                uint2 sa[TILES];
+#pragma unroll
+                for(int t = 0; t < TILES; ++t) sa[t] = ring.s[d][t];
+                const uint32_t b[4] = {bring[d].x, bring[d].y, bring[d].z, bring[d].w};
+                const uint2 sbd = sring[d];
+                if(st + DEPTH < se) {
+                    fetch(d, st + DEPTH);
+                    fetch_b(d, st + DEPTH);
+                }
+#pragma unroll
+                for(int m = 0; m < 2; ++m)
+#pragma unroll
+                    for(int t = 0; t < TILES; ++t)
+                        kc::mma_nvf4_m16n8k64(acc[t][0], a[2 * t][2 * m], a[2 * t + 1][2 * m], a[2 * t][2 * m + 1],
+                                              a[2 * t + 1][2 * m + 1], b[2 * m], b[2 * m + 1], m ? sa[t].y : sa[t].x,
+                                              m ? sbd.y : sbd.x);
+            }
+        }
+    }
+    // The parts' sums, each warp's, added in part order by the group's part-0 warp (mma_kernel's decode items).
+    if(P > 1) {
+        if(part > 0) {
+#pragma unroll
+            for(int t = 0; t < TILES; ++t)
+#pragma unroll
+                for(int i = 0; i < 4; ++i)
+                    parts[((grp * (P - 1) + part - 1) * TILES * 4 + 4 * t + i) * 32 + lane] = acc[t][0][i];
+        }
+        __syncthreads();
+        if(part == 0) {
+            for(int q = 1; q < P; ++q)
+#pragma unroll
+                for(int t = 0; t < TILES; ++t)
+#pragma unroll
+                    for(int i = 0; i < 4; ++i)
+                        acc[t][0][i] = __fadd_rn(acc[t][0][i],
+                                                 parts[((grp * (P - 1) + q - 1) * TILES * 4 + 4 * t + i) * 32 + lane]);
+        }
+    }
+    if(part == 0 && live)
+        finish<kFp4, TILES, 1, GATEUP, ROWS>(p, bundle, wscales, acc, rows, routes, routes[0] >= 0 ? 1 : 0, r0, g, t4);
+}
+
+// A layer tile's rows (G groups of TILES MMA row tiles) for a pass of K.
+__host__ __device__ constexpr int layer_rows(bool gate_up, int K) {
+    return decode_groups(kLayerWarps, k_parts(K)) * (gate_up ? 8 : 16) * kLayerTiles;
+}
+
+// ROUTE_PER: 0, the call's routes are its ids; else the launch routes the tokens itself from the router's logits
+// (c.route), route_row<ROUTE_PER> a warp a token (ROUTE_PER of the experts a lane: any PER from route_per(experts) up
+// gives the same bits). Apart instantiations, so the plain launch keeps its registers.
+template <int ROUTE_PER>
+__global__ void __launch_bounds__(kLayerThreads, 2) layer_kernel(LayerCall c) {
+    kc::griddep_start();   // a programmatic dependent of the router's kernels
+    if constexpr(!kHasFp4) {
+        (void)c;
+        __trap();
+    } else {
+    __shared__ int slot[kLayerRoutes], routes[kLayerRoutes * kLayerWidth], count, task;
+    __shared__ float parts[3 * kLayerTiles * 4 * 32];   // groups x (parts - 1) <= 3 at 4 warps (k_parts 1, 2, 4)
+    Plan plan = c.plan;
+    if constexpr(ROUTE_PER > 0) {   // the call's routes from the router's logits, a warp a token row; then planned here
+        __shared__ long long routed[kLayerRoutes];
+        __shared__ float routed_weights[kLayerRoutes];
+        const int tokens = plan.routes / c.top;
+        for(int row = static_cast<int>(threadIdx.x) >> 5; row < tokens; row += kLayerWarps)
+            kc::route_row<ROUTE_PER>(c.route.logits, c.route.ld, row, plan.experts, c.top, c.route.bias, c.rule,
+                                     routed, routed_weights);
+        __syncthreads();
+        if(blockIdx.x == 0 && static_cast<int>(threadIdx.x) < plan.routes) {   // the routes the combine reads
+            const_cast<long long*>(c.plan.ids64)[threadIdx.x] = routed[threadIdx.x];
+            c.route.weights[threadIdx.x] = routed_weights[threadIdx.x];
+        }
+        plan.ids64 = routed;
+    }
+    if(threadIdx.x < 32) plan_warp(plan, slot, routes, &count, blockIdx.x == 0);
+    __syncthreads();
+    const Layout& L = c.gate_up.layout;
+    const int H = L.hidden, I = L.inter, blocks = H / 16, items = count;
+    const int inputs = (plan.routes * blocks + kLayerThreads - 1) / kLayerThreads;
+    const int gate_up = (I + layer_rows(true, H) - 1) / layer_rows(true, H);
+    const int down = (H + layer_rows(false, I) - 1) / layer_rows(false, I);
+    const int total = inputs + items * (gate_up + down);
+    for(;;) {
+        const int j = kc::take_task(c.sync, task);
+        if(j >= total) break;
+        if(j < inputs) {
+            const int i = j * kLayerThreads + static_cast<int>(threadIdx.x), r = i / blocks;
+            if(r < plan.routes) {
+                const int s = route_slot(plan, r);
+                if(s >= 0)
+                    fp4_input_block(c.x, c.top, c.gate_up.store + static_cast<long long>(s) * L.bytes, L, r, i % blocks,
+                                    const_cast<std::uint8_t*>(c.gate_up.codes),
+                                    static_cast<std::uint8_t*>(const_cast<void*>(c.gate_up.scales)));
+            }
+            kc::count_done(c.sync + kLayerInputs);
+        } else if(j < inputs + items * gate_up) {
+            const int q = j - inputs, u = q / gate_up;
+            layer_tile<true>(c.gate_up, slot[u], routes + u * kLayerWidth, q % gate_up, c.sync + kLayerInputs, inputs,
+                             parts);
+            kc::count_done(c.sync + kLayerItems + u);
+        } else {
+            const int q = j - inputs - items * gate_up, u = q / down;
+            layer_tile<false>(c.down, slot[u], routes + u * kLayerWidth, q % down, c.sync + kLayerItems + u, gate_up,
+                              parts);
+        }
+    }
+    kc::end_tasks(c.sync, kLayerSync);
+    }
+}
+
 __global__ void probe_kernel(int* found) { found[0] = kHasFp4 ? 1 : 0, found[1] = kHasFp8 ? 1 : 0; }
 
 // ----------------------------------------------------------------------------------------------- launches
@@ -1058,8 +1379,8 @@ cudaError_t launch(const MmaPass& base, const Items& items, cudaStream_t stream)
            e != cudaSuccess)
             return e;
     }
-    mma_kernel<A, NT, TILES, WARPS, DEPTH, GATEUP, FETCH, TERMS><<<grid, threads, bytes, stream>>>(p);
-    return cudaGetLastError();
+    return kc::launch_programmatic(mma_kernel<A, NT, TILES, WARPS, DEPTH, GATEUP, FETCH, TERMS>, grid, dim3(threads),
+                                   bytes, stream, p);
 }
 
 template <int NT, bool GATEUP, int TILES, int WM, int WN, int STAGES, int TERMS, int PRODUCER = 0>
@@ -1269,8 +1590,22 @@ cudaError_t enqueue_fp4_inputs(const bf16* x, int top, const std::uint8_t* store
     constexpr int threads = 128;
     const int per = items.width * (layout.hidden / 16);
     const dim3 grid(items.capacity, (per + threads - 1) / threads);
-    fp4_inputs_kernel<<<grid, threads, 0, stream>>>(x, top, store, layout, items, codes, scales);
-    return cudaGetLastError();
+    return kc::launch_programmatic(fp4_inputs_kernel, grid, dim3(threads), 0, stream, x, top, store, layout, items, codes,
+                                   scales);
+}
+
+cudaError_t enqueue_plan_fp4_inputs(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
+                                    const __nv_bfloat16* x, int top, const std::uint8_t* store, const Layout& layout,
+                                    const Items& items, std::uint8_t* codes, std::uint8_t* scales, cudaStream_t stream) {
+    if((!ids64 && !ids32) || routes < 0 || routes > kSmallPlanRoutes || experts < 1 || experts > kMaxExperts || !x ||
+       top < 1 || !store || !codes || !scales || !fp4_layout(layout) || !items_ok(items) || items.capacity < 1)
+        return cudaErrorInvalidValue;
+    const int threads = plan_threads(routes) > 128 ? plan_threads(routes) : 128;
+    const long long work = static_cast<long long>(routes) * (layout.hidden / 16);
+    const dim3 grid(static_cast<unsigned>(1 + (work + threads - 1) / threads));
+    const Plan p{ids64, ids32, routes, experts, slots, items};
+    return kc::launch_programmatic(plan_fp4_inputs_kernel, grid, dim3(threads), threads * sizeof(unsigned), stream, p, x,
+                                   top, store, layout, codes, scales);
 }
 
 cudaError_t enqueue_fp4_gate_up(const std::uint8_t* codes, const std::uint8_t* scales, const std::uint8_t* store,
@@ -1289,6 +1624,38 @@ cudaError_t enqueue_fp4_down(const std::uint8_t* h_codes, const std::uint8_t* h_
     if(items.capacity == 0) return cudaSuccess;
     const MmaPass p{store, layout, items.slot, items.routes, items.count, h_codes, h_scales, y, nullptr, 0};
     return dispatch_fp4<false>(p, items, tokens, tile, stream);
+}
+
+cudaError_t enqueue_fp4_layer(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
+                              const bf16* x, int top, const std::uint8_t* store, const Layout& layout, const Items& items,
+                              std::uint8_t* codes, std::uint8_t* scales, std::uint8_t* h_codes, std::uint8_t* h_scales,
+                              float* y, int* sync, cudaStream_t stream, const LayerRoute* route) {
+    if((!ids64 && !ids32) || routes < 1 || routes > kLayerRoutes || experts < 1 || experts > kMaxExperts || !x ||
+       top < 1 || !store || !codes || !scales || !h_codes || !h_scales || !y || !sync || !fp4_layout(layout) ||
+       !items_ok(items) || items.width != kLayerWidth || items.capacity < 1)
+        return cudaErrorInvalidValue;
+    if(route && (!route->logits || !ids64 || !route->weights || routes % top || top > kc::kRouteMaxTop ||
+                 experts > kc::kRouteMaxExperts || route->ld < experts || route->logits_dtype < 0 ||
+                 route->logits_dtype > 2 || route->round < 0 || route->round > 2))
+        return cudaErrorInvalidValue;
+    // the routed launch's PER: 8 to 256 experts (a 256-expert model's), 32 past (the same bits: any PER covering them)
+    const int per = !route ? 0 : experts <= 256 ? 8 : 32;
+    static kc::PerDevice<int> held[3];
+    auto kernel = per == 0 ? layer_kernel<0> : per == 8 ? layer_kernel<8> : layer_kernel<32>;
+    const int blocks = kc::resident_ctas(held[per == 0 ? 0 : per == 8 ? 1 : 2], kernel, kLayerThreads, 0);
+    LayerCall c{};
+    c.plan = Plan{ids64, ids32, routes, experts, slots, items};
+    c.x = x, c.top = top, c.sync = sync;
+    c.gate_up = MmaPass{store, layout, items.slot, items.routes, items.count, codes, scales, h_codes, h_scales,
+                        layout.hidden};
+    c.down = MmaPass{store, layout, items.slot, items.routes, items.count, h_codes, h_scales, y, nullptr, layout.inter};
+    if(route) {
+        c.route = *route;
+        c.rule.softmax = route->softmax, c.rule.before = route->before, c.rule.renormalize = route->renormalize;
+        c.rule.epsilon = route->epsilon, c.rule.floor = route->floor, c.rule.scaling = route->scaling;
+        c.rule.logits = route->logits_dtype, c.rule.round = route->round;
+    }
+    return kc::launch_programmatic(kernel, dim3(blocks), dim3(kLayerThreads), 0, stream, c);
 }
 
 cudaError_t enqueue_fp4_rows(const bf16* rows, int div, int K, const Items& items, int terms, std::uint8_t* codes,
@@ -1333,6 +1700,20 @@ cudaError_t enqueue_fp8_inputs(const bf16* rows, int div, int K, const Items& it
     const dim3 grid(items.capacity, (warps * 32 + threads - 1) / threads);
     fp8_inputs_kernel<<<grid, threads, 0, stream>>>(rows, div, K, items, codes, scales);
     return cudaGetLastError();
+}
+
+cudaError_t enqueue_plan_fp8_inputs(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
+                                    const __nv_bfloat16* rows, int div, int K, const Items& items, std::uint8_t* codes,
+                                    float* scales, cudaStream_t stream) {
+    if((!ids64 && !ids32) || routes < 0 || routes > kSmallPlanRoutes || experts < 1 || experts > kMaxExperts ||
+       !rows || div < 1 || K < 128 || K % 128 || !codes || !scales || !items_ok(items) || items.capacity < 1)
+        return cudaErrorInvalidValue;
+    const int threads = plan_threads(routes) > 256 ? plan_threads(routes) : 256;   // eight groups a block at least
+    const long long work = static_cast<long long>(routes) * (K / kGroup) * 32;
+    const dim3 grid(static_cast<unsigned>(1 + (work + threads - 1) / threads));
+    const Plan p{ids64, ids32, routes, experts, slots, items};
+    return kc::launch_programmatic(plan_fp8_inputs_kernel, grid, dim3(threads), threads * sizeof(unsigned), stream, p,
+                                   rows, div, K, codes, scales);
 }
 
 cudaError_t enqueue_fp8_gate_up(const std::uint8_t* codes, const float* scales, const std::uint8_t* store,

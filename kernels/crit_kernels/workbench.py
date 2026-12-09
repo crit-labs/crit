@@ -97,8 +97,8 @@ def starter_allowed(run):
 def new(name, op, root, fmt=None, shapes=(), model=None, columns=None, source=None, yardstick=None,
         column_invariant=None, tolerance=None, starter=False, run=None, repeatable=True):
     """Scaffold the workbench folder root/NAME. Returns the kernel.json it wrote. repeatable False: the kernel may give
-    other bits on a repeat (atomics, a split the workload chooses), for engines in quality mode speed; the check
-    then judges each repeat against the reference within the tolerance."""
+    other bits on a repeat (atomics, a split the workload chooses), for engines in the exactness setting relaxed; the
+    check then judges each repeat against the reference within the tolerance."""
     if not NAME.fullmatch(name):
         raise ValueError("NAME is lower-case letters, digits and _, starting with a letter")
     if starter:

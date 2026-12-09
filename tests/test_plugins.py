@@ -255,7 +255,10 @@ class AssemblyTests(PluginFixture, unittest.TestCase):
         self.assertIs(assembly["attention"].kv, assembly["kv_cache"])
         self.assertEqual(assembly["attention"].value(3), 6.0)
         self.assertEqual(assembly["drafter"].options, {"width": 4})
-        self.assertEqual(assembly.facts(), {"plugins": FULL["use"]})
+        # attn-fp8 and kv-fp8 fill slots that compute the rows' numbers and state no level: the engine is relaxed
+        unstated = {"asked": None, "unstated": {"kv-fp8": ["decode", "prompt"], "attn-fp8": ["decode", "prompt"]},
+                    "setting": "relaxed"}
+        self.assertEqual(assembly.facts(), {"plugins": FULL["use"], "exactness": unstated})
         self.assertEqual(assembly.memory["kv-fp8"], {"device": 1 << 30, "host": 0})
         fused = assemble({"use": {"attention": "attn-kv-fused", "kv_cache": "attn-kv-fused"}}, self.registry, {})
         self.assertIs(fused["attention"], fused["kv_cache"])
@@ -306,16 +309,45 @@ class AssemblyTests(PluginFixture, unittest.TestCase):
         from crit_plugins.assemble import exactness_shortfalls
         self.addCleanup(kernels.use_exactness, None)
         assembly = assemble(FULL, self.registry, {}, facts=["taps:hidden"])
-        self.assertIsNone(assembly.exactness())   # nothing asked, no plugin states a level
+        # Nothing asked and nothing stated: attn-fp8 and kv-fp8 compute the rows' numbers (their slots are not in
+        # COMPUTES_NO_ROWS), so each phase they leave out is unstated and the engine relaxed; draft-eagle's drafter
+        # slot computes none of them and states nothing
+        self.assertEqual(assembly.exactness(), {"asked": None, "unstated": {"kv-fp8": ["decode", "prompt"],
+                                                                            "attn-fp8": ["decode", "prompt"]},
+                                                "setting": "relaxed"})
         self.assertEqual(exactness_shortfalls(None), [])
-        assembly.instances["kv-fp8"].exactness = lambda: {"decode": "declared"}
+        self.assertEqual(exactness_shortfalls(assembly.exactness()), [])   # nothing asked, nothing short
+        kernels.use_exactness("strict")   # strict refuses every unstated phase, the plugin named
+        self.assertEqual(exactness_shortfalls(assembly.exactness()), [
+            "kv-fp8 states no level for its decode rows (its exactness() leaves the phase out), where the "
+            "configuration's exactness asks row-exact",
+            "kv-fp8 states no level for its prompt rows (its exactness() leaves the phase out), where the "
+            "configuration's exactness asks exact",
+            "attn-fp8 states no level for its decode rows (its exactness() leaves the phase out), where the "
+            "configuration's exactness asks row-exact",
+            "attn-fp8 states no level for its prompt rows (its exactness() leaves the phase out), where the "
+            "configuration's exactness asks exact"])
+        kernels.use_exactness({"decode": "repeatable", "prompt": "exact"})   # relaxed's floor takes any rows
+        self.assertEqual([line.split(" states")[0] + " " + line.split("for its ")[1].split(" rows")[0]
+                          for line in exactness_shortfalls(assembly.exactness())], ["kv-fp8 prompt", "attn-fp8 prompt"])
+        kernels.use_exactness(None)
+        # kv-fp8 states its decode rows and None for its prompt rows (its pages hold them as written); attn-fp8 both
+        assembly.instances["kv-fp8"].exactness = lambda: {"decode": "declared", "prompt": None}
         assembly.instances["attn-fp8"].exactness = lambda: {"decode": "exact", "prompt": "repeatable"}
         assembly.instances["draft-eagle"].exactness = lambda: None   # computes no rows of the target
-        plugins = {"kv-fp8": {"decode": "declared"}, "attn-fp8": {"decode": "exact", "prompt": "repeatable"}}
+        plugins = {"kv-fp8": {"decode": "declared", "prompt": None},
+                   "attn-fp8": {"decode": "exact", "prompt": "repeatable"}}
         self.assertEqual(assembly.exactness(), {"asked": None, "decode": "exact", "prompt": "repeatable",
-                                                "plugins": plugins})
+                                                "plugins": plugins, "setting": "relaxed"})
         self.assertEqual(assembly.facts()["exactness"], assembly.exactness())
         self.assertEqual(exactness_shortfalls(assembly.exactness()), [])   # nothing asked, nothing short
+        assembly.instances["attn-fp8"].exactness = lambda: {"decode": "row-exact", "prompt": "exact"}
+        self.assertEqual(assembly.exactness()["setting"], "strict")   # every phase stated at strict's levels
+        assembly.instances["kv-fp8"].exactness = lambda: {"decode": "declared"}   # its prompt rows left out
+        self.assertEqual(assembly.exactness()["unstated"], {"kv-fp8": ["prompt"]})
+        self.assertEqual(assembly.exactness()["setting"], "relaxed")
+        assembly.instances["attn-fp8"].exactness = lambda: {"decode": "exact", "prompt": "repeatable"}
+        assembly.instances["kv-fp8"].exactness = lambda: {"decode": "declared", "prompt": None}
         # The levels asked: a decode row's exact is row-exact, which attn-fp8's exact keeps; its prompt rows fall short.
         self.assertEqual(kernels.use_exactness("exact"), {"decode": "row-exact", "prompt": "exact"})
         self.assertEqual((kernels.asks("decode"), kernels.asks("prompt")), ("row-exact", "exact"))
@@ -331,7 +363,7 @@ class AssemblyTests(PluginFixture, unittest.TestCase):
         # What a plugin may run in a phase: the level asked or a higher one; anything where nothing is asked.
         self.assertTrue(kernels.allows("decode", "exact") and kernels.allows("prompt", "repeatable"))
         self.assertFalse(kernels.allows("decode", "repeatable"))
-        kernels.use_exactness(None, "preserve")
+        kernels.use_exactness("strict")
         self.assertEqual(kernels.exactness(), {"decode": "row-exact", "prompt": "exact"})
         self.assertFalse(kernels.allows("prompt", "row-exact"))
         kernels.use_exactness(None)

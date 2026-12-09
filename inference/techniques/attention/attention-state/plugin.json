@@ -13,6 +13,7 @@
     "kv:keys",
     "kv:sliding",
     "rounds:kv_cache",
+    "packed:kv_cache",
     "prompts:kv_cache"
   ],
   "devices": [

@@ -14,14 +14,13 @@ exact):
 
 The faster structures are usually the lower ones (a split of K that follows the row count, the tensor cores' own
 order, a reduction over a whole chunk), so the level is the trade an engine makes between exactness and speed: it asks
-for one per phase, and without one the run's quality mode gives it. The levels, the phases, the quality modes and an
-engine's setting are Core's (crit_plugins.exactness, imported here as they were defined here before); this module
+for one per phase, and without one the exactness setting gives it (strict: an exact prompt, a row-exact decode; relaxed:
+repeatable). The levels, the phases, the settings and an engine's levels are Core's (crit_plugins.exactness, imported
+here as they were defined here before); this module
 reads a kernel.json against them: a structure's level, whether it keeps a level, whose bits it has and the structures
 a phase may run.
 """
-from crit_plugins.exactness import LEVELS, MODE_LEVELS, PHASES, for_quality_mode, rank, setting
-
-QUALITY_MODES = MODE_LEVELS   # the mode -> level table, under the name it had here
+from crit_plugins.exactness import EXACTNESS_SETTINGS, LEVELS, PHASES, label, rank, setting
 
 
 def level(spec):
@@ -124,5 +123,5 @@ def check(manifest, explicit=False):
     return manifest
 
 
-__all__ = ["LEVELS", "MODE_LEVELS", "PHASES", "QUALITY_MODES", "check", "choices", "for_quality_mode", "keeps", "level",
-           "problems", "rank", "reference", "same_bits", "setting"]
+__all__ = ["EXACTNESS_SETTINGS", "LEVELS", "PHASES", "check", "choices", "keeps", "label", "level", "problems", "rank",
+           "reference", "same_bits", "setting"]

@@ -33,13 +33,29 @@ class TechniqueTests(unittest.TestCase):
         for t in range(64):
             chosen = torch.randperm(int(ends[t]), generator=g)[:top].sort().values
             picked[t, :len(chosen)] = chosen.to(torch.int32)
-        found = block._tail(SimpleNamespace(m=SimpleNamespace(torch=torch), block=size), picked, positions)
+        found = block._tail(SimpleNamespace(m=SimpleNamespace(torch=torch), block=size, _own_block=None), picked,
+                            positions)
         tail = torch.where((positions + 1) % size != 0, positions // size, -1)
         both = torch.cat([picked.long(), tail[:, None]], dim=1)
         big = torch.iinfo(torch.int64).max
         both = torch.where(both < 0, big, both).sort(dim=-1).values
         self.assertEqual((found.dtype, tuple(found.shape)), (torch.int32, (64, top + 1)))
         self.assertTrue(torch.equal(found.long(), torch.where(both == big, -1, both)))
+
+
+class ExactnessTests(unittest.TestCase):
+    def test_its_selection_states_its_scores_level(self):
+        from crit.models import mounted
+        module = mounted("indexed_attention")
+        block = module.IndexedAttention.__new__(module.IndexedAttention)
+        block.sparse, block.kernel, block.full_scores = False, None, False
+        self.assertEqual(block.exactness(), {"decode": None, "prompt": None})
+        block.sparse = True
+        self.assertEqual(block.exactness(), {"decode": "repeatable", "prompt": "repeatable"})
+        block.full_scores = True   # strict without the kernel: every token scored against every block the pool holds
+        self.assertEqual(block.exactness(), {"decode": "row-exact", "prompt": "exact"})
+        block.full_scores, block.kernel = False, object()
+        self.assertEqual(block.exactness(), {"decode": "row-exact", "prompt": "exact"})
 
 
 if __name__ == "__main__":

@@ -8,8 +8,10 @@
   ],
   "provides": [
     "rounds:norms",
+    "packed:norms",
     "prompts:norms",
-    "norms:fused"
+    "norms:fused",
+    "norms:lanes"
   ],
   "devices": [
     "cuda"

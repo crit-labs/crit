@@ -207,7 +207,11 @@ class RoundMasks:
     params) keeps the slot's rules in the inner form and its Allowed bitmask words in device buffers at fixed addresses;
     a round masks every logits row of a constrained slot before the inner form predicts or scores, and cuts its drafts
     (-1: a draft never matched, the target's own draw taken), so a constrained slot emits its column 0's token, whose
-    allowed set is the one staged. Capture-safe."""
+    allowed set is the one staged. Capture-safe.
+
+    An unconstrained slot's words are every token's (_open: each bit below the vocabulary set) and a staged set's bits
+    past the vocabulary are cleared, so a round finds each column's block in the words alone: one AND with each bit's
+    value and one compare, then the fill (3 launches, where unpacking the bits and joining the flags took 10)."""
 
     def __init__(self, inner):
         self.inner, self.rows, self.vocabulary = inner, 0, 0
@@ -220,9 +224,12 @@ class RoundMasks:
         device = torch.device(device)
         if self.d_words is None or (self.rows, self.vocabulary, self.d_words.device) != (rows, vocab, device):
             self.rows, self.vocabulary = int(rows), int(vocab)
-            self.d_words = torch.zeros(self.rows, (self.vocabulary + 31) // 32, dtype=torch.int32, device=device)
+            self._open = _inside_words(torch, self.vocabulary, (self.vocabulary + 31) // 32 * [-1])
+            self.d_words = self._open.to(device).repeat(self.rows, 1)
             self.d_masked = torch.zeros(self.rows, dtype=torch.bool, device=device)
             self.bits = torch.arange(32, dtype=torch.int32, device=device)
+            self._bit_values = torch.tensor([b - (1 << 32) if b >= 1 << 31 else b for b in (1 << i for i in range(32))],
+                                            dtype=torch.int32, device=device)   # bit i's value as an int32 word
             for slot, words in sorted(self._masks.items()):
                 if slot < self.rows:
                     self.d_words[slot].copy_(words)
@@ -246,6 +253,7 @@ class RoundMasks:
             raise ValueError(f"round slot {slot} outside the {self.rows} reserved")
         if allowed is None:
             self._masks.pop(int(slot), None)
+            self.d_words[slot].copy_(self._open)
             self.d_masked[slot] = False
             return
         if not hasattr(allowed, "words"):
@@ -255,7 +263,8 @@ class RoundMasks:
             raise ValueError(f"an allowed set over {allowed.vocabulary} tokens for round logits of {self.vocabulary}")
         if not allowed:
             raise ValueError("an allowed set holds at least one token")
-        words = torch.frombuffer(bytearray(allowed.words.tobytes()), dtype=torch.int32)
+        words = _inside_words(torch, self.vocabulary, torch.frombuffer(bytearray(allowed.words.tobytes()),
+                                                                       dtype=torch.int32))
         self._masks[int(slot)] = words
         self.d_words[slot].copy_(words)
         self.d_masked[slot] = True
@@ -264,8 +273,12 @@ class RoundMasks:
         import torch
         rows = view.rows
         x = logits.reshape(rows, -1, logits.shape[-1])
-        allowed = _allowed(torch, self.d_words, self.d_masked, self.bits, rows, x.shape[-1], self.vocabulary)
-        return x.masked_fill(~allowed[:, None, :], float("-inf")).reshape(logits.shape)
+        width, words = x.shape[-1], self.d_words[:rows]
+        if words.shape[1] * 32 >= width:
+            blocked = ((words[:, :, None] & self._bit_values) == 0).view(rows, -1)[:, :width]
+        else:   # logits wider than the words: the columns past them blocked too
+            blocked = ~_allowed(torch, self.d_words, self.d_masked, self.bits, rows, width, self.vocabulary)
+        return x.masked_fill(blocked[:, None, :], float("-inf")).reshape(logits.shape)
 
     def predictions_device(self, view, logits, draft_laws=None):
         if view.width:
@@ -278,6 +291,14 @@ class RoundMasks:
     def inner_facts(self):
         state = self.inner._round
         return {"round_sampling": "native" if state.native is not None else "torch"} if state is not None else {}
+
+
+def _inside_words(torch, vocabulary, words):
+    """Bitmask words (int32, a list or a CPU tensor) with every bit past `vocabulary` cleared."""
+    words = torch.as_tensor(words, dtype=torch.int32).clone()
+    if vocabulary % 32:
+        words[-1] &= (1 << vocabulary % 32) - 1
+    return words
 
 
 def _allowed(torch, words, masked, bits, rows, width, vocabulary):

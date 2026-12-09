@@ -18,6 +18,10 @@
     {
       "path": "models/techniques/inputs/ngram-rows/code/ngram_rows.py",
       "purpose": "The block class and its registry (BLOCKS)"
+    },
+    {
+      "path": "models/techniques/inputs/ngram-rows/code/reference.py",
+      "purpose": "The references of its row operations (operations.json), which crit's kernel row-ops is held to: the hash in torch's integer arithmetic (also the block's torch form) and the root gate in FP64"
     }
   ],
   "reads": {

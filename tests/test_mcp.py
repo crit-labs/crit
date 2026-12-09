@@ -1,5 +1,5 @@
 """crit mcp: tools read from crit's parsers, command lines rebuilt from tool arguments, the stdio protocol end to
-end over a real run, and jobs that end with their whole process tree."""
+end over a real run (served by the MCP SDK's MCPServer), and jobs that end with their whole process tree."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -11,12 +11,16 @@ import threading
 import time
 import unittest
 
+import anyio
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types.version import LATEST_HANDSHAKE_VERSION
+
 ROOT = Path(__file__).resolve().parents[1]
 FOLDERS = ("inference/core/python", "api", "../crit-eval", "kernels", "cli", "mcp")
 for _folder in FOLDERS: sys.path.insert(0, str(ROOT / _folder))
 from crit.process.ownership import process_identity
 from crit_mcp.jobs import Jobs
-from crit_mcp.server import EXTRA_TOOLS, Failure, Server
+from crit_mcp.server import Server
 from crit_mcp.tools import ADDITIVE, DESTRUCTIVE, OPEN_WORLD, READ_ONLY, family_parser, tools
 
 
@@ -96,7 +100,11 @@ class ToolTests(unittest.TestCase):
         self.assertFalse(READ_ONLY & DESTRUCTIVE or READ_ONLY & ADDITIVE or DESTRUCTIVE & ADDITIVE)
         self.assertEqual(set(everything), READ_ONLY | DESTRUCTIVE | ADDITIVE)
         self.assertLessEqual(OPEN_WORLD, set(everything))
-        for definition in [tool.definition(30) for tool in everything.values()] + EXTRA_TOOLS:
+        with tempfile.TemporaryDirectory() as directory:
+            server = Server(jobs=directory, families=())
+            own = [tool.model_dump(mode="json", by_alias=True) for tool in anyio.run(server.mcp.list_tools)]
+            server.close()
+        for definition in [tool.definition(30) for tool in everything.values()] + own:
             hints = definition["annotations"]
             self.assertEqual(hints["title"], definition["title"])
             self.assertEqual({type(hints[key]) for key in ("readOnlyHint", "destructiveHint", "openWorldHint")}, {bool})
@@ -106,7 +114,7 @@ class ToolTests(unittest.TestCase):
                      ("crit_run_show", "crit_run_seal", "crit_run_build", "crit_pull")}
         self.assertEqual([(a["readOnlyHint"], a["destructiveHint"], a["openWorldHint"]) for a in annotated.values()],
                          [(True, False, False), (False, True, False), (False, False, False), (False, False, True)])
-        stop = next(tool for tool in EXTRA_TOOLS if tool["name"] == "crit_job_stop")["annotations"]
+        stop = next(tool for tool in own if tool["name"] == "crit_job_stop")["annotations"]
         self.assertEqual((stop["readOnlyHint"], stop["destructiveHint"]), (False, True))
 
     def test_the_registry_entry_is_one_the_registry_takes(self):
@@ -148,7 +156,8 @@ class Client:
 
     def call(self, name, arguments):
         result = self.request("tools/call", {"name": name, "arguments": arguments})["result"]
-        return json.loads(result["content"][0]["text"]), result["isError"]
+        text = result["content"][0]["text"]
+        return (text if result["isError"] and not text.startswith("{") else json.loads(text)), result["isError"]
 
     def close(self):
         self.process.stdin.close()
@@ -170,8 +179,9 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(started["serverInfo"]["name"], "crit")
                 self.assertIn("tools", started["capabilities"])
                 client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-                self.assertEqual(client.request("initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"],
-                                 "2025-11-25")
+                self.assertEqual(client.request("initialize", {"protocolVersion": "1999-01-01", "capabilities": {},
+                                                               "clientInfo": {"name": "test", "version": "1"}}
+                                                ).get("result", {}).get("protocolVersion"), LATEST_HANDSHAKE_VERSION)
                 names = [tool["name"] for tool in client.request("tools/list")["result"]["tools"]]
                 self.assertIn("crit_run_plan", names)
                 self.assertIn("crit_job_wait", names)
@@ -206,12 +216,15 @@ class ProtocolTests(unittest.TestCase):
 
                 guide = client.request("resources/read", {"uri": "crit://AGENTS.md"})["result"]["contents"][0]
                 self.assertEqual(guide["text"], (ROOT / "AGENTS.md").read_text(encoding="utf-8"))
-                self.assertEqual(client.request("resources/read", {"uri": "crit://../secret"})["error"]["code"], -32002)
-                self.assertEqual(client.request("tools/call", {"name": "crit_nothing"})["error"]["code"], -32602)
+                # A resource or tool the server does not have: invalid params, and an error result the model reads.
+                self.assertEqual(client.request("resources/read", {"uri": "crit://../secret"})["error"]["code"], -32602)
+                unknown, failed = client.call("crit_nothing", {})
+                self.assertTrue(failed)
+                self.assertIn("Unknown tool: crit_nothing", unknown)
                 self.assertEqual(client.request("nothing/here")["error"]["code"], -32601)
+                # A line that is not JSON is dropped, and the server goes on answering.
                 client.process.stdin.write(b"{not json\n")
                 client.process.stdin.flush()
-                self.assertEqual(client.answer(None)["error"]["code"], -32700)
                 self.assertEqual(client.request("ping")["result"], {})
             finally:
                 client.close()
@@ -231,6 +244,14 @@ class JobTests(unittest.TestCase):
             time.sleep(.05)
         return job, int(job.read("output")[0])
 
+    def close(self, server, child):
+        """Stop the server's jobs and wait for the job's tree to end: on Windows a running child holds its job's log
+        files open, and the temporary folder that holds them could not be removed."""
+        server.close()
+        deadline = time.monotonic() + 10
+        while process_identity(child) is not None and time.monotonic() < deadline:
+            time.sleep(.05)
+
     def test_a_servers_project_reaches_its_jobs(self):
         # crit eval has no --project: a job learns the server's from CRIT_PROJECT, as crit run's commands name theirs.
         from crit.cli import PROJECT_VARIABLE
@@ -248,14 +269,14 @@ class JobTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             server = Server(jobs=Path(directory) / "jobs", families=("run",), without=["crit_run_cost", "crit_jobs"])
             self.addCleanup(server.jobs.close, 5)
-            names = [tool["name"] for tool in server.handle("tools/list", {})["tools"]]
+            names = [tool.name for tool in anyio.run(server.mcp.list_tools)]
             self.assertNotIn("crit_run_cost", names)
             self.assertNotIn("crit_jobs", names)
             self.assertIn("crit_run_show", names)
             self.assertIn("crit_job_wait", names)
             for name in ("crit_run_cost", "crit_jobs"):
-                with self.assertRaisesRegex(Failure, f"Unknown tool: {name}"):
-                    server.call(name, {}, {}, 1)
+                with self.assertRaisesRegex(ToolError, f"Unknown tool: {name}"):
+                    anyio.run(server.mcp.call_tool, name, {})
             with self.assertRaisesRegex(ValueError, "No tool crit_run_nothing to leave out"):
                 Server(jobs=Path(directory) / "other", families=("run",), without=["crit_run_nothing"])
 
@@ -274,6 +295,48 @@ class JobTests(unittest.TestCase):
                 time.sleep(.05)
             self.assertIsNone(process_identity(child))
 
+    def test_a_cancelled_wait_leaves_its_job_running(self):
+        # A client that cancels crit_job_wait stops the wait at once; the command goes on, to be waited on again.
+        with tempfile.TemporaryDirectory() as directory:
+            server = Server(jobs=Path(directory) / "jobs", families=())
+            job, child = self.started(server.jobs)
+
+            async def cancelled():
+                with anyio.move_on_after(.5):
+                    await server.mcp.call_tool("crit_job_wait", {"job": job.id, "seconds": 60})
+
+            try:
+                started = time.monotonic()
+                anyio.run(cancelled)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assertEqual(job.state, "running")
+            finally:
+                self.close(server, child)
+
+    def test_a_wait_reports_progress_to_a_client_that_asks(self):
+        # Through the SDK's own client: progress notifications carry the job's newest line of errors.
+        from mcp import Client
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as directory, mock.patch("crit_mcp.server.PROGRESS_SECONDS", .2):
+            server = Server(jobs=Path(directory) / "jobs", families=())
+            job, child = self.started(server.jobs)
+            reports = []
+
+            async def waited():
+                async def progress(value, total, message):
+                    reports.append((value, message))
+
+                async with Client(server.mcp) as client:
+                    return await client.call_tool("crit_job_wait", {"job": job.id, "seconds": 1}, progress_callback=progress)
+
+            try:
+                answer = anyio.run(waited)
+                self.assertEqual(json.loads(answer.content[0].text)["state"], "running")
+                self.assertTrue(reports)
+                self.assertEqual(reports[-1][1], "working")
+            finally:
+                self.close(server, child)
+
     def test_closing_the_server_stops_its_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
             server = Server(jobs=Path(directory) / "jobs", families=("run",))
@@ -286,7 +349,7 @@ class JobTests(unittest.TestCase):
             while process_identity(child) is not None and time.monotonic() < deadline:
                 time.sleep(.05)
             self.assertIsNone(process_identity(child))
-            result = json.loads(server.outcome(ended, True)["content"][0]["text"])
+            result = json.loads(server.outcome(ended, True).content[0].text)
             self.assertEqual((result["result"], result["exit_code"]), ({"done": True}, 0))
 
 
@@ -312,18 +375,25 @@ class ServeStatusTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             server = Server(jobs=directory, families=())
             url = f"http://127.0.0.1:{http.server_address[1]}"
-            answer = server.serve_status({"url": url, "api_key": "key"}, {}, None)
-            status = json.loads(answer["content"][0]["text"])
-            self.assertFalse(answer["isError"])
+            self.addCleanup(server.close)
+
+            def ask(**arguments):
+                answer = anyio.run(server.mcp.call_tool, "crit_serve_status", arguments)
+                return json.loads(answer.content[0].text), answer.is_error
+
+            status, failed = ask(url=url, api_key="key")
+            self.assertFalse(failed)
             self.assertEqual((status["health"]["ready"], status["models"]["data"][0]["id"]), (True, "run/candidate-0001"))
-            status = json.loads(server.serve_status({"url": url}, {}, None)["content"][0]["text"])
+            status, _ = ask(url=url)
             self.assertEqual(status["models"]["status"], 401)
             # The key never goes to a public name or address, and only http(s) servers are asked.
             for elsewhere in ("https://example.com", "http://8.8.8.8:8000"):
-                with self.assertRaisesRegex(ValueError, "api_key is sent only"):
-                    server.serve_status({"url": elsewhere, "api_key": "key"}, {}, None)
-            with self.assertRaisesRegex(ValueError, "http:// or https://"):
-                server.serve_status({"url": "file:///etc/passwd"}, {}, None)
+                status, failed = ask(url=elsewhere, api_key="key")
+                self.assertTrue(failed)
+                self.assertIn("api_key is sent only", status["error"])
+            status, failed = ask(url="file:///etc/passwd")
+            self.assertTrue(failed)
+            self.assertIn("http:// or https://", status["error"])
 
     def test_a_server_without_a_jobs_folder_removes_its_own_when_it_closes(self):
         server = Server(families=())

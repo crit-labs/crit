@@ -80,27 +80,32 @@ class PackageCheckTests(PackageFixture, unittest.TestCase):
     def test_a_configuration_asks_for_exactness_by_level(self):
         sys.path.insert(0, str(ROOT / "kernels"))   # crit_kernels.exactness, the levels
         from crit_core.engine import exactness_levels
-        self.assertIsNone(exactness_levels({}))
-        self.assertEqual(exactness_levels({"exactness": "exact"}), {"decode": "row-exact", "prompt": "exact"})
+        strict = {"decode": "row-exact", "prompt": "exact"}
+        self.assertEqual(exactness_levels({}), strict)   # a configuration that states none asks strict
+        self.assertEqual(exactness_levels({"exactness": "exact"}), strict)
+        self.assertEqual(exactness_levels({"exactness": "strict"}), strict)
+        self.assertEqual(exactness_levels({"exactness": "relaxed"}), {"decode": "repeatable", "prompt": "repeatable"})
         self.assertEqual(exactness_levels({"exactness": {"decode": "declared", "prompt": "repeatable"}}),
                          {"decode": "declared", "prompt": "repeatable"})
-        for wrong in ("bitwise", {"prompt": "exact"}, {"decode": "exact", "prompt": "exact", "verify": "exact"}, 3,
-                      ["exact"]):
+        self.assertEqual(exactness_levels({"exactness": {"prompt": "repeatable"}}),
+                         {"decode": "row-exact", "prompt": "repeatable"})
+        for wrong in ("bitwise", {"decode": "exact", "prompt": "exact", "verify": "exact"}, 3, ["exact"]):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(PluginError, 'configuration "exactness"'):
                 check_package(self.package, self.model, {**self.configuration(), "exactness": wrong}, device="cpu")
         check_package(self.package, self.model, {**self.configuration(), "exactness": "row-exact"}, device="cpu")
 
-    def test_a_quality_mode_asks_its_levels_wherever_the_package_loads(self):
-        # One resolution of the levels, crit run's and the loader's: a configuration that states a quality mode and no
-        # exactness asks the mode's levels, and one that names a phase takes the mode's for the other.
+    def test_the_quality_mode_asks_no_level(self):
+        # One resolution of the levels, crit run's and the loader's: the quality mode sets precision and the drift
+        # budget only, so a speed configuration that states no exactness asks strict as a preserve one does.
         sys.path.insert(0, str(ROOT / "kernels"))
-        from crit_core.engine import exactness_levels
-        self.assertEqual(exactness_levels({"quality_mode": "speed"}), {"decode": "row-exact", "prompt": "row-exact"})
-        self.assertEqual(exactness_levels({"quality_mode": "preserve"}), {"decode": "row-exact", "prompt": "exact"})
-        self.assertEqual(exactness_levels({"quality_mode": "speed", "exactness": {"prompt": "repeatable"}}),
-                         {"decode": "row-exact", "prompt": "repeatable"})
+        from crit_core.engine import exactness_levels, quality_mode_of
+        strict = {"decode": "row-exact", "prompt": "exact"}
+        self.assertEqual(exactness_levels({"quality_mode": "speed"}), strict)
+        self.assertEqual(exactness_levels({"quality_mode": "preserve"}), strict)
+        self.assertEqual(exactness_levels({"quality_mode": "speed", "exactness": "relaxed"}),
+                         {"decode": "repeatable", "prompt": "repeatable"})
         with self.assertRaisesRegex(PluginError, 'configuration "quality_mode"'):
-            exactness_levels({"quality_mode": "fast"})
+            quality_mode_of({"quality_mode": "fast"})
 
     def test_the_run_s_vram_headroom_is_the_device_s_to_keep(self):
         # crit run writes the run's headroom into every candidate (vram_headroom_bytes); the loader gives it to the
@@ -931,14 +936,26 @@ class PackageExactnessTests(PackageFixture, unittest.TestCase):
         self.assertEqual(core_engine.package_exactness({"exactness": {"decode": "row-exact", "prompt": "repeatable"}}),
                          {"decode": "row-exact", "prompt": "repeatable"})
         self.assertEqual(self.kernels.asks("prompt"), "repeatable")
-        # a quality mode alone asks its levels (row-exact in speed, exact in preserve), as crit run completes a candidate
-        self.assertEqual(core_engine.package_exactness({"quality_mode": "speed"}),
-                         {"decode": "row-exact", "prompt": "row-exact"})
-        self.assertEqual(self.kernels.asks("prompt"), "row-exact")
-        self.assertEqual(core_engine.package_exactness({"quality_mode": "preserve"}),
-                         {"decode": "row-exact", "prompt": "exact"})
-        self.assertIsNone(core_engine.package_exactness({}))
-        self.assertIsNone(self.kernels.exactness())
+        # relaxed asks the floor of both phases; a configuration that states no exactness asks strict, whatever its mode
+        self.assertEqual(core_engine.package_exactness({"exactness": "relaxed"}),
+                         {"decode": "repeatable", "prompt": "repeatable"})
+        self.assertEqual(self.kernels.asks("prompt"), "repeatable")
+        for configuration in ({}, {"quality_mode": "speed"}, {"quality_mode": "preserve"}):
+            self.assertEqual(core_engine.package_exactness(configuration), {"decode": "row-exact", "prompt": "exact"})
+            self.assertEqual(self.kernels.asks("prompt"), "exact")
+
+    def test_the_spec_names_the_mode_and_setting_an_auto_option_is_resolved_by(self):
+        # quantized-projections' head and trunk auto are nvfp4 in speed with relaxed and fp8 in speed with strict: the
+        # spec's note on an auto option names both
+        from crit_core.spec import _options
+        registry = {"p": {"options": {"head": {"default": "auto"}, "gemv": {"default": "mma"}}}}
+        chosen = {"use": {"projections": "p"}}
+        found = _options(registry, chosen, "speed", {}, "relaxed")["p"]
+        self.assertEqual((found["head"]["source"], found["head"]["note"]),
+                         ("mode", "resolved by quality mode speed with exactness relaxed"))
+        self.assertEqual(found["gemv"]["source"], "default")
+        self.assertEqual(_options(registry, chosen, "speed", {})["p"]["head"]["note"], "resolved by quality mode speed")
+        self.assertEqual(_options(registry, chosen, None, {}, "relaxed")["p"]["head"]["source"], "default")
 
     def test_the_asked_prompt_activations_are_told_to_the_plugins(self):
         self.addCleanup(self.kernels.use_activations, None)
@@ -961,24 +978,56 @@ class PackageExactnessTests(PackageFixture, unittest.TestCase):
         asked = {"decode": "row-exact", "prompt": "exact"}
         configuration = {**self.configuration(), "exactness": "exact"}
         engine = load(self.package, self.model, configuration, device="cpu")
-        try:   # the toy's plugins state no level: the engine says what it asks, in its own policy
-            self.assertEqual(engine.facts["exactness"], {"asked": asked})
+        # The toy's plugins state their levels (toy-kv None: its pool computes nothing): the engine says what it asks,
+        # what they keep and the setting, in its own policy
+        stated = {"asked": asked, "decode": "row-exact", "prompt": "exact", "setting": "strict",
+                  "plugins": {"toy-attention": {"decode": "row-exact", "prompt": "exact"},
+                              "toy-kv": {"decode": None, "prompt": None},
+                              "toy-model": {"decode": "row-exact", "prompt": "exact"},
+                              "toy-projections": {"decode": "row-exact", "prompt": "exact"}}}
+        try:
+            self.assertEqual(engine.facts["exactness"], stated)
             self.assertEqual(engine.policy.exactness, asked)
             self.assertIsNone(self.kernels.exactness())   # outside the engine the process asks nothing
         finally:
             engine.close()
-        kept = {"asked": asked, "decode": "row-exact", "prompt": "repeatable",
+        kept = {"asked": asked, "decode": "row-exact", "prompt": "repeatable", "setting": "relaxed",
                 "plugins": {"toy-projections": {"decode": "row-exact", "prompt": "repeatable"}}}
         with mock.patch.object(Assembly, "exactness", lambda assembly: kept):
             with self.assertRaisesRegex(PluginError, "keeps less than it asks: toy-projections keeps its prompt rows "
                                                      "repeatable where the configuration's exactness asks exact"):
                 load(self.package, self.model, configuration, device="cpu")
-        engine = load(self.package, self.model, device="cpu")   # a package that asks nothing
+        engine = load(self.package, self.model, device="cpu")   # a package that states none asks strict
         try:
-            self.assertNotIn("exactness", engine.facts)
-            self.assertIsNone(engine.policy.exactness)
+            self.assertEqual(engine.facts["exactness"], stated)
+            self.assertEqual(engine.policy.exactness, asked)
         finally:
             engine.close()
+        relaxed = {"decode": "repeatable", "prompt": "repeatable"}
+        engine = load(self.package, self.model, {**self.configuration(), "exactness": "relaxed"}, device="cpu")
+        try:
+            self.assertEqual(engine.facts["exactness"], {**stated, "asked": relaxed, "setting": "relaxed"})
+        finally:
+            engine.close()
+        # A plugin that computes the rows' numbers and states no level is unstated: no level is proven for it, so a
+        # strict engine is refused, the plugin named, and a relaxed one loads labelled relaxed.
+        own = Assembly.exactness
+
+        def silent(assembly):
+            assembly.instances["toy-attention"].exactness = None
+            return own(assembly)
+        with mock.patch.object(Assembly, "exactness", silent):
+            with self.assertRaisesRegex(PluginError, "keeps less than it asks: toy-attention states no level for its "
+                                                     "decode rows .* asks row-exact; toy-attention states no level "
+                                                     "for its prompt rows .* asks exact"):
+                load(self.package, self.model, configuration, device="cpu")
+            engine = load(self.package, self.model, {**self.configuration(), "exactness": "relaxed"}, device="cpu")
+            try:
+                found = engine.facts["exactness"]
+                self.assertEqual((found["setting"], found["unstated"]), ("relaxed", {"toy-attention": ["decode", "prompt"]}))
+                self.assertNotIn("toy-attention", found["plugins"])
+            finally:
+                engine.close()
 
     @unittest.skipUnless(STEP_LIBRARY, "Core's runtime crit_core_steps is not built: `crit core build` builds it")
     def test_an_engine_that_serves_other_prompt_activations_than_asked_is_refused_at_load(self):
@@ -1033,7 +1082,7 @@ class PackageExactnessTests(PackageFixture, unittest.TestCase):
         sources = {name: item["source"] for name, item in spec["values"].items()}
         self.assertEqual((sources["vram_headroom_bytes"], sources["quality_mode"], sources["ram_headroom_bytes"],
                           sources["cancel_grace_seconds"], sources["context_tokens"], sources["exactness"]),
-                         ("user", "package", "default", "core", "user", "mode"))
+                         ("user", "package", "default", "core", "user", "default"))
         values = plain(spec)
         self.assertEqual((values["vram_headroom_bytes"], values["ram_headroom_bytes"], values["cancel_grace_seconds"],
                           values["context_tokens"]), (1 << 30, HOST_HEADROOM, GRACE, 512))

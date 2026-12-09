@@ -4,7 +4,8 @@
 command line to an agent as tools, over stdio. An agent whose harness speaks MCP (Claude Code, Codex, Cline and
 most others) then drives a run through typed tools instead of composing shell commands from
 [AGENTS.md](../AGENTS.md), and waits on the long ones (builds, Eval, references) through jobs the server owns.
-It needs nothing beyond crit itself.
+It is built on the official MCP Python SDK (`mcp`, its `MCPServer`, which was FastMCP until mcp 2), which
+installs with crit.
 
 ```sh
 python -m pip install -e .        # from the crit checkout
@@ -102,8 +103,9 @@ release it runs without a checkout.
 | `--only FAMILY` | Offer only these command families' tools (repeatable): `run`, `eval`, `pull`, `serve`, `kernels`, `models`, `inference` |
 | `--without TOOL` | Leave out one tool (repeatable), such as `crit_run_cost`, which reads the agent's transcript files for their token counts |
 
-The server speaks protocol versions 2024-11-05 to 2025-11-25 over stdio, one JSON message per line. It has no
-HTTP transport: the agent's harness starts it beside crit.
+The MCP SDK speaks the protocol: every version the installed `mcp` negotiates (2024-11-05 to 2025-11-25 through
+`initialize` with mcp 2.3), over stdio, one JSON message per line. crit mcp offers no HTTP transport: the agent's
+harness starts it beside crit.
 
 ## What it runs and what it reaches
 

@@ -46,10 +46,12 @@ more than one way reads the level asked (asks("prompt")) where its own option le
 way that keeps it, and says what its rows keep in its exactness(); Core refuses an engine whose plugin keeps less than
 the configuration asks. Where the configuration asks nothing, asks() is None and the plugin's options decide alone.
 
-Exactness is the order of a row's sums. The precision of what is summed follows the quality mode the engine states
-(use_quality_mode(), from the configuration's "quality_mode": speed or preserve, the mode of the run that built it): a
-plugin whose precision option is left to choose (a projections plugin's head) reads quality_mode() and takes the
-lower precision the speed mode starts from, and the stored precision in preserve or where no mode is stated.
+Exactness is the order of a row's sums and the operands summed: a plugin whose prompt rows would multiply other
+operands than its decode rows (another activation precision) does not state them exact. The precision a plugin's
+option left to choose takes follows the quality mode the engine states (use_quality_mode(), from the configuration's
+"quality_mode": speed or preserve, the mode of the run that built it): a plugin whose precision option is left to
+choose (a projections plugin's head) reads quality_mode() and takes the lower precision the speed mode starts from, and
+the stored precision in preserve or where no mode is stated. The quality mode asks no level.
 
 The prompt activations are asked as the exactness is (use_activations(), from the configuration's
 "prompt_activations": the activations the engine's build plan declared, which crit run writes into the candidate). A
@@ -69,7 +71,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .exactness import PHASES, QUALITY_MODES, check_mode, keeps, setting
+from .exactness import PHASES, QUALITY_MODES, check_mode, keeps, label, setting
 from .policy import current
 
 SOURCES = ("tuned", "built", "fallback")
@@ -95,13 +97,12 @@ def tuning_file(name):
     return path if path.is_file() else None
 
 
-def use_exactness(value, quality_mode=None):
-    """The exactness the engine asks of its rows (crit_plugins.exactness: declared, exact, row-exact, repeatable):
-    one level for both phases or {"decode": level, "prompt": level}; a phase left out takes the quality mode's level
-    when one is given (exact in preserve, row-exact in speed). None with no quality mode: the engine asks nothing.
-    Returns the levels asked, or None; ValueError for a level or phase that does not exist."""
-    policy = current()
-    policy.exactness = None if value is None and quality_mode is None else setting(value, quality_mode)
+def use_exactness(value):
+    """The exactness the engine asks of its rows (crit_plugins.exactness): a setting (strict, relaxed), one level
+    (declared, exact, row-exact, repeatable) for both phases or {"decode": level, "prompt": level}, a phase left out
+    taking the strict setting's level. None: the engine asks nothing. Returns the levels asked, or None; ValueError for
+    a setting, level or phase that does not exist."""
+    current().exactness = None if value is None else setting(value)
     return exactness()
 
 
@@ -109,6 +110,14 @@ def exactness():
     """The levels the engine asks, {"decode": level, "prompt": level}, or None when it asks none."""
     asked = current().exactness
     return None if asked is None else dict(asked)
+
+
+def exactness_setting():
+    """The setting the levels the engine asks keep (crit_plugins.exactness.label: strict, or relaxed where a phase
+    asks less), or None when it asks none. A precision option left to choose reads it beside quality_mode(): a speed
+    engine in relaxed is built for the most tokens a second, and starts from 4-bit weights."""
+    asked = exactness()
+    return None if asked is None else label(asked)
 
 
 def use_quality_mode(mode):
@@ -402,5 +411,6 @@ def forget():
 
 
 __all__ = ["QUALITY_MODES", "SOURCES", "UNTUNED", "activation", "activations_asked", "allows", "asks", "declared",
-           "exactness", "fallbacks", "forget", "load_kernel", "loaded", "plugin_folder", "quality_mode",
-           "record_fallback", "tuning_file", "use_activations", "use_exactness", "use_quality_mode", "use_tuning"]
+           "exactness", "exactness_setting", "fallbacks", "forget", "load_kernel", "loaded", "plugin_folder",
+           "quality_mode", "record_fallback", "tuning_file", "use_activations", "use_exactness", "use_quality_mode",
+           "use_tuning"]

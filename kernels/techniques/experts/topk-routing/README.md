@@ -11,8 +11,9 @@ only changes the selection, renormalization (divide by max(sum + epsilon, floor)
 
 Group limits (groups, selected_groups, group_score_top) are the plugin's torch path.
 
-**Built from the kernel core** (`kernels/core`): the selection keys, the warp argmax and the butterflies are
-`crit_kcore/reduce.cuh`'s.
+**Built from the kernel core** (`kernels/core`): a row's routing is `crit_kcore/routing.cuh`'s `route_row` (its
+selection keys, warp argmax and butterflies `reduce.cuh`'s), the routine grouped-experts' one-launch layer runs too
+where it routes a decode round's tokens itself (its `fp4_layer_routed`): the same ids and weights bit for bit.
 
 ## Applicability
 

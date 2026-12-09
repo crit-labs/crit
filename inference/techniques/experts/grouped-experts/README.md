@@ -123,6 +123,18 @@ crit_plugins.prompt_graphs) a bucket of 16, 64, 128 or 512 tokens is such a call
 fallback's fixed-shape gather discards what it read) and add nothing, so a padded token's output is 0 and a real
 token's the unpadded call's.
 
+**Fused calls** (`experts:fused`, option `fusion`): where the model plugin asks (crit_plugins.fused's experts'
+epilogues, model-template's `Context.experts_fuse`), a call's combine of each token's routes finishes the block's rows
+with the gated add that joins them to the shared expert's rows (`epilogue=("gated_add", rows, activation,
+out_dtype)`, the kernel's `combine(..., add=)`), in the combine's own launch: fused-norms' gated_add's bits, one
+launch less a MoE layer. `fusion: off` gives the combine's rows back and the model launches the gated add apart, the
+same bits (an ablation).
+A decode call may instead hand its routes over uncombined (`epilogue=("routes", rows, activation, out_dtype)`, where
+`fuses(layer, "routes")`): forward returns crit_plugins.fused's `Routes` (the routes' rows, ids, weights, slot table
+and the gated add's operands), which fused-norms' `stream_add_norm` combines in its own launch with the combine's bits,
+so the combine runs no launch at all; `Routes.join()` is the combine itself, for any other caller. A call in parts
+gives its rows as the gated_add epilogue does.
+
 ## What the code supplies
 
 - [bundles.py](code/bundles.py): `layout`, `kernel_layout`, `inter_of`, `pack`, `operands`, `matrices`, `inputs`.

@@ -13,9 +13,11 @@
   ],
   "provides": [
     "rounds:attention",
+    "packed:attention",
     "attention:blocks",
     "attention:tree",
     "attention:lse",
+    "attention:fused",
     "prompts:attention"
   ],
   "devices": [
@@ -56,6 +58,13 @@
       "min": 0,
       "max": 128,
       "description": "Positions per piece of the split-KV reader (0: the kernel's default from the head width and the page kind); a row's bits depend on it"
+    },
+    "sparse_partitions": {
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 64,
+      "description": "KV partitions of the device form's block-sparse launches of decode and verify rows (a sparse attention's listed blocks); prompt rows keep attention-state's PIECE_PARTITIONS (4), whose launches of hundreds of tokens fill the GPU already (16 were 0.7-1.0x there). 0: PIECE_PARTITIONS, a decoded row then keeping the same row's bits in a prompt; another count rounds decode rows apart from prompt rows (relaxed exactness). At 4 a decode round's few rows fill few SMs (24 blocks of an RTX 5090's 170 for 3 rows of 2 KV heads). On Qwen4-35B-A3B (RTX 5090, 513 listed blocks of 4 positions, 2 KV heads of 256) one row's read took 14.2 us at 16 and 8.7 us at 64, and crit Eval's decode went from 384.9 to 392.4 tok/s sampled (387.6 to 396.5 greedy) with the quality part's drift unchanged (wsl-evidence/2026-12-08-find-why-crits-qwen4-is-half-as-fast)"
     },
     "kernels": {
       "type": "choice",
@@ -99,6 +108,17 @@
       ],
       "description": "auto (the default): the fastest reader that keeps the level the engine's configuration asks of its prompt rows (exactness, docs/PLUGINS.md#exactness): prefill where it asks repeatable or nothing, and where it asks row-exact and reader split's own prompt reader reads the pages (crit's kernel loaded, no FlashInfer); decode where it asks exact, and where it asks row-exact with reader flash or cuda, FlashInfer or torch; prefill: prompt rows through a prompt reader (FlashInfer's prefill or crit's), fastest, another reduction than decode rows' (a scored token may differ from the served one by more than 0.001 nats); decode: prompt rows (a step's and a captured chunk's) in the decode's reduction, the split-KV reader as window rows of up to 64 columns (each program folding its partitions as the merge does) or its torch fallback over the page tables: a scored token equals the same token served, bit for bit, over every page type (window rows through the split-KV reader too, no FlashInfer)"
     },
+    "prompt_precision": {
+      "type": "choice",
+      "default": "16-bit",
+      "choices": [
+        "16-bit",
+        "int8",
+        "int8-fp8",
+        "fp4-fp8"
+      ],
+      "description": "prompt chunks' arithmetic, quality mode speed only (a preserve engine, or one that states no mode, refuses any but 16-bit; nothing picks one by itself: a run sets it after the drift check): 16-bit (the default): the prompt readers above; int8, int8-fp8, fp4-fp8: paged-kv-attention's low-prefill structure after SageAttention2 (INT8 queries times each 64-position group's smoothed INT8 keys, or MXFP4 with fp4; P V in 16 bits, or FP8 summed per group), the group holding a row's own position in 16 bits, so a row's bits follow its own position only (row-exact); for each pool and call the kernel's feature check serves (INT8 from compute capability 8.0, FP8 P V from 8.9, FP4 from 10.0) without a sliding window or distance bias, the 16-bit prompt reader for the others and wherever crit's kernel does not load (the facts' prompt_precision says which); not with prompt_reader decode"
+    },
     "reader": {
       "type": "choice",
       "default": "auto",
@@ -109,6 +129,15 @@
         "cuda"
       ],
       "description": "which of crit's paged-kv-attention structures read the pages where the kernel loads: auto (the default), cuda for each pool the CUDA flash tile takes (64-, 128- or 256-wide heads, keys and values of one width, BF16 queries, compute capability 8.0 or newer) and split for the others, prompt chunks through reader split's prompt reader (row-invariant; prompt_reader decode reads them on each pool's reader): on an RTX 5090 the CUDA tile decodes at 0.885x the split-KV reader's time (geometric mean of 92 cases, 1 to 32 rows of 1K to 64K positions over four cache geometries; the worst 1.18x, one row of 1K-4K positions) and reads exact prompt rows 1.3-3.4x faster; split: the split-KV launch (piece i of a row's positions to KV partition i mod P, partials merged in partition order) for window rows and crit's prompt reader for prompt chunks; flash: the flash structures (flash-window, flash-fused: a row's positions in contiguous splits of one chunk per pool, its columns times a KV head's query heads packed into tensor-core tiles, the splits merged in split order; a column's bits the same alone, in any window, in a step and in a captured round, another reduction than split's) and the flash prompt chunk (flash-prefill: a prompt token's bits follow its chunk's length); partitions and piece do not apply, block lists stay on the split launch; cuda: the same launches through the CUDA flash tile (cuda-window, cuda-fused, cuda-prefill: queries in shared memory, 16 rows a warp, each warp's online softmax in registers, one chunk and block per pool; a column's bits the same alone, in any window, in a step and in a round, another reduction than split's and flash's; its prompt chunk follows the chunk's length), compiled with nvcc for the GPU on first use"
+    },
+    "fusion": {
+      "type": "choice",
+      "default": "auto",
+      "choices": [
+        "auto",
+        "off"
+      ],
+      "description": "fused calls (attention:fused, crit_plugins.fused's attention epilogues): auto, a decode or round call gives a gated attention's output times sigmoid of its gate (sigmoid_mul) itself where the model plugin asks, in the merge's launch of crit's split-KV or block-list read in a captured round and in a launch of paged-kv-attention's own elsewhere; off, the output is the plain one and the model launches the norms kernel apart. Both give the same bits (the gate's product is the kernel core's act_mul, fused-norms' sigmoid_mul's arithmetic): an ablation and a diagnosis, never a numerics choice"
     }
   },
   "kernels": [

@@ -1352,9 +1352,10 @@ class ExpertOffload:
         integer order (declared) and a prompt row is that order too, or with prompt_arithmetic tensor the kernel's
         tensor arithmetic: the same bits at every row count, not the decode rows' (row-exact). With misses over the
         link, or every expert on the device, every row is the kernel's tensor arithmetic: decode rows row-exact, a
-        prompt row the bits of the same route decoded (exact). Nothing before open()."""
+        prompt row the bits of the same route decoded (exact). Before open() its rows are the host form's (run(): the
+        reference block a token at a time in Python floats, a prompt token as its decode): row-exact and exact."""
         if self.misses is None:
-            return {}
+            return {"decode": "row-exact", "prompt": "exact"}
         if self.misses == "cpu":
             return {"decode": "declared", "prompt": "declared" if self._prompt_arithmetic() == "declared" else "row-exact"}
         apart = self._row_prompts() and (not self.a4 or False in self.a4_layers.values())   # fp4-row prompt rows

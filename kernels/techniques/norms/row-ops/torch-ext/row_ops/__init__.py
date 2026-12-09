@@ -7,6 +7,10 @@ mixer or a residual computes on each row between its matmuls, where torch would 
     sink_gate(a, lse, sink, gate)           a * sigmoid(lse - sink) * sigmoid(gate): a sink logit with no value and
                                             a sigmoid output gate on an attention's rows
     scaled_add(y, x, scale, out_dtype)      (y + x) * scale
+    ngram_hash(windows, eos, multipliers, sizes, offsets)
+                                            each token's hashed n-grams as table rows (integer arithmetic)
+    root_gate(key, query, value, scale)     a value row times sigmoid of a signed square root of each of a token's
+                                            rows' dot product with a key, in row_sum's order
     summary_mix(blocks, h, query)           softmax attention of learned queries over a token's normed summary rows
                                             and its own row, without a weight (residuals that attend over depth)
     pair_norm(x, message)                   [rms(x), rms(message)] in BF16, each without a weight
@@ -26,15 +30,16 @@ Knobs: each kernel's launch constants (blocks, chunks, warps) come from the buil
 crit_kernels.build from a sweep's table or kernel.json's defaults). The structures whose programs reduce (head-clip,
 summary-mix, pair-norm, low-rank-gates, span-attention) look their knobs up by the shape alone, so a row's sums keep
 one order at every row count; the elementwise ones (small-product, sink-gate, scaled-add, gated-join, dynamic-conv,
-whose few taps add in tap order whatever the knobs) by the row count too, their knobs changing speed only. The FP64 references are the operations'
+whose few taps add in tap order whatever the knobs), ngram-hash (integer arithmetic) and root-gate (its sum's pairwise
+order written out) by the row count too, their knobs changing speed only. The references are the operations'
 (operations.json of the model techniques that compute them, crit_kernels.contracts).
 """
 import torch
 
 from . import _crit_tuning, _triton
 
-__all__ = ["dynamic_conv", "gated_join", "head_clip", "low_rank_gates", "pair_norm", "scaled_add", "sink_gate",
-           "small_product", "span_attention", "summary_mix"]
+__all__ = ["dynamic_conv", "gated_join", "head_clip", "low_rank_gates", "ngram_hash", "pair_norm", "root_gate",
+           "scaled_add", "sink_gate", "small_product", "span_attention", "summary_mix"]
 
 EPS = 1e-6
 _KNOBS = {}
@@ -134,6 +139,71 @@ def scaled_add(y, x, scale=1.0, out_dtype=None):
             return ((_cdiv(n, k["BLOCK"]),), (y, x, out, n, float(scale)),
                     dict(BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
         _launch(_triton.scaled_add_kernel, "scaled-add", x.shape[0] if x.dim() else 1, call)
+    return out
+
+
+def ngram_hash(windows, eos, multipliers, sizes, offsets):
+    """int64 [t][heads] table rows of each token's hashed n-grams, from its window of ids windows [t][size] (int64, the
+    token's own id last, -1 before the sequence; the last dimension contiguous). An id below 0 reads as the end token
+    eos. The n-gram of the token and the `back` ids before it (back 1 .. size - 1) is the XOR of each id times its
+    multiplier (multipliers [size] int64, the token's own first; the products wrap in 64 bits), every id from the
+    first end token back from the token on read as eos. Its per heads (heads = (size - 1) * per, the n-grams' heads in
+    turn) take it modulo their size (sizes [heads] int64, torch.remainder: the divisor's sign) plus their offset
+    (offsets [heads] int64). One program a token; torch's integer arithmetic, so torch's rows."""
+    _cuda(windows, "windows")
+    if windows.dim() != 2 or windows.dtype != torch.int64 or windows.shape[1] < 2:
+        raise ValueError(f"windows are int64 [tokens][size], size at least 2, not {windows.dtype} "
+                         f"{tuple(windows.shape)}")
+    t, size = windows.shape
+    heads = sizes.numel()
+    if multipliers.numel() != size or heads % (size - 1) or offsets.numel() != heads:
+        raise ValueError(f"{multipliers.numel()} multipliers, {heads} sizes and {offsets.numel()} offsets for "
+                         f"windows of {size} ids (size multipliers, a multiple of size - 1 heads)")
+    for x, what in ((multipliers, "multipliers"), (sizes, "sizes"), (offsets, "offsets")):
+        if x.dtype != torch.int64 or x.device != windows.device:
+            raise ValueError(f"{what} are int64 on {windows.device}, not {x.dtype} on {x.device}")
+    if windows.stride(1) != 1:
+        windows = windows.contiguous()
+    per = heads // (size - 1)
+    out = torch.empty(t, heads, dtype=torch.int64, device=windows.device)
+    if t:
+        m, s, o = multipliers.contiguous(), sizes.contiguous(), offsets.contiguous()
+
+        def call(k):
+            return ((t,), (windows, m, s, o, out, windows.stride(0), int(eos)),
+                    dict(SIZE=size, PER=per, BP=_pow2(per), num_warps=k["WARPS"]))
+        _launch(_triton.ngram_hash_kernel, "ngram-hash", t, call, SIZE=size, PER=per)
+    return out
+
+
+def root_gate(key, query, value, scale, out_dtype=None):
+    """[t][n][H] in out_dtype (value's by default): for each of a token's n rows, the token's value row value [t][H]
+    times sigmoid(g) (the kernel core's act_mul: fused-norms' sigmoid_mul), g = sign(d) * sqrt(max(|d|, 1e-6)) and d
+    = scale * the sum of key * query [t][n][H] in FP32 in row_sum's order (each product rounded, then adjacent pairs
+    added, then the pairs' sums, an odd value joining the next level): the bits of torch's casts, product, row_sum,
+    abs, clamp_min, sqrt and sign and sigmoid_mul's. Any float dtypes, the last dimensions contiguous, tokens and rows
+    at any stride. One program a token's row."""
+    _cuda(key, "key")
+    if key.dim() != 3 or query.shape != key.shape or value.dim() != 2 or value.shape[0] != key.shape[0] \
+            or value.shape[1] != key.shape[2]:
+        raise ValueError(f"key and query [t][n][H] and value [t][H], not {tuple(key.shape)}, {tuple(query.shape)} "
+                         f"and {tuple(value.shape)}")
+    t, n, hidden = key.shape
+    if key.stride(2) != 1:
+        key = key.contiguous()
+    if query.stride(2) != 1:
+        query = query.contiguous()
+    if value.stride(1) != 1:
+        value = value.contiguous()
+    out = torch.empty(t, n, hidden, dtype=out_dtype or value.dtype, device=key.device)
+    if t and n and hidden:
+        hp = _pow2(hidden)
+
+        def call(k):
+            return ((t * n,), (key, query, value, out, n, key.stride(0), key.stride(1), query.stride(0),
+                               query.stride(1), value.stride(0), hidden, float(scale)),
+                    dict(HP=hp, LEVELS=hp.bit_length() - 1, num_warps=k["WARPS"]))
+        _launch(_triton.root_gate_kernel, "root-gate", t * n, call, H=hidden)
     return out
 
 

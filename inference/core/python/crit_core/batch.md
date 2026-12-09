@@ -55,9 +55,9 @@ exactness check rely on. The rules for the model's arithmetic on the step path:
 - A verify of K drafts computes each of its K + 1 columns as a one-token step computes its column (column invariance,
   [device-speculative-round](../../../techniques/speculation/device-speculative-round/README.md#column-invariant-arithmetic)).
 
-Column invariance serves only the greedy exactness check, which is a gate when a run requires exactness. In quality
-mode `speed`, Eval passes an output difference that parts at a near-tie
-([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-quality-mode-speed)), so there
+Column invariance serves only the greedy speculative match check, which is a gate when a run requires it. In the
+exactness setting `relaxed`, Eval passes an output difference that parts at a near-tie
+([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)), so there
 every rule above is optional: a kernel that breaks one (a split chosen by the row count, regrouped tiles, chunk
 boundaries in its order) is fine when it measures faster.
 

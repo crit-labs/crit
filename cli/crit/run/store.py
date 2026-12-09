@@ -16,7 +16,7 @@ from ..records import retry_denied, utc_now, verification_scope
 from .records import (
     HEADROOM_REASONS, LIFECYCLES, LINEAGE, MAX_CANDIDATES, SAFETY_WINDOW_MINUTES, STOP_REASONS, WEIGHTS, amendment,
     attempt_process_cap,
-    candidate_projection, quality_mode, quality_terms, user_quality_budget, digest, evidence, file_sha,
+    candidate_projection, exactness_setting, quality_mode, quality_terms, user_quality_budget, digest, evidence, file_sha,
     header, headroom_record, ident,
     ineligibility, inputs, inventory, keys, load_run, now, number, read_candidates, read_json, record,
     request_spec, safe_path, segment, text, timestamp, validate_attempt_reservation, validate_attempt_result,
@@ -140,31 +140,45 @@ def _asked_rows(evidence):
     """The exactness an origin engine asked of its rows when a result was measured, for the brief; empty where the
     card's result states none."""
     asked = evidence.get("exactness")
-    return f", decode rows {asked['decode']}, prompt rows {asked['prompt']}" if asked else ""
+    if not asked:
+        return ""
+    from crit_plugins.exactness import label
+    return f", decode rows {asked['decode']}, prompt rows {asked['prompt']} ({label(asked)})"
 
 
-def with_exactness(configuration, mode):
+def with_exactness(configuration, mode, exactness="strict"):
     """A plugin package's configuration with the exactness of its rows stated in full, {"decode": level, "prompt":
-    level} (crit_plugins.exactness): the levels the configuration asks, and for a phase it leaves out the level of
-    the run's quality mode (exact in preserve: a prompt row has the bits of the same token decoded; row-exact in
-    speed: a prompt row's bits its own at any prompt length). So every candidate
-    says the level it was built and measured at, and Core holds the engine to it wherever it is served
-    (docs/PLUGINS.md#exactness). It also states the run's quality mode, whatever it named itself (a run's mode is
-    never changed): the plugins' precision options left to choose follow it (docs/PLUGINS.md#precision: in speed
-    quantized-projections holds the output head in FP8). An external engine's configuration, which Core does not
-    load, is left as it is."""
+    level} (crit_plugins.exactness): the levels the configuration asks (a setting, a level or a level per phase), and
+    for a phase it leaves out the level of the run's exactness setting (strict: an exact prompt row, the bits of the
+    same token decoded, beside row-exact decode rows; relaxed: repeatable, the floor). So every candidate says the
+    level it was built and measured at, and Core holds the engine to it wherever it is served
+    (docs/PLUGINS.md#exactness). In a strict run a candidate that asks less than strict is refused, the phase and level
+    named; a relaxed run takes any levels. It also states the run's quality mode, whatever it named itself (a run's
+    mode is never changed): the plugins' precision options left to choose follow it (docs/PLUGINS.md#precision: in
+    speed quantized-projections holds the output head in FP8); the mode asks no level. An external engine's
+    configuration, which Core does not load, is left as it is."""
     from .external import spec_of
     if not isinstance(configuration, dict) or spec_of(configuration) is not None:
         return configuration
-    from crit_plugins.exactness import setting
+    from crit_plugins.exactness import SETTING_LEVELS, setting, short_of
     asked = configuration.get("exactness")
     if asked is not None and not isinstance(asked, (str, dict)):
-        raise ValueError('configuration.exactness is a level (declared, exact, row-exact, repeatable) or '
-                         '{"decode": level, "prompt": level}')
+        raise ValueError('configuration.exactness is a setting (strict, relaxed), a level (declared, exact, row-exact, '
+                         'repeatable) or {"decode": level, "prompt": level}')
     try:
-        return {**configuration, "exactness": setting(asked, mode), "quality_mode": mode}
+        levels = setting(asked, exactness)
     except ValueError as exc:
         raise ValueError(f"configuration.exactness: {exc}") from None
+    short = short_of(levels, exactness)
+    if short:
+        floor = SETTING_LEVELS[exactness]
+        raise ValueError("configuration.exactness asks " + ", ".join(f"{phase} rows {level}" for phase, level in
+                                                                      short.items())
+                         + f", below the run's exactness setting {exactness} ("
+                         + ", ".join(f"{phase} rows {floor[phase]}" for phase in short) + "): a strict run's "
+                         "candidates keep a prompt row the bits of the same token decoded. Ask the strict levels, or "
+                         "amend the run to relaxed (crit run ... resume --exactness relaxed --approved-by WHO)")
+    return {**configuration, "exactness": levels, "quality_mode": mode}
 
 
 def with_activations(configuration, plan):
@@ -469,7 +483,8 @@ class RunStore:
 
     @store_operation
     def resume(self, run_id, minutes=None, attempt_limit=64, external_cleanup_confirmed=False, candidates=None, amend=None):
-        """amend: {quality_budget?, exactness?, approved_by} changes the run's quality terms from this segment on."""
+        """amend: {quality_budget?, exactness?, speculative_match?, approved_by} changes the run's quality terms from
+        this segment on."""
         if type(external_cleanup_confirmed) is not bool:
             raise ValueError("External cleanup confirmation requires a boolean")
         root = self._recording(run_id)
@@ -629,9 +644,11 @@ class RunStore:
                     raise ValueError(f"configuration.recon differs from {recon.RECON_JSON}; change its frozen block, with "
                                      f"the reason in {recon.RECON_MD}, before the candidate")
                 configuration, extensions = {**configuration, "recon": frozen}, {**extensions, "recon": recon_ref}
-            # The exactness of the engine's rows, stated in full: what the configuration asks, and the run's quality
-            # mode's level for a phase it leaves out.
-            configuration = with_exactness(configuration, quality_mode(run["spec"]["correctness"]))
+            # The exactness of the engine's rows, stated in full: what the configuration asks, and the run's
+            # exactness setting's level for a phase it leaves out; below a strict run's setting it is refused.
+            configuration = with_exactness(configuration, quality_mode(run["spec"]["correctness"]),
+                                           exactness_setting(run["spec"]["correctness"],
+                                                             amendments(root, bounds["segment_id"])))
             # The prompt activations the plan declared, which Core holds the engine to wherever it loads.
             configuration = with_activations(configuration, plan)
             # The run's VRAM headroom, which the device keeps free at every moment of the engine's steps.
@@ -1128,11 +1145,11 @@ class RunStore:
         AGENTS.md's, and the order of the steps is crit run ... next's, so the brief repeats neither."""
         correctness = run["spec"]["correctness"]
         amended = amendments(root, bounds["segment_id"])
-        quality_budget, exactness = quality_terms(correctness, amended)
+        quality_budget, exactness, match = quality_terms(correctness, amended)
         user_budget = user_quality_budget(correctness, amended)
         mode = quality_mode(correctness)
         from crit_plugins.exactness import PHASES, setting
-        levels = setting(None, mode)
+        levels = setting(None, exactness)
         policy = correctness.get("weights_policy")
         capacity = run["spec"]["hardware_constraints"]["kv_tokens"]
         basis = run["spec"]["hardware_constraints"].get("context")
@@ -1147,29 +1164,32 @@ class RunStore:
                 "a budget that keeps the output close to the checkpoint's, so measure every precision change (activation "
                 "quantization, a lower-precision KV cache or head) against it" if mode == "preserve" else
                 "a budget that only keeps out a broken engine: the stored format's activations, FP8 or 4-bit KV, an FP8 "
-                "head and, where the weights policy allows, re-encoded weights are the starting arithmetic, and output "
-                "forks at near-ties pass") + " (docs/RUN_RECORDS.md#quality-modes).",
+                "head and, where the weights policy allows, re-encoded weights are the starting arithmetic") + "; the mode "
+            "sets precision and the drift budget, never the exactness (docs/RUN_RECORDS.md#quality-modes).",
             f"- Quality budget: PPL ratio ≤ {quality_budget['ppl_ratio_max']}, mean KLD ≤ "
             f"{quality_budget['kld_mean_max']}, p99 KLD ≤ {quality_budget['kld_p99_max']} against Eval's reference; "
-            f"speculative exactness {exactness}" + (
+            f"exactness {exactness}; speculative match {match}" + (
                 f"; these terms amend the request (approved by {amended[-1]['approved_by']})" if amended else "") +
             f". Spend it on speed. crit run ... eval applies it; pass --quality-mode {mode}"
             + (f" --quality-budget '{json.dumps(user_budget)}'" if user_budget else "") +
-            f" --exactness {exactness} to the crit eval commands you run yourself" + (
+            f" --exactness {exactness} --speculative-match {match} to the crit eval commands you run yourself" + (
                 "" if user_budget else " (no --quality-budget: Eval applies the mode's limits, and the checkpoint's "
                 "stored allowance where it has one)") + ".",
-            f"- Row exactness (configuration.exactness, apart from the speculative exactness above): this mode gives a "
-            f"candidate that sets none decode rows {levels['decode']} and prompt rows {levels['prompt']}, " + (
-                "so each prompt row has the bits of the same token decoded and every plugin takes its exact path. Ask "
-                "a lower level for a phase (\"prompt\": \"row-exact\" or \"repeatable\") only with its drift measured "
-                "inside the budget" if mode == "preserve" else
-                "so each prompt row's bits follow nothing but the row at any prompt length and every plugin takes "
-                "its faster prompt path; crit smoke judges a prefix against its prompt without a tolerance and "
-                "decoding against prefilling by the drift quantized arithmetic rounds by. Repeatable prompt rows "
-                "(\"prompt\": \"repeatable\") are a lever: take them where an ablation measures their speed and serve "
-                "--check still passes (an engine whose rows multiply quantized activations can fail causal there)") +
+            f"- Exactness {exactness} (the run's setting, apart from the quality mode; configuration.exactness): a "
+            f"candidate that sets none asks decode rows {levels['decode']} and prompt rows {levels['prompt']}, " + (
+                "so each prompt row has the bits of the same token decoded (the same sum order and the same operands) "
+                "and every plugin takes its exact path; crit smoke and Eval hold decoding against prefilling, a "
+                "prefix against its prompt, the prompt cache, the request history and concurrency without a "
+                "tolerance, so a stale state or a race fails hard. A candidate that asks less is refused; a faster "
+                "arithmetic order (a chunked recurrence, FP8 prompt operands over a 4-bit decode) needs the run "
+                "amended to relaxed, approved" if exactness == "strict" else
+                "the floor: every plugin left to choose takes its fastest way (the arithmetic order other engines "
+                "use), and the checks a level no longer promises are judged by the drift budget; real faults (KV, "
+                "positions, masking) fail as in strict. Ask a higher level for a phase (\"prompt\": \"exact\") where "
+                "you want those checks exact") +
             ". crit writes the levels into the candidate's configuration, the engine's facts state what each plugin "
-            "keeps, and Core refuses an engine that keeps less than it asks (docs/PLUGINS.md#exactness).",
+            "keeps and the setting it keeps, and Core refuses an engine that keeps less than it asks "
+            "(docs/PLUGINS.md#exactness).",
             "- Precision (configuration.quality_mode, which crit writes into every candidate): load the output head "
             "with role head and write no precision option of your own. quantized-projections' head and trunk options "
             "(the head; every other target matrix stored in 16 bits), left on auto, " + (
@@ -1216,8 +1236,9 @@ class RunStore:
                 + (f". Results judged in quality mode {' and '.join(other)} are not judged in this run's, {mode}: their "
                    "numbers do not compare with this run's Evals" if other else "")
                 + (f". It was measured asking {' and '.join(lower)}, below the {levels['decode']} decode rows and "
-                   f"{levels['prompt']} prompt rows this run's mode gives: as imported it keeps its own level only if "
-                   "its configuration states it" if lower else "")
+                   f"{levels['prompt']} prompt rows of this run's exactness setting {exactness}: a candidate asking "
+                   "its level is refused, so import it at the setting's levels, or have the run amended to relaxed "
+                   "(approved) to keep its own" if lower else "")
                 + ". resolve records whether this run's model is the exact checkpoint it was measured on; when not, "
                 "recon --compare says what candidate 1 must absorb.\n")
         budget = bounds["limits"].get("candidate_budget")

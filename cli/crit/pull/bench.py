@@ -84,6 +84,15 @@ def card_mode(stated):
     return stated["quality_mode"]
 
 
+def card_exactness(stated):
+    """The exactness setting to measure in so the result compares with the card's: the setting the levels its result
+    states keep (crit_plugins.exactness.label), strict where it states none (a card from before the setting)."""
+    from crit_plugins.exactness import DEFAULT_EXACTNESS, label
+    from crit.run.records import row_exactness
+    asked = (stated or {}).get("exactness")
+    return label(row_exactness(asked, "the card's result's exactness")) if asked else DEFAULT_EXACTNESS
+
+
 def gpu_of(card, device):
     """The card's id for this machine's GPU: one of its own ids the device's name holds, else the name without its
     vendor (crit-hub's tools/add_result.py derives it the same way)."""
@@ -227,7 +236,8 @@ def bench(engine, store, data, out=None, project=ROOT, device=None, parts=None, 
     try:
         with engine_lock(f"crit bench {engine}"):
             result = run_eval(engines, str(model), data, out, {}, parts, label=f"{engine} @ {source['revision'][:12]}",
-                              device=probe, context_tokens=kv_tokens, quality_mode=mode, stage=stage,
+                              device=probe, context_tokens=kv_tokens, quality_mode=mode,
+                              exactness=card_exactness(stated), stage=stage,
                               budget_seconds=budget_minutes * 60 if budget_minutes else None,
                               vram_headroom_bytes=vram_headroom_bytes(settings),
                               identity={"engine": engine, "package_sha256": spec["package_sha256"]}, log=log)

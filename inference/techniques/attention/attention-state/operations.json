@@ -9,7 +9,7 @@
         "path": "inference/techniques/attention/attention-state/code/device_attention.py",
         "symbol": "windows_torch (FP32 torch over the page tables, a masked online softmax)"
       },
-      "verify": "on the target, attend a few query rows over a real prompt's pages with the kernel and with windows_torch on the same pages (FP8 pages decoded the same way): within BF16 probability rounding, a decode row equal to the same row inside a verify block when the build needs exactness, and the same bits on a repeat",
+      "verify": "on the target, attend a few query rows over a real prompt's pages with the kernel and with windows_torch on the same pages (FP8 pages decoded the same way): within BF16 probability rounding, a decode row equal to the same row inside a verify block when the build needs exactness, and the same bits on a repeat; low-precision prompt chunks (paged-kv-attention's low-prefill, quality mode speed only) against code/low_precision.py's prompt_attention in FP64 within its rounding and against exact attention within their arithmetic's variant (int8-qk, int8-qk-fp8-pv, fp4-qk-fp8-pv), a row's bits the same in any chunk",
       "invariance": "a decode row's result equal to the same row inside a verify block (the same position, the same keys) where the build needs exactness; the same bits on a repeat"
     },
     {

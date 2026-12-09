@@ -75,7 +75,11 @@ over the GPU and follows its own length (read on the device, so one CUDA graph
 serves every length). `forward(..., lse=True)` also returns each token's
 log-sum-exp, the normalizer a merge across devices needs, and `merge(outs,
 lses)` is `merge_partials` on the device (an empty part, `-inf`, weighs
-nothing). Without the kernel (where it does not build) the partitions run in torch as
+nothing). Option `sparse_partitions` sets the partitions of a sparse attention's block-sparse decode and verify
+launches (0, the default: attention-state's 4; up to 64), a relaxed engine's choice, since a decode row then rounds
+apart from the same row in a prompt. Option `prompt_precision` reads prompt chunks in low precision for quality mode speed, as
+softmax-attention's does (attention-state's README, "Low-precision prompt chunks"). Without the kernel (where it does
+not build) the partitions run in torch as
 one masked FP32 softmax per row. Its tests compare it with softmax-attention's device form
 (bit for bit), merged shards of a sequence with the whole, and the host form
 with direct softmax.
@@ -87,6 +91,10 @@ split order by the same formula; a column's bits are the same alone, in a window
 in a round (another reduction than the interleaved one), and the prompt reader is
 the kernel's flash prompt chunk, whose splits follow the chunk's length (its facts
 say `prompt_rows: not row-invariant`). `partitions` and `piece` then do not apply.
+
+Like softmax-attention it provides `attention:fused`: a gated attention's output gate
+in the merge's launch (attention-state's [On the device](../attention-state/README.md#on-the-device);
+option `fusion`).
 
 ## Adapting it
 

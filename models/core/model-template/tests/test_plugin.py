@@ -816,6 +816,76 @@ class LogitTests(PluginTestCase):
         self.assertTrue(torch.equal(got, torch.tanh(want / 30.0) * 30.0))
         self.assertEqual(got.dtype, torch.float32)
 
+    def test_a_shortlist_scores_its_rows_alone_and_the_rest_at_minus_infinity(self):
+        # head_vocab / draft_vocab: the head's rows of the shortlist's ids multiplied alone, scattered back to the
+        # vocabulary (-inf off it); the cap first; a prompt's scores (full) and a draft without one keep the full head.
+        from types import SimpleNamespace
+        import torch
+        model = template("model")
+        shortlist = template("shortlist")
+        engine = object.__new__(model.ComposedModel)
+        head = torch.randn(40, 8, generator=torch.Generator().manual_seed(1))
+        ids = [0, 3, 4, 36]
+        engine.torch, engine.head, engine.draft_matrix, engine.vocabulary, engine.softcap = torch, head, head, 37, 30.0
+        engine.rows = SimpleNamespace(rows=lambda n: None, matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
+        engine.head_shortlist = shortlist.Shortlist(torch, ids, head[ids], 37, "cpu")
+        h = torch.randn(5, 8, generator=torch.Generator().manual_seed(2)) * 40
+        full = torch.tanh((h @ head.T).to(torch.bfloat16).float()[..., :37] / 30.0) * 30.0
+        got = engine._logits_rows(h)
+        self.assertEqual(tuple(got.shape), (5, 37))
+        self.assertTrue(torch.equal(got[:, ids], full[:, ids]))
+        off = [i for i in range(37) if i not in ids]
+        self.assertTrue(torch.isneginf(got[:, off]).all())
+        self.assertTrue(torch.equal(engine._logits_rows(h, full=True), full))
+        self.assertTrue(torch.equal(engine._logits_rows(h, draft=True), full))   # no draft shortlist
+        engine.draft_shortlist = engine.head_shortlist
+        self.assertTrue(torch.equal(engine.raw_logits(h)[:, ids], (h @ head[ids].T).to(torch.bfloat16).float()))
+
+    def test_a_target_shortlist_is_relaxed_only_and_a_draft_shortlist_needs_a_draft_head(self):
+        model = template("model")
+        engine = object.__new__(model.ComposedModel)
+        engine.mtp, engine.draft_block = False, None
+        relaxed = {"decode": "repeatable", "prompt": "repeatable"}
+        self.assertEqual(engine._shortlists_asked({"head_vocab": 0, "draft_vocab": 0}, None), {})
+        self.assertEqual(engine._shortlists_asked({"head_vocab": 32768}, relaxed), {"head_vocab": 32768})
+        for asked in (None, {"decode": "row-exact", "prompt": "exact"}, {"decode": "repeatable", "prompt": "exact"}):
+            with self.assertRaisesRegex(ValueError, "relaxed"):
+                engine._shortlists_asked({"head_vocab": 32768}, asked)
+        with self.assertRaisesRegex(ValueError, "no MTP layer"):
+            engine._shortlists_asked({"draft_vocab": 16384}, None)
+        engine.mtp = True
+        self.assertEqual(engine._shortlists_asked({"draft_vocab": 16384}, None), {"draft_vocab": 16384})
+
+    def test_shortlist_rows_keep_the_special_tokens_then_the_most_counted(self):
+        import json
+        import tempfile
+        shortlist = template("shortlist")
+        rows = shortlist.shortlist_rows(1000, 5, {7: 3, 9: 3, 2: 1, 500: 9}, required=(999,))
+        self.assertEqual(len(rows), 128)                       # whole row tiles
+        self.assertEqual(rows, sorted(rows))
+        self.assertTrue({999, 500, 7, 9, 2} <= set(rows))
+        self.assertEqual(rows[:4], [0, 1, 2, 3])              # the rest: the lowest ids
+        self.assertEqual(shortlist.shortlist_rows(100, 5000), list(range(100)))
+        ranked = shortlist.shortlist_rows(300, 128, {i: 300 - i for i in range(150, 300)})
+        self.assertEqual(ranked, list(range(150, 278)))       # the most counted, ascending
+        with self.assertRaises(ValueError):
+            shortlist.shortlist_rows(1000, 128, required=range(200))
+        with tempfile.TemporaryDirectory() as folder:
+            path = f"{folder}/counts.json"
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"counts": [0, 4, 0, 2, 9]}, f)
+            self.assertEqual(shortlist.read_counts(path, 4), {1: 4, 3: 2})
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"7": 1, "2": 5}, f)
+            self.assertEqual(shortlist.read_counts(path, 10), {7: 1, 2: 5})
+            with open(f"{folder}/tokenizer.json", "w", encoding="utf-8") as f:
+                json.dump({"added_tokens": [{"id": 5, "special": True}, {"id": 6, "special": False}]}, f)
+            with open(f"{folder}/tokenizer_config.json", "w", encoding="utf-8") as f:
+                json.dump({"added_tokens_decoder": {"11": {"special": True}, "12": {"special": False}}}, f)
+            with open(f"{folder}/generation_config.json", "w", encoding="utf-8") as f:
+                json.dump({"eos_token_id": [8, 9]}, f)
+            self.assertEqual(shortlist.special_ids(folder, {"eos_token_id": 1}), {1, 5, 8, 9, 11})
+
     def test_a_scores_slice_of_logits_is_sized_by_its_bytes(self):
         # Two FP32 copies a logit at a slice's peak: 128 rows up to a 131,072-token vocabulary, 64 at 262,144.
         model = template("model")
@@ -843,6 +913,72 @@ class PromptCacheTrimTests(PluginTestCase):
         engine.pool = SimpleNamespace(page=16, pages=270, sliding=0)
         engine._trim()
         self.assertEqual(len(evicted), 1)                # a full pool of 270 pages cannot hold its 512
+
+
+class ExactnessTests(PluginTestCase):
+    """The model states the level of its own blocks' arithmetic (exactness()), the lowest a block states, None where
+    only element-wise glue is its own; and a strict engine (rows_alone) takes each block's strict path."""
+
+    def test_the_model_states_the_lowest_level_its_blocks_state(self):
+        from types import SimpleNamespace
+        model = template("model").ComposedModel.__new__(template("model").ComposedModel)
+
+        def block(decode, prompt):
+            return SimpleNamespace(exactness=lambda: {"decode": decode, "prompt": prompt})
+        glue = SimpleNamespace()   # a block without exactness(): element-wise glue, the slots' rows
+        model.residual = glue
+        model.decoder = [SimpleNamespace(mixer=glue, ffn=glue, before=[])]
+        self.assertEqual(model.exactness(), {"decode": None, "prompt": None})
+        model.decoder = [SimpleNamespace(mixer=block("row-exact", "exact"), ffn=glue, before=[]),
+                         SimpleNamespace(mixer=block("row-exact", "repeatable"), ffn=block(None, None),
+                                         before=[block("declared", "declared")])]
+        self.assertEqual(model.exactness(), {"decode": "row-exact", "prompt": "repeatable"})
+        model.residual = block("repeatable", None)
+        self.assertEqual(model.exactness(), {"decode": "repeatable", "prompt": "repeatable"})
+
+    def test_every_library_block_states_its_levels_or_is_named_glue(self):
+        # Each block and residual of crit's library techniques, and the core's transformers fallback, either states its
+        # levels (exactness()) or is named in blocks.GLUE, one or the other; drafters are exempt (their rows are drafts).
+        from crit.models import mounted
+        techniques = HERE.parents[1] / "techniques"
+        if not techniques.is_dir():   # an engine's copy of the core: the library's techniques are not beside it
+            self.skipTest("the library's techniques are not beside this core (models/techniques)")
+        glue, seen = template("blocks").GLUE, set()
+        for entry in sorted(techniques.glob("*/*/entry.json")):
+            spec = json.loads(entry.read_text(encoding="utf-8"))
+            module = mounted(spec["source"])
+            for kind in ("blocks", "residuals"):
+                for name in spec["provides"].get(kind, ()):
+                    with self.subTest(technique=spec["id"], block=name):
+                        states = callable(getattr(getattr(module, kind.upper())[name], "exactness", None))
+                        self.assertNotEqual(states, name in glue,
+                                            f"{name} {'states its levels and is' if states else 'neither states its levels nor is'} "
+                                            f"named in blocks.GLUE")
+                        seen.add(name)
+        self.assertTrue(callable(template("fallback").TransformersBlock.exactness))
+        self.assertEqual(glue - seen, set(), "blocks.GLUE names a block no library technique provides")
+
+    def test_the_transformers_block_calls_its_module_a_row_at_a_time_where_the_engine_is_strict(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("needs torch")
+        from types import SimpleNamespace
+        fallback = template("fallback")
+        block = fallback.TransformersBlock.__new__(fallback.TransformersBlock)
+        calls = []
+
+        def module(rows):
+            calls.append(rows.shape[1])
+            return (rows * 2,)
+        block.module, h = module, torch.randn(5, 4)
+        for rows_alone, levels, shapes in ((True, ("row-exact", "exact"), [1] * 5), (False, ("repeatable",) * 2, [5])):
+            with self.subTest(rows_alone=rows_alone):
+                calls.clear()
+                block.m = SimpleNamespace(torch=torch, rows_alone=rows_alone)
+                self.assertEqual(block.exactness(), dict(zip(("decode", "prompt"), levels)))
+                self.assertTrue(torch.equal(block.forward(h, None), (h.bfloat16() * 2).to(h.dtype)))
+                self.assertEqual(calls, shapes)
 
 
 if __name__ == "__main__":

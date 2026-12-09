@@ -84,11 +84,22 @@ class Streams:
         that multiply h (the block's), whose activations' form h is asked to carry, as each product's input here."""
         m, norms = self.m, self.m.norms
         tokens = normed.shape[0]
-        low = self._each(carry(normed, normed.reshape(tokens, self.width)), mix.down, ctx)   # a token's streams: a row
-        act, weights = self._gates(low, mix, normed.dtype, ctx.quantize(mix.up))
+        rows = carry(normed, normed.reshape(tokens, self.width))   # a token's streams: a row
+        quantize = ctx.quantize(mix.up)
+        if len(mix.down) == 1 and not quantize and normed.dtype == m.torch.bfloat16 and \
+                ctx.fuses(mix.down[0], "silu_gates"):
+            # the gates in the down product's own launch (crit_plugins.fused): silu_gates' bits, one launch less
+            act, weights = ctx.mm(rows, mix.down[0], epilogue=("silu_gates", mix.rank, self.count, 2.0))
+            weights = weights if mix.inject else None
+        else:
+            act, weights = self._gates(self._each(rows, mix.down, ctx), mix, normed.dtype, quantize)
+        quantize = ctx.quantize(*reads)
+        if not quantize and normed.dtype == m.torch.bfloat16 and ctx.fuses(mix.up, ("stream_sum", self.count)):
+            # the gated sum in the up product's own launch (crit_plugins.fused): stream_sum's bits, one launch less
+            return ctx.mm(act, mix.up, epilogue=("stream_sum", normed, "sigmoid", 1.0 / self.count)), weights
         gate = ctx.mm(act, mix.up)
         h = norms.stream_sum(normed, gate=gate.view(tokens, self.count, m.hidden), activation="sigmoid",
-                             scale=1.0 / self.count, out_dtype=normed.dtype, **ctx.quantize(*reads))
+                             scale=1.0 / self.count, out_dtype=normed.dtype, **quantize)
         return h, weights
 
     def _gates(self, low, mix, dtype, quantize):
@@ -121,13 +132,22 @@ class Streams:
         norms.stream_add(streams, pending[0], pending[1])
         return norms.rms_norm(streams, weight, m.eps, offset=m.norm_offset, **quantize)
 
-    def _layer(self, streams, mixes, layer, ctx, pending=None):
-        """One layer over the streams: (the FFN's output rows, its weights), still to be added."""
+    def _layer(self, streams, mixes, layer, ctx, pending=None, keep=None):
+        """One layer over the streams: (the FFN's output rows, its weights), still to be added. keep: a list the row
+        the layer's mixer reads is appended to (advance_tapped)."""
         a, f = mixes
         h, weights = self.mix(self._norm(streams, a, ctx, pending), a, ctx, getattr(layer.mixer, "reads", ()))
+        if keep is not None:
+            keep.append(h)
         pending = (layer.mixer.forward(h, ctx), weights)
         h, weights = self.mix(self._norm(streams, f, ctx, pending), f, ctx, getattr(layer.ffn, "reads", ()))
-        return layer.ffn.forward(h, ctx), weights
+        # the FFN's output goes to the next stream_add_norm (_norm with pending), which takes an experts block's
+        # routes uncombined where the norms plugin fuses them (crit_plugins.fused's Routes)
+        ctx.takes_routes = self.m.fused_norms
+        try:
+            return layer.ffn.forward(h, ctx), weights
+        finally:
+            ctx.takes_routes = False
 
     def carry(self, itemsize):
         """The state's bytes a token: the streams, the last block's output and its weight a stream (FP32)."""
@@ -138,9 +158,9 @@ class Streams:
         waiting to be added."""
         return x[:, None, :].repeat(1, self.count, 1), None, None
 
-    def advance(self, layers, i, state, ctx):
+    def advance(self, layers, i, state, ctx, keep=None):
         """The state after layer i: the streams (advanced in place by the layers' norms) and the layer's FFN output
-        with its weights, which the next layer's first norm, or the last mix, adds."""
+        with its weights, which the next layer's first norm, or the last mix, adds. keep: as _layer's."""
         layer = layers[i]
         streams, pending = state[0], (None if state[1] is None else (state[1], state[2]))
         if layer.before:   # rows a layer adds into the streams before it mixes them (hashed n-gram table rows)
@@ -149,8 +169,18 @@ class Streams:
                 pending = None
             for block in layer.before:
                 streams = block.forward(streams, ctx)
-        out, weights = self._layer(streams, layer.res, layer, ctx, pending)
+        out, weights = self._layer(streams, layer.res, layer, ctx, pending, keep)
         return streams, out, weights
+
+    def advance_tapped(self, layers, i, state, ctx):
+        """(the state after layer i, the row a hidden-state drafter taps on entry to it): several streams keep no
+        single row, so the tap is the row layer i's mixer reads, its first mix of the streams, made once as the layer
+        runs (model-template's residual.advance). The published DFlash 2 drafter of a 35B hybrid MoE drafts from it: 4.3
+        to 4.9 tokens a round on code, math and tool calls in a 2026-12-04 build, where the streams' mean or the last
+        mix's read of them gave 3 to 4."""
+        keep = []
+        state = self.advance(layers, i, state, ctx, keep)
+        return state, keep[0]
 
     def end(self, layers, state, ctx):
         """(h, feature): the last mix's rows, which the head reads, and the streams before it, [tokens][S * hidden]."""

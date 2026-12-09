@@ -59,7 +59,8 @@ Driver& driver() {
 struct Rounds {
     void* stream = nullptr;
     std::vector<void*> graphs[2];   // the plain rounds, then the log-probability rounds (empty: none)
-    std::uint32_t max_rows = 0, max_width = 0;
+    std::vector<void*> packed[2];   // the packed rounds the same way, max_buckets a (rows, width)
+    std::uint32_t max_rows = 0, max_width = 0, max_buckets = 0;
 };
 
 void fail(const std::string& message) {
@@ -111,6 +112,41 @@ CRIT_ENGINE_EXPORT int crit_rounds_cuda_launch(void* user, std::uint32_t rows, s
     if(!exec) {
         fail(std::string("no ") + (logprobs ? "log-probability " : "plain ") + "graph registered for " +
              std::to_string(rows) + " rows at width " + std::to_string(width));
+        return 1;
+    }
+    return check(driver().launch(exec, r->stream), "cuGraphLaunch");
+}
+CRIT_ENGINE_EXPORT int crit_rounds_cuda_packed(void* user, std::uint32_t max_buckets, const std::uint64_t* graphs,
+                                               const std::uint64_t* logprob_graphs) {
+    auto* r = static_cast<Rounds*>(user);
+    if(!r || !graphs || !max_buckets) {
+        fail("crit_rounds_cuda_packed needs rounds, graphs and buckets");
+        return 1;
+    }
+    r->max_buckets = max_buckets;
+    const std::size_t n = std::size_t(r->max_rows) * (std::size_t(r->max_width) + 1) * max_buckets;
+    const std::uint64_t* tables[2] = {graphs, logprob_graphs};
+    for(int form = 0; form < 2; ++form) {
+        r->packed[form].clear();
+        if(!tables[form]) continue;
+        r->packed[form].resize(n);
+        for(std::size_t i = 0; i < n; ++i) r->packed[form][i] = reinterpret_cast<void*>(tables[form][i]);
+    }
+    return 0;
+}
+CRIT_ENGINE_EXPORT int crit_rounds_cuda_launch_packed(void* user, std::uint32_t rows, std::uint32_t width,
+                                                      std::uint32_t logprobs, std::uint32_t bucket) {
+    auto* r = static_cast<Rounds*>(user);
+    if(!r || !rows || rows > r->max_rows || width > r->max_width || bucket >= r->max_buckets) {
+        fail("native packed round outside the registered rows, widths and buckets");
+        return 1;
+    }
+    const auto& graphs = r->packed[logprobs ? 1 : 0];
+    const std::size_t at = (std::size_t(rows - 1) * (std::size_t(r->max_width) + 1) + width) * r->max_buckets + bucket;
+    void* exec = graphs.empty() ? nullptr : graphs[at];
+    if(!exec) {
+        fail(std::string("no ") + (logprobs ? "log-probability " : "plain ") + "packed graph registered for " +
+             std::to_string(rows) + " rows at width " + std::to_string(width) + ", bucket " + std::to_string(bucket));
         return 1;
     }
     return check(driver().launch(exec, r->stream), "cuGraphLaunch");

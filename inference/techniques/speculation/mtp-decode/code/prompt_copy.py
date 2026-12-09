@@ -122,6 +122,59 @@ class PromptCopyIndex:
         return best, matched
 
 
+class RecallStore:
+    """Past requests' texts (prompt and output, in the order they ended) that a new request's copies may continue:
+    SuffixDecoding's and TensorFold's recall over earlier requests, as an exact-window store. At most `max_tokens`
+    tokens are kept, the oldest texts leaving first. recall(tokens, budget) picks the texts that share the most
+    `window`-token windows with the context's last `probe` tokens (the more recent first among equals), at most
+    `budget` tokens of them, which the copy index then holds before the request's own tokens as prompt. reset()
+    forgets every text (a store must not carry one tenant's or one evaluation case's text into another)."""
+
+    def __init__(self, max_tokens, window=3, probe=256):
+        self.max_tokens = _integer(max_tokens, "max_tokens", 1)
+        self.window, self.probe = _integer(window, "window", 1), _integer(probe, "probe", 1)
+        self.texts = deque()   # (serial, tokens), oldest first
+        self.held, self.serial = 0, 0
+
+    def add(self, tokens):
+        tokens = _tokens(tokens)
+        if len(tokens) <= self.window:
+            return
+        tokens = tokens[-self.max_tokens:]
+        self.serial += 1
+        self.texts.append((self.serial, tokens))
+        self.held += len(tokens)
+        while self.held > self.max_tokens:
+            self.held -= len(self.texts.popleft()[1])
+
+    def recall(self, tokens, budget):
+        """The tokens a request with context `tokens` holds before its own: the texts most like its tail, joined
+        oldest first (so the most alike sits next to the context), within `budget` tokens; () without any."""
+        _integer(budget, "budget")
+        tokens = _tokens(tokens)
+        w = self.window
+        if not budget or not self.texts or len(tokens) < w:
+            return ()
+        tail = tokens[-self.probe:]
+        wanted = {tail[i:i + w] for i in range(len(tail) - w + 1)}
+        scored = []
+        for serial, text in self.texts:
+            hits = len(wanted & {text[i:i + w] for i in range(len(text) - w + 1)})
+            if hits:
+                scored.append((hits, serial, text))
+        chosen, used = [], 0
+        for hits, serial, text in sorted(scored, reverse=True):
+            if used + len(text) > budget:
+                continue
+            chosen.append((serial, text))
+            used += len(text)
+        return tuple(t for _, text in sorted(chosen) for t in text)
+
+    def reset(self):
+        self.texts.clear()
+        self.held = 0
+
+
 @dataclass(frozen=True)
 class CopyBatch:
     proposals: tuple[tuple[int, ...], ...]
