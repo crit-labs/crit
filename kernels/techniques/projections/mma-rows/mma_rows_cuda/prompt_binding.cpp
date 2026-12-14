@@ -5,7 +5,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 #include "fp4_mma.h"
 #include "mma_rows.h"

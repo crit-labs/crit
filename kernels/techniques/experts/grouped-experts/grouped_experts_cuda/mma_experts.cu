@@ -29,6 +29,7 @@
 // bits.
 #include "grouped_experts.h"
 #include "plan.cuh"
+#include "crit_formats.h"
 #include "crit_tuning.h"
 #include "crit_kcore/arch.cuh"
 #include "crit_kcore/device.cuh"
@@ -1431,6 +1432,8 @@ constexpr bool kBuiltFp8Prompt = !kMmaTuning || CRIT_CONFIG_COUNT_fp8_prompt > 1
 constexpr bool kBuiltFp4Decode = true, kBuiltFp4Prompt = true, kBuiltFp4Tile = true, kBuiltFp8Decode = true,
                kBuiltFp8Prompt = true;
 #endif
+// The arithmetics of the weight formats the build compiled (crit_formats.h): FP4's of nvfp4, FP8's of the FP8 formats.
+constexpr bool kFp4Format = CRIT_FORMAT_nvfp4, kFp8Format = CRIT_FORMAT_fp8_channel || CRIT_FORMAT_fp8_block;
 
 template <bool BUILT, int A, int NT, bool GATEUP, int WARPS, int TILES, int DEPTH, int CHUNK, int FETCH = 0>
 cudaError_t built(const MmaPass& p, const Items& items, cudaStream_t stream) {
@@ -1480,7 +1483,7 @@ cudaError_t dispatch_fp4(const MmaPass& p, const Items& items, int tokens, int t
         case 8:
             switch(crit_lookup_fp4_decode(GATEUP ? 1 : 0, H, I, rows)) {
 #define CRIT_GX_FP4D(index, warps, tiles, depth, fetch) \
-    case index: return built<kBuiltFp4Decode, kFp4, 1, GATEUP, warps, tiles_of<kFp4, GATEUP, tiles>(), depth, 128, fetch>(p, items, stream);
+    case index: return built<kBuiltFp4Decode && kFp4Format, kFp4, 1, GATEUP, warps, tiles_of<kFp4, GATEUP, tiles>(), depth, 128, fetch>(p, items, stream);
                 CRIT_CONFIGS_fp4_decode(CRIT_GX_FP4D)
 #undef CRIT_GX_FP4D
                 default: return cudaErrorInvalidConfiguration;
@@ -1492,8 +1495,8 @@ cudaError_t dispatch_fp4(const MmaPass& p, const Items& items, int tokens, int t
 #define CRIT_GX_FP4P(index, warps, tiles, depth, chunk)                                                                   \
     case index:                                                                                                           \
         return items.width == 32                                                                                          \
-            ? built<kBuiltFp4Prompt, kFp4, 4, GATEUP, warps, tiles_of<kFp4, GATEUP, tiles>(), depth, chunk>(p, items, stream) \
-            : built<kBuiltFp4Prompt, kFp4, 8, GATEUP, warps, tiles_of<kFp4, GATEUP, tiles>(), depth, chunk>(p, items, stream);
+            ? built<kBuiltFp4Prompt && kFp4Format, kFp4, 4, GATEUP, warps, tiles_of<kFp4, GATEUP, tiles>(), depth, chunk>(p, items, stream) \
+            : built<kBuiltFp4Prompt && kFp4Format, kFp4, 8, GATEUP, warps, tiles_of<kFp4, GATEUP, tiles>(), depth, chunk>(p, items, stream);
                 CRIT_CONFIGS_fp4_prompt(CRIT_GX_FP4P)
 #undef CRIT_GX_FP4P
                 default: return cudaErrorInvalidConfiguration;
@@ -1505,7 +1508,7 @@ cudaError_t dispatch_fp4(const MmaPass& p, const Items& items, int tokens, int t
     {
             switch(crit_lookup_fp4_tile(GATEUP ? 1 : 0, H, I, rows)) {
 #define CRIT_GX_FP4T(index, wm, wn, tiles, stages, producer) \
-    case index: return built_tile<kBuiltFp4Tile, GATEUP, wm, wn, tile_tiles<GATEUP, tiles>(), stages, tile_producer<GATEUP, producer>()>(p, items, stream);
+    case index: return built_tile<kBuiltFp4Tile && kFp4Format, GATEUP, wm, wn, tile_tiles<GATEUP, tiles>(), stages, tile_producer<GATEUP, producer>()>(p, items, stream);
                 CRIT_CONFIGS_fp4_tile(CRIT_GX_FP4T)
 #undef CRIT_GX_FP4T
                 default: return cudaErrorInvalidConfiguration;
@@ -1521,7 +1524,7 @@ cudaError_t dispatch_fp8(const MmaPass& p, const Items& items, int tokens, cudaS
         case 8:
             switch(crit_lookup_fp8_decode(f, GATEUP ? 1 : 0, H, I, rows)) {
 #define CRIT_GX_FP8D(index, warps, tiles, depth, fetch) \
-    case index: return built<kBuiltFp8Decode, kFp8, 1, GATEUP, warps, tiles, depth, 128, fetch>(p, items, stream);
+    case index: return built<kBuiltFp8Decode && kFp8Format, kFp8, 1, GATEUP, warps, tiles, depth, 128, fetch>(p, items, stream);
                 CRIT_CONFIGS_fp8_decode(CRIT_GX_FP8D)
 #undef CRIT_GX_FP8D
                 default: return cudaErrorInvalidConfiguration;
@@ -1531,8 +1534,8 @@ cudaError_t dispatch_fp8(const MmaPass& p, const Items& items, int tokens, cudaS
             switch(crit_lookup_fp8_prompt(f, GATEUP ? 1 : 0, H, I, rows)) {
 #define CRIT_GX_FP8P(index, warps, tiles, depth, chunk)                                                    \
     case index:                                                                                            \
-        return items.width == 32 ? built<kBuiltFp8Prompt, kFp8, 4, GATEUP, warps, tiles, depth, chunk>(p, items, stream) \
-                                 : built<kBuiltFp8Prompt, kFp8, 8, GATEUP, warps, tiles, depth, chunk>(p, items, stream);
+        return items.width == 32 ? built<kBuiltFp8Prompt && kFp8Format, kFp8, 4, GATEUP, warps, tiles, depth, chunk>(p, items, stream) \
+                                 : built<kBuiltFp8Prompt && kFp8Format, kFp8, 8, GATEUP, warps, tiles, depth, chunk>(p, items, stream);
                 CRIT_CONFIGS_fp8_prompt(CRIT_GX_FP8P)
 #undef CRIT_GX_FP8P
                 default: return cudaErrorInvalidConfiguration;

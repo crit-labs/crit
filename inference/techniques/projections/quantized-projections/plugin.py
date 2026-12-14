@@ -3,12 +3,56 @@
 on the device, a checkpoint's stored BF16, FP8 or NVFP4 matrices on the engine's device, multiplied through cuBLASLt
 (device_matrices.py), NVFP4 ones with NVFP4 or 16-bit activations as `activations` says (device_nvfp4.py: crit's
 kernels that plugin.json declares, built on this machine's GPU, or torch fallbacks)."""
+import json
 import weakref
 from pathlib import Path
 
 from .quantized import device_matrices, implementation as grouped, nvfp4
 
-device_matrices.KERNEL_FOLDER = Path(__file__).resolve().parent   # its plugin.json declares crit's kernels
+HERE = Path(__file__).resolve().parent
+
+device_matrices.KERNEL_FOLDER = HERE   # its plugin.json declares crit's kernels
+
+
+_ENCODERS = []
+
+
+def _encoders_code():
+    """The encoders' code (device_matrices.py and crit_plugins.encodings), read once: part of a kept matrix's key."""
+    if not _ENCODERS:
+        from crit_plugins import encodings
+        _ENCODERS.append(b"".join(path.name.encode() + path.read_bytes()
+                                  for path in (HERE / "code" / "device_matrices.py", Path(encodings.__file__))))
+    return _ENCODERS[0]
+
+
+STAGING_BYTES = 256 << 20  # the least a locked buffer _read_kept reads a kept matrix into holds
+WRITES_QUEUED = 64         # kept matrices copied to the host and not yet written, at most (a trunk matrix: MBs)
+
+
+def _kept_bytes(encoded, encoded_format):
+    """An encoded matrix's tensors as _write_kept writes them: (what _read_kept needs to read them back: their names,
+    dtypes, shapes, places in the file and devices; [(offset, bytes on the host)]), each 256-byte aligned. The copies
+    to the host are made here, on the loading thread, before anything else can write the tensors."""
+    import torch
+    items, pieces, at = {}, [], 0
+    for name, value in encoded.items():
+        at = -(-at // 256) * 256
+        data = value.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy()
+        items[name] = {"dtype": str(value.dtype).removeprefix("torch."), "shape": list(value.shape),
+                       "offset": at, "bytes": int(data.nbytes), "device": str(value.device)}
+        pieces.append((at, data))
+        at += int(data.nbytes)
+    return {"format": encoded_format, "bytes": at, "tensors": items}, pieces
+
+
+def _write_kept(path, described, pieces):
+    """_kept_bytes' pieces written into `path` (on disk_cache.Writes' thread)."""
+    with open(path, "wb") as out:
+        for at, data in pieces:
+            out.seek(at)
+            out.write(data.tobytes() if not data.flags.c_contiguous else memoryview(data))
+        out.truncate(described["bytes"])
 
 
 class DeviceMatrices:
@@ -30,8 +74,19 @@ class DeviceMatrices:
     stored_copies = ()   # (weak reference, device) of each stored 16-bit target matrix re-encoded here, until
     # release_dropped()
     scratch = None        # the engine's scratch (context.scratch), which the calls on its device compute in
+    cache = None          # the host's cache folder (context.cache), where re-encoded target matrices are kept
+    kept_encodings = {}   # "restored" / "kept" / a reason not kept -> how many re-encoded target matrices came so
+    _writes = None        # _encoded()'s writes of the matrices it keeps (disk_cache.Writes), from the first
+
+    def kept_written(self):
+        """Waits until every matrix _encoded() kept is written (close() does too)."""
+        if self._writes is not None:
+            self._writes.close()
+            self._writes = None
 
     def close(self):
+        self.kept_written()
+        self._drop_staging()
         if self.scratch is not None:   # the engine closes: its scratch is used no more
             device_matrices.use_scratch(self.device, self.scratch, use=False)
             self.scratch = None
@@ -41,7 +96,7 @@ class DeviceMatrices:
         format's kernels do not take), or None: load() keeps such a matrix as stored and facts() name it."""
         return device_matrices.encoding_problem(encode, rows, columns)
 
-    def load(self, tensors, format, role=None, encode=None):
+    def load(self, tensors, format, role=None, encode=None, key=None, fetch=None):
         """role: the matrix's role in the model, as the model plugin names it (qkv, gate_up, ...), which picks its
         prompt arithmetic where prompt_roles names it. Role "head" (HEAD_ROLE) is the model's output head, the
         vocabulary-wide matrix that makes the logits: with head fp8 (the `head` option, or its auto in quality mode
@@ -62,7 +117,11 @@ class DeviceMatrices:
         re-encode the stored one to at load (device_matrices.ENCODINGS: nvfp4, fp8); an nvfp4 one multiplies 16-bit
         activations (no calibrated activation scale), and facts() records the group under draft_encoding (a matrix
         already stored in the encode format stays as stored and is recorded the same way: draft-only all the
-        same)."""
+        same). key: what the stored tensors are (the model plugin's JSON-able identity of them: their files and
+        spans), under which a target matrix re-encoded here is kept in the host's cache and read back at the next
+        load instead of encoded again (_encoded); None: encoded every load. fetch: with `tensors` on the meta device
+        (their shapes and dtypes alone), what reads them: called only where they are needed, so a matrix kept for
+        `key` is read back without its stored tensors ever leaving the checkpoint."""
         self.release_dropped()
         activations, draft, encoded_on = self.activations, encode is not None, None
         kept = None   # why a matrix asked to re-encode stays as stored: a shape the encoded format does not take
@@ -72,18 +131,22 @@ class DeviceMatrices:
         rows, columns = tensors["weight"].shape[:2] if target else (0, 0)
         pad = device_matrices.row_padding(target, rows, columns) if target and role != HEAD_ROLE else 0
         problem = target and device_matrices.encoding_problem(target, rows + pad, columns)
+        if fetch is not None and not (target and not problem and not pad and
+                                      self._kept_file(key and {"stored": key, "pad": pad}, format, target, tensors)):
+            tensors, fetch = fetch(), None   # the stored tensors themselves: encoded, or held as stored
         if problem and role == HEAD_ROLE:
             self.head_kept = problem
         elif problem:
             self.trunk_kept = {**self.trunk_kept, role or format: problem}
         elif target:
             stored, before = format, device_matrices.stored_bytes(tensors, format)
-            self.stored_copies = (*self.stored_copies, (weakref.ref(tensors["weight"]), tensors["weight"].device))
+            if fetch is None:   # a stored copy on the device, dropped once the model plugin lets it go
+                self.stored_copies = (*self.stored_copies, (weakref.ref(tensors["weight"]), tensors["weight"].device))
             if pad:   # zero rows up to the shape FP8 takes, encoded with the rest (matmul returns its own rows)
                 weight, out_rows = tensors["weight"], rows
                 tensors = {**tensors, "weight": weight.new_zeros(rows + pad, columns)}
                 tensors["weight"][:rows] = weight
-            tensors, format = device_matrices.reencode(tensors, format, target, self.device)
+            tensors, format = self._encoded(tensors, format, target, key and {"stored": key, "pad": pad}, fetch)
             encoded_on = tensors["weight"].device
             if format == "nvfp4":
                 # No calibrated activation scale: weight only (W4A16), its prompt rows in the `prompt` arithmetic of
@@ -180,6 +243,124 @@ class DeviceMatrices:
             # next matrix is cut from those blocks.
             device_matrices.release(encoded_on)
         return found
+
+    # A target matrix re-encoded at load (head, trunk) is a function of the stored tensors and of the encoders' code:
+    # the model plugin names the first (`key`), _kept_path adds the second. Bytes as encoded: a restored matrix is the
+    # matrix the encoders would make, read back instead of encoded in FP64 again at every load.
+    def _kept_path(self, key, format, target, tensors):
+        if not self.cache or key is None:
+            return None
+        import hashlib
+        h = hashlib.sha256(json.dumps([key, format, target, list(tensors["weight"].shape)], sort_keys=True,
+                                      default=str).encode())
+        h.update(_encoders_code())
+        return Path(self.cache) / "quantized-projections" / f"{h.hexdigest()[:32]}.bin"
+
+    def _kept_file(self, key, format, target, tensors):
+        """Whether a matrix of `tensors` re-encoded to `target` is kept for `key` (_encoded reads it back)."""
+        path = self._kept_path(key, format, target, tensors)
+        return path is not None and path.is_file()
+
+    def _encoded(self, tensors, format, target, key, fetch=None):
+        """(tensors, format) of a target matrix re-encoded to `target` (device_matrices.reencode): read back from the
+        host's cache where it was kept for `key`, else encoded and kept there (where the cache takes it)."""
+        from crit_plugins import disk_cache
+        path = self._kept_path(key, format, target, tensors)
+        if path is not None and path.is_file():
+            try:
+                encoded, encoded_format = self._read_kept(path)
+                disk_cache.touch(path, [path.with_suffix(".json")])
+                self._count("restored")
+                return encoded, encoded_format
+            except (OSError, RuntimeError, KeyError, ValueError):
+                pass   # a file that does not read whole: encoded again
+        if fetch is not None:
+            tensors = fetch()
+        encoded, encoded_format = device_matrices.reencode(tensors, format, target, self.device)
+        if path is None:
+            return encoded, encoded_format
+        path.parent.mkdir(parents=True, exist_ok=True)
+        size = sum(value.numel() * value.element_size() for value in encoded.values())
+        meta = path.with_suffix(".json")
+        admitted, reason = disk_cache.admit(path, size, [meta])
+        if not admitted:
+            self._count(reason)
+            return encoded, encoded_format
+        described, pieces = _kept_bytes(encoded, encoded_format)
+
+        def write(temporary):
+            _write_kept(temporary, described, pieces)
+            meta.write_text(json.dumps(described), encoding="utf-8")
+
+        def failed(error):
+            self._count(f"not written: {error}")
+            self._count("kept", -1)
+        # written on a thread of their own, the load going on meanwhile (2.5 s of a MoE model's first start)
+        if self._writes is None:
+            self._writes = disk_cache.Writes("quantized-projections-keep", WRITES_QUEUED)
+        self._count("kept")
+        self._writes.put(path, write, failed=failed)
+        return encoded, encoded_format
+
+    def _read_kept(self, path):
+        """A kept matrix's (tensors, format), as _write_kept wrote them: the file read whole into locked host memory
+        (crit_plugins.files.read_into, several reads at once) and sent to the device from there in one transfer per
+        tensor, where reading it mapped faulted each page in and copied it through the driver's own staging. Two
+        locked buffers take turns, so a file is read while the one before it still crosses the link; they go at
+        facts() (the model's load is done)."""
+        import torch
+        from crit_plugins.files import read_into
+        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        size = meta["bytes"]
+        if path.stat().st_size != size:
+            raise ValueError(f"{path} holds {path.stat().st_size} bytes, not {size}")
+        device = self.device
+        buffer = self._staged(size) if device is not None and torch.device(device).type == "cuda" else None
+        host = buffer[0][:size] if buffer is not None else torch.empty(size, dtype=torch.uint8)
+        read_into([(str(path), 0, size)], host.numpy(), cached=False)   # not held twice: its bytes are copied out
+        encoded = {}
+        for name, item in meta["tensors"].items():
+            raw = host[item["offset"]:item["offset"] + item["bytes"]]
+            value = raw.view(getattr(torch, item["dtype"])).view(item["shape"])
+            # each tensor where the encoders left it (a scale the matrix's load reads on the host stays there)
+            if item["device"] == "cpu":
+                encoded[name] = value.clone() if buffer is not None else value
+            else:
+                encoded[name] = value.to(device or item["device"], non_blocking=buffer is not None)
+        if buffer is not None:
+            buffer[1].record()
+        return encoded, meta["format"]
+
+    def _staged(self, size):
+        """One of two locked host buffers of at least `size` bytes, once the copies out of it are done; None where the
+        driver locks none (the read then goes to pageable memory)."""
+        import torch
+        from crit_plugins.memory import lock_host, unlock_host
+        staging = self.__dict__.setdefault("staging", [])
+        buffer = staging.pop(0) if len(staging) == 2 else None
+        buffer_bytes = buffer[0].numel() if buffer is not None else None
+        if buffer is not None:
+            buffer[1].synchronize()
+            if buffer[0].numel() < size:
+                unlock_host(buffer[0])
+                buffer = None
+        if buffer is None:
+            # at least twice the buffer it replaces: a load's growing matrices lock a few buffers, not one each
+            tensor = torch.empty(max(size, STAGING_BYTES, 2 * (buffer_bytes or 0)), dtype=torch.uint8)
+            if not lock_host(tensor):
+                return None
+            buffer = [tensor, torch.cuda.Event()]
+        staging.append(buffer)
+        return buffer
+
+    def _drop_staging(self):
+        from crit_plugins.memory import unlock_host
+        for tensor, event in self.__dict__.pop("staging", []):
+            event.synchronize()
+            unlock_host(tensor)
+
+    def _count(self, how, by=1):
+        self.kept_encodings = {**self.kept_encodings, how: self.kept_encodings.get(how, 0) + by}
 
     def target_encoding(self, role):
         """The format a target matrix of `role` stored in 16 bits is re-encoded to at load (fp8, nvfp4), or None to
@@ -347,6 +528,7 @@ class DeviceMatrices:
         output head where it was re-encoded to FP8 or NVFP4 at load (head_encoding: the same, and what chose it), the
         other 16-bit target matrices re-encoded so (trunk_encoding: the same, and their roles) and the roles whose
         matrices trunk left as stored for their shape (trunk_kept)."""
+        self._drop_staging()   # the model's load is done: the kept matrices' locked buffers go
         self.release_dropped()
         exact = self.exact()
         chosen = {}   # what an option left to choose became, and by what
@@ -387,6 +569,7 @@ class DeviceMatrices:
                 **({"head_encoding": dict(self.head_encoding)} if self.head_encoding else {}),
                 **({"head_kept": self.head_kept} if self.head_kept else {}),
                 **({"trunk_encoding": dict(self.trunk_encoding)} if self.trunk_encoding else {}),
+                **({"kept_encodings": dict(self.kept_encodings)} if self.kept_encodings else {}),
                 **({"trunk_kept": dict(self.trunk_kept)} if self.trunk_kept else {}),
                 **({"matrices": [{"N": n, "K": k, "format": f} for n, k, f in sorted(self.shapes)]} if self.shapes else {}),
                 "fusion": {"on": getattr(self, "fusion", True), "hooks": sorted(device_matrices.HOOKS)}}
@@ -518,6 +701,7 @@ def create(context, options, parts):
     else:
         found = GroupedIntProjections(int(options["format"][3:]), options["group"])
     found.device = getattr(context, "device", None)
+    found.cache = getattr(context, "cache", None)
     found.activations, found.prompt = options["activations"], options["prompt"]
     found.gemm, gemv, asked = asked_gemm(options["prompt_gemm"], options["gemv"], asks("prompt"))
     how = f"prompt_gemm {found.gemm}" + (f" (auto, for the {asked} prompt rows the configuration's exactness asks)"

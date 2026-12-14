@@ -66,6 +66,8 @@ verify column c:
 4. Repetition, once per distinct unmasked token in the prompt (when counted) or
    with n(t) > 0: `v = v > 0 ? min(v / r, DBL_MAX) : max(v * r, -DBL_MAX)`.
 5. Frequency and presence, for n(t) > 0: `v -= f * n(t) + p`.
+
+   DRY ("don't repeat yourself"), when `dry_multiplier` m > 0 and `dry_penalty_last_n` N is not 0 (below).
 6. Selectable tokens have `v != -inf`; none fails with "no selectable token".
 7. Greedy: at temperature 0, the lowest id with the largest v.
 8. Rank by v descending, then id ascending. With m the largest v, `w = exp((v - m) / T)`.
@@ -94,6 +96,30 @@ order with `log p = (v - m) / T - log(S_kept)`; a greedy law is `{token, 0}`.
 `u` is identical on every platform; the chosen token is deterministic per build
 and platform. Another implementation of these steps agrees except where `exp`
 and `log` differ in the last bit near a CDF boundary.
+
+### DRY
+
+DRY penalizes a token by how long a span of the history it would continue repeating, so a reply that starts to copy an
+earlier passage turns away from it before it loops, while single repeated words, which repetition and frequency already
+cover, stay free. It is the sampler of llama.cpp and koboldcpp under the same field names; the rule below is Core's own
+statement of it, the one every implementation here follows bit for bit.
+
+- h is the last N tokens of the sequence (the prompt, the committed outputs, then the staged tokens before column c),
+  the whole sequence for N = -1; N = 0 turns DRY off. `dry_breakers` is a set of token ids (sequence breakers: crit
+  serve takes them as pieces of text, `dry_sequence_breakers`, and a token is a breaker when its text holds one).
+- r is the number of tokens at the end of h that are not breakers: a repeat never spans a breaker.
+- For each end position e < |h| - 1 whose next token t = h[e + 1] is not a breaker, the match length L(e) is the
+  largest L <= min(r, e + 1) with h[e - k] = h[|h| - 1 - k] for every k < L: the tokens before t repeat the end of h.
+  A token's match length is its largest L(e).
+- A token whose match length L reaches A = `dry_allowed_length` gets `v = max(v - penalty, -DBL_MAX)` for unmasked v,
+  with `penalty = m * b * b * ... * b` (L - A factors of b = `dry_base`, multiplied left to right in IEEE double, so
+  every implementation gets the same bits; once the product is +inf it stays +inf, and the clamp keeps the token
+  selectable, as repetition's does).
+
+Ranges: m finite and at least 0 (0 is off), b finite and at least 1, A at least 1, N at least -1. Defaults where a
+request sets `dry_multiplier` and leaves the rest: b = 1.75, A = 2, N = -1, no breakers (crit serve's own default
+breakers are the pieces `\n`, `:`, `"` and `*`, llama.cpp's). A verify column's h ends with its staged drafts, as its
+counts do, so a speculative round keeps the law; the penalty depends on the history only, never on the draw.
 
 ## Log-probabilities
 

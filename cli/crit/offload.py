@@ -239,7 +239,11 @@ def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom
         out["notes"].append("the model keeps recurrent state: its recurrence plugin's states are elastic too, so the "
                             "states of sequences that are not open are the cache's")
     if trace:
-        rows = replay_trace(trace, layers, experts, slots)
+        # A draft layer's experts are the cache's too, numbered past the decoder's routed layers as the engine
+        # numbers them (record-routes traces them): the replay takes them as layers of their own.
+        from crit_models.checkpoint import CheckpointView
+        traced = layers + CheckpointView(config).draft_layers
+        rows = replay_trace(trace, traced, experts, slots)
         out["trace"] = {"groups": len(trace), "replay": rows}
         at = [r for r in rows if r["slots"] == max(1, slots) and r["policy"] == "recent"]
         if at:
@@ -252,7 +256,7 @@ def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom
                                 f"{best['swaps']} copies a round ({best['misses_per_round']:.0f} misses and "
                                 f"{best['copies_per_round']:.0f} copies a round)")
         if profile and cpu and slots > 1:
-            out["trace"]["pinned"] = replay_pinned(trace, layers, experts, slots, profile)
+            out["trace"]["pinned"] = replay_pinned(trace, traced, experts, slots, profile)
             out["notes"].append("a pinned core (expert-offload's pinned) holds the profile's hottest experts on the "
                                 "device alone, a bundle of host memory less for each: its rows above are this "
                                 "trace's hits with such a core against none, both started from the profile")

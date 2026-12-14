@@ -1031,6 +1031,45 @@ class DeviceTests(PluginTestCase):
                     self.assertTrue(torch.equal(cache.store[slot].cpu(), store.bundle(layer, e)))
 
 
+class StoreFileTests(PluginTestCase):
+    def test_a_complete_store_file_read_ahead_holds_its_bundles_and_leaves_the_left_ones_out(self):
+        # A reopened store file is read into host memory on a thread (read_ahead) while the engine loads on; the seal
+        # waits for it. The host then holds every bundle as put, the left ones' pages dropped as without read-ahead;
+        # a store that is not a complete file, or read ahead already, does not start another read.
+        import tempfile
+        device = self.device()
+        if not device:
+            self.skipTest("torch")
+        torch = __import__("torch")
+        import expert_store
+        layers, experts, B = 2, 8, 1 << 16
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        path, identity = Path(folder.name) / "experts.bin", {"test": 2}
+        g = torch.Generator().manual_seed(3)
+        bundles = torch.randint(1, 256, (layers * experts, B), dtype=torch.uint8, generator=g)
+        built = expert_store.BundleStore({"bundle_bytes": B}, layers, experts, device, path=path, identity=identity)
+        self.assertFalse(built.read_ahead(), "not a complete file yet")
+        for key in range(layers * experts):
+            built.put(key // experts, key % experts, bundles[key])
+        built.region()   # the seal writes the file
+        built.close()
+        store = expert_store.BundleStore({"bundle_bytes": B}, layers, experts, device, path=path, identity=identity)
+        self.addCleanup(store.close)
+        self.assertTrue(store.complete)
+        self.assertTrue(store.read_ahead())
+        self.assertFalse(store.read_ahead(), "reading already")
+        left = [2, 9]
+        self.assertEqual(store.leave(left), frozenset(left))
+        host, _ = store.region()
+        self.assertEqual(store.left_bytes, len(left) * B)
+        for key in range(layers * experts):
+            held = host.view(layers * experts, B)[key]
+            self.assertEqual(torch.equal(held, bundles[key]), key not in left)
+            self.assertTrue(torch.equal(store.bundle(key // experts, key % experts), bundles[key]))
+        self.assertFalse(store.read_ahead(), "sealed")
+
+
 class LendingTests(PluginTestCase):
     def run_lending(self, B):
         torch = __import__("torch")

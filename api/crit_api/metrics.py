@@ -145,6 +145,12 @@ class Metrics:
                                          ("tokens_per_round", "crit_serve_last_tokens_per_round", "Output tokens per target pass of the last completed request.")):
                 if key in self.last:
                     metric(name, "gauge", help_text, [({}, self.last[key])])
+            start = engine_status.get("start") or {}
+            if start.get("seconds") is not None:
+                metric("crit_serve_engine_start_seconds", "gauge",
+                       "Seconds the last engine load took in its host (the host process's start where it was its first "
+                       "load, model files and Core's load); cold=\"true\" when it built kernels or plugin files.",
+                       [({"cold": "true" if start.get("cold") else "false"}, start["seconds"])])
             metric("crit_serve_engine_loads_total", "counter",
                    "Engine loads completed: at start, after a retired host and for each model switch.", [({}, served.loads)])
             metric("crit_serve_model_switches_total", "counter",

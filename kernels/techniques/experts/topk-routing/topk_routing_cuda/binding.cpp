@@ -1,7 +1,7 @@
 // Torch entry point over topk_routing.h: checks and the current stream.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 #include <optional>
 

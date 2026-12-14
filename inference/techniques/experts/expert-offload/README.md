@@ -38,7 +38,7 @@ rounds find the plugin in its slot (its `start_round` and `count_round` run insi
 
 | Question | Answer | Decided |
 | --- | --- | --- |
-| Where do the experts live? | `device` when they fit beside `device_bytes` and `reserve_mib`; `ram` when host memory holds them beside `ram_headroom_mib`; else `disk` | `begin()`, from the device's free memory and the host's available memory |
+| Where do the experts live? | `device` when they fit beside `device_bytes` and `reserve_mib`; `ram` when host memory holds them beside `ram_headroom_mib` and the lookup tables the model holds in host memory off the device (not those read from their files) (`begin(host_bytes)`, which the models core counts); else `disk` | `begin()`, from the device's free memory and the host's available memory |
 | How big is the device cache? | Every byte the device has free while the engine serves (below) | `open()`, then Core's step frames |
 | Who computes a decode miss? | `cpu` where it builds: the CPU tier ([host-expert-tier](../host-expert-tier/README.md)) computes every miss in the device's bits beside the device, while the link copies the missed expert into the cache beside the round; `link`: every miss copied into a cache slot before its layer reads it | `open()`: the CPU path needs nvfp4 W4A4 or int4 experts, the native tier and the in-stream join built here, and a mapped store |
 | Which experts stay? | Those routed last (`policy: recent`): a missed expert serves from the next round, in the slot of the expert routed longest ago | every decode round |

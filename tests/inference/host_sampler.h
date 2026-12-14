@@ -20,6 +20,12 @@ struct SamplingParams {
     double repetition_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0;
     std::vector<LogitBias> logit_bias = {};                             // unique in-vocabulary ids; -inf bans
     std::uint32_t min_tokens = 0;                                       // suppress the list below until reached
+    // DRY (inference/core/src/sampling/README.md#dry): multiplier 0 is off; the last dry_penalty_last_n tokens of the
+    // prompt and outputs (-1 all, 0 off); breakers are token ids.
+    double dry_multiplier = 0.0, dry_base = 1.75;
+    std::uint32_t dry_allowed_length = 2;
+    std::int64_t dry_penalty_last_n = -1;
+    std::vector<Token> dry_breakers = {};
     std::vector<Token> suppress_until_min = {};                         // usually the stop tokens; see validate()
     std::uint64_t seed = 0;                                             // an unset request seed takes this one
     std::uint32_t stream = 0;                                           // e.g. the choice index when n > 1
@@ -32,7 +38,9 @@ struct SamplingParams {
 // offending field.
 SamplingParams resolve_sampling(const SamplingOptions&, const SamplingParams& defaults, std::uint32_t vocabulary);
 // invalid_argument unless: vocabulary > 0; temperature finite >= 0; top_p finite in (0, 1]; min_p finite in [0, 1];
-// repetition_penalty finite > 0; frequency/presence finite in [-2, 2]; logit_bias at most logit_bias_limit unique
+// repetition_penalty finite > 0; frequency/presence finite in [-2, 2]; dry_multiplier finite >= 0, dry_base finite
+// >= 1, dry_allowed_length >= 1, dry_penalty_last_n >= -1, dry_breakers unique ids < vocabulary; logit_bias at most
+// logit_bias_limit unique
 // ids < vocabulary with finite or -inf bias; suppress_until_min ids nonnegative when min_tokens > 0 (the list is
 // unused otherwise). suppress_until_min ids >= vocabulary are ignored, like padding stop tokens, which can never be
 // drawn. top_k is unbounded: at or above the selectable count it keeps every token (the runtime bounds it by the
@@ -41,7 +49,8 @@ void validate(const SamplingParams&, std::uint32_t vocabulary);
 
 // Penalty context on the same frontier as KV: the prompt, committed outputs and staged (provisional) outputs as
 // sparse per-token counts, never O(vocabulary). A draw at verify column c sees committed outputs plus staged[0, c).
-// Memory grows with the distinct tracked tokens and the largest staged round, not the prompt length.
+// The prompt and committed outputs are also kept in order, the sequence DRY matches over (O(sequence) memory: this
+// is the fixtures' oracle, not an engine's history).
 // Limits: 2^31 - 1 prompt tokens and 2^31 - 1 outputs. Not thread-safe; one owner per sequence.
 class TokenHistory {
 public:
@@ -66,6 +75,7 @@ public:
     std::span<const Token> staged_tokens() const noexcept;
     std::uint32_t output_count(Token) const noexcept;      // committed occurrences of one token
     std::size_t distinct() const noexcept;                 // tracked tokens: counted prompt plus committed outputs
+    std::span<const Token> sequence() const noexcept;      // the prompt, then the committed outputs, in order
     // Upper bound on the heap bytes one history holds, transient growth included, with at most `prompt` distinct
     // prompt tokens (the prompt length bounds them) and `outputs` committed plus staged outputs; reserve it through
     // Resources. Saturates at SIZE_MAX.
@@ -75,6 +85,7 @@ private:
     std::vector<Entry> entries_;
     std::vector<std::uint32_t> table_;                     // open addressing: entry index + 1, zero is empty
     std::vector<Token> staged_;
+    std::vector<Token> sequence_;                          // prompt then committed outputs
     std::uint64_t outputs_ = 0;
     void reserve(std::size_t entries);                     // room for `entries` tracked tokens; strong guarantee
     friend class Sampler;
@@ -101,7 +112,7 @@ public:
     std::uint32_t vocabulary() const noexcept;
     std::size_t scratch_bytes() const noexcept;
     static std::size_t scratch_bytes(std::uint32_t vocabulary) noexcept;   // what the constructor allocates
-    // Order: bias/bans/min_tokens suppression -> repetition -> frequency/presence -> greedy if T == 0
+    // Order: bias/bans/min_tokens suppression -> repetition -> frequency/presence -> DRY -> greedy if T == 0
     // (lowest id on ties) -> /T -> top_k -> softmax -> top_p (smallest rank prefix reaching p, keep >= 1)
     // -> min_p (keep p >= min_p * p_max) -> u = uniform(seed, history.outputs()+column, stream) over the
     // CDF walked in rank order. `top` gets top.size() raw alternatives, ranked (logprob desc, id asc).
@@ -136,6 +147,7 @@ private:
     void distribution_law(std::span<const float> logits, const SamplingParams&, const TokenHistory&, std::size_t column,
                           std::vector<TokenLogprob>& out, const AllowedTokens* allowed);
     void penalize(const SamplingParams&, const TokenHistory&, std::size_t column) noexcept;
+    void dry(const SamplingParams&, const TokenHistory&, std::size_t column) noexcept;
     void sort_prefix(std::size_t need, std::size_t count, std::size_t& sorted);
     void sort_to_target(double target, std::size_t count, std::size_t& sorted);
 };

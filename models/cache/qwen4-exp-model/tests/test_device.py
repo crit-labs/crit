@@ -28,7 +28,7 @@ class StreamsTests(t.Layout):
     The indexer's budget is past the engine's context here, so its attention reads every position."""
     plugin = HERE
     library = t.BASE + ["sequential-recurrence", "topk-router", "experts-reference", "expert-tensors",
-                        "quantized-projections"]
+                        "quantized-projections", "greedy-head-drafter"]
     use = {**t.USE, **t.MOE, "recurrence": "sequential-recurrence"}
     plugin_options = {"topk-router": {"score_before_selection": True, "renormalize": True}}
     reference_fp32 = on_average = sharp_routes = True
@@ -98,11 +98,12 @@ class StreamsTests(t.Layout):
         the class's."""
         return {"decode": "row-exact", "prompt": "row-exact"} if self._exact_prompts() else None
 
-    def _bucketed(self, **options):
+    def _bucketed(self, use=None, **options):
         """An engine with prompt buckets and its captured chunks (model.prompts). A host device has no graphs: there
         the same padded chunks run with their calls made one by one (PromptGraphs.run_eager), counted as graph chunks."""
         cuda = self.device == "cuda"
-        engine = self.load(self._exact_prompts(), exactness=self._chunk_exactness(), **options)
+        engine = self.load({**(self._exact_prompts() or {}), **(use or {})} or None,
+                           exactness=self._chunk_exactness(), **options)
         graphs = engine.model.prompts
         if graphs is not None and not cuda:
             def run(sequence, frontier, tokens, before=()):
@@ -148,6 +149,44 @@ class StreamsTests(t.Layout):
             found, _ = graphed.generate(prompt, 10, stop_tokens=[], sampling=GREEDY)
             self.assertEqual(found, expected, len(prompt))
         self.assertGreaterEqual(graphs.counts["graph_chunks"], 9)   # 3 short prompts and the long one's 6 chunks
+        self.assertEqual(graphs.counts["eager_chunks"], 0)
+        for engine in (eager, graphed):
+            engine.close()
+            self.engines.remove(engine)
+
+    def test_captured_prompt_chunks_carry_the_streams_the_mtp_layer_reads(self):
+        # The MTP layer reads the residual's streams of the prompt's rows: a captured chunk returns them beside the
+        # head rows, so a drafting engine captures its prompt chunks too (no refusal), and its greedy replies are the
+        # eager drafting engine's, with the same drafts accepted (the MTP layer's prompt rows from the same streams).
+        mixer = self.engine.model.decoder[3].mixer
+        if mixer.sparse and mixer.kernel is None:
+            self.skipTest("a chunk's indexer blocks need crit's kernel")
+        drafting = {"drafter": "greedy-head-drafter"}
+        graphed, graphs = self._bucketed(drafting, prefill_chunk=16, prompt_buckets="8,16", mtp=True)
+        self.assertTrue(graphed.model.chunk_streams)
+        self.assertIsNone(graphed.model.prompts_refused)
+        own = self.use.get("projections")
+        if self.device == "cuda" and own != t.USE["projections"] and graphs.problems:
+            # projections whose prompt form is not known to run inside a captured graph (gguf-projections): the chunks
+            # stay eager, refused by name, as in test_captured_prompt_chunks_decode_what_eager_chunks_decode
+            self.assertEqual(sorted(graphs.graphs), [])
+            self.assertIn(f"{own} in projections does not provide prompts:projections", graphs.problems[0])
+            graphed.close()
+            self.engines.remove(graphed)
+            return
+        if self.device == "cuda":
+            self.assertEqual((graphs.problems, sorted(graphs.graphs)), ([], [8, 16]))
+        eager = self.load({**(self._exact_prompts() or {}), **drafting}, exactness=self._chunk_exactness(),
+                          prefill_chunk=16, mtp=True)
+        (long,) = self.prompts(1, 90)
+        for prompt in [*self.prompts(3, 5), long]:
+            expected, expected_stats = eager.generate(prompt, 12, stop_tokens=[], sampling=GREEDY)
+            found, found_stats = graphed.generate(prompt, 12, stop_tokens=[], sampling=GREEDY)
+            self.assertEqual(found, expected, len(prompt))
+            for key in ("accepted", "drafted", "rounds"):
+                if isinstance(expected_stats, dict) and key in expected_stats:
+                    self.assertEqual(found_stats.get(key), expected_stats[key], (key, len(prompt)))
+        self.assertGreaterEqual(graphs.counts["graph_chunks"], 9)
         self.assertEqual(graphs.counts["eager_chunks"], 0)
         for engine in (eager, graphed):
             engine.close()

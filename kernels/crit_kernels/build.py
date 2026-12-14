@@ -1,7 +1,7 @@
 """Build one of crit's kernels for this machine's GPU, with a tuning table or with its default knobs.
 
-crit's kernels are source (kernels/techniques/<family>/<id>/, described by kernel.json); nothing is downloaded and no binary is
-shipped. A CUDA kernel compiles on first use with torch's extension builder for the current device only (one
+crit's kernels are source (kernels/techniques/<family>/<id>/, described by kernel.json); nothing is downloaded and crit
+ships no binary. A CUDA kernel compiles on first use with torch's extension builder for the current device only (one
 architecture, so a minute or two, not a matrix of builds), into a cache keyed by everything that changes the binary:
 the kernel's files, the tuning, the device's architecture and the torch and CUDA versions. A Triton kernel needs no
 compile step; its package is copied and its tuning written beside it.
@@ -16,7 +16,11 @@ the shapes the tuning lacks. The build writes it where the kernel's code reads i
   is always the default knobs), and crit_lookup_S(key, rows[, length]), the configuration index for a shape key, row
   count and (where the structure declares "lengths") length (0 where the table has no entry; a table entry without a
   "length" range holds for every length, and a call without a length, -1, matches every entry's). A sweep build defines CRIT_SWEEP_BUILD, so a kernel may instantiate only what the
-  sweep calls.
+  sweep calls. crit_reachable_S_F(index, value), for each key field F, says whether the lookup can answer `index` for
+  a call whose F is `value` (index 0 always): a kernel that instantiates its configurations per a compile-time value
+  of that field (a weight format) compiles only those (`if constexpr`), so the whole table of a format holds no
+  instances for the others. In a sweep build, and for a structure holding configurations its table never names (a
+  build with configs=, select() picking among them), every one is reachable.
 - Triton: every launched kernel states the runtime arguments that follow the request (do_not_specialize, [] where
   none does: crit_kernels.specialization), or the build refuses the package. _crit_tuning.py in the package, with knobs(structure, key, rows, length=None) -> {knob: value},
   variants(structure, key) (every knob set a shape key gets over all row counts) and launch(kernel, structure, key,
@@ -35,6 +39,22 @@ its builds with configs= and select() follow it there. The build writes _crit_al
 the target's package for alias S, built on first use, reported to observe_aliases()' observers) and builds the
 targets with the kernel (_ALIAS_MODULE).
 
+Weight formats: a CUDA kernel that serves several weight formats may declare them (kernel.json "formats": {format:
+[the sources only that format needs]}, empty where its code shares files with the others'). A build compiles the
+formats its engine's loads asked for (CRIT_KERNEL_FORMATS: {kernel id: [format]}, which crit_plugins sets from the
+engine's record) and none of the other formats' files: crit_formats.h defines CRIT_FORMAT_<format> (its name with
+every other character than a letter, digit or '_' as '_') 1 or 0, so the kernel's dispatch instantiates and calls
+only those, and _crit_formats.py in the package gives its Python calls ops_for(format), this build's ops or, for a
+format it lacks, a build of every format's with the same tuning, compiled the first time one is asked for
+(_FORMATS_MODULE). A kernel without the variable's entry, a sweep's build and a build for other architectures compile
+every format.
+
+Carried builds: an engine's package may carry the builds its loads used on its GPU (crit plugins compile:
+crit_plugins.kernels.carry_compiled, from given()), and CRIT_KERNEL_CARRIED names the folders holding them (crit_plugins
+sets it from the package). A build missing here whose name a carried folder holds is copied from there instead of
+compiled: the name is the build key, which holds everything the build depends on, so on another GPU, or with other
+sources, tuning, torch, CUDA or Python, the build's name differs and it compiles as before.
+
 load(kernel_id) returns the kernel's Python package (its torch-ext/<package>/ with the ops registered), imported under
 a name unique to the build, so builds with different knobs load side by side in one process (the sweep does).
 """
@@ -45,6 +65,7 @@ import json
 import os
 import platform
 import re
+import contextlib
 import shutil
 import sys
 import threading
@@ -120,6 +141,35 @@ def find(kernel_id, root=None):
 
 def c_name(structure):
     return structure.replace("-", "_")
+
+
+FORMATS_VARIABLE = "CRIT_KERNEL_FORMATS"   # {kernel id: [weight format]} an engine's loads asked for (module docstring)
+EVERY_FORMAT = "every"                      # build(formats=): every weight format, whatever the variable says
+CARRIED_VARIABLE = "CRIT_KERNEL_CARRIED"    # folders of builds a package carries (module docstring), os.pathsep apart
+
+
+def weight_formats(manifest):
+    """{weight format: [source]}: the weight formats a CUDA kernel declares, each with the files it compiles only for
+    that format (kernel.json "formats")."""
+    found = manifest.get("formats") if manifest.get("language") == "cuda" else None
+    return {str(f): list(sources) for f, sources in found.items()} if isinstance(found, dict) else {}
+
+
+def built_formats(manifest, formats=None, sweep=False, archs=None):
+    """The weight formats a build of the kernel compiles (weight_formats), sorted, or None: every format (a kernel
+    that declares none, `formats` EVERY_FORMAT, a sweep's build, one for other architectures, and a kernel the
+    engine's formats do not name). formats: a list, else the kernel's entry of CRIT_KERNEL_FORMATS."""
+    declared = weight_formats(manifest)
+    if not declared or formats == EVERY_FORMAT or sweep or archs:
+        return None
+    if formats is None:
+        try:
+            formats = json.loads(os.environ.get(FORMATS_VARIABLE) or "{}").get(manifest["id"])
+        except (ValueError, AttributeError):
+            formats = None
+        if not isinstance(formats, list):
+            return None
+    return sorted(set(map(str, formats)) & set(declared))
 
 
 def knob_names(manifest, structure):
@@ -294,6 +344,7 @@ def tuning_header(manifest, tuning, sweep=False, swept=()):
         lines.append(f"// The configuration for a shape ({', '.join(key) or 'no key'}), row count and length: the first")
         lines.append("// entry whose key matches (or holds for every key), whose row range holds the rows and whose length")
         lines.append("// range the length (a length below 0: any), else 0 (defaults).")
+        lines += _reachable(name, key, t, sweep)
         lines.append(f"static inline int crit_lookup_{name}({args}int rows, long long length = -1) {{")
         lines.append(f"  if (crit_selected_{name} >= 0) return crit_selected_{name};")
         lines.append(f"  const long long key[{max(len(key), 1)}] = {{{', '.join(key) or '0'}}};")
@@ -313,6 +364,39 @@ def tuning_header(manifest, tuning, sweep=False, swept=()):
         lines.append("}")
         lines.append("")
     return "\n".join(lines) + "\n"
+
+
+def _reachable(name, key, structure, sweep):
+    """crit_reachable_<name>_<field>(index, value) for each key field (tuning_header): whether the lookup can answer
+    configuration `index` for a call whose field is `value`. Index 0 (the defaults, the answer where no entry
+    matches) always; another where a table entry with that value, or one for every key, names it. Every index in a
+    sweep build and where a configuration is named by no entry (a build with configs=: select() picks any)."""
+    configs, table = structure["configs"], structure["table"]
+    named = {e["config"] for e in table}
+    every = sweep or any(i not in named for i in range(1, len(configs)))
+    lines = []
+    for field in key:
+        lines.append(f"static constexpr bool crit_reachable_{name}_{c_name(field)}(int index, long long value) {{")
+        lines += ["  (void)index;", "  (void)value;"]
+        if every:
+            lines += ["  return true;", "}"]
+            continue
+        values = {}
+        for e in table:
+            found = values.setdefault(e["config"], set())
+            if found is not None:
+                if e["key"] is None:
+                    values[e["config"]] = None   # an entry for every key: every value
+                else:
+                    found.add(int(e["key"][field]))
+        lines.append("  switch (index) {")
+        lines.append("    case 0: return true;")
+        for index in range(1, len(configs)):
+            found = values.get(index, set())
+            test = "true" if found is None else " || ".join(f"value == {v}" for v in sorted(found)) or "false"
+            lines.append(f"    case {index}: return {test};")
+        lines += ["    default: return false;", "  }", "}"]
+    return lines
 
 
 def tuning_module(manifest, tuning):
@@ -491,7 +575,13 @@ def source_digest(kernel_id, root=None):
 
 def device_arch():
     """The current CUDA device's architecture as nvcc names it (sm_120a style for sm_90 and later, whose
-    architecture-specific instructions crit's kernels may use), and its capability string ('12.0')."""
+    architecture-specific instructions crit's kernels may use), and its capability string ('12.0'). CRIT_BUILD_CAPABILITY
+    ('12.0') names it instead of the device: a build in a process of its own (crit_plugins.kernels.prebuild) asks no
+    device, so it makes no CUDA context beside the engine's."""
+    given = os.environ.get("CRIT_BUILD_CAPABILITY")
+    if given:
+        major, minor = (int(part) for part in given.split("."))
+        return (f"{major}{minor}a" if major >= 9 else f"{major}{minor}"), f"{major}.{minor}"
     import torch
     major, minor = torch.cuda.get_device_capability()
     num = f"{major}{minor}"
@@ -499,7 +589,10 @@ def device_arch():
 
 
 def device_capability():
-    """The current CUDA device's capability string ('12.0'), or None where there is no CUDA device to ask."""
+    """The current CUDA device's capability string ('12.0'), or None where there is no CUDA device to ask; a build told
+    its capability (CRIT_BUILD_CAPABILITY, device_arch) answers that, so it picks the shipped table the device would."""
+    if os.environ.get("CRIT_BUILD_CAPABILITY"):
+        return device_arch()[1]
     try:
         import torch
         if not torch.cuda.is_available():
@@ -560,7 +653,16 @@ def core_sdk_include(manifest=None):
     if manifest is not None and not manifest.get("core_include"):
         return None
     found = os.environ.get("CRIT_CORE_INCLUDE")
-    return Path(found) if found else library().parent / "inference" / "core" / "include"
+    if found:
+        return Path(found)
+    checkout = library().parent / "inference" / "core" / "include"
+    if checkout.is_dir():
+        return checkout
+    # An installed crit's wheel carries no C++: Core's headers are in the source `crit core build` fetched (the
+    # installed release's tag), which every engine's Core library is built from.
+    from crit_core.native import core_source
+    core = core_source()
+    return core / "include" if core is not None else checkout
 
 
 def host_include(manifest=None):
@@ -571,7 +673,13 @@ def host_include(manifest=None):
     if manifest is not None and not manifest.get("host_include"):
         return None
     found = os.environ.get("CRIT_HOST_INCLUDE")
-    return Path(found) if found else library().parent / "inference" / "core" / "python" / "crit_plugins" / "host"
+    if found:
+        return Path(found)
+    checkout = library().parent / "inference" / "core" / "python" / "crit_plugins" / "host"
+    if checkout.is_dir():
+        return checkout
+    from crit_plugins.host import INCLUDE   # an installed crit-core's package data
+    return Path(INCLUDE)
 
 
 def _includes(manifest):
@@ -591,11 +699,13 @@ def _core_sdk_digest(manifest):
     return h.hexdigest()
 
 
-def _build_key(folder, manifest, tuning, sweep, archs=None, swept=()):
+def _build_key(folder, manifest, tuning, sweep, archs=None, swept=(), formats=None):
     import torch
     parts = [_files_digest(folder), _core_digest(core_root(folder), folder), _generator_digest(), json.dumps(tuning, sort_keys=True), str(sweep), ",".join(sorted(swept)),
              torch.__version__,
              str(torch.version.cuda), platform.python_version(), platform.system()]
+    if formats is not None:   # only a build of some formats' key holds them: every format's is as before
+        parts.append("formats " + ",".join(formats))
     if manifest["language"] == "cuda" or _mixed(manifest):
         parts.append(",".join(archs) if archs else device_arch()[0])
     if _mixed(manifest):
@@ -742,6 +852,66 @@ def select(structure, index):
 """
 
 
+def formats_header(declared, formats=None):
+    """crit_formats.h: CRIT_FORMAT_<format> 1 for each weight format the build compiles (every one where formats is
+    None), 0 for the others, so a kernel's dispatch leaves out the calls whose files it does not compile."""
+    lines = ["// Generated by crit_kernels.build: the weight formats this build compiled (kernel.json's formats):",
+             "// do not edit.", "#pragma once"]
+    lines += [f"#define CRIT_FORMAT_{re.sub(r'[^0-9A-Za-z_]', '_', f)} {int(formats is None or f in formats)}"
+              for f in sorted(declared)]
+    return "\n".join(lines) + "\n"
+
+
+# _crit_formats.py, written into the package of a CUDA kernel that declares weight formats: ops_for(format)
+# for its Python calls, used() for crit_plugins' record.
+_FORMATS_MODULE = """\"\"\"Generated by crit_kernels.build for a kernel that declares its weight formats: do not edit. BUILT: the formats this build compiled (None: every one). ops_for(format): the ops that run a format, this
+build's, or for a format it lacks a build of every format's with the same tuning, compiled the first time one is
+asked for; used(): the formats asked for in this process (crit_plugins.kernels records an engine's, and its next start
+builds those).\"\"\"
+import threading
+
+from ._ops import ops as _own
+
+KERNEL = __KERNEL__
+ROOT = __ROOT__
+BUILT = __BUILT__
+_used = set()
+_every = []
+_lock = threading.Lock()
+
+
+def ops_for(name):
+    _used.add(name)
+    if BUILT is None or name in BUILT:
+        return _own
+    if not _every:
+        with _lock:
+            if not _every:
+                from crit_kernels.build import every_format
+                _every.append(every_format(__name__.rsplit(".", 1)[0], name))
+    return _every[0]
+
+
+def used():
+    return sorted(_used)
+"""
+
+
+def every_format(package, asked):
+    """The ops of a build of every weight format of the kernel whose loaded build `package` (a module name) lacks the
+    format `asked`: the same tuning, built (once, with its own key) and imported here. Said on stderr: the engine's
+    loads did not ask for the format before, and its next start builds it with the others."""
+    module = sys.modules[package]
+    formats = sys.modules[package + "._crit_formats"]
+    out = Path(module.__file__).resolve().parents[1]
+    tuning = json.loads((out / "tuning.json").read_text(encoding="utf-8"))
+    print(f"crit: {formats.KERNEL} was built for the weight formats its engine's loads asked for "
+          f"({', '.join(formats.BUILT) or 'none'}), not {asked}: building it with every format", file=sys.stderr,
+          flush=True)
+    every = load(formats.KERNEL, tuning=tuning, shipped=False, root=formats.ROOT, formats=EVERY_FORMAT)
+    return importlib.import_module(every.__name__ + "._ops").ops
+
+
 def _mixed(manifest):
     """A kernel of another language (Triton) that holds CUDA sources too (kernel.json "cuda")."""
     return manifest["language"] != "cuda" and bool(manifest.get("cuda"))
@@ -759,7 +929,9 @@ _CUDA_MODULE = '''"""Generated by crit_kernels.build for a kernel with CUDA sour
 library(**variant): the kernel's CUDA sources compiled as one shared library for a variant (kernel.json "cuda"
 "variant": the compile-time defines CRIT_VARIANT_<name> the package picks a call by; "device": fields filled from the
 GPU's properties), for this build's GPU, with this build's crit_tuning.h, cached in the build folder and loaded with
-ctypes (called on the caller's stream, so CUDA graphs capture its launches). select(structure, index): a sweep's
+ctypes (called on the caller's stream, so CUDA graphs capture its launches); two variants asked for at once compile
+side by side. used(): the variants this process loaded, each with its device fields (crit_plugins.kernels records an
+engine's, so its next start compiles them before a request needs them). select(structure, index): a sweep's
 configuration for every library of this build (crit_select_<S>), loaded or not yet loaded."""
 import ctypes
 import json
@@ -775,6 +947,8 @@ BUILD = Path(__file__).resolve().parent.parent
 SELECTED = {}   # structure -> configuration index (crit_kernels.build.select)
 _lock = threading.Lock()
 _loaded = {}
+_used = {}        # name -> the full variant of a loaded library
+_compiling = {}   # name -> the lock its compile holds
 
 
 def _nvcc():
@@ -808,14 +982,35 @@ def check(variant, device_too=True):
             raise ValueError(f"{CONFIG['kernel']}: variant field {k}={variant[k]} is not one of {values}")
 
 
-def compile_variant(variant, archs=None):
-    """The variant's library path, compiled now when it is not in the build folder yet."""
+def path(variant, archs=None):
+    """Where the variant's library is (compiled or not)."""
     archs = archs or CONFIG["archs"]
-    out = BUILD / "cuda" / (name(variant) + ("" if archs == CONFIG["archs"] else "-" + "-".join(archs)) +
-                            (".dll" if platform.system() == "Windows" else ".so"))
+    return BUILD / "cuda" / (name(variant) + ("" if archs == CONFIG["archs"] else "-" + "-".join(archs)) +
+                             (".dll" if platform.system() == "Windows" else ".so"))
+
+
+def compile_variant(variant, archs=None):
+    """The variant's library path, compiled now when it is not in the build folder yet. A process that asks for one
+    another process is compiling (an engine's start compiles its variants ahead, beside the engine) waits for that
+    compile and takes its library (a lock file beside it; Windows: none, the first compile to finish kept)."""
+    archs = archs or CONFIG["archs"]
+    out = path(variant, archs)
     if out.exists():
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:
+        return _compile_variant(variant, archs, out)
+    lock = os.open(str(out.with_name(out.name + ".lock")), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return out if out.exists() else _compile_variant(variant, archs, out)
+    finally:
+        os.close(lock)
+
+
+def _compile_variant(variant, archs, out):
     tmp = out.with_name(out.name + f".tmp{os.getpid()}.{threading.get_ident()}")
     gencode = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in archs]
     # -fno-gnu-unique: a process loads several variants' libraries, which hold the same inline and template symbols;
@@ -841,14 +1036,24 @@ def library(device=None, **variant):
     if found is not None:
         return found
     with _lock:
+        one = _compiling.setdefault(key, threading.Lock())
+    with one:   # this variant's compile: another variant's goes on beside it
         found = _loaded.get(key)
         if found is None:
             check(full)
             found = ctypes.CDLL(str(compile_variant(full)))
-            for structure, index in SELECTED.items():
-                _apply(found, structure, index)
-            _loaded[key] = found
+            with _lock:
+                for structure, index in SELECTED.items():
+                    _apply(found, structure, index)
+                _loaded[key] = found
+                _used[key] = {k: int(v) for k, v in full.items()}
     return found
+
+
+def used():
+    """The variants this process loaded, each with its device fields."""
+    with _lock:
+        return [dict(variant) for variant in _used.values()]
 
 
 def _apply(lib, structure, index):
@@ -915,33 +1120,61 @@ def _cuda_variants(out, package, manifest, variants, archs):
             module.check(variant, device_too=False)
             module.compile_variant(dict(variant), archs=list(archs))
         return
-    fields = module.device_fields()
+    fields = None
+    wanted = []
     for variant in variants or []:
-        full = dict(variant, **fields)
-        module.check(full)
-        module.compile_variant(full)
+        if not set(module.CONFIG["device"]) <= set(variant):   # the device's fields, read here
+            fields = module.device_fields() if fields is None else fields
+            variant = dict(variant, **fields)
+        module.check(variant)
+        wanted.append(dict(variant))
+    _side_by_side([lambda variant=variant: module.compile_variant(variant) for variant in wanted])
 
 
-def build(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root=None, verbose=False, archs=None,
-          variants=None, shipped=True):
-    """Compile (CUDA) or stage (Triton) kernel_id and return (package folder, package name, build key) without
-    importing it. tuning: a tuning dict for this kernel (None: its default tuning); knobs: {structure: {knob: value}},
-    a single configuration per structure, which replaces the tuning; configs: {structure: [knob dicts]}, several
-    configurations a structure holds at once (the sweep's builds: the defaults are index 0, the given ones follow in
-    order, select() picks one at run time), which replaces the tuning; sweep: define
-    CRIT_SWEEP_BUILD; archs: compile for these architectures (nvcc names: 80, 86, 89, 90a, 100a, 120a) instead of the
-    current device's, to check that the kernel builds for every one it claims (such a build is not for loading; a
-    mixed kernel compiles its kernel.json "cuda" "check" variants); variants: a mixed kernel's CUDA variants to compile
-    now rather than on first use (a sweep's builds, before it holds the GPU); shipped: with tuning (or none), the table
-    the kernel carries for this GPU's compute capability fills the shapes the tuning lacks (crit_kernels.shipped; False:
-    the tuning as given, or the default knobs: an untuned build)."""
-    folder, manifest = find(kernel_id, root)
-    if manifest["language"] != "cuda":   # every launched Triton kernel says which arguments follow the request
-        from .specialization import problems
-        unsaid = problems(folder / "torch-ext" / manifest["package"])
-        if unsaid:
-            raise ValueError(f"{kernel_id}: " + "; ".join(unsaid) + " (crit_kernels.specialization: an argument that "
-                             "follows the request and stays specialized compiles a kernel on a request)")
+def _side_by_side(calls):
+    """Run the compiles `calls` at once: the first on this process's own slot, every other on a slot of make's
+    jobserver where MAKEFLAGS names one (crit_plugins.kernels.prebuild's), else up to a core each."""
+    if len(calls) <= 1:
+        for call in calls:
+            call()
+        return
+    import concurrent.futures
+    shared = re.search(r"--jobserver-auth=fifo:(\S+)", os.environ.get("MAKEFLAGS", ""))
+    width = len(calls) if shared else min(len(calls), os.cpu_count() or 1)
+
+    def run(index, call):
+        if index == 0 or not shared:
+            return call()
+        with _jobserver_slot(shared[1]):
+            return call()
+    with concurrent.futures.ThreadPoolExecutor(width) as pool:
+        for future in [pool.submit(run, i, call) for i, call in enumerate(calls)]:
+            future.result()
+
+
+@contextlib.contextmanager
+def _jobserver_slot(fifo):
+    """One slot of make's jobserver at `fifo`, held for the block (nothing held where the FIFO cannot be opened)."""
+    try:
+        fd = os.open(fifo, os.O_RDWR)
+    except OSError:
+        yield
+        return
+    try:
+        token = os.read(fd, 1)   # waits for a free slot
+        try:
+            yield
+        finally:
+            os.write(fd, token)
+    finally:
+        os.close(fd)
+
+
+def _resolved(kernel_id, folder, manifest, tuning, knobs, configs, sweep, root, archs, shipped, model=None,
+              matrices=None, formats=None):
+    """build()'s tuning as it builds it, the structures swept, the build key, the package's folder and name, and the
+    weight formats it compiles (built_formats; None, every one's, where that build is made and theirs is not: an
+    engine's first start, which recorded the formats, made it)."""
     if knobs is not None:
         tuning = {"schema": TUNING_SCHEMA, "kernel": kernel_id,
                   "structures": {sid: {"configs": [dict(defaults(manifest, sid), **(knobs.get(sid) or {}))],
@@ -966,21 +1199,160 @@ def build(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root
             warn_foreign_tuning(kernel_id, foreign, kept=True)
         if shipped and not archs:   # the shapes the tuning lacks from the table swept on this capability, if any
             from . import shipped as shipped_tables
-            tuning = shipped_tables.apply(kernel_id, manifest, tuning, root)[0]
+            tuning = shipped_tables.apply(kernel_id, manifest, tuning, root, model=model, matrices=matrices)[0]
         else:
             tuning = check_tuning(manifest, tuning) if tuning else default_tuning(manifest)
     swept = sorted(configs) if (sweep and configs) else sorted(knobs) if (sweep and knobs) else []
-    key = _build_key(folder, manifest, tuning, sweep, archs, swept)
+    formats = built_formats(manifest, formats, sweep, archs)
+    key = _build_key(folder, manifest, tuning, sweep, archs, swept, formats)
+    if formats is not None and not _seeded(cache_root() / f"{kernel_id}-{key}"):
+        every = _build_key(folder, manifest, tuning, sweep, archs, swept)
+        if _seeded(cache_root() / f"{kernel_id}-{every}"):   # built already, it runs these too
+            key, formats = every, None
     out = cache_root() / f"{kernel_id}-{key}"
     package = f"{manifest['package']}_{key}"
+    return tuning, swept, key, out, package, formats
+
+
+def _seeded(out):
+    """Whether the build `out` is made: made here, or copied now from a carried build of its name (CARRIED_VARIABLE),
+    without its compiled bytecode, locks and partial files."""
+    if (out / "complete").exists():
+        return True
+    for root in os.environ.get(CARRIED_VARIABLE, "").split(os.pathsep):
+        carried = Path(root) / out.name if root else None
+        if carried is None or not (carried / "complete").is_file():
+            continue
+        stage = out.with_name(out.name + f".tmp{os.getpid()}.{threading.get_ident()}")
+        shutil.rmtree(stage, ignore_errors=True)
+        try:
+            shutil.copytree(carried, stage, ignore=shutil.ignore_patterns("__pycache__", "*.lock", "*.tmp*"))
+            stage.rename(out)
+            with _lock:
+                _copied.add(out.name)
+        except OSError:   # another process copied it meanwhile, or the copy failed: it is compiled as before
+            shutil.rmtree(stage, ignore_errors=True)
+        return (out / "complete").exists()
+    return False
+
+
+_given = {}      # build folder name -> folder: the builds build() gave this process (given())
+_copied = set()  # the names of the builds this process copied from carried ones (_seeded)
+
+
+def copied():
+    """The names of the builds this process copied from carried ones instead of compiling them."""
+    with _lock:
+        return set(_copied)
+
+
+def given():
+    """The builds build() gave this process (made, found or copied from a carried one), each its folder: the ones an
+    engine loaded, which its package carries (crit_plugins.kernels.carry_compiled)."""
+    with _lock:
+        return list(_given.values())
+
+
+def weight(kernel_id, root=None):
+    """How long a kernel's build compiles, roughly, to start the longest builds first (crit_plugins.kernels.prebuild):
+    (its CUDA files, their bytes). A file is one compile, the build's files compile side by side, and a kernel of many
+    files is one whose template copies were split across them (mma-rows: 13 files, 3.5 minutes of compiling a first
+    build). A Triton kernel's build compiles nothing (0, 0)."""
+    folder, manifest = find(kernel_id, root)
+    sources = [folder / s for s in manifest.get("sources", []) if s.endswith(".cu")]
+    return len(sources), sum(s.stat().st_size for s in sources if s.is_file())
+
+
+def built(kernel_id, *, tuning=None, shipped=True, root=None, model=None, matrices=None, variants=None, formats=None):
+    """Whether build(kernel_id, tuning=, shipped=, model=, matrices=, variants=, formats=) would find its package built
+    (and the targets its aliases forward to, and the CUDA variants given with their device fields): load() then only
+    imports it."""
+    folder, manifest = find(kernel_id, root)
+    tuning, swept, _, out, package, _ = _resolved(kernel_id, folder, manifest, tuning, None, None, False, root, None,
+                                                  shipped, model, matrices, formats)
+    if not _seeded(out):
+        return False
+    if variants and _mixed(manifest):
+        module = _cuda_module(out, package)
+        if not all(module.path(variant).exists() for variant in variants):
+            return False
+    if cross_aliases(manifest):
+        for spec in _alias_specs(manifest, tuning, False, swept, root).values():
+            args = alias_build_args(spec, root)
+            if not built(spec["kernel"], tuning=args.get("tuning"), shipped=args.get("shipped", True), root=root):
+                return False
+    return True
+
+
+def build(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root=None, verbose=False, archs=None,
+          variants=None, shipped=True, model=None, matrices=None, formats=None):
+    """Compile (CUDA) or stage (Triton) kernel_id and return (package folder, package name, build key) without
+    importing it. tuning: a tuning dict for this kernel (None: its default tuning); knobs: {structure: {knob: value}},
+    a single configuration per structure, which replaces the tuning; configs: {structure: [knob dicts]}, several
+    configurations a structure holds at once (the sweep's builds: the defaults are index 0, the given ones follow in
+    order, select() picks one at run time), which replaces the tuning; sweep: define
+    CRIT_SWEEP_BUILD; archs: compile for these architectures (nvcc names: 80, 86, 89, 90a, 100a, 120a) instead of the
+    current device's, to check that the kernel builds for every one it claims (such a build is not for loading; a
+    mixed kernel compiles its kernel.json "cuda" "check" variants); variants: a mixed kernel's CUDA variants to compile
+    now rather than on first use, side by side (a sweep's builds, before it holds the GPU; an engine's start, the
+    variants its last load used: crit_plugins.kernels.prebuild), with the device's fields or read from the device
+    here; shipped: with tuning (or none), the table
+    the kernel carries for this GPU's compute capability fills the shapes the tuning lacks (crit_kernels.shipped; False:
+    the tuning as given, or the default knobs: an untuned build); model and matrices: a checkpoint folder and a file of
+    the matrices an engine of it loaded, whose shapes pick the shipped table's entries (crit_kernels.shipped.apply:
+    the configurations that engine runs, not every one swept); formats: the weight formats to compile of a kernel with
+    declared formats (built_formats: None, the engine's in CRIT_KERNEL_FORMATS; EVERY_FORMAT)."""
+    folder, manifest = find(kernel_id, root)
+    if manifest["language"] != "cuda":   # every launched Triton kernel says which arguments follow the request
+        from .specialization import problems
+        unsaid = problems(folder / "torch-ext" / manifest["package"])
+        if unsaid:
+            raise ValueError(f"{kernel_id}: " + "; ".join(unsaid) + " (crit_kernels.specialization: an argument that "
+                             "follows the request and stays specialized compiles a kernel on a request)")
+    tuning, swept, key, out, package, formats = _resolved(kernel_id, folder, manifest, tuning, knobs, configs, sweep,
+                                                          root, archs, shipped, model, matrices, formats)
     done = out / "complete"
-    if cross_aliases(manifest) and not archs:   # the targets the package forwards to, built with it (before a sweep
-        for spec in _alias_specs(manifest, tuning, sweep, swept, root).values():   # holds the GPU)
+    if not done.exists():
+        with _build_lock(out):   # one compile a build, however many processes ask for it at once
+            if not _seeded(out):
+                _build_package(kernel_id, folder, manifest, tuning, sweep, swept, archs, root, verbose, out, package,
+                               formats)
+    # The targets the package forwards to, built with it (before a sweep holds the GPU), after it: a first start builds
+    # the target in a process of its own, and this one waits for it (_build_lock) with its own files compiled.
+    if cross_aliases(manifest) and not archs:
+        for spec in _alias_specs(manifest, tuning, sweep, swept, root).values():
             build(spec["kernel"], verbose=verbose, **alias_build_args(spec, root))
-    if done.exists():
-        if _mixed(manifest) and (variants or archs):
-            _cuda_variants(out, package, manifest, variants, archs)
-        return out, package, key
+    if _mixed(manifest) and (variants or archs):
+        _cuda_variants(out, package, manifest, variants, archs)
+    if not archs:
+        with _lock:
+            _given[out.name] = out
+    return out, package, key
+
+
+@contextlib.contextmanager
+def _build_lock(out):
+    """Held while the build `out` is made (a lock file in the kernel cache's .locks): a process that asks for the same
+    build waits for it and then finds it made, instead of compiling it beside it. A first start builds an engine's
+    kernels at once, and decode-gemv three times over (fp8-block-rows and int-block-experts build it, the target of
+    their aliases, besides its own build). Windows: no lock, the first build to finish kept."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    folder = out.parent / ".locks"
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = os.open(str(folder / f"{out.name}.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
+def _build_package(kernel_id, folder, manifest, tuning, sweep, swept, archs, root, verbose, out, package, formats=None):
+    """Compile (CUDA) or stage (Triton) the package into a scratch folder and rename it to `out` (build())."""
     stage = out.with_name(out.name + f".tmp{os.getpid()}")
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True)
@@ -989,7 +1361,7 @@ def build(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "_ops.py"))
     (stage / "tuning.json").write_text(json.dumps(tuning, indent=1, sort_keys=True))
     if manifest["language"] == "cuda":
-        _compile(folder, manifest, tuning, sweep, stage, package, verbose, archs, swept)
+        _compile(folder, manifest, tuning, sweep, stage, package, verbose, archs, swept, formats)
         (pkg / "_ops.py").write_text(
             "import torch\n\n"
             f"ops = getattr(torch.ops, {package!r})\n\n\n"
@@ -1001,6 +1373,10 @@ def build(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root
         if _mixed(manifest):
             _stage_cuda(folder, manifest, tuning, sweep, swept, stage, package, archs)
     (pkg / "_crit_tuning.py").write_text(tuning_module(manifest, tuning))
+    if weight_formats(manifest):
+        (pkg / "_crit_formats.py").write_text(
+            _FORMATS_MODULE.replace("__KERNEL__", repr(kernel_id)).replace("__ROOT__", repr(str(root)) if root else "None")
+            .replace("__BUILT__", "None" if formats is None else repr(tuple(formats))))
     if cross_aliases(manifest):
         specs = _alias_specs(manifest, tuning, sweep, swept, root)
         (pkg / "_crit_aliases.py").write_text(
@@ -1014,12 +1390,142 @@ def build(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root
             stage.rename(out)
         except OSError:
             shutil.rmtree(stage, ignore_errors=True)
-    if _mixed(manifest) and (variants or archs):
-        _cuda_variants(out, package, manifest, variants, archs)
-    return out, package, key
 
 
-def _compile(folder, manifest, tuning, sweep, stage, package, verbose, archs=None, swept=()):
+def _split_compile():
+    """nvcc's --split-compile: a source's device code optimized on several threads (a kernel file that instantiates
+    every configuration of a tuning table is minutes on one). CRIT_KERNEL_SPLIT threads (default 4; 1: off)."""
+    threads = int(os.environ.get("CRIT_KERNEL_SPLIT", "4") or 1)
+    return [f"--split-compile={threads}"] if threads > 1 else []
+
+
+# The torch and Python headers kernels' bindings include (crit_kcore/torch.cuh's, the torch-ext registration's and the
+# CUDA context and guard), precompiled once for a compiler, torch and set of host flags: the same on every GPU, and
+# most of a binding file's compile (4-6 s each, about 20 files in an engine's kernels).
+_BINDING_HEADERS = ("Python.h", "torch/library.h", "ATen/core/Tensor.h", "ATen/ops/empty.h", "ATen/ops/from_blob.h",
+                    "ATen/ops/zeros.h", "ATen/cuda/CUDAContext.h", "c10/cuda/CUDAGuard.h", "optional", "vector")
+
+
+def _host_flags(cxx):
+    """The flags torch's extension builder gives a kernel's host (.cpp) files with extra_cflags `cxx`, but the
+    extension's name and its -I folders (a precompiled header does not depend on them); None where its builder cannot
+    say."""
+    import inspect
+    import tempfile
+    from torch.utils import cpp_extension
+    write = getattr(cpp_extension, "_write_ninja_file_to_build_library", None)
+    if write is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            ninja = Path(scratch) / "build.ninja"
+            given = {"path": str(ninja), "name": "crit_binding", "sources": [str(Path(scratch) / "a.cpp")],
+                     # an arch of nvcc's own, or the builder asks the device for one (the host flags do not change)
+                     "extra_cflags": list(cxx), "extra_cuda_cflags": ["-gencode=arch=compute_80,code=sm_80"],
+                     "extra_sycl_cflags": [], "extra_ldflags": [],
+                     "extra_include_paths": [], "with_cuda": True, "with_sycl": False, "is_standalone": False}
+            takes = inspect.signature(write).parameters
+            write(**{k: v for k, v in given.items() if k in takes})
+            line = next(line for line in ninja.read_text().splitlines() if line.startswith("cflags = "))
+    except Exception:  # noqa: BLE001 - no precompiled header: the bindings parse their headers as they did
+        return None
+    import shlex
+    flags = shlex.split(line[len("cflags = "):])
+    return [f for f in flags if not f.startswith(("-DTORCH_EXTENSION_NAME=", "-I"))]
+
+
+_binding_headers = {}
+
+
+def binding_header(cxx, wait=False):
+    """["-include", header] for a kernel's host files where the host compiler is GCC: the header includes
+    _BINDING_HEADERS, and GCC reads its precompiled form (header.gch beside it, .binding-pch in the kernel cache) where it
+    is there and was made by this compiler with these flags (GCC checks; it parses the header where not, the same
+    declarations either way). The first build to ask starts the precompile in the background, and files compiled once
+    it is done use it; wait: precompile it now, or wait for the precompile another process runs
+    (precompile_bindings). [] on Windows and other compilers. CRIT_KERNEL_PCH=0: never."""
+    if platform.system() == "Windows" or os.environ.get("CRIT_KERNEL_PCH", "1") == "0":
+        return []
+    key = tuple(cxx)
+    if key in _binding_headers and not wait:
+        return _binding_headers[key]
+    _binding_headers[key] = found = []
+    try:
+        import subprocess
+        import torch
+        from torch.utils import cpp_extension
+        compiler = shutil.which(cpp_extension.get_cxx_compiler()) or ""
+        version = subprocess.run([compiler, "--version"], capture_output=True, text=True, timeout=30).stdout
+        if not compiler or "Free Software Foundation" not in version:
+            return found
+        flags = _host_flags(cxx)
+        if flags is None:
+            return found
+        text = "// Generated by crit_kernels.build (binding_header): do not edit.\n" + "".join(
+            f"#include <{h}>\n" for h in _BINDING_HEADERS)
+        digest = hashlib.sha256(json.dumps([os.path.realpath(compiler), version, torch.__version__,
+                                            getattr(torch.version, "git_version", ""),
+                                            str(Path(torch.__file__).resolve().parent), flags, text]).encode())
+        folder = cache_root() / ".binding-pch" / digest.hexdigest()[:24]
+        header = folder / "crit_binding.h"
+        if not header.is_file():
+            folder.mkdir(parents=True, exist_ok=True)
+            partial = folder / f"crit_binding.h.tmp{os.getpid()}"
+            partial.write_text(text, encoding="utf-8")
+            os.replace(partial, header)
+        if not (folder / "crit_binding.h.gch").is_file():
+            _precompile(compiler, flags, header, wait)
+        found += ["-include", str(header)]
+    except Exception:  # noqa: BLE001 - the bindings parse their headers as they did
+        del found[:]
+    return found
+
+
+def _precompile(compiler, flags, header, wait=False):
+    """Start GCC precompiling `header` into header.gch in the background, unless another process is (a lock file
+    held while it runs); it writes a scratch file and renames it, so a compile never reads half of one. wait: run it
+    here, after waiting for the lock where another process holds it (and precompile only if it left no header.gch)."""
+    import subprocess
+    try:
+        import fcntl
+    except ImportError:
+        return
+    lock = os.open(str(header) + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+    gch = str(header) + ".gch"
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except OSError:
+        os.close(lock)
+        return
+    if wait and os.path.isfile(gch):
+        os.close(lock)
+        return
+    scratch = f"{gch}.tmp{os.getpid()}"
+    command = " ".join(__import__("shlex").quote(a) for a in [compiler, *flags, "-x", "c++-header", str(header),
+                                                                 "-o", scratch])
+    # The lock is the child's too (pass_fds): it is held until the precompile ends, wherever this process is by then.
+    child = subprocess.Popen(["sh", "-c", f'{command} >/dev/null 2>&1 && mv -f "$1" "$2"; rm -f "$1"', "sh", scratch,
+                              gch], pass_fds=(lock,), stdin=subprocess.DEVNULL, start_new_session=True)
+    os.close(lock)
+    if wait:
+        child.wait()
+
+
+HOST_FLAGS = ["-O3", "-DCUDA_KERNEL"]   # every kernel's host flags, before its kernel.json's cxx_flags (_compile)
+
+
+def precompile_bindings():
+    """Precompile the torch headers kernels' bindings include (binding_header) for the host flags of a kernel that
+    adds none, and wait for it: they are the same on any GPU, so `crit core build` makes them once and a first start's
+    bindings read them instead of each parsing torch's headers (3-4 s a file instead of 10-14). The header's path, or
+    None where there is nothing to precompile (Windows, another compiler, CRIT_KERNEL_PCH=0) or it failed."""
+    given = binding_header(HOST_FLAGS, wait=True)
+    if not given or not Path(given[1] + ".gch").is_file():
+        return None
+    return Path(given[1])
+
+
+def _compile(folder, manifest, tuning, sweep, stage, package, verbose, archs=None, swept=(), formats=None):
     from torch.utils import cpp_extension
     arch, capability = device_arch() if not archs else (None, None)
     allowed = [c.rstrip("a") for c in manifest.get("capabilities", [])]
@@ -1030,12 +1536,20 @@ def _compile(folder, manifest, tuning, sweep, stage, package, verbose, archs=Non
     include.mkdir()
     (include / "crit_tuning.h").write_text(tuning_header(manifest, tuning, sweep, swept))
     shutil.copy(_templates() / "registration.h", include / "registration.h")
-    sources = [str(folder / s) for s in manifest["sources"]]
+    declared = weight_formats(manifest)
+    if declared:
+        (include / "crit_formats.h").write_text(formats_header(declared, formats))
+    left_out = {s for f, files in declared.items() if formats is not None and f not in formats for s in files}
+    # Device files first, in kernel.json's order (the longest to compile first): torch's builder starts them in this
+    # order, and the host files after them find binding_header's precompiled torch headers ready on a first build.
+    sources = [str(folder / s) for s in sorted(manifest["sources"], key=lambda s: not s.endswith(".cu"))
+               if s not in left_out]
     gencode = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in (archs or [arch])]
-    flags = ["-O3", *gencode, "-DCUDA_KERNEL"] + manifest.get("cuda_flags", [])
-    cxx = ["-O3", "-DCUDA_KERNEL"] + manifest.get("cxx_flags", [])
+    flags = ["-O3", *gencode, "-DCUDA_KERNEL", *_split_compile()] + manifest.get("cuda_flags", [])
+    cxx = HOST_FLAGS + manifest.get("cxx_flags", [])
     if platform.system() == "Windows":
         cxx = ["/O2", "/DCUDA_KERNEL"] + manifest.get("cxx_flags", [])
+    cxx = cxx + binding_header(cxx)
     ldflags = [f"-l{lib}" for lib in manifest.get("libraries", [])]
     build_dir = stage / "build"
     build_dir.mkdir()
@@ -1078,10 +1592,11 @@ def import_build(out, package):
         return module
 
 
-def load(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root=None, verbose=False, shipped=True):
+def load(kernel_id, *, tuning=None, knobs=None, configs=None, sweep=False, root=None, verbose=False, shipped=True,
+         model=None, matrices=None, formats=None):
     """The kernel's Python package, built for this machine (build()) and imported."""
     out, package, _ = build(kernel_id, tuning=tuning, knobs=knobs, configs=configs, sweep=sweep, root=root,
-                            verbose=verbose, shipped=shipped)
+                            verbose=verbose, shipped=shipped, model=model, matrices=matrices, formats=formats)
     return import_build(out, package)
 
 

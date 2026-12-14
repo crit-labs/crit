@@ -414,6 +414,11 @@ Record the cost with `crit run ... cost --transcript <your session transcript> -
 with `--idle FROM..UNTIL` each stretch your session was offline with nothing running (a restart, a lost
 connection), so the record gives the active hours beside the wall hours.
 
+Compile the selected candidate's kernels for the GPU it serves: `crit plugins compile PACKAGE --model MODEL --out
+RUN_ROOT/compiled` loads it once and writes the kernel builds and Triton compiles its load used, which the package
+published from it carries as `compiled/`, so its first start on a machine like this one compiles nothing
+([the start](docs/SERVING.md#the-start)); say where they are in `summary.md`.
+
 Always give the actual candidate and its serve command, and run it once with `--write-launchers` (it writes
 `serve.cmd` and `serve.sh` into the run folder):
 

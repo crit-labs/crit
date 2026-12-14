@@ -2,7 +2,7 @@
 
 #include <optional>
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // x [T, channels], weight [channels, width], bias [channels] or none; state [channels, width - 1] in/out (the window
 // before row 0 in, the window after the last row out); out [T, channels].

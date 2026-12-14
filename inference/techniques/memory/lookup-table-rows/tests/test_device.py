@@ -63,6 +63,39 @@ class HostRowsTests(PluginTestCase):
                     native = place == "files" and "native_unavailable" not in facts
                     self.assertEqual(facts["reader"], "native" if native else "python")
 
+    def test_a_resident_table_over_many_files_is_served_from_one_joined_file_of_the_cache(self):
+        # Rows stored in pieces (three files here) are read into memory of their own at the first open and joined
+        # into one file of the host's cache once the load is over; a later open's table is that file's own pages,
+        # registered read-only: no copy of them beside the page cache.
+        import glob
+        torch, device = self.torch, self.device()
+        if os.name == "nt" or torch.device(device).type != "cuda":
+            self.skipTest("a joined table is registered host memory of a CUDA device")
+        want = [5, 299, 300, 301, 999, 0, 640]
+        from unittest import mock
+        from crit_plugins.memory import of
+        with tempfile.TemporaryDirectory() as cache, \
+                mock.patch.dict(os.environ, {"CRIT_PLUGIN_CACHE_LEDGER": os.path.join(cache, "ledger.json"),
+                                             "CRIT_DISK_FLOOR_GIB": "0"}):
+            of(device).served.clear()   # a load
+            rows = self.plugin(directory=cache)
+            table = rows.open(self.paths, 90, torch.uint8, device, resident=True)
+            self.assertTrue(torch.equal(rows.lookup(self.ids(want)).cpu(), self.table[want]))
+            self.assertEqual(glob.glob(os.path.join(cache, "encoded-tables", "rows-*")), [], "not during the load")
+            of(device).served.set()   # its end
+            table.parts[0]._joining[0].join(30)
+            joined = glob.glob(os.path.join(cache, "encoded-tables", "rows-*.bin"))
+            self.assertEqual(len(joined), 1)
+            self.assertEqual(os.path.getsize(joined[0]), 1000 * 90)
+            rows.close()
+            written = os.stat(joined[0]).st_mtime_ns
+            again = self.plugin(directory=cache)
+            table = again.open(self.paths, 90, torch.uint8, device, resident=True)
+            self.assertTrue(torch.equal(again.lookup(self.ids(want)).cpu(), self.table[want]))
+            self.assertEqual(table.parts[0]._mapping.path, joined[0], "the table is the joined file's pages")
+            self.assertEqual(os.stat(joined[0]).st_mtime_ns, written, "reopened, not written again")
+            again.close()
+
     def test_prefetched_rows_come_from_the_cache_and_the_rest_are_read(self):
         torch, device = self.torch, self.device()
         for native in (True, False):
@@ -253,3 +286,115 @@ class HostRowsTests(PluginTestCase):
             with self.assertRaises(RuntimeError):
                 rows.lookup(self.ids([5, 900]))
         self.assertEqual(rows.round_problems(), [])
+
+
+@unittest.skipIf(os.name == "nt", "a joined file serves a CUDA device's table from registered pages: not on Windows")
+class JoinedFileTests(PluginTestCase):
+    """A resident table over several files that the host's cache holds no joined file of yet: its rows are read into
+    memory of their own on a thread beside the load (their first use waits for it, and fails where the read failed),
+    and the file is written from them once the load is over (the device serves), not during it; the next load maps
+    the file. A table closed first leaves no file; a table closed while its rows are read waits for the read."""
+
+    def setUp(self):
+        import sys
+        import threading
+        import types
+        import torch
+        self.torch = torch
+        self.module = sys.modules[type(self.assemble()["embeddings"].device_rows).__module__]
+        self.table = torch.randint(0, 256, (1000, 90), dtype=torch.uint8, generator=torch.Generator().manual_seed(3))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.files = []
+        for i, (first, last) in enumerate(((0, 300), (300, 301), (301, 1000))):
+            path = os.path.join(folder.name, f"rows-{i}.bin")
+            with open(path, "wb") as f:
+                f.write(b"h" * 8 + self.table[first:last].numpy().tobytes())
+            self.files.append((path, 8, last - first))
+        self.regions = {}
+
+        def map_anonymous(nbytes):
+            address = len(self.regions) + 1
+            self.regions[address] = torch.zeros(nbytes, dtype=torch.uint8)
+            return types.SimpleNamespace(address=address, close=lambda: None)
+        memory = types.SimpleNamespace(map_anonymous=map_anonymous,
+                                       host_tensor=lambda address, nbytes: self.regions[address][:nbytes])
+        self.cache = os.path.join(folder.name, "cache")
+        self.owner = types.SimpleNamespace(cache=self.cache, memory=memory, _need_memory=lambda: memory)
+        self.served, self.mapped = threading.Event(), []
+        from unittest import mock
+        for patch in (mock.patch("crit_plugins.memory.of", lambda device: types.SimpleNamespace(served=self.served)),
+                      mock.patch.object(self.module._Part, "_view", lambda part, nbytes, read_only: None),
+                      mock.patch.object(self.module._Part, "_file_resident",
+                                        lambda part, path, offset, rows: self.mapped.append(path) or True),
+                      mock.patch.dict(os.environ, {"CRIT_PLUGIN_CACHE_LEDGER": os.path.join(folder.name, "ledger"),
+                                                   "CRIT_DISK_FLOOR_GIB": "0"})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def part(self):
+        part = self.module._Part(self.owner, 90, self.torch.device("cuda"))
+        part.from_resident(self.files)
+        return part
+
+    def written(self):
+        return sorted(os.listdir(self.cache)) if os.path.isdir(self.cache) else []
+
+    def test_the_rows_are_read_now_and_the_joined_file_written_once_the_load_is_over(self):
+        part = self.part()
+        self.assertEqual((part.mode, part.rows_count), ("mapped", 1000))
+        self.assertIsNone(part.rows_u8)   # their first use: the read, on a thread beside the load, done (no view here)
+        self.assertTrue(self.torch.equal(self.regions[1], self.table.view(-1)), "read into memory of its own")
+        self.assertEqual(self.written(), [], "nothing written during the load")
+        from unittest import mock
+        with mock.patch.object(self.module, "uncache") as dropped:
+            self.served.set()
+            part._joining[0].join(10)
+        if hasattr(os, "posix_fadvise"):
+            self.assertTrue(dropped.called, "written past the page cache: the part holds its own copy")
+        [name] = self.written()
+        with open(os.path.join(self.cache, name), "rb") as f:
+            self.assertEqual(f.read(), self.table.numpy().tobytes())
+        part.close()
+        self.part().close()   # the next load
+        self.assertEqual(self.mapped, [os.path.join(self.cache, name)], "maps the joined file")
+        self.assertEqual(len(self.regions), 1, "and reads nothing into memory")
+
+    def test_a_read_that_fails_fails_the_rows_first_use_and_writes_no_file(self):
+        from unittest import mock
+        with mock.patch.object(self.module, "read_into", side_effect=OSError("the drive is gone")):
+            part = self.part()
+            with self.assertRaisesRegex(RuntimeError, "not read: the drive is gone"):
+                part.rows_u8
+            with self.assertRaisesRegex(RuntimeError, "not read"):   # every use after
+                part.rows_u8
+        self.served.set()
+        part._joining[0].join(10)
+        self.assertEqual(self.written(), [])
+        part.close()
+
+    def test_a_table_closed_while_its_rows_are_read_waits_for_the_read(self):
+        from unittest import mock
+        import threading
+        go = threading.Event()
+
+        def slow(spans, out, **_):
+            go.wait(10)
+        with mock.patch.object(self.module, "read_into", side_effect=slow):
+            part = self.part()
+            reading = part._reading.thread
+            closing = threading.Thread(target=part.close)
+            closing.start()
+            closing.join(0.2)
+            self.assertTrue(closing.is_alive(), "close waits for the read")
+            go.set()
+            closing.join(10)
+            self.assertFalse(reading.is_alive() or closing.is_alive())
+
+    def test_a_table_closed_before_the_load_is_over_leaves_no_file(self):
+        part = self.part()
+        thread = part._joining[0]
+        part.close()
+        self.assertFalse(thread.is_alive())
+        self.served.set()
+        self.assertEqual(self.written(), [])

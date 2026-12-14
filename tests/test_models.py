@@ -180,6 +180,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((small["num_hidden_layers"], small["loop_layer_index_start"]), (4, 2))
         self.assertEqual(small["text_config"]["hidden_size"], 64)
         self.assertIs(small["tie_word_embeddings"], False)
+        # a hashed n-gram table's size keys shrink too: its table would hold gigabytes of random rows
+        ngram = models.tiny_config({"model_type": "x", "ngram_vocab_size_base": 1 << 22, "ple_embed_dim": 4096,
+                                    "ngram_size": 3})
+        self.assertEqual((ngram["ngram_vocab_size_base"], ngram["ple_embed_dim"], ngram["ngram_size"]), (48, 64, 3))
         # a multimodal release's text config under llm_config, its layers counted by their kinds' list alone
         nested = models.tiny_config({"model_type": "x", "llm_config": {
             "hidden_size": 4096, "layers_block_type": ["mamba", "moe", "attention"] * 4}})

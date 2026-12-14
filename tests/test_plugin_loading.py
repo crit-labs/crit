@@ -254,6 +254,8 @@ class UnobserveTests(unittest.TestCase):
         self.assertIsInstance(a.kv, Observed)
         self.assertIsInstance(a.pool, Observed, "a pool the kv plugin made is behind its slot's proxy")
         self.assertIsInstance(a.make, Counted)
+        import inspect   # a counted method has the method's signature (a caller asks which arguments it takes)
+        self.assertEqual(inspect.signature(a.make), inspect.signature(a.make.method))
         self.calls.reset()
         a.run(1)
         self.assertEqual(self.calls["kv_cache"], 2)
@@ -288,6 +290,20 @@ class UnobserveTests(unittest.TestCase):
         self.assertEqual(sum(self.calls.values()), 0)
         self.assertEqual(self.assembly.unobserve(), 0, "once is enough")
 
+    def test_a_containers_scalars_are_no_entries_and_its_proxies_still_go(self):
+        from crit_plugins.observe import _entries, unobserve
+        proxy, kv = self.attention.kv, self.assembly["kv_cache"]
+        self.assertIsInstance(proxy, Observed)
+        plan = {f"layer.{i}": "device" for i in range(1000)}
+        self.assertEqual(_entries(plan), [], "a plan of names holds nothing to walk")
+        self.assertEqual(_entries([0, 511, 2.0, None, "x"]), [])
+        mixed = {"a": "device", "kv": proxy, "n": 3}
+        listed = [1, proxy, "x"]
+        self.assertEqual(unobserve([mixed, listed]), 2)
+        self.assertIs(mixed["kv"], kv)
+        self.assertIs(listed[1], kv)
+        self.assertEqual((mixed["a"], mixed["n"], listed[0], listed[2]), ("device", 3, 1, "x"))
+
     def test_a_proxy_left_where_core_cannot_reach_passes_calls_through(self):
         kept = self.attention.kv   # a reference held outside every plugin object
         self.assembly.unobserve()
@@ -310,6 +326,17 @@ class UnobserveTests(unittest.TestCase):
         holder.weights = torch.zeros(3)
         self.assertGreaterEqual(unobserve([holder]), 1)
         self.assertIs(holder["layers"][0].kv, kv)
+
+    def test_unobserve_never_looks_into_an_object_that_holds_nothing(self):
+        # A class that says it holds no plugin object (HOLDS_NOTHING: a checkpoint's index) is not walked: a proxy
+        # left in it stays, and its entries are none.
+        from crit_plugins.observe import HOLDS_NOTHING, _entries, unobserve
+        proxy = self.attention.kv
+        Index = type("Index", (), {HOLDS_NOTHING: True})
+        index = Index()
+        index.headers = {f"t{i}": (i, proxy) for i in range(3)}
+        self.assertEqual((_entries(index), unobserve([index])), ([], 0))
+        self.assertIs(index.headers["t0"][1], proxy)
 
     def test_the_parts_name_each_slots_plugin_and_its_facts(self):
         parts = self.assembly.parts

@@ -74,7 +74,7 @@ ModelInfo declaration(bool options=true) {
 ModelInfo full_declaration() {
     auto info=declaration();
     info.vocabulary=2048; info.valid_vocabulary=2040;
-    info.sampling={true,true,true,true,true,true,true,true};
+    info.sampling={true,true,true,true,true,true,true,true,true};
     info.token_logprobs=true; info.max_top_logprobs=4;
     return info;
 }
@@ -192,6 +192,11 @@ std::vector<std::pair<const char*,Edit>> further_edits() {
             {"presence_penalty",[](RequestOptions& o){o.sampling.presence_penalty=-0.5;}},
             {"logit_bias",[](RequestOptions& o){o.sampling.logit_bias={{7,-infinity}};}},
             {"min_tokens",[](RequestOptions& o){o.sampling.min_tokens=1;}},
+            {"dry_multiplier",[](RequestOptions& o){o.sampling.dry_multiplier=0.8;}},
+            {"dry_base",[](RequestOptions& o){o.sampling.dry_base=1.75;}},
+            {"dry_allowed_length",[](RequestOptions& o){o.sampling.dry_allowed_length=2u;}},
+            {"dry_penalty_last_n",[](RequestOptions& o){o.sampling.dry_penalty_last_n=-1;}},
+            {"dry_breakers",[](RequestOptions& o){o.sampling.dry_breakers={5,9};}},
             {"logprobs",[](RequestOptions& o){o.logprobs=0;}}};
 }
 // Every sampling field with the support flag that guards it and a valid value.
@@ -205,7 +210,12 @@ std::vector<std::tuple<const char*,bool SamplingSupport::*,Edit>> sampling_flags
             {"frequency_penalty",&SamplingSupport::penalties,[](RequestOptions& o){o.sampling.frequency_penalty=0.5;}},
             {"presence_penalty",&SamplingSupport::penalties,[](RequestOptions& o){o.sampling.presence_penalty=-0.5;}},
             {"logit_bias",&SamplingSupport::logit_bias,[](RequestOptions& o){o.sampling.logit_bias={{7,-infinity}};}},
-            {"min_tokens",&SamplingSupport::min_tokens,[](RequestOptions& o){o.sampling.min_tokens=1u;}}};
+            {"min_tokens",&SamplingSupport::min_tokens,[](RequestOptions& o){o.sampling.min_tokens=1u;}},
+            {"dry_multiplier",&SamplingSupport::dry,[](RequestOptions& o){o.sampling.dry_multiplier=0.8;}},
+            {"dry_base",&SamplingSupport::dry,[](RequestOptions& o){o.sampling.dry_base=2.0;}},
+            {"dry_allowed_length",&SamplingSupport::dry,[](RequestOptions& o){o.sampling.dry_allowed_length=3u;}},
+            {"dry_penalty_last_n",&SamplingSupport::dry,[](RequestOptions& o){o.sampling.dry_penalty_last_n=256;}},
+            {"dry_breakers",&SamplingSupport::dry,[](RequestOptions& o){o.sampling.dry_breakers={11};}}};
 }
 void option_validation() {
     auto s=std::make_shared<State>(); auto e=engine(s,full_declaration(),1u<<16);
@@ -226,6 +236,12 @@ void option_validation() {
         check([b](RequestOptions& o){o.sampling.logit_bias={{1,b}};},"finite or negative infinity");
     check([](RequestOptions& o){o.sampling.logit_bias={{4,1.0F},{9,-1.0F},{4,2.0F}};},"unique");
     check([](RequestOptions& o){o.logprobs=5;},"max_top_logprobs");
+    for(auto v:{-0.1,inf,nan}) check([v](RequestOptions& o){o.sampling.dry_multiplier=v;},"dry_multiplier");
+    for(auto v:{0.5,inf,nan}) check([v](RequestOptions& o){o.sampling.dry_base=v;},"dry_base");
+    check([](RequestOptions& o){o.sampling.dry_allowed_length=0u;},"dry_allowed_length");
+    check([](RequestOptions& o){o.sampling.dry_penalty_last_n=-2;},"dry_penalty_last_n");
+    for(Token t:{-1,2040}) check([t](RequestOptions& o){o.sampling.dry_breakers={3,t};},"dry_breakers token outside");
+    check([](RequestOptions& o){o.sampling.dry_breakers={3,4,3};},"dry_breakers tokens must be unique");
     for(const auto& [name,edit]:further_edits()) {
         RequestOptions o; edit(o);
         rejects([&]{e->submit_score({1,2},1,o);},"generation options");
@@ -259,6 +275,8 @@ void option_validation() {
     edge.sampling.min_p=0.0; edge.sampling.repetition_penalty=1e-9; edge.sampling.frequency_penalty=-2.0; edge.sampling.presence_penalty=2.0;
     for(Token t=0;t<1024;++t) edge.sampling.logit_bias.push_back({t,t%2 ? -infinity : 0.5F});
     edge.logprobs=4; edge.sampling.min_tokens=0;
+    edge.sampling.dry_multiplier=0.0; edge.sampling.dry_base=1.0; edge.sampling.dry_allowed_length=1u;
+    edge.sampling.dry_penalty_last_n=-1; edge.sampling.dry_breakers={0,2039};
     require(e->submit({1},2,edge).wait().tokens==std::vector<Token>({2,3}),"boundary options rejected");
 }
 void option_forwarding() {
@@ -268,9 +286,12 @@ void option_forwarding() {
     o.sampling.min_p=0.25; o.sampling.repetition_penalty=1.5; o.sampling.frequency_penalty=-1.0; o.sampling.presence_penalty=0.75;
     o.sampling.logit_bias.reserve(8); o.sampling.logit_bias={{0,1.5F},{2039,-infinity},{7,-0.5F}};
     o.sampling.min_tokens=2; o.logprobs=3;
+    o.sampling.dry_multiplier=0.8; o.sampling.dry_base=1.5; o.sampling.dry_allowed_length=3u; o.sampling.dry_penalty_last_n=64;
+    o.sampling.dry_breakers.reserve(4); o.sampling.dry_breakers={10,20};
     const auto sent=o;
     // The prompt, the result and its staging row, retained option storage (logit_bias capacity), then the logprob outputs.
     const std::size_t expected=1*sizeof(Token)+4*sizeof(Token)+4*sizeof(Token)+o.sampling.logit_bias.capacity()*sizeof(LogitBias)+
+                               o.sampling.dry_breakers.capacity()*sizeof(Token)+
                                4*sizeof(float)+4*3*sizeof(TokenLogprob);
     auto moved=std::move(o);
     const auto result=e->submit({1},4,std::move(moved)).wait();
@@ -280,7 +301,11 @@ void option_forwarding() {
     const auto& seen=*s->seen;
     require(seen.sampling.min_p==sent.sampling.min_p && seen.sampling.repetition_penalty==sent.sampling.repetition_penalty &&
             seen.sampling.frequency_penalty==sent.sampling.frequency_penalty && seen.sampling.presence_penalty==sent.sampling.presence_penalty &&
-            seen.sampling.min_tokens==sent.sampling.min_tokens && seen.logprobs==sent.logprobs,"options changed before open");
+            seen.sampling.min_tokens==sent.sampling.min_tokens && seen.logprobs==sent.logprobs &&
+            seen.sampling.dry_multiplier==sent.sampling.dry_multiplier && seen.sampling.dry_base==sent.sampling.dry_base &&
+            seen.sampling.dry_allowed_length==sent.sampling.dry_allowed_length &&
+            seen.sampling.dry_penalty_last_n==sent.sampling.dry_penalty_last_n && seen.sampling.dry_breakers==sent.sampling.dry_breakers,
+            "options changed before open");
     require(seen.sampling.logit_bias.size()==3 && seen.sampling.logit_bias[1].token==2039 && seen.sampling.logit_bias[1].bias==-infinity,
             "logit bias changed before open");
 }

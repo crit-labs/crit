@@ -31,7 +31,10 @@ void validate_options(const RequestOptions& options, const ModelInfo& info, bool
         {s.repetition_penalty && !support.penalties,"repetition_penalty"},
         {s.frequency_penalty && !support.penalties,"frequency_penalty"},
         {s.presence_penalty && !support.penalties,"presence_penalty"},
-        {!s.logit_bias.empty() && !support.logit_bias,"logit_bias"},{s.min_tokens && !support.min_tokens,"min_tokens"}};
+        {!s.logit_bias.empty() && !support.logit_bias,"logit_bias"},{s.min_tokens && !support.min_tokens,"min_tokens"},
+        {s.dry_multiplier && !support.dry,"dry_multiplier"},{s.dry_base && !support.dry,"dry_base"},
+        {s.dry_allowed_length && !support.dry,"dry_allowed_length"},
+        {s.dry_penalty_last_n && !support.dry,"dry_penalty_last_n"},{!s.dry_breakers.empty() && !support.dry,"dry_breakers"}};
     for(const auto& [missing,field]:unsupported)
         if(missing) throw std::invalid_argument(std::string("model does not support a requested sampling option: ")+field);
     if(s.temperature && (!std::isfinite(*s.temperature) || *s.temperature < 0))
@@ -46,6 +49,20 @@ void validate_options(const RequestOptions& options, const ModelInfo& info, bool
         throw std::invalid_argument("repetition_penalty must be finite and positive");
     validate_penalty(s.frequency_penalty,"frequency_penalty must be finite and in [-2, 2]");
     validate_penalty(s.presence_penalty,"presence_penalty must be finite and in [-2, 2]");
+    if(s.dry_multiplier && (!std::isfinite(*s.dry_multiplier) || *s.dry_multiplier < 0))
+        throw std::invalid_argument("dry_multiplier must be finite and nonnegative");
+    if(s.dry_base && (!std::isfinite(*s.dry_base) || *s.dry_base < 1))
+        throw std::invalid_argument("dry_base must be finite and at least 1");
+    if(s.dry_allowed_length && *s.dry_allowed_length < 1) throw std::invalid_argument("dry_allowed_length must be at least 1");
+    if(s.dry_penalty_last_n && *s.dry_penalty_last_n < -1) throw std::invalid_argument("dry_penalty_last_n must be at least -1");
+    if(!s.dry_breakers.empty()) {
+        std::vector<Token> ids(s.dry_breakers);
+        for(const Token t:ids)
+            if(t < 0 || std::uint32_t(t) >= detail::valid_vocabulary(info))
+                throw std::invalid_argument("dry_breakers token outside the valid vocabulary");
+        std::sort(ids.begin(),ids.end());
+        if(std::adjacent_find(ids.begin(),ids.end()) != ids.end()) throw std::invalid_argument("dry_breakers tokens must be unique");
+    }
     if(s.logit_bias.size() > logit_bias_limit) throw std::invalid_argument("logit_bias exceeds 1024 entries");
     if(!s.logit_bias.empty()) {
         // Padding ids are never tokens, so a bias could only promote a non-token.
@@ -133,6 +150,7 @@ Handle Engine::Impl::submit(std::vector<Token> prompt,std::uint32_t output,bool 
     if(options.stop_tokens) charge_bytes(bytes,options.stop_tokens->capacity(),sizeof(Token));
     if(options.context) charge_bytes(bytes,options.context->host_bytes());
     charge_bytes(bytes,options.sampling.logit_bias.capacity(),sizeof(LogitBias));
+    charge_bytes(bytes,options.sampling.dry_breakers.capacity(),sizeof(Token));
     if(options.logprobs) {
         charge_bytes(bytes,output,sizeof(float));                              // chosen log-probabilities
         charge_bytes(bytes,output,*options.logprobs*sizeof(TokenLogprob));     // ranked alternatives

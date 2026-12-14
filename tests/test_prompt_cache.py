@@ -683,7 +683,9 @@ class CudaTierTests(unittest.TestCase):
             pool = kv_pool_class()([0, 1], 2, 64, 4096, "cuda", "bf16", page=16)
             tiers = PromptTiers(host_bytes=budget, fingerprint="weights:w1", block_tokens=256)
             cache = PromptCache([pool], entries=1, tiers=tiers)
-            tiers.tick()                                   # the first call pins the whole arena, as a warm-up does
+            self.assertEqual(tiers.arena.target, tiers.arena.slab, "a slab at the load, more as copies ask")
+            tiers.arena.want(budget)                       # grown whole, as a long session's copies make it
+            tiers.tick()                                   # registered at the first call, as a warm-up does
             slabs = list(tiers.arena.slabs)
             self.assertEqual(sum(s.size for s in slabs), budget)
             self.assertTrue(all(s.registered for s in slabs), "registered with the driver")
@@ -752,12 +754,18 @@ class ArenaTests(unittest.TestCase):
         a, b = arena.allocate(100), arena.allocate(ALIGN)
         self.assertEqual((a.nbytes, a.address % ALIGN, b.offset), (ALIGN, 0, ALIGN))
         self.assertIsNone(arena.allocate(1), "no room left in the slabs there are")
+        self.assertTrue(arena.growing(), "a slab more on its way for it")
+        arena.wait()
+        self.assertEqual(arena.allocated, 4 * ALIGN, "grown by one slab, as a copy asked")
+        self.assertEqual(arena.allocate(1).slab, arena.slabs[1])
         arena.free(a)
         arena.free(b)
         self.assertEqual(arena.allocate(2 * ALIGN).offset, 0, "two freed neighbours are one region again")
         arena.want(10 * ALIGN)
         arena.wait()
         self.assertEqual(arena.allocated, 5 * ALIGN, "never past the budget")
+        self.assertIsNone(arena.allocate(5 * ALIGN))
+        self.assertFalse(arena.growing(), "at its budget: no room on its way (the tiers drop older copies instead)")
         region = arena.allocate(ALIGN)
         region.view()[:3] = b"abc"
         self.assertEqual(bytes(region.tensor[:3].tolist()), b"abc")

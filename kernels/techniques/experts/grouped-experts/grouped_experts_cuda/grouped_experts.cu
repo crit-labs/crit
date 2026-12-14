@@ -3,6 +3,7 @@
 // MMAs whether its item holds 1 route or 32, and decode rows and prompt chunks compute the same function.
 #include "grouped_experts.h"
 #include "plan.cuh"
+#include "crit_formats.h"
 #include "crit_tuning.h"
 #include "crit_kcore/epilogue.cuh"
 #include "crit_kcore/formats.cuh"
@@ -912,24 +913,43 @@ cudaError_t launch(const Pass& base, const Items& items, cudaStream_t stream) {
     }
 }
 
-// The format's kernel of one configuration; BUILT false (a sweep build of another structure) instantiates nothing.
+// The format's kernel of one configuration; BUILT false (a sweep build of another structure) instantiates nothing,
+// and a build instantiates only the weight formats it compiled (crit_formats.h: kernel.json's formats).
 template <bool BUILT, int NT, bool GATEUP, int WARPS, int TILES, int DEPTH, int CHUNK, int READ = 1>
 cudaError_t formats(const Pass& p, bool a4, const Items& items, cudaStream_t stream) {
     if constexpr(!BUILT) {
         return cudaErrorNotSupported;
     } else {
+#if CRIT_FORMAT_nvfp4
         if(a4) return launch<int(Format::nvfp4), NT, GATEUP, true, WARPS, TILES, DEPTH, CHUNK, READ>(p, items, stream);
+#endif
 #define CRIT_GX_CASE(FMT) \
     case int(FMT): return launch<int(FMT), NT, GATEUP, false, WARPS, TILES, DEPTH, CHUNK, READ>(p, items, stream);
         switch(static_cast<int>(p.layout.format)) {
+#if CRIT_FORMAT_bf16
             CRIT_GX_CASE(Format::bf16)
+#endif
+#if CRIT_FORMAT_fp8_channel
             CRIT_GX_CASE(Format::fp8_channel)
+#endif
+#if CRIT_FORMAT_fp8_block
             CRIT_GX_CASE(Format::fp8_block)
+#endif
+#if CRIT_FORMAT_nvfp4
             CRIT_GX_CASE(Format::nvfp4)
+#endif
+#if CRIT_FORMAT_int4
             CRIT_GX_CASE(Format::int4)
+#endif
+#if CRIT_FORMAT_mxfp4
             CRIT_GX_CASE(Format::mxfp4)
+#endif
+#if CRIT_FORMAT_int4_zp
             CRIT_GX_CASE(Format::int4_zp)
+#endif
+#if CRIT_FORMAT_mxfp8
             CRIT_GX_CASE(Format::mxfp8)
+#endif
             default:
                 return cudaErrorInvalidValue;
         }

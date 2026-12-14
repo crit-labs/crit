@@ -2,7 +2,7 @@
 
 #include <optional>
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // out [M][L] = rows [M][L] (FP32, BF16, FP16) in 128-value blocks: times pre, the normalized Hadamard, times post (FP16
 // sign vectors [L], or none).

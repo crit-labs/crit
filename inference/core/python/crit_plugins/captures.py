@@ -32,7 +32,8 @@ import gc
 from .contracts import policy_slot
 from .manifest import PluginError
 from .memory import of as memory_of
-from .rounds import _method, _own_problems, capture_stream, capture_workspaces, round_fact
+from .rounds import (_method, _own_problems, capture_stream, capture_workspaces, collect_before_capture,
+                     round_fact)
 
 
 class CapturesRefused(PluginError):
@@ -66,13 +67,13 @@ def capture_graph(device, stream, pool, run, observer=None):
     """run() captured into a new CUDA graph on `stream` (the process's capture stream, crit_plugins.rounds.
     capture_stream) in the graph memory `pool`, with fresh cuBLAS workspaces (capture_workspaces) and no garbage
     collection inside the capture (a collection there frees what dead cycles held, pinned host memory among it, which
-    breaks the next capture's flush of torch's host cache): collected first, so nothing dead outlives the capture.
+    breaks the next capture's flush of torch's host cache): collected first (collect_before_capture).
     Returns (graph, what run() returned, the slots the capture called by Core's loader's count, [] without one)."""
     import torch
     graph = torch.cuda.CUDAGraph()
     memory = memory_of(device)
     collecting = gc.isenabled()
-    gc.collect()
+    collect_before_capture()
     gc.disable()
     observed = observer.snapshot() if observer is not None else None
     try:

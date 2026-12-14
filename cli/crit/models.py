@@ -289,7 +289,9 @@ TINY = {"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 32
         "num_experts": 8, "num_local_experts": 8, "n_routed_experts": 8, "num_experts_per_tok": 2,
         "kv_lora_rank": 32, "q_lora_rank": 32, "qk_rope_head_dim": 8, "qk_nope_head_dim": 8, "v_head_dim": 16,
         "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 16, "linear_value_head_dim": 16,
-        "max_position_embeddings": 4096, "n_group": 2, "topk_group": 1}
+        "max_position_embeddings": 4096, "n_group": 2, "topk_group": 1,
+        # a hashed n-gram table's rows (each head's vocabulary from this base) and width: tables of gigabytes else
+        "ngram_vocab_size_base": 48, "ple_embed_dim": 64}
 
 
 def tiny_config(config, layers=None):

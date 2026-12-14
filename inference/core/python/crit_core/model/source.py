@@ -156,11 +156,11 @@ class ModelFormat:
 
 def _safetensors(path):
     def load():
-        weights = inspect_model(path)
+        weights = inspect_model(path, reuse=True)   # a model plugin's own read of the headers reuses them
         if not path.is_dir():
             return Weights(weights, tuple(weights.shards))
         named = {shard.path.name for shard in weights.shards}
-        extra = tuple(inspect_safetensors(file) for file in sorted(path.glob(f"*{DRAFT_FILE}*.safetensors"))
+        extra = tuple(inspect_safetensors(file, reuse=True) for file in sorted(path.glob(f"*{DRAFT_FILE}*.safetensors"))
                       if file.name not in named)
         return Weights(weights, tuple(weights.shards), extra)
     # A lone .safetensors file carries no description files. The headers are read when first used.

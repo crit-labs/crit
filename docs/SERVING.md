@@ -40,6 +40,7 @@ reply = client.chat.completions.create(model="default", messages=[{"role": "user
 | `--models PATH` | JSON catalog of named models from several runs; replaces `--workspace`, `--run`, `--candidate` and `--model-name` |
 | `--engine OWNER/NAME`, `--store PATH` | Serve an engine `crit pull` [installed](#installed-engines) (store default: `PROJECT/engines`); replaces `--workspace`, `--models`, `--run` and `--candidate` |
 | `--lenient` | Ignore, list and log the request parameters crit does not apply instead of answering 400 ([lenient requests](#lenient-requests)); never used by Eval |
+| `--loop-guard ACTION`, `--loop-repeats N` | What a chat request whose messages show an agent loop gets: `stop`, `hint` or `context-error` ([session loop guard](#session-loop-guard)); default `off`, repeats 3 |
 | `--timeout SECONDS` | Limit per request, from when the engine takes it; default 600. A request's `crit.timeout` can only lower it |
 | `--max-queue N` | Requests that may [wait](#a-busy-engine) while the engine is busy; default 64. One more is refused at once |
 | `--max-concurrency N` | Hold at most N requests in the engine at once, below what it takes on its own ([concurrent requests](#concurrent-requests)); Core's runtime applies it; default the engine's |
@@ -74,6 +75,64 @@ engines side by side can exhaust host RAM when weights live there. `CRIT_ENGINE_
 `crit-engine.lock` in the system temp directory), `CRIT_ENGINE_LOCK=off` disables it. Since file locks do not
 cross OS instances, the holder also keeps a lease that Windows and its WSL distributions both read
 (`CRIT_ENGINE_LEASE`, default `C:\ProgramData\crit\engine.lease`, `/mnt/c/ProgramData/crit/engine.lease` under WSL).
+
+### The start
+
+Once the engine is loaded, before `Serving ...`, crit serve prints how long its start took and where the seconds
+went:
+
+```text
+Ready in 41.3 s, process 2.1 s, model files 0.4 s; engine 38.6 s, warm; plugins 31.0 s, open 4.2 s, warm 2.9 s; plugins: model-template 22.4 s, grouped-experts 6.0 s, token-sampling 1.9 s
+```
+
+An engine should start in seconds. Every kernel, extension and store its plugins build is kept in a cache (crit's
+kernel cache, Triton's, torch's extensions, the plugin cache, `CRIT_PLUGIN_CACHE`) and reopened by the next
+start, so only the first start after a build or an update pays for building them: that start is **cold**, every other
+one **warm**. Core's loader times each step of its load (`setup`, `resolve`, `plugins` with each plugin's import and
+factory, `checks`, `open`: Core's runtime and its round captures, `warm`: the warm requests, `settle`) and counts the
+new entries the load made in each cache (`crit_core.start`). The engine's telemetry carries it as `load.start`
+(`seconds`, `phases`, `plugins`, `built`, `cold`); crit serve adds the host process's own start (on its first load),
+the model files' preparation and the engine's load as the status's `start` (`seconds`, `process_seconds`,
+`model_files_seconds`, `engine_seconds`, `model_reused`, `cold`, `core`: Core's account), which `GET /health` returns
+in `engine` and `GET /metrics` as `crit_serve_engine_start_seconds{cold=...}`.
+
+A cold start builds its kernels side by side as the plugins are assembled, on one pool of compiler slots, and builds
+what the engine runs: each load records the matrices it loaded, the order its plugins asked for kernels, the CUDA
+variants the kernels compiled, the weight formats it called them with and the Triton kernels it compiled
+(`kernel-shapes` in crit's cache), and the next start builds the kernels in that order, each with its tuning table's
+entries for those matrices, those variants ahead and those formats alone (a format called after all gets a build of
+every format on its first call), and compiles those Triton kernels once the packages are built, in a process for each
+kernel at the lowest priority, into Triton's cache folder, where the engine's process then only loads them
+(`crit_plugins.ahead`), not the whole table, every format, nor one variant or Triton kernel after another in the
+first requests. A package carries the same
+record (`kernel-record.json`, written by `crit plugins decisions` beside its decisions record), so the
+first start on a new machine builds as a later one does.
+
+An engine is built for one GPU, so its package can carry its kernels compiled: `crit plugins compile PACKAGE --model
+MODEL`, run at the end of its build on that GPU (again after crit, torch or Triton change), loads the engine once and
+writes every kernel build and Triton compile that load used into the package's `compiled/` (with `compiled.json`, the
+GPU, OS, Python, torch, CUDA and Triton they were made with), beside its `kernel-record.json`; a sealed candidate's
+package stays as it is, and `--out` writes the folder elsewhere for the package published from it. A first start of
+the package copies them into this machine's caches instead of compiling them (`load.start.carried` counts them apart
+from what it `built`). A kernel build's name holds everything the build depends on (its sources and tuning, torch,
+CUDA, Python, the OS and the GPU), and Triton names its compiles the same way, so a machine where any of them differs
+looks for other names, finds none of the package's, and compiles its own as before: the package's are used exactly
+where they are the builds this machine would make. A 35B MoE engine's package carries 13 kernel builds and 112 Triton
+compiles.
+
+A warm start has a budget of 30 seconds (`crit_core.start.WARM_BUDGET_SECONDS`): one that takes longer recomputes at
+every start something it could keep, and the ready line says so. `crit run serve --check` judges it: its
+`start_time` item fails when a warm start of the check took longer, and reports the cold one. Where the check's first
+start built something, it starts the engine once more in a fresh host to time the warm start every later one is.
+
+crit serve's engines capture the CUDA graphs of their native decode rounds after they are ready
+(`CRIT_CAPTURES=background`, its default; `load` captures them first, as Eval's own engines do): one capture at a time
+between requests' steps, and until all are captured every decode step runs through the model's own step(), slower.
+`GET /health` shows `engine.core.rounds_held` true until then, and the host log says when they are ready. The model's
+prompt-chunk graphs are captured on the same thread, before the rounds are released (chunks run eager until then),
+and the load's warm requests that size nothing (sampled, log-probabilities, replay, short prompts, two at once) run
+after them, as requests like any other: the load itself runs only the largest prompt and score steps the step arena is
+sized from. The compile watch (`core.compiles_after_load`) starts once those requests are done.
 
 ### Installed engines
 
@@ -223,7 +282,7 @@ the lock still wait until the server stops.
 | Endpoint | Behavior |
 | --- | --- |
 | `GET /health` | `{"status": "ok", "ready": ..., "loaded": ..., "engine": ..., "max_concurrent_requests": ..., "engine_telemetry": ...}` (with API keys, a request without one gets only `status` and `ready`); `loaded` is false while the engine is [unloaded](#unloading-the-engine), and so is `ready`; `max_concurrent_requests` is the default model's (as on its card); `engine_telemetry` is the loaded engine's work so far by section, asked of it beside any generation (its plugins' `telemetry()` and Core's counters, [facts and telemetry](PLUGINS.md#facts-and-telemetry)), None while it is not ready or reports none. 503 when the runtime is blocked, and with `?ready=1` also while `ready` is false. No key needed |
-| `GET /v1/models`, `GET /v1/models/{id}` | The run's sealed resident candidates, or catalog names, with `label`, `display_name` (a catalog entry's, else the label), `context_length` (the candidate's `kv_tokens`) and `max_model_len` (the same, under the name LiteLLM reads), `default`, `loaded` (its engine is the one loaded), package `capabilities`, `supported_sampling_parameters`, `limits`, `max_concurrent_requests` (crit's: the requests it runs at once, [concurrent requests](#concurrent-requests)) and `engine_facts` ([facts for Eval](#engine-facts-and-plain-decoding)) |
+| `GET /v1/models`, `GET /v1/models/{id}` | The run's sealed resident candidates, the default (`--candidate`, else the selected one) first, or catalog names, with `label`, `display_name` (a catalog entry's, else the label), `context_length` (the candidate's `kv_tokens`) and `max_model_len` (the same, under the name LiteLLM reads), `default`, `loaded` (its engine is the one loaded), package `capabilities`, `supported_sampling_parameters`, `limits`, `max_concurrent_requests` (crit's: the requests it runs at once, [concurrent requests](#concurrent-requests)) and `engine_facts` ([facts for Eval](#engine-facts-and-plain-decoding)) |
 | `POST /v1/chat/completions` | Chat completion, JSON or server-sent events |
 | `POST /v1/completions` | [Raw-prompt completions](#raw-prompt-completions) for packages declaring `completion-v1`, JSON or server-sent events |
 | `POST /v1/crit/score` | [Fixed-text scores](#fixed-text-scores) for packages declaring `chat-score-v1` |
@@ -284,7 +343,8 @@ refuses them ([a busy engine](#a-busy-engine): `--max-queue`, `--queue-timeout`)
 | `response_format` | `text`, `json_object` or `json_schema` ([structured output](#structured-output)); with tools only when `tool_choice` is `none` |
 | `structured_outputs` | A constraint, an extension to the OpenAI API: one of `regex`, `choice`, `grammar` or `json` ([structured output](#structured-output)); the earlier names `guided_regex`, `guided_choice`, `guided_grammar` and `guided_json` too; with tools only when `tool_choice` is `none` |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `min_tokens` (an extension: no stop token before that many tokens) | Per-request overrides when the package declares support for that field; otherwise 400 (ignored with `--lenient`). Omitted or null fields take the model's own sampling, the served default: the run's frozen recon's, else `generation_config.json`'s temperature, filters and repetition penalty where the model samples by default (`do_sample`), greedy where it does not. A request with `temperature` 0 is greedy and takes none of them |
-| `typical_p`, `tfs_z`, `mirostat`, `dry_multiplier`, `xtc_probability` | Samplers other servers offer, which crit's sampling law does not have: the value that turns one off (1, 1, 0, 0 and 0) is a no-op, any other valid value 400 (ignored with `--lenient`) |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers` (extensions) | The DRY repetition penalty of [Core's sampling law](../inference/core/src/sampling/README.md#dry), per request when the package declares support for it (`sampling:dry`); otherwise 400 (ignored with `--lenient`). `dry_multiplier` ≥ 0 (0, the default, is off), `dry_base` ≥ 1 (1.75), `dry_allowed_length` ≥ 1 (2), `dry_penalty_last_n` -1 (every token, the default), 0 (off) or a window; `dry_sequence_breakers` up to 64 strings of 1 to 64 characters, default `"\n"`, `":"`, `"\""`, `"*"`: a token whose text holds one ends a repeat. Under speculation each verified column counts the drafts before it, so verification keeps the law |
+| `typical_p`, `tfs_z`, `mirostat`, `xtc_probability` | Samplers other servers offer, which crit's sampling law does not have: the value that turns one off (1, 1, 0 and 0) is a no-op, any other valid value 400 (ignored with `--lenient`) |
 | `tools`, `tool_choice`, `parallel_tool_calls` | Function calls for packages declaring `chat-tools-v1`; `tool_choice` `auto` or `none`, and `required` or a named function for packages that also declare `chat-tool-choice-v1` (otherwise 400 `unsupported_parameter`; [ResidentChat](#forced-calls) declares it when its engine decodes to a grammar). Tool-result history is preserved |
 | `logprobs`, `top_logprobs` | [Token log-probabilities](#token-log-probabilities) for packages declaring `chat-logprobs-v1`: every token's own and up to 20 alternatives. Not with `stop` |
 | `chat_template_kwargs`, `reasoning_effort` | [Thinking controls](#thinking-controls) for packages declaring `chat-template-kwargs-v1`: the chat-template variables the package declares (`enable_thinking`, `thinking`, `reasoning_effort`), and `reasoning_effort` `none`, `minimal`, `low`, `medium`, `high` or `xhigh` mapped onto them; otherwise 400 `unsupported_parameter` (ignored with `--lenient`) |
@@ -405,6 +465,32 @@ reply is stay refused: `functions`, `function_call`, `audio`, `modalities`, `n` 
 `context`. `POST /v1/crit/score` stays strict. Strict is the default, and `crit run ... eval` and `crit run
 measure` always serve strictly; Eval sends only the sampling fields `/v1/models` lists as applied, so a
 lenient server measures the same.
+
+### Session loop guard
+
+An agent resends its whole conversation every turn, so an agent stuck in a loop shows it in its request.
+`crit serve --loop-guard ACTION` reads the assistant turns since the last user message (tool results are not user
+turns; the last 16 at most) of every chat request, in each dialect, and finds a loop by one of three signs, each
+`--loop-repeats` times (default 3, at least 2):
+
+| Sign | The last turns |
+|------|----------------|
+| `repeated_call` | make the same tool calls (names and arguments, keys in any order) with the same results |
+| `cycle` | repeat a cycle of 2 or 3 different turns (calls with their results, or text) |
+| `repeated_text` | are text of 40 or more characters without calls whose character 4-grams overlap by 80 % or more |
+
+A call whose results change is progress, not a loop (polling a job until it ends), and nothing reads a tool's name or
+what its arguments mean. `ACTION` is what a request with a loop gets:
+
+| Action | The request |
+|--------|-------------|
+| `stop` | Answered without running the engine: an assistant message saying the session repeats itself, `finish_reason` `stop`, no usage |
+| `hint` | Run with a system message after its last one telling the model it repeats itself (user text marked `System: `, as `messages` describes); a request that [continues](#continuing-the-final-message) its final message runs as sent |
+| `context-error` | Refused as a full context: 400 `context_length_exceeded` on `messages`, which agent clients answer by compacting their history |
+
+The reply carries `X-Crit-Loop: SIGN; repeats=N; action=ACTION` (a stream in its headers), and the server logs each
+loop it finds (`loop guard: ...`). The default, `off`, reads nothing. The signs follow warpgrid's session loop analyzer
+(Apache-2.0), without its lists of tool names.
 
 ### Fitted output
 
@@ -1007,8 +1093,8 @@ A request refused for its API key or its body size, and the other endpoints, are
 it come the chat and score requests in flight, the prompt, cached-prompt and completion tokens of
 completed chat requests, wall seconds in requests after validation, uptime, the last completed chat
 request's prefill and decode rates, time to first token and tokens per round, and
-`crit_serve_engine_loaded` with the loaded run, candidate and state
-([crit_api/metrics.py](../api/crit_api/metrics.py)). Counters start at zero when the server starts.
+`crit_serve_engine_loaded` with the loaded run, candidate and state, and `crit_serve_engine_start_seconds`, the last
+load's [start](#the-start) labelled `cold` ([crit_api/metrics.py](../api/crit_api/metrics.py)). Counters start at zero when the server starts.
 
 Chat and score requests in flight are `crit_serve_requests_running`, whose command went to the engine,
 plus `crit_serve_requests_waiting`, queued for admission or for the engine load they need.

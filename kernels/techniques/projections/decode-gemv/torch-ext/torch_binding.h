@@ -1,6 +1,6 @@
 #pragma once
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // x [M][K] (M 1..16) BF16 or FP16, codes [N][K / 2] uint8, scales [N][K / 16] E4M3 bytes, inverse [N] FP32 ->
 // out [M][N] FP32 or x's dtype.

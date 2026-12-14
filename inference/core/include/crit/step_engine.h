@@ -19,7 +19,8 @@ namespace crit::core {
 // The structures are standard layout with fixed-width fields, so other languages can mirror them.
 // One request: its key, prompt and output limit, and its options as a JSON object: the sampling fields it set
 // ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty", "frequency_penalty", "presence_penalty",
-// "logit_bias" as {"id": bias}, a banned token's bias as -Infinity (Python's json spelling), "min_tokens"),
+// "logit_bias" as {"id": bias}, a banned token's bias as -Infinity (Python's json spelling), "min_tokens",
+// "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "dry_breakers" as token ids),
 // "stop_tokens" (the effective list), "logprobs" (alternatives per token),
 // "replay" (a forced continuation, ReplayContinuation), "plain" (decode without drafting, PlainDecoding, and every
 // constrained request), "decode_via_prompt" (true: the engine computes each decode row as a one-token prompt chunk,

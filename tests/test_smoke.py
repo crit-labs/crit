@@ -30,7 +30,8 @@ class Toy:
     decode_rounding (decode rows against prefill, as GEMV against GEMM) and length_rounding (the rows of prompts
     under 129 tokens, as a GEMM whose kernel cuBLAS picks by row count). decode_drift moves decode rows by more than
     the loose limit allows, the same top-1 (the gap three builds' decode arithmetic left, 0.43 to 0.60 nats);
-    decode_flip moves each decode row's top-1 to another token. chunk_rounding moves the prompt rows of prompts over
+    decode_flip moves each decode row's top-1 to another token, decode_flips_few every 12th (4 of 48, the near-tied
+    rows a right engine's rounding flipped) and decode_flips_many every 4th (12 of 48). chunk_rounding moves the prompt rows of prompts over
     260 tokens as decode_drift moves decode rows (a chunked recurrence past its scan rows: a long prefill rounds apart
     from the same tokens decoded, a prompt of the decode's own length does not). length_noise moves the prompt rows of
     prompts over 260 tokens (past their first 20 rows) by noise that leaves the text's tokens as likely as before on average (a long prefill's other
@@ -85,7 +86,8 @@ class Toy:
             values = [v * 0.55 for v in values]
         if self.bug == "length_noise" and not decode and len(ids) > 260 and p >= 20:
             values = [v + 1.2 * (((t * 7919 + p * 15485863) % 1000) / 500 - 1) for t, v in enumerate(values)]
-        if self.bug == "decode_flip" and decode and not via_prompt:
+        every = {"decode_flip": 1, "decode_flips_few": 12, "decode_flips_many": 4}.get(self.bug)
+        if every and decode and not via_prompt and p % every == 0:
             values[(max(range(VOCAB), key=values.__getitem__) + 1) % VOCAB] += 12
         return values
 
@@ -291,7 +293,8 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual({i["state"] for i in priced.values()}, {"passed"}, priced)
         detail = priced["decode_matches_prefill"]["detail"]
         self.assertIn("passed as rounding priced by crit Eval's drift budget in exactness relaxed", detail)
-        self.assertIn("over the decode limit (mean 0.5 nats, 6% large)", detail)
+        self.assertIn("over the decode limit (mean 0.5 nats, 6% large, 6% top-1 disagreements; rounding's 10%)",
+                      detail)
         self.assertIn("suspect plugins: projections-x", detail)
         # A plugin that states no level for its prompt rows is a suspect too; one that states None computes none of them
         from crit_smoke.suite import suspect_plugins
@@ -325,6 +328,23 @@ class SmokeTests(unittest.TestCase):
                                       exactness="relaxed")["decode_matches_prefill"]
                 self.assertEqual(failed["state"], "failed", failed)
                 self.assertIn(said, failed["detail"])
+
+    def test_rounding_in_exactness_relaxed_keeps_a_looser_top_1_limit_that_a_broken_decode_kernel_still_fails(self):
+        """A decode gap that is rounding flips near-tied rows past decode's top-1 limit (4 of 48): relaxed passes it
+        within rounding's 10%, strict keeps decode's limit; 12 of 48 flipped rows fail in every setting."""
+        hook = {"decode_via_prompt": True}
+        few = self.results("decode_flips_few", facts=hook, only={"decode_matches_prefill"},
+                           exactness="relaxed")["decode_matches_prefill"]
+        self.assertEqual(few["state"], "passed", few)
+        self.assertIn("4 top-1 disagreements", few["detail"])
+        self.assertIn("passed as rounding priced by crit Eval's drift budget in exactness relaxed", few["detail"])
+        for bug, setting in (("decode_flips_few", "strict"), ("decode_flips_few", None),
+                             ("decode_flips_many", "relaxed"), ("decode_flips_many", "strict")):
+            with self.subTest(bug=bug, setting=setting):
+                kept = self.results(bug, facts=hook, only={"decode_matches_prefill"},
+                                    exactness=setting)["decode_matches_prefill"]
+                self.assertEqual(kept["state"], "failed", kept)
+                self.assertIn("; rounding: decoded through the prompt path", kept["detail"])
 
     def test_a_long_prefill_that_rounds_by_its_length_is_rounding_in_exactness_relaxed(self):
         """Repeatable prompt rows may follow the prompt's length (a chunked recurrence past its scan rows): decoding

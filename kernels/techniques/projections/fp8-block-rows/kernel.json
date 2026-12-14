@@ -12,7 +12,7 @@
     "fp8-matched-pair"
   ],
   "sources": [
-    "fp8_block_cuda/binding.cu",
+    "fp8_block_cuda/binding.cpp",
     "fp8_block_cuda/fp8_block.cu",
     "torch-ext/torch_binding.cpp"
   ],

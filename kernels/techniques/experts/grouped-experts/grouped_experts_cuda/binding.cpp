@@ -3,7 +3,7 @@
 // offsets, -1 for a component the format lacks), as crit's grouped-experts plugin computes it.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 #include <cstring>
 #include <optional>

@@ -27,7 +27,9 @@ is [2 * inter][hidden] with the gate rows first, down is [hidden][inter]. Compon
                  dividing H and I
 
 pack() takes what an experts plugin's load() takes: per matrix a bfloat16 tensor (bf16) or the stored tensors by role,
-{weight, scale, global_scale, input_scale}, as the projections slot's load takes them; for int4_zp:G {weight (the codes),
+{weight, scale, global_scale, input_scale}, as the projections slot's load takes them, gate/up as one matrix of 2I
+outputs (gate's first) or a (gate, up) pair, which pack() stacks by rows as it writes them (a pair carries an input
+scale where gate and up carry the same one); for int4_zp:G {weight (the codes),
 scale, zeros} in crit's rows, or a checkpoint's AWQ or GPTQ tensors with format awq or gptq ({qweight, qzeros, scales},
 GPTQ's g_idx and zero_offset as the projections slot takes them; gate/up as one matrix of 2I outputs, gate's first, or
 a (gate, up) pair), repacked exactly into an int4_zp:G bundle (bundle_format names it; act order is refused: a
@@ -137,6 +139,24 @@ def layout(format, hidden, inter, gated=True):
     return {**found, "components": dict(found["components"])}
 
 
+def _gaps(found):
+    """The bytes of a layout that no component writes (each component's padding up to ALIGN): [(start, end)]."""
+    key = (found["format"], found["hidden"], found["inter"], found.get("gated", True))
+    if key not in _GAPS:
+        gaps, at = [], 0
+        for offset, dtype, shape in sorted(found["components"].values()):
+            if offset > at:
+                gaps.append((at, offset))
+            at = offset + math.prod(shape) * _SIZES[dtype]
+        if found["bundle_bytes"] > at:
+            gaps.append((at, found["bundle_bytes"]))
+        _GAPS[key] = gaps
+    return _GAPS[key]
+
+
+_GAPS = {}
+
+
 # A block's gate as the kernel numbers it, and whether its bundles have gate rows: crit_plugins.primitives' table
 # (relu2's bundles hold the up rows alone, layout gated=False)
 ACTIVATIONS = primitives.kernel_ids()
@@ -181,6 +201,39 @@ def inter_of(format, hidden, bundle_bytes, gated=True):
 
 def _stored(t):
     return t if isinstance(t, dict) else {"weight": t}
+
+
+def _parts(matrix):
+    """gate_up as the matrices stacked by rows: a (gate, up) pair's two, else the one."""
+    return list(matrix) if isinstance(matrix, (tuple, list)) else [matrix]
+
+
+def input_scale(matrix):
+    """The input scale gate_up or down carries as pack() reads it, or None: a (gate, up) pair's where gate and up
+    carry the same one (the scale of the two stacked), else none."""
+    found = [_stored(m).get("input_scale") for m in _parts(matrix)]
+    if len(found) == 1:
+        return found[0]
+    return found[0] if all(s is not None for s in found) and len({float(s) for s in found}) == 1 else None
+
+
+def _stacked_shape(values, what):
+    """The shape of tensors `values` stacked by rows (one tensor's own)."""
+    if len(values) == 1:
+        return list(values[0].shape)
+    if any(value.dim() < 1 or value.shape[1:] != values[0].shape[1:] for value in values):
+        raise ValueError(f"{what}: gate's and up's stack by rows, not {[list(value.shape) for value in values]}")
+    return [sum(value.shape[0] for value in values), *values[0].shape[1:]]
+
+
+def bundle_layout(gate_up, down, format, gated=True):
+    """layout() of the bundle pack() writes for these matrices (format a bundle format: not awq or gptq)."""
+    import torch
+    weights = [torch.as_tensor(_stored(m)["weight"]) for m in _parts(gate_up)]
+    rows = sum(w.shape[0] for w in weights)
+    base, _ = parse_format(format)
+    hidden = weights[0].shape[1] * (2 if base in ("nvfp4", "int4", "mxfp4", "int4_zp") else 1)
+    return layout(format, hidden, rows // (2 if gated else 1), gated)
 
 
 def _scalar(t, what):
@@ -292,86 +345,111 @@ def bundle_format(gate_up, down, format):
     return f"int4_zp:{groups.pop()}"
 
 
-def pack(gate_up, down, format, device=None, gated=True):
-    """One expert's bundle: uint8 [bundle_bytes] on `device` (the weight's own by default) from load()'s arguments.
-    Bytes are copied as they are, nothing cast: a bf16 matrix must be bfloat16, a byte component raw bytes or its own
-    dtype. Input scales are optional (0 in the bundle: W4A16 only); an experts plugin running W4A4 refuses their
-    lack. awq and gptq matrices are repacked (repack) into an int4_zp:<group> bundle (bundle_format)."""
+def pack(gate_up, down, format, device=None, gated=True, out=None):
+    """One expert's bundle: uint8 [bundle_bytes] on `device` (the weight's own by default) from load()'s arguments,
+    or written into `out` (uint8 [bundle_bytes]: a row of a layer's store, where it is packed in place). Bytes are
+    copied as they are, nothing cast: a bf16 matrix must be bfloat16, a byte component raw bytes or its own dtype.
+    Input scales are optional (0 in the bundle: W4A16 only); an experts plugin running W4A4 refuses their lack. awq
+    and gptq matrices are repacked (repack) into an int4_zp:<group> bundle (bundle_format)."""
     import torch
     if format in STORED_INT4:
         named = bundle_format(gate_up, down, format)
         (gate_up, _), (down, _) = _repacked(gate_up, format), _repacked(down, format)
         format = named
     base, _ = parse_format(format)
-    gu, dn = _stored(gate_up), _stored(down)
-    weight = torch.as_tensor(gu["weight"])
-    device = torch.device(device) if device is not None else weight.device
-    per = 2 if gated else 1   # gate_up's rows an inter column: gate and up, or an ungated block's up alone
-    if base in ("nvfp4", "int4", "mxfp4", "int4_zp"):
-        hidden, inter = weight.shape[1] * 2, weight.shape[0] // per
+    gus, dn = [_stored(m) for m in _parts(gate_up)], _stored(down)
+    found = bundle_layout(gate_up, down, format, gated)
+    if out is None:
+        weight = torch.as_tensor(gus[0]["weight"])
+        out = torch.zeros(found["bundle_bytes"], dtype=torch.uint8,
+                          device=torch.device(device) if device is not None else weight.device)
     else:
-        hidden, inter = weight.shape[1], weight.shape[0] // per
-    found = layout(format, hidden, inter, gated)
-    out = torch.zeros(found["bundle_bytes"], dtype=torch.uint8, device=device)
+        if out.dtype != torch.uint8 or tuple(out.shape) != (found["bundle_bytes"],):
+            raise ValueError(f"a {format} bundle is written into uint8 [{found['bundle_bytes']}], not "
+                             f"{str(out.dtype).replace('torch.', '')} {list(out.shape)}")
+        for start, end in _gaps(found):   # bytes no component writes: zero, as a new bundle's
+            out[start:end] = 0
+    device = out.device
 
-    def put(name, value):
+    def put(name, values):
+        """Component `name` from `values`: a tensor, or a list of them stacked by rows (gate's, then up's)."""
         offset, dtype, shape = found["components"][name]
-        value = torch.as_tensor(value)
-        if dtype in ("uint8", "float8_e4m3fn"):   # codes or byte scales: their bytes as they are
-            allowed = _byte_dtypes(format, name)
-            if value.dtype not in allowed:
-                names = ", ".join(sorted(str(d).replace("torch.", "") for d in allowed))
-                raise ValueError(f"{format} {name} comes as {names}, not {str(value.dtype).replace('torch.', '')}: "
-                                 "pack casts nothing")
-            raw = value.contiguous().view(torch.uint8)
-        elif dtype == "float16":   # int4_zp's scales as the checkpoint stores them
-            if value.dtype != torch.float16:
-                raise ValueError(f"{format} {name} is float16, not {str(value.dtype).replace('torch.', '')}: "
-                                 "pack casts nothing")
-            raw = value.contiguous().view(torch.uint8)
-        elif dtype == "bfloat16":
-            if value.dtype != torch.bfloat16:
-                raise ValueError(f"format bf16 takes bfloat16 matrices, not {str(value.dtype).replace('torch.', '')}: "
-                                 "pack casts nothing")
-            raw = value.contiguous().view(torch.uint8)
-        else:   # FP32 factors: channel and block scales, inverse global scales, input scales
-            if not value.is_floating_point():
-                raise ValueError(f"{format} {name} is a float tensor, not {str(value.dtype).replace('torch.', '')}")
-            raw = value.float().contiguous().view(torch.uint8)
-        if tuple(value.shape) != tuple(shape) if dtype != "float32" else value.numel() != math.prod(shape):
-            raise ValueError(f"{format} {name} is {list(shape)}, not {list(value.shape)}")
-        raw = raw.reshape(-1).to(device)
-        out[offset:offset + raw.numel()] = raw
+        values = [torch.as_tensor(value) for value in (values if isinstance(values, list) else [values])]
+        raws = []
+        for value in values:
+            if dtype in ("uint8", "float8_e4m3fn"):   # codes or byte scales: their bytes as they are
+                allowed = _byte_dtypes(format, name)
+                if value.dtype not in allowed:
+                    names = ", ".join(sorted(str(d).replace("torch.", "") for d in allowed))
+                    raise ValueError(f"{format} {name} comes as {names}, not "
+                                     f"{str(value.dtype).replace('torch.', '')}: pack casts nothing")
+                raw = value.contiguous().view(torch.uint8)
+            elif dtype == "float16":   # int4_zp's scales as the checkpoint stores them
+                if value.dtype != torch.float16:
+                    raise ValueError(f"{format} {name} is float16, not {str(value.dtype).replace('torch.', '')}: "
+                                     "pack casts nothing")
+                raw = value.contiguous().view(torch.uint8)
+            elif dtype == "bfloat16":
+                if value.dtype != torch.bfloat16:
+                    raise ValueError(f"format bf16 takes bfloat16 matrices, not "
+                                     f"{str(value.dtype).replace('torch.', '')}: pack casts nothing")
+                raw = value.contiguous().view(torch.uint8)
+            else:   # FP32 factors: channel and block scales, inverse global scales, input scales
+                if not value.is_floating_point():
+                    raise ValueError(f"{format} {name} is a float tensor, not "
+                                     f"{str(value.dtype).replace('torch.', '')}")
+                raw = value.float().contiguous().view(torch.uint8)
+            raws.append(raw.reshape(-1))
+        if dtype == "float32":   # FP32 factors: their count
+            got = list(values[0].shape) if len(values) == 1 else [sum(value.numel() for value in values)]
+            wrong = sum(value.numel() for value in values) != math.prod(shape)
+        else:
+            got = _stacked_shape(values, f"{format} {name}")
+            wrong = tuple(got) != tuple(shape)
+        if wrong:
+            raise ValueError(f"{format} {name} is {list(shape)}, not {got}")
+        for raw in raws:
+            out[offset:offset + raw.numel()] = raw.to(device)
+            offset += raw.numel()
 
-    for prefix, stored, rows in (("gate_up", gu, per * inter), ("down", dn, hidden)):
-        put(prefix, stored["weight"])
+    for prefix, stored in (("gate_up", gus), ("down", [dn])):
+        put(prefix, [s["weight"] for s in stored])
         if format.startswith("fp8"):
-            scale = torch.as_tensor(stored["scale"])
+            scales = [torch.as_tensor(s["scale"]) for s in stored]
             if format == "fp8:channel":
-                put(prefix + "_scale", scale.reshape(-1))
+                put(prefix + "_scale", [scale.reshape(-1) for scale in scales])
             else:
+                blocks = [tuple(s.get("block", (BLOCK, BLOCK))) for s in stored]   # the bundle's own, unnamed
+                if len(stored) > 1 and (len(set(blocks)) > 1 or any(
+                        torch.as_tensor(s["weight"]).shape[0] % block[0] for s, block in zip(stored[:-1], blocks))):
+                    raise ValueError("fp8:block gate and up matrices are FP8 in blocks that do not stack by rows")
                 shape = found["components"][prefix + "_scale"][2]
-                if tuple(scale.shape) != tuple(shape):
+                got = _stacked_shape(scales, f"fp8:block {prefix}_scale")
+                if tuple(got) != tuple(shape):
                     split = (" (gate's 128 x 128 grid, then up's: a grid over the fused rows cannot keep gate and up "
                              "apart at an inter of 64 mod 128)") if prefix == "gate_up" else ""
-                    raise ValueError(f"fp8:block {prefix}_scale is {list(shape)}, not {list(scale.shape)}{split}")
-                put(prefix + "_scale", scale)
+                    raise ValueError(f"fp8:block {prefix}_scale is {list(shape)}, not {got}{split}")
+                put(prefix + "_scale", scales)
         elif base == "int4_zp":
-            put(prefix + "_scale", stored["scale"])
-            put(prefix + "_inverse", stored["zeros"])
+            put(prefix + "_scale", [s["scale"] for s in stored])
+            put(prefix + "_inverse", [s["zeros"] for s in stored])
         elif format == "mxfp8":
-            put(prefix + "_scale", stored["scale"])
+            put(prefix + "_scale", [s["scale"] for s in stored])
         elif format in ("nvfp4", "int4", "mxfp4"):
-            put(prefix + "_scale", stored["scale"])
+            put(prefix + "_scale", [s["scale"] for s in stored])
             if format != "mxfp4":
-                g = stored.get("global_scale")
-                if g is None and format == "nvfp4":
-                    raise ValueError("an nvfp4 expert matrix needs its global_scale")
-                put(prefix + "_inverse", _rows_of(1.0 if g is None else g, rows, "global scale"))
+                inverses = []
+                for s in stored:
+                    g = s.get("global_scale")
+                    if g is None and format == "nvfp4":
+                        raise ValueError("an nvfp4 expert matrix needs its global_scale")
+                    rows = torch.as_tensor(s["weight"]).shape[0]
+                    inverses.append(_rows_of(1.0 if g is None else g, rows, "global scale"))
+                put(prefix + "_inverse", inverses)
     if format in ("nvfp4", "int4"):
         scales = []
-        for stored in (gu, dn):
-            s = stored.get("input_scale")
+        for matrix in (gate_up, down):
+            s = input_scale(matrix)
             scales.append(float(_scalar(s, "input scale")) if s is not None else 0.0)
         a, b = scales
         put("input", torch.tensor([a, b, 1.0 / a if a else 0.0, 1.0 / b if b else 0.0], dtype=torch.float32))

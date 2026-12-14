@@ -9,6 +9,496 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-14
+
+### Overview
+
+crit 0.30.0 makes an engine start fast and keeps a loaded engine's host memory in check. An engine's package can
+carry its kernels compiled for its GPU (`crit plugins compile`), which a first start copies instead of compiling; a
+first start that does compile builds only the weight formats and tuned configurations its engine calls, every kernel
+at once in processes of their own, and a warm start reads back what an earlier start of the same engine made (packed
+expert stores, re-encoded trunk matrices, the model's inspection, Triton's key) while round captures run after the
+engine opens. Qwen4-35B-A3B's first start with empty caches is ready in 48 s instead of 99 and its warm start in
+14 s; Qwen3.8-Flash-Next's warm start takes 38 to 49 s instead of 145. Core times every start (`load.start`), crit
+serve reports it, and `crit run serve --check` fails a warm start past 30 s. Bytes on their way to the device leave
+the OS's page cache, the prompt cache's host arena grows as it needs room instead of pinning 7.5 GiB at load, and a
+load that fills host memory with an experts store leaves that memory to it. Fixed: expert-offload's `tier: auto` put
+Qwen3.8-Flash-Next's experts on the disk tier beside its n-gram table (about 5 instead of 127 tok/s), also on the
+library's defaults, which now read lookup tables from their files where the experts take host memory, and host memory
+locked with the driver could keep its registration past its memory and fail later copies. New: the DRY repetition
+penalty in Core's sampling law and crit serve, a session loop guard in crit serve (off by default) and `crit run ...
+recon --copy-acceptance`. The release stress test now judges the whole checkpoint's decode rate and the host memory
+its load leaves. crit 0.30.0 ships with crit-eval 0.10.1, which records the engine's start in its results and keeps
+protocol crit-eval-v0.10.0.
+
+### Added
+
+- An engine's package can carry its kernels compiled for the GPU it is built for: `crit plugins compile PACKAGE
+  --model MODEL` (`--out FOLDER` for a sealed package) loads the engine once and writes every kernel build and Triton
+  compile that load used into the package's `compiled/` (`crit_plugins.kernels.carry_compiled`, with
+  `compiled.json`: the GPU, OS, Python, torch, CUDA and Triton they were made with), and a first start of the package
+  copies them into the machine's caches instead of compiling them (`CRIT_KERNEL_CARRIED`, which
+  `crit_kernels.build` copies a build of the same name from; `crit_plugins.ahead.seed` for Triton's). A build's name
+  holds everything it depends on, and Triton's do too, so where the GPU, crit, torch, CUDA, Python or Triton differ
+  none is read and the kernels compile as before. The start report counts them apart (`load.start.carried`), and
+  AGENTS.md has the selected candidate's kernels compiled at hand-off. Qwen4-35B-A3B's package carries 13 kernel
+  builds and 112 Triton compiles (88 MB, 15 MB compressed); its first start with empty caches is ready in 48 s
+  instead of 99, the same reply, and its warm start takes 14 s.
+- quantized-projections' load() takes `fetch`: with the stored tensors given on the meta device, it reads them only
+  where it needs them, so a trunk matrix kept re-encoded in the host's cache is read back without its 16-bit
+  tensors leaving the checkpoint. model-template passes its 16-bit matrices so.
+- Native rounds can capture their graphs after the engine opened (`CRIT_CAPTURES=background`, crit serve's default;
+  `load` as before elsewhere): `crit_plugins.rounds.Rounds.native_rounds` opens Core's rounds held (`NativeRounds.hold`:
+  every decode step through the model's step()), a thread captures each round between the engine's callbacks (the
+  step engine's model lock), then calibrates, warms, hands Core the graphs (`NativeRounds.reopen`, a new launcher) and
+  releases the rounds; telemetry's `core.rounds_held` says which. Qwen4-35B-A3B's 40 captures took about 10 s of its
+  start.
+- quantized-projections keeps a target matrix it re-encodes at load (head, trunk: FP8 or NVFP4) in the host's
+  cache under the key model-template gives it (`load(..., key=)`: the stored tensors' files and spans,
+  `Checkpoint.identity_of`) and reads it back at the next load instead of encoding it in FP64 again; facts
+  `kept_encodings` count how each came. Qwen4-35B-A3B's trunk took about 4 s of encoding a start.
+- Core times an engine's start (`crit_core.start`): the loader times each step of its load (`setup`, `resolve`,
+  `plugins`, `checks`, `open`, `warm`, `settle`) and each plugin's import and factory, and counts the new entries the
+  load made in crit's kernel cache, Triton's cache, torch's extensions and the plugin cache. The engine's telemetry
+  carries it as `load.start` (`seconds`, `phases`, `plugins`, `built`, and `cold` when the load built anything a later
+  start reopens), so a start that grows is seen and its cause named instead of found by hand.
+- crit serve reports each engine start: once loaded it prints `Ready in N s` with the host process's start, the model
+  files, the engine's load and its longest phases and plugins, cold or warm, and a warm start (one that built
+  nothing) over 30 s is called out. The status's `start` (`/health`'s `engine.start`) carries the same, and
+  `/metrics` adds `crit_serve_engine_start_seconds{cold=...}` (docs/SERVING.md, The start).
+- `crit run serve --check` judges the engine's start (`start_time`): a warm start, one that built nothing, fails past
+  30 s, and the cold start (the first after a build or an update, which built kernels or plugin files) is reported
+  beside it. When the check's first start was cold, the check starts the engine once more in a fresh host to time the
+  warm start every later one is.
+- DRY ("don't repeat yourself"), a repetition penalty, in Core's sampling law after frequency and presence penalties:
+  a token that would extend a repeat of an earlier run of at least `dry_allowed_length` tokens loses
+  `dry_multiplier * dry_base^(length - allowed)` (IEEE double, saturating), over the last `dry_penalty_last_n` tokens
+  of the prompt and output, with runs broken at the request's breaker tokens (`dry_breakers`). Core takes the options
+  where an engine declares `sampling:dry`; token-sampling's device law applies it from a per-row hash of the row's
+  history (a ring its commit appends to), the same bits as the host oracle, and under speculation each verify column's
+  history holds the drafts before it, so block and sampled verification stay exact. crit serve accepts
+  `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n` and `dry_sequence_breakers` (text pieces,
+  mapped to the tokens whose bytes hold one; default `"\n"`, `":"`, `"\""`, `"*"`); `dry_multiplier` is no longer an
+  unsupported extra sampler.
+- A session loop guard in crit serve, off by default: `--loop-guard stop|hint|context-error` reads the assistant turns
+  since a chat request's last user message and finds an agent loop (the same tool calls with the same results, a
+  cycle of 2 or 3 turns, or nearly the same text, `--loop-repeats` times, default 3). `stop` answers without running
+  the engine, `hint` adds a note after the last message, `context-error` refuses it as a full context (400
+  `context_length_exceeded`); the reply reports it in `X-Crit-Loop`. The signs follow warpgrid's session loop
+  analyzer (Apache-2.0).
+- `crit run ... recon --copy-acceptance RECORDS`: mtp-decode's prompt and history copy drafts replayed on the CPU over
+  recorded replies (JSONL of chat messages or a rendered prompt with the reply's text, or token ids), with the run's
+  model's tokenizer and chat template, through mtp-decode's own `PromptCopyIndex`. It prints each
+  `window`/`history_window` pair and draft width's tokens per round, acceptance and a speed estimate from a cost model
+  (`--column-cost`, what one more verified position adds to a decode step), so a drafting plan can weigh copy drafts
+  before building them. After hyperburst's ngramsim (Apache-2.0).
+
+- model-template captures the prompt chunks of a model whose draft (MTP) layer reads the residual's streams
+  (`chunk_streams`): a captured chunk returns the streams beside the head's rows and the step splits them, where every
+  chunk of such a model ran eager. On a Qwen4-35B-A3B NVFP4 engine (RTX 5090) a chat prompt's first token went from
+  252 to 167 ms. Test: qwen4-exp-model's test_device.py, a drafting engine's captured chunks against eager ones (the
+  same greedy replies and accepted drafts).
+- token-constraints takes token-sampling's `draw` option (`inverse`, `race`): a constrained row draws by the race over
+  its law inside its allowed set, and under the race every verify column predicts the target's own draw. An engine
+  that samples by the race kept the inverse walk wherever the sampler slot held token-constraints (crit serve's
+  structured output). The host form, the staged masks and the round form draw alike; tests in its test_plugin.py.
+- grouped-experts keeps a layer's packed store between loads: `keep` writes it into the host's plugin cache once
+  the layer's experts are loaded, `restore` reads it back where the stored tensors and the code that packs them are
+  the same, and model-template's MoE block asks for it before it reads the layer's experts (`Checkpoint.identity`
+  names the tensors' files and spans). A restored store is the bytes the loads would pack; Qwen4-35B-A3B NVFP4 packed
+  its 41 layers' experts one expert at a time for 89 s of a 236 s start.
+- `crit_plugins.files.read_into` reads byte spans of files into a buffer in 64 MiB pieces, eight at once.
+  lookup-table-rows reads a table it holds in host memory through it, and grouped-experts reads a kept store through it:
+  one read after another filled host memory at about 1 GB/s where the drive gives several (Qwen4-35B-A3B's 20 GB of
+  n-gram tables took about 25 s of an engine start).
+- model-template reads its trunk (every kept weight but the routed experts and the tables a placement reads in place)
+  in one parallel pass before it loads the layers (`Checkpoint.prefetch`, over `crit_plugins.files.read_into`, which
+  now places a span at a given offset too): its thousands of tensors were read one at a time through the shards'
+  mappings, a page a fault (about 13 s of a Qwen4-35B-A3B start).
+
+- `inspect_safetensors` and `inspect_model` take `reuse`: a file inspected with it before in the process, unchanged
+  (same device, inode, size and times), gives the header it gave then. Core's model source and model-template's
+  checkpoint pass it, so an engine's load reads and checks a checkpoint's headers once (Qwen4-35B-A3B: 200,000
+  records, about 3 s).
+
+- `crit_plugins.memory.lock_host` / `unlock_host` register a host tensor's memory with the CUDA driver, so copies
+  to the device run as one transfer (under WSL pageable copies ran at a few GB/s at best). model-template's
+  prefetched trunk and grouped-experts' kept stores (read into two locked buffers in turn, each layer's file read
+  while the layer before goes to the device) copy from locked memory.
+- The release stress test's whole-checkpoint load judges how fast the engine decodes and how much host memory its
+  load leaves (`crit.preflight.scenarios`: `decode_rate`, the best of three 256-token greedy replies, and
+  `host_memory`, the least MemAvailable while the engine loads and while its checks run, sampled on a thread;
+  `Floors`, which tests/stress.py sets for the whole checkpoint: 30 tok/s and 4 GiB). Every other check judges what
+  an engine computes, so Qwen3.8-Flash-Next's experts placed on the disk tier (about 5 tok/s) and a first start
+  that left 1.1 GiB of host memory passed them all. Other loads report both without a floor.
+
+### Changed
+
+- expert-offload reads a complete expert store file into host memory on a thread once model-template has read its
+  trunk (`ExpertOffload.read_ahead`, device-expert-cache's `BundleStore.read_ahead`; the seal waits for it),
+  beside the model's other loads instead of at `open()` on the load's own thread. Qwen3.8-Flash-Next's 66 GB store
+  took 12 s of a 55 s warm start there; started at `begin()`, beside the trunk's reads, it made the start 94 to
+  170 s.
+- The prompt cache's host tier grows as its copies need room instead of pinning its whole budget at the load
+  (`crit_plugins.prompt_tiers`): the arena starts with one slab and doubles, within its budget, when a copy finds the
+  slabs full (`HostArena.allocate`; the copy is deferred and taken up at a later call while its sequence is kept, once
+  the new slabs are touched and registered within `PIN_SHARE`), and older copies are dropped only once the arena is at
+  its budget or the host gives no more (`HostArena.growing`, `exhausted`). Qwen4-35B-A3B's engine pinned 7.5 GiB of
+  host memory at its load before it kept a prompt.
+- Bytes on their way to the device no longer stay in the OS's page cache beside their copy:
+  `crit_plugins.files.read_into` takes `cached=False` (each piece's pages dropped once read, `posix_fadvise`;
+  `crit_plugins.files.uncache`), which grouped-experts' store reads, quantized-projections' kept-matrix reads,
+  model-template's trunk prefetch and lookup-table-rows' row reads use, and `crit_plugins.disk_cache.Writes` starts
+  each kept file's write-back once it is written and syncs and drops the files once nothing is queued, as
+  lookup-table-rows' joined rows file is, piece by piece (the table keeps its own copy: a first start held the 19 GiB
+  of n-gram rows twice). A warm start of Qwen4-35B-A3B left 17.4 GiB of expert stores and 2.0 GiB of kept trunk
+  matrices in host memory, while the GPU held all of them.
+- A first start builds every crit kernel the engine's plugins declare at once, as the plugins are assembled, each in a
+  process of its own that asks no device (`crit_plugins.kernels.prebuild`, `CRIT_BUILD_CAPABILITY`); a plugin's
+  `load_kernel` waits for its build. They compiled one after another as each was first used: 13 kernels, about 6 minutes
+  of a 13-minute first start of Qwen4-35B-A3B. `crit_kernels.build.built` says whether a build exists without making it.
+- crit's CUDA kernels build in about a third of the time: a binding (the torch glue that checks tensors and calls a
+  launcher, no device code) is a .cpp the host compiler builds, and every binding takes torch from the kernel core's
+  `crit_kcore/torch.cuh` (ATen, with torch::'s names) instead of `<torch/torch.h>`, all of libtorch's C++ frontend:
+  47-63 s of nvcc a binding before, 8-11 s now. TEMPLATES.md says so for new kernels; the workbench starter does it.
+- A kernel built for an engine compiles the configurations of its shipped tuning table for the matrices that engine
+  loaded at its last start, not every one swept for every model (`crit_kernels.shipped.apply(model=, matrices=)`, each
+  structure's bench naming the shapes; a load records its facts' `matrices` under `kernel-shapes` in crit's cache,
+  `crit_plugins.kernels.use_model` / `record_shapes`). Each of those shapes gets the entry the whole table gives it; a
+  first load, with no record, builds the whole table. Qwen4-35B-A3B's mma-rows: 182 s of compiling to 58. nvcc
+  optimizes a kernel file on 4 threads (`--split-compile`, `CRIT_KERNEL_SPLIT`).
+- A kernel build asked for by several processes or threads at once is compiled once: the others wait on its lock
+  (`.locks` in the kernel cache) and find it built. A first start of Qwen4-35B-A3B compiled decode-gemv three times
+  side by side, for itself and as the alias target of fp8-block-rows and int-block-experts. A start's count of what it
+  built leaves out a cache's dot-named housekeeping (`crit_core.start`). The prebuild's processes find alias targets'
+  tuning in the engine's tuning folder, as the engine does (`CRIT_KERNEL_TUNING`).
+- decode-gemv's CUDA-core GEMV compiles a weight format a file (`gemv_<format>.cu` over `gemv_cuda.cuh`): one file of
+  60 s of nvcc, the longest of an engine's first build, is five of 3-24 s that build side by side. The same template,
+  instances and bits. TEMPLATES.md says so for kernels instantiated for many run options.
+- A kernel instantiated per weight format compiles a tuned configuration only for the formats its table names it for:
+  the tuning header says which configurations the lookup can answer for a key value (`crit_reachable_<S>_<field>`,
+  `crit_kernels.build.tuning_header`; every one in a sweep build), and mma-rows' prompt and decode tiles instantiate a
+  configuration for a format only where it is reachable (`if constexpr`). With its whole shipped table (a first start,
+  no shapes record yet) mma-rows took 213 s of nvcc instead of 315, its prompt tile 113 s instead of 195. Each shape
+  runs the configuration it ran before.
+- mma-rows compiles its prompt and decode tiles a weight format a file (`prompt_<format>.cu` over `prompt_tile.cuh`,
+  `decode_<format>.cu` over `decode_tile.cuh`, declared in `tile_formats.h`), as decode-gemv's GEMV does: the prompt
+  tile (113 s of nvcc in one file with the whole shipped table) and the decode tile (63 s) are ten files of 10-33 s
+  that build side by side. The same template, instances and bits. The pdl gate's test finds a declared kernel in the
+  headers its sources include.
+- A first start's kernel builds share one pool of compiler slots (`crit_plugins.kernels.prebuild`): a GNU make
+  jobserver, a FIFO under the kernel cache's `.jobserver` that ninja 1.13 and later joins (the ninja package's, put
+  first on the builds' PATH), and half as many kernels as cores build at a time (with a quarter, the long single-file
+  builds started last and left half the cores idle: the 9 kernels Qwen4-35B-A3B's weights wait for built in 66 s
+  instead of 72), the longest first (`crit_kernels.build.weight`: its
+  CUDA files and their bytes). A kernel of many files compiles as many at once as slots are free, where every kernel
+  had two: Qwen4-35B-A3B's 13 kernels built in 103 s instead of 148, on 6 cores and 12 threads. Without FIFOs
+  (Windows) or such a ninja, the builds run as before. A jobserver the process was given is shared as it is.
+- An engine's mixed kernels (Triton beside CUDA libraries compiled a variant at a time, paged-kv-attention's) compile
+  the variants its last load used before a request needs them: a load records them beside its shapes
+  (`crit_plugins.kernels.record_kernels`, after the warm requests and again at the close; `used()` in a kernel's
+  `_crit_cuda`), and the next start's prebuild compiles them with the kernel, side by side on the jobserver's slots
+  (`crit_kernels.build.build(variants=)`, `built(variants=)`). Two variants asked for at once compile side by side
+  instead of one after the other. Qwen4-35B-A3B's first request compiled its attention variants one by one, 41 s of a
+  first start.
+- A start builds its kernels in the order its engine's loads first asked for them (`record_kernels`' `order`), the
+  longest first where no load recorded it: Qwen4-35B-A3B's expert kernel, which its plugin waits for as the plugins
+  are made, built after the longer ones the model's weights need later, and the start waited 78 s for it before the
+  weights were read. Each later build runs a few steps lower in priority (`os.nice`, POSIX), so the cores go to the
+  kernel a plugin waits for and to the load's own work first. Where the record says which kernels the loads asked
+  for, a start builds only those: a declared kernel no load asked for (a format the checkpoint lacks) is built when a
+  load asks for it after all, not beside the ones the start waits for (Qwen4-35B-A3B's plugins declare two such
+  kernels, about two minutes of compiling each).
+- A load starts its kernel builds before the plugins' memory estimates (`memory()`), which may load a kernel:
+  partitioned-attention's loaded paged-kv-attention before the builds started, without the CUDA variant its record
+  names, which then compiled in the first request (Qwen4-35B-A3B: 24 s of a first start's 28 s of warm requests,
+  now 4.5 s).
+- A package carries its engine's kernel record (`kernel-record.json`: the matrices it loaded, the order its kernels
+  were asked for and the CUDA variants they compiled, with the GPU's compute capability; no binaries), which
+  `crit plugins decisions` writes beside the decisions record (`crit_plugins.kernels.carry`). A first start where no
+  load recorded the engine yet builds its kernels for it, as a later start does: in that order, the shipped tables'
+  entries for those matrices instead of every entry (Qwen4-35B-A3B's mma-rows table names none of its matrices), the
+  variants ahead for a GPU of that capability. A load whose matrices
+  differ from it says so and records its own (docs/SERVING.md, The start).
+- A load that builds kernels compiles the Triton kernels its engine's earlier loads compiled before its warm requests
+  call them (`crit_plugins.ahead`): Core's compile recording keeps each Triton compile's specialization
+  (`Recording.triton`, none made ahead), `record_kernels` records them beside the kernel order (a package's
+  `kernel-record.json` carries them, named without a kernel build's or plugin folder's tag, Triton's text kept as it
+  is), and the next load that builds kernels compiles each on a few threads once those builds are done and its
+  kernel's module is imported, until the load's end (`load.triton_ahead` in the engine's telemetry: how many compiled,
+  failed, were dropped). A compile there fills Triton's caches as the kernel's first call would; one that fails or is
+  still running compiles on its call as before. A warm load compiles nothing ahead: Triton's cache holds its kernels,
+  and reading them ahead only took turns from the load (17.4 s against 14.7). Qwen4-35B-A3B's first start compiled
+  102 Triton kernels one after another in its warm requests, 33 s, the modules imported half a minute to two minutes
+  before.
+- Kernel bindings read torch's headers precompiled: the first build on a machine has GCC precompile them in the
+  background (`crit_kernels.build.binding_header`, `.binding-pch` in the kernel cache, one for a compiler, torch and set
+  of host flags, the same on every GPU), and a binding compiled after that reads them, 2-2.5 s a file instead of 4-6
+  (GCC checks the precompiled header was made with this compiler and these flags, and parses the headers where not).
+  A build starts its device files first, so on a first build its bindings find the headers ready. `CRIT_KERNEL_PCH=0`:
+  off. Bindings also take the tensor and its factories from ATen, not every operator (`crit_kcore/torch.cuh`), and
+  decode-gemv's declared binding is host code (`crit_kcore/declared_records.cuh`): 22 s of nvcc to 2.
+  `crit core build` precompiles them too, and waits for it (`crit_kernels.build.precompile_bindings`, 15 s once): an
+  engine's first start began its builds before they were ready, so the bindings of the first kernels each parsed
+  torch's headers (10-14 s a file, six builds at once), and Qwen4-35B-A3B's first start compiled for 670 s of CPU
+  instead of 521 and had the kernels its weights wait for in 66 s instead of 58.5.
+- A kernel that serves several weight formats compiles the ones its engine calls (kernel.json `formats`: per format
+  the files only it needs, `[]` where it shares them; `crit_formats.h`'s `CRIT_FORMAT_<format>` 1 or 0 for the
+  dispatch; kernels/TEMPLATES.md). `record_kernels` records the formats each kernel was called with (none for one an
+  engine loads for its other calls), a package's `kernel-record.json` carries them, and a start hands them to its
+  builds (`CRIT_KERNEL_FORMATS`). A format called after all gets a build of every format with the same tuning on its
+  first call (`_crit_formats.ops_for`: the same bits, said on stderr), a build of every format made already serves
+  any formats, and a sweep, a build check for other architectures (`--arch`) and a build outside an engine compile
+  every format. decode-gemv (a file a format), mma-rows (its MXFP8, BF16 and INT4 tiles now in files of their own,
+  two a format) and grouped-experts (its format switch, the FP4 and FP8 arithmetics) declare them. Qwen4-35B-A3B's
+  NVFP4 engine calls grouped-experts with NVFP4 alone, mma-rows with NVFP4, FP8 and BF16 and decode-gemv's CUDA
+  GEMVs with none: its kernels compile for 381 s of CPU instead of 521, the ones its weights wait for are built in
+  46 s instead of 58.5, all 13 in 78 s instead of 92, and its first start is ready in 121 s instead of 134-140.
+- `crit core build` also builds Core's other native pieces for the machine (`crit.core.runtime`): its host libraries
+  (the host's pool, the device allocator: `crit_plugins.native.core_libraries`) and its CUDA extensions for the
+  machine's device (the rounds' clock and steps, `crit_plugins.rounds.core_extensions`; the handoff,
+  `crit_plugins.host.handoff_module`). They are Core's, the same for every engine there, and every first start
+  compiled them: the round extensions 39 s of CPU (nearly all of it torch's headers) beside the kernels its weights
+  wait for, the host library right before the engine was ready. A load still builds the ones it finds missing, the
+  host libraries on a thread beside its kernels (`build_core_libraries`) and the round extensions on theirs at the
+  lowest priority, since the round needs them only once the weights are loaded. Qwen4-35B-A3B's first start is ready
+  in 112 s instead of 121 and its warm start in 16.1 s instead of 17.9; the build takes about 110 s more, once.
+- A load waits for a kernel's package alone (`crit_plugins.kernels.load_kernel`): the CUDA variants its engine's last
+  load used compile after it, at the lowest priority, and a first call of one while it compiles waits for that
+  compile (a lock file beside its library) instead of compiling it again. A variant is loaded at the engine's first
+  call of it, yet the plugins' memory estimates waited for the attention kernel's flash tile, 40 s of nvcc, and the
+  weights' load after them. Qwen4-35B-A3B's first start has its memory estimates in 2.7 s instead of 42, begins
+  loading its weights at 33 s instead of 50 and is ready in 107 s instead of 112.
+- A resident lookup table spread over several files whose joined file the host's cache does not hold yet is read
+  into memory of its own, and that file is written from it once the engine serves (lookup-table-rows'
+  `_Part._join_later`, on `crit_plugins.memory`'s new `served` event), not during the load: Qwen4-35B-A3B's 20 GB of
+  n-gram rows took its first start 21-32 s beside the weights' reads that way, read alone 5.7 s. Its first start is
+  ready in 103 s instead of 107; the next start maps the joined file as before.
+- grouped-experts writes a kept store (`keep`) from the staging buffer the layer was packed into on its way to the
+  device, and `_stage` gives that buffer out again once the file is written, instead of a copy of it made on the
+  loading thread: Qwen4-35B-A3B's 40 stores of 432 MB were 10 s of copying in its first start.
+- model-template's `Checkpoint.hold(prefix, lend=True)` lends get() the held tensors (views of its memory, good until
+  the next hold) instead of copies, and the moe block lends a layer's experts to an experts plugin that packs them on
+  the host (`packs_on_host`). With the change above, Qwen4-35B-A3B's experts pack in 22 s instead of 37 and its
+  first start is ready in 98 s instead of 100, the same reply; the next start restores every store (16 s).
+- A MoE layer's experts are packed once, straight into the locked buffer their store crosses to the device from:
+  grouped-experts' `load_layer(layer, experts, format)` takes the whole layer, and `bundles.pack(..., out=)` writes a
+  bundle in place, with gate and up given apart and stacked by rows as they are written (`bundle_layout` sizes the
+  bundle). model-template's `Matrices.expert_parts` gives an expert's gate, up and down as stored, and the moe block
+  hands a layer at once to an experts plugin that loads one (`load_layer`), each expert as before otherwise. Before,
+  each expert's gate and up were stacked into a copy, packed into a bundle of its own and the bundles stacked again:
+  Qwen4-35B-A3B's layers pack in 0.12-0.23 s instead of 0.30-0.45 on the host, into the same bytes.
+- lookup-table-rows reads a resident table's rows into memory of their own on a thread of its own beside the rest of
+  the load (`_Reading`), and the rows' first use waits for it (`_Part.rows_u8`; a read that failed fails it, and
+  close() waits for the read); it registers that memory from the thread in relaxed capture mode. Qwen4-35B-A3B's
+  19 GB of n-gram rows were 5.7 s of its first start before the experts. With the change above, its first start with
+  the compiled kernels its package carries is ready in 44 s instead of 48, the same reply and the same kept stores.
+- crit_plugins.disk_cache's ledger is read again only where another process wrote it since this one did, the files
+  gone since it was read are looked for only where room is short (before evicting), and it is written on one line
+  (json's C encoder; the indented form ran the Python one): a load that keeps hundreds of files read, swept and
+  wrote the whole ledger for each of them, 800 kept files 1.1 s instead of 3.9.
+- Kept files are written on a thread of their own (`crit_plugins.disk_cache.Writes`: each written into its temporary
+  file, which then replaces it, in turn; a write that fails is forgotten), so a load goes on meanwhile:
+  quantized-projections' re-encoded trunk matrices (copied to the host on the loading thread, then written:
+  `kept_written()` and close() wait for them) and grouped-experts' stores, whose writer it replaces. Qwen4-35B-A3B's
+  trunk files were 2.5 s of its first start.
+- The moe block reads the checkpoint's identity of a layer's experts once a load and keys the layer's kept store by
+  its digest: the layer asks for its key twice and grouped-experts hashes the key at each of three uses, a layer's
+  3,072 entries through JSON each time (1.4 s of Qwen4-35B-A3B's first start). Stores kept before are packed again
+  once.
+- model-template's `Checkpoint.hold` plans its read from the names that start with the prefix, found by bisection of
+  the names sorted once (`_named`, which `identity` shares), instead of every one of the checkpoint's names a layer.
+- A MoE layer's experts pack on a thread of grouped-experts' own while the model loads the next layer's other matrices:
+  `load_layer(..., later=True)` packs into the locked buffer and sends it to the device on the caller's stream there,
+  `settle()` waits for it (the plugin's next load, restore, `_own`, forward and close call it first, the moe block
+  before its layer's experts are read and model-template after its layers), and keep() writes the store once it is
+  packed. The moe block asks for it where the plugin says `packs_later` and the checkpoint holds the layer's tensors
+  (they stay held until settled).
+- The Triton kernels a load compiles ahead compile in processes of their own, one a kernel at the lowest priority,
+  into Triton's cache folder, once every kernel build of the load has begun and the cores are idle (a third of them
+  over two seconds; where the OS does not say, once the packages are built: `crit_plugins.kernels._compile_triton`).
+  Such a process asks no device: Triton is told the GPU the record names (`crit_plugins.ahead.compile_built`). The
+  engine's threads then only load them from that cache, once those processes are done. Compiled on the engine's
+  threads, after every build, Qwen4-35B-A3B's 112 took its Python from its first request (10 s instead of 2.4);
+  now its first start is ready in 100 s instead of 103, 4 s after its weights instead of 14.
+- Core's round extensions (round clock, round steps) keep their kernels in the .cu and their torch module in a .cpp
+  the host compiler builds (`round_steps.h` between them), and a first start builds them beside the kernels as the
+  plugins are assembled: the round steps took 64 s of nvcc during the first request, each now builds in about 20 s.
+- A start that packs a model's experts reads the next layer's from the drive while it packs this one
+  (model-template's `Checkpoint.hold_next`).
+- A warm start keeps what it found at the last start of the same engine, each under everything it depends on:
+  crit serve's offer for an engine (`serve-capabilities`: the package's and model's files, the configuration, Core's
+  and the API's code), a model's safetensors inspection (`crit_core.model.inspect_model(reuse=True)`, in process and
+  in `safetensors-headers`, checked against each shard's file identity), and a served engine's first-request checks
+  and the step arena's sizing requests (`crit_core.engine.kept_checks`: the package, model, configuration, Core's and
+  the plugins' code, the Core library, torch and the device), which the load then skips and runs after it instead.
+  Qwen4-35B-A3B's warm start went from 21 s to 15.6 s.
+- A resident engine reads its model's text (tokenizer, templates, generation defaults) on a thread while the engine
+  loads, its modules imported first on the loading thread.
+- grouped-experts reads every kept store ahead of the model's layer loop on a thread of its own (`restore_ahead`,
+  given each layer's key by model-template's `MoE.ahead`), so the stores cross to the device while the trunk loads.
+  A kept store's name hashes only the code its bytes come from (`code/bundles.py` and the methods that load, pack,
+  stack and write bundles), read once a process.
+- grouped-experts packs host tensors on the host (`packs_on_host`): model-template's MoE hands it a target layer's
+  experts there and the layer's store goes to the device in one copy from locked memory, instead of each expert's
+  tensors one at a time and packed by small device operations; `keep()` writes the store on a thread of the plugin's
+  (`kept_written()`, `close()` wait for it). Re-packing Qwen4-35B-A3B's experts went from 63 s to 29 s, the stores
+  byte for byte the same.
+- quantized-projections keeps a re-encoded matrix as its tensors' raw bytes beside a JSON of their places
+  (`.bin` / `.json`), read whole into locked host memory and sent to the device one transfer a tensor; matrices kept
+  as torch.save files are encoded once more.
+- model-template's checkpoint prefetches only the trunk tensors the load before it read (a hint in crit's cache under
+  the tensors' identity): the 16-bit matrices restored as FP8 from the projections slot's cache are no longer read.
+- crit's compile watch keeps Triton's key of its own files (`triton_key`) in crit's cache while the files keep their
+  sizes and change times: 0.6 s of every start.
+- The constraints check reads a tokenizer's decoder from the decoder itself, not from the whole tokenizer written out
+  as JSON (0.3 s for a 250k vocabulary).
+- disk_cache.touch gathers its touches and enters them in the ledger at once (a second later, at the ledger's next
+  use, at exit): a load reopening hundreds of kept files read and rewrote the whole ledger for each (2.3 s of a start).
+- unobserve and the device census leave a dict's or list's scalar values out of its entries: Qwen4-35B-A3B's
+  placement plan and name map (124k names each) cost the two walks 2.5 s of a start.
+- With crit serve's round captures after the load (`CRIT_CAPTURES=background`), the load runs only the warm requests
+  the step arena is sized from (the largest prompt and score steps); the other kinds run on the captures' thread once
+  they are done, and model-template's prompt chunks are captured there too, before the rounds are released. A start of
+  Qwen4-35B-A3B ran 9 s of eager warm steps.
+- A safetensors header inspected with reuse is kept in the host's cache (cache_home safetensors-headers) under the
+  file's identity, so a later process loads it back instead of parsing it: 0.1 s instead of 1.2 s for Qwen4-35B-A3B's
+  124k records.
+- model-template's Checkpoint.identity finds a prefix's tensors by bisection over names sorted once, instead of
+  sorting all of them for each layer (1.9 s of a Qwen4-35B-A3B load).
+- lookup-table-rows holds a resident table stored in one file in the file's own pages (mapped read-only, faulted in
+  at once with `host_memory.populate`'s MADV_POPULATE_READ, registered read-only) instead of a copy beside the page
+  cache: Qwen4-35B-A3B's 20 GB of n-gram tables took 20 GB more host memory, which pushed the rest of a start's files
+  out of the page cache (starts of 49 to 68 s). A table over several files, or a device that registers no read-only
+  memory, is copied as before. A table stored in pieces (Qwen4-35B-A3B's n-gram rows: 128 tensors over five files)
+  is joined once into one file of the host's cache (`rows-<key>.bin`, under the plugin cache's ledger) and served
+  from that file's pages the same way.
+- `crit_plugins.native.extension` imports an extension an earlier process built (ninja logged its library under the
+  digest-carrying name) without torch's builder, which wrote its build file and ran ninja again at every start
+  (about 1.4 s for Core's round extension).
+- A counted method of an observed plugin (`crit_plugins.observe.Counted`) has the method's signature
+  (`__wrapped__`), so a caller that asks which arguments a slot's method takes sees them through the proxy.
+- A package whose configuration names no decisions record takes its `decisions.json` where it has one
+  (`crit_core.engine.decisions_of`; `"decisions": null` takes none, as `crit plugins decisions` loads with): a sealed
+  configuration cannot name a record added after its Eval, and every load timed its decisions again (spans and
+  width costs: about 6 s of a Qwen4-35B-A3B start).
+- A captured prompt bucket is replayed once at load (it uploads the graph), not eight times: nothing times those
+  replays any more, and they cost seconds of a load.
+- unobserve and the device memory census skip an object whose class sets `crit_holds_nothing`
+  (`crit_plugins.observe.HOLDS_NOTHING`); model-template's checkpoints set it. Both walks went through a checkpoint's
+  index, a header object for each of its tensors (200,000 for Qwen4-35B-A3B: about 9 s of its start).
+- Round and prompt-chunk captures run one eager warm-up each, two before a driver's first
+  (`crit_plugins.rounds.warm_ups`): the second gave a capture nothing and cost about 5 s of a Qwen4-35B-A3B start.
+- Captures collect garbage fully at most every 30 s (`crit_plugins.rounds.collect_before_capture`) and the young
+  generations in between: a full collection before each of a load's dozens of round and prompt-chunk captures cost
+  about 150 ms each (4.5 s of a Qwen4-35B-A3B start). Collection stays off inside a capture.
+- `crit serve` gives its engines' plugins a cache folder that lasts between starts: `plugin-cache` under crit's
+  cache home, unless `CRIT_PLUGIN_CACHE` names another (empty: none). Before, only `crit run` gave one, so an engine
+  served on its own rebuilt from the checkpoint at every start what its plugins could have reopened.
+- BUILDING_ENGINES.md's speed levers table lists captured prompt chunks (`prompt_buckets`), a recurrence's
+  `exact_rows`, partitioned-attention's `sparse_partitions`, quantized-projections' `prompt_gemm` and
+  `decode_formats`, and draft-only weights (`mtp_encode`, `draft_head`): levers engine builds found and used without
+  the table naming them.
+- PLUGINS.md's ablation report says its prefill is measured on the cases' own prompts, often a few hundred tokens,
+  and not at the long contexts Eval's certified prefill comes from: an engine build read an ablation's prefill (about
+  250 tok/s) against its certified one (1,336).
+- PLUGINS.md's ablation says how to measure a swap in a required slot: such a slot's default base is the plugin in
+  use, so no variant switches it unless `plugins.base` names the other plugin.
+- qwen4-exp-model serves `model_type` `qwen4_moe` and `qwen4_moe_text` too: the same architecture under the name its
+  released checkpoints (Qwen4-35B-A3B) give it. Engine builds of those checkpoints retargeted a copy of the plugin
+  to it themselves.
+- smoke: in exactness relaxed, a decode gap that is `rounding` (decoded through the prompt path the rows match
+  prefill) passes with a looser top-1 limit, 10% of the rows and one (5 of 48), where decode's own limit allows 6% (3
+  of 48). Rounding that is right flipped near-tied rows past decode's limit: 4 of 48 on a Qwen4-35B-A3B NVFP4 engine's
+  4096-token spans, 5 with its NVFP4 head (RTX 5090), which blocked levers the drift budget allows. A broken decode
+  kernel flips far more and still fails; so do a `fault` or no verdict, in every setting, and `strict` keeps decode's
+  limit. Test: test_smoke, 4 and 12 flipped decode rows of 48.
+
+### Fixed
+
+- A model load that fills host memory with an experts store (expert-offload's ram tier) leaves that memory to the
+  store: model-template reads its trunk ahead (`Checkpoint.prefetch`) only within what the store and 8 GiB leave,
+  else through the mappings, and frees its two layer buffers once the layers are loaded (`drop_holds`), not after
+  the warm-up. Qwen3.8-Flash-Next's first start, packing its 66 GB store, had left 1.1 to 3.0 GB of an 80 GB WSL
+  free.
+- On the library's defaults a model whose routed experts are off the device reads its lookup tables from their files:
+  at lookup-table-rows' `place: auto`, the tables device-placement's `off_device: "tables."` put in host memory left
+  the experts' `tier: auto` only what was left beside them. The whole Qwen3.8-Flash-Next held its 21.5 GB n-gram
+  table in host memory and its 66 GB of experts went to the disk tier (5.3 tok/s decode in the stress test's whole
+  checkpoint load); the published engine sets `place: files` by hand. model-template's `_tables_in_files` sends them to
+  files where an embeddings plugin reads files (`reads_files`), and counts them as nothing in `begin(host_bytes)`.
+- expert-offload's `tier: auto` no longer counts lookup tables read from their files (lookup-table-rows `place:
+  files`) as host memory its experts must leave: their rows are positioned reads whose pages the kernel takes
+  back, not memory held. Counting the whole table put Qwen3.8-Flash-Next's 66 GB of experts in a file instead
+  of host memory beside its 21.5 GB n-gram table (about 5 instead of 127 tok/s). Tables held in host memory
+  still count.
+- A native build no longer holds up the rest of the engine: a library's or an extension's compile held the lock of
+  every build and of the record (`crit_plugins.native.built`), and the host's library its own lock, so an engine's
+  report compiling the host library at the end of a first start held up its health check (`Host.failures`, every
+  step) and its memory watch for the compile. Each library builds under a lock of its own, torch's builder under one
+  for extensions, and the host's library under one the health check does not take.
+- A package's first start no longer says the engine loaded matrices its kernels were not built for: the package's
+  kernel record holds them with their keys sorted, and the check compared the text, not the shapes.
+- crit-core ships `crit_plugins/round_steps.cu`: an installed crit-core 0.29.0 left it out of its package data, so
+  `crit serve` failed on every installed engine with `FileNotFoundError` when Core built its round steps; a test now
+  holds every native source of `crit_plugins` in the package data.
+- An installed crit builds the kernels that include Core's headers (token-sampling, and every kernel with
+  `core_include` or `host_include`): the build looked for them in a crit checkout beside the kernel library, which a
+  wheel has not, so token-sampling failed to build at every engine load (about 30 s each) and rounds sampled with the
+  slower torch law. The headers now come from the Core source `crit core build` fetched and from the installed
+  `crit_plugins.host`.
+- `crit run serve --check` exits 1 when its check did not pass (failed or unverified); it exited 0 whatever the
+  check found, so a script that chained it went on to ablate a candidate that had failed.
+- `crit run next` on a created candidate names `package --source` beside `build`: a plugin package with no build step
+  is packaged from its retained source as it is, where a `build` recipe with no command to run failed its launch and
+  made the candidate a draft.
+- `crit run ... preflight` cuts a checkpoint whose index names shards in a subfolder beside its config.json: it took
+  such a checkpoint for one it could not cut (no `*.safetensors` beside the config) and skipped the preflight; the
+  check now asks the cut's own list of shards.
+- moe: a draft layer whose experts a checkpoint stores as fused 16-bit stacks (`gate_up_proj`, `down_proj`) beside
+  target experts in NVFP4 or FP8 per channel is re-encoded to the experts slot's format, as a draft layer's experts
+  stored one matrix apart already were (model-template's `Matrices.encoded_expert`); they were loaded as BF16 into a
+  slot begun in the target's format, which refused them, and the engine failed its serve check (an NVFP4 checkpoint
+  keeping its MTP layer's experts BF16).
+- `crit plugins offload --trace` replays a trace that holds a draft (MTP) layer's routes: the engine's expert cache
+  numbers a draft layer's experts past the decoder's routed layers and `crit run ... record-routes` traces them, but
+  the replay refused them as routes outside the decoder's layers. The draft layers the config declares are layers of
+  the replay's own.
+- expert-offload's `tier: auto` leaves the host memory the model's lookup tables will take: model-template tells
+  `begin()` the bytes of the tables it holds off the device (`host_bytes`: in host memory, or read in place from their
+  files), which the host memory available at `begin()` did not count yet. A model with a 21.5 GB n-gram table read
+  from its files put its experts in host memory beside it, ran the host out of memory and hung WSL.
+- `crit run next` on rung 1, which takes no Eval, says before its seal to sweep the options the next plan needs
+  (`ablate --set`) and record its routes (`record-routes`): a sealed candidate takes no attempt, and three builds
+  sealed rung 1 as told and then rebuilt it to sweep.
+- crit serve's `/v1/models` lists the default candidate first (the one `--candidate` names, else the run's selected
+  one): it listed the run's candidates in order, so a client that took the first model got candidate-0001, not the
+  engine it was served.
+- `crit plugins test` (and `crit run serve --check`'s plugin tests) logs every failed or erroring test with its
+  error's last line beneath the plugin's line; it logged only the last line of the plugin's output, which rarely named
+  the test that failed.
+- `crit models tiny` shrinks a hashed n-gram table's size keys (`ngram_vocab_size_base`, `ple_embed_dim`) with the
+  others: a tiny checkpoint of a model with n-gram rows kept the release's table size.
+- Three tensors a step made and kept past it no longer outlive Core's step pool: attention-state's device page tables
+  (now each sequence's own buffer, grown by powers of two, a closed sequence's kept as a spare), model-template's
+  prompt-cache tail row (a session's buffer, cloned when the cache marks it) and recurrent-state-recovery's
+  convolution final windows (the pool's own store). Each held a retired pool's segment until torch emptied its cache,
+  so a long prompt grew device memory a chunk at a time until it ran out (about 8 MiB a 2,048-token chunk on a dense
+  hybrid 27B engine at 200,000 tokens, RTX 5090). Test: attention-state's tests/test_kept_tables.py.
+- `crit run ... ablate` takes the engine's facts among a need's alternatives from what the checkpoint says of itself
+  (`crit_plugins.ablation.engine_facts(known=...)`, the run's `architecture_facts`): it took every alternative, so a
+  model plugin serving several model types (one of them routed) required the router and experts slots
+  (`requires_when`) of a dense engine and refused every variant.
+- Host memory locked with the CUDA driver (`crit_plugins.memory.lock_host`) that goes without `unlock_host` is
+  unregistered as its storage goes: a registration the driver kept past its memory made a later copy through new
+  memory at its addresses fail ("Copy is larger than memobj size") and a later registration there refused ("part or
+  all of the requested memory range is already mapped"). A load that failed after model-template's trunk prefetch,
+  or a grouped-experts plugin closed before its first forward, left one; in a test process grouped-experts' FP64
+  reference and later engines' loads then failed, which is why three of its device tests failed only after others.
+  grouped-experts' `close()` also lets restore()'s staging buffers go where no forward did.
+- attention-state treats a FlashInfer that fails on import with an OSError (its workspace folder under the user's
+  cache cannot be made) as an absent one; the engine's memory estimate raised it.
+
 ## [0.29.0] - 2026-12-09
 
 ### Overview

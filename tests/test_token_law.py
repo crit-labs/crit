@@ -38,6 +38,64 @@ class TokenLawTests(unittest.TestCase):
         # Core's rule: a constraint allowing only suppressed tokens keeps them selectable
         self.assertEqual(m.process(row, min_tokens=3, suppress=(3,), outputs=2, yields=True)[3], 3.0)
 
+    def test_dry_follows_cores_rule(self):
+        m = load()
+        sequence = [1, 2, 3, 4, 9, 1, 2, 3, 4, 8, 1, 2, 3]
+        rules = {"multiplier": 1.0, "base": 1.5, "allowed_length": 2, "last_n": -1, "breakers": (9,)}
+        # The end "1 2 3" repeats twice before, each time followed by 4: a match of 3, one past the allowed 2.
+        self.assertEqual(m.dry_lengths(sequence, 2, -1, (9,)), {4: 3})
+        row = [0.0] * 12
+        v = m.process(row, dry=rules, sequence=sequence)
+        self.assertEqual(v[4], -1.5)
+        self.assertEqual([x for t, x in enumerate(v) if t != 4], [0.0] * 11)
+        # A verify column's history ends with the drafts before it: staged 4 makes "1 2 3 4" repeat, followed by 8
+        # (a match of 4: 1.5 squared) and by the breaker 9, never penalized.
+        self.assertEqual(m.dry_lengths(sequence + [4], 2, -1, (9,)), {8: 4})
+        staged = m.process(row, dry=rules, sequence=sequence, staged=(4,))
+        self.assertEqual(staged, m.process(row, dry=rules, sequence=sequence + [4]))
+        self.assertEqual(staged[8], -(1.5 * 1.5))
+        # The window bounds the history; a breaker at the end leaves nothing to repeat; base 1 keeps the multiplier.
+        self.assertEqual(m.dry_lengths(sequence + [4], 2, 5, (9,)), {})
+        self.assertEqual(m.dry_lengths(sequence + [9], 2, -1, (9,)), {})
+        self.assertEqual(m.process(row, dry=dict(rules, base=1.0), sequence=sequence + [4])[8], -1.0)
+        # Without breakers the match runs through 9 and 8 alike; allowed 4 leaves a match of 3 free.
+        self.assertEqual(m.dry_lengths(sequence, 4, -1, ()), {})
+        self.assertEqual(m.dry_lengths(sequence, 1, -1, ()), {4: 3})
+        # The penalty multiplies left to right and saturates at +inf, which the clamp keeps selectable.
+        self.assertEqual(m.dry_penalty(0.8, 1.75, 3), 0.8 * 1.75 * 1.75 * 1.75)
+        self.assertEqual(m.dry_penalty(1.0, 1e300, 2), math.inf)
+        huge = m.process(row, dry=dict(rules, base=1e300), sequence=sequence + [4])
+        self.assertEqual(huge[8], -1.7976931348623157e308)
+        self.assertEqual(m.process([-math.inf] * 12, dry=rules, sequence=sequence)[4], -math.inf)
+        # Off: multiplier 0 or last_n 0.
+        self.assertEqual(m.process(row, dry=dict(rules, multiplier=0.0), sequence=sequence), row)
+        self.assertEqual(m.process(row, dry=dict(rules, last_n=0), sequence=sequence), row)
+
+    def test_dry_keeps_verification_exact(self):
+        """Under DRY each verify column's law stages the drafts before it, so greedy drafts verify to the draws plain
+        sampling makes one token at a time with the same seed."""
+        m = load()
+        sequence = [5, 6, 7, 1, 5, 6, 7, 2, 5, 6]
+        rules = {"multiplier": 2.0, "base": 1.75, "allowed_length": 1, "last_n": -1, "breakers": ()}
+        target = [0.1, 0.4, 0.3, 0.2, 0.0, -0.2, 0.1, 2.0, -1.0, 0.5]
+        for seed in range(1, 200):
+            drafts = [7, 1]
+            rows = [m.process(target, dry=rules, sequence=sequence, staged=drafts[:c]) for c in range(3)]
+            predictions = m.verify(rows, drafts, 1.0, seed=seed, position=len(sequence))
+            plain, history = [], list(sequence)
+            for c in range(3):
+                values = m.process(target, dry=rules, sequence=history)
+                plain.append(m.select(values, 1.0, seed=seed, position=len(sequence) + c))
+                if c < 2 and plain[-1] != drafts[c]:
+                    break
+                history.append(drafts[c] if c < 2 else plain[-1])
+            emitted = []
+            for c, token in enumerate(predictions):
+                emitted.append(token)
+                if c == len(drafts) or token != drafts[c]:
+                    break
+            self.assertEqual(emitted, plain)
+
     def test_full_vocabulary_and_min_p(self):
         m = load()
         row = [0.0] * 200

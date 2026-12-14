@@ -109,6 +109,15 @@ RequestOptions request_options(const char* options_json) {
     if(const auto* v = root.find("repetition_penalty"); v && !v->is_null()) sampling.repetition_penalty = v->real();
     if(const auto* v = root.find("frequency_penalty"); v && !v->is_null()) sampling.frequency_penalty = v->real();
     if(const auto* v = root.find("presence_penalty"); v && !v->is_null()) sampling.presence_penalty = v->real();
+    if(const auto* v = root.find("dry_multiplier"); v && !v->is_null()) sampling.dry_multiplier = v->real();
+    if(const auto* v = root.find("dry_base"); v && !v->is_null()) sampling.dry_base = v->real();
+    if(const auto* v = root.find("dry_allowed_length"); v && !v->is_null()) {
+        const auto n = v->u64();
+        if(n > std::numeric_limits<std::uint32_t>::max()) throw std::invalid_argument("dry_allowed_length exceeds 2^32 - 1");
+        sampling.dry_allowed_length = std::uint32_t(n);
+    }
+    if(const auto* v = root.find("dry_penalty_last_n"); v && !v->is_null()) sampling.dry_penalty_last_n = v->i64();
+    if(const auto* v = root.find("dry_breakers"); v && !v->is_null()) sampling.dry_breakers = token_array(*v, "dry_breakers");
     if(const auto* v = root.find("logit_bias"); v && !v->is_null()) {
         for(const auto& entry:v->object()) {
             Token token = 0;
@@ -256,7 +265,8 @@ int info(void* handle, char* out, int capacity) noexcept {
                 ",\"min_p\":" + (s.min_p ? "true" : "false") +
                 ",\"penalties\":" + (s.penalties ? "true" : "false") +
                 ",\"logit_bias\":" + (s.logit_bias ? "true" : "false") +
-                ",\"min_tokens\":" + (s.min_tokens ? "true" : "false") + "}}";
+                ",\"min_tokens\":" + (s.min_tokens ? "true" : "false") +
+                ",\"dry\":" + (s.dry ? "true" : "false") + "}}";
         text = merged(std::move(text), native.info);
         const auto profile = native.engine->profile();
         text.pop_back();

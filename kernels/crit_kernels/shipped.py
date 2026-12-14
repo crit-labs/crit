@@ -128,14 +128,48 @@ def fill(manifest, tuning, shipped, only=None):
     return dict(tuning, structures=structures), taken
 
 
-def apply(kernel_id, manifest, tuning, root=None, capability=None):
+def apply(kernel_id, manifest, tuning, root=None, capability=None, model=None, matrices=None):
     """fill() with the table the kernel carries for this GPU, where it carries one: (tuning, table path or None,
-    {structure: shape keys taken}). The tuning comes back checked, or the default tuning for None."""
+    {structure: shape keys taken}). The tuning comes back checked, or the default tuning for None. model and matrices:
+    a checkpoint folder and a file of the matrices an engine of it loaded (crit_kernels.model.loaded_matrices' form):
+    only the entries of the shape keys those meet (model_keys), so a build compiles the configurations the engine runs,
+    not every one the table holds for every model swept; each of its shapes gets the entry the whole table gives it (a
+    lookup takes the first entry of its key). The loaded matrices, not the checkpoint's tensors: an engine fuses and
+    re-encodes them (FP8 from BF16), and a shape guessed wrong would take the default knobs."""
     shipped, where = table(kernel_id, capability, root)
     if shipped is None:
         return (kbuild.check_tuning(manifest, tuning) if tuning else kbuild.default_tuning(manifest)), None, {}
-    filled, taken = fill(manifest, tuning, shipped)
+    only = model_keys(kernel_id, manifest, shipped, model, matrices, root) if (model and matrices) else None
+    filled, taken = fill(manifest, tuning, shipped, only=only)
     return filled, where, taken
+
+
+_model_cache = {}
+
+
+def model_keys(kernel_id, manifest, shipped, model, matrices, root=None):
+    """{structure: shape keys (text)} of the engine that loaded `matrices` (a file) of the checkpoint folder `model`, by
+    each structure's bench (shapes(), as a sweep asks it); a structure with no bench keeps every key the table names
+    for it. None, the whole table, where a bench cannot say (no bench to load, no file, a bench that fails)."""
+    from . import sweep
+    from .model import Model, loaded_matrices
+    folder, _ = kbuild.find(kernel_id, root)
+    try:
+        path = Path(matrices)
+        key = (str(Path(model).resolve()), str(path.resolve()), path.stat().st_mtime_ns)
+        if key not in _model_cache:
+            _model_cache[key] = Model(model, loaded_matrices(path))
+        found = _model_cache[key]
+        only = {}
+        for sid, spec in manifest.get("structures", {}).items():
+            if not spec.get("bench"):
+                only[sid] = keys(shipped, sid)
+                continue
+            bench = sweep._bench_class(folder, spec["bench"])
+            only[sid] = {shape_key(spec, s) for s in sweep._at_lengths(spec, bench.shapes(found))}
+        return only
+    except Exception:  # noqa: BLE001 - the whole table: what a build without them takes
+        return None
 
 
 def report_rows(shipped, structure, spec, wanted):

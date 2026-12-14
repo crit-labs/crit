@@ -17,8 +17,8 @@ MAX_TOOLS = 128  # functions one request may offer
 SAMPLING = frozenset(SAMPLING_FIELDS)   # the request fields crit's sampling law has, a capability each
 # Samplers crit's sampling law does not have, by other servers' names: (the value that turns it off, range).
 # No engine applies them, so the off value is a no-op.
-EXTRA_SAMPLING = {"typical_p": (1, 0, 1), "tfs_z": (1, 0, 1), "mirostat": (0, 0, 2),
-                  "dry_multiplier": (0, 0, float("inf")), "xtc_probability": (0, 0, 1)}
+EXTRA_SAMPLING = {"typical_p": (1, 0, 1), "tfs_z": (1, 0, 1), "mirostat": (0, 0, 2), "xtc_probability": (0, 0, 1)}
+MAX_DRY_BREAKERS = 64   # dry_sequence_breakers a request may name, each 1 to 64 characters
 SWITCHES = ("enable_thinking", "thinking")  # the TEMPLATE_KWARGS that turn a template's thinking on or off
 # OpenAI's reasoning_effort as a template's reasoning_effort: none turns thinking off, minimal and xhigh take the
 # lowest and highest it takes.
@@ -74,7 +74,9 @@ def sampling_options(body, capabilities, ignored=None):
     bounds = {"temperature": (0, 2), "top_p": (0, 1), "min_p": (0, 1),
               "frequency_penalty": (-2, 2), "presence_penalty": (-2, 2),
               "repetition_penalty": (0, float("inf")), "top_k": (0, 2**32 - 1), "seed": (0, 2**64 - 1),
-              "min_tokens": (0, 2**32 - 1)}
+              "min_tokens": (0, 2**32 - 1), "dry_multiplier": (0, float("inf")), "dry_base": (1, float("inf")),
+              "dry_allowed_length": (1, 2**32 - 1), "dry_penalty_last_n": (-1, 2**63 - 1)}
+    integers = {"seed", "top_k", "min_tokens", "dry_allowed_length", "dry_penalty_last_n"}
     for key in sorted(SAMPLING & body.keys()):
         value = body[key]
         if value is None:
@@ -87,9 +89,14 @@ def sampling_options(body, capabilities, ignored=None):
                         or int(token) > 2**31 - 1 or type(bias) not in (int, float)
                         or not -100 <= bias <= 100):
                     raise RequestError("logit_bias needs token-id keys and finite biases in [-100, 100]", param=key)
+        elif key == "dry_sequence_breakers":
+            if (not isinstance(value, list) or len(value) > MAX_DRY_BREAKERS
+                    or not all(isinstance(piece, str) and 1 <= len(piece) <= 64 for piece in value)):
+                raise RequestError(f"dry_sequence_breakers must be a list of at most {MAX_DRY_BREAKERS} strings of 1 "
+                                   "to 64 characters", param=key)
         else:
             low, high = bounds[key]
-            if (type(value) not in ((int,) if key in {"seed", "top_k", "min_tokens"} else (int, float))
+            if (type(value) not in ((int,) if key in integers else (int, float))
                     or not low <= value <= high or (key in {"top_p", "repetition_penalty"} and value == 0)
                     or (type(value) is float and not math.isfinite(value))):
                 raise RequestError(f"Invalid {key}: expected a finite number in [{low}, {high}]"

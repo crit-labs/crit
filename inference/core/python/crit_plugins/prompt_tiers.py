@@ -20,15 +20,17 @@ memory wait for the copies still reading it: on the device (the engine's stream 
 pages are reused only by work on that stream, on the host where a pool's memory may go elsewhere (an elastic range
 gives its backing back, a borrower takes freed pages).
 
-The host arena. One pinned host arena per engine (HostArena), in slabs registered with the driver (cudaHostRegister
-of ordinary memory, several times faster than pinned allocations where the driver is slow to give them), prepared to
-its budget as the engine loads: a thread of its own maps the slabs and touches their pages, and the engine's thread
-registers them at the cache's first call (the engine's warm-up). Registering is the engine thread's, between its
-steps: a CUDA call from another thread during a graph capture breaks the capture, and the driver holds a lock while it
+The host arena. One pinned host arena per engine (HostArena), in slabs registered with the driver (cudaHostRegister of
+ordinary memory, several times faster than pinned allocations where the driver is slow to give them), grown as copies
+need room, up to its budget: a slab at the engine's load (its warm-up measures the link with it), then twice the size
+each time a copy finds the slabs full, slabs a thread of its own maps and touches while the copy waits (deferred,
+taken up again at a later call while its sequence is kept). Registering is the engine thread's, between its steps: a
+CUDA call from another thread during a graph capture breaks the capture, and the driver holds a lock while it
 registers memory (for as long as it faults pages in: seconds for a GiB of untouched memory, tens of milliseconds for a
-touched slab), which stalls the engine's launches. So the host pins its whole budget once the engine loaded, and
-nothing grows while it serves (but a slab for a region larger than a slab, within PIN_SHARE of its time). A block's host copy lives in the arena, least recently
-used first out; blocks the host drops are on disk (written behind) or gone.
+touched slab), which stalls the engine's launches; so a touched slab is registered within PIN_SHARE of the engine
+thread's time. The host's memory then holds what the copies hold: an arena pinned whole at the load held 7.5 GiB of a
+78 GiB host before a prompt was kept. A block's host copy lives in the arena, least recently used first out once the
+arena is at its budget; blocks the host drops are on disk (written behind) or gone.
 
 Restore. A prompt that shares more with the tiers than with the device's kept sequences gets the matched blocks copied
 into freshly taken pages: each block from the arena into the staging buffer and scattered into its slots, on a side
@@ -124,6 +126,7 @@ class HostArena:
         self.budget, self.pinned = max(0, int(budget)), bool(pinned)
         self.slab = max(ALIGN, min(_align(slab), _align(self.budget))) if self.budget else 0
         self.slabs, self.used, self.target = [], 0, 0
+        self.exhausted = False             # the host had no more memory for a slab: the arena grows no further
         self.ready = []                    # touched slabs waiting for pin() (pinned arenas)
         self.larger = 0                    # a region larger than a slab that found no room: the next slab holds it
         self.pending = []                  # (event, region): freed once the event is done
@@ -145,7 +148,7 @@ class HostArena:
     def want(self, nbytes):
         """Grow to `nbytes` (within the budget): the arena's thread prepares the slabs."""
         target = min(self.budget, _align(nbytes, self.slab or ALIGN))
-        if target <= self.target or self._closed:
+        if target <= self.target or self._closed or self.exhausted:
             return
         self.target = target
         if self._thread is None:
@@ -190,7 +193,7 @@ class HostArena:
                     with self._grown:
                         self._grown.notify_all()
                     if any(found is None for found in made):
-                        self.target = self.prepared   # the host has no more: stop where it is
+                        self.target, self.exhausted = self.prepared, True   # the host has no more: stop where it is
                         break
                 with self._grown:
                     self._grown.notify_all()
@@ -238,8 +241,13 @@ class HostArena:
                 self._grown.wait(0.1)
         self.pin()
 
+    def growing(self):
+        """Whether more room is on its way: a slab allocate() asked for is being touched or waits for pin()."""
+        return bool(self.ready) or (self.prepared < self.target and not self._closed)
+
     def allocate(self, nbytes):
-        """A region of nbytes (rounded up to ALIGN), or None where no slab has room now."""
+        """A region of nbytes (rounded up to ALIGN), or None where no slab has room now: then the arena grows to
+        twice its size (by the region at least) within its budget, for a later call."""
         nbytes = _align(nbytes)
         with self._lock:
             self._reclaim()
@@ -252,9 +260,10 @@ class HostArena:
                             slab.free[i] = (offset + nbytes, size - nbytes)
                         self.used += nbytes
                         return Region(slab, offset, nbytes)
-            if nbytes > self.slab and nbytes <= self.budget - self.prepared:
-                self.larger = max(self.larger, nbytes)
-                self.want(self.prepared + nbytes)
+            if nbytes <= self.budget - self.prepared and self.prepared >= self.target:
+                if nbytes > self.slab:
+                    self.larger = max(self.larger, nbytes)
+                self.want(self.prepared + max(nbytes, self.slab, self.prepared))   # doubled: few rounds
         return None
 
     def free(self, region, event=None, defer=False):
@@ -565,7 +574,8 @@ class PromptTiers:
         self.host_reuse = any(callable(getattr(p, "tier_reuse", None)) and p.tier_reuse() == "host"
                               for p in self.pools + self.states)
         self.arena = HostArena(budget, pinned=self.cuda)
-        self.arena.want(budget)   # touched while the engine loads, registered at the cache's first call (its warm-up)
+        # a slab touched while the engine loads, registered at the cache's first call (its warm-up); more as copies ask
+        self.arena.want(self.arena.slab)
         self._tick, self._credit = None, 0.0
         if self.cuda:
             low, high = torch.cuda.Stream.priority_range()
@@ -588,8 +598,8 @@ class PromptTiers:
 
     def tick(self):
         """At each of the cache's calls (the engine's thread, between its steps): the arena's touched slabs
-        registered, all of them at the first call (the engine's warm-up as it loads), later (a slab for a region
-        larger than the others) within PIN_SHARE of the engine thread's time since the last call, PIN_CREDIT at most
+        registered, the first at the first call (the engine's warm-up as it loads), later ones (the arena grown for
+        copies that found it full) within PIN_SHARE of the engine thread's time since the last call, PIN_CREDIT at most
         per call."""
         arena = self.arena
         if self._root is None and self.serving():
@@ -599,7 +609,7 @@ class PromptTiers:
         if arena is None or not arena.pinned:
             return
         now = time.perf_counter()
-        if self._tick is None:   # the first call: the whole arena, before the engine serves
+        if self._tick is None:   # the first call: the slab the load touched, before the engine serves
             arena.wait()
             self._probe()
         elif arena.ready:
@@ -1007,10 +1017,13 @@ class PromptTiers:
 
     def _room(self, nbytes):
         """An arena region of nbytes, the least recently used host copies dropped for it (those already on disk,
-        or with no disk; never one a copy, a restore or the writer still uses)."""
+        or with no disk; never one a copy, a restore or the writer still uses) once the arena is at its budget; None
+        while it grows for it (the copy is taken up at a later call)."""
         if self.arena is None or not self.arena.budget:
             return None
         found = self.arena.allocate(nbytes)
+        if found is None and self.arena.growing():
+            return None
         while found is None:
             with self._lock:   # the disk writer drops copies too
                 victim = next((c for c in self.lru.values() if self._droppable(c)), None)

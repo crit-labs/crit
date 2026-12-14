@@ -28,7 +28,7 @@
 // fill: the plan's copies (key -> slot), bundle words loaded from the store's device address (registered host memory
 // read over the link) and stored into the slots, by a fixed grid that exits once the copies are done. fill_program:
 // the same from a store in another layout (expert_store.csf_layout: CSF scales), rebuilt into the slot layout.
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>

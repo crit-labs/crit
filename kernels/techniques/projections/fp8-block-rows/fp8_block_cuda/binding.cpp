@@ -3,7 +3,7 @@
 // them. E4M3 codes travel as uint8 tensors.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 #include <algorithm>
 

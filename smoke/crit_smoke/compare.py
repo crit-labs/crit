@@ -24,6 +24,12 @@ DECODE = {
     "loose": {"tie": 0.25, "mean": 0.5, "big": 1.0, "big_share": 0.06, "disagree_share": 0.06, "free": 1},
     "strict": TOLERANCES["strict"],
 }
+# A decode gap that is rounding (decoded through the prompt path the rows match prefill), priced by Eval's drift budget
+# in exactness relaxed, keeps a looser top-1 limit: 10% of the rows beyond `free`, 5 of smoke's 48. Rounding that is
+# right flipped near-tied rows past decode's 3: 4 of 48 on a 35B MoE NVFP4 engine's 4096-token spans, 5 with its
+# NVFP4 head (RTX 5090). A broken decode kernel moves more: the expert-offload engine above 6 of 48 rows over 1 nat, a
+# decode that flips its top-1 (tests/test_smoke.py) every row.
+ROUNDING = {**DECODE["loose"], "disagree_share": 0.10}
 
 
 def margin(row):

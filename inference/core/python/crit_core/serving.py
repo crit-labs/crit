@@ -54,12 +54,17 @@ reply so far, within the same output cap.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import array
 import base64
 import sys
 
+# DRY's request fields (Core's sampling rules, inference/core/src/sampling/README.md#dry): its breakers come as pieces
+# of text, which ResidentChat turns into the token ids Core's law takes (dry_breaker_ids).
+DRY_FIELDS = ("dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "dry_sequence_breakers")
+DRY_SEQUENCE_BREAKERS = ("\n", ":", "\"", "*")   # the breakers of a request that names none, other servers' default
 SAMPLING = ("temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty",
-            "repetition_penalty", "logit_bias", "min_tokens")
+            "repetition_penalty", "logit_bias", "min_tokens") + DRY_FIELDS
 # The package capabilities a resident package declares and crit serve reads (docs/SERVING.md), each named once here;
 # a request's sampling field `name` has its own, sampling_capability(name).
 JSON_CAPABILITY = "chat-json-v1"
@@ -121,6 +126,29 @@ TEMPLATE_KWARGS_CAPABILITY = "chat-template-kwargs-v1"
 # switches chat templates read (enable_thinking or thinking) and a reasoning effort (reasoning_effort).
 TEMPLATE_KWARGS = {"enable_thinking": (False, True), "thinking": (False, True),
                    "reasoning_effort": ("low", "medium", "high")}
+
+
+def dry_breaker_ids(tokenizer, pieces):
+    """The ids of the tokens whose text holds one of `pieces` (DRY's sequence breakers), sorted: a token is a breaker
+    when the bytes it stands for (Tokenizer.token_bytes) contain a piece's UTF-8 bytes. Cached per tokenizer."""
+    return _breaker_ids(tokenizer, tuple(pieces))
+
+
+@lru_cache(maxsize=16)
+def _breaker_ids(tokenizer, pieces):
+    needles = [piece.encode("utf-8") for piece in pieces if piece]
+    return tuple(t for t, data in enumerate(tokenizer.token_bytes()) if any(n in data for n in needles))
+
+
+def dry_options(sampling, tokenizer):
+    """A request's sampling as Core's law takes it: with any DRY field set, its dry_sequence_breakers (else
+    DRY_SEQUENCE_BREAKERS) become dry_breakers, the token ids of `tokenizer` that hold them."""
+    if not any(key in sampling for key in DRY_FIELDS):
+        return sampling
+    out = {key: value for key, value in sampling.items() if key != "dry_sequence_breakers"}
+    pieces = sampling.get("dry_sequence_breakers")
+    out["dry_breakers"] = list(dry_breaker_ids(tokenizer, DRY_SEQUENCE_BREAKERS if pieces is None else pieces))
+    return out
 
 
 def sampling_capability(name):
@@ -828,6 +856,7 @@ class ResidentChat:
         if unsupported:
             raise ValueError("This engine does not apply sampling field(s): " + ", ".join(unsupported))
         sampling = served_sampling(getattr(self, "default_sampling", None), sampling, self.sampling)
+        sampling = dry_options(sampling, self.text.tokenizer)
         alternatives = request.get("logprobs")
         if alternatives is not None and not self.logprobs:
             raise ValueError("This engine does not report log-probabilities")
@@ -1139,7 +1168,8 @@ class ResidentChat:
         pass
 
 
-__all__ = ["ResidentChat", "PreparedPrompt", "RequestRejected", "ContextExceeded", "SAMPLING", "JSON_CAPABILITY",
+__all__ = ["ResidentChat", "PreparedPrompt", "RequestRejected", "ContextExceeded", "SAMPLING", "DRY_FIELDS",
+           "DRY_SEQUENCE_BREAKERS", "dry_breaker_ids", "dry_options", "JSON_CAPABILITY",
            "RESIDENT_CAPABILITY", "STREAM_CAPABILITY", "CONFIG_CAPABILITY", "IMAGES_CAPABILITY", "CONCURRENT_CAPABILITY",
            "TOOLS_CAPABILITY", "STRICT_TOOLS_CAPABILITY", "TOOL_STREAM_CAPABILITY", "TOOL_CHOICE_CAPABILITY",
            "TOOL_TEMPLATE_CAPABILITY", "CONSTRAINTS_CAPABILITY", "GRAMMAR_CAPABILITY", "LOGPROBS_CAPABILITY",

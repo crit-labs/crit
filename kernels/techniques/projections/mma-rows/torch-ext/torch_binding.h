@@ -2,7 +2,7 @@
 
 #include <optional>
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // out [M][N] (FP32, BF16 or FP16) = x [M][K] (M 1..64, BF16) times the matrix w (weights: 0 NVFP4 codes [N][K / 2]
 // with E4M3 block scales and row_scale = one over each row's global scale; 1 FP8 E4M3 [N][K] with row_scale; 2 MXFP8

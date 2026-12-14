@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from crit_plugins.testing import PluginTestCase
@@ -475,6 +476,125 @@ class CheckpointTests(PluginTestCase):
             with self.assertRaisesRegex(ValueError, "a.weight is in model-00001-of-00002.safetensors and in again"):
                 checkpoint.Checkpoint(root)
 
+    def test_prefetched_tensors_are_the_mappings_tensors_read_at_once(self):
+        # A model's trunk is prefetched (prefetch): read in parallel pieces into memory of the checkpoint's own,
+        # neighbours read as one range. Every prefetched tensor is the one the shard's mapping gives, in dtype, shape
+        # and bits, a host copy is the caller's own, and drop_prefetched serves the mappings again.
+        try:
+            import torch
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch and safetensors")
+        import tempfile
+        checkpoint = template("checkpoint")
+        g = torch.Generator().manual_seed(7)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first = {"a.weight": torch.randint(0, 255, (33, 77), generator=g, dtype=torch.uint8),
+                     "a.scale": torch.randn(33, 5, generator=g).to(torch.bfloat16),
+                     "b.weight": torch.randn(4097, generator=g).to(torch.float8_e4m3fn),
+                     "c.global": torch.tensor(0.25), "d.weight": torch.randn(9000, generator=g)}
+            second = {"e.words": torch.randint(-9, 9, (3, 1), generator=g, dtype=torch.int32),
+                      "f.weight": torch.randn(7, 3, generator=g, dtype=torch.float64)}
+            save_file(first, str(root / "model-00001-of-00002.safetensors"))
+            save_file(second, str(root / "model-00002-of-00002.safetensors"))
+            ck = checkpoint.Checkpoint(root)
+            mapped = {name: ck.get(name, "cpu").clone() for name in ck.names()}
+            fetched = [n for n in ck.names() if n != "d.weight"]
+            from unittest import mock
+            self.enterContext(mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": str(root / "cache")}))
+            for gap in (0, 1 << 20):   # each tensor a range of its own, then the neighbours as one
+                read = ck.prefetch(fetched, gap=gap)
+                self.assertGreaterEqual(read, sum(ck.nbytes(n) for n in fetched))
+                self.assertEqual(sorted(ck._fetched), sorted(fetched))
+                for name, want in mapped.items():
+                    found = ck.get(name, "cpu")
+                    self.assertEqual((found.dtype, tuple(found.shape)), (want.dtype, tuple(want.shape)), name)
+                    self.assertEqual(found.view(-1).view(torch.uint8).tolist() if found.dim() else found.item(),
+                                     want.view(-1).view(torch.uint8).tolist() if want.dim() else want.item(), name)
+                ck.get("a.weight", "cpu").fill_(0)   # the caller's copy: the memory keeps its bytes
+                self.assertTrue(torch.equal(ck.get("a.weight", "cpu"), mapped["a.weight"]))
+                ck.drop_prefetched()
+                self.assertEqual((ck._fetched, ck._prefetched), ({}, None))
+            ck.close()
+            del mapped, found, want
+            import gc
+            gc.collect()
+
+    def test_a_prefetch_reads_what_the_load_before_it_read_and_the_rest_from_the_mappings(self):
+        # drop_prefetched keeps the names a load read of those prefetched (a matrix restored from the projections
+        # slot's own cache is never read); the next prefetch of the same tensors reads only those, and a name it
+        # left out is the mapping's tensor all the same, which the hint then takes again. A rewritten file is
+        # another checkpoint: its first prefetch reads everything.
+        try:
+            import torch
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch and safetensors")
+        import tempfile
+        from unittest import mock
+        checkpoint = template("checkpoint")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.enterContext(mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": str(root / "cache")}))
+            tensors = {f"{n}.weight": torch.full((64,), float(i)) for i, n in enumerate("abcd")}
+            save_file(tensors, str(root / "model.safetensors"))
+            names = sorted(tensors)
+            ck = checkpoint.Checkpoint(root)
+            ck.prefetch(names)
+            self.assertEqual(sorted(ck._fetched), names, "no hint yet: every name")
+            for name in ("a.weight", "c.weight"):
+                ck.get(name, "cpu")
+            ck.drop_prefetched()
+            ck.prefetch(names)
+            self.assertEqual(sorted(ck._fetched), ["a.weight", "c.weight"])
+            self.assertTrue(torch.equal(ck.get("b.weight", "cpu"), tensors["b.weight"]), "left out: the mapping's")
+            ck.get("a.weight", "cpu")
+            ck.drop_prefetched()
+            ck.prefetch(names)
+            self.assertEqual(sorted(ck._fetched), ["a.weight", "b.weight"])
+            ck.drop_prefetched()
+            ck.close()
+            import time
+            time.sleep(0.01)
+            save_file(tensors, str(root / "model.safetensors"))
+            os.utime(root / "model.safetensors", ns=(time.time_ns() + 10**9,) * 2)
+            again = checkpoint.Checkpoint(root)
+            again.prefetch(names)
+            self.assertEqual(sorted(again._fetched), names, "another file: no hint")
+            again.drop_prefetched()
+            again.close()
+
+    def test_a_prefetch_past_its_budget_reads_nothing_and_keeps_the_hint(self):
+        # A host an experts store is about to fill gives the trunk's read ahead a budget: a read that would take more
+        # reads nothing, every tensor is the mapping's, and the names the load before read stay the next one's hint.
+        try:
+            import torch
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch and safetensors")
+        import tempfile
+        from unittest import mock
+        checkpoint = template("checkpoint")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.enterContext(mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": str(root / "cache")}))
+            tensors = {f"{n}.weight": torch.full((64,), float(i)) for i, n in enumerate("abcd")}
+            save_file(tensors, str(root / "model.safetensors"))
+            names = sorted(tensors)
+            ck = checkpoint.Checkpoint(root)
+            ck.prefetch(names)
+            ck.get("a.weight", "cpu")
+            ck.drop_prefetched()
+            self.assertEqual(ck.prefetch(names, budget=0), 0)
+            self.assertEqual((ck._fetched, ck._prefetched), ({}, None))
+            self.assertTrue(torch.equal(ck.get("b.weight", "cpu"), tensors["b.weight"]), "the mapping's")
+            ck.drop_prefetched()
+            self.assertGreater(ck.prefetch(names, budget=1 << 30), 0)
+            self.assertEqual(sorted(ck._fetched), ["a.weight"], "the hint of the load before the skipped one")
+            ck.drop_prefetched()
+            ck.close()
+
     def test_held_tensors_are_the_mappings_tensors_read_past_the_page_cache(self):
         # A layer's experts are held before they are read one by one (hold): direct reads at a queue depth into
         # memory of the checkpoint's own. Every held tensor is the one the shard's mapping gives, in dtype, shape
@@ -513,7 +633,34 @@ class CheckpointTests(PluginTestCase):
                                      name)
                 ck.release()
                 self.assertEqual(ck._held, {})
+            # lent (hold(lend=True)): the held memory itself where the tensor's offset keeps its element alignment, the
+            # same tensor; a copy otherwise and without lend
+            for lend in (False, True):
+                ck.hold("layers.0.experts.", lend=lend)
+                for name in held:
+                    found, at = ck.get(name, "cpu"), ck._held[name]
+                    self.assertTrue(torch.equal(found.contiguous().view(-1).view(torch.uint8),
+                                                mapped[name].contiguous().view(-1).view(torch.uint8)), name)
+                    before = found.contiguous().view(-1).view(torch.uint8)[0].item()
+                    ck._buffer[at] ^= 0xFF
+                    after = found.contiguous().view(-1).view(torch.uint8)[0].item()
+                    ck._buffer[at] ^= 0xFF
+                    self.assertEqual(after != before, lend and at % found.element_size() == 0, (name, lend))
+                ck.release()
             self.assertEqual(ck.hold("layers.9."), 0)   # nothing of that name: the mappings serve
+            # hold_next reads a prefix ahead on a thread: the hold of the same prefix takes it, another reads its own
+            for ahead, then in (("layers.1.experts.", "layers.1.experts."), ("layers.1.experts.", "layers.0.experts."),
+                                ("layers.0.experts.", "layers.0.experts.")):
+                ck.hold("layers.0.experts.")
+                ck.hold_next(ahead)
+                want_held = [name for name in ck.names() if name.startswith(then)]
+                self.assertEqual(ck.hold(then), sum(ck.nbytes(name) for name in want_held), (ahead, then))
+                self.assertEqual(sorted(ck._held), sorted(want_held))
+                for name in want_held:
+                    self.assertTrue(torch.equal(ck.get(name, "cpu").contiguous().view(-1).view(torch.uint8),
+                                                mapped[name].contiguous().view(-1).view(torch.uint8)), name)
+                ck.release()
+            ck.hold_next("layers.1.experts.")   # left in flight: close waits for it
             ck.close()
             # Tensors read in place keep the files mapped, and Windows deletes no mapped file.
             del mapped, found, want
@@ -658,6 +805,133 @@ class CheckpointTests(PluginTestCase):
             del matrices, gate_up, down
             import gc
             gc.collect()
+
+    def test_an_experts_gate_and_up_are_handed_apart_as_expert_stacks_them(self):
+        # expert_parts: an expert's matrices as stored, gate and up apart (an experts plugin's load_layer stacks them
+        # as it packs them), the tensors expert() stacks by rows; gate and up stored in two formats are refused.
+        try:
+            import torch
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch and safetensors")
+        import tempfile
+        checkpoint = template("checkpoint")
+        g = torch.Generator().manual_seed(3)
+        inter, hidden, tensors = 16, 64, {}
+        for name, rows, cols in (("gate_proj", inter, hidden), ("up_proj", inter, hidden), ("down_proj", hidden, inter)):
+            at = f"q.experts.0.{name}."
+            tensors[at + "weight"] = torch.randint(0, 256, (rows, cols // 2), dtype=torch.uint8, generator=g)
+            tensors[at + "weight_scale"] = (torch.rand(rows, cols // 16, generator=g) + 0.5).to(torch.float8_e4m3fn)
+            tensors[at + "weight_scale_2"] = torch.rand((), generator=g) + 0.5
+            tensors[at + "input_scale"] = torch.tensor(2.0)
+            tensors[f"b.experts.0.{name}.weight"] = torch.randn(rows, cols, generator=g).bfloat16()
+        tensors["m.experts.0.gate_proj.weight"] = tensors["b.experts.0.gate_proj.weight"]
+        for key in ("weight", "weight_scale", "weight_scale_2"):
+            tensors[f"m.experts.0.up_proj.{key}"] = tensors[f"q.experts.0.up_proj.{key}"]
+        tensors["m.experts.0.down_proj.weight"] = tensors["b.experts.0.down_proj.weight"]
+        with tempfile.TemporaryDirectory() as folder:
+            save_file({name: value.clone() for name, value in tensors.items()}, str(Path(folder) / "model.safetensors"))
+            ck = checkpoint.Checkpoint(Path(folder))
+            matrices = checkpoint.Matrices(ck, None, {}, "cpu")
+            names = [f"q.experts.0.{name}" for name in ("gate_proj", "up_proj", "down_proj")]
+            fmt, gate_up, down = matrices.expert(*names)
+            kind, (gate, up), down_part = matrices.expert_parts(*names, "cpu")
+            self.assertEqual((kind, fmt), ("nvfp4", "nvfp4"))
+            for key in ("weight", "scale"):
+                self.assertTrue(torch.equal(torch.cat([gate[key], up[key]]).view(torch.uint8),
+                                            gate_up[key].view(torch.uint8)), key)
+            self.assertTrue(torch.equal(torch.cat([part["global_scale"].expand(inter) for part in (gate, up)]),
+                                        gate_up["global_scale"]))
+            self.assertEqual(float(gate["input_scale"]), float(gate_up["input_scale"]))
+            self.assertTrue(all(torch.equal(down_part[key].view(torch.uint8) if key == "scale" else down_part[key],
+                                            down[key].view(torch.uint8) if key == "scale" else down[key])
+                                for key in down))
+            names = [f"b.experts.0.{name}" for name in ("gate_proj", "up_proj", "down_proj")]
+            fmt, gate_up, down = matrices.expert(*names)
+            kind, (gate, up), down_part = matrices.expert_parts(*names)
+            self.assertEqual((kind, fmt), ("bf16", "bf16"))
+            self.assertTrue(torch.equal(torch.cat([gate, up]), gate_up) and torch.equal(down_part, down))
+            with self.assertRaisesRegex(ValueError, "different formats"):
+                matrices.expert_parts(*[f"m.experts.0.{name}" for name in ("gate_proj", "up_proj", "down_proj")])
+            ck.close()
+            del matrices, gate_up, down, gate, up, down_part
+            import gc
+            gc.collect()
+
+    def test_a_draft_layers_16_bit_stacks_re_encode_as_its_experts_stored_apart_do(self):
+        # A draft layer whose experts a checkpoint stores as 16-bit stacks beside target experts in another format
+        # (an NVFP4 checkpoint keeping its MTP layer's experts BF16): each expert of the stack reaches the slot in the
+        # slot's format with the same bits as the same expert stored one matrix apart and re-encoded.
+        try:
+            import torch
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch and safetensors")
+        import tempfile
+        checkpoint = template("checkpoint")
+        g = torch.Generator().manual_seed(3)
+        inter, hidden = 16, 64
+        gate, up = (torch.randn(inter, hidden, generator=g).to(torch.bfloat16) for _ in range(2))
+        down = torch.randn(hidden, inter, generator=g).to(torch.bfloat16)
+        with tempfile.TemporaryDirectory() as folder:
+            save_file({"e.0.gate_proj.weight": gate, "e.0.up_proj.weight": up, "e.0.down_proj.weight": down},
+                      str(Path(folder) / "model.safetensors"))
+            ck = checkpoint.Checkpoint(Path(folder))
+            matrices = checkpoint.Matrices(ck, None, {}, "cpu")
+            for want in ("nvfp4", "fp8:channel"):
+                fmt, gate_up, down_t = matrices.encoded_expert(torch.cat([gate, up]), down, want)
+                apart = matrices.expert("e.0.gate_proj", "e.0.up_proj", "e.0.down_proj", want)
+                self.assertEqual(fmt, apart[0], want)
+                for got, expected in ((gate_up, apart[1]), (down_t, apart[2])):
+                    self.assertEqual(set(got), set(expected), want)
+                    for key, value in got.items():
+                        if hasattr(value, "view"):
+                            self.assertTrue(torch.equal(value.float(), expected[key].float()), (want, key))
+            with self.assertRaisesRegex(ValueError, "re-encode to bf16, nvfp4 or fp8:channel"):
+                matrices.encoded_expert(torch.cat([gate, up]), down, "mxfp8")
+            ck.close()
+            del matrices, gate_up, down_t, apart
+            import gc
+            gc.collect()
+
+
+class HostTablesTests(unittest.TestCase):
+    def test_the_tables_held_off_the_device_are_what_an_experts_tier_leaves_of_host_memory(self):
+        # The lookup tables the load holds in host memory off the device take host memory after the experts plugin
+        # chooses its tier: begin(host_bytes) is told their bytes. Tables read in place from their files take only
+        # page cache the kernel can take back: they count nothing.
+        from types import SimpleNamespace
+        model = template("model")
+        tensors = {"tables.ngram": 6 << 30, "tables.embed_tokens": 1 << 30, "head": 1 << 30}
+
+        def found(place, off_device=(), offload=False, reads_files=False):
+            plan = {name: ("host" if any(name.startswith(p) for p in off_device) else "device") for name in tensors}
+            parts = {"embeddings": SimpleNamespace(place=place, reads_files=reads_files),
+                     "placement": SimpleNamespace(prefixes=list(off_device), plan=lambda tensors, budget: dict(plan))}
+            got = SimpleNamespace(parts=parts, offload=offload)
+            got._tables_in_files = lambda: model.ComposedModel._tables_in_files(got)
+            return got
+
+        def held(*args, **kwargs):
+            return model.ComposedModel._host_tables(found(*args, **kwargs), tensors)
+        self.assertEqual(held("device", ["tables."]), 0)
+        self.assertEqual(held("host"), 7 << 30)
+        self.assertEqual(held("files"), 0)
+        self.assertEqual(held("auto", ["experts.", "tables.ngram"]), 6 << 30)
+        self.assertEqual(held("auto"), 0)   # no off_device: every table on the device
+        # Experts off the device take the host memory: at auto, an embeddings plugin that reads tables from their
+        # files reads them there, and they leave the experts' tier all of it. One that holds every table
+        # (memory-table-rows) keeps them in host memory, counted.
+        self.assertEqual(held("auto", ["tables."], offload=True, reads_files=True), 0)
+        self.assertEqual(held("auto", ["tables."], offload=True), 7 << 30)
+        self.assertEqual(held("auto", ["tables."], reads_files=True), 7 << 30)
+        with mock.patch.object(model, "_host_available", return_value=64 << 30):
+            placed = model.ComposedModel._place_groups(found("auto", ["tables."], offload=True, reads_files=True),
+                                                       dict(tensors), 32 << 30)
+            self.assertEqual(placed, {"tables.ngram": "files", "tables.embed_tokens": "files", "head": "device"})
+            placed = model.ComposedModel._place_groups(found("auto", ["tables."], reads_files=True), dict(tensors),
+                                                       32 << 30)
+            self.assertEqual(placed["tables.ngram"], "host")
 
 
 class _Batch:

@@ -2,7 +2,8 @@
 
 Each chart has two panels, sampled decode and prefill, with one point per Eval-measured candidate from the case
 study's candidate table, in the style of case-qwen-speed.svg (a grey that reads on GitHub's light and dark themes,
-crit's red for the engine). A hollow point is a candidate that missed a gate. Edit CHARTS and rerun to redraw.
+crit's red for the engine). A hollow point is a candidate that missed a gate. A chart whose points are not Eval
+results names what measured them (`measured`, `prefill_title`). Edit CHARTS and rerun to redraw.
 """
 
 from pathlib import Path
@@ -30,10 +31,12 @@ CHARTS = {
     },
     "case-qwen-flash-next.svg": {
         "title": "Qwen3.8-Flash-Next candidates",
-        "note": ["Each point is one Eval-measured candidate, by its number (candidate 1 had no Eval).",
-                 "200,000 tokens of context, sampled decode."],
-        "points": [("2", 64.7, 819, True), ("3", 80.4, 1481, True), ("4", 96.8, 1636, True), ("5", 108.3, 1487, True)],
-        "decode_step": 25, "prefill_step": 500,
+        "note": ["Each point is one candidate measured by crit run ablate on Eval's six speed cases (short prompts,",
+                 "so prefill here is short-prompt prefill; candidate 1 ran other cases). Sampled decode."],
+        "measured": "each candidate measured by crit run ablate on Eval's speed cases",
+        "prefill_title": "Prefill, short prompts",
+        "points": [("2", 97.9, 224, True), ("3", 106.9, 235, True), ("4", 117.1, 248, True), ("5", 123.2, 278, True)],
+        "decode_step": 25, "prefill_step": 100,
     },
     "case-nemotron-holdout.svg": {
         "title": "Nemotron 3.5 Super VL candidates",
@@ -82,7 +85,7 @@ def panel(x0, heading, values, labels, solid, step, unit):
         out.append(f'<circle cx="{x:.1f}" cy="{y(val):.1f}" r="4.5" class="{"d-a" if ok else "g-a"}"/>')
         out.append(f'<text x="{x:.1f}" y="{y(val) - 10:.1f}" class="n" text-anchor="middle">{label}</text>')
     last = values[-1]
-    shown = f"{last:,.1f}" if last < 1000 else f"{last:,.0f}"
+    shown = f"{last:,.1f}" if last < 1000 and not isinstance(last, int) else f"{last:,.0f}"
     out.append(f'<text x="{x1 - 6}" y="{BOTTOM + 18}" class="v" text-anchor="end">{shown} {unit}</text>')
     return out
 
@@ -93,14 +96,15 @@ def chart(spec):
     prefill = [p[2] for p in spec["points"]]
     solid = [p[3] for p in spec["points"]]
     last = spec["points"][-1]
-    aria = (f'{spec["title"]}: sampled decode and prefill of each Eval-measured candidate, ending at '
+    measured = spec.get("measured", "each Eval-measured candidate")
+    aria = (f'{spec["title"]}: sampled decode and prefill of {measured}, ending at '
             f'{last[1]:,.1f} tok/s decode and {last[2]:,} tok/s prefill')
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 290" role="img" aria-label="{aria}">',
              f"<title>{spec['title']}</title><style>{STYLE}</style>"]
     for i, line in enumerate(spec["note"]):
         parts.append(f'<text x="0" y="{20 + 16 * i}" class="s">{line}</text>')
     parts += panel(44, "Decode, sampled", decode, labels, solid, spec["decode_step"], "tok/s")
-    parts += panel(424, "Prefill", prefill, labels, solid, spec["prefill_step"], "tok/s")
+    parts += panel(424, spec.get("prefill_title", "Prefill"), prefill, labels, solid, spec["prefill_step"], "tok/s")
     parts.append("</svg>\n")
     return "\n".join(parts)
 

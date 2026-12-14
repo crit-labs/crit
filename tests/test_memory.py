@@ -891,3 +891,65 @@ class StepPoolNameTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LockHostTests(unittest.TestCase):
+    def test_host_memory_is_locked_with_the_driver_where_it_registers(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        from unittest import mock
+        tensor = torch.zeros(64, dtype=torch.uint8)
+        calls = []
+        cudart = types.SimpleNamespace(cudaHostRegister=lambda ptr, size, flags: calls.append(("lock", ptr, size)) or 0,
+                                       cudaHostUnregister=lambda ptr: calls.append(("unlock", ptr)) or 0)
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertFalse(memory.lock_host(tensor), "no CUDA device: nothing to lock with")
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(torch.cuda, "cudart", return_value=cudart):
+            self.assertTrue(memory.lock_host(tensor))
+            self.assertFalse(memory.lock_host(torch.zeros(0, dtype=torch.uint8)), "an empty tensor")
+            memory.unlock_host(tensor)
+        self.assertEqual(calls, [("lock", tensor.data_ptr(), 64), ("unlock", tensor.data_ptr())])
+        refused = types.SimpleNamespace(cudaHostRegister=lambda ptr, size, flags: 1)
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(torch.cuda, "cudart", return_value=refused):
+            self.assertFalse(memory.lock_host(tensor), "the driver refused")
+
+    def test_memory_that_goes_without_unlock_is_unregistered_once_its_last_view_goes(self):
+        # A registration the driver keeps past its memory fails later copies through new memory at its addresses and
+        # later registrations there: memory dropped on an error's path without unlock_host is unregistered as its
+        # storage goes, and memory unlocked is not unregistered again when it goes.
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        import gc
+        from unittest import mock
+        calls = []
+        cudart = types.SimpleNamespace(cudaHostRegister=lambda ptr, size, flags: calls.append(("lock", ptr)) or 0,
+                                       cudaHostUnregister=lambda ptr: calls.append(("unlock", ptr)) or 0)
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(torch.cuda, "cudart", return_value=cudart):
+            dropped = torch.zeros(4096, dtype=torch.uint8)
+            address = dropped.data_ptr()
+            self.assertTrue(memory.lock_host(dropped))
+            view = dropped[64:]
+            del dropped
+            gc.collect()
+            self.assertEqual(calls, [("lock", address)], "a view still holds the memory")
+            del view
+            gc.collect()
+            self.assertEqual(calls, [("lock", address), ("unlock", address)])
+            calls.clear()
+            kept = torch.zeros(4096, dtype=torch.uint8)
+            self.assertTrue(memory.lock_host(kept))
+            memory.unlock_host(kept)
+            self.assertTrue(memory.lock_host(kept))   # the same address registered again: the first lock's end is done
+            memory.unlock_host(kept)
+            address = kept.data_ptr()
+            del kept
+            gc.collect()
+        self.assertEqual(calls, [("lock", address), ("unlock", address)] * 2)
+        self.assertEqual(memory._locked, {})

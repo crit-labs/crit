@@ -65,7 +65,7 @@
         "ram",
         "disk"
       ],
-      "description": "where the routed experts live: auto decides at begin() (device when they fit beside the model's device_bytes and the margin, ram when host memory holds them beside ram_headroom_mib, else disk)"
+      "description": "where the routed experts live: auto decides at begin() (device when they fit beside the model's device_bytes and the margin, ram when host memory holds them beside ram_headroom_mib and the lookup tables the model holds in host memory off the device (not those read from their files), else disk)"
     },
     "misses": {
       "type": "choice",

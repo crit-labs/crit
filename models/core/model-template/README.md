@@ -41,7 +41,7 @@ The finished model plugins ([models/cache](../../cache/README.md)):
 | --- | --- | --- |
 | [llama-qwen3-model](../../cache/llama-qwen3-model/README.md) | llama, qwen2, qwen3, qwen2_moe, qwen3_moe | Llama; Qwen3 with a sliding-window layer; Qwen3-MoE; the Llama checkpoint written as GGUF |
 | [qwen3-5-model](../../cache/qwen3-5-model/README.md) | qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text | Qwen3-Next and Qwen3.5-MoE (gated delta, gated attention, a gated shared expert); its MTP layer drafts |
-| [qwen4-exp-model](../../cache/qwen4-exp-model/README.md) | qwen4_exp, qwen4_exp_text | Qwen4Exp: four residual streams, gated delta layers, hashed n-gram rows, gated block-sparse attention, routed experts with a gated shared expert, its draft layer |
+| [qwen4-exp-model](../../cache/qwen4-exp-model/README.md) | qwen4_exp, qwen4_exp_text, qwen4_moe, qwen4_moe_text | Qwen4Exp: four residual streams, gated delta layers, hashed n-gram rows, gated block-sparse attention, routed experts with a gated shared expert, its draft layer |
 | [deepseek-v3-model](../../cache/deepseek-v3-model/README.md) | deepseek_v3 | DeepSeek V3: latent attention, experts routed by sigmoid scores within the best groups, shared experts |
 | [gemma4-model](../../cache/gemma4-model/README.md) | gemma4, gemma4_text | Gemma 4 with its mixture-of-experts block: blocks between two norms, sliding and full layers of two head shapes, a GELU-gated MLP beside GELU-gated experts |
 | [inkling2-loop-model](../../cache/inkling2-loop-model/README.md) | inkling2_loop, inkling2_loop_text | Inkling 2 loop: a middle span of layers run several times, attention residuals over blocks of layers, relative attention, capped SwiGLU experts; drafting from the block drafter stored beside the checkpoint |
@@ -158,7 +158,8 @@ lookup table a block reads rows of (the token embeddings, a hashed n-gram table)
 bytes the embeddings plugin holds it in (its `held_bytes`: BF16 by default, its `rows` option), and every table goes
 through one path (`lookup_table`): on the device, in host memory or in files, where the plan put it. A placement plugin
 may put tables off the device (device-placement's `off_device: "tables."`: host memory while it holds them, else
-files), or the embeddings plugin's `place` option names one place for every table (device, host or files) whatever the
+files; files where the routed experts are off the device too and the embeddings plugin reads files, lookup-table-rows:
+the experts' tier gets the host memory), or the embeddings plugin's `place` option names one place for every table (device, host or files) whatever the
 placement's prefixes. A table off the device is read where the checkpoint stores it through an embeddings plugin with
 `embeddings:host`: in host memory (lookup-table-rows and memory-table-rows read it once into registered memory) or in
 files (lookup-table-rows' native row reader; memory-table-rows refuses a table it cannot hold). Every table's lookups

@@ -121,6 +121,10 @@ class Decisions(unittest.TestCase):
         self.assertEqual(decisions.record_file(), self.path.resolve())
         with self.assertRaises(PluginError):
             package_decisions(package, {"decisions": "../decisions.json"})  # outside the package
+        # A configuration that names none takes the package's decisions.json (a sealed configuration's record), and
+        # "decisions": null none at all
+        self.assertEqual(package_decisions(package, {}), self.path.resolve())
+        self.assertIsNone(package_decisions(package, {"decisions": None}))
 
     def test_the_record_command_names_its_record_in_the_configuration(self):
         from crit.decisions import name_record

@@ -83,9 +83,9 @@ Use github.com/crit-labs/crit to optimize my own inference engine in <engine_ref
 > [`crit-labs/mtp5-nvfp4-drafts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp5-nvfp4-drafts),
 > [`crit-labs/mtp3-exact-prompt-rows`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp3-exact-prompt-rows),
 > [`crit-labs/block-drafter-fp4-experts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/block-drafter-fp4-experts),
-> [`crit-labs/ranked-expert-cache-mtp3`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/ranked-expert-cache-mtp3) and
-> [`crit-labs/cpu-split-keep12`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/cpu-split-keep12). The Qwen4-35B-A3B
-> engine is not on `crit-hub` yet.
+> [`crit-labs/expert-cache-keep7-mtp3`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/expert-cache-keep7-mtp3),
+> [`crit-labs/cpu-split-keep12`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/cpu-split-keep12) and
+> [`crit-labs/mtp-rate-captured-2k-chunks`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-captured-2k-chunks).
 
 We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let it cook autonomously.
 
@@ -97,7 +97,7 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | **New architectures** | crit had no model plugin for Qwen3.8's hybrid gated-delta layout; each agent wrote its own and ran it on crit's library plugins. Inkling-2-Mini's looped mixture-of-experts decoder went further: its model plugin, model techniques and kernels were built into crit's library first, for any model that has them |
 | **Every step is evidence** | Each candidate is sealed with its exact source and its Eval result, so the tables below are a record, not a recollection |
 | **Honest about what is left** | Decode runs at 65% of the ceiling Eval measures for it, prefill at 43%; Eval reports each gap next to the score |
-| **Larger than VRAM** | Qwen3.8-Flash-Next's 117 GB checkpoint on the 32 GB GPU: 108.3 tok/s sampled decode at 200,000 tokens, its 65 GB of routed experts in host memory behind a device cache, from crit's library as released |
+| **Larger than VRAM** | Qwen3.8-Flash-Next's 117 GB checkpoint on the 32 GB GPU: 127.3 tok/s sampled decode at 200,000 tokens, its 66 GB of routed experts in host memory behind a device cache, misses over PCIe 4.0 at 94% of the link's rate, from crit's library plugins |
 | **A holdout** | Nemotron 3.5 Super VL 120B, an architecture crit had never seen (Mamba-2, relu² latent experts): the agent wrote its model plugin and kernel support into crit's library and reached 43.0 tok/s sampled decode at 200,000 tokens, certified |
 | **Fits VRAM, built for speed** | Qwen4-35B-A3B NVFP4 with exactness relaxed: 442.1 tok/s sampled decode, 9,824 tok/s prefill and a 161 ms first token (51 ms on a chat prompt) at 200,000 tokens, certified after 8h 19m and five candidates; 2,048-token prompt chunks captured as CUDA graphs and draft widths chosen by rate carried it |
 | **Against llama.cpp** | The same Qwen4-35B-A3B NVFP4 checkpoint on the same GPU, measured by the same crit Eval run: crit decodes 1.89x faster sampled and 1.77x greedy than llama.cpp at its best setting (MTP drafts of 2), reaches a chat prompt's first token in 51 ms against 213, and uses 45% less energy a token; llama.cpp, with Q8_0 where crit runs FP8, stays closer to BF16 (58% of the drift budget against 79%, both pass) |
@@ -513,8 +513,8 @@ settings (temperature 1.0, its `generation_config.json`), the geometric mean ove
 
 <br />
 
-**Goal:** Serve a mixture-of-experts checkpoint almost four times larger than the GPU's memory, fast, with crit as released.
-**Limit:** A fixed candidate budget of five, crit's own defaults for every term but the quality mode.
+**Goal:** Serve a mixture-of-experts checkpoint almost four times larger than the GPU's memory, as fast as the run gets.
+**Limit:** A candidate budget of five; quality mode `speed` with the [exactness setting](docs/PLUGINS.md#exactness) `relaxed`.
 
 <div align="center">
 <table>
@@ -522,42 +522,42 @@ settings (temperature 1.0, its `generation_config.json`), the geometric mean ove
     <td align="center" width="16%">
       <strong>
 
-13h 7m</strong>
+6h 55m</strong>
 
 Development time
     </td>
     <td align="center" width="16%">
       <strong>
 
-108.3 tok/s</strong>
+127.3 tok/s</strong>
 
 Sampled decode
     </td>
     <td align="center" width="16%">
       <strong>
 
-1,487 tok/s</strong>
+1,336 tok/s</strong>
 
 Prefill
     </td>
     <td align="center" width="16%">
       <strong>
 
-1.56 s</strong>
+1.51 s</strong>
 
 TTFT
     </td>
     <td align="center" width="16%">
       <strong>
 
-+9.5%</strong>
++4.0%</strong>
 
 Perplexity vs reference
     </td>
     <td align="center" width="16%">
       <strong>
 
-0.18</strong>
+0.10</strong>
 
 Mean KL divergence
     </td>
@@ -567,39 +567,46 @@ Mean KL divergence
 
 <br />
 
-`ranked-expert-cache-mtp3` runs Qwen3.8-Flash-Next on one 32 GB RTX 5090 with 200,000 tokens of context, in the
-`speed` quality mode, from NVIDIA's 117 GB FP4-Local checkpoint (512 NVFP4 routed experts, 10 a token; MXFP8
-attention and gated-delta projections; a 30 GB n-gram table; an MTP layer). The agent added no model support: every
-plugin, `qwen4-exp-model` included, comes from crit 0.23.0's library. The 65 GB of routed experts live in host memory
-behind a device cache of about 8,200 slots (`expert-offload`, ranked policy), misses copied over PCIe by a fill
-kernel; the MTP layer drafts three tokens a round.
+`expert-cache-keep7-mtp3` runs Qwen3.8-Flash-Next on one 32 GB RTX 5090 with 200,000 tokens of context, in quality
+mode `speed` with exactness `relaxed`, from NVIDIA's 117 GB FP4-Local checkpoint (512 NVFP4 routed experts, 10 a
+token; MXFP8 attention and gated-delta projections; an n-gram table; an MTP layer). Every plugin, `qwen4-exp-model`
+included, comes from crit's library on main after the 0.29 release; the agent fixed one, the sparse indexer's select
+workspace. The 66 GB of routed experts live in host memory behind an elastic device cache of about 8,800 experts
+(`expert-offload`), misses copied over PCIe; each token keeps 7 of its router's 10 routes; the MTP layer drafts three
+tokens a round. It replaces `ranked-expert-cache-mtp3`, the engine of this case study's earlier run (108.3 tok/s,
+62% of the drift budget, measured with `crit-eval-v0.8.1`).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-qwen-flash-next.svg" width="720" alt="Qwen3.8-Flash-Next: sampled decode and prefill of each Eval-measured candidate: decode rises from 64.7 to 108.3 tok/s, prefill from 819 to 1,487" />
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-qwen-flash-next.svg" width="720" alt="Qwen3.8-Flash-Next: sampled decode and short-prompt prefill of each candidate measured by crit run ablate on Eval's speed cases: decode rises from 97.9 to 123.2 tok/s, prefill from 224 to 278" />
 </p>
 
-| Candidate | What changed | Sampled decode | Prefill | TTFT | Eval |
-| --- | --- | ---: | ---: | ---: | --- |
-| 1 | Experts in host memory behind the device cache, tables as file rows, MTP drafts | | | | serve check |
-| 2 | The plugin round: fused norms, file-backed tables, elastic recurrent states | 64.7 | 819 | 2,684 | small |
-| 3 | The ranked policy with a 128-block fill kernel, 2,048-token prompt chunks, kernel tuning | 80.4 | 1,481 | 1,846 | medium |
-| 4 | 7 of 10 routes; only the projections' prompt rows on the decode tile | 96.8 | 1,636 | 1,545 | medium |
-| 5 | 6 of 10 routes, the cache started from a residency profile | 108.3 | 1,487 | 1,556 | certified, all gates pass |
+| Candidate | What changed | Sampled decode | Quality budget | Eval |
+| --- | --- | ---: | ---: | --- |
+| 1 | Experts in host memory behind the device cache, tables as file rows, MTP drafts, a fixed-size indexer workspace | about 88 | | serve check |
+| 2 | The plugin round: recurrent-state recovery, chain verifier, draft width 4 | 97.9 | 32% | ablation |
+| 3 | Draft width 3, 9 of 10 routes | 106.9 | 39% | ablation |
+| 4 | 8 of 10 routes | 117.1 | 30% | ablation |
+| 5 | 7 of 10 routes | 127.3 | 36% | certified, every gate that ran passes |
 
-- **What shaped it:** crit smoke caught the library's prompt GEMMs drifting 0.60 nats from decode over 48 layers;
-  the engine runs those prompt rows on the decode tile. Keeping fewer routes was the largest decode lever and spends
-  the quality budget: 6 of 10 routes use 62% of it.
-- **The run:** 13h 7m, eleven sealed candidates on five rungs, $52 at API list prices. It fixed three crit bugs on the
-  way, each with a test; the engine's own plugin copies carry them, so it runs on crit 0.23.0 as released. Closed
-  track: the mode's budget, one engine load, the checkpoint's own drafter.
+- **What shaped it:** the PCIe link. The experts don't fit the device, so a decode step takes 20 ms against a 4.7 ms
+  all-device floor, and the gap is missed experts copied over the link at 104 us each (the CPU tier took 297). The
+  GPU links at PCIe 4.0 x16, and the engine copies at 94% of a raw pinned copy's rate. Every lever that paid cut that
+  traffic: draft width 3 instead of 4 (+6.2% decode), then 9, 8 and 7 of 10 routes (+15.5%, +9.9%, +5.2%). Six routes
+  failed quality at 102% of the drift budget; the ranked cache policy and draft width 5 measured slower.
+- **The run:** 6h 55m, nine sealed candidates on five rungs, $24 at API list prices. Candidate 1 took five builds:
+  host memory overrun, a 4-bit head rule clash, a gap between decode and prefill, and step memory overrun, the last
+  fixed by the indexer workspace. The decode figures of candidates 1 to 4 come from `crit run ablate` on Eval's speed
+  cases (candidate 1's on other cases; candidate 5 read 123.2 there).
+  Closed track: the mode's budget, one engine load, the checkpoint's own drafter.
 
-Measured with `crit-eval` (`crit-eval-v0.8.1`) at 200,000 tokens of context. Decode is sampled at the model's own
+Measured with `crit-eval` (`crit-eval-v0.10.0`) at 200,000 tokens of context. Decode is sampled at the model's own
 settings (temperature 1.0, top_p 0.95, top_k 20), the geometric mean over Eval's speed cases.
 
-- **Long context:** 91 tok/s decode at 32K and 70 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first token in 78 s; held-out prompts in other languages and code decode at 73 tok/s
-- **Quality:** the worst path (a 32,768-token text's prompt rows) uses 62% of the drift budget; drafted greedy replies match plain greedy decoding token for token
-- **Concurrency:** 62 tok/s with one client, 77 tok/s with two, 83 tok/s with four: every client's rows add expert misses over the same link
-- **What is left:** a model pass takes 25.7 ms against a 5.1 ms floor priced from host memory at a 91% cache hit rate; a freshly opened engine needs its first requests to settle (decode rises 18% to 103%); Eval projects +48% decode from a drafter whose later drafts hold their acceptance
+- **By case:** chat 171 tok/s, code 120, math 116, tool calls 111, long summaries 107, long agent turns 131; a chat prompt reaches its first token in 0.47 s, and a follow-up turn served from the prompt cache in 0.37 to 0.49 s
+- **Long context:** 105 tok/s decode at 32K and 78 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first token in 113 s; held-out prompts in other languages and code decode at 92 tok/s
+- **Quality:** the worst path (a 32,768-token text's prompt rows) uses 36% of the drift budget; drafted greedy replies match plain greedy decoding token for token
+- **Concurrency:** 81 tok/s with one client, 88 tok/s with two, 76 tok/s with four: every client's rows add expert misses over the same link
+- **What is left:** decode runs at 25% of the ceiling Eval prices for this drafter. A PCIe 5.0 x16 slot would double the link rate every figure here is bound by; a prompt of a few hundred tokens is bound by its distinct missed experts (512 tokens take 1.9 s, one sweep of the experts off the device)
 
 </details>
 

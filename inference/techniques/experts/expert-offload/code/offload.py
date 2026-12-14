@@ -316,6 +316,7 @@ class ExpertOffload:
         self.kernel, self.kernel_reason = None, "no CUDA device"
         self.shape = None          # (layers, experts, format, hidden, inter)
         self.tier = None
+        self.host_fill = 0         # bytes the loads will still put in host memory (the ram tier's store, begin())
         self.misses = None
         self.miss_times = None     # {"cpu": us, "link": us} a missed expert, measured at open() where misses is auto
         self.miss_source = None    # "measured" in this process, or "recorded" in the package's decisions
@@ -407,14 +408,16 @@ class ExpertOffload:
         return self.bundles(format).layout(format, hidden, inter)
 
     def begin(self, layers, experts, format, hidden, inter, device_bytes=0, identity=None, device="cuda",
-              formats=None, decode_rows=None, top=None):
+              formats=None, decode_rows=None, top=None, host_bytes=0):
         """Before the loads: the routed experts' geometry (layers counts every layer whose experts load(), a draft
         layer's included), the device bytes the model will still allocate (its KV, state and prompt pools), and the
         checkpoint's identity for a store file. Format "gguf" (a GGUF checkpoint's experts as stored) takes each
         layer's formats, {layer: (gate_up type, down type)}. decode_rows and top: the most rows one decode round runs
         through a layer, every plan of the round counted (a captured round lists its victims once, at its start), and
-        the routes a row takes: they bound the slots a link layer's misses take a round (link_reserve()). Decides the
-        tier and makes its store."""
+        the routes a row takes: they bound the slots a link layer's misses take a round (link_reserve()). host_bytes:
+        the host memory the model will still take beside the experts (lookup tables it places off the device, in host
+        memory or read in place from their files), which the host memory available now does not count yet. Decides
+        the tier and makes its store."""
         import torch
         from crit_plugins.memory import of
         if self.shape is not None:
@@ -439,11 +442,15 @@ class ExpertOffload:
         free = self.memory.free(release=True)
         # A store kept from the engine before this one (the source's kept_bytes) is host memory this one has.
         kept = int(getattr(self.source, "kept_bytes", lambda: 0)())
-        self.tier = choose_tier(total, free, int(device_bytes), host_available_bytes() + kept, margin,
+        # What the host has for the experts: its available memory (and a kept store's), less what the model's own
+        # tables will hold there after this (begin(host_bytes)).
+        host_bytes = max(0, int(host_bytes))
+        self.tier = choose_tier(total, free, int(device_bytes), host_available_bytes() + kept - host_bytes, margin,
                                 int(self._option("ram_headroom_mib")) << 20, self._option("tier"))
         self.reasons["tier"] = (f"{total / 1e9:.1f} GB of experts; device free {free / 1e9:.1f} GB with "
                                 f"{device_bytes / 1e9:.1f} GB still to come" if free is not None else
-                                f"{total / 1e9:.1f} GB of experts")
+                                f"{total / 1e9:.1f} GB of experts") + (
+            f"; {host_bytes / 1e9:.1f} GB of host memory still to come for the model's tables" if host_bytes else "")
         if kept and self.tier != "ram":   # the kept store is not this engine's: its memory goes first
             getattr(self.source, "drop_kept", lambda: None)()
         if self.tier == "device":
@@ -463,11 +470,14 @@ class ExpertOffload:
                                                 kept=self._content(identity) + [self._code()])
             if getattr(self.store, "kept", False) and self.store.sealed:
                 self.reasons["store"] = "kept in host memory from the engine built before this one for the model"
+            # the bytes the loads still put in host memory: none where the store is there whole (a reopened file or
+            # a kept store); the model reads less ahead while they come (model-template's prefetch budget)
+            self.host_fill = 0 if self.complete else total
         else:
             if path is None:
                 raise ValueError("the disk tier keeps the experts in a file: give expert-offload a store_dir")
             given = int(self._option("host_tier_mib"))
-            room = max(0, host_available_bytes() - (int(self._option("ram_headroom_mib")) << 20))
+            room = max(0, host_available_bytes() - host_bytes - (int(self._option("ram_headroom_mib")) << 20))
             self.store = FileStore(self.bundle_layout, self.store_layers, experts, path,
                                    host_bytes=room if given < 0 else given << 20)
             self.reasons["host_tier"] = (
@@ -617,6 +627,15 @@ class ExpertOffload:
         if not self.gated:
             return self.bundles(format).pack(gate_up, down, format, gated=False)
         return self.bundles(format).pack(gate_up, down, format)
+
+    def read_ahead(self):
+        """Starts reading a complete store file into host memory on a thread (device-expert-cache's
+        BundleStore.read_ahead), for the model to call once its own reads from the drive are done: the store's read
+        then runs beside the model's other loads (its matrices onto the device) instead of at open(), and does not
+        contend with the model's reads (beside the trunk's read ahead, a warm start took 94 to 170 s instead of 55).
+        Returns whether it started."""
+        ahead = getattr(self.store, "read_ahead", None)
+        return self.tier == "ram" and callable(ahead) and bool(ahead())
 
     @property
     def complete(self):

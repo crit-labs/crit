@@ -136,6 +136,29 @@ class NativeServingOptionsTests(unittest.TestCase):
         self.assertEqual(engine.native.generate.call_args.kwargs["sampling"], {})
         self.assertEqual(engine.configuration, {"temperature": .8})
 
+    def test_dry_breakers_reach_the_runtime_as_the_token_ids_that_hold_them(self):
+        from crit_core.engine import support_flag
+        from crit_core.serving import DRY_FIELDS, dry_breaker_ids
+        engine = self.engine()
+        engine.sampling += DRY_FIELDS
+        tokenizer = engine.text.tokenizer
+        data = tokenizer.token_bytes()
+        request = {"messages": [{"role": "user", "content": "hi"}], "sampling": {
+            "temperature": 0.7, "dry_multiplier": .8, "dry_sequence_breakers": ["o", "zz"]}}
+        engine._run(request, threading.Event())
+        sent = engine.native.generate.call_args.kwargs["sampling"]
+        self.assertNotIn("dry_sequence_breakers", sent)
+        self.assertEqual(sent["dry_breakers"], [t for t, piece in enumerate(data) if b"o" in piece or b"zz" in piece])
+        self.assertTrue(sent["dry_breakers"])
+        # A request that names no breakers takes the default pieces; one without DRY fields gets no breakers.
+        engine._run({"messages": request["messages"], "sampling": {"dry_multiplier": .8}}, threading.Event())
+        self.assertEqual(engine.native.generate.call_args.kwargs["sampling"]["dry_breakers"],
+                         list(dry_breaker_ids(tokenizer, ("\n", ":", '"', "*"))))
+        engine._run({"messages": request["messages"], "sampling": {"temperature": 0.7}}, threading.Event())
+        self.assertNotIn("dry_breakers", engine.native.generate.call_args.kwargs["sampling"])
+        # Core's info says it applies every DRY field with one flag.
+        self.assertEqual({support_flag(field) for field in DRY_FIELDS}, {"dry"})
+
     def test_decode_rounds_reach_the_reply_telemetry(self):
         engine = self.engine()
         output = engine.text.tokenizer.encode("okay then", add_special_tokens=False)

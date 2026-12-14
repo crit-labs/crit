@@ -110,9 +110,12 @@ def ablate(store, run_id, candidate_id, seconds=None, names=None, repetitions=RE
                          "filling each slot in configuration.plugins (docs/PLUGINS.md)")
     plugins = folder / "package" / FOLDER
     registry = assemble.Registry.discover(plugins) if plugins.is_dir() else None
+    # What the checkpoint says of itself picks among a need's alternatives the engine meets (its model_type).
+    from crit_core.engine import architecture_facts
+    known = architecture_facts(run["spec"]["model_path"])
     if sets:
-        found = ablation.variants(selection, registry, names=set(names) if names else {"full"})
-        found += ablation.option_variants(selection, sets, registry)
+        found = ablation.variants(selection, registry, names=set(names) if names else {"full"}, known=known)
+        found += ablation.option_variants(selection, sets, registry, known=known)
         # A variant that sets the engine's exactness is served asking those levels over the candidate's own (which a
         # candidate recorded before crit stated them takes from the strict setting).
         if any(variant.get("exactness") for variant in found):
@@ -122,7 +125,7 @@ def ablate(store, run_id, candidate_id, seconds=None, names=None, repetitions=RE
                 if variant.get("exactness"):
                     variant["exactness"] = setting({**own, **variant["exactness"]})
     else:
-        found = ablation.variants(selection, registry, names=set(names) if names else None)
+        found = ablation.variants(selection, registry, names=set(names) if names else None, known=known)
     cases = _cases(root, run, repetitions, data, seeds)
     kv_tokens = run["spec"]["hardware_constraints"]["kv_tokens"]
     if quality and data is None:

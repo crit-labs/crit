@@ -275,6 +275,18 @@ class ProductTests(unittest.TestCase):
                                   capture_output=True, timeout=10)
         self.assertEqual(rejected.returncode, 2)
 
+    def test_core_python_package_ships_its_native_sources(self):
+        # Core's native code builds on the machine at first use, from the installed package: a source left out of
+        # package-data works from a checkout and fails on an installed crit-core (round_steps.cu, which the 0.29 release left out).
+        import fnmatch
+        with open(ROOT / "inference/core/python/pyproject.toml", "rb") as f:
+            patterns = tomllib.load(f)["tool"]["setuptools"]["package-data"]["crit_plugins"]
+        package = ROOT / "inference/core/python/crit_plugins"
+        sources = sorted(p.relative_to(package).as_posix() for p in package.rglob("*")
+                         if p.suffix in {".cu", ".cuh", ".cpp", ".h"})
+        self.assertTrue(sources)
+        self.assertEqual([s for s in sources if not any(fnmatch.fnmatchcase(s, pattern) for pattern in patterns)], [])
+
     def test_core_python_package_ships_the_root_license(self):
         self.assertEqual((ROOT / "inference/core/python/LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
 

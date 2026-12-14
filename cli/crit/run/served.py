@@ -76,6 +76,8 @@ class Served:
         self.current = None  # (ServedEngine, HTTP server) while one is served
         self.expired = False
         self.failure = None  # a cleanup that failed, also on the deadline's thread
+        # Each load's start as crit serve's status reports it (crit_api.host.start_report): checks.start_item
+        self.starts = []
         # Core's counters of each load served before the current one (checks.core_counts), read before a reopen
         # replaces them: what the engine compiled after its loads and how its drafts fared, across every context.
         self.counted = []
@@ -138,6 +140,7 @@ class Served:
                 self.stop()
                 raise
             self.closed(engine, tokens)
+            self.started(engine)
             return engine, server.api, server.server_address[1]
         self.stop()  # an engine that failed to open
         run_cache(self.store.directory(self.run_id))
@@ -152,12 +155,22 @@ class Served:
         self.log(f"crit serve: loading {self.candidate_id} at {tokens:,} tokens of context")
         with environment(self.variables):   # the host process starts as the engine loads
             engine.open()
+        self.started(engine)
         api = Api(engine)
         server = Server(self.address, api)
         with self.lock:
             self.current = (engine, server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return engine, api, server.server_address[1]
+
+    def started(self, engine):
+        """Keep the start of the load just served (its status's `start`; an external engine reports none)."""
+        try:
+            start = (engine.status() or {}).get("start")
+        except Exception:   # noqa: BLE001 - a status that cannot be read reports no start
+            start = None
+        if isinstance(start, dict):
+            self.starts.append(start)
 
     @contextmanager
     def until(self, deadline_at):
@@ -276,6 +289,12 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
             log(f"Serving {run_id}/{candidate_id} (not sealed, {attempt.id}) at http://{host}:{bound}/v1; Ctrl+C stops")
             if ready is not None:
                 ready(bound)
+            if check and not external and served.starts and served.starts[-1].get("cold"):
+                # The first start built kernels or plugin files: one more in a fresh host is the warm start every
+                # later one is, which the check judges (checks.start_item).
+                log("crit run serve --check: the start built kernels or plugin files; starting the engine again to "
+                    "time a warm start")
+                engine, _, bound = served.open()
             if check:
                 from .checks import CHECK_SECONDS, full_context_checks, serve_checks
                 candidate = read_json(folder / "candidate.json")
@@ -310,8 +329,9 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
                 if smoke and not _smoke_skipped(report):
                     report += _smoke(served, bound, log, reference, full=False, exactness=setting)
                 if not external:   # what Core counted over every load the check served (checks.core_items)
-                    from .checks import core_counts, core_items
+                    from .checks import core_counts, core_items, start_item
                     report += core_items(served.counted + [core_counts(engine)], log)
+                    report.append(start_item(served.starts, log))
                     report.append(_close_check(served, engine, log))
                 log("crit run serve --check: stopping the engine")
             try:

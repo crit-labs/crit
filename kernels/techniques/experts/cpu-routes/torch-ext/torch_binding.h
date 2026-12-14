@@ -2,7 +2,7 @@
 
 #include <vector>
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // A routed layer's CPU routes over a slot of one of the host's handoffs (routes_cuda/cpu_routes.cu). A slot is named by
 // its device addresses (ready, done, status, payload: crit_plugins.host's Handoff.words(slot)); hidden, capacity

@@ -26,7 +26,7 @@ WRITTEN = ("pending", "frontier", "allowance", "out_count", "n_emitted", "n_matc
 def built():
     """Whether the round steps' extension builds here (a CUDA toolkit and compiler for this device)."""
     from crit_plugins.rounds import _core_extension
-    return _core_extension("crit_round_steps", "round_steps.cu") is not None
+    return _core_extension("crit_round_steps") is not None
 
 
 def driver(rows, widest, widths, counters, device):

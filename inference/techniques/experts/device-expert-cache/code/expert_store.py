@@ -425,6 +425,7 @@ class BundleStore:
         self.left = frozenset()    # keys whose bundles the host does not hold (leave())
         self.left_bytes = 0        # the host bytes that saved
         self._file = None          # the store file's reads (left bundles; peek())
+        self._ahead = None         # read_ahead()'s thread and its failure, which the seal waits for
         self.complete = False
         self._index = {"kind": BUNDLES, "layers": self.layers, "experts": self.experts, **_jsonable(self.layout),
                        "identity": _jsonable(identity)}
@@ -506,9 +507,10 @@ class BundleStore:
             return None
         return self._from_file(self.key(layer, expert))
 
-    def _read_file(self):
+    def _read_file(self, reads=None, report=True):
         """A complete store file into the store's memory, the left bundles' whole pages apart (the filler's): direct
-        reads of READ_PIECE bytes at a queue depth, each landing where it goes."""
+        reads of READ_PIECE bytes at a queue depth, each landing where it goes. reads: Core's reads to use (the
+        store's own by default); report: whether the owner's working() is told how far it is."""
         B = self.bundle_bytes
         left = self._memory.whole_pages([(key * B, (key + 1) * B) for key in self.left], self.size)
         pieces, at = [], 0
@@ -518,16 +520,50 @@ class BundleStore:
                 pieces.append((at, n))
                 at += n
             at = max(at, end)
-        reads, address, total, done = self._reader(), self._mapping.address, sum(n for _, n in pieces), 0
+        reads, address, total, done = reads or self._reader(), self._mapping.address, sum(n for _, n in pieces), 0
         for first in range(0, len(pieces), READ_BATCH):
             batch = pieces[first:first + READ_BATCH]
             reads.read([(start, (ctypes.c_uint8 * n).from_address(address + start)) for start, n in batch])
             done += sum(n for _, n in batch)
-            if self.working is not None:
+            if report and self.working is not None:
                 self.working("expert store: read into host memory, MiB", done >> 20, total >> 20)
+
+    def read_ahead(self):
+        """Starts reading a complete store file into the store's memory on a thread, so the read runs beside the
+        engine's other loads (a 66 GB store took 12 s of a warm start's 55 on the load's own thread); the seal waits
+        for it. Bundles left out later (leave()) are read too and their pages dropped at the seal. Returns whether it
+        started: not for a store that is not a complete file, or is sealed or reading already."""
+        import threading
+        if self.path is None or not self.complete or self._mapping is not None or self._registered is not None:
+            return False
+        from crit_plugins.host import current
+        self._mapping = self._memory.map_anonymous(self.size)
+        self._memory.lock(self._mapping)
+        # reads of its own, made on the engine's thread (Core's host is the engine's): peek() reads the store's
+        # beside it, and the owner's working() is not told from the thread
+        ahead = {"reads": current().reads("device-expert-cache read-ahead", self.path, direct=True)}
+
+        def read():
+            try:
+                self._read_file(ahead["reads"], report=False)
+            except BaseException as failure:  # noqa: BLE001 - the seal raises it on the engine's thread
+                ahead["failure"] = failure
+        ahead["thread"] = threading.Thread(target=read, name="expert-store-read", daemon=True)
+        self._ahead = ahead
+        ahead["thread"].start()
+        return True
 
     def _seal(self):
         if self._registered is not None:
+            return
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:   # read_ahead(): the file is (being) read into the mapping
+            ahead["thread"].join()
+            ahead["reads"].close()
+            if "failure" in ahead:
+                raise ahead["failure"]
+            self._leave_out()
+            self._register()
             return
         memory = self._memory
         if self.path is not None and not self.complete:   # built here: the file a later load reads in
@@ -544,6 +580,10 @@ class BundleStore:
         self._leave_out()                # before the registration, which holds the pages it finds
         if stored:
             self._read_file()
+        self._register()
+
+    def _register(self):
+        memory = self._memory
         cuda = str(self.device).startswith("cuda")
         address = memory.register(self._mapping.address, self.size) if cuda else None
         self._registered = address if address is not None else 0
@@ -591,6 +631,10 @@ class BundleStore:
                 into[i].copy_(self._from_file(key))
 
     def close(self):
+        if self._ahead is not None:
+            self._ahead["thread"].join()
+            self._ahead["reads"].close()
+            self._ahead = None
         if self._file is not None:
             self._file.close()
             self._file = None

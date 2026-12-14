@@ -12,7 +12,13 @@ kernels/techniques/<family>/<id>/
   bench.py           one bench class per tunable structure (crit_kernels.sweep's interface)
   README.md          what it computes, formats, GPUs, numerics, how it was checked, and the vendor or open library
                      it is measured against at the same arithmetic (a measured number names device, model, workload)
-  <sources>          CUDA/C++ sources (a CUDA kernel), named in kernel.json
+  <sources>          CUDA/C++ sources (a CUDA kernel), named in kernel.json. A file with no device code (the torch
+                     glue that checks tensors and calls a launcher) is a .cpp, compiled by the host compiler, and takes
+                     torch from "crit_kcore/torch.cuh", not <torch/torch.h>: that header is all of libtorch's C++
+                     frontend, about 40 s of nvcc a file, most of a kernel's first build. A kernel template
+                     instantiated for many run options (formats, types, row counts) puts each option's instances in a
+                     file of its own (decode-gemv's gemv_<format>.cu), so a first build compiles them side by side;
+                     kernel.json lists the device files that take longest to compile first (a build starts them first)
   torch-ext/
     torch_binding.cpp, torch_binding.h   the ops (TORCH_LIBRARY_EXPAND / REGISTER_EXTENSION, registration.h)
     <package>/       the Python package plugins import: __init__.py and any Triton modules
@@ -76,7 +82,7 @@ kernels that run once per projection or layer for a few microseconds are the can
   "language": "cuda",
   "launches": ["crit::kernels::decode_gemv::", "_decode_kernel"],
   "operations": ["nvfp4-projection"],
-  "sources": ["decode_gemv_cuda/decode_gemv.cu", "decode_gemv_cuda/binding.cu", "torch-ext/torch_binding.cpp"],
+  "sources": ["decode_gemv_cuda/decode_gemv.cu", "decode_gemv_cuda/binding.cpp", "torch-ext/torch_binding.cpp"],
   "capabilities": ["8.0", "8.6", "8.9", "9.0", "10.0a", "12.0a"],
   "libraries": [],
   "structures": {
@@ -123,6 +129,16 @@ kernels that run once per projection or layer for a few microseconds are the can
   instructions. `crit kernels build ID --arch 80 --arch 86 --arch 89 --arch 90a --arch 100a --arch 120a` checks the
   build for each, and CI's kernels workflow builds every one listed. A build is not a run: the README says which
   GPUs the kernel was run and measured on.
+- `formats` (optional, CUDA): `{weight format: [the sources only that format needs]}` for a kernel that serves
+  several weight formats, `[]` for a format whose code shares files with the others'. A build compiles the formats its
+  engine's loads asked for (crit_plugins records them, `CRIT_KERNEL_FORMATS` carries them to the build) and leaves the
+  others' files out; `crit_formats.h` defines `CRIT_FORMAT_<format>` 1 or 0 (other characters than letters, digits
+  and `_` as `_`), so the dispatch instantiates and calls only the compiled ones (`#if CRIT_FORMAT_nvfp4`), and the
+  package's Python calls take their ops from `_crit_formats.ops_for(format)`: a format the build lacks gets a build
+  of every format with the same tuning, the same bits, on its first call. Include `crit_formats.h` in every file that
+  tests a `CRIT_FORMAT_*`, so a missing header fails the build instead of dropping formats. A sweep, a build for
+  other architectures (`--arch`) and a build outside an engine compile every format. decode-gemv (a file a format),
+  mma-rows (two a format) and grouped-experts (one file, a switch) declare them.
 - `loads_before_wait` (optional): `{function: what it reads}` for a kernel that reads global memory before its
   programmatic launch's wait (`griddep_wait`), to overlap the kernel before it: only data no kernel of a run writes,
   such as weights. The pdl gate fails any other read before a wait, and reports a named function whose build reads

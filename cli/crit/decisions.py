@@ -7,7 +7,10 @@ every such decision measure, and what it decided is written to a record inside t
 was measured. The configuration's "decisions" names that file (the command names it there when the record is
 inside the package and the configuration names none), and every later load replays it instead of timing again, so
 the package Eval measures decides as the package served does. A package without a record times its decisions at each
-load: a timed draft width policy (`rate`) then picks other widths from one load to the next.
+load: a timed draft width policy (`rate`) then picks other widths from one load to the next. Beside it goes the
+kernels' record (crit_plugins.kernels.carry, kernel-record.json): the matrices the engine loaded, the order it asked
+for its kernels and the CUDA variants they compiled, so a first start of the package on another machine builds its
+kernels as a later start does.
 
 Run it on the machine and model the engine serves, with nothing else on the device, before the candidate is sealed.
 A decision's key (the device, the shapes, the options that bound it) is recorded with it: on another device or
@@ -30,7 +33,7 @@ def record(package, model, context=None, out=None, log=None):
     configuration = read_configuration(package)
     name = configuration.get("decisions")
     path = Path(out) if out else package / (name if isinstance(name, str) else DEFAULT)
-    fresh = {key: value for key, value in configuration.items() if key != "decisions"}
+    fresh = {**configuration, "decisions": None}   # no record at all: every decision measures
     say("loading the engine once to warm it (its measurements are dropped)")
     load(package, model, fresh, context_tokens=context).close()
     say("loading it again, warm: its decisions are the record")
@@ -43,7 +46,12 @@ def record(package, model, context=None, out=None, log=None):
     named = isinstance(name, str) and (package / name).resolve() == path.resolve()
     if not named and name is None:
         named = name_record(package, path)
-    return {"path": path, "rows": rows, "named": named}
+    # The kernels' record beside it: the matrices and CUDA variants the loads recorded, so a first start of the
+    # package elsewhere builds what a later start does (crit_plugins.kernels.carry)
+    from crit_plugins.kernels import CARRIED, carry
+    inside = path.resolve().is_relative_to(package.resolve())
+    kernels = carry(package if inside else path.with_name(CARRIED))
+    return {"path": path, "rows": rows, "named": named, "kernels": kernels}
 
 
 def name_record(package, path):
@@ -75,6 +83,9 @@ def render(found):
     elif not found["named"]:
         relative = found["path"].name
         lines.append(f'add "decisions": "{relative}" to the package\'s configuration.json so every load replays it')
+    if found.get("kernels"):
+        lines.append(f"the kernels' record (the matrices, kernel order and CUDA variants a first start builds for) in "
+                     f"{found['kernels']}")
     return "\n".join(lines)
 
 

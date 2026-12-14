@@ -68,6 +68,64 @@ class LibraryTests(unittest.TestCase):
                 self.assertEqual(len(compiled), 2)
 
 
+    def test_a_compile_holds_up_neither_the_record_nor_another_librarys_build(self):
+        # A load builds Core's libraries on a thread beside its kernels (build_core_libraries): an engine's report
+        # (built()) and another library meanwhile do not wait for that compile.
+        import threading
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as folder:
+            slow, quick = Path(folder) / "slow.cpp", Path(folder) / "quick" / "quick.cpp"
+            quick.parent.mkdir()
+            slow.write_text('extern "C" int slow() { return 1; }\n', encoding="utf-8")
+            quick.write_text('extern "C" int quick() { return 2; }\n', encoding="utf-8")
+            started, go, real = threading.Event(), threading.Event(), native._compile
+
+            def held(*args):
+                if args[-1].name == "libcrit_test_slow.so":
+                    started.set()
+                    go.wait(30)
+                return real(*args)
+            with mock.patch.dict(os.environ, {"CRIT_NATIVE_CACHE": str(Path(folder) / "cache")}), \
+                    mock.patch.object(native, "_compile", held):
+                thread = threading.Thread(target=native.library, args=("crit_test_slow", [slow]))
+                thread.start()
+                self.assertTrue(started.wait(30))
+                self.assertNotIn("crit_test_slow", native.built())
+                self.assertEqual(native.library("crit_test_quick", [quick]).quick(), 2)
+                go.set()
+                thread.join(30)
+                self.assertEqual(native.library("crit_test_slow", [slow]).slow(), 1)
+                self.assertEqual(native.built()["crit_test_slow"]["source"], "built")
+
+
+class PrebuiltTests(unittest.TestCase):
+    """An extension an earlier process built is imported without torch's builder (its name carries the sources'
+    digest), only where ninja logged its library as built."""
+
+    def test_a_logged_library_is_imported_and_a_missing_or_unlogged_one_is_not(self):
+        from unittest import mock
+        try:
+            from torch.utils import cpp_extension as builder
+        except ImportError:
+            self.skipTest("torch")
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder) / f"crit_op_x{builder.LIB_EXT}"
+            imported = []
+            with mock.patch.object(builder, "_get_build_directory", return_value=folder), \
+                    mock.patch.object(builder, "_import_module_from_library",
+                                      side_effect=lambda name, path, python: imported.append(name) or "module"):
+                self.assertIsNone(native._prebuilt("crit_op_x"))   # never built
+                library.write_bytes(b"\x7fELF")
+                self.assertIsNone(native._prebuilt("crit_op_x"))   # no ninja log: a build that stopped
+                (Path(folder) / ".ninja_log").write_text("# ninja log v5\n1\t2\t3\tcuda.cuda.o\t9\n",
+                                                         encoding="utf-8")
+                self.assertIsNone(native._prebuilt("crit_op_x"))   # the link not logged
+                with open(Path(folder) / ".ninja_log", "a", encoding="utf-8") as log:
+                    log.write(f"4\t5\t6\t{library.name}\t9\n")
+                self.assertEqual(native._prebuilt("crit_op_x"), "module")
+                self.assertEqual(imported, ["crit_op_x"])
+
+
 class StagingTests(unittest.TestCase):
     """extension(): torch's builder keys its builds by their paths, so two copies of the same files are hashed by
     content and built from one staged copy of them."""

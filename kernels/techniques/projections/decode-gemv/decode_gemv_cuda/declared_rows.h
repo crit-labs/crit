@@ -4,7 +4,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-#include "crit_kcore/declared_rows.cuh"
+#include "crit_kcore/declared_records.cuh"
 
 namespace crit::kernels::decode_gemv {
 

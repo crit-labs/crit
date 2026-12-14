@@ -366,6 +366,25 @@ class LoadTests(PackageFixture, unittest.TestCase):
         self.addCleanup(engine.close)
         return engine
 
+    def test_a_load_reports_its_start_phase_by_phase_and_whether_it_built_anything(self):
+        # Core times each step of the load and each plugin's import and factory, and counts what the load added to
+        # the caches a later start reopens (crit_core.start): the engine's telemetry carries it as load.start.
+        import os
+        import tempfile
+        from unittest import mock
+        folder = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        with mock.patch.dict(os.environ, {"CRIT_KERNEL_CACHE": os.path.join(folder, "kernels"),
+                                          "TRITON_CACHE_DIR": os.path.join(folder, "triton")}):
+            engine = self.open()
+        start = engine.telemetry()["load"]["start"]
+        self.assertEqual(list(start["phases"]), ["setup", "resolve", "plugins", "checks", "open", "warm", "settle"])
+        self.assertAlmostEqual(sum(start["phases"].values()), start["seconds"], delta=.01)
+        self.assertEqual(set(start["plugins"]), set(engine.plugins))
+        self.assertLessEqual(sum(start["plugins"].values()), start["phases"]["plugins"] + .001)
+        self.assertEqual({start["built"][name] for name in ("crit_kernels", "triton")}, {0})
+        self.assertFalse(start["cold"])
+
     def test_a_probed_engine_reports_its_slowest_prompt_and_decode_steps(self):
         # Without STEP_PROBE nothing is probed; with it, every step counts under its kind (a prompt step prefills a
         # row), timed with its device work finished.
@@ -705,6 +724,61 @@ class LoadTests(PackageFixture, unittest.TestCase):
         stub = Stub(1024)
         warm_requests(stub, largest=2048)   # within the context
         self.assertIn((1023, TOP_LOGPROBS), stub.scores)
+
+    def test_the_sizing_warm_requests_run_at_load_and_the_rest_after(self):
+        # With the round captures after the load, the load runs the steps the arena is sized from alone; the other
+        # kinds run once the captures are done. Together they are every kind, each once.
+        from crit_core.engine import warm_requests
+
+        class Stub:
+            def __init__(self):
+                self.prompts, self.scores = [], []
+
+            def info(self):
+                return {"vocabulary": 100, "context": 8192, "speculative": True, "plain": True}
+
+            def generate(self, prompt, output_tokens, **options):
+                self.prompts.append(len(prompt))
+                return [1] * output_tokens, {}
+
+            def score(self, ids, first_target, path="", top_k=0, **options):
+                self.scores.append(len(ids))
+        load, later, whole = Stub(), Stub(), Stub()
+        sizing = warm_requests(load, largest=2048, only="sizing")
+        self.assertEqual(sorted(sizing), ["prompt:2048", "score:2048"])
+        self.assertEqual((load.prompts, load.scores), ([2048], [2048]))
+        rest = warm_requests(later, largest=2048, only="rest")
+        self.assertEqual(sorted(sizing + rest), sorted(warm_requests(whole, largest=2048)))
+        self.assertNotIn(2048, later.prompts)
+
+    def test_a_load_keeps_its_check_answers_under_everything_they_depend_on(self):
+        # A load that captures later and finds the answers of an earlier load of the same engine (its files, code,
+        # device and context) takes them instead of running its first request's checks and sizing requests.
+        from unittest import mock
+        from crit_core.engine import keep_checks, kept_checks, read_checks
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": root}):
+            package, model = Path(root, "package"), Path(root, "model")
+            for folder in (package, model):
+                folder.mkdir()
+            (package / "configuration.json").write_text("{}")
+            (model / "config.json").write_text("{}")
+            context = types.SimpleNamespace(device="cpu", context_tokens=4096, speculative=True,
+                                            steps=types.SimpleNamespace(cap=3),
+                                            memory=types.SimpleNamespace(headroom=1 << 28))
+            path = kept_checks(package, model, {}, context)
+            self.assertEqual(kept_checks(package, model, {}, context), path)
+            self.assertIsNone(read_checks(path))
+            keep_checks(path, {"most": {"prompt": 1 << 20, "score": 1 << 21}})
+            self.assertEqual(read_checks(path), {"most": {"prompt": 1 << 20, "score": 1 << 21}})
+            self.assertNotEqual(kept_checks(package, model, {"other": 1}, context), path)
+            context.context_tokens = 8192
+            self.assertNotEqual(kept_checks(package, model, {}, context), path)
+            context.context_tokens = 4096
+            (model / "config.json").write_text('{"changed": true}')
+            self.assertNotEqual(kept_checks(package, model, {}, context), path)
+            Path(path).write_text("not json")
+            self.assertIsNone(read_checks(path))
+            self.assertIsNone(read_checks(None))
 
     def test_core_watches_what_an_engine_compiles_once_its_load_is_over(self):
         try:

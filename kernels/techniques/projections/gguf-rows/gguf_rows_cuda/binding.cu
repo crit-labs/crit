@@ -1,7 +1,7 @@
 // Torch entry points over gguf_rows.h: checks and the current stream.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 #include <algorithm>
 #include <optional>

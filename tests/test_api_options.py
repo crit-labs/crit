@@ -31,12 +31,11 @@ class SamplingValidationTests(unittest.TestCase):
         self.assertEqual(sampling_options({"temperature": None}, []), {})
 
     def test_extra_samplers_turned_off_are_no_ops_and_lenient_ignores_the_rest_after_range_checks(self):
-        off = {"typical_p": 1, "tfs_z": 1.0, "mirostat": 0, "dry_multiplier": 0, "xtc_probability": 0.0}
+        off = {"typical_p": 1, "tfs_z": 1.0, "mirostat": 0, "xtc_probability": 0.0}
         self.assertEqual(set(off), set(EXTRA_SAMPLING))
         self.assertEqual(sampling_options(dict(off, temperature=.5), [sampling_capability("temperature")]),
                          {"temperature": .5})
-        for name, value in (("typical_p", .9), ("tfs_z", .95), ("mirostat", 2), ("dry_multiplier", .8),
-                            ("xtc_probability", .5)):
+        for name, value in (("typical_p", .9), ("tfs_z", .95), ("mirostat", 2), ("xtc_probability", .5)):
             with self.subTest(name=name):
                 with self.assertRaises(RequestError) as caught:
                     sampling_options({name: value}, list(map(sampling_capability, SAMPLING)))
@@ -45,9 +44,31 @@ class SamplingValidationTests(unittest.TestCase):
                 self.assertEqual(sampling_options({name: value, "top_p": .9}, [], ignored), {})
                 self.assertEqual(ignored, ["top_p", name])
         for name, value in (("typical_p", 1.5), ("tfs_z", -1), ("mirostat", 3), ("mirostat", 1.0), ("mirostat", True),
-                            ("dry_multiplier", float("inf")), ("xtc_probability", "0"), ("top_p", 0), ("seed", 1.5)):
+                            ("xtc_probability", "0"), ("top_p", 0), ("seed", 1.5)):
             with self.subTest(name=name, value=value), self.assertRaises(RequestError):
                 sampling_options({name: value}, [], [])
+
+    def test_dry_fields_are_sampling_fields_with_their_ranges(self):
+        dry = ["dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "dry_sequence_breakers"]
+        caps = list(map(sampling_capability, dry))
+        body = {"dry_multiplier": .8, "dry_base": 1.75, "dry_allowed_length": 2, "dry_penalty_last_n": -1,
+                "dry_sequence_breakers": ["\n", "```"]}
+        self.assertEqual(sampling_options(body, caps), body)
+        self.assertNotIn("dry_multiplier", EXTRA_SAMPLING)
+        for name, value in (("dry_multiplier", -.1), ("dry_multiplier", float("inf")), ("dry_base", .9),
+                            ("dry_allowed_length", 0), ("dry_allowed_length", 2.0), ("dry_penalty_last_n", -2),
+                            ("dry_penalty_last_n", .5), ("dry_sequence_breakers", "\n"),
+                            ("dry_sequence_breakers", [""]), ("dry_sequence_breakers", ["x" * 65]),
+                            ("dry_sequence_breakers", ["a"] * 65), ("dry_sequence_breakers", [1])):
+            with self.subTest(name=name, value=value), self.assertRaises(RequestError):
+                sampling_options({name: value}, caps)
+        # An engine that does not apply DRY refuses the fields, or ignores them under --lenient.
+        with self.assertRaises(RequestError) as caught:
+            sampling_options({"dry_multiplier": .8}, [])
+        self.assertEqual(caught.exception.code, "unsupported_parameter")
+        ignored = []
+        self.assertEqual(sampling_options({"dry_multiplier": .8}, [], ignored), {})
+        self.assertEqual(ignored, ["dry_multiplier"])
 
     def test_template_variables_need_their_capability_a_value_they_take_and_one_meaning(self):
         switch = ["chat-template-kwargs-v1", "chat-template-enable-thinking-v1"]
@@ -138,8 +159,8 @@ class RequestOptionsTests(test_api.ApiCases, unittest.TestCase):
             self.assertIsNone(json.loads(value["choices"][0]["message"]["content"])["sampling"])
 
     def test_client_metadata_is_ignored_and_extra_samplers_turned_off_are_no_ops(self):
-        response, value = self.chat("echo-request", temperature=.5, typical_p=1, tfs_z=1, mirostat=0, dry_multiplier=0,
-                                    xtc_probability=0, prompt_cache_key="thread-1", safety_identifier="u-1",
+        response, value = self.chat("echo-request", temperature=.5, typical_p=1, tfs_z=1, mirostat=0, xtc_probability=0,
+                                    prompt_cache_key="thread-1", safety_identifier="u-1",
                                     prompt_cache_retention="24h")
         self.assertEqual(response.status, 200, value)
         self.assertEqual(response.getheader("X-Crit-Ignored-Parameters"),

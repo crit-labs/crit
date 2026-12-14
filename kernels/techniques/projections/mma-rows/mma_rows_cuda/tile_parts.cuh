@@ -1,4 +1,4 @@
-// The device parts mma-rows' two tiles share (mma_rows.cu's decode tile for 1 to 64 rows, prompt_tile.cu's prompt
+// The device parts mma-rows' two tiles share (decode_tile.cuh's decode tile for 1 to 64 rows, prompt_tile.cuh's prompt
 // tile for any number of rows): the value decoders, a step's weights in registers (Row), the activations' B
 // fragments, the MMA, programmatic dependent launch, the quantizers' value functions and a finished sum's scales.
 // One definition, so both tiles feed every MMA the same operands and finish every sum with the same instructions.

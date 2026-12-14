@@ -8,6 +8,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import time
 
 from crit.cli import default_project
 from crit.process.ownership import RuntimeOwnership
@@ -15,6 +16,7 @@ from crit.records import GIB
 from crit.run.store import RunStore
 
 from .engine import EngineError, ServedEngine, single_run
+from .loop_guard import ACTIONS as LOOP_ACTIONS, LoopGuard
 from .catalog import ModelCatalog
 from .server import Api, Server
 
@@ -49,6 +51,14 @@ def parser():
                         help="Ignore request parameters crit does not apply (unknown ones, sampling fields the package "
                              "does not declare, extra samplers) instead of refusing them with 400; responses list them "
                              "in X-Crit-Ignored-Parameters and the server logs each once. Values are still checked")
+    result.add_argument("--loop-guard", choices=LOOP_ACTIONS, default="off",
+                        help="What a chat request whose messages show the agent in a loop gets (the assistant's turns "
+                             "since the last user message repeat a call with the same results, cycle, or repeat their "
+                             "text): stop, an answer saying so without running the engine; hint, the request with a "
+                             "note to the model after its last message; context-error, a 400 context_length_exceeded "
+                             "that agent clients answer by compacting. Responses report it in X-Crit-Loop (default: off)")
+    result.add_argument("--loop-repeats", type=int, default=3, metavar="N",
+                        help="Times a turn or a cycle of turns repeats before --loop-guard acts, 2 or more (default: 3)")
     result.add_argument("--timeout", type=float, default=600, help="Seconds one request may run (default: 600)")
     result.add_argument("--max-queue", type=int, default=64,
                         help="Requests that may wait while the engine is busy; one more is refused at once with 429 "
@@ -179,6 +189,8 @@ def main(argv=None):
         parser().error("--workspace, --models or --engine is required")
     if not 0 <= args.sse_ping_interval <= 86400:
         parser().error("--sse-ping-interval takes 0 (no pings) to 86400 seconds")
+    if args.loop_repeats < 2:
+        parser().error("--loop-repeats takes 2 or more")
     if args.ssl_keyfile and not args.ssl_certfile:
         parser().error("--ssl-keyfile needs --ssl-certfile")
     try:
@@ -198,8 +210,50 @@ def main(argv=None):
         return _serve(args, keys, tls)
 
 
+def plugin_cache():
+    """crit serve's folder for files its engines' plugins build again from the checkpoint (crit_core.engine's
+    PLUGIN_CACHE, read by the engine's host process, which inherits this environment): plugin-cache under crit's cache
+    home, so the next start reopens what this one built (an engine's packed experts, re-encoded tables) instead of
+    building it again. Plugins name their files by what they were built from, and crit_plugins.disk_cache bounds what
+    the machine keeps. A value the environment holds already stays (empty: no cache)."""
+    from crit_core import cache_home
+    from crit_core.engine import PLUGIN_CACHE
+    os.environ.setdefault(PLUGIN_CACHE, str(cache_home("plugin-cache")))
+    return os.environ[PLUGIN_CACHE]
+
+
+def started_line(start, seconds):
+    """The line crit serve prints once the engine is ready: how long its start took from launch, and where the
+    seconds went (crit_core.start.summary; crit_api.host.start_report's process, model files and Core's load), with a
+    word when a start that built nothing ran past the warm budget (crit_core.start.WARM_BUDGET_SECONDS)."""
+    from crit_core.start import WARM_BUDGET_SECONDS, over_budget, summary
+    if not start:
+        return f"Ready in {seconds:.1f} s"
+    core = start.get("core") or {}
+    head = [f"Ready in {seconds:.1f} s"]
+    for key, name in (("process_seconds", "process"), ("model_files_seconds", "model files")):
+        if start.get(key) is not None:
+            head.append(f"{name} {start[key]:.1f} s")
+    line = ", ".join(head) + ("; engine " + summary(core) if core else "")
+    if over_budget({**core, "seconds": seconds} if core else None):
+        line += (f". A warm start (nothing built) over {WARM_BUDGET_SECONDS:.0f} s: a load step that could be kept "
+                 "is redone at every start")
+    return line
+
+
+def captures():
+    """When crit serve's engines capture the graphs of their native rounds (crit_plugins.rounds.captures, read by the
+    engine's host process, which inherits this environment): "background" unless the environment says otherwise, so
+    the server is ready before them and decodes through the model's step() until they are done (/health's
+    core.rounds_held). "load" captures them before it is ready, as Eval's own engines do."""
+    os.environ.setdefault("CRIT_CAPTURES", "background")
+    return os.environ["CRIT_CAPTURES"]
+
+
 def _serve(args, keys, tls):
     gib = lambda value: None if value is None else round(value * GIB)
+    plugin_cache()
+    captures()
     try:
         options = dict(project=args.project, host_limit=gib(args.resident_ram_gib),
                        device_limit=gib(args.resident_vram_gib), timeout=args.timeout,
@@ -213,14 +267,17 @@ def _serve(args, keys, tls):
             engine = (ModelCatalog(args.models, **options) if args.models else
                       ServedEngine(args.workspace, args.run, args.candidate, **options))
         print("Loading %s ..." % (args.engine or args.candidate or "the selected candidate"), file=sys.stderr, flush=True)
+        began = time.monotonic()
         engine.open()
+        print(started_line(engine.status().get("start"), time.monotonic() - began), file=sys.stderr, flush=True)
     except (ValueError, EngineError) as exc:
         print("error: " + str(exc), file=sys.stderr)
         return 2
     try:
         api = Api(engine, args.model_name, keys, args.cors_origin,
                   log=lambda line: print(line, file=sys.stderr, flush=True), reasoning_alias=args.reasoning_alias,
-                  lenient=args.lenient, ping_interval=args.sse_ping_interval)
+                  lenient=args.lenient, ping_interval=args.sse_ping_interval,
+                  loop_guard=LoopGuard(args.loop_guard, args.loop_repeats))
         try:
             server = Server((args.host, args.port), api, tls)
         except OSError as exc:

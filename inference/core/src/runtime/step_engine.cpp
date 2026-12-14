@@ -88,7 +88,8 @@ Settings settings(std::string_view configuration) {
     if(const auto* sampling = e.find("sampling"); sampling && !sampling->is_null()) {
         auto& support = i.sampling;
         support = {flag(*sampling, "temperature"), flag(*sampling, "top_p"), flag(*sampling, "top_k"), flag(*sampling, "seed"),
-                   flag(*sampling, "min_p"), flag(*sampling, "penalties"), flag(*sampling, "logit_bias"), flag(*sampling, "min_tokens")};
+                   flag(*sampling, "min_p"), flag(*sampling, "penalties"), flag(*sampling, "logit_bias"), flag(*sampling, "min_tokens"),
+                   flag(*sampling, "dry")};
     }
     i.token_logprobs = flag(e, "token_logprobs");
     i.max_top_logprobs = count(e, "max_top_logprobs", 0);
@@ -160,6 +161,16 @@ std::string options_json(const RequestView& view, const ModelInfo& info) {
         out += '}';
     }
     if(sampling.min_tokens) { key("min_tokens"); out += std::to_string(*sampling.min_tokens); }
+    number("dry_multiplier", sampling.dry_multiplier);
+    number("dry_base", sampling.dry_base);
+    if(sampling.dry_allowed_length) { key("dry_allowed_length"); out += std::to_string(*sampling.dry_allowed_length); }
+    if(sampling.dry_penalty_last_n) { key("dry_penalty_last_n"); out += std::to_string(*sampling.dry_penalty_last_n); }
+    if(!sampling.dry_breakers.empty()) {
+        key("dry_breakers");
+        out += '[';
+        for(std::size_t t = 0; t < sampling.dry_breakers.size(); ++t) out += (t ? "," : "") + std::to_string(sampling.dry_breakers[t]);
+        out += ']';
+    }
     const auto& stops = o.stop_tokens ? *o.stop_tokens : info.stop_tokens;
     key("stop_tokens");
     out += '[';

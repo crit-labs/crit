@@ -45,12 +45,26 @@ SCORE_SLICE = 128     # rows of logits a score holds at once at most (FP32 [rows
 # two copies a slice measured at its peak, 8 bytes a logit; 128 rows of a 131,072-token vocabulary.
 SCORE_BYTES = 128 << 20
 FILL = 8192           # positions of zero KV a calibration writes at once
+# Host memory a load leaves free beside an experts store it fills while the trunk is read ahead (Checkpoint.prefetch's
+# budget): the layers' expert reads (two layers' worth), the engine's own memory and the OS's.
+PREFETCH_RESERVE = 8 << 30
 PASS = "pass"         # a session's phase in a step of a pass that did not end it (passes.py)
 
 
 def _via_prompt(request):
     """Whether the request asks its decode rows through the prompt path (StepRequest.decode_via_prompt)."""
     return bool(getattr(request, "decode_via_prompt", False))
+
+
+def _kept_tail(session, row):
+    """`row` (a step's feature row) copied into the session's tail buffer, made once a session: a tensor a step makes and
+    keeps past it holds a segment of Core's step pool after the pool retires (crit_plugins.memory retire_pool)."""
+    buffer = session.tail_buffer
+    if buffer is None or buffer.shape != row.shape or buffer.dtype != row.dtype:
+        buffer = session.tail_buffer = row.clone()
+    else:
+        buffer.copy_(row)
+    return buffer
 
 
 class Session:
@@ -62,6 +76,7 @@ class Session:
         self.graphed = False   # its last step's prompt chunk ran as a captured graph (its pools settled already)
         self.reused = 0        # the prefix the prompt cache gave it, until its first prompt step reports it
         self.tail = None       # the target's hidden of its last prompt chunk's last row (the prompt cache's mark)
+        self.tail_buffer = None   # where tail lives between a step and its commit (kept_tail)
         self.resume = None     # the same of the row before the prefix it resumed: the MTP pool's row there is owed
         self.constrained = False
         self.passing = None    # the pass its prompt is in (passes.py): a span run layer by layer over several steps
@@ -526,12 +541,32 @@ class ComposedModel(Shape):
             rows = self.width + 1 + max(0, self.width - 1)
             self.experts.begin(self.expert_slots, moe.experts, fmt, self.expert_hidden, moe.moe_intermediate_size,
                                device_bytes=kv_bytes + state_bytes + self.activations,
-                               decode_rows=self.concurrency * rows, top=moe.experts_per_token, **stored)
+                               decode_rows=self.concurrency * rows, top=moe.experts_per_token,
+                               host_bytes=self._host_tables(tensors), **stored)
         free = self._free()   # after the load's own temporaries go back to the device
         placed = self.placed = self._place_groups(tensors, free)
         if any(place != "device" for name, place in placed.items() if not name.startswith("tables.")):
             raise ValueError("model-template keeps every weight, the KV and the states on the device (routed experts "
                              "off it through an experts plugin that places them: expert-offload)")
+
+        # -- the weights read once, at once (Checkpoint.prefetch): every kept tensor but the routed experts (their
+        # block reads them, or restores its packed store) and the token embeddings a placement reads in place
+        # An experts plugin that fills host memory with its store during the loads (expert-offload's ram tier, host_fill)
+        # leaves the trunk read ahead only the memory its store and PREFETCH_RESERVE do not take: a 66 GB store filled
+        # beside 3.6 GB of trunk read ahead and two layers of experts held left 1 GB of an 80 GB host free.
+        prefetch = getattr(ck, "prefetch", None)
+        if prefetch is not None:
+            fill = int(getattr(self.experts, "host_fill", 0) or 0) if self.offload else 0
+            budget = None
+            if fill:
+                from crit_plugins.host import memory_bytes
+                budget = int(memory_bytes()["available"]) - fill - PREFETCH_RESERVE
+            prefetch([n for n in kept if not n.startswith(tuple(experts_prefixes))
+                      and not (self.embed_plan.startswith("tables.") and n == embed_name)], budget=budget)
+        # the trunk is read: an experts store reopened from its file is read in from here, beside the loads below
+        read_ahead = getattr(self.experts, "read_ahead", None) if self.offload else None
+        if callable(read_ahead):
+            read_ahead()
 
         # -- the embedding rows (first, while the device has the room for the table in transit) ------------------------
         self.embed = self._embedding(embed_name)
@@ -551,6 +586,7 @@ class ComposedModel(Shape):
                         None) if linear else None
         self.geometry = geometry(self) if geometry else None
         self.decoder = []
+        self.experts_ahead = self._restore_ahead()
         for i, kind in enumerate(self.kinds):
             p = self.layer_prefix(i)
             before = [self._block(spec["block"])(self, i, p + spec.get("prefix", ""), spec) for spec in self._before(i)]
@@ -568,6 +604,9 @@ class ComposedModel(Shape):
             if options["draft_head"] != "shared":
                 self.draft_matrix = self._head_slices(int(options["draft_head_slices"]), options["draft_head"],
                                                       head_name)
+        settle = getattr(self.experts, "settle", None)
+        if settle is not None:   # the last layer's experts, packed on the experts plugin's thread (moe: later)
+            settle()
         self.draft_bytes = self._draft_bytes(tied, embed_name) if self.mtp else 0
         self.head_shortlist, self.draft_shortlist = self._shortlists(context, head_name)
         # A drafter technique's head (feature_head: it reads the prompts' feature rows, the residual's tapped rows
@@ -578,6 +617,12 @@ class ComposedModel(Shape):
             self.feature_head = self.draft_block.head(taps, self.concurrency, self.width, self.draft_tokens,
                                                       lambda c: c.get(head_name + ".weight", "cpu")[:self.vocabulary])
             self.draft_bytes = self.draft_block.weight_bytes(ck, self.vocabulary)
+
+        if prefetch is not None:
+            ck.drop_prefetched()
+        drop_holds = getattr(ck, "drop_holds", None)
+        if drop_holds is not None:   # the layers are loaded: the memory their experts were read into goes now
+            drop_holds()
 
         # -- the pools -------------------------------------------------------------------------------------------------
         kv = parts["kv_cache"]
@@ -702,16 +747,16 @@ class ComposedModel(Shape):
 
         # -- captured prompt chunks ----------------------------------------------------------------------------------------
         self.prompts, self.prompts_refused, self.chunk_rows = None, None, False
+        # An MTP layer over residual streams reads the streams of a prompt's rows: a captured chunk returns them beside
+        # the head rows ([streams | head rows]) and the step splits them.
+        self.chunk_streams = bool(self.mtp and self.feature_head is None and self.residual.width != self.hidden)
         buckets = [int(b) for b in str(options["prompt_buckets"]).split(",") if b.strip()]
         eager = sorted({type(block).__name__ for layer in self.decoder for block in (layer.mixer, *layer.before)
                         if not getattr(block, "captures_prompts", True)})
-        if buckets and (eager or (self.mtp and self.residual.width != self.hidden)):
+        if buckets and eager:
             # A captured chunk's forward reads the batch's device tensors alone and gives the head's rows: a block
-            # that plans a chunk on the host (its sequence's page table) or a draft feature other than those rows
-            # keeps every chunk eager.
-            self.prompts_refused = ("prompt chunks run eager: " + (
-                f"{', '.join(eager)} plan a chunk on the host" if eager else
-                "a draft layer over residual streams reads the streams, which a captured chunk does not return"))
+            # that plans a chunk on the host (its sequence's page table) keeps every chunk eager.
+            self.prompts_refused = f"prompt chunks run eager: {', '.join(eager)} plan a chunk on the host"
         elif buckets:
             from crit_plugins.prompt_graphs import PromptGraphs
             # A drafter technique's head that reads the feature rows and positions alone has its prompt rows computed
@@ -723,7 +768,13 @@ class ComposedModel(Shape):
                                         uses=uses, history=max(self.window_tokens - 1, 0),
                                         pools=[p for k, p in self.pools.items() if k not in self.draft_keys])
             if not self.prompts.problems:
-                self.prompts.prepare()
+                from crit_plugins.rounds import captures
+                if captures() == "background" and self.rounds is not None:
+                    # captured after the load, after the rounds, on their thread: chunks run eager until then
+                    self.rounds.later_work = [lambda bucket=bucket: self.prompts.capture(bucket)
+                                              for bucket in self.prompts.buckets]
+                else:
+                    self.prompts.prepare()
 
     # -- composing -----------------------------------------------------------------------------------------------------
     def _tiers(self, context, options):
@@ -835,14 +886,45 @@ class ComposedModel(Shape):
         spec = self._layer_spec(layer)
         return self._block(spec["block"])(self, layer, p + spec.get("prefix", ""), spec)
 
-    def _ffn(self, layer, p, routed=None):
+    def _ffn_block(self, layer, p, routed=None):
+        """(the FFN block's class of the layer, the prefix it reads, its spec): the layout's block, auto the routed
+        one (moe) for a routed layer and the dense one (swiglu) for another."""
         spec = dict(self.layout.get("ffn") or {"block": "auto"})
         name = spec.get("block", "auto")
-        if name == "auto":   # the layout's block for a routed layer (moe) and for a dense one (swiglu)
+        if name == "auto":
             name = (spec.get("routed", "moe") if (layer in self.routed if routed is None else routed)
                     else spec.get("dense", "swiglu"))
         made = self._block(name)
-        block = made(self, layer, p if getattr(made, "at_layer", False) else p + spec.get("prefix", "mlp."), spec)
+        return made, p if getattr(made, "at_layer", False) else p + spec.get("prefix", "mlp."), spec
+
+    def _restore_ahead(self):
+        """Hand an experts plugin that reads its kept stores ahead (restore_ahead: grouped-experts) every decoder
+        layer's store key, in the order the layers load, so the stores cross to the device while the trunk loads."""
+        ahead = getattr(self.experts, "restore_ahead", None)
+        if ahead is None or self.offload:
+            return 0
+        items, seen = [], set()
+        for i in range(len(self.kinds)):
+            made, prefix, spec = self._ffn_block(i, self.layer_prefix(i))
+            plan = getattr(made, "ahead", None)
+            found = plan(self, i, prefix, spec) if callable(plan) else None
+            if found is not None and found[0] not in seen:
+                seen.add(found[0])
+                items.append(found)
+        return ahead(items) if items else 0
+
+    def experts_prefix(self, layer):
+        """The prefix of decoder layer `layer`'s routed experts in the checkpoint, or None where it is no routed layer
+        of the decoder (an experts block reads the next layer's ahead: Checkpoint.hold_next)."""
+        if not 0 <= layer < len(self.kinds) or layer not in self.expert_ids:
+            return None
+        made, prefix, spec = self._ffn_block(layer, self.layer_prefix(layer))
+        found = getattr(made, "experts_prefix", None)
+        return found(prefix, spec) if callable(found) else None
+
+    def _ffn(self, layer, p, routed=None):
+        made, prefix, spec = self._ffn_block(layer, p, routed)
+        block = made(self, layer, prefix, spec)
         if callable(getattr(block, "load_experts", None)):   # a block of routed experts (moe's)
             loaded = self.__dict__.setdefault("_experts_loaded", set())   # a looped layer's experts: once
             if block.slot not in loaded and not (self.offload and getattr(self.experts, "complete", False)):
@@ -923,14 +1005,46 @@ class ComposedModel(Shape):
         stored = "gguf" if getattr(info, "stored", False) else info.dtype
         return held(stored, sum(int(self.ck.shape(n)[0]) for n in names), int(info.shape[1]), nbytes)
 
+    def _host_tables(self, tensors):
+        """The bytes of the lookup tables (`tables.` groups) the load will hold in host memory off the device: where
+        the embeddings plugin's `place` puts them there (`host`), or, at `auto`, where the placement's off_device names
+        them (a resident table, held in registered memory or its file's registered pages). Tables at `files` count
+        nothing: their rows are read a few a token with positioned reads, and the pages those reads leave are page cache
+        the kernel takes back under pressure, not memory the host must keep for them (counting the whole table moved a
+        21.5 GB n-gram table's model's 66 GB of experts from host memory to a file, at a twentieth of the speed). An
+        experts plugin that places its experts in host memory counts them before it chooses (expert-offload's
+        begin(host_bytes)). At auto, tables the experts' host memory sends to files (_tables_in_files) count nothing."""
+        place = getattr(self.parts["embeddings"], "place", "auto") or "auto"
+        tables = {name: size for name, size in tensors.items() if name.startswith("tables.")}
+        if place in ("device", "files") or (place == "auto" and self._tables_in_files()):
+            return 0
+        if place == "host":
+            return sum(tables.values())
+        off = getattr(self.parts["placement"], "prefixes", ())
+        return sum(size for name, size in tables.items() if any(name.startswith(prefix) for prefix in off))
+
+    def _tables_in_files(self):
+        """Whether the lookup tables a placement puts off the device at place auto are read from their files instead
+        of held in host memory: where the routed experts are off the device too (experts:offload) and the embeddings
+        plugin reads a table from its files (reads_files: lookup-table-rows). Host memory is then the experts': a
+        table's few rows a token read from its files (page cache while memory is free) cost next to nothing, experts
+        moved from host memory to a file most of the speed (a 21.5 GB n-gram table held in host memory left its
+        model's 66 GB of experts the disk tier: about 5 instead of 127 tok/s)."""
+        return bool(getattr(self, "offload", False)) and bool(getattr(self.parts["embeddings"], "reads_files", False))
+
     def _place_groups(self, tensors, free):
         """Where each planned group lives: the placement plugin's plan, with every lookup table (a `tables.` group)
         where the embeddings plugin's `place` option puts them when it names a place (device, host or files): a table
         on the device is planned as a device group whatever the placement's off_device; one off it is left out of the
-        device's plan, and in host memory must fit what the host has available."""
+        device's plan, and in host memory must fit what the host has available. At auto, a table the plan puts in host
+        memory is read from its files where the experts take host memory (_tables_in_files)."""
         place = getattr(self.parts["embeddings"], "place", "auto") or "auto"
         if place == "auto":
-            return self.parts["placement"].plan(tensors, {"device": free, "host": _host_available()})
+            placed = self.parts["placement"].plan(tensors, {"device": free, "host": _host_available()})
+            if self._tables_in_files():
+                placed.update({name: "files" for name, where in placed.items()
+                               if name.startswith("tables.") and where == "host"})
+            return placed
         if place not in ("device", "host", "files"):
             raise ValueError(f"model-template: the embeddings plugin places tables on the device, host or files, not "
                              f"{place!r}")
@@ -1488,6 +1602,11 @@ class ComposedModel(Shape):
         the same prompt arithmetic as the eager path; with a drafter technique's head its feature rows (the tapped
         rows, then the final-normed rows: the head reads their last hidden columns), which its prompt rows read, and
         (chunk_rows) those rows of the bucket's positions too: (feature rows, the head's cache_rows)."""
+        if self.chunk_streams:
+            head_rows, streams = self._hidden(batch.tokens_t, batch, feature=True)
+            self.chunk_head_dtype = head_rows.dtype   # the split casts the head rows back (a widening: no change)
+            common = self.torch.promote_types(streams.dtype, head_rows.dtype)
+            return self.torch.cat((streams.to(common), head_rows.to(common)), dim=-1)
         if self.feature_head is None:
             return self._hidden(batch.tokens_t, batch)
         feature = self._hidden(batch.tokens_t, batch, feature=True)[1]
@@ -1777,6 +1896,7 @@ class ComposedModel(Shape):
                                       stop=None if row.session.done >= len(row.session.prompt) else self._stop(row.session))
                             for row in rows)
         packed, ids, logit_rows, placed, prompts, graphed, tails, history = [], [], [], [], [], [], [], []
+        heads = {}   # a captured chunk's head rows where it returns the streams beside them (chunk_streams)
         mtp = self.pools.get("mtp")
         marking = self.cache is not None and mtp is not None
         # A request that asks decode_via_prompt (a debug option: crit smoke tells a decode gap's rounding from a fault
@@ -1807,9 +1927,12 @@ class ComposedModel(Shape):
                         hidden = found[len(inputs) - 1:len(inputs)].clone() if placement.logits else None
                     else:
                         hidden = found[:len(inputs)].clone()
+                    if self.chunk_streams:
+                        hidden, head_rows = hidden[:, :-self.hidden], hidden[:, -self.hidden:]
+                        heads[id(s)] = head_rows[-1:].to(self.chunk_head_dtype)
                     s.graphed = True
                     if marking:
-                        s.tail = hidden[-1].clone()
+                        s.tail = _kept_tail(s, hidden[-1])
                     graphed.append((placement, s, hidden, inputs))
                     placed.append((placement, s, bool(placement.logits)))
                     continue
@@ -1841,7 +1964,7 @@ class ComposedModel(Shape):
             elif self.feature_head is not None and prompts:
                 self.feature_head.prompt(prompts, hidden)
             for s, row in tails:
-                s.tail = hidden[row].clone()
+                s.tail = _kept_tail(s, hidden[row])
         last_hidden, rows_logits, e = {}, [], 0
         graphs = {id(s): (h, inputs) for _, s, h, inputs in graphed}
         for placement, s, has in placed:
@@ -1849,7 +1972,8 @@ class ComposedModel(Shape):
                 continue
             if id(s) in graphs:
                 h, inputs = graphs[id(s)]
-                head = h[-1:, -self.hidden:] if self.feature_head is not None else h[-1:]   # feature rows: the last
+                head = heads[id(s)] if id(s) in heads else (h[-1:, -self.hidden:] if self.feature_head is not None
+                                                             else h[-1:])   # feature rows: the last
                 rows_logits.append(self._logits_rows(head))
                 last_hidden[id(s)] = h[-1]
             else:
@@ -1951,7 +2075,7 @@ class ComposedModel(Shape):
                 for pool in self.draft_pools:
                     pool.keep(s.handle, s.mtp_done)
             if self.cache is not None and kept and s.phase == PREFILL:
-                self.cache.mark(s.handle, s.done, payload=s.tail)
+                self.cache.mark(s.handle, s.done, payload=None if s.tail is None else s.tail.clone())
             s.phase, s.produced = None, []
             if completed and kept and d.accepted and not d.terminal and self._roundable(s):
                 self._bind(s)

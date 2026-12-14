@@ -61,6 +61,40 @@ class ResidentTests(ServeFixture, unittest.TestCase):
         finally:
             host.handle({'action': 'unload', 'payload': {}}, Cancellation())
 
+    def test_the_status_says_how_long_the_last_load_took_and_where_the_seconds_went(self):
+        # Each load's start: the host process's own seconds on its first load only, the model files and the engine,
+        # with Core's account of the engine's load (crit_core.start) read from its telemetry, cold where it built.
+        engine = self.engine(open=False)
+        engine.default = self.a
+        sent = []
+        host = Host(self.root / 'start-host', 1024, 1024, sent.append)
+        try:
+            host.attach(engine.spec(self.a))
+            first = sent[-1]['status']['start']
+            self.assertGreaterEqual(first['process_seconds'], 0)
+            self.assertAlmostEqual(first['seconds'], first['process_seconds'] + first['model_files_seconds']
+                                   + first['engine_seconds'], delta=.002)
+            self.assertFalse(first['model_reused'])
+            self.assertIsNone(first['core'])   # the synthetic engine reports no telemetry of its own
+            self.assertFalse(first['cold'])
+            core = {'seconds': 3.0, 'phases': {'plugins': 3.0}, 'plugins': {}, 'built': {'triton': 2}, 'cold': True}
+            from crit_api import host as hosting
+            original = hosting.core_engine.resident
+
+            def resident(*args, **kwargs):   # the engine as loaded, its telemetry carrying Core's start
+                made = original(*args, **kwargs)
+                made.telemetry = lambda: {'load': {'start': core}}
+                return made
+            with patch.object(hosting.core_engine, 'resident', resident):
+                host.attach(engine.spec(self.b))
+            second = sent[-1]['status']['start']
+            self.assertIsNone(second['process_seconds'])   # the host was running already
+            self.assertTrue(second['model_reused'])
+            self.assertEqual(second['core'], core)
+            self.assertTrue(second['cold'])
+        finally:
+            host.handle({'action': 'unload', 'payload': {}}, Cancellation())
+
     def test_load_progress_reports_actual_reads_and_allocation_then_reuse(self):
         engine = self.engine(open=False)
         engine.default = self.a

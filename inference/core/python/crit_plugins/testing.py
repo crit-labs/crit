@@ -525,6 +525,19 @@ def _skips(output):
     return found
 
 
+# A failed or erroring test in unittest's output: its "FAIL: name (where)" header, its traceback and the error's last line.
+FAILED = re.compile(r"^(FAIL|ERROR): (.+?)\n-+\n(.*?)(?=^=+$|^-+\nRan |\Z)", re.M | re.S)
+
+
+def _failures(output):
+    """["FAIL test (where): the error's last line", ...] of the tests unittest's output reports failed or erroring."""
+    found = []
+    for kind, test, trace in FAILED.findall(output):
+        last = next((line.strip() for line in reversed(trace.strip().splitlines()) if line.strip()), "")
+        found.append(f"{kind} {test}: {last}"[:600])
+    return found
+
+
 def _skip_line(skip):
     return (f"           skipped {skip['test']}: {skip['reason']}"
             + (" (unchecked: fails the plugin)" if skip.get("unchecked") else ""))
@@ -661,6 +674,7 @@ def run_tests(registry, only=None, timeout=600, log=print, cache=False, jobs=Non
             count = int(ran.group(1)) if ran else 0
             ran = done.returncode == 0 and count > 0
             skipped = _skips(output)
+            failures = [] if ran else _failures(output)
             hidden = [skip for skip in skipped if skip["unchecked"]] if ran else []
             passed = ran and not hidden
             detail = (f"{count} tests" + (f", {len(skipped)} skipped" if skipped else "") if ran
@@ -673,7 +687,7 @@ def run_tests(registry, only=None, timeout=600, log=print, cache=False, jobs=Non
                     f"{reason} ({tests[0]}" + (f" and {len(tests) - 1} more)" if len(tests) > 1 else ")")
                     for reason, tests in reasons.items())
         except subprocess.TimeoutExpired:
-            passed, detail, skipped, hidden = False, f"the tests ran past {timeout:g} s", [], []
+            passed, detail, skipped, hidden, failures = False, f"the tests ran past {timeout:g} s", [], [], []
         seconds = time.perf_counter() - started
         item = {"name": manifest["id"], "state": "passed" if passed else "failed", "detail": detail,
                 "seconds": round(seconds, 2), "skipped": skipped, **({"unchecked": hidden} if hidden else {})}
@@ -687,6 +701,8 @@ def run_tests(registry, only=None, timeout=600, log=print, cache=False, jobs=Non
                 pass   # a cache that cannot be written leaves the next run to test again
         lines.append(f" {'passed' if passed else 'failed'}  {manifest['id']:<32} {seconds:6.2f}s  "
                      f"{detail if passed or hidden else detail.splitlines()[-1]}")
+        # Each failed test with its error, so the log names every failure and not only the output's last line.
+        lines += [f"           {failure}" for failure in failures]
         lines += [_skip_line(skip) for skip in skipped]
         return item, lines
 

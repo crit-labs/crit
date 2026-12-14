@@ -91,7 +91,8 @@ def refusal(operation, row, strict=True):
             + WHY[row["state"]].format(cid=row["candidate"], detail=row.get("detail")))
 # A sealed candidate takes no attempt, so what the next plan wants measured on this engine is measured before its seal.
 SWEEP_FIRST = ("A sealed candidate takes no attempt: sweep the options the next plan needs measured on this engine "
-               "(ablate --candidate {cid} --set ...) before its seal")
+               "(ablate --candidate {cid} --set ...) and record its routes where the next plan places experts by "
+               "them (record-routes --candidate {cid} ...) before its seal")
 
 
 def replay_of(root):
@@ -235,8 +236,11 @@ def _candidate_step(step, root, run, row):
         return step("wait", None, f"{row['detail']} is running: wait for it. If its process is gone, settle it "
                     "(crit run ... settle) with its real outcome", cid)
     if name == "created":
-        return step("build", f"build --candidate {cid} --record recipe.json", "Build and package the retained source",
-                    cid)
+        return step("build", f"build --candidate {cid} --record recipe.json",
+                    "Build and package the retained source: build runs the recipe's build.command on a copy of it. A "
+                    "source with no build step (plugins and configuration only) is packaged as it is instead: "
+                    f'package --candidate {cid} --source "{root / "candidates" / cid / "source"}" --record recipe.json, '
+                    "the recipe's build naming its toolchain, dependencies and the command that made the source", cid)
     if name in ("build_failed", "check_failed"):
         return step("seal", f'seal --candidate {cid} --lifecycle {name} --failure "WHAT STOPPED IT"',
                     f"{cid} is a draft ({row['detail']}): seal it with what stopped it, then build the fix as a new "
@@ -256,7 +260,8 @@ def _candidate_step(step, root, run, row):
                         f"it. {SWEEP_FIRST.format(cid=cid)}", cid)
         if row["scope"] == "none":
             return step("seal", f"seal --candidate {cid} --lifecycle built",
-                        "Rung 1 takes no Eval: seal it built, and the next plan starts from it", cid)
+                        "Rung 1 takes no Eval: seal it built, and the next plan starts from it. "
+                        + SWEEP_FIRST.format(cid=cid), cid)
         if row["scope"] == "full":
             return step("eval", f"eval --candidate {cid} --data EVAL_DATA --baseline FIRST_RESULT",
                         "Its rung takes the full Eval, which certifies it", cid)

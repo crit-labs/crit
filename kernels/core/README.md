@@ -290,11 +290,13 @@ plain e4m3 MMA; `mma_e4m3_m16n8k32_fast_zero`, its form from a zero accumulator.
 gemm-native-channel and gemm-native-blocks and fixed-tile-gemm's cuda-mm (their tests check them against the FP64
 product).
 
-## multiply (`multiply.cuh`, `declared_rows.cuh`)
+## multiply (`multiply.cuh`, `declared_rows.cuh`, `declared_records.cuh`)
 
 The ways of multiplying a weight row by an activation, apart from how the weights are decoded: the exact FP32 path,
 crit's declared integer block order (dp4a or s8 block sums) and its declared FP8 block order (E4M3 block sums),
 chosen by `path_of(weight format, activation format, arch)`. `ScaleGrid` carries FP8's 128 x 128 scale grid and
 per-row factors as decoder side data. `declared_rows.cuh` holds the declared decode rows on those paths as templates
 over the caller's matrix, activation and job records, so a kernel instantiates them instead of keeping its own copy:
-decode-gemv's `rows-int-block` and `rows-fp8-block`, which int-block-experts' and fp8-block-rows' `rows` alias.
+decode-gemv's `rows-int-block` and `rows-fp8-block`, which int-block-experts' and fp8-block-rows' `rows` alias. The
+records themselves (matrix, activations, job) are in `declared_records.cuh`, without device code, for bindings built
+with the host compiler.

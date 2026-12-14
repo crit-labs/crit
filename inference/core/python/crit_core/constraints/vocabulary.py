@@ -78,10 +78,27 @@ def _decoder_steps(decoder):
     raise TextError(f"constraints do not support the tokenizer.json decoder {kind!r}")
 
 
+def _decoder(tokenizer):
+    """The tokenizer.json decoder of a crit_core.text.Tokenizer, as JSON: the decoder's own state, where the whole
+    tokenizer as text took 0.3 s of a load for a 250k vocabulary."""
+    backend = tokenizer.backend
+    if type(backend).__name__ == "Tokenizer" and hasattr(backend, "decoder") and backend.decoder is None:
+        return None
+    decoder = getattr(backend, "decoder", None)
+    state = getattr(decoder, "__getstate__", None) if decoder is not None else None
+    if state is not None:
+        try:
+            found = state()
+            return json.loads(found.decode("utf-8") if isinstance(found, bytes) else found)
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return json.loads(tokenizer.backend.to_str()).get("decoder")
+
+
 def constrainable(tokenizer):
     """Whether byte_vocabulary derives the tokenizer's bytes: its tokenizer.json decoder is one constraints read."""
     try:
-        _decoder_steps(json.loads(tokenizer.backend.to_str()).get("decoder"))
+        _decoder_steps(_decoder(tokenizer))
     except TextError:
         return False
     return True
@@ -95,7 +112,7 @@ def byte_vocabulary(tokenizer, eos=None):
     eos = tokenizer.eos_token_id if eos is None else eos
     if type(eos) is not int or not 0 <= eos < tokenizer.vocab_size:
         raise TextError("byte_vocabulary needs an EOS token id inside the vocabulary")
-    steps = _decoder_steps(json.loads(tokenizer.backend.to_str()).get("decoder"))
+    steps = _decoder_steps(_decoder(tokenizer))
     pieces = []
     for token in range(tokenizer.vocab_size):
         added = tokenizer.added_tokens.get(token)

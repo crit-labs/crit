@@ -552,6 +552,36 @@ def core_items(counts, log):
     return items
 
 
+def start_item(starts, log, budget=None):
+    """start_time, from the start of every engine load the check served (crit serve's status `start`:
+    crit_api.host.start_report, with Core's account of the load, crit_core.start): a cold start (one that built
+    kernels or plugin files, the first after a build or an update) is reported; a warm one (it built nothing, as every
+    later start of the engine) fails past `budget` seconds (crit_core.start.WARM_BUDGET_SECONDS): it redoes at every
+    start what it could keep. The slowest warm start is judged; unverified where no load reported a warm start."""
+    from crit_core.start import WARM_BUDGET_SECONDS, summary
+    budget = WARM_BUDGET_SECONDS if budget is None else budget
+    found = [start for start in starts if isinstance(start, dict) and start.get("seconds") is not None]
+    cold = [start for start in found if start.get("cold")]
+    warm = [start for start in found if not start.get("cold")]
+    line = lambda start: summary(start.get("core"), total=start["seconds"]) if start.get("core") else \
+        f"{start['seconds']:.1f} s"
+    slowest = max(warm, key=lambda start: start["seconds"]) if warm else None
+    parts = ([f"cold start {line(cold[0])}"] if cold else []) + ([f"warm start {line(slowest)}"] if warm else [])
+    if slowest is None:
+        state = "unverified"
+        detail = "no load of the check reported a warm start" + (f" ({parts[0]})" if parts else "")
+    elif slowest["seconds"] > budget:
+        state = "failed"
+        detail = (f"{'; '.join(parts)}: a start that built nothing took over its {budget:.0f} s budget. Its phases and "
+                  "plugins say which step redoes at every start what a cache could keep (docs/SERVING.md, The start)")
+    else:
+        state, detail = "passed", f"{'; '.join(parts)}, within the {budget:.0f} s budget"
+    item = {"name": "start_time", "state": state, "detail": detail, "budget_seconds": budget,
+            "cold": cold[0] if cold else None, "warm": slowest}
+    log(f"serve check {item['name']}: {item['state']} ({item['detail']})")
+    return item
+
+
 def close_item(closes, log):
     """close_returns_memory, from every engine close the check made in the resident host (crit serve's last_close
     after each reload, and the check's own close at its end: crit.run.served's Served.closes): Core measured each

@@ -301,9 +301,12 @@ checkpoint's pages cold and compiles kernels, so a decision measured there (a sp
 tokens where a warm load times 0.9) is no decision to replay. Every decision says how it was measured
 (`conditions`: the load of the process it was measured in, `first_load`), and a record whose decision was measured on
 a first load, or does not say, is measured again (`stale` says why). `crit plugins decisions PACKAGE --model MODEL`
-loads the engine twice, drops the first load's measurements and writes the second's record into the package; the
-configuration names it (`"decisions": "decisions.json"`), as it names the kernel tuning, and Core's loader applies it
-before any plugin is made, so the package Eval measured decides as the package served does. The engine's telemetry
+loads the engine twice, drops the first load's measurements and writes the second's record into the package (with
+the kernels' record, `kernel-record.json`: the matrices, kernel order, CUDA variants, weight formats and Triton
+compiles a first start builds for); the
+configuration names it (`"decisions": "decisions.json"`), as it names the kernel tuning (a configuration that names
+none takes the package's `decisions.json` where it has one, so a sealed configuration's record joins it; `null`: no
+record), and Core's loader applies it before any plugin is made, so the package Eval measured decides as the package served does. The engine's telemetry
 carries every decision under `decisions` (key, choice, `recorded` or `measured`, the measurement) with one digest
 over the choices: two processes whose texts part show different digests when a decision is why. Kernel choices have
 their own record, the [tuning tables](#kernels-and-plugins) and a prompt GEMM's pinned algorithm
@@ -827,8 +830,9 @@ engine runs:
    drafts, and under crit serve its model context (`serving`: verified model files, device leases that stay loaded
    when the engine is built again). `context.cache` is a folder for files a plugin can build again from the
    checkpoint and reopen at the next load (expert-offload's bundle store): the `CRIT_PLUGIN_CACHE` environment
-   variable's, which crit run sets to `.plugin-cache` in the run's folder unless it is set already (empty: none);
-   `crit run stop` removes that folder. It is None where no host gave one, and a plugin then keeps nothing between
+   variable's, which crit run sets to `.plugin-cache` in the run's folder and crit serve to `plugin-cache` under
+   crit's cache home (`CRIT_CACHE_HOME`), unless it is set already (empty: none); `crit run stop` removes a run's
+   folder. It is None where no host gave one, and a plugin then keeps nothing between
    loads. `context.policy` is the engine's policy ([crit_plugins.policy](../inference/core/python/crit_plugins/policy.py)):
    what its configuration asks of its plugins (the kernel tuning, the decisions record, the exactness, the quality
    mode, the prompt activations) and the cache folder. The functions plugins call (`crit_plugins.kernels.asks`,
@@ -916,6 +920,11 @@ the plan's count honest:
   cannot be read), each with `other`: the device memory neither torch nor an elastic range holds and that is not
   free (the process's CUDA context, libraries, modules and graphs, and other processes), so what a stage took
   outside torch shows.
+- **The start is timed.** The loader times each step of the load and each plugin's import and factory, and counts what
+  the load added to the kernel and plugin caches (`crit_core.start`); the telemetry's `load.start` carries it (cold
+  when the load built anything). A plugin builds or computes something at load once: what a warm start would do again
+  belongs in a cache (`context.cache`, crit's kernel cache), so a warm start stays within its 30 s budget, which
+  `crit run serve --check` fails (`start_time`, [the start](SERVING.md#the-start)).
 - **Captures are planned.** Core's round driver and prompt graphs measure the device memory their captures take (the
   warm-ups' lasting allocations, the graph pools, the capture stream's workspaces) and plan it through the placement
   plugin as their own entries, `"rounds:captures"` and `"prompts:captures"`; a placement that puts them off the device
@@ -1505,7 +1514,7 @@ The parts are the model, sampler, drafter, head, verifier, every pool, the plugi
 the model made itself), each once; with no Python between native rounds, a part's per-round
 bookkeeping runs in its two hooks. The driver's own steps (the start's copies, the chain accept, each row's advance,
 the acceptance counts, the judged rows, the readback block and the next widths) run in three launches of Core's
-round-steps CUDA extension (`crit_plugins/round_steps.cu`, built like the round clock), the same integers as its
+round-steps CUDA extension (`crit_plugins/round_steps.cu`, its torch module `round_steps_module.cpp`, built like the round clock), the same integers as its
 torch steps, which run where it does not (off CUDA, ROCm, past 63 drafts a round, no build) and with the ablation
 switch `CRIT_ROUND_STEPS=0`. `bind(slot, sequence, frontier, token, allowance, capacity, stops=, params=,
 session=, tokens=, outputs=)` puts a sequence into a round slot in every pool (a KV pool reserves its pages up to
@@ -1806,6 +1815,10 @@ variants (`crit plugins variants` lists them):
 | `without:ID` | As built, with ID's slots at their base |
 | `only:ID` | At the base, with ID in its slots (when two or more plugins switch) |
 
+A slot every engine fills, or one a plugin in use requires, has the plugin in use as its default base, so no variant
+switches it: to measure a swap there (one experts plugin for another), name the other plugin in the candidate's
+`plugins.base` for that slot, and `without:ID` serves the engine with it.
+
 A variant that equals an earlier one is served once and lists the other names in `also`; one its plugins refuse
 (an attention kernel without the KV format it reads) is reported as refused and not served. Variants are checked
 against the engine's own facts as the candidate's selection shows them: what its plugins need and none of them
@@ -1849,7 +1862,10 @@ the report of the variants it served and leaves the rest unmeasured.
 
 The report, `candidates/ID/logs/ablation-ATTEMPT.json`, holds each variant's per-case medians (decode and prefill
 tokens per second, time to first token, tokens per round) and warmup requests, their geometric mean over the cases
-with the time per decode round they give, its crit smoke items, and a row per plugin:
+with the time per decode round they give, its crit smoke items, and a row per plugin. Its prefill is measured on the
+cases' own prompts, often a few hundred tokens: a prompt-path change that pays on long prompts (Eval's certified
+prefill is measured at long contexts) can look neutral there. `--data` adds Eval's speed cases, whose prompts reach
+further; judge a prompt-path change on those or on an Eval of the candidate.
 
 | Field | Meaning |
 | --- | --- |

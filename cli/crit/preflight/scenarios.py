@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import socket
+import threading
 import time
 import traceback
 
@@ -48,6 +49,23 @@ class Sizes:
     ladder: tuple = (24, 96, 192, 400, 1600, 6400)
     followup: int = 4096
     calibrate: bool = False
+
+
+@dataclass(frozen=True)
+class Floors:
+    """What a load must reach, where its caller knows what the machine allows (None: measured and reported only).
+    decode: tokens a second of a greedy reply (decode_rate: DECODE_TOKENS, drafting as the candidate drafts); an
+    engine whose experts went to a slower tier than the machine has room for decodes many times slower and passes
+    every other check. host_gib: the least host memory available (Linux's MemAvailable) from the load's start to its
+    last check (host_memory); a load that packs or reads more into host memory than is left pushes the machine into
+    swap or the OOM killer."""
+    decode: float = None
+    host_gib: float = None
+
+
+DECODE_PROMPT = "Write a long story about a lighthouse keeper who finds a message in a bottle."
+DECODE_TOKENS = 256        # decode_rate's reply: long enough that the prompt's prefill and the request weigh little
+DECODE_REPLIES = 3         # decode_rate keeps the best of this many (the first after a load can be slower: warm-ups)
 
 
 # Of the first turn's prompt tokens, the follow-up's prompt cache must serve at least this share: the turns share the
@@ -144,14 +162,16 @@ class Report:
 
 
 # -- the scenarios inside a load -----------------------------------------------------------------------------------------
-def in_load(report, prefix, served, port, extras, sizes, cut=True, budget=None, companion=None, published=None):
+def in_load(report, prefix, served, port, extras, sizes, cut=True, budget=None, companion=None, published=None,
+            floors=Floors()):
     """The scenarios that run inside a load, on the engine crit run serve serves (its ready hook). cut: the model is
     a layer cut, whose text is nonsense (CUT_MODEL_GATES). budget: a crit.preflight.plan.Budget whose time a
     scenario must fit in to run (None: every planned scenario runs). companion: the folder of the run's companion
     drafter that the model plugin's layout reads as its draft block (drafting_companion drafts through the model's
     draft head from it), None where the run names none it reads. published: the folder of the run's published
     hidden-state drafter (EAGLE-3, DFlash, ...: Core's read_drafter describes it), which any model plugin drafts from
-    through its option draft_folder (the models core's companion.py), None where the run names none."""
+    through its option draft_folder (the models core's companion.py), None where the run names none. floors: Floors,
+    the rate decode_rate must reach."""
     from crit_plugins.steps import GRACE as grace   # Core's cancel grace, crit serve's (crit_api.residency)
     chat = Chat(port)
     per = chat.per_copy() if sizes.calibrate else FILLER_TOKENS
@@ -201,6 +221,23 @@ def in_load(report, prefix, served, port, extras, sizes, cut=True, budget=None, 
             data, seconds = chat.chat(w(sizes.long - 512), 8)
             prompt = data["usage"]["prompt_tokens"]
             found["detail"] = f"{prompt:,} prompt tokens in {seconds:.1f} s ({prompt / seconds:,.0f} tok/s)"
+    if "decode" in extras and due("decode_rate"):
+        # A greedy reply's tokens a second, prefill and request included (a short prompt: they weigh little), the
+        # best of a few replies. The other checks judge what an engine computes; this one how fast: experts placed on
+        # a slower tier than the machine has room for decode many times slower and pass everything else.
+        with report.scenario(prefix + "decode_rate") as found:
+            replies = [chat.chat(f"Story {n + 1}. " + DECODE_PROMPT, DECODE_TOKENS) for n in range(DECODE_REPLIES)]
+            rates = [(data["usage"]["completion_tokens"], seconds) for data, seconds in replies]
+            tokens, seconds = max(rates, key=lambda found: found[0] / found[1])
+            rate = tokens / seconds
+            found["detail"] = (f"{rate:,.1f} tok/s, the best of {len(rates)} greedy replies ("
+                               + "; ".join(f"{t} tokens in {s:.2f} s" for t, s in rates) + ")")
+            if floors.decode is None:
+                found["state"] = "info"
+            else:
+                found["detail"] += f"; the floor is {floors.decode:g} tok/s"
+                if rate < floors.decode:
+                    found["state"] = "failed"
     if "cancel" in extras and due("cancel_in_prefill"):
         with report.scenario(prefix + "cancel_in_prefill") as found:
             _, alone = chat.chat("Say yes.", 4)
@@ -465,15 +502,80 @@ def environment(**values):
                 os.environ[k] = v
 
 
+class HostWatch:
+    """The least host memory available (MemAvailable of Linux's /proc/meminfo) over each phase of a load, read on a
+    thread every `every` seconds: phase() starts the next phase, stop() ends the watch. least: {phase: bytes}, empty
+    where the host has no /proc/meminfo."""
+    MEMINFO = "/proc/meminfo"
+
+    def __init__(self, every=0.25, phase="load"):
+        self.every, self.least, self.total, self._phase = every, {}, None, phase
+        self._stop = threading.Event()
+        self._thread = None
+
+    def available(self):
+        """(MemAvailable, MemTotal) in bytes, or None where they cannot be read."""
+        try:
+            with open(self.MEMINFO, encoding="ascii") as file:
+                found = dict(line.split(":", 1) for line in file if ":" in line)
+            return int(found["MemAvailable"].split()[0]) * 1024, int(found["MemTotal"].split()[0]) * 1024
+        except (OSError, KeyError, ValueError):
+            return None
+
+    def _sample(self):
+        found = self.available()
+        if found is not None:
+            self.total = found[1]
+            phase = self._phase
+            self.least[phase] = min(self.least.get(phase, found[0]), found[0])
+
+    def _run(self):
+        while not self._stop.wait(self.every):
+            self._sample()
+
+    def start(self):
+        if self.available() is not None:
+            self._sample()
+            self._thread = threading.Thread(target=self._run, name="host-watch", daemon=True)
+            self._thread.start()
+        return self
+
+    def phase(self, name):
+        self._sample()
+        self._phase = name
+        self._sample()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+            self._sample()
+
+    def item(self, report, name, floor_gib=None):
+        """The report's item of the watch: the least available memory of each phase, failed under `floor_gib`."""
+        if not self.least:
+            return report.add(name, "skipped", 0.0, f"no {self.MEMINFO} to read the host's available memory from")
+        least = min(self.least.values())
+        detail = ("least host memory available (MemAvailable) " + ", ".join(
+            f"{value / 2 ** 30:.1f} GiB during the {phase}" for phase, value in self.least.items())
+            + f", of {self.total / 2 ** 30:.0f} GiB")
+        if floor_gib is None:
+            return report.add(name, "info", 0.0, detail)
+        detail += f"; the floor is {floor_gib:g} GiB"
+        return report.add(name, "failed" if least < floor_gib * 2 ** 30 else "passed", 0.0, detail)
+
+
 # -- one load ------------------------------------------------------------------------------------------------------------
 def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, plugin_tests=False, cut=True,
-         leave=None, plugin_cache=None, refusal=None, budget=None, smoke=None, companion=None, published=None):
+         leave=None, plugin_cache=None, refusal=None, budget=None, smoke=None, companion=None, published=None,
+         floors=Floors()):
     """One load: crit run serve --check of the run's candidate, the in-load scenarios in its ready hook. Its serving
     checks join the report, named PREFIX/ITEM. leave: the device bytes a VRAM ballast leaves free (None: no ballast);
     plugin_cache: the plugin cache's folder ('' for none, None for the run's own); refusal: a text a refused load
     names where refusing it is the right outcome (a pressure too tight for any cache). budget: in_load's; smoke:
     whether serve --check runs crit smoke (default: unless the load runs it itself, "smoke" in extras); companion,
-    published: in_load's. Returns the checks' result."""
+    published, floors: in_load's. Every load reports the least host memory available while it loaded and while it
+    served its checks (host_memory, judged against floors.host_gib). Returns the checks' result."""
     from ..run import external
     from ..run.served import serve
     captured = {}
@@ -487,13 +589,15 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
         served = captured["served"]
         report.add(prefix + "ready", "info", time.perf_counter() - began,
                    "the engine answered this long after crit run serve --check began (its plugin tests, then the load)")
-        port = in_load(report, prefix, served, port, extras, sizes, cut, budget, companion, published)
+        watch.phase("checks")
+        port = in_load(report, prefix, served, port, extras, sizes, cut, budget, companion, published, floors)
         if "spread" in extras and data is not None:
             captured["prechecks"] = precheck_spread(report, prefix, served, store, run_id, data, port,
                                                     PRECHECKS - 1)[1]
 
     began = time.perf_counter()
     external.serving = serving
+    watch = HostWatch().start()
     try:
         with environment(CRIT_VRAM_BALLAST=f"leave:{leave}" if leave else None, CRIT_PLUGIN_CACHE=plugin_cache):
             result = serve(store, run_id, candidate_id, ready=ready, check=True,
@@ -509,6 +613,8 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
         return None
     finally:
         external.serving = wrapped
+        watch.stop()
+        watch.item(report, prefix + "host_memory", floors.host_gib)
     seconds = time.perf_counter() - began
     report.add(prefix + "load", "passed" if result["attempt"].get("outcome") == "completed" else "failed", seconds,
                f"crit run serve --check: attempt {result['attempt'].get('outcome')}")

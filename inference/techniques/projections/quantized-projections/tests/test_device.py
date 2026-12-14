@@ -731,6 +731,66 @@ class DraftEncodingTests(PluginTestCase):
         with self.assertRaisesRegex(Exception, "head"):
             self.assemble(options={"head": "fp4"})
 
+    def test_a_kept_trunk_matrix_is_read_back_as_encoded_under_its_key(self):
+        # A target matrix re-encoded at load is kept in the host's cache under the key the model plugin gives and read
+        # back at the next load, byte for byte; another key (another stored matrix) is encoded again, and no key or no
+        # cache folder keeps nothing.
+        import os
+        import tempfile
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        torch = self.torch
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name, value in (("CRIT_PLUGIN_CACHE_LEDGER", os.path.join(folder.name, "ledger.json")),
+                            ("CRIT_DISK_FLOOR_GIB", "0")):
+            self.addCleanup(os.environ.__setitem__, name, os.environ[name]) if name in os.environ \
+                else self.addCleanup(os.environ.pop, name, None)
+            os.environ[name] = value
+        w = self.weight().to(self.where)
+
+        def loaded(key, cache=folder.name):
+            plugin = self.assemble(options={"head": "fp8"})["projections"]
+            plugin.cache = cache
+            found = [plugin.load({"weight": w}, "bf16", role="o", key=key),   # 40 rows, padded to 48
+                     plugin.load({"weight": w[:32]}, "bf16", role="head", key=key and [key, "head"])]
+            plugin.kept_written()   # written on a thread of their own
+            return found, plugin.facts().get("kept_encodings")
+        first, kept = loaded(["o", 1])
+        self.assertEqual(kept, {"kept": 2})
+        again, restored = loaded(["o", 1])
+        self.assertEqual(restored, {"restored": 2})
+        for a, b in zip(first, again):
+            self.assertEqual((a.format, a.rows, a.out_rows), (b.format, b.rows, b.out_rows))
+            for name in a.tensors:
+                if hasattr(a.tensors[name], "view"):
+                    self.assertEqual(a.tensors[name].device, b.tensors[name].device, name)
+                    self.assertTrue(torch.equal(a.tensors[name].view(torch.uint8), b.tensors[name].view(torch.uint8)))
+        self.assertEqual(loaded(["o", 2])[1], {"kept": 2})
+        self.assertIsNone(loaded(None)[1])
+        self.assertIsNone(loaded(["o", 1], cache=None)[1])
+        # fetch: the stored tensors are read only where they are needed. A kept head is read back from its shape
+        # alone; the padded matrix (its zero rows are encoded with it) and a matrix kept for no key read them.
+        fetched = []
+
+        def lazily(key, rows=32, role="head"):
+            plugin = self.assemble(options={"head": "fp8"})["projections"]
+            plugin.cache = folder.name
+            meta = {"weight": torch.empty(rows, w.shape[1], dtype=w.dtype, device="meta")}
+            return plugin.load(meta, "bf16", role=role, key=key,
+                               fetch=lambda: fetched.append(role) or {"weight": w[:rows]})
+        lazy = lazily([["o", 1], "head"])
+        self.assertEqual(fetched, [], "a kept matrix is read back without its stored tensors")
+        for name in again[1].tensors:
+            if hasattr(lazy.tensors[name], "view"):
+                self.assertTrue(torch.equal(lazy.tensors[name].view(torch.uint8),
+                                            again[1].tensors[name].view(torch.uint8)))
+        lazily([["o", 3], "head"])
+        self.assertEqual(fetched, ["head"], "a matrix kept for no key is read and encoded")
+        lazily(["o", 1], rows=40, role="o")
+        self.assertEqual(fetched, ["head", "o"])
+
     def test_16_bit_trunk_matrices_are_held_in_fp8_in_quality_mode_speed_and_as_stored_otherwise(self):
         from crit_plugins import kernels
         self.addCleanup(kernels.use_quality_mode, None)

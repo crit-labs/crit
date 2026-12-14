@@ -78,6 +78,19 @@ struct Request {
     const std::uint8_t* prompt_seen = nullptr; // [vocab] nonzero for prompt tokens the repetition penalty counts
     std::uint32_t draw = 0;                   // 0: Core's inverse-CDF walk; 1: the exponential race (race_uniform),
                                               // every draw of the row whatever its purpose
+    // DRY (Core's rules, inference/core/src/sampling/README.md#dry) over the last dry_window tokens of the sequence
+    // (the history ring, then the column's staged tokens); dry_multiplier 0 or dry_window 0 is off. A request whose
+    // dry_penalty_last_n is -1 takes the whole history: dry_window = history_capacity, sized to the context. Rows
+    // that apply it need Rows::dry scratch.
+    double dry_multiplier = 0., dry_base = 1.75;
+    std::uint32_t dry_allowed = 2;            // >= 1
+    std::uint32_t dry_window = 0;             // <= history_capacity and Rows::dry_window
+    const std::uint32_t* dry_breakers = nullptr;  // [ceil(vocab / 32)] bit t % 32 of word t / 32: token t breaks a match
+    // The sequence: the prompt, then the committed outputs, token i at history[i % history_capacity]. The engine
+    // writes the prompt (its last history_capacity tokens) and history_count; enqueue_commit appends outputs.
+    std::int32_t* history = nullptr;
+    std::uint32_t history_capacity = 0;
+    std::uint64_t history_count = 0;
 };
 
 // Logit rows of one or more requests, `columns` per request: row (r, c) starts at
@@ -102,7 +115,14 @@ struct Rows {
     // [requests][columns], may be null: nonzero where min_tokens suppression yields for the row, the
     // rule of step 3 for the row's constraint (a mask that allows only suppressed tokens, such as stops).
     const std::uint8_t* yield = nullptr;
+    // DRY's per-row tables, dry_scratch_bytes(dry_window, requests * columns) bytes, 8-byte aligned; null: no row
+    // applies DRY (its Request's dry rules are ignored). dry_window: the largest Request::dry_window of these rows.
+    void* dry = nullptr;
+    std::uint32_t dry_window = 0;
 };
+// The scratch of DRY's per-row match tables for windows of up to `window` tokens: a hash table of at least twice
+// the window's slots per row (each token that a match ends before, with its longest match and penalty).
+std::size_t dry_scratch_bytes(std::uint32_t window, std::uint32_t rows) noexcept;
 // The full law's processed rows (vocab floats per row), the fast path's candidate lists and results, and the spread
 // full law's per-row barrier counters and reduction slots.
 std::size_t scratch_floats(std::uint32_t vocab, std::uint32_t rows) noexcept;
@@ -208,7 +228,7 @@ cudaError_t enqueue_ranked_logprobs(const float* logprobs, int ld, int rows, int
                                     int n, float* chosen_logprob, std::int32_t* top_ids, float* top_logprobs,
                                     void* scratch, cudaStream_t stream);
 
-// After publication: add tokens[r * token_stride + i] for i < n to request r's counts and advance its
+// After publication: add tokens[r * token_stride + i] for i < n to request r's counts and history and advance its
 // position by n, where n = emitted ? emitted[r * emitted_stride] : 1. In a device speculative round
 // pass the packed result's tokens and control[commit_tokens] (the emitted count after any truncation,
 // 0 after a seed round) as the first Forward kernel, so the history follows Core's count before any

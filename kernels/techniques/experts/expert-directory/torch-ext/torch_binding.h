@@ -1,6 +1,6 @@
 #pragma once
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // The directory's launches (directory_cuda/directory_ops.cu): an empty tensor stands for an absent buffer.
 //

@@ -97,7 +97,7 @@ def test_the_kernels_match_the_scalar_oracle(tmp_path, knobs):
     (tmp_path / "crit_tuning.h").write_text(kbuild.tuning_header(manifest, _tuning(knobs)))
     arch = kbuild.device_arch()[0]
     binary = tmp_path / "int_block_tests"
-    subprocess.run(["nvcc", "-std=c++17", "-O3", f"-gencode=arch=compute_{arch},code=sm_{arch}", "-I", str(tmp_path),
+    subprocess.run(["nvcc", "-std=c++20", "-O3", f"-gencode=arch=compute_{arch},code=sm_{arch}", "-I", str(tmp_path),
                     "-I", str(HERE.parent / "int_block_cuda"), "-I", str(kbuild.core_folder() / "include"),
                     str(HERE.parent / "int_block_cuda" / "int_block.cu"),
                     str(HERE / "int_block_tests.cu"), "-o", str(binary)], check=True)

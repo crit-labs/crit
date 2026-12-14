@@ -282,6 +282,19 @@ class RecordTests(Runs, unittest.TestCase):
             weights.write_bytes(b"GGUF")
             self.assertIsNone(records.brief(folder, weights))
 
+    def test_a_checkpoint_whose_index_names_shards_in_a_subfolder_is_cut(self):
+        # Some releases keep their shards in a subfolder the index names, beside config.json; the cut reads them there.
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder, "model")
+            (model / "weights").mkdir(parents=True)
+            (model / "config.json").write_text("{}", encoding="utf-8")
+            self.assertFalse(records.cuttable(model))
+            (model / "weights" / "part-1.safetensors").write_bytes(b"")
+            (model / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"lm_head.weight": "weights/part-1.safetensors"}}), encoding="utf-8")
+            self.assertTrue(records.cuttable(model))
+            self.assertEqual(cut.shards(model), ["weights/part-1.safetensors"])
+
 
 class PreflightTests(Runs, unittest.TestCase):
     def test_it_cuts_packages_plans_and_serves_each_load_under_the_lock_and_keeps_the_report(self):
@@ -377,6 +390,67 @@ class ReopenCloseTests(unittest.TestCase):
         self.assertIn("did not return its memory: elastic range attention-state/pages is open", found["detail"])
         self.assertEqual(self.judged([{"returned": None, "message": "not judged"}])["state"], "failed")
         self.assertIn("reported no engine close", self.judged([])["detail"])
+
+
+class FloorTests(unittest.TestCase):
+    """decode_rate and host_memory: what a load must reach where its caller gives Floors, reported only otherwise."""
+
+    def report(self):
+        from crit.preflight.scenarios import Report
+        return Report(log=lambda line: None)
+
+    def decode(self, floors, seconds):
+        from types import SimpleNamespace
+        from crit.preflight import scenarios
+
+        class Chat:
+            def __init__(self, port):
+                self.port = port
+
+            def chat(self, content, max_tokens=16, **extra):
+                return {"usage": {"completion_tokens": max_tokens, "prompt_tokens": 20}}, seconds.pop(0)
+        report = self.report()
+        with mock.patch.object(scenarios, "Chat", Chat):
+            scenarios.in_load(report, "p/", SimpleNamespace(current=None), 0, {"decode"},
+                              scenarios.Sizes(context=4096), floors=floors)
+        return {item["scenario"]: item for item in report.items}["p/decode_rate"]
+
+    def test_the_decode_rate_is_the_best_replys_and_fails_under_the_floor(self):
+        from crit.preflight.scenarios import DECODE_TOKENS, Floors
+        found = self.decode(Floors(decode=30.0), [DECODE_TOKENS / 5.0, DECODE_TOKENS / 40.0, DECODE_TOKENS / 20.0])
+        self.assertEqual(found["state"], "passed")
+        self.assertIn("40.0 tok/s, the best of 3", found["detail"])
+        found = self.decode(Floors(decode=30.0), [DECODE_TOKENS / 5.0, DECODE_TOKENS / 4.0, DECODE_TOKENS / 3.0])
+        self.assertEqual(found["state"], "failed")
+        self.assertIn("the floor is 30 tok/s", found["detail"])
+        self.assertEqual(self.decode(Floors(), [1.0, 1.0, 1.0])["state"], "info")
+
+    def test_host_memory_is_the_least_available_of_each_phase_and_fails_under_the_floor(self):
+        from crit.preflight.scenarios import HostWatch
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / "meminfo"
+
+            def available(gib):
+                meminfo.write_text(f"MemTotal: {80 << 20} kB\nMemFree: 1 kB\nMemAvailable: {int(gib * (1 << 20))} kB\n")
+            available(20)
+            with mock.patch.object(HostWatch, "MEMINFO", str(meminfo)):
+                watch = HostWatch(every=3600).start()
+                available(3.5)
+                watch.phase("checks")
+                available(9)
+                watch.stop()
+                self.assertEqual(watch.least, {"load": int(3.5 * (1 << 30)), "checks": int(3.5 * (1 << 30))})
+                failed = watch.item(self.report(), "host_memory", 4.0)
+                passed = watch.item(self.report(), "host_memory", 3.0)
+                info = watch.item(self.report(), "host_memory")
+            missing = HostWatch()
+            with mock.patch.object(HostWatch, "MEMINFO", str(Path(folder) / "none")):
+                skipped = missing.start().item(self.report(), "host_memory", 4.0)
+                missing.stop()
+        self.assertEqual((failed["state"], passed["state"], info["state"], skipped["state"]),
+                         ("failed", "passed", "info", "skipped"))
+        self.assertIn("3.5 GiB during the load, 3.5 GiB during the checks, of 80 GiB; the floor is 4 GiB",
+                      failed["detail"])
 
 
 if __name__ == "__main__":

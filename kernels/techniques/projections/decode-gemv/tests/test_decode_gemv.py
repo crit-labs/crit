@@ -8,6 +8,7 @@ its rows the same bits at every row count 1 to 16 and at offsets, with and witho
 with other knobs than the defaults gives the default build's bits wherever its knobs keep the order.
 
 The kernel is built for this GPU by crit_kernels.build (default knobs; the cache is CRIT_KERNEL_CACHE)."""
+import glob
 import os
 import shutil
 import sys
@@ -177,12 +178,15 @@ def test_the_cuda_gemv_gives_the_same_bits_with_either_e2m1_decode():
     include = tempfile.mkdtemp(prefix="decode_gemv_plain_")   # the default knobs' crit_tuning.h, as the build writes it
     with open(os.path.join(include, "crit_tuning.h"), "w") as handle:
         handle.write(kbuild.tuning_header(manifest, kbuild.default_tuning(manifest)))
+    with open(os.path.join(include, "crit_formats.h"), "w") as handle:   # every weight format
+        handle.write(kbuild.formats_header(kbuild.weight_formats(manifest)))
     before = os.environ.get("TORCH_CUDA_ARCH_LIST")
     os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
     try:
         plain = load(name=f"decode_gemv_plain_{major}{minor}",
                      sources=[os.path.join(here, "tests", "plain_variant.cu"),
-                              os.path.join(here, "decode_gemv_cuda", "decode_gemv.cu")],
+                              os.path.join(here, "decode_gemv_cuda", "decode_gemv.cu")] +
+                             sorted(glob.glob(os.path.join(here, "decode_gemv_cuda", "gemv_*.cu"))),
                      extra_include_paths=[os.path.join(here, "decode_gemv_cuda"), include,
                                           str(kbuild.core_folder() / "include")], extra_cuda_cflags=["-O3"])
     finally:

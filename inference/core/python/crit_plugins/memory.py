@@ -842,6 +842,15 @@ _UNKNOWN = (1 << 64) - 1             # a free reading the allocator could not ta
 _EVENTS = 256                        # the log's entries read at a time
 
 
+def allocator_library():
+    """Core's device allocator's library (allocator.cpp), built here at its first use in a process or found built in
+    crit_plugins.native's cache: host C++, the same whatever the device, which crit core build builds once an install
+    (crit_plugins.native.core_libraries). NativeUnavailable where it does not build."""
+    from pathlib import Path
+    from .native import library
+    return library("crit_alloc", [Path(__file__).with_name(ALLOCATOR_SOURCE)])
+
+
 class _Allocator:
     """Core's device allocator, one a process: the library torch's pluggable allocator calls for a new segment of an
     engine's step pool (allocator.cpp). It decides and logs natively and calls no Python: a Python hook inside
@@ -853,9 +862,7 @@ class _Allocator:
 
     def __init__(self):
         import torch
-        from pathlib import Path
-        from .native import library
-        self.library = library("crit_alloc", [Path(__file__).with_name(ALLOCATOR_SOURCE)])
+        self.library = allocator_library()
         self.library.crit_alloc_card.argtypes = [ctypes.c_int, ctypes.c_void_p]
         self.library.crit_alloc_card.restype = None
         self.library.crit_alloc_events.argtypes = [ctypes.c_int, ctypes.POINTER(_Segment), ctypes.c_int]
@@ -912,6 +919,7 @@ class DeviceMemory:
         self.hungers = {}      # name -> a callable: whether that giver would take more than it holds
         self.held = None       # the last census: {"plugins": {plugin: bytes}, "graphs": bytes, "unattributed": bytes}
         self.serving = False   # the engine on this device serves (its load is over): settle() lets the givers grow
+        self.served = threading.Event()   # set with serving: work a load leaves for after it waits for it
         self.owed = False      # a settle ran out of time with free memory the givers may still take
         self.pools = {}        # a captured graph's memory pool (torch's id) -> "owner/name"
         self.recorded = None   # while recording: {pool: Counter{(bytes, the code that made it): allocations,
@@ -1352,6 +1360,7 @@ class DeviceMemory:
         steps' arena and counts start anew."""
         self._drain()
         self.serving, self.held = False, None
+        self.served.clear()
         self.arena, self.most, self.loaded = 0, {}, None
         self.counts = {"steps": 0, "refused": 0, "overflows": 0, "breaches": 0, "least_free": None}
         self.segment_memory, self.segment_memory_cut, self.outside_at_serve = [], False, None
@@ -1364,6 +1373,7 @@ class DeviceMemory:
         self.readings.release()
         self._drain()   # the load's segments, the load's counts
         self.serving = True
+        self.served.set()
         self.loaded = {key: value for key, value in self.counts.items() if key != "least_free"}
         self.counts = {"steps": 0, "refused": 0, "overflows": 0, "breaches": 0, "least_free": None}
         self._hold, self._others = float("-inf"), self.other()
@@ -1825,3 +1835,62 @@ def release_cached(device="cuda"):
     if torch.cuda.is_initialized():
         torch.cuda.empty_cache()
     return max(0, before["reserved"] - device_memory(device)["reserved"])
+
+
+_locked = {}                    # lock_host: address -> (token, the finalizer that unregisters it where its memory goes)
+_locked_guard = threading.Lock()
+
+
+def lock_host(tensor):
+    """Registers a host tensor's memory with the CUDA driver (cudaHostRegister): page-locked, so a copy between it
+    and a device runs as one transfer at the link's rate, where from pageable memory the driver stages each copy
+    through a buffer of its own, a few GB/s at best (WSL's far less). Registering costs a fraction of a pinned
+    allocation of the same bytes (torch's pin_memory: about 0.2 s against 6 s for 4 GiB under WSL). True where it
+    registered; False where there is no CUDA device, the tensor is a device's or empty, or the driver refused (the
+    memory then copies as pageable memory does). Call unlock_host(tensor) before the memory goes. Memory that goes
+    without it (its owner dropped on an error's path) is unregistered as its storage goes: a registration the driver
+    kept past its memory made later copies through new memory at those addresses fail ("Copy is larger than memobj
+    size") and later registrations there refused ("part or all of the requested memory range is already mapped")."""
+    torch = sys.modules.get("torch")
+    if torch is None or not torch.cuda.is_available() or tensor.device.type != "cpu" or not tensor.numel():
+        return False
+    try:
+        found = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.numel() * tensor.element_size(), 0)
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+    if int(getattr(found, "value", found)) != 0:
+        return False
+    address, token = tensor.data_ptr(), object()
+    finalizer = weakref.finalize(tensor.untyped_storage(), _gone, address, token)
+    finalizer.atexit = False   # at exit the process's registrations go with it
+    with _locked_guard:
+        _locked[address] = (token, finalizer)
+    return True
+
+
+def _gone(address, token):
+    """lock_host's memory went without unlock_host: its registration goes too (unless unlock_host ended it and the
+    address was registered again since, for new memory)."""
+    with _locked_guard:
+        if _locked.get(address, (None,))[0] is not token:
+            return
+        del _locked[address]
+    _unregister(address)
+
+
+def _unregister(address):
+    torch = sys.modules.get("torch")
+    try:
+        torch.cuda.cudart().cudaHostUnregister(address)
+    except (AttributeError, RuntimeError, TypeError):
+        pass
+
+
+def unlock_host(tensor):
+    """Ends lock_host(tensor): the memory is pageable again, and may go."""
+    address = tensor.data_ptr()
+    with _locked_guard:
+        found = _locked.pop(address, None)
+    if found is not None:
+        found[1].detach()
+    _unregister(address)
