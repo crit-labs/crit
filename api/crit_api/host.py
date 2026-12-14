@@ -1,10 +1,14 @@
 """Resident host with bounded request isolation and exclusive model lifecycle work."""
-import json
-from pathlib import Path
-import os
-import sys
-import threading
-import traceback
+import time
+
+BEGAN = time.monotonic()   # the host's start, before its imports: a load's start counts the process's seconds from here
+
+import json   # noqa: E402 - after the clock
+from pathlib import Path   # noqa: E402
+import os   # noqa: E402
+import sys   # noqa: E402
+import threading   # noqa: E402
+import traceback   # noqa: E402
 
 if __package__ in {None, ""}:
     # Launched by path: make crit_api and, in a checkout, crit, crit_core, crit_kernels and the crit Eval checkout
@@ -36,6 +40,24 @@ def close_outcome(report, number=None):
         return None
     return {"returned": report.get("returned"), "judged": bool(report.get("judged")),
             "message": str(report.get("message") or "")[:4000], "close": number}
+
+
+def start_report(process, files, engine_seconds, engine, model_reused):
+    """A load's start as crit serve reports it: its seconds (the host process's own start where this was its first
+    load, its model files read and its engine's load), and Core's account of the engine's load (crit_core.start:
+    phases, plugins, what it built, cold), read from the engine's telemetry (load.start); None where it has none."""
+    core = None
+    try:
+        report = getattr(engine, "telemetry", None)
+        found = report() if callable(report) else None
+        core = ((found or {}).get("load") or {}).get("start")
+        core = json.loads(json.dumps(core)) if isinstance(core, dict) else None
+    except Exception:  # noqa: BLE001 - a report never fails the load
+        traceback.print_exc(file=sys.stderr)
+    seconds = (process or 0.0) + files + engine_seconds
+    return {"seconds": round(seconds, 3), "process_seconds": None if process is None else round(process, 3),
+            "model_files_seconds": round(files, 3), "engine_seconds": round(engine_seconds, 3),
+            "model_reused": bool(model_reused), "cold": bool((core or {}).get("cold")), "core": core}
 
 
 def effective_configuration_problem(engine, configuration):
@@ -116,6 +138,9 @@ class Host:
         # memory back. Core refuses the next load in this process beside a close that did not.
         self.last_close = None
         self.closes = 0   # engine closes so far: last_close's "close", by which a reader tells a new one
+        # The last load's start (start_report): crit serve's status carries it, its log line and crit run serve
+        # --check read it.
+        self.start = None
     def telemetry(self, request):
         """A telemetry request (crit serve's /health), on its own thread beside any generation: the loaded engine's work
         so far (its telemetry(): Core's StepEngine.telemetry, the plugins' and Core's counters) as JSON values, None
@@ -153,6 +178,7 @@ class Host:
                 "device_bytes": sum(p.device_bytes for p in self.pools.values()),
                 "engine_loads": self.loads, "active_requests": self.active,
                 **({"last_close": self.last_close} if self.last_close is not None else {}),
+                **({"start": self.start} if self.start is not None else {}),
                 "max_concurrent_requests": self.capacity, "engine_facts": self.facts,
                 **({"device_free_bytes": free} if free is not None else {}), **extra}})
 
@@ -187,6 +213,9 @@ class Host:
         # configuration (an ablation's variant): the engine is closed and built again; the model's pool, its mapped
         # files and device weights, stays.
         self.detach()
+        began = time.monotonic()
+        # The process's own start counts toward its first load only: a later load in this host starts with it running.
+        process = began - BEGAN if self.loads == 0 and self.closes == 0 else None
         model_id = digest(spec['model_manifest'])
         if self.pool.model_id is not None and self.pool.model_id != model_id:
             # One model at a time: settle leases and free old weights before any
@@ -208,6 +237,7 @@ class Host:
                        native_files='chat-model-file-v1' in spec.get('capabilities', []),
                        verify=bool(spec.get('verify_model')),
                        progress=lambda value: self.status("loading_model", progress=value))
+        files = time.monotonic() - began
         def loading(state, **extra):
             self.status(state, model_reused=not loaded, model_bytes=self.pool.host_bytes,
                         model_device_bytes=self.pool.device_bytes, **extra)
@@ -261,6 +291,7 @@ class Host:
                 raise ValueError(problem)
         self.identity, self.limits, self.configuration = identity, spec.get("limits", {}), spec.get("configuration")
         self.facts = engine_facts(self.engine)
+        self.start = start_report(process, files, time.monotonic() - began - files, self.engine, not loaded)
         self.loads += 1
         self.status("ready")
 

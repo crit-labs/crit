@@ -17,6 +17,62 @@ def _mx_values(torch, stored):
     return found.contiguous()
 
 
+def _code_digest():
+    """A digest of the code that reads and re-encodes a layer's stored experts (this module, the checkpoint's reads,
+    Core's encodings and scale decoding): another of it reads another store."""
+    if _CODE[0] is None:
+        import hashlib
+        import importlib
+        from pathlib import Path
+        h = hashlib.sha256()
+        paths = [Path(__file__), Path(importlib.import_module("..template.checkpoint", __package__).__file__)] + [
+            Path(importlib.import_module(name).__file__) for name in (
+                "crit_plugins.encodings", "crit_plugins.device", "crit_core.model.schemes")]
+        for path in paths:
+            h.update(path.name.encode() + path.read_bytes())
+        _CODE[0] = h.hexdigest()
+    return _CODE[0]
+
+
+_CODE = [None]
+
+
+def moe_count(m):
+    """The routed experts a layer of the model has (its config's)."""
+    return m.config.moe.experts
+
+
+def _kept_key(m, layer, prefix, count, interleaved, device):
+    """What a layer's store is packed from, for an experts plugin that keeps stores: the stored tensors (each one's
+    file, size, change time and span: Checkpoint.identity), how they are read (the format the slot asks of a draft
+    layer, interleaved gate/up) and the code that reads them; None where the plugin keeps none, it packs on the host
+    or the checkpoint cannot say (a GGUF)."""
+    identity = getattr(m.ck, "identity", None)
+    if (device == "cpu" or identity is None or getattr(m.experts, "restore", None) is None
+            or getattr(m.experts, "keep", None) is None):
+        return None
+    tensors = _identity_digest(m, prefix)
+    if tensors is None:
+        return None
+    return {"tensors": tensors, "count": count, "interleaved": interleaved,
+            "want": m.expert_format if layer == m.layers else None,
+            "experts": sorted(m.parts.facts("experts")), "code": _code_digest()}
+
+
+def _identity_digest(m, prefix):
+    """A digest of the checkpoint's identity of the tensors named `prefix`... (Checkpoint.identity), or None where it
+    has none: read once a load for each layer, which asks for its key twice and whose experts plugin hashes the key
+    at each of three uses (a layer's thousands of entries through JSON each time: 1.4 s of a MoE model's first
+    start)."""
+    found = m.__dict__.setdefault("_identity_digests", {})
+    if prefix not in found:
+        import hashlib
+        import json
+        tensors = m.ck.identity(prefix)
+        found[prefix] = hashlib.sha256(json.dumps(tensors).encode()).hexdigest() if tensors else None
+    return found[prefix]
+
+
 def router_rule(moe, defaults=None):
     """The routing rule a checkpoint's config states, in topk-router's option names; defaults: what the family's
     reference assumes where config.json is silent (the layout's `defaults`: norm_topk_prob)."""
@@ -55,7 +111,7 @@ class MoE:
                 self.shared = SwiGLU(m, layer, prefix + name, {})
         if m.matrices.has(prefix + "shared_expert_gate"):
             self.shared_gate = m.matrices.load([prefix + "shared_expert_gate"], "shared_gate")
-        self.prefix = prefix + spec.get("experts", "experts.")
+        self.prefix = self.experts_prefix(prefix, spec)
         # A gate_up stack that keeps each gate row beside its up row (the spec's gate_up: interleaved)
         self.interleaved = spec.get("gate_up") == "interleaved"
         # The routing weights at the hidden dtype, as most references round them, or FP32 (the spec's weights)
@@ -63,21 +119,71 @@ class MoE:
         self.reads = [self.router] + (self.shared.reads if self.shared is not None else []) + \
             ([self.shared_gate] if self.shared_gate is not None else [])
 
+    @staticmethod
+    def experts_prefix(prefix, spec):
+        """The checkpoint prefix of the routed experts of the layer whose FFN block reads `prefix` by `spec`."""
+        return prefix + spec.get("experts", "experts.")
+
+    @staticmethod
+    def ahead(m, layer, prefix, spec):
+        """(the layer's experts slot id, the key its kept store has) for an experts plugin that restores stores, before
+        the layer's block is made, so the plugin can read the stores ahead of the loads (restore_ahead); None where
+        load_experts would not restore one."""
+        if layer not in m.expert_ids:
+            return None
+        device = "cpu" if getattr(m.experts, "host_loads", False) else m.device
+        key = _kept_key(m, layer, MoE.experts_prefix(prefix, spec), moe_count(m),
+                        spec.get("gate_up") == "interleaved", device)
+        return None if key is None else (m.expert_ids[layer], key)
+
     def load_experts(self):
         """Every routed expert of the layer into the experts slot: per-expert matrices, or a fused gate_up_proj
         [experts][2 * inter][hidden] and down_proj [experts][hidden][inter]."""
         m = self.m
+        settle = getattr(m.experts, "settle", None)
+        if settle is not None:   # the layer before packed on the plugin's thread (later): done before its tensors go
+            settle()
         # An experts plugin that packs its bundles on the host (host_loads: expert-offload) takes host tensors: on
         # the device first, every expert crossed the link twice on its way to host memory.
         device = "cpu" if getattr(m.experts, "host_loads", False) else m.device
+        # An experts plugin that keeps its stores (restore, keep: grouped-experts) reopens the layer's store from the
+        # host's cache where the stored tensors it was packed from are the same, instead of every expert's tensors
+        key = self._kept_key(device)
+        if key is not None:
+            facts = m.experts.restore(self.slot, key)
+            if facts is not None:
+                if facts.get("draft_experts"):
+                    m.draft_experts = facts["draft_experts"]
+                if facts.get("decoded"):
+                    m.__dict__.setdefault("experts_decoded", set()).add(self.layer)
+                return
+        # An experts plugin that packs host tensors for its device's store (packs_on_host: grouped-experts) is given
+        # the target layers' experts on the host, and sends each layer's store across whole; a draft layer's experts,
+        # re-encoded on the device, still come there.
+        packs = device != "cpu" and getattr(m.experts, "packs_on_host", False) and self.layer != m.layers
+        read = "cpu" if packs else device
         hold = getattr(m.ck, "hold", None)
         if hold is not None:   # the layer's experts, read once and packed elsewhere: past the page cache, at once
-            hold(self.prefix)
+            hold(self.prefix, lend=packs)   # its packing copies them: they are lent, not copied for it
+            # the next layer's experts read from the drive while this layer's pack: a load that packs one layer
+            # (its stores not kept, or kept by other code) packs them all, as a rule
+            following = getattr(m, "experts_prefix", None)
+            after = following(self.layer + 1) if callable(following) else None
+            if after is not None and hasattr(m.ck, "hold_next"):
+                m.ck.hold_next(after)
+        before = getattr(m, "draft_experts", None)
         try:
-            self._load_experts(device)
+            self._load_experts(read)
         finally:
             if hold is not None:
                 m.ck.release()
+        if key is not None:
+            draft = getattr(m, "draft_experts", None)
+            m.experts.keep(self.slot, key, {"draft_experts": draft if draft != before else None,
+                                            "decoded": self.layer in getattr(m, "experts_decoded", ())})
+
+    def _kept_key(self, device):
+        return _kept_key(self.m, self.layer, self.prefix, self.count, self.interleaved, device)
 
     def _load_experts(self, device):
         m, torch = self.m, self.m.torch
@@ -86,6 +192,16 @@ class MoE:
             gate_up, down = m.ck.get(fused, device), m.ck.get(self.prefix + "down_proj", device)
             if gate_up.shape[1] == m.hidden != gate_up.shape[2]:   # stored [experts][hidden][2 * inter]: transposed
                 gate_up, down = gate_up.transpose(1, 2), down.transpose(1, 2)
+            # A draft layer's 16-bit stacks beside experts the slot holds in a format they re-encode to (nvfp4,
+            # fp8:channel): re-encoded, as a draft layer's experts stored one matrix apart are (the stored target
+            # verifies every draft).
+            want = m.expert_format if self.layer == m.layers else None
+            if want in ("nvfp4", "fp8:channel"):
+                m.draft_experts = f"stored bf16, re-encoded to {want}"
+                for e in range(self.count):
+                    fmt, gu, dn = m.matrices.encoded_expert(gate_up[e], down[e], want, device, fused)
+                    m.experts.load(self.slot, e, gu, dn, fmt)
+                return
             for e in range(self.count):
                 m.experts.load(self.slot, e, gate_up[e].contiguous().to(torch.bfloat16),
                                down[e].contiguous().to(torch.bfloat16))
@@ -112,6 +228,18 @@ class MoE:
             want = None
         if want is not None and stored != want:
             m.draft_experts = f"stored {stored}, re-encoded to {want}"
+        parts, layer_load = getattr(m.matrices, "expert_parts", None), getattr(m.experts, "load_layer", None)
+        if parts is not None and layer_load is not None and (want is None or stored == want):
+            # an experts plugin that loads a layer at once (grouped-experts): each expert as stored, gate and up apart,
+            # stacked as the plugin packs them, where a stack of each here, a bundle of each there and a stack of
+            # the bundles copied every byte three times
+            found = [parts(f"{self.prefix}{e}.gate_proj", f"{self.prefix}{e}.up_proj", f"{self.prefix}{e}.down_proj",
+                           device) for e in range(self.count)]
+            # packed on the plugin's thread while the model loads the next layer's other matrices, where the plugin
+            # does (packs_later): the next layer's load_experts settles it before the held tensors go
+            later = {"later": True} if getattr(m.experts, "packs_later", False) and hasattr(m.ck, "hold") else {}
+            layer_load(self.slot, [(gate_up, down) for _, gate_up, down in found], found[0][0], **later)
+            return
         for e in range(self.count):
             p = f"{self.prefix}{e}."
             fmt, gate_up, down = m.matrices.expert(p + "gate_proj", p + "up_proj", p + "down_proj", want, device)

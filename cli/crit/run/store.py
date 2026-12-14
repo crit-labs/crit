@@ -807,6 +807,13 @@ class RunStore:
         return recon.compare_with_run(root, load_run(root), Path(other).expanduser().resolve())
 
     @store_operation
+    def recon_copy_acceptance(self, run_id, records, column_cost):
+        """mtp-decode's copy drafts replayed on recorded replies (copy_acceptance.run_copy_acceptance)."""
+        from .copy_acceptance import run_copy_acceptance
+        root = self.directory(run_id)
+        return run_copy_acceptance(root, load_run(root), Path(records).expanduser().resolve(), column_cost)
+
+    @store_operation
     def package(self, run_id, candidate_id, source, recipe):
         root = self._recording(run_id)
         with lease(root):

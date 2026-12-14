@@ -24,10 +24,11 @@ ALLOWLIST = ROOT / "tests/support/core_layering_allowlist.json"
 
 # What Core is built on. crit_kernels is the kernel workbench: Core's kernel loader builds and loads kernels through
 # it (crit_plugins.kernels, crit_plugins.testing). Its exactness module is not Core's to import: the levels are Core's
-# (test_core_ownership.py).
+# (test_core_ownership.py). Triton (torch's own compiler on Linux) and ninja are what crit's kernels compile with:
+# crit_plugins imports them where they are, inside guards, to compile a start's kernels ahead and to find the builder.
 LIBRARIES = {
     "crit_core": {"crit_core", "crit_kernels", "crit_plugins", "jinja2", "numpy", "tokenizers", "torch"},
-    "crit_plugins": {"crit_core", "crit_plugins", "crit_kernels", "numpy", "torch"},
+    "crit_plugins": {"crit_core", "crit_plugins", "crit_kernels", "numpy", "torch", "triton", "ninja"},
 }
 SOURCE = {".py", ".h", ".cpp", ".cu", ".cuh", ".json", ".cmake", ".txt"}
 # Folder names of the library that are plain words, not plugin ids.

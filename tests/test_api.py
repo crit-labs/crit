@@ -443,6 +443,12 @@ class ServerCases:
         response, data = self.call("GET", "/v1/models/" + self.run_id + "/" + self.b)
         self.assertEqual(json.loads(data)["label"], "Engine B")
         self.assertEqual(json.loads(self.call("GET", "/health")[1])["status"], "ok")
+        # Served with another candidate (--candidate), that one is listed first: a client taking the first model
+        # gets it, not the run's oldest candidate.
+        from unittest.mock import patch
+        with patch.object(self.served, "default", self.b):
+            models = json.loads(self.call("GET", "/v1/models")[1])["data"]
+        self.assertEqual([(m["label"], m["default"]) for m in models], [("Engine B", True), ("Fixture engine", False)])
 
     def test_a_candidate_that_does_not_verify_leaves_the_lists_and_is_refused_by_name(self):
         """A sealed candidate an older crit packaged fails verification under this one: the model lists leave it out

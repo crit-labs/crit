@@ -104,7 +104,8 @@ void validate_progress(const Progress& p, const WorkBudget& budget, std::uint32_
                        const Request& request, const ModelInfo& info, Pass pass, const char* message);
 inline bool has_sampling(const SamplingOptions& s) {
     return s.temperature || s.top_p || s.top_k || s.seed || s.min_p || s.repetition_penalty || s.frequency_penalty ||
-           s.presence_penalty || !s.logit_bias.empty() || s.min_tokens;
+           s.presence_penalty || !s.logit_bias.empty() || s.min_tokens || s.dry_multiplier || s.dry_base ||
+           s.dry_allowed_length || s.dry_penalty_last_n || !s.dry_breakers.empty();
 }
 inline bool has_generation_options(const RequestOptions& o) {
     return has_sampling(o.sampling) || o.stop_tokens || o.logprobs || o.priority;

@@ -49,10 +49,13 @@ def _without(selection, plugin_ids):
     return use
 
 
-def engine_facts(selection, registry):
+def engine_facts(selection, registry, known=()):
     """The facts the engine itself provides, as the candidate's own selection shows them: what its plugins need and
     none of them provides. The candidate serves as built, so its engine supplies these. Of a need with alternatives
-    that no plugin meets, every alternative is taken: the engine meets at least one."""
+    that no plugin meets, the alternatives among `known` are taken (what the checkpoint says of itself,
+    crit_core.engine.architecture_facts), else every alternative: the engine meets at least one. Taking every one
+    where the checkpoint names its own would hold facts the engine lacks (another model_type of the same model
+    plugin), which may require slots (requires_when) the candidate leaves empty and refuse every variant."""
     selection = normalize(selection, registry)
     used = [plugin_id for plugin_id in dict.fromkeys(selection["use"].values()) if plugin_id is not None]
     providers = {}
@@ -63,18 +66,20 @@ def engine_facts(selection, registry):
     for plugin_id in used:
         for alternatives in registry[plugin_id]["needs"]:
             if not any(providers.get(fact, set()) - {plugin_id} for fact in alternatives):
-                found += [fact for fact in alternatives if fact not in found]
+                met = [fact for fact in alternatives if fact in known]
+                found += [fact for fact in met or alternatives if fact not in found]
     return found
 
 
-def variants(selection, registry=None, facts=None, names=None):
+def variants(selection, registry=None, facts=None, names=None, known=()):
     """The selections an ablation serves: full (as built), base (every toggle off), without:ID for each toggle and
     only:ID (base with that one on) when there are two or more. With a registry each is checked, and one the plugins
     refuse carries its `error` instead of being served. facts: the engine's own facts (default engine_facts, those
-    the full selection leaves to the engine). names: only the variants of these names."""
+    the full selection leaves to the engine, of `known`'s where a need has alternatives). names: only the variants of
+    these names."""
     selection = normalize(selection, registry)
     if registry is not None and facts is None:
-        facts = engine_facts(selection, registry)
+        facts = engine_facts(selection, registry, known)
     switched = toggles(selection)
     rows = [("full", selection["use"])]
     if switched:
@@ -112,7 +117,7 @@ def variants(selection, registry=None, facts=None, names=None):
     return out
 
 
-def option_variants(selection, assignments, registry=None, facts=None):
+def option_variants(selection, assignments, registry=None, facts=None, known=()):
     """Variants of the full selection with plugin options set: each of `assignments` is one variant, a text of
     PLUGIN.OPTION=JSON pairs joined by ";" (mtp-decode.override=0;attention-state.fresh_mib=64), named "set:" and that text.
     A value that is no JSON is a string, and so is one an option declared as a string or a choice of strings takes as
@@ -126,7 +131,7 @@ def option_variants(selection, assignments, registry=None, facts=None):
     import json
     selection = normalize(selection, registry)
     if registry is not None and facts is None:
-        facts = engine_facts(selection, registry)
+        facts = engine_facts(selection, registry, known)
     out = []
     for text in assignments:
         options = {plugin_id: dict(given) for plugin_id, given in selection["options"].items()}

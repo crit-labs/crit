@@ -106,7 +106,7 @@ class OneDefinitionTests(unittest.TestCase):
             for name, source in found.items():
                 self.assertIsNone(device.search(source), f"{path} {name}: ORDER_MULTIPROCESSORS, never the device's")
         for path in ("kernels/techniques/projections/gguf-rows/gguf_rows_cuda/binding.cu",
-                     "kernels/techniques/projections/exl3-rows/exl3_rows_cuda/binding.cu"):
+                     "kernels/techniques/projections/exl3-rows/exl3_rows_cuda/binding.cpp"):
             self.assertNotIn("cudaDevAttrMultiProcessorCount", text(ROOT / path), path)
 
 

@@ -62,7 +62,8 @@ python -B -m unittest discover -s tests -v
 `-e inference/core/python` matters: crit's version pin on `crit-core` is met by the release on PyPI too, and a checkout's CLI
 on a released Core fails in confusing ways, so crit refuses to run that way. `crit core build` builds Core's runtime,
 `crit_core_steps`, into `build/core-steps/<sys.platform>` (`win32`, `linux`, ...), where Core's loader finds it
-(`CRIT_CORE_STEP_LIBRARY` names another).
+(`CRIT_CORE_STEP_LIBRARY` names another), and the native pieces every engine's first start on the machine would compile
+otherwise ([inference/core/README.md](../inference/core/README.md)).
 `python -B tests/run_parallel.py` runs the same tests as CI does, several processes at once: one a module, or one
 a test class where [tests/durations.json](../tests/durations.json) splits a module. `--shard I/N` runs one of CI's
 shards, filled by those recorded times. Each process computes on one thread (`OMP_NUM_THREADS=1` unless set): side
@@ -73,7 +74,7 @@ tree's change touches ([tests/select_tests.py](../tests/select_tests.py): the mo
 through the tests' own modules and crit's packages, or that name a changed library item, which is loaded by path),
 and `--changed main` those of the branch's commits as well. `--fast 30` leaves out the units recorded as longer than
 30 s and lists them. A changed file no test module imports or names is listed: run that item's own tests (`crit
-plugins test`, `crit kernels test`). Before a push, `ruff check .`, `python -B tests/test_model_neutral.py` and
+plugins test --only ID` for a plugin, `python -m pytest kernels/techniques/CATEGORY/ID/tests` for a kernel). Before a push, `ruff check .`, `python -B tests/test_model_neutral.py` and
 `python -B tests/test_technique_reads.py` are CI's lint job, half a minute together; the two guards run there and
 not among the host tests (`tests/run_parallel.py --only test_model_neutral test_technique_reads` runs them too). The whole suite is the check of
 a finished change, and CI runs all of it.
@@ -136,7 +137,7 @@ and installs the wheel from a clean snapshot:
 mkdir -p build/package-source
 git archive HEAD | tar -x -C build/package-source
 python -B -c "import os; from setuptools.build_meta import build_sdist, build_wheel; os.chdir('build/package-source'); build_sdist('../dist'); build_wheel('../dist')"
-python -m pip install build/dist/crit-0.29.0-py3-none-any.whl
+python -m pip install build/dist/crit-0.30.0-py3-none-any.whl
 ```
 
 The `crit` wheel holds `crit`, `crit_api`, `crit_kernels`, `crit_mcp` and `crit_smoke`, and

@@ -1455,11 +1455,13 @@ _FLASHINFER = []
 
 
 def _flashinfer_installed():
+    """Whether FlashInfer imports here. One that fails on import (OSError: its workspace folder under the user's
+    cache cannot be made) serves as an absent one does: the engine's own readers."""
     if not _FLASHINFER:
         try:
             import flashinfer  # noqa: F401
             _FLASHINFER.append(True)
-        except ImportError:
+        except (ImportError, OSError):
             _FLASHINFER.append(False)
     return _FLASHINFER[0]
 

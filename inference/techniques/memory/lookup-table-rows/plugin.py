@@ -33,6 +33,8 @@ def encoded_folder(directory, context):
 
 
 class FileTableRows:
+    reads_files = True   # a table the plan puts in files is read there (model-template's _tables_in_files)
+
     def __init__(self, options, context=None):
         self.workers, self.cache_rows = options["workers"], options["cache_rows"]
         self.directory = options["directory"] or None

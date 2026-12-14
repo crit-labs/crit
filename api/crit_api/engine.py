@@ -2,6 +2,7 @@
 from collections import namedtuple
 from pathlib import Path
 import array
+import hashlib
 import json
 import operator
 import re
@@ -345,14 +346,61 @@ PLUGINS = "plugins"   # a plugin package's plugins folder (crit_core.engine.FOLD
 def package_capabilities(package, model_path, configuration):
     """What crit serve offers for a package's engine: Core's capabilities for its plugin selection and the model
     (crit_core.engine.capabilities), the package first checked to be a whole engine without running its code. Only
-    plugin packages serve: Core's loader is the one way an engine runs."""
+    plugin packages serve: Core's loader is the one way an engine runs. An answer is kept in the host's cache
+    (KEPT_CAPABILITIES) under everything it was read from, so a later start of the same engine on the same files and
+    crit skips the second of loading the model's tokenizer and vocabulary it takes; a refusal is never kept."""
     from crit_core import engine as core_engine
     from crit_plugins import PluginError
+    kept = _kept_capabilities(package, model_path, configuration)
+    if kept is not None and kept.is_file():
+        try:
+            found = json.loads(kept.read_text(encoding="utf-8"))
+            if isinstance(found, list) and all(isinstance(item, str) for item in found):
+                return found
+        except (OSError, ValueError):
+            pass
     try:
         core_engine.check_package(package, model_path, configuration)
-        return serving_capabilities(core_engine.capabilities(package, model_path, configuration))
+        found = serving_capabilities(core_engine.capabilities(package, model_path, configuration))
     except PluginError as exc:
         raise ValueError(f"crit serve runs plugin packages only, which Core's loader assembles: {exc}") from None
+    if kept is not None:
+        try:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            part = kept.with_suffix(f".{uuid.uuid4().hex}.part")
+            part.write_text(json.dumps(found), encoding="utf-8")
+            part.replace(kept)
+        except OSError:
+            pass
+    return found
+
+
+KEPT_CAPABILITIES = "serve-capabilities"   # package_capabilities' answers, under crit_core.cache_home
+
+
+def _kept_capabilities(package, model_path, configuration):
+    """The cache file of package_capabilities' answer for this package, model and configuration: named by the files
+    it reads (the package's and the model folder's paths, sizes, modification times and inodes) and the code that
+    answers (crit_core's and crit_api's sources, crit_plugins' loader and manifests), so any change asks again. None
+    when a file cannot be read."""
+    import crit_api
+    import crit_core
+    import crit_plugins
+    try:
+        from crit_core import cache_home
+        def files(root, pattern="*"):
+            root = Path(root)
+            found = sorted(root.rglob(pattern)) if root.is_dir() else [root]
+            return [(str(path), info.st_size, info.st_mtime_ns, info.st_ino)
+                    for path in found if path.is_file() for info in (path.stat(),)]
+        plugins = Path(crit_plugins.__file__).parent
+        identity = (2, files(package), files(model_path), json.dumps(configuration, sort_keys=True, default=str),
+                    files(Path(crit_core.__file__).parent, "*.py"), files(Path(crit_api.__file__).parent, "*.py"),
+                    files(plugins / "assemble.py"), files(plugins / "manifest.py"))
+        name = hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()
+        return cache_home(KEPT_CAPABILITIES) / f"{name}.json"
+    except OSError:
+        return None
 
 
 class ServedEngine:

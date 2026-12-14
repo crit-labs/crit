@@ -14,7 +14,7 @@ grows with depth and each prompt arithmetic's cost. Gates that judge quality aga
 out (a cut model's text is nonsense: smoke's `fluent`); self-consistency gates stay. The full tier, the default, runs
 before a release, and ends with one load of a whole checkpoint at the context engine builds ask for (every gate,
 none left out): what a cut cannot show, the first load's expert store, the device memory left at the full context,
-drift at the model's own depth. --tier quick serves one load a checkpoint and the tight pressure.
+drift at the model's own depth, the decode rate and the host memory the load leaves (DECODE_FLOOR, HOST_FLOOR_GIB). --tier quick serves one load a checkpoint and the tight pressure.
 
 This is the check before a release, over fixed fixtures (CHECKPOINTS) at pressures and contexts chosen for them on
 one machine. The check before an engine build is the run's own preflight (crit run ... preflight, crit.preflight): the
@@ -75,6 +75,12 @@ ACTIVATIONS_GIB = 4.0      # what a pressure leaves beside the weights: KV and s
 KV_TOKENS = 262144         # the cut models' positions: the full context
 FULL_CONTEXT = 200000      # the whole model's context: what this machine's engine builds are asked for
 LOWER_CONTEXT = 65536      # reopening at a lower context
+# What the whole checkpoint's load must reach on this machine (RTX 5090, 78 GiB of host memory): its candidate decodes
+# far above DECODE_FLOOR with its routed experts in host memory behind the device's cache, and at a few tokens a
+# second where they went to the disk tier; HOST_FLOOR_GIB is the host memory a load and its checks must leave
+# available (a store packed or read into more than is left pushes the machine into swap).
+DECODE_FLOOR = 30.0        # tok/s
+HOST_FLOOR_GIB = 4.0
 
 
 def sizes(name):
@@ -203,14 +209,17 @@ def load(report, cache, name, model, mode, pressure, data, extras, plugin_tests,
     return scenarios.load(report, store, run_id, candidate_id, prefix, extras, sizes(name), data, plugin_tests,
                           cut=CHECKPOINTS[name][1] != FULL, leave=leave,
                           plugin_cache=str(cache.plugin_cache) if store_cache else "",
-                          refusal=FLOOR_REFUSAL if pressure == "floor" else None)
+                          refusal=FLOOR_REFUSAL if pressure == "floor" else None,
+                          floors=scenarios.Floors(DECODE_FLOOR, HOST_FLOOR_GIB) if CHECKPOINTS[name][1] == FULL
+                          else scenarios.Floors())
 
 
 def plan_loads(checkpoints, only, tier="full", spread=False, arithmetic=False):
     """[(name, mode, pressure, extras, plugin tests)]: the tier's scenarios in as few loads as they take.
 
     full (before a release): every cut checkpoint in both modes at every pressure, and the whole checkpoint once
-    (speed, no ballast: its experts exceed the device as they are), with the ladder. The first checkpoint's speed load
+    (speed, no ballast: its experts exceed the device as they are), with the ladder and its decode rate (judged with
+    its host memory against DECODE_FLOOR and HOST_FLOOR_GIB). The first checkpoint's speed load
     also drafts through the drafter seam and reopens at a lower context and back and at the same context (in both
     tiers), and its preserve load
     runs the pre-check; the pressure loads and the deep cut run smoke once, at the run's context ("smoke": in the load,
@@ -224,7 +233,8 @@ def plan_loads(checkpoints, only, tier="full", spread=False, arithmetic=False):
     for n, name in enumerate(checkpoints):
         if CHECKPOINTS[name][1] == FULL:   # the whole model, once: what no cut shows
             if tier == "full":
-                loads.append((name, "speed", "natural", {"short", "ladder", "32k", "cancel", "precheck"}, False))
+                loads.append((name, "speed", "natural", {"short", "decode", "ladder", "32k", "cancel", "precheck"},
+                              False))
             continue
         if name in CHECKPOINT_MODES:   # the deep cut: smoke's drift with depth, and each prompt arithmetic's
             if tier == "full":
@@ -327,6 +337,12 @@ def main(argv=None):
     out = Path(args.out) if args.out else cache.root / "reports" / f"{cache.key}-{time.strftime('%Y%m%dT%H%M%S')}"
     log(f"crit stress test at {cache.key}; cache {cache.commit}")
     cache.core()
+    # A checkpoint not in --models (deleted to free the drive) is reported skipped, and the others run without it.
+    absent = [name for name in args.checkpoints if not (cache.models / CHECKPOINTS[name][0] / "config.json").is_file()]
+    for name in absent:
+        report.add(f"{name}/checkpoint", "skipped", 0.0,
+                   f"{CHECKPOINTS[name][0]} is not in {cache.models}: none of this fixture's loads ran")
+    args.checkpoints = [name for name in args.checkpoints if name not in absent]
     models, data = {}, {}
     for name in args.checkpoints:
         models[name] = cache.fixture(name)

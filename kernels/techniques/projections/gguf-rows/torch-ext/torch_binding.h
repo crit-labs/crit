@@ -2,7 +2,7 @@
 
 #include <optional>
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // xq int8 [M][K], xd FP32 [M][K / 32], xs int32 [M][K / 32]: x [M][K] (FP32, BF16, FP16) in 32-value blocks; by
 // sub-block (gemm's layout) xq [K / 32][M][32], xd and xs [K / 32][M].

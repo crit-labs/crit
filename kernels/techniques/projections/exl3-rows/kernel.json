@@ -10,7 +10,7 @@
     "exl3-projection"
   ],
   "sources": [
-    "exl3_rows_cuda/binding.cu",
+    "exl3_rows_cuda/binding.cpp",
     "exl3_rows_cuda/exl3_rows.cu",
     "torch-ext/torch_binding.cpp"
   ],

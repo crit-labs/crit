@@ -330,79 +330,137 @@ def _read_up_to(fd, count):
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
-def inspect_safetensors(path, limits=None, *, header_only=False, follow_symlinks=True):
+# inspect_safetensors' results with reuse, by (path, the opened file's identity, limits, follow_symlinks):
+# {header_only: ShardInfo}. A process reads a checkpoint's headers more than once (Core's model source, then a model
+# plugin's own index), each shard's hundreds of thousands of records for a mixture of experts; a file whose identity
+# (device, inode, size, modification and change times) is the same holds the same header. At most _SHARDS_KEPT.
+_SHARDS, _SHARDS_KEPT = {}, 1024
+
+
+def inspect_safetensors(path, limits=None, *, header_only=False, follow_symlinks=True, reuse=False):
     """Validate one .safetensors file from its length prefix and header; returns a ShardInfo.
 
     header_only skips the checks against the file's payload (offsets within it, no trailing bytes) for files that
     carry only a header; the offsets must still cover a contiguous extent from 0 without holes or overlaps.
-    follow_symlinks=False refuses a symlink in place of the file.
+    follow_symlinks=False refuses a symlink in place of the file. reuse: a file inspected with reuse before in this
+    process, unchanged (_SHARDS), gives the ShardInfo it gave then (a header_only inspection the full one where that
+    is all there is); without it the header is read and checked again.
     """
     limits = _limits(limits)
     path = Path(path)
     if path.suffix != ".safetensors":
         _fail(f"{path}: expected a .safetensors file")
     with _regular_file(path, follow_symlinks) as (fd, info):
-        size = info.st_size
-        if size > limits.max_file_bytes:
-            _fail(f"{path}: {size} bytes exceed the {limits.max_file_bytes}-byte file limit")
-        prefix = _read_up_to(fd, 8)
-        if len(prefix) != 8:
-            _fail(f"{path}: truncated header length")
-        length = int.from_bytes(prefix, "little")
-        if not length:
-            _fail(f"{path}: header length is zero")
-        if length > limits.max_header_bytes:
-            _fail(f"{path}: header length {length} exceeds the {limits.max_header_bytes}-byte limit")
-        if length > size - 8:
-            _fail(f"{path}: header length {length} exceeds the {size - 8} bytes after the length prefix")
-        data = _read_up_to(fd, length)
-        if len(data) != length:
-            _fail(f"{path}: truncated header")
-        if not data.startswith(b"{"):
-            _fail(f"{path}: header must start with '{{'")
-        header = _json(data, f"{path}: header", limits.max_header_bytes, allow_real=False)
-        metadata = header.get("__metadata__", {})
-        if not isinstance(metadata, dict) or any(not isinstance(value, str) for value in metadata.values()):
-            _fail(f"{path}: __metadata__ must map strings to strings")
-        payload_start = 8 + length
-        payload_size = size - payload_start
-        offset_limit = limits.max_file_bytes if header_only else payload_size
-        tensors = []
-        for name, record in header.items():
-            if name == "__metadata__":
-                continue
-            _name(name, f"{path}: tensor name", limits)
-            if len(tensors) >= limits.max_tensors:
-                _fail(f"{path}: more than {limits.max_tensors} tensors")
-            label = f"{path}: tensor {name!r}"
-            if not isinstance(record, dict) or set(record) != RECORD_KEYS:
-                _fail(f"{label}: expected exactly the keys dtype, shape and data_offsets")
-            dtype = record["dtype"]
-            if not isinstance(dtype, str) or dtype not in DTYPE_BITS:
-                _fail(f"{label}: unsupported dtype {_short(dtype)}")
-            if not isinstance(record["shape"], list):
-                _fail(f"{label}: shape must be an array")
-            shape, nbytes = _shape(record["shape"], dtype, limits, label)
-            offsets = record["data_offsets"]
-            if not isinstance(offsets, list) or len(offsets) != 2:
-                _fail(f"{label}: data_offsets must be [begin, end]")
-            begin, end = (_offset(offset, label, offset_limit, header_only) for offset in offsets)
-            if end < begin:
-                _fail(f"{label}: data_offsets end {end} precedes begin {begin}")
-            if end - begin != nbytes:
-                _fail(f"{label}: data_offsets [{begin}, {end}) hold {end - begin} bytes but shape {list(shape)} "
-                      f"of {dtype} needs {nbytes}")
-            tensors.append(TensorInfo(name, dtype, shape, path.absolute(), payload_start + begin, payload_start + end))
-        cursor = payload_start
-        for tensor in sorted(tensors, key=lambda t: (t.data_begin, t.data_end, t.name)):
-            if tensor.data_begin != cursor:
-                kind = "hole" if tensor.data_begin > cursor else "overlap"
-                _fail(f"{path}: {kind} at payload offset {cursor - payload_start} before tensor {tensor.name!r}")
-            cursor = tensor.data_end
-        if not header_only and cursor != size:
-            _fail(f"{path}: payload has {size - cursor} unindexed trailing bytes")
-        return ShardInfo(path.absolute(), size, hashlib.sha256(data).hexdigest(), _identity(info), tuple(tensors),
-                         length, MappingProxyType(dict(metadata)), bool(header_only))
+        if not reuse:
+            return _inspect_open(path, limits, header_only, fd, info)
+        key = (str(path.absolute()), _identity(info), limits, bool(follow_symlinks))
+        known = _SHARDS.get(key, {})
+        found = known.get(bool(header_only)) or (known.get(False) if header_only else None)
+        if found is not None:
+            return found
+        shard = _kept_shard(key, header_only, lambda: _inspect_open(path, limits, header_only, fd, info))
+        if len(_SHARDS) >= _SHARDS_KEPT:
+            _SHARDS.clear()
+        _SHARDS.setdefault(key, {})[bool(header_only)] = shard
+        return shard
+
+
+KEPT_HEADERS = "safetensors-headers"   # cache_home's folder of inspected headers kept between processes
+
+
+def _kept_shard(key, header_only, inspect):
+    """inspect()'s ShardInfo, kept in the host's cache (crit_core.cache_home) under the reuse key between processes:
+    a later process's first read of an unchanged file (the same device, inode, size, modification and change times)
+    loads it back, a tenth of the parse of a mixture of experts' 120k records. A cache that cannot be read or written
+    costs the parse alone."""
+    import pickle
+    from crit_core import cache_home
+    digest = hashlib.sha256(repr((key, bool(header_only), 1)).encode()).hexdigest()
+    try:
+        kept = cache_home(KEPT_HEADERS) / f"{digest}.pickle"
+    except OSError:
+        return inspect()
+    try:
+        with open(kept, "rb") as file:
+            found = pickle.load(file)
+        if isinstance(found, ShardInfo) and found.file_identity == key[1]:
+            return found
+    except (OSError, EOFError, pickle.UnpicklingError, AttributeError, TypeError, ValueError):
+        pass
+    shard = inspect()
+    try:
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        part = kept.with_suffix(f".{os.getpid()}.part")
+        with open(part, "wb") as file:
+            pickle.dump(shard, file, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(part, kept)
+    except OSError:
+        pass
+    return shard
+
+
+def _inspect_open(path, limits, header_only, fd, info):
+    size = info.st_size
+    if size > limits.max_file_bytes:
+        _fail(f"{path}: {size} bytes exceed the {limits.max_file_bytes}-byte file limit")
+    prefix = _read_up_to(fd, 8)
+    if len(prefix) != 8:
+        _fail(f"{path}: truncated header length")
+    length = int.from_bytes(prefix, "little")
+    if not length:
+        _fail(f"{path}: header length is zero")
+    if length > limits.max_header_bytes:
+        _fail(f"{path}: header length {length} exceeds the {limits.max_header_bytes}-byte limit")
+    if length > size - 8:
+        _fail(f"{path}: header length {length} exceeds the {size - 8} bytes after the length prefix")
+    data = _read_up_to(fd, length)
+    if len(data) != length:
+        _fail(f"{path}: truncated header")
+    if not data.startswith(b"{"):
+        _fail(f"{path}: header must start with '{{'")
+    header = _json(data, f"{path}: header", limits.max_header_bytes, allow_real=False)
+    metadata = header.get("__metadata__", {})
+    if not isinstance(metadata, dict) or any(not isinstance(value, str) for value in metadata.values()):
+        _fail(f"{path}: __metadata__ must map strings to strings")
+    payload_start = 8 + length
+    payload_size = size - payload_start
+    offset_limit = limits.max_file_bytes if header_only else payload_size
+    tensors = []
+    for name, record in header.items():
+        if name == "__metadata__":
+            continue
+        _name(name, f"{path}: tensor name", limits)
+        if len(tensors) >= limits.max_tensors:
+            _fail(f"{path}: more than {limits.max_tensors} tensors")
+        label = f"{path}: tensor {name!r}"
+        if not isinstance(record, dict) or set(record) != RECORD_KEYS:
+            _fail(f"{label}: expected exactly the keys dtype, shape and data_offsets")
+        dtype = record["dtype"]
+        if not isinstance(dtype, str) or dtype not in DTYPE_BITS:
+            _fail(f"{label}: unsupported dtype {_short(dtype)}")
+        if not isinstance(record["shape"], list):
+            _fail(f"{label}: shape must be an array")
+        shape, nbytes = _shape(record["shape"], dtype, limits, label)
+        offsets = record["data_offsets"]
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            _fail(f"{label}: data_offsets must be [begin, end]")
+        begin, end = (_offset(offset, label, offset_limit, header_only) for offset in offsets)
+        if end < begin:
+            _fail(f"{label}: data_offsets end {end} precedes begin {begin}")
+        if end - begin != nbytes:
+            _fail(f"{label}: data_offsets [{begin}, {end}) hold {end - begin} bytes but shape {list(shape)} "
+                  f"of {dtype} needs {nbytes}")
+        tensors.append(TensorInfo(name, dtype, shape, path.absolute(), payload_start + begin, payload_start + end))
+    cursor = payload_start
+    for tensor in sorted(tensors, key=lambda t: (t.data_begin, t.data_end, t.name)):
+        if tensor.data_begin != cursor:
+            kind = "hole" if tensor.data_begin > cursor else "overlap"
+            _fail(f"{path}: {kind} at payload offset {cursor - payload_start} before tensor {tensor.name!r}")
+        cursor = tensor.data_end
+    if not header_only and cursor != size:
+        _fail(f"{path}: payload has {size - cursor} unindexed trailing bytes")
+    return ShardInfo(path.absolute(), size, hashlib.sha256(data).hexdigest(), _identity(info), tuple(tensors),
+                     length, MappingProxyType(dict(metadata)), bool(header_only))
 
 
 def _resolve_directory(directory):
@@ -451,14 +509,101 @@ def _read_index(path, limits, follow_symlinks):
 
 
 def inspect_model(path, limits=None, *, index_policy=IndexPolicy.COMPATIBLE, header_only=False,
-                  follow_symlinks=True, extra_files=()):
+                  follow_symlinks=True, extra_files=(), reuse=False):
     """Inspect a .safetensors file, a .safetensors.index.json or a model directory; returns a Checkpoint.
 
     A directory resolves to model.safetensors.index.json, else model.safetensors, else its only .safetensors file;
     anything else is an error that names the candidates. extra_files are flat names beside the source (for example
     a draft-layer file next to an index) whose tensors join the checkpoint; no tensor may appear twice.
     max_total_bytes bounds the index plus every file's size or, with header_only, its declared extent when larger.
+    reuse: each file's header as inspect_safetensors' reuse gives it, and the whole Checkpoint as an earlier
+    inspection with reuse gave it, in this process (_MODELS) or another (kept in the host's cache beside the
+    headers), while its source and every shard are the same files (device, inode, size, modification and change
+    times): the checks of a mixture of experts' 120k index entries run once, not at every read of the headers.
     """
+    if not reuse:
+        return _inspect_model(path, limits, index_policy=index_policy, header_only=header_only,
+                              follow_symlinks=follow_symlinks, extra_files=extra_files, reuse=False)
+    limits = _limits(limits)
+    source = Path(path)
+    try:
+        if source.is_dir():
+            source = _resolve_directory(source)
+        fd = os.open(source, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            opened = _identity(os.fstat(fd))
+        finally:
+            os.close(fd)
+        key = (str(source.absolute()), opened, limits, index_policy, bool(header_only), bool(follow_symlinks),
+               tuple(extra_files))
+        hash(key)
+    except (OSError, SafetensorsError, TypeError):
+        key = None
+    found = _MODELS.get(key) if key is not None else None
+    if found is not None and _unchanged(found):
+        return found
+    inspect = lambda: _inspect_model(path, limits, index_policy=index_policy, header_only=header_only,
+                                     follow_symlinks=follow_symlinks, extra_files=extra_files, reuse=True)
+    if key is None:
+        return inspect()
+    found = _kept_model(key, inspect)
+    if len(_MODELS) >= _MODELS_KEPT:
+        _MODELS.clear()
+    _MODELS[key] = found
+    return found
+
+
+# inspect_model's Checkpoints with reuse, by its key (see there); at most _MODELS_KEPT.
+_MODELS, _MODELS_KEPT = {}, 64
+
+
+def _unchanged(checkpoint):
+    """Whether every shard of an inspected Checkpoint is still the file it was inspected from: its opened file's
+    identity, as inspect_safetensors takes it (a path's stat can lag the file on Windows)."""
+    try:
+        for shard in checkpoint.shards:
+            fd = os.open(shard.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            try:
+                if _identity(os.fstat(fd)) != tuple(shard.file_identity):
+                    return False
+            finally:
+                os.close(fd)
+        return True
+    except (OSError, TypeError, AttributeError):
+        return False
+
+
+def _kept_model(key, inspect):
+    """inspect()'s Checkpoint, kept in the host's cache under inspect_model's key between processes (as
+    _kept_shard keeps a shard's), read back while every shard is unchanged (_unchanged)."""
+    import pickle
+    from crit_core import cache_home
+    digest = hashlib.sha256(repr((key, 1)).encode()).hexdigest()
+    try:
+        kept = cache_home(KEPT_HEADERS) / f"model-{digest}.pickle"
+    except OSError:
+        return inspect()
+    try:
+        with open(kept, "rb") as file:
+            found = pickle.load(file)
+        if isinstance(found, Checkpoint) and _unchanged(found):
+            return found
+    except (OSError, EOFError, pickle.UnpicklingError, AttributeError, TypeError, ValueError):
+        pass
+    found = inspect()
+    try:
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        part = kept.with_suffix(f".{os.getpid()}.part")
+        with open(part, "wb") as file:
+            pickle.dump(found, file, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(part, kept)
+    except OSError:
+        pass
+    return found
+
+
+def _inspect_model(path, limits=None, *, index_policy=IndexPolicy.COMPATIBLE, header_only=False,
+                   follow_symlinks=True, extra_files=(), reuse=False):
     limits = _limits(limits)
     if index_policy not in IndexPolicy.ALL:
         _fail(f"index_policy must be 'strict' or 'compatible', not {_short(index_policy)}")
@@ -469,7 +614,7 @@ def inspect_model(path, limits=None, *, index_policy=IndexPolicy.COMPATIBLE, hea
         path = _resolve_directory(path)
     notes, index_sha256 = [], None
     if path.suffix == ".safetensors":
-        shard = inspect_safetensors(path, limits, header_only=header_only, follow_symlinks=follow_symlinks)
+        shard = inspect_safetensors(path, limits, header_only=header_only, follow_symlinks=follow_symlinks, reuse=reuse)
         total = _extent(shard)
         if total > limits.max_total_bytes:
             _fail(f"{path}: {total} bytes exceed the {limits.max_total_bytes}-byte checkpoint limit")
@@ -505,7 +650,7 @@ def inspect_model(path, limits=None, *, index_policy=IndexPolicy.COMPATIBLE, hea
         shards, tensors, total, members = [], {}, len(data), set(names)
         for name in names:
             shard = inspect_safetensors(path.parent / name, limits, header_only=header_only,
-                                        follow_symlinks=follow_symlinks)
+                                        follow_symlinks=follow_symlinks, reuse=reuse)
             total += _extent(shard)
             if total > limits.max_total_bytes:
                 _fail(f"{path}: checkpoint files exceed the {limits.max_total_bytes}-byte limit")
@@ -539,7 +684,7 @@ def inspect_model(path, limits=None, *, index_policy=IndexPolicy.COMPATIBLE, hea
         if len(shards) >= limits.max_shards:
             _fail(f"{path}: {len(shards) + 1} files exceed the {limits.max_shards}-shard limit")
         shard = inspect_safetensors(path.parent / name, limits, header_only=header_only,
-                                    follow_symlinks=follow_symlinks)
+                                    follow_symlinks=follow_symlinks, reuse=reuse)
         total += _extent(shard)
         if total > limits.max_total_bytes:
             _fail(f"{path}: checkpoint files exceed the {limits.max_total_bytes}-byte limit")

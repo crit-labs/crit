@@ -101,6 +101,10 @@ class FreshBuffer:
         self.data, self.tag = data, None
 
 
+TABLE_FLOOR = 256    # the least entries of a sequence's kept device table
+TABLE_SPARES = 64    # closed sequences' table buffers kept for the next ones
+
+
 class KVPool:
     """window: the most tokens of a window row (a decode row: a decode token or a verify window, which the attention
     plugins' split-KV reader reads) the step buffers hold; a row's phase is the batch's (StepBatch.prompt_row), so a
@@ -232,6 +236,10 @@ class KVPool:
         # Each sequence's page table on the device as of its last reserve(), which gather() reads (no copy per layer),
         # and the pinned staging buffer the step's ids cross in one asynchronous copy, free again once _copied passed.
         self.device_tables, self._host, self._copied = {}, None, None
+        # A sequence's device table in a buffer of its own, reused while it fits (power-of-two sizes), so a table a
+        # step made does not hold a segment of Core's step pool past the step (crit_plugins.memory retire_pool:
+        # a retired pool's segment a live tensor holds stays until torch empties its cache, one a chunk).
+        self._table_store, self._table_spare = {}, []
         # Step buffers (step_rows > 0): fixed addresses for the step's slots and its window rows' metadata.
         self.window, self.step_rows, self.step_tokens = int(window), int(step_rows), int(step_tokens)
         self.windows, self.window_tokens = [], 0   # the step's window rows (batch rows) and their tokens
@@ -297,6 +305,9 @@ class KVPool:
         self.lengths.pop(sequence, None)
         self.reached.pop(sequence, None)
         self.device_tables.pop(sequence, None)
+        kept = self._table_store.pop(sequence, None)
+        if kept is not None and len(self._table_spare) < TABLE_SPARES:
+            self._table_spare.append(kept)
 
     def fork(self, sequence, new):
         """A new sequence sharing `sequence`'s pages up to its valid length (copied when either writes into one). A
@@ -458,7 +469,7 @@ class KVPool:
         found = self._to_device(slots + [page for _, table in tables for page in table])
         offset = len(slots)
         for sequence, table in tables:
-            self.device_tables[sequence] = found[offset:offset + len(table)]
+            self.device_tables[sequence] = self._kept_table(sequence, found[offset:offset + len(table)])
             offset += len(table)
         return found[:len(slots)]
 
@@ -500,10 +511,28 @@ class KVPool:
         found = self._to_device([page for _, table in tables for page in table]) if tables else None
         offset = 0
         for sequence, table in tables:
-            self.device_tables[sequence] = found[offset:offset + len(table)]
+            self.device_tables[sequence] = self._kept_table(sequence, found[offset:offset + len(table)])
             offset += len(table)
         self.windows, self.window_tokens = windows, sum(batch.row(r)[2] for r in windows)
         return self.d_slots[:k]
+
+    def _kept_table(self, sequence, values):
+        """values (a device table made in this step) copied into the sequence's own buffer, returned as its view."""
+        n = int(values.numel())
+        buffer = self._table_store.get(sequence)
+        if buffer is None or buffer.numel() < n:
+            at = next((k for k, b in enumerate(self._table_spare) if b.numel() >= n and b.dtype == values.dtype), None)
+            if at is not None:   # by position: list.remove compares tensors elementwise
+                spare = self._table_spare.pop(at)
+            else:
+                spare = self.torch.empty(max(TABLE_FLOOR, 1 << max(0, n - 1).bit_length()), dtype=values.dtype,
+                                         device=values.device)
+            if buffer is not None and len(self._table_spare) < TABLE_SPARES:
+                self._table_spare.append(buffer)
+            buffer = self._table_store[sequence] = spare
+        view = buffer[:n]
+        view.copy_(values)
+        return view
 
     def _to_device(self, values):
         """values (ints) as an int64 tensor on the pool's device: on CUDA through a pinned buffer, asynchronously."""
@@ -580,7 +609,7 @@ class KVPool:
         needed = math.ceil(count / self.page)
         index = self.device_tables.get(sequence)
         if index is None or index.numel() < needed:   # not reserved since it was opened, forked or bound
-            index = self.device_tables[sequence] = self._to_device(self._logical(table, held))
+            index = self.device_tables[sequence] = self._kept_table(sequence, self._to_device(self._logical(table, held)))
         index = index[:needed]
         n = needed * self.page
         k = self._values(self.k[i].index_select(0, index).reshape(n, self.kv_heads, self.k_width)[:count], self.head_dim)

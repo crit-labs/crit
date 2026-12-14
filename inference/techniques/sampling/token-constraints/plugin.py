@@ -24,6 +24,13 @@ def rows_params(rows, params):
 
 class ConstrainedSampler:
     _rounds, kernel = None, "native"
+    draw = "inverse"   # the draw option (token-sampling's sampling.DRAWS): Core's inverse-CDF walk, or the race
+
+    def _drawn(self, params):
+        """params with the sampler's draw rule (a list of dicts, or one dict)."""
+        if isinstance(params, list):
+            return [dict(p, draw=self.draw) for p in params]
+        return dict(params, draw=self.draw)
 
     def _full(self, row, params, allowed):
         """The full-vocabulary law of a row under `allowed` (every token when None)."""
@@ -43,6 +50,10 @@ class ConstrainedSampler:
         pairs = self._ranked(row, self._full(row, params, allowed))
         if not params.get("temperature", 0.0) > 0:
             return pairs[0][0]
+        if self.draw == "race" and purpose == sampling.SAMPLE:
+            # The race over the constrained law: token-sampling's race (sampling.race) keyed by seed, position,
+            # stream and token, so a constrained row draws as token-sampling's race does over the masked row.
+            return sampling.race(pairs, params.get("seed", 0), position, params.get("stream", 0))
         u = sampling.uniform(params.get("seed", 0), position, params.get("stream", 0), purpose)
         return sampling.walk(pairs, u * sum(p for _, p in pairs))
 
@@ -57,7 +68,9 @@ class ConstrainedSampler:
         out = []
         for c, (row, a) in enumerate(zip(rows, per_column)):
             at = params.get("position", 0) + c
-            if c == len(drafts) or not sampled or not draft_laws or drafts[c] < 0:
+            # Under the race every column predicts the target's own race draw: a draft drawn with the target's keys
+            # stands exactly when it equals it (token-sampling's sampling.verify), so no draft law is read.
+            if c == len(drafts) or not sampled or not draft_laws or drafts[c] < 0 or self.draw == "race":
                 out.append(self._draw(row, params, a, at))
                 continue
             d, target = drafts[c], self._full(row, params, a)
@@ -80,12 +93,12 @@ class ConstrainedSampler:
     def sample(self, logits, params):
         """One token per logits row ([rows][vocabulary], a tensor on the device) by Core's law, each constrained row
         (params' allowed: a crit_plugins.Allowed, or sorted ids) masked to its allowed tokens before the rules."""
-        return device_law.sample(logits, params)
+        return device_law.sample(logits, self._drawn(params))
 
     def staged(self, rows, device, vocabulary):
         """Buffers for up to `rows` rows over `vocabulary` tokens at fixed addresses (StagedMasks): set(params) before
         a step, sample(logits) inside it with no host work, the constrained rows masked before the rules."""
-        return StagedMasks(rows, device, vocabulary)
+        return StagedMasks(rows, device, vocabulary, self.draw)
 
     # rounds:sampler (crit_plugins.device.DEVICE_EXTENSIONS): token-sampling's round form under RoundMasks.
     def _round_sampling(self):
@@ -93,6 +106,7 @@ class ConstrainedSampler:
             from .token_sampling import device_rounds
             inner = device_rounds.RoundSampling()
             inner.kernel = self.kernel
+            inner.draw = self.draw
             inner.scratch = getattr(self, "scratch", None)   # the engine's scratch, closed with the engine
             self._rounds = RoundMasks(inner)
         return self._rounds
@@ -144,7 +158,7 @@ class StagedMasks:
     pinned host buffers and from them to the device in one asynchronous copy; sample(logits) unpacks the words, puts
     every disallowed token of a constrained row at -inf, and draws by the staged law. Capture-safe."""
 
-    def __init__(self, rows, device, vocabulary):
+    def __init__(self, rows, device, vocabulary, draw="inverse"):
         import torch
         from .token_sampling import device_staged
         self.torch, self.rows, self.vocabulary = torch, int(rows), int(vocabulary)
@@ -156,7 +170,7 @@ class StagedMasks:
         self.d_words = torch.zeros(self.rows, self.words, dtype=torch.int32, device=self.device)
         self.d_masked = torch.zeros(self.rows, dtype=torch.bool, device=self.device)
         self.bits = torch.arange(32, dtype=torch.int32, device=self.device)
-        self.law = device_staged.Staged(self.rows, self.device)
+        self.law = device_staged.Staged(self.rows, self.device, draw)
         self._copied = None
 
     def set(self, params):
@@ -316,5 +330,6 @@ def _allowed(torch, words, masked, bits, rows, width, vocabulary):
 def create(context, options, parts):
     found = ConstrainedSampler()
     found.kernel = options["rounds"]
+    found.draw = options.get("draw", "inverse")
     found.scratch = getattr(context, "scratch", None)   # the engine's scratch: every launch computes in it
     return found

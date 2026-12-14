@@ -132,7 +132,9 @@ const char* last_error() noexcept;
 //                                               a request, or null. options_json: optional "stop_tokens" (array;
 //                                               [] disables), "temperature", "top_p", "top_k", "min_p", "seed",
 //                                               "repetition_penalty", "frequency_penalty", "presence_penalty",
-//                                               "logit_bias" ({"id": bias}), "min_tokens", "replay" (token array),
+//                                               "logit_bias" ({"id": bias}), "min_tokens", "dry_multiplier",
+//                                               "dry_base", "dry_allowed_length", "dry_penalty_last_n",
+//                                               "dry_breakers" (token array), "replay" (token array),
 //                                               "plain" (true: no drafting), "decode_via_prompt" (true: decode
 //                                               rows through the model's prompt arithmetic), "logprobs"
 //                                               (alternatives per token; requires token_logprobs, at most

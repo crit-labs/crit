@@ -91,6 +91,24 @@ def map_anonymous(size):
     return mapping
 
 
+MADV_POPULATE_READ = 22   # Linux 5.14: fault in a range's pages readable, read from the file where not cached
+POPULATE_PIECE = 256 << 20
+
+
+def populate(address, size, threads=8):
+    """Faults in [address, address + size) of a file mapping readable, in pieces at once (MADV_POPULATE_READ): a
+    registration then finds every page there instead of faulting them in one by one (40 MB/s off a drive, above). Pages
+    the page cache holds cost no read. Returns whether the OS did it (an older kernel does not know the advice: the
+    registration then faults them in)."""
+    from concurrent.futures import ThreadPoolExecutor
+    libc, page = _c(), os.sysconf("SC_PAGE_SIZE")
+    first, end = int(address) // page * page, int(address) + int(size)
+    pieces = [(at, min(POPULATE_PIECE, end - at)) for at in range(first, end, POPULATE_PIECE)]
+    with ThreadPoolExecutor(max(1, min(int(threads), len(pieces)))) as pool:
+        results = list(pool.map(lambda piece: libc.madvise(piece[0], piece[1], MADV_POPULATE_READ), pieces))
+    return all(result == 0 for result in results)
+
+
 MLOCK_ONFAULT = 0x01
 
 

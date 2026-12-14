@@ -251,6 +251,21 @@ class FromEvalTests(RunFixture, unittest.TestCase):
             main(prefix)
         self.assertIn("check needs --record or --from-eval", err.getvalue())
 
+    def test_serve_check_exits_nonzero_unless_its_check_passed(self):
+        # A script that chains crit run's steps stops at a serve --check that did not pass.
+        import contextlib
+        import io
+        from crit.run.cli import main
+        prefix = ["--root", str(self.store.root), "--id", self.run_id, "serve", "--candidate", "candidate-0001"]
+        for status, code in (("passed", 0), ("failed", 1), ("unverified", 1)):
+            result = {"attempt": {"outcome": "completed"}, "checks": [{"status": status}, {"status": "passed"}]}
+            with patch.object(served, "serve", return_value=result), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(prefix + ["--check"]), code, status)
+        # Without --check there is no check to judge: serving until Ctrl+C ends at 0.
+        with patch.object(served, "serve", return_value={"attempt": {"outcome": "completed"}}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(prefix), 0)
+
 
 class RunCacheTests(unittest.TestCase):
     def test_a_runs_engines_get_the_runs_plugin_cache_unless_the_user_named_one(self):
@@ -299,7 +314,9 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
                           # default), which returns everything the engine held.
                           "full_context_prompt_step": "unverified", "full_context_device_memory": "unverified",
                           "compiles_after_load": "unverified", "drafts_accepted": "passed", "step_memory": "unverified",
-                          "close_returns_memory": "passed"})
+                          "close_returns_memory": "passed",
+                          # Its start built nothing (no Core load, no cache): a warm start well inside the budget.
+                          "start_time": "passed"})
         self.assertEqual(check["evidence"][1]["path"], f"candidates/{candidate}/logs/serve-attempt-0001.log")
         self.assertEqual(check["package_sha256"],
                          digest(read_json(self.directory / "candidates" / candidate / "package/manifest.json")))

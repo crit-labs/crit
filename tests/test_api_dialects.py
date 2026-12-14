@@ -1705,6 +1705,8 @@ class MetricsTests(DialectFixture, unittest.TestCase):
                             ("crit_serve_engine_loads_total", 1), ("crit_serve_model_switches_total", 0)):
             self.assertEqual(found[name], value, name)
         self.assertAlmostEqual(found["crit_serve_time_to_first_token_seconds_sum"], .018)
+        # The load's start, warm: the synthetic engine built nothing (crit_core.start).
+        self.assertGreater(found['crit_serve_engine_start_seconds{cold="false"}'], 0)
         self.assertAlmostEqual(found["crit_serve_e2e_request_latency_seconds_sum"], found["crit_serve_request_seconds_total"])
 
     def test_a_request_for_another_candidate_is_a_load_and_a_model_switch(self):

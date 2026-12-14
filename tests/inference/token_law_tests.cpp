@@ -1,7 +1,8 @@
 // Core's whole sampling law on the device against crit::core::Sampler: full-vocabulary rows without a
 // candidate cap, bias, min_tokens suppression and penalties over committed plus staged outputs, min_p, the
 // dense law, speculative verification equal to Core's own draws (greedy drafts) or the rejection rule (sampled
-// drafts), first-token frequencies equal to the target law for both, and device commits of counts and positions.
+// drafts), first-token frequencies equal to the target law for both, DRY over the history ring and staged columns
+// (laws, draws, token and block verification), and device commits of counts, history and positions.
 #include "sampling.h"
 #include "device_buffer.h"
 
@@ -62,14 +63,30 @@ struct Case {
     }
 };
 
+// A Case's sequence (prompt then outputs) as a history ring with room for `room` more tokens, and its breakers as a
+// bitmask over the vocabulary.
+std::vector<std::int32_t> history_of(const Case& c, std::size_t room) {
+    std::vector<std::int32_t> h(c.prompt.begin(), c.prompt.end());
+    h.insert(h.end(), c.outputs.begin(), c.outputs.end());
+    h.resize(h.size() + room, -1);
+    return h;
+}
+std::vector<std::uint32_t> breaker_bits(const Case& c) {
+    std::vector<std::uint32_t> bits((std::size_t(c.vocab) + 31) / 32, 0u);
+    for(const auto t : c.rules.dry_breakers) bits[std::size_t(t) / 32] |= 1u << (t % 32);
+    return bits;
+}
+
 // Device buffers holding a Case's Request.
 struct DeviceCase {
-    Device<std::int32_t> bias_ids, suppress, counts;
+    Device<std::int32_t> bias_ids, suppress, counts, history;
     Device<float> bias_values;
     Device<std::uint8_t> seen;
+    Device<std::uint32_t> breakers;
     ts::Request request;
     explicit DeviceCase(const Case& c)
-        : bias_ids(c.bias_ids), suppress(c.suppress), counts(c.counts), bias_values(c.bias_values), seen(c.seen) {
+        : bias_ids(c.bias_ids), suppress(c.suppress), counts(c.counts), history(history_of(c, 64)),
+          bias_values(c.bias_values), seen(c.seen), breakers(breaker_bits(c)) {
         request.temperature = c.rules.temperature;
         request.top_p = c.rules.top_p;
         request.min_p = c.rules.min_p;
@@ -88,8 +105,38 @@ struct DeviceCase {
         request.suppress_count = std::uint32_t(c.suppress.size());
         request.counts = counts.p;
         request.prompt_seen = seen.p;
+        if(c.rules.dry_multiplier > 0. && c.rules.dry_penalty_last_n != 0) {
+            request.dry_multiplier = c.rules.dry_multiplier;
+            request.dry_base = c.rules.dry_base;
+            request.dry_allowed = c.rules.dry_allowed_length;
+            request.history = history.p;
+            request.history_capacity = std::uint32_t(history.n);
+            request.history_count = c.prompt.size() + c.outputs.size();
+            request.dry_window = c.rules.dry_penalty_last_n < 0 ? request.history_capacity : std::uint32_t(c.rules.dry_penalty_last_n);
+            request.dry_breakers = c.rules.dry_breakers.empty() ? nullptr : breakers.p;
+        }
     }
 };
+
+// A Case with DRY: a prompt that repeats a phrase (so the reply's end continues it), breakers among the phrase's
+// neighbours, the rules of one trial.
+void repeat_phrase(Case& c, std::mt19937& rng, int trial) {
+    const int V = c.vocab;
+    std::uniform_int_distribution<int> any(0, V - 1);
+    std::vector<cc::Token> phrase(6);
+    for(auto& t : phrase) t = cc::Token(any(rng));
+    for(int round = 0; round < 3; ++round) {
+        for(int i = 0; i < 4; ++i) c.prompt.push_back(cc::Token(any(rng)));
+        c.prompt.insert(c.prompt.end(), phrase.begin(), phrase.end());
+    }
+    c.outputs = {phrase[0], phrase[1], phrase[2]};
+    c.rules.dry_multiplier = 0.8 + 0.1 * (trial % 3);
+    c.rules.dry_base = trial % 4 == 3 ? 1.0 : 1.75;
+    c.rules.dry_allowed_length = 1u + std::uint32_t(trial % 3);
+    c.rules.dry_penalty_last_n = trial % 2 ? -1 : 40;
+    c.rules.dry_breakers = {cc::Token(any(rng)), c.prompt[2]};
+    if(c.rules.dry_breakers[0] == c.rules.dry_breakers[1]) c.rules.dry_breakers.pop_back();
+}
 
 // Core's law at one column as a dense vector, plus the rank order of the kept tokens.
 std::vector<double> core_law(cc::Sampler& host, std::span<const float> row, const Case& c, std::span<const cc::Token> staged,
@@ -720,6 +767,206 @@ int main() {
             std::cout << "suppression yields to a stop-only constraint as Core's does\n";
         }
 
+        // 2c. DRY: laws and draws over staged columns equal Core's on the fast path (top_k), open rows and the full law
+        //     (flat rows), with the penalties firing on the phrase the reply repeats, the window bounded or whole, a
+        //     breaker cutting matches and base 1; a base that overflows the penalty to +inf keeps the token
+        //     selectable as Core does; greedy-draft verify equals Core's own draws; block verification keeps the first
+        //     token's law under DRY; commits append to the history ring.
+        {
+            int draws = 0, skipped = 0, rows_checked = 0, changed = 0;
+            for(const int V : {100, 3 * 4096, 200003}) {
+                cc::Sampler host(static_cast<std::uint32_t>(V));
+                constexpr int columns = 4;
+                for(int trial = 0; trial < 12; ++trial) {
+                    Case c(V);
+                    repeat_phrase(c, rng, trial);
+                    c.rules.temperature = trial % 6 == 5 ? 0.0 : 0.9;
+                    c.rules.top_k = trial % 3 == 0 ? 20u : 0u;
+                    c.rules.top_p = trial % 3 == 1 ? 0.9 : 1.0;
+                    c.rules.seed = 4100 + std::uint64_t(trial);
+                    if(trial == 7) c.rules.dry_base = 1e300;   // the penalty overflows: v clamps to -DBL_MAX, as Core's
+                    c.finish();
+                    std::vector<float> row(std::size_t(columns) * V);
+                    const float scale = trial % 3 == 2 ? 0.05f : 2.5f;
+                    for(auto& v : row) v = scale * normal(rng);
+                    // The phrase's next tokens lead, so DRY changes which tokens the law keeps.
+                    const std::vector<cc::Token> phrase(c.prompt.end() - 6, c.prompt.end());
+                    for(int col = 0; col < columns; ++col)
+                        for(int i = 0; i < 6; ++i) row[std::size_t(col) * V + std::size_t(phrase[std::size_t(i)])] += 6.f;
+                    std::vector<cc::Token> staged = {phrase[3], phrase[4], phrase[5]};
+                    DeviceCase dc(c);
+                    Device<ts::Request> request(std::vector<ts::Request>{dc.request});
+                    Device<float> logits(row), scratch(ts::scratch_floats(std::uint32_t(V), columns)), probs(std::size_t(columns) * V);
+                    Device<double> dry(ts::dry_scratch_bytes(dc.request.dry_window, columns) / sizeof(double));
+                    Device<std::int32_t> staged_d(std::vector<std::int32_t>(staged.begin(), staged.end())), out(columns);
+                    ts::Rows rows;
+                    rows.logits = logits.p;
+                    rows.stride = std::uint32_t(V);
+                    rows.vocab = std::uint32_t(V);
+                    rows.columns = columns;
+                    rows.request = request.p;
+                    rows.staged = staged_d.p;
+                    rows.staged_stride = std::uint32_t(staged.size());
+                    rows.scratch = scratch.p;
+                    rows.dry = dry.p;
+                    rows.dry_window = dc.request.dry_window;
+                    ok(ts::enqueue_sample(rows, cc::DrawPurpose::sample, out.p, probs.p, nullptr), "dry sample");
+                    const auto tokens = out.get();
+                    const auto dense = probs.get();
+                    for(int col = 0; col < columns; ++col) {
+                        const std::span<const float> r(row.data() + std::size_t(col) * V, std::size_t(V));
+                        const std::span<const cc::Token> st(staged.data(), std::size_t(col));
+                        std::vector<cc::Token> order;
+                        const auto want = core_law(host, r, c, st, &order);
+                        for(int t = 0; t < V; ++t) {
+                            const double a = dense[std::size_t(col) * V + std::size_t(t)], b = want[std::size_t(t)];
+                            require((a > 0.) == (b > 0.), "DRY: the device keeps a different token set than Core");
+                            require(std::abs(a - b) <= 1e-4 * b + 1e-9, "DRY: the device law differs from Core's distribution");
+                        }
+                        auto h = c.history();
+                        h.stage(st);
+                        const auto expect = host.sample(r, c.rules, h, std::size_t(col)).token;
+                        const auto [walked, margin] = walk(order, want, cc::uniform(c.rules.seed, c.outputs.size() + std::size_t(col), c.rules.stream));
+                        (void)walked;
+                        if(tokens[std::size_t(col)] != expect) {
+                            require(margin < 1e-4, "DRY: a device draw differs from Core's sampler");
+                            ++skipped;
+                        }
+                        ++draws;
+                    }
+                    Case plain = c;   // the same request without DRY: the penalties must change the law somewhere
+                    plain.rules.dry_multiplier = 0.;
+                    const auto without = core_law(host, std::span<const float>(row.data(), std::size_t(V)), plain, {});
+                    const auto with = core_law(host, std::span<const float>(row.data(), std::size_t(V)), c, {});
+                    changed += without != with;
+                    ++rows_checked;
+                }
+            }
+            require(changed > rows_checked / 2, "DRY: the cases hardly change Core's law");
+            std::cout << "DRY: " << draws << " columns over " << rows_checked << " requests equal Core's laws and draws ("
+                      << skipped << " near a boundary; DRY changed " << changed << " laws)\n";
+        }
+        {
+            constexpr int V = 4000, K = 4;
+            cc::Sampler host(V);
+            int checked = 0, skipped = 0;
+            for(int trial = 0; trial < 12; ++trial) {
+                Case c(V);
+                repeat_phrase(c, rng, trial);
+                c.rules.temperature = 0.8;
+                c.rules.top_k = trial % 2 ? 40u : 0u;
+                c.rules.seed = 5100 + std::uint64_t(trial);
+                c.finish();
+                const std::vector<cc::Token> phrase(c.prompt.end() - 6, c.prompt.end());
+                std::vector<float> row(std::size_t(K + 1) * V);
+                for(auto& v : row) v = 2.5f * normal(rng);
+                for(int col = 0; col <= K; ++col)
+                    for(int i = 0; i < 6; ++i) row[std::size_t(col) * V + std::size_t(phrase[std::size_t(i)])] += 6.f;
+                const std::vector<cc::Token> drafts = {phrase[3], phrase[4], phrase[5], phrase[0]};   // greedy drafts
+                DeviceCase dc(c);
+                Device<ts::Request> request(std::vector<ts::Request>{dc.request});
+                Device<float> logits(row), scratch(ts::scratch_floats(V, K + 1));
+                Device<double> dry(ts::dry_scratch_bytes(dc.request.dry_window, K + 1) / sizeof(double));
+                Device<std::int32_t> drafts_d(std::vector<std::int32_t>(drafts.begin(), drafts.end())), predictions(K + 1);
+                ts::Verify v;
+                v.target.logits = logits.p;
+                v.target.stride = V;
+                v.target.vocab = V;
+                v.target.columns = K + 1;
+                v.target.request = request.p;
+                v.target.scratch = scratch.p;
+                v.target.dry = dry.p;
+                v.target.dry_window = dc.request.dry_window;
+                v.drafts = drafts_d.p;
+                v.predictions = predictions.p;
+                ok(ts::enqueue_verify(v, nullptr), "dry verify");
+                const auto got = predictions.get();
+                for(int col = 0; col <= K; ++col) {
+                    const std::span<const float> r(row.data() + std::size_t(col) * V, V);
+                    std::vector<cc::Token> order;
+                    const auto p = core_law(host, r, c, std::span<const cc::Token>(drafts.data(), std::size_t(col)), &order);
+                    const auto [want, margin] = walk(order, p, cc::uniform(c.rules.seed, c.outputs.size() + std::size_t(col), c.rules.stream));
+                    if(margin < 1e-4) { ++skipped; continue; }
+                    require(got[std::size_t(col)] == want, "DRY: a verify column differs from Core's own draw with its drafts staged");
+                    ++checked;
+                }
+            }
+            std::cout << "DRY verify: " << checked << " columns equal Core's draws with the drafts before them staged (" << skipped
+                      << " near a boundary)\n";
+        }
+        {
+            // Block verification under DRY: the target row puts most weight on the phrase's next token, which DRY
+            // penalizes; over many seeds the first emitted token follows Core's law with the penalty, for sparse q.
+            constexpr int V = 12, R = 16384, K = 3;
+            cc::Sampler host(V);
+            Case c(V);
+            c.prompt = {1, 2, 3, 4, 9, 1, 2, 3, 4, 8, 1, 2, 3};
+            c.rules.temperature = 1.0;
+            c.rules.dry_multiplier = 1.0;
+            c.rules.dry_base = 1.5;
+            c.rules.dry_allowed_length = 2;
+            c.rules.dry_breakers = {9};
+            c.finish();
+            const std::vector<float> target = {0.2f, 0.1f, 0.4f, 0.3f, 2.5f, -0.3f, -0.5f, -1.0f, 0.5f, 0.9f, -3.0f, -2.0f};
+            const std::vector<float> drafter = {-1.0f, 1.5f, 0.2f, 0.9f, 1.5f, 0.0f, 0.3f, -2.0f, -0.4f, -3.0f, 0.6f, -1.0f};
+            const auto law = core_law(host, target, c, {});
+            double z = 0.;
+            for(float x : target) z += std::exp(double(x));
+            require(law[4] < 0.5 * std::exp(2.5) / z, "DRY: the block test's penalty does not change the law");
+            const DeviceCase dc(c);   // one history and breaker set serves every request (read only)
+            std::vector<ts::Request> reqs(R, dc.request);
+            for(int r = 0; r < R; ++r) reqs[std::size_t(r)].seed = 90 + std::uint64_t(r);
+            std::vector<float> rows(std::size_t(R) * (K + 1) * V), draft_rows(std::size_t(R) * K * V);
+            for(int r = 0; r < R; ++r) {
+                for(int col = 0; col <= K; ++col)
+                    std::copy(target.begin(), target.end(), rows.begin() + std::ptrdiff_t((std::size_t(r) * (K + 1) + col) * V));
+                for(int col = 0; col < K; ++col)
+                    std::copy(drafter.begin(), drafter.end(), draft_rows.begin() + std::ptrdiff_t((std::size_t(r) * K + col) * V));
+            }
+            Device<ts::Request> request(reqs);
+            Device<float> logits(rows), dlogits(draft_rows), scratch(ts::scratch_floats(V, std::uint32_t((K + 1) * R)));
+            const std::uint32_t window = reqs[0].dry_window;
+            Device<double> dry(ts::dry_scratch_bytes(window, std::uint32_t((K + 1) * R)) / sizeof(double));
+            Device<std::int32_t> drafts(std::size_t(R) * K), predictions(std::size_t(R) * (K + 1));
+            Device<ts::SparseLaw> sparse(std::size_t(R) * K);
+            ts::Rows d;
+            d.logits = dlogits.p;
+            d.stride = V;
+            d.vocab = V;
+            d.requests = R;
+            d.columns = K;
+            d.request = request.p;
+            d.scratch = scratch.p;
+            ok(ts::enqueue_sample(d, ts::block_draft_purpose(0), drafts.p, nullptr, sparse.p, ts::Logprobs{}, nullptr), "dry draft sample");
+            for(const auto rule : {ts::VerifyRule::token, ts::VerifyRule::block}) {
+                ts::Verify v;
+                v.target.logits = logits.p;
+                v.target.stride = V;
+                v.target.vocab = V;
+                v.target.requests = R;
+                v.target.columns = K + 1;
+                v.target.request = request.p;
+                v.target.scratch = scratch.p;
+                v.target.dry = dry.p;
+                v.target.dry_window = window;
+                v.drafts = drafts.p;
+                v.draft_laws = sparse.p;
+                v.predictions = predictions.p;
+                v.rule = rule;
+                ok(ts::enqueue_verify(v, nullptr), "dry block verify");
+                const auto got = predictions.get();
+                std::vector<int> hist(V, 0);
+                for(int r = 0; r < R; ++r) ++hist[std::size_t(got[std::size_t(r) * (K + 1)])];
+                for(int t = 0; t < V; ++t) {
+                    const double pr = law[std::size_t(t)], f = double(hist[std::size_t(t)]) / R;
+                    require(std::abs(f - pr) < 4.5 * std::sqrt(pr * (1 - pr) / R) + 1e-3,
+                            rule == ts::VerifyRule::block ? "DRY: block verification changes the first token's law"
+                                                          : "DRY: token verification changes the first token's law");
+                }
+            }
+            std::cout << "DRY block verification: the first token follows Core's law with the penalty under both rules\n";
+        }
+
         // 3. Verification. Greedy drafts: every column is Core's own draw with the drafts before it staged, so the
         //    emitted text equals plain sampling. Sampled drafts (dense q): the rejection rule with Core's accept,
         //    residual and sample draws.
@@ -1118,6 +1365,16 @@ int main() {
             require(n[3] == 2 && n[7] == 1 && n[4] == 0, "commit counts");
             ok(ts::enqueue_commit(request.p, 2, V, tokens.p, 4, nullptr, 0, nullptr), "commit one");
             require(request.get()[0].position == 9 && counts.get()[3] == 3, "single-token commit");
+            // The history ring takes the emitted tokens after the prompt, wrapping at its capacity.
+            Device<std::int32_t> ring(std::vector<std::int32_t>{5, 6, 7, 8});
+            std::vector<ts::Request> held(1);
+            held[0].history = ring.p;
+            held[0].history_capacity = 4;
+            held[0].history_count = 3;
+            Device<ts::Request> with_history(held);
+            ok(ts::enqueue_commit(with_history.p, 1, V, tokens.p, 4, emitted.p, 2, nullptr), "commit history");
+            require(with_history.get()[0].history_count == 6 && ring.get() == std::vector<std::int32_t>({3, 7, 7, 3}),
+                    "commit appends to the history ring");
             ts::Rows bad;
             require(ts::enqueue_sample(bad, cc::DrawPurpose::sample, tokens.p, nullptr, nullptr) == cudaErrorInvalidValue, "empty rows");
             ts::Verify v;

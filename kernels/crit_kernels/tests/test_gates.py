@@ -55,13 +55,26 @@ def test_pdl_records_and_checks():
     assert len(failures) == 5 and "in 2 of its 2 builds" in failures[0] and failures[2].startswith("sm_90a")
 
 
+def _with_includes(paths):
+    """The text of the files `paths` and of the kernel's own headers they include (#include "..."), each once."""
+    seen, texts, todo = set(), [], list(paths)
+    while todo:
+        path = todo.pop()
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        texts.append(text)
+        todo += [path.parent / name for name in re.findall(r'^#include "([^"]+)"', text, re.M)]
+    return "\n".join(texts)
+
+
 def test_loads_before_wait_names_kernels_of_the_sources():
-    """Every function a kernel.json's loads_before_wait names is a CUDA kernel of its sources (the pdl gate holds the
-    build to it), and the declaration says what it reads."""
+    """Every function a kernel.json's loads_before_wait names is a CUDA kernel of its sources or the headers they
+    include (the pdl gate holds the build to it), and the declaration says what it reads."""
     for kernel, (folder, manifest) in manifests().items():
         declared = manifest.get("loads_before_wait") or {}
-        text = "\n".join((folder / s).read_text(encoding="utf-8", errors="ignore")
-                         for s in manifest.get("sources", []) if s.endswith((".cu", ".cuh")))
+        text = _with_includes([folder / s for s in manifest.get("sources", []) if s.endswith((".cu", ".cuh"))])
         for name, reads in declared.items():
             assert re.search(r"__global__[^;{]*\b" + re.escape(name) + r"\s*\(", text), (kernel, name)
             assert isinstance(reads, str) and reads, (kernel, name)

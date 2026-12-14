@@ -14,13 +14,36 @@
     "int4-group-projection"
   ],
   "sources": [
-    "mma_rows_cuda/binding.cu",
-    "mma_rows_cuda/mma_rows.cu",
+    "mma_rows_cuda/prompt_nvfp4_nvfp4.cu",
+    "mma_rows_cuda/prompt_nvfp4_bf16.cu",
     "mma_rows_cuda/fp4_mma.cu",
-    "mma_rows_cuda/prompt_binding.cu",
+    "mma_rows_cuda/prompt_fp8_rows.cu",
+    "mma_rows_cuda/prompt_bf16_bf16.cu",
+    "mma_rows_cuda/prompt_mxfp8_bf16.cu",
+    "mma_rows_cuda/prompt_int4_zp_bf16.cu",
+    "mma_rows_cuda/prompt_fp8_bf16.cu",
+    "mma_rows_cuda/decode_nvfp4_bf16.cu",
+    "mma_rows_cuda/decode_bf16_bf16.cu",
+    "mma_rows_cuda/decode_mxfp8_bf16.cu",
+    "mma_rows_cuda/decode_int4_zp_bf16.cu",
+    "mma_rows_cuda/decode_nvfp4_nvfp4.cu",
+    "mma_rows_cuda/decode_fp8_bf16.cu",
+    "mma_rows_cuda/decode_fp8_rows.cu",
+    "mma_rows_cuda/mma_rows.cu",
     "mma_rows_cuda/prompt_tile.cu",
+    "mma_rows_cuda/binding.cpp",
+    "mma_rows_cuda/prompt_binding.cpp",
     "torch-ext/torch_binding.cpp"
   ],
+  "formats": {
+    "nvfp4": ["mma_rows_cuda/prompt_nvfp4_nvfp4.cu", "mma_rows_cuda/prompt_nvfp4_bf16.cu",
+              "mma_rows_cuda/decode_nvfp4_bf16.cu", "mma_rows_cuda/decode_nvfp4_nvfp4.cu"],
+    "fp8": ["mma_rows_cuda/prompt_fp8_rows.cu", "mma_rows_cuda/prompt_fp8_bf16.cu", "mma_rows_cuda/decode_fp8_bf16.cu",
+            "mma_rows_cuda/decode_fp8_rows.cu"],
+    "mxfp8": ["mma_rows_cuda/prompt_mxfp8_bf16.cu", "mma_rows_cuda/decode_mxfp8_bf16.cu"],
+    "bf16": ["mma_rows_cuda/prompt_bf16_bf16.cu", "mma_rows_cuda/decode_bf16_bf16.cu"],
+    "int4_zp": ["mma_rows_cuda/prompt_int4_zp_bf16.cu", "mma_rows_cuda/decode_int4_zp_bf16.cu"]
+  },
   "capabilities": [
     "8.0",
     "8.6",
@@ -33,8 +56,8 @@
     "12.1a"
   ],
   "loads_before_wait": {
-    "mma_kernel": "its first step of weights (mma_rows.cu), which no kernel of a run writes",
-    "prompt_kernel": "its first step of weights (prompt_tile.cu), which no kernel of a run writes",
+    "mma_kernel": "its first step of weights (decode_tile.cuh), which no kernel of a run writes",
+    "prompt_kernel": "its first step of weights (prompt_tile.cuh), which no kernel of a run writes",
     "fp4_kernel": "its first step of weights (fp4_mma.cu), which no kernel of a run writes"
   },
   "structures": {

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 #include <optional>
 

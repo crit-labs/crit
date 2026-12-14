@@ -31,6 +31,7 @@ from .disconnect import ClientDisconnect
 from .delivery import PING, StreamDelivery, sse_event
 from .engine import ContextLengthError, EngineError, Overloaded
 from .logprobs import completion_logprobs, logprob_options
+from .loop_guard import LoopGuard
 from .metrics import Metrics
 from .options import (EXTRA_SAMPLING, MAX_TOOLS, RequestError, SAMPLING, TEMPLATE_KWARGS_CAPABILITY, TOOLS_CAPABILITY,
                       TOOL_STREAM_CAPABILITY, complete_arguments, crit_options, require, sampling_capability,
@@ -447,9 +448,10 @@ Ran = namedtuple("Ran", "finish measured calls reasoning logprobs stopped")
 class Api:
     """Parses OpenAI chat-completion requests and runs them on the engine. api_keys: the keys a request may carry
     (one string or several); without any, requests need none. With `lenient` (crit serve --lenient), the parameters
-    crit does not apply are ignored and reported instead of refused."""
+    crit does not apply are ignored and reported instead of refused. loop_guard: crit serve's session loop guard
+    (--loop-guard, loop_guard.LoopGuard; off by default)."""
     def __init__(self, engine, model_name=None, api_keys=(), cors_origin=None, log=None, reasoning_alias=False,
-                 lenient=False, ping_interval=0):
+                 lenient=False, ping_interval=0, loop_guard=None):
         self.engine = engine
         self.model = model_name or engine.model_id()
         self.key_digests = [key_digest(key) for key in ([api_keys] if isinstance(api_keys, str) else api_keys)]
@@ -460,6 +462,7 @@ class Api:
         self.created = int(time.time())
         self.log = log
         self.lenient = lenient
+        self.loop_guard = loop_guard or LoopGuard()
         self.logged = set()  # the ignored parameters --lenient has logged
         self.logging = threading.Lock()
         self.metrics = Metrics()
@@ -656,7 +659,11 @@ class Api:
                 raise RequestError(f"This engine cannot apply {applied}: its package does not declare {missing}",
                                    param=param, code="unsupported_parameter")
         continuing = continuation(body, capabilities)
-        messages = conversation(body.get("messages"), capabilities, continuing)
+        loop = self.looped(body.get("messages"))
+        sent = body.get("messages")
+        if loop is not None and self.loop_guard.action == "hint" and not continuing and isinstance(sent, list):
+            sent = [*sent, {"role": "system", "content": self.loop_guard.hint(loop)}]
+        messages = conversation(sent, capabilities, continuing)
         if tools and tools["tool_choice"] != "none":
             if constraint:
                 raise RequestError(param + " cannot be combined with tools unless tool_choice is none", param=param)
@@ -685,7 +692,19 @@ class Api:
                 "sampling": sampling, "tool_options": tools, "logprobs": logprobs, "decode": extension["decode"],
                 "prompt_cache": extension["prompt_cache"],
                 "timeout": extension["timeout"], "template_kwargs": template, "priority": body.get("priority") or 0,
-                "continue_final_message": continuing, "thinking_tokens": budget, "ignored": ignored}
+                "continue_final_message": continuing, "thinking_tokens": budget, "ignored": ignored, "loop": loop}
+
+    def looped(self, messages):
+        """The loop the session loop guard finds in a chat request's messages (loop_guard.py), logged; a request it
+        refuses (action context-error) raises a full context's error. None where the guard is off or finds none."""
+        loop = self.loop_guard.check(messages)
+        if loop is None:
+            return None
+        if self.log:
+            self.log(f"loop guard: {loop.header(self.loop_guard.action)} ({loop.detail})")
+        if self.loop_guard.action == "context-error":
+            raise RequestError(self.loop_guard.refusal(loop), param="messages", code="context_length_exceeded")
+        return loop
 
     def prompt_request(self, body, thinking=None, param="prompt"):
         """A raw-prompt completion (completion-v1): POST /v1/completions, or an /api/generate with raw true as
@@ -797,7 +816,11 @@ class Api:
         return found
 
     def models(self):
-        return [self.card(candidate) for candidate in self.servable()]
+        """The servable candidates' cards, the default's first (the candidate crit serve was started with, else the
+        run's selected one): a client that takes the first model gets the engine it was served, not the run's
+        oldest candidate."""
+        cards = [self.card(candidate) for candidate in self.servable()]
+        return sorted(cards, key=lambda card: not card["default"])
 
     def capacity(self):
         """The default model's max_concurrent_requests (ServedEngine.capacity), None when it cannot be told (no
@@ -876,6 +899,12 @@ class Api:
         keeps the calls streamed before it, which the tool stream saw whole before any later text. With include_stop
         (include_stop_str_in_output) the stop ends the emitted text.
         `timing` (Metrics.begin()) is marked dispatched when the engine starts the request."""
+        if request.get("loop") is not None and self.loop_guard.action == "stop":
+            # The loop guard answers the request itself: the engine runs nothing.
+            if on_admitted:
+                on_admitted()
+            emit(self.loop_guard.notice(request["loop"]))
+            return Ran("stop", None, [], "", None, None)
         scanner = StopMatcher(request["stop"])
         streamed, begun = [], []  # reasoning streamed; calls as they streamed before any stop
 
@@ -1595,6 +1624,8 @@ class Handler(BaseHTTPRequestHandler):
         """The ignored parameters and, for a reply whose max_tokens crit serve fitted to the context, the limit the
         engine applied; a stream sends its headers before the engine counts the prompt."""
         headers = [("X-Crit-Ignored-Parameters", ",".join(request["ignored"]))] if request["ignored"] else []
+        if request.get("loop") is not None:
+            headers.append(("X-Crit-Loop", request["loop"].header(self.api.loop_guard.action)))
         if measured and "max_output_tokens" in measured:
             headers.append(("X-Crit-Max-Tokens-Applied", str(measured["max_output_tokens"])))
         return headers

@@ -51,6 +51,8 @@ OWNED = {
 # Module state of the process, not of an engine: what `global` may rebind in Core's Python.
 PROCESS = {
     "inference/core/python/crit_plugins/compiles.py": {"_recording"},   # the process's compile recorder (torch's are process-wide)
+    "inference/core/python/crit_plugins/disk_cache.py": {"_touch_timer"},   # the process's flush of its cache touches
+    "inference/core/python/crit_plugins/kernels.py": {"_model"},   # the engine the process's kernel builds take shapes from (built once a process)
     "inference/core/python/crit_plugins/host/__init__.py": {"_current"},   # the process's one host: its cores and worker pool
     "inference/core/python/crit_plugins/memory.py": {"_CU"},   # the CUDA driver library, loaded once a process
     "inference/core/python/crit_plugins/policy.py": {"_process"},   # the policy outside any engine (tests, a quick try)

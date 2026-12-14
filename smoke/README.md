@@ -139,7 +139,9 @@ another with all its routes). A real bug still fails in every setting:
 
 - `fault`: the prompt path does not reproduce prefill;
 - no verdict: the engine has no `decode_via_prompt`, or the second decode failed;
-- top-1 disagreements beyond the limit's share, even with a `rounding` verdict.
+- top-1 disagreements beyond 10% of the rows (and one row), even with a `rounding` verdict. A `rounding` verdict
+  keeps this looser top-1 limit than decode's 6%: rounding that is right flipped near-tied rows past it (4 and 5 of 48
+  on Qwen4-35B-A3B NVFP4 engines, RTX 5090), while a broken decode kernel flips far more.
 
 `strict` keeps the limit, and so does a comparison judged strictly (`--strict`, or an engine that asks the bits of
 its decode rows).

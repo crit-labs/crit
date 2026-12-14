@@ -66,6 +66,32 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("pool", report)   # nobody asked for the pool: no thread was started
 
 
+class LibraryBuildTests(unittest.TestCase):
+    def test_the_health_check_does_not_wait_for_the_librarys_build(self):
+        # The report's first read of the cores builds the pool's library; an engine's health check (failures(), every
+        # step) meanwhile answers at once instead of waiting for the compile.
+        import threading
+        from unittest import mock
+        from crit_plugins import host as module
+        host, started, go = Host(), threading.Event(), threading.Event()
+
+        def building():
+            started.set()
+            go.wait(30)
+            raise native.NativeUnavailable("no compiler here")
+        with mock.patch.object(module, "pool_library", building):
+            reading = threading.Thread(target=host.report)
+            reading.start()
+            self.assertTrue(started.wait(30))
+            began = time.perf_counter()
+            self.assertEqual(host.failures(), {})
+            self.assertLess(time.perf_counter() - began, 5)
+            go.set()
+            reading.join(30)
+        self.assertEqual(host.cores, [])
+        self.assertEqual(host.report()["cores"], 0)
+
+
 @unittest.skipUnless(buildable(), "no C++ compiler for native code built at load")
 class PoolTests(unittest.TestCase):
     def test_the_pool_runs_every_task_of_a_batch_once_and_is_one_for_everyone(self):

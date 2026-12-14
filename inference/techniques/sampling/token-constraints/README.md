@@ -57,6 +57,13 @@ are never allowed, for an unconstrained row either, and a row a step does not
 stage keeps no mask from an earlier one. Both give the host form's tokens
 (`select`).
 
+The `draw` option is token-sampling's: `inverse` (Core's inverse-CDF walk, the
+default) or `race`, the exponential race keyed by seed, position, stream and token,
+drawn over a constrained row's law inside its allowed set. Under the race a
+sampled draft drawn with the target's keys stands exactly when it equals the
+target's own draw, so every verify column predicts that draw and no draft law is
+read. The host form, the staged masks and the round form draw by the same rule.
+
 Inside captured decode rounds (`rounds:sampler`) it is token-sampling's round
 form (option `rounds`, as token-sampling's) with each round slot's mask staged
 beside its rules: `stage(slot, params)` keeps the slot's `allowed` words in a

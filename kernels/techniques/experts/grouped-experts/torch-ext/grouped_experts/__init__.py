@@ -42,6 +42,7 @@ import os
 
 import torch
 
+from ._crit_formats import ops_for
 from ._ops import ops
 
 __all__ = ["ACTIVATIONS", "ARITHMETICS", "COMBINE_ADDS", "caps_layout", "FORMATS", "LAYER_ROUTES", "MAX_EXPERTS",
@@ -49,6 +50,7 @@ __all__ = ["ACTIVATIONS", "ARITHMETICS", "COMBINE_ADDS", "caps_layout", "FORMATS
            "quantize_e2m1x2", "route_outputs", "routes_in_layer", "runs_layer", "width_for"]
 
 FORMATS = {"bf16": 0, "fp8:channel": 1, "fp8:block": 2, "nvfp4": 3, "int4": 4, "mxfp4": 5, "int4_zp": 6, "mxfp8": 7}
+_FORMAT_NAMES = {code: name for name, code in FORMATS.items()}   # kernel.json's formats, which a build compiles
 # A block's gated product, a layout's 13th integer (after the int4_zp group, 0 for none): silu(gate) * up, crit's
 # declared SwiGLU and the default, gelu(gate) * up with GELU's tanh form, or SwiGLU with its linear gate factor and
 # its up capped by a tanh each, the two caps a layout's 14th and 15th integers (caps_layout) (the tensor arithmetic
@@ -279,20 +281,21 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
         raise ValueError("the fp8 arithmetic takes fp8:channel and fp8:block bundles, hidden and inter multiples of 128")
     if arithmetic == "fp8" and not fp8_available(x.device):
         raise ValueError("the fp8 arithmetic runs on the E4M3 tensor cores (8.9 on): this device's code has none")
+    run = ops_for(_FORMAT_NAMES.get(int(layout[0]), str(layout[0])))   # a build that compiled the format
     if route is not None:
         if not routes_in_layer(ws, arithmetic):
             raise ValueError("a call routes its tokens itself in the one-launch layer only (routes_in_layer)")
         logits, bias, rule, weights = route
         softmax, before, renormalize, epsilon, floor, scaling, round_to = rule
         f = ws.fp4()
-        ops.fp4_layer_routed(logits, bias, int(softmax), int(before), int(renormalize), float(epsilon), float(floor),
+        run.fp4_layer_routed(logits, bias, int(softmax), int(before), int(renormalize), float(epsilon), float(floor),
                              float(scaling), int(round_to), ids, weights, slots, x, ws.top, store, list(layout),
                              ws.item_slot, ws.item_routes, ws.item_count, f["x"], f["xs"], f["h"], f["hs"], ws.y,
                              ws.layer_sync())
         return ws.y
     if arithmetic == "fp4" and runs_layer(ws):
         f = ws.fp4()
-        ops.fp4_layer(_flat(ids, ws), slots, ws.experts, x, ws.top, store, list(layout), ws.item_slot, ws.item_routes,
+        run.fp4_layer(_flat(ids, ws), slots, ws.experts, x, ws.top, store, list(layout), ws.item_slot, ws.item_routes,
                       ws.item_count, f["x"], f["xs"], f["h"], f["hs"], ws.y, ws.layer_sync())
         return ws.y
     if arithmetic in ("fp4", "fp8"):
@@ -302,42 +305,42 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
     items = (ws.item_slot, ws.item_routes, ws.item_count)
     if arithmetic == "fp4":
         f = ws.fp4()
-        ops.fp4_gate_up(f["x"], f["xs"], store, list(layout), *items, f["h"], f["hs"], ws.tokens, int(ws.tile))
-        ops.fp4_down(f["h"], f["hs"], store, list(layout), *items, ws.y, ws.tokens, int(ws.tile))
+        run.fp4_gate_up(f["x"], f["xs"], store, list(layout), *items, f["h"], f["hs"], ws.tokens, int(ws.tile))
+        run.fp4_down(f["h"], f["hs"], store, list(layout), *items, ws.y, ws.tokens, int(ws.tile))
         return ws.y
     if arithmetic in ROW_TERMS:   # each route's own scale: the inputs, then h, quantized as they come
         terms, f = ROW_TERMS[arithmetic], ws.fp4_rows(ROW_TERMS[arithmetic])
-        ops.fp4_rows(x, ws.top, *items, terms, f["x"], f["xs"], f["xr"])
-        ops.fp4_gate_up_rows(f["x"], f["xs"], f["xr"], terms, store, list(layout), *items, ws.h, ws.tokens,
+        run.fp4_rows(x, ws.top, *items, terms, f["x"], f["xs"], f["xr"])
+        run.fp4_gate_up_rows(f["x"], f["xs"], f["xr"], terms, store, list(layout), *items, ws.h, ws.tokens,
                              int(ws.tile))
-        ops.fp4_rows(ws.h, 1, *items, terms, f["h"], f["hs"], f["hr"])
-        ops.fp4_down_rows(f["h"], f["hs"], f["hr"], terms, store, list(layout), *items, ws.y, ws.tokens,
+        run.fp4_rows(ws.h, 1, *items, terms, f["h"], f["hs"], f["hr"])
+        run.fp4_down_rows(f["h"], f["hs"], f["hr"], terms, store, list(layout), *items, ws.y, ws.tokens,
                           int(ws.tile))
         return ws.y
     if arithmetic == "fp8":
         f = ws.fp8()
-        ops.fp8_gate_up(f["x"], f["xs"], store, list(layout), *items, ws.h, ws.tokens)
-        ops.fp8_inputs(ws.h, 1, *items, f["h"], f["hs"])
-        ops.fp8_down(f["h"], f["hs"], store, list(layout), *items, ws.y, ws.tokens)
+        run.fp8_gate_up(f["x"], f["xs"], store, list(layout), *items, ws.h, ws.tokens)
+        run.fp8_inputs(ws.h, 1, *items, f["h"], f["hs"])
+        run.fp8_down(f["h"], f["hs"], store, list(layout), *items, ws.y, ws.tokens)
         return ws.y
     if arithmetic == "declared":
         if len(layout) >= 13 and int(layout[12]) not in (ACTIVATIONS[name] for name in DECLARED):
             raise ValueError(f"the declared arithmetic computes {' and '.join(DECLARED)} blocks (its host twin "
                              "computes no other gate): a block gated otherwise runs the tensor arithmetic")
         d = ws.declared(layout)
-        ops.declared_inputs(x, ws.top, store, list(layout), *items, d["x"], d["xs"])
-        ops.declared_rows(d["x"], d["xs"], store, list(layout), True, *items, d["gu"])
-        ops.declared_intermediate(d["gu"], store, list(layout), *items, d["h"], d["hs"])
-        ops.declared_rows(d["h"], d["hs"], store, list(layout), False, *items, ws.y)
+        run.declared_inputs(x, ws.top, store, list(layout), *items, d["x"], d["xs"])
+        run.declared_rows(d["x"], d["xs"], store, list(layout), True, *items, d["gu"])
+        run.declared_intermediate(d["gu"], store, list(layout), *items, d["h"], d["hs"])
+        run.declared_rows(d["h"], d["hs"], store, list(layout), False, *items, ws.y)
         return ws.y
     if a4:   # the W4A4 operands, quantized once per route at its expert's input scale
         if ws.xa is None:
             ws.xa = ws._rows("xa", ws.routes, ws.hidden, torch.bfloat16)
-        ops.a4_inputs(x, ws.top, store, list(layout), *items, ws.xa)
-        ops.gate_up(ws.xa, 1, store, list(layout), True, *items, ws.h, ws.tokens)
+        run.a4_inputs(x, ws.top, store, list(layout), *items, ws.xa)
+        run.gate_up(ws.xa, 1, store, list(layout), True, *items, ws.h, ws.tokens)
     else:
-        ops.gate_up(x, ws.top, store, list(layout), bool(a4), *items, ws.h, ws.tokens)
-    ops.down(ws.h, store, list(layout), bool(a4), *items, ws.y, ws.tokens)
+        run.gate_up(x, ws.top, store, list(layout), bool(a4), *items, ws.h, ws.tokens)
+    run.down(ws.h, store, list(layout), bool(a4), *items, ws.y, ws.tokens)
     return ws.y
 
 

@@ -1418,6 +1418,59 @@ class SafetensorsHeaderTests(SafetensorsFixture):
         with self.assertRaisesRegex(st.SafetensorsError, "index_policy must be 'strict' or 'compatible'"):
             st.inspect_model(path, index_policy="lenient")
 
+    def test_reuse_gives_an_unchanged_files_header_again_and_reads_a_changed_one(self):
+        path = self.tensors((("a", "BF16", (2,)),))
+        first = st.inspect_safetensors(path, reuse=True)
+        self.assertIs(st.inspect_safetensors(path, reuse=True), first)
+        self.assertIs(st.inspect_safetensors(path, header_only=True, reuse=True), first,
+                      "the full inspection serves header_only")
+        self.assertIsNot(st.inspect_safetensors(path), first, "without reuse the header is read again")
+        self.assertIs(st.inspect_model(path, reuse=True).shards[0], first)
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        again = st.inspect_safetensors(path, reuse=True)
+        self.assertIsNot(again, first)
+        self.assertEqual(again.tensors, first.tensors)
+
+    def test_a_later_process_loads_an_unchanged_files_header_from_the_cache(self):
+        import tempfile
+        from unittest import mock
+        path = self.tensors((("a", "BF16", (2,)),))
+        with tempfile.TemporaryDirectory() as cache, mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": cache}):
+            first = st.inspect_safetensors(path, reuse=True)
+            st._SHARDS.clear()   # as a new process starts
+            with mock.patch.object(st, "_inspect_open", side_effect=AssertionError("parsed again")):
+                kept = st.inspect_safetensors(path, reuse=True)
+            self.assertIsNot(kept, first)
+            self.assertEqual(kept, first)
+            st._SHARDS.clear()
+            info = path.stat()
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            self.assertNotEqual(st.inspect_safetensors(path, reuse=True).file_identity, first.file_identity,
+                                "a changed file is parsed again")
+
+    def test_an_unchanged_models_inspection_is_given_again_in_process_and_from_the_cache(self):
+        import tempfile
+        from unittest import mock
+        path = self.tensors((("a", "BF16", (2,)), ("b", "U8", (3,))))
+        with tempfile.TemporaryDirectory() as cache, mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": cache}):
+            st._MODELS.clear()
+            first = st.inspect_model(path, reuse=True)
+            with mock.patch.object(st, "_inspect_model", side_effect=AssertionError("inspected again")):
+                self.assertIs(st.inspect_model(path, reuse=True), first)
+                st._MODELS.clear()   # as a new process starts
+                kept = st.inspect_model(path, reuse=True)
+            self.assertIsNot(kept, first)
+            self.assertEqual(dict(kept.tensors), dict(first.tensors))
+            self.assertEqual(kept.shards, first.shards)
+            self.assertIsNot(st.inspect_model(path), kept, "without reuse the model is inspected again")
+            info = path.stat()
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            again = st.inspect_model(path, reuse=True)
+            self.assertNotEqual(again.shards[0].file_identity, first.shards[0].file_identity,
+                                "a changed shard is inspected again")
+            st._MODELS.clear()
+
     def test_reader_never_reads_tensor_payload_and_detects_metadata_read_mutation(self):
         path = self.tensors((("a", "BF16", (2,)),))
         boundary = 8 + int.from_bytes(path.read_bytes()[:8], "little")

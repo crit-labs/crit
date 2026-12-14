@@ -15,7 +15,7 @@
 // tensors on the current stream; a call names its handoff slot by the slot's device addresses (Handoff.words).
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

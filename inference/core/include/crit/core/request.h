@@ -23,6 +23,13 @@ struct SamplingOptions {
     // Repetition (finite, > 0, 1 is off) covers prompt and output tokens; frequency
     // and presence (finite, in [-2, 2]) cover output tokens only.
     std::optional<double> repetition_penalty = {}, frequency_penalty = {}, presence_penalty = {};
+    // DRY over the last dry_penalty_last_n tokens of prompt and outputs (-1 all of them, 0 off): multiplier (finite,
+    // >= 0, 0 is off), base (finite, >= 1), allowed length (>= 1) and the breaker token ids (unique, in the
+    // vocabulary). Unset fields of a request that sets dry_multiplier take the law's defaults (1.75, 2, -1, none).
+    std::optional<double> dry_multiplier = {}, dry_base = {};
+    std::optional<std::uint32_t> dry_allowed_length = {};
+    std::optional<std::int64_t> dry_penalty_last_n = {};
+    std::vector<Token> dry_breakers = {};
     // Unique in-vocabulary tokens, at most 1024 entries.
     std::vector<LogitBias> logit_bias = {};
     // Stop tokens are suppressed until this many tokens were generated.
@@ -31,6 +38,7 @@ struct SamplingOptions {
 struct SamplingSupport {
     bool temperature = false, top_p = false, top_k = false, seed = false;
     bool min_p = false, penalties = false, logit_bias = false, min_tokens = false;
+    bool dry = false;   // every dry_ field
 };
 class RequestContext {
 public:

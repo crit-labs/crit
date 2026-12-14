@@ -250,7 +250,7 @@ class PromptTile(DecodeTile):
     bit)."""
     structure = "prompt-tile"
     PARTIAL, COUNTERS = 16 << 20, 1 << 14
-    # PK is the launch's `knob` argument (prompt_tile.cu launch_tile -> prompt_parts.h), no template argument: the
+    # PK is the launch's `knob` argument (prompt_tile.cuh launch_tile -> prompt_parts.h), no template argument: the
     # configurations that differ in it alone compile to the same code.
     runtime = ("PK",)
 

@@ -11,11 +11,13 @@
     "grouped-expert-projection"
   ],
   "sources": [
-    "grouped_experts_cuda/binding.cu",
+    "grouped_experts_cuda/binding.cpp",
     "grouped_experts_cuda/grouped_experts.cu",
     "grouped_experts_cuda/mma_experts.cu",
     "torch-ext/torch_binding.cpp"
   ],
+  "formats": {"bf16": [], "fp8:channel": [], "fp8:block": [], "nvfp4": [], "int4": [], "mxfp4": [], "int4_zp": [],
+              "mxfp8": []},
   "capabilities": [
     "8.0",
     "8.6",

@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // One cuBLASLt algorithm per GEMM shape and format, run for every row count (see pinned_gemm.cu).
 //

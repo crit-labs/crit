@@ -37,6 +37,8 @@ import os
 import sys
 import threading
 
+from .ahead import PREFIX as AHEAD
+
 FIRST = 8   # the compiles a report names one by one
 
 _lock = threading.Lock()
@@ -154,21 +156,38 @@ def _describe(kwargs):
             f"{'; specialized ' + special if special else ''}{why}")
 
 
+def _keep(kwargs):
+    """Every running recorder keeps the compile's kernel and specialization (Triton's specialization_data): the
+    engine's next load compiles it ahead (crit_plugins.ahead)."""
+    data = (kwargs.get("compile") or {}).get("specialization_data")
+    kernel = getattr(kwargs.get("fn"), "jit_function", None)
+    if not data or kernel is None:
+        return
+    found = (f"{kernel.module}:{kernel.fn.__qualname__}", data)
+    with _lock:
+        for recorder in _recorders:
+            if found not in recorder.triton:
+                recorder.triton.append(found)
+
+
 def _install():
     """The process's hooks, once each, where their module is imported; called under _lock. A hook something else
     replaced since (a test standing in for a build) is installed again over the replacement."""
     for kind, (owner, _, ours) in list(_installed.items()):
         if getattr(owner, "jit_cache_hook" if kind == "triton" else "_jit_compile", None) is not ours:
             del _installed[kind]
+    _keep_triton_key()
     runtime = _triton_runtime()
     if runtime is not None and "triton" not in _installed:
         previous = runtime.jit_cache_hook
 
         def hook(*args, **kwargs):
             try:
-                described = _describe(kwargs)
-                if _watches:
-                    _tell(described, jit=True)
+                if not threading.current_thread().name.startswith(AHEAD):   # a load's own, not a request's
+                    described = _describe(kwargs)
+                    if _watches:
+                        _tell(described, jit=True)
+                    _keep(kwargs)
             except Exception:   # noqa: BLE001 - a description never breaks a compile
                 pass
             return previous(*args, **kwargs) if previous else False
@@ -183,6 +202,61 @@ def _install():
             return jit(name, *args, **kwargs)
         extension._jit_compile = building
         _installed["extension"] = (extension, jit, building)
+
+
+def _keep_triton_key():
+    """Triton's triton_key (part of every kernel's cache key) kept in crit's cache: Triton hashes its own sources and
+    its 400 MB libtriton in every process before its first kernel, 0.6 s of an engine's start; the kept key is reused
+    while the files it hashes keep their sizes and change times (_triton_files). Once a process, where Triton is
+    imported."""
+    cache = sys.modules.get("triton.runtime.cache")
+    key = getattr(cache, "triton_key", None)
+    if key is None or getattr(key, "crit_kept", False):
+        return
+    import functools
+
+    @functools.lru_cache()
+    def kept():
+        try:
+            import hashlib
+            from crit_core import cache_home
+            files = _triton_files(os.path.dirname(os.path.dirname(os.path.abspath(cache.__file__))))
+            stamp = hashlib.sha256(repr((getattr(sys.modules.get("triton"), "__version__", None), files)).encode())
+            path = cache_home("triton-key") / f"{stamp.hexdigest()[:32]}.txt"
+        except Exception:   # noqa: BLE001 - no stamp: Triton's own key
+            return key()
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError:
+            pass
+        found = key()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            temporary.write_text(found, encoding="utf-8")
+            temporary.replace(path)
+        except OSError:
+            pass
+        return found
+    kept.crit_kept = True
+    cache.triton_key = kept
+    for name in ("triton.runtime.autotuner", "triton.compiler.compiler"):   # who imported it by name
+        module = sys.modules.get(name)
+        if getattr(module, "triton_key", None) is key:
+            module.triton_key = kept
+
+
+def _triton_files(root):
+    """(path, size, change time) of every source and library file under Triton's package folder, sorted: what
+    triton_key hashes is among them."""
+    found = []
+    for folder, folders, files in os.walk(root):
+        folders[:] = sorted(f for f in folders if f != "__pycache__")
+        for name in files:
+            if name.endswith((".py", ".so", ".pyd", ".dll")):
+                stat = os.stat(os.path.join(folder, name))
+                found.append((os.path.relpath(os.path.join(folder, name), root), stat.st_size, stat.st_mtime_ns))
+    return sorted(found)
 
 
 class _OnImport(importlib.abc.MetaPathFinder):
@@ -220,10 +294,13 @@ _on_import = _OnImport()
 
 
 class Recording:
-    """One recorder of the process's compiles (record()): recording runs while any recorder has not stopped."""
+    """One recorder of the process's compiles (record()): recording runs while any recorder has not stopped. triton:
+    the Triton compiles it saw, (kernel "module:qualname", specialization_data) each, once each, in order (a compile
+    on a thread of crit_plugins.ahead's is the load's own: none of those)."""
 
     def __init__(self):
         self.stopped = False
+        self.triton = []
 
     def stop(self):
         """This recorder's end (an engine's close); the hooks go once nothing records and no watch runs. Idempotent."""
@@ -240,8 +317,9 @@ def record(on=True):
     """Keep every compile from here on, while the returned Recording has not stopped (Core's loader, for an engine's
     life: its close stops it): the hooks stay meanwhile, so a later compile of a kernel with constexprs the process
     compiled before names what changed (the module's description); a hook whose module is not imported yet goes in
-    when it is. Recording runs while any recorder runs, so engines open together each keep it. record(False) stops
-    every recorder (a test)."""
+    when it is. Recording runs while any recorder runs, so engines open together each keep it. Each recorder keeps the
+    Triton compiles it saw (Recording.triton), which Core records for the engine's next load to compile ahead
+    (crit_plugins.ahead). record(False) stops every recorder (a test)."""
     with _lock:
         found = Recording() if on else None
         if on:

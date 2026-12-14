@@ -247,6 +247,26 @@ class GgufBundleTests(PluginTestCase):
             self.assertEqual(Path(experts.store.path).parent, store_dir)
             experts.close()
 
+    def test_the_tier_leaves_the_host_memory_the_models_tables_will_take(self):
+        # A model whose lookup tables live off the device (host memory, or their files read in place) takes that host
+        # memory after the experts' tier is chosen: begin() counts it, so the experts do not take it first.
+        import os
+        import sys
+        import tempfile
+        from unittest import mock
+        if os.name == "nt":
+            self.skipTest("the ram tier's store is anonymous host memory through libc, which Windows does not have")
+        for tables, tier in ((0, "ram"), (8 << 20, "disk")):
+            with tempfile.TemporaryDirectory() as folder:
+                experts = self.assemble(USE, {"store_dir": folder, "ram_headroom_mib": 1})["experts"]
+                code = sys.modules[type(experts).__module__]   # the plugin's own module, as the engine loads it
+                with mock.patch.object(code, "host_available_bytes", return_value=8 << 20):
+                    experts.begin(2, 4, "bf16", 256, 128, device="cpu", host_bytes=tables)
+                self.assertEqual(experts.tier, tier, experts.reasons)   # 0.5 MB of experts, 1 MiB of headroom
+                if tables:
+                    self.assertIn("still to come for the model's tables", experts.reasons["tier"])
+                experts.close()
+
     def test_begin_takes_every_layers_formats(self):
         experts = self.assemble(USE)["experts"]
         with self.assertRaisesRegex(ValueError, "formats of every layer 0 .. 1"):

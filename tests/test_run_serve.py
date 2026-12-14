@@ -182,6 +182,51 @@ class CoreItemsTests(unittest.TestCase):
         self.assertEqual(self.items(cut)["step_memory"]["state"], "failed")
 
 
+class StartItemTests(unittest.TestCase):
+    """start_time: every engine start the check served, as crit serve's status reports it (crit_api.host's
+    start_report), read into Served.starts once per load."""
+
+    @staticmethod
+    def start(seconds, cold):
+        core = {"seconds": seconds - 1, "phases": {"plugins": seconds - 2, "warm": 1.0},
+                "plugins": {"model-template": seconds - 3}, "built": {"triton": 3 if cold else 0}, "cold": cold}
+        return {"seconds": seconds, "process_seconds": 1.0, "model_files_seconds": 0.0, "engine_seconds": seconds - 1,
+                "model_reused": False, "cold": cold, "core": core}
+
+    def test_a_warm_start_past_its_budget_fails_and_a_cold_one_is_only_reported(self):
+        from crit.run.checks import start_item
+        logged = []
+        item = start_item([self.start(240.0, True), self.start(12.0, False)], logged.append)
+        self.assertEqual(item["state"], "passed")
+        self.assertEqual((item["cold"]["seconds"], item["warm"]["seconds"]), (240.0, 12.0))
+        self.assertIn("cold start 240.0 s from launch (239.0 s loading), cold, built 3 triton", item["detail"])
+        self.assertIn("within the 30 s budget", item["detail"])
+        self.assertTrue(logged[0].startswith("serve check start_time: passed"))
+        slow = start_item([self.start(12.0, False), self.start(61.0, False)], logged.append)   # the slowest judged
+        self.assertEqual((slow["state"], slow["warm"]["seconds"]), ("failed", 61.0))
+        self.assertIn("over its 30 s budget", slow["detail"])
+        self.assertEqual(start_item([self.start(61.0, False)], logged.append, budget=90)["state"], "passed")
+
+    def test_without_a_warm_start_the_time_is_unverified(self):
+        from crit.run.checks import start_item
+        self.assertEqual(start_item([], lambda line: None)["state"], "unverified")
+        only_cold = start_item([self.start(240.0, True)], lambda line: None)
+        self.assertEqual(only_cold["state"], "unverified")
+        self.assertIn("cold start 240.0 s", only_cold["detail"])
+
+    def test_served_keeps_each_load_s_start(self):
+        found = served.Served.__new__(served.Served)
+        found.starts = []
+
+        class Engine:
+            def __init__(self, status):
+                self.status = lambda: status
+        found.started(Engine({"start": self.start(9.0, False)}))
+        found.started(Engine({}))   # an external engine reports none
+        found.started(Engine(None))
+        self.assertEqual([start["seconds"] for start in found.starts], [9.0])
+
+
 class CloseItemTests(unittest.TestCase):
     """close_returns_memory: every engine close a check made in the resident host, as crit serve reports each one
     (last_close), read into Served.closes once per close."""

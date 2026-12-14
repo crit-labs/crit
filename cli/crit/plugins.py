@@ -563,15 +563,16 @@ def main(argv=None):
     updated.add_argument("--inference", type=Path, default=INFERENCE,
                          help="The Inference folder the copies came from (default: crit's)")
     updated.add_argument("--dry-run", action="store_true", help="Say what would be replaced, and write nothing")
-    from . import audit, decisions, offload, resolve
+    from . import audit, compiled, decisions, offload, resolve
     offload.add_parser(subs)
     audit.add_parser(subs)
     decisions.add_parser(subs)
+    compiled.add_parser(subs)
     resolve.add_parser(subs)
     args = parser.parse_args(argv)
-    if args.action in ("offload", "memory", "decisions", "resolve"):
+    if args.action in ("offload", "memory", "decisions", "compile", "resolve"):
         try:
-            return {"offload": offload, "memory": audit, "decisions": decisions,
+            return {"offload": offload, "memory": audit, "decisions": decisions, "compile": compiled,
                     "resolve": resolve}[args.action].main(args)
         except (OSError, ValueError, ImportError, PluginError) as error:
             print(f"crit plugins {args.action}: {error}", file=sys.stderr)

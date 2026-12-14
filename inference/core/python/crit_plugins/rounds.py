@@ -114,6 +114,9 @@ driver runs rectangular rounds and names why (packed_refused, the facts' rounds.
 """
 import gc
 import inspect
+import os
+import sys
+import threading
 import time
 import warnings
 
@@ -145,6 +148,46 @@ def capture_stream(device):
     if device not in _CAPTURE_STREAMS:
         _CAPTURE_STREAMS[device] = torch.cuda.Stream(device)
     return _CAPTURE_STREAMS[device]
+
+
+FULL_COLLECTION_S = 30.0   # collect_before_capture: a full collection at most this often
+
+
+def captures():
+    """When Rounds.native_rounds captures the graphs Core launches: "load" (default), before the engine opens, or
+    "background" (CRIT_CAPTURES; crit serve's default), after it opened: the rounds are held meanwhile and every
+    decode step runs through the model's step(), its rounds eager, one capture at a time between the engine's
+    callbacks, and Core runs native rounds once all are captured. The engine is ready sooner by the captures' time
+    (40 rounds of a 35B MoE engine: about 10 s) and decodes slower until they are done."""
+    found = os.environ.get("CRIT_CAPTURES", "load")
+    if found not in ("load", "background"):
+        raise PluginError(f"CRIT_CAPTURES is load or background, not {found!r}")
+    return found
+_FULL_COLLECTED = [None]
+
+
+def warm_ups(captured):
+    """The eager runs before a capture: two before a driver's first (what runs once at a first call, a kernel's
+    compile or a library's handle, then the caching allocator's blocks for every intermediate settled), one after
+    (each capture's own shapes once: a round's forms and row counts, a prompt bucket). A second run of each cost an
+    engine's load seconds (a MoE engine: about 5 s of its rounds' captures) and gave the capture nothing the first
+    did not."""
+    return 1 if captured else 2
+
+
+def collect_before_capture():
+    """The garbage collection before a capture (gc is off inside it: a collection there frees what dead cycles held,
+    pinned host memory among it, which breaks the next capture's flush of torch's host cache): a full collection
+    where none ran within FULL_COLLECTION_S, else the young generations only. A full one walks every object of the
+    process, about 150 ms beside an engine's load; a load captures dozens of graphs one after another, whose own
+    garbage (their warm-ups') is young. A dead cycle in the old generation, left between two captures, is collected
+    after them, never inside one."""
+    now = time.monotonic()
+    if _FULL_COLLECTED[0] is None or now - _FULL_COLLECTED[0] > FULL_COLLECTION_S:
+        gc.collect()
+        _FULL_COLLECTED[0] = time.monotonic()
+    else:
+        gc.collect(1)
 
 
 def capture_workspaces(stream):
@@ -747,22 +790,58 @@ class RoundClock:
 _BUILT = {}
 
 
-def _core_extension(name, source):
-    """One of Core's own CUDA extensions (`source`, beside this module), built once a process, or None where it does
-    not build."""
+# Core's own CUDA extensions: name -> their sources beside this module, the kernels (.cu, the CUDA compiler) apart
+# from the torch module (.cpp, the host compiler: torch's extension headers through the CUDA compiler took a minute).
+CORE_EXTENSIONS = {"crit_round_clock": ("round_clock.cu", "round_clock_module.cpp"),
+                   "crit_round_steps": ("round_steps.cu", "round_steps_module.cpp")}
+
+
+def _core_extension(name):
+    """One of Core's own CUDA extensions (CORE_EXTENSIONS), built once a process, or None where it does not build."""
     if name not in _BUILT:
         from pathlib import Path
         from .native import NativeUnavailable, extension
+        here = Path(__file__).resolve().parent
         try:
-            _BUILT[name] = extension(name, [Path(__file__).resolve().parent / source])
+            _BUILT[name] = extension(name, [here / source for source in CORE_EXTENSIONS[name]])
         except NativeUnavailable:
             _BUILT[name] = None
     return _BUILT[name]
 
 
+def core_extensions():
+    """Core's own CUDA extensions (CORE_EXTENSIONS) for this machine's device, built where they are not yet: {name:
+    built here (or found built), else False}. They are Core's, the same for every engine on the machine, so crit core
+    build builds them once an install; a load builds the ones it finds missing (build_core_extensions)."""
+    return {name: _core_extension(name) is not None for name in CORE_EXTENSIONS}
+
+
+def build_core_extensions():
+    """Builds Core's own CUDA extensions (CORE_EXTENSIONS) on a thread of their own, beside the kernels a first start
+    builds (crit_plugins.kernels.prebuild), so the first round does not wait for them; _core_extension then finds
+    them built. The thread and its compilers run at the lowest priority (Linux: a thread's own): the round needs
+    them once the weights are loaded, and the kernels the weights wait for have the CPU first. Returns the thread."""
+    import threading
+
+    def build():
+        if hasattr(os, "nice"):
+            try:
+                os.nice(19)
+            except OSError:
+                pass
+        for name in CORE_EXTENSIONS:
+            try:
+                _core_extension(name)
+            except Exception:  # noqa: BLE001 - the round that asks for it builds it again and says why
+                _BUILT.pop(name, None)
+    thread = threading.Thread(target=build, name="crit-core-extensions", daemon=True)
+    thread.start()
+    return thread
+
+
 def _clock_module():
     """Core's round clock extension (round_clock.cu), or None where it does not build."""
-    return _core_extension("crit_round_clock", "round_clock.cu")
+    return _core_extension("crit_round_clock")
 
 
 ROUND_STEPS = "CRIT_ROUND_STEPS"   # "0": a round's bookkeeping in torch's steps (an ablation's switch)
@@ -795,7 +874,7 @@ class RoundSteps:
                 or getattr(rounds, "packed", False)):
             return None
         if rounds._round_steps is None:
-            module = _core_extension("crit_round_steps", "round_steps.cu")
+            module = _core_extension("crit_round_steps")
             rounds._round_steps = RoundSteps(rounds, module) if module is not None else False
         return rounds._round_steps or None
 
@@ -1516,7 +1595,8 @@ class SpeculativeRounds:
 
     def capture(self, rows, width, mode, total=None):
         """Capture the round of (rows, width, mode) as a CUDA graph in each of the driver's forms (the module's
-        docstring, Forms; two warm-ups first, every row held, so a bound sequence's state stays as it was), the
+        docstring, Forms; eager warm-ups first, every row held, so a bound sequence's state stays as it was:
+        warm_ups()), the
         driver's buffers put back around each and the hooks' own by their reset_capture(). Each captured round gets
         its own memory pool, which its forms share, unless share_pool. The device memory the captures took (their
         warm-ups' lasting allocations, the pool, the capture stream's workspaces) is in self.captured_bytes, by form in
@@ -1548,7 +1628,7 @@ class SpeculativeRounds:
         stream = capture_stream(self.device)
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
-            for _ in range(2):
+            for _ in range(warm_ups(bool(self.graphs or getattr(self, "packed_graphs", None)))):
                 restore()
                 self.hold.fill_(1)
                 self._round(rows, width, mode, logprobs, total)
@@ -1572,7 +1652,7 @@ class SpeculativeRounds:
             # stream captures leaves torch's host allocator a block it cannot settle, so the next capture's flush of
             # the host cache fails with CUDA's invalid argument. Collected first, so nothing dead outlives the capture.
             collecting = gc.isenabled()
-            gc.collect()
+            collect_before_capture()
             gc.disable()
             observed = self._observer.snapshot() if self._observer is not None else None
             try:
@@ -1712,7 +1792,7 @@ class SpeculativeRounds:
             out.append(found)
         return out
 
-    def native_rounds(self, library, widths, mode="greedy"):
+    def native_rounds(self, library, widths, mode="greedy", pending=False):
         """Core's native decode rounds over this driver's captured graphs of `mode` (crit_core.native.NativeRounds):
         a StepEngine model returns this from native_rounds(library), and Core then launches a decode step's round
         itself, reads self.host and commits the tokens, with no Python in between; the block's accepted drafts and
@@ -1724,14 +1804,16 @@ class SpeculativeRounds:
         then. Core launches each round in its log-probability form when a row's request asks for log-probabilities
         or replays a continuation, else in its plain form (the module's docstring, Forms), each form's graph
         captured. Rounds whose sampler masks (Rounds.masks) take constrained requests: Core stages each one's next
-        allowed set between rounds (stage_allowed), and commit() then follows every round that ran one."""
+        allowed set between rounds (stage_allowed), and commit() then follows every round that ran one. pending: the
+        graphs not captured yet are launched from no graph (Rounds.native_rounds' captures after the engine opened:
+        the rounds stay held until NativeRounds.reopen() gives them all)."""
         from crit_core.native import NativeRounds
         graphs = {logprobs: {(rows, width): graph.raw_cuda_graph_exec()
                              for (rows, width, graph_mode, form), graph in self.graphs.items()
                              if graph_mode == mode and form == logprobs} for logprobs in self.forms}
         needed = self._native_graphs(widths)
         for logprobs in self.forms:
-            for rows, width in needed:
+            for rows, width in needed if not pending else ():
                 if (rows, width) not in graphs[logprobs]:
                     raise ValueError(f"no {mode} graph captured for {rows} rows at width {width} in the "
                                      f"{FORMS[logprobs]} form")
@@ -2343,6 +2425,8 @@ class Rounds(SpeculativeRounds):
         self.problems = self._problems()
         if self.problems or self.device.type != "cuda":
             return None
+        if captures() == "background" and not self.packed:
+            return self._native_later(library, widths, mode)
         for rows, width in self._native_graphs(widths):
             if any((rows, width, mode, logprobs) not in self.graphs for logprobs in self.forms):
                 self.capture(rows, width, mode)
@@ -2355,6 +2439,85 @@ class Rounds(SpeculativeRounds):
         if self.native is not None:   # Core launches them: the loader counts their runs as the captures' calls
             self.native.captured_slots = sorted({slot for key, slots in self.graph_calls.items() if key[2] == mode
                                                  for slot in slots})
+        return self.native
+
+
+    # Captures of the model's own the rounds' thread runs after theirs, each under the guard (a prompt chunk's graph:
+    # PromptGraphs.capture), where the model left them for later (captures() "background").
+    later_work = ()
+
+    def _native_later(self, library, widths, mode):
+        """native_rounds() with its captures after the engine opened (captures() "background"): the rounds open held,
+        with no graph, and a thread of their own captures each round once the step engine gives it its guard
+        (NativeRounds.later: the engine's callbacks wait while one captures), then calibrates and warms as
+        native_rounds() does, gives Core the graphs and releases the rounds. A capture that fails leaves them held:
+        every decode step then runs through step(), as without native rounds."""
+        self.native = SpeculativeRounds.native_rounds(self, library, widths, mode, pending=True)
+        if self.native is None:
+            return None
+        self.native.hold()
+        stopping = threading.Event()
+        torch, device = self.torch, self.device
+
+        def run(guard, after):
+            try:
+                captured(guard)
+            finally:
+                if after is not None and not stopping.is_set():
+                    try:
+                        after()
+                    except Exception as error:  # noqa: BLE001 - the engine serves all the same
+                        print(f"crit: the load's work after the engine opened failed ({type(error).__name__}: "
+                              f"{error})", file=sys.stderr, flush=True)
+
+        def captured(guard):
+            started = time.perf_counter()
+            try:
+                torch.cuda.set_device(torch.device(device).index or 0)   # this thread's device: the engine's
+                for rows, width in self._native_graphs(widths):
+                    if stopping.is_set():
+                        return
+                    with guard():
+                        if any((rows, width, mode, logprobs) not in self.graphs for logprobs in self.forms):
+                            self.capture(rows, width, mode)
+                # The model's own captures left for later (prompt chunks), while the rounds are still held: Core
+                # launches no native round meanwhile, which a capture in global mode would break (each under the
+                # guard, as every step is)
+                for work in list(self.later_work):
+                    if stopping.is_set():
+                        return
+                    try:
+                        with guard():
+                            work()
+                    except Exception as error:  # noqa: BLE001 - what it would have captured runs eager
+                        print(f"crit: a capture after the engine opened failed ({type(error).__name__}: {error}); "
+                              "what it would have captured runs eager", file=sys.stderr, flush=True)
+                with guard():
+                    if stopping.is_set():
+                        return
+                    if _method(self.width_policy, "set_costs") is not None:
+                        self.calibrate(mode)
+                    self.warmed = self.warm(mode)
+                    graphs = {logprobs: {(rows, width): graph.raw_cuda_graph_exec()
+                                         for (rows, width, graph_mode, form), graph in self.graphs.items()
+                                         if graph_mode == mode and form == logprobs} for logprobs in self.forms}
+                    self.native.reopen(graphs[False], graphs.get(True))
+                    self.native.captured_slots = sorted({slot for key, slots in self.graph_calls.items()
+                                                         if key[2] == mode for slot in slots})
+                    self.native.release()
+                print(f"crit: native rounds ready, {len(self.graphs)} graphs and {len(self.later_work)} more captured "
+                      f"after the engine opened in "
+                      f"{time.perf_counter() - started:.1f} s", file=sys.stderr, flush=True)
+            except BaseException as error:  # noqa: BLE001 - the rounds stay held; step() serves every decode step
+                self.native_failed = f"{type(error).__name__}: {error}"
+                print(f"crit: the round captures after the engine opened failed ({self.native_failed}); decode steps "
+                      "run through step()", file=sys.stderr, flush=True)
+
+        def later(guard, after=None):
+            thread = threading.Thread(target=run, args=(guard, after), name="crit round captures", daemon=True)
+            self.native.stop = lambda: (stopping.set(), thread.join())
+            thread.start()
+        self.native.later = later
         return self.native
 
 

@@ -70,7 +70,8 @@ plugin prices each table at `held_bytes(stored, rows, width, nbytes)`, and the f
 
 **Where it lives.** The `place` option names one place for every table, which the model plugin reads: `auto` (the
 default) is the placement plugin's plan (device-placement keeps tables on the device unless `off_device` names
-`tables.`, then host memory while it holds them, else files); `device` (VRAM: `store`), `host` (RAM: `open(...,
+`tables.`, then host memory while it holds them, else files; files too where the routed experts are off the
+device (`experts:offload`), whose tier the host memory is left to); `device` (VRAM: `store`), `host` (RAM: `open(...,
 resident=True)`, the rows read once into registered memory and gathered over the link) or `files` (SSD: `open`, read
 where the checkpoint stores it by the native row reader). memory-table-rows takes the same `rows` and `place` options
 but `files`.

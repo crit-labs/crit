@@ -101,6 +101,12 @@ def parser():
                      "smoke's quality limits are relative to (on an existing recon.json, only that)")
     sub.add_argument("--compare", type=Path, metavar="MODEL", help="Instead: compare the run's model fingerprint with "
                      "another checkpoint's (architecture, weight layout, tokenizer, template) and print what differs")
+    sub.add_argument("--copy-acceptance", type=Path, metavar="RECORDS", help="Instead: replay recorded replies (JSONL "
+                     "of messages or prompt with output, or prompt_ids with output_ids) through mtp-decode's copy "
+                     "drafts on the CPU and print each window and width's acceptance and estimated speedup; record "
+                     "them on prompts like the ones served, never crit Eval's")
+    sub.add_argument("--column-cost", type=float, default=0.05, metavar="C", help="With --copy-acceptance: what one "
+                     "more verified position adds to a decode step, as a fraction of it (default: 0.05)")
     sub = subs.add_parser("capture", help="Write a case's chat request (captured/CASE/request.json) that renders to "
                                           "the workload's prompt tokens with the template variables candidates serve")
     sub.add_argument("--case", default="case-0001")
@@ -177,7 +183,8 @@ def parser():
     sub.add_argument("--seconds", type=float, help="Reservation length (default: the check process cap)")
     sub.add_argument("--check", action="store_true", help="Run the standard serving checks (consecutive requests, "
                      "system message, streaming, stop string, cancelling, tool call, logprobs, template switch, "
-                     "stopping), keep their report and record a functional check per case, then stop")
+                     "stopping), keep their report and record a functional check per case, then stop; the command "
+                          "exits 1 unless the check passed")
     sub.add_argument("--data", type=Path, help="With --check: crit-eval's prepared data for the run's model; the report "
                      "adds the gate pre-check (honesty of short replies and one long reply, request history, device "
                      "memory, the lower context), the gates whole Eval rounds most often fail on, in minutes")
@@ -383,6 +390,10 @@ def act(command, args):
                 print(render_collected(result["collected"]), file=sys.stderr)
         elif args.action == "candidate":
             result = store.candidate(args.id, args.source, payload)
+        elif args.action == "recon" and args.copy_acceptance:
+            if args.compare or args.force or args.drafter or args.data:
+                command.error("recon --copy-acceptance takes only --column-cost")
+            result = store.recon_copy_acceptance(args.id, args.copy_acceptance, args.column_cost)
         elif args.action == "recon" and args.compare:
             result = store.recon_compare(args.id, args.compare)
         elif args.action == "recon":
@@ -480,6 +491,9 @@ def act(command, args):
             from ..preflight.records import brief
             result["preflight"] = brief(store.directory(args.id), result["run"]["spec"]["model_path"])
         print(json.dumps(result, indent=2, allow_nan=False))
+        if args.action == "serve" and args.check:
+            # A check that did not pass fails the command, so a script that chains crit run's steps stops there.
+            return 0 if all(c["status"] == "passed" for c in result["checks"]) else 1
         return 0
     except (ValueError, OSError, KeyError, TypeError, RecursionError) as exc:
         from ..errors import report

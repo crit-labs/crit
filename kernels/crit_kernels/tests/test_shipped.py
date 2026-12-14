@@ -209,3 +209,42 @@ def test_the_plugin_loader_records_the_shipped_table_on_its_capability(monkeypat
 def test_a_kernel_asked_for_untuned_takes_no_table(monkeypatch, tmp_path):
     given, record = _plugin_load(monkeypatch, tmp_path, "12.0", tuned=False)
     assert given["shipped"] is False and record["source"] == "built" and "shipped" not in record
+
+
+def test_a_model_takes_the_entries_of_its_shapes_alone_each_shape_choosing_what_the_whole_table_chooses(monkeypatch):
+    # The real table of this GPU's mma-rows, applied for a model meeting some of its keys: fewer configurations, and
+    # for every row count of every key the model meets, the same knobs as the whole table gives (a lookup takes the
+    # first entry of its key, and the entries keep their order).
+    table, _ = shipped.table(KERNEL, "12.0")
+    if table is None:
+        pytest.skip("mma-rows carries no table for 12.0")
+    manifest = _manifest()
+    wanted = {sid: set(sorted(shipped.keys(table, sid))[::3]) for sid in manifest["structures"]}
+    monkeypatch.setattr(shipped, "table", lambda *a, **k: (table, "tunings/12.0.json"))
+    monkeypatch.setattr(shipped, "model_keys", lambda *a, **k: wanted)
+    whole, _, _ = shipped.apply(KERNEL, manifest, None)
+    mine, _, taken = shipped.apply(KERNEL, manifest, None, model="a checkpoint", matrices="its loaded matrices")
+    assert shipped.apply(KERNEL, manifest, None, model="a checkpoint")[0] == whole   # no record: the whole table
+    assert sum(len(t["configs"]) for t in mine["structures"].values()) < \
+        sum(len(t["configs"]) for t in whole["structures"].values())
+
+    def pick(tuning, sid, key, rows):
+        t = tuning["structures"][sid]
+        for e in t["table"]:
+            if (e["key"] is None or shipped._key_text(e["key"]) == key) and e["rows"][0] <= rows <= e["rows"][1]:
+                return t["configs"][e["config"]]
+        return t["configs"][0]
+    checked = 0
+    for sid, keys in wanted.items():
+        for key in keys:
+            for rows in (1, 2, 7, 16, 64, 512, 4096):
+                assert pick(mine, sid, key, rows) == pick(whole, sid, key, rows), (sid, key, rows)
+                checked += 1
+    assert checked
+
+
+def test_a_model_without_a_checkpoint_there_takes_the_whole_table():
+    table, _ = shipped.table(KERNEL, "12.0")
+    if table is None:
+        pytest.skip("mma-rows carries no table for 12.0")
+    assert shipped.model_keys(KERNEL, _manifest(), table, "/no/such/checkpoint", "/no/such/record.json") is None

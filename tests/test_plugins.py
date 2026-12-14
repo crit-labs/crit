@@ -490,6 +490,13 @@ class EngineSelectionTests(unittest.TestCase):
                                                  "model_type:x_text, which the selection leaves empty"):
             check(bare, registry, facts=["model_type:x_text"], device="cuda")
         check(WHOLE, registry, facts=["model_type:x_text"], device="cuda")
+        # An ablation of an engine of the plain architecture: the engine's facts are the checkpoint's model_type
+        # among the need's alternatives, not every alternative, which would require the slot it leaves empty.
+        from crit_plugins.ablation import engine_facts, variants
+        self.assertEqual(engine_facts(bare, registry), ["model_type:x", "model_type:x_text"])
+        self.assertEqual(engine_facts(bare, registry, known=["model_type:x", "architecture:X"]), ["model_type:x"])
+        self.assertNotIn("error", variants(bare, registry, known=["model_type:x"])[0])
+        self.assertIn("requires recurrence", variants(bare, registry)[0]["error"])
         with self.assertRaisesRegex(PluginError, "requires names the other slots"):
             write_plugins(self.root.parent / "own-slot", {
                 **ENGINE, "model-x": {**model, "requires_when": {"model_type:x": ["model"]}}})
@@ -721,8 +728,13 @@ class PluginTestRunnerTests(unittest.TestCase):
                                                           ("attn-fp8", "kv-fp8", "attn-kv-fused", "attn-plain", "kv-bf16")},
                                  tests={"attn-kv-fused": {"test_fused.py": PASSING},
                                         "attn-plain": {"test_plain.py": FAILING}})
-            items = {i["name"]: i for i in run_tests(root, log=lambda line: None)}
+            lines = []
+            items = {i["name"]: i for i in run_tests(root, log=lines.append)}
         self.assertEqual(items["attn-kv-fused"]["state"], "passed", items["attn-kv-fused"])
+        # The log names each failed test and its error, not only the output's last line.
+        failed = [line.strip() for line in lines if line.strip().startswith(("FAIL ", "ERROR "))]
+        self.assertEqual(len(failed), 1, lines)
+        self.assertRegex(failed[0], r"^FAIL test_\w+ \(.+\): AssertionError: .*2\.5 differs from 2\.0")
         self.assertEqual(items["attn-kv-fused"]["detail"], "1 tests")
         self.assertEqual(items["attn-plain"]["state"], "failed")
         self.assertIn("2.5 differs from 2.0", items["attn-plain"]["detail"])

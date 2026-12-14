@@ -9,8 +9,8 @@ several in a tuple or list: every one stays at its address and the next run over
 prompt arithmetic its eager path runs over its plugins, and every plugin it calls provides prompts:<slot>
 (DEVICE_EXTENSIONS): its prompt form reads the batch's device tensors only and its padding writes nothing a sequence
 keeps. Pools stage the chunk's sequence into their fixed buffers before each replay (stage_prompt) and settle it
-after (commit_prompt). Each bucket is captured once at load (two warm-ups of padding alone, which change no state,
-then the capture), in a graph memory pool of its own, and the memory the captures take is planned through the
+after (commit_prompt). Each bucket is captured once at load (warm-ups of padding alone, rounds.warm_ups, which change
+no state, then the capture), in a graph memory pool of its own, and the memory the captures take is planned through the
 placement plugin (the entry "prompts:captures").
 
 Core chooses the bucket by the chunk's length alone, never by a time: the smallest captured bucket that holds it. A
@@ -28,12 +28,13 @@ from .device import PromptBatch
 from .contracts import policy_slot
 from .manifest import PluginError
 from .memory import of as memory_of
-from .rounds import _method, capture_stream
+from .rounds import _method, capture_stream, warm_ups
 
 BUCKETS = (16, 64, 128, 512)
-# Replays of a captured bucket before its time is measured (the first ones upload the graph and warm its caches), and
-# replays timed: the offer carries their median.
-WARM_REPLAYS = 8
+# Replays of a captured bucket at load, of padding: the first uploads the graph to the device, so a request's first
+# chunk does not pay for it. Nothing is timed (the buckets' times were once; eight replays of every bucket then cost
+# seconds of a load).
+WARM_REPLAYS = 1
 PHASE = "prefill"
 IDENTITY = ("prompt-graphs",)
 # The slots only decoding calls: a prompt chunk's forward never does.
@@ -177,10 +178,10 @@ class PromptGraphs:
         return sorted(self.graphs)
 
     def capture(self, bucket):
-        """Capture the chunk of `bucket` tokens: two eager warm-ups of padding alone (no sequence staged: they change
-        no state), then the capture on the process's capture stream with no garbage collection inside it (the batch's
-        derive() and the forward), then WARM_REPLAYS replays of padding. The device memory it took is planned through
-        the placement plugin."""
+        """Capture the chunk of `bucket` tokens: eager warm-ups of padding alone (rounds.warm_ups; no sequence staged:
+        they change no state), then the capture on the process's capture stream with no garbage collection inside it
+        (the batch's derive() and the forward), then WARM_REPLAYS replays of padding. The device memory it took is
+        planned through the placement plugin."""
         torch = self.torch
         self.problems = self._problems()
         if self.problems:
@@ -195,7 +196,7 @@ class PromptGraphs:
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
             self._reset()
-            for _ in range(2):   # warm-ups of padding alone, which change no state
+            for _ in range(warm_ups(bool(self.graphs))):   # warm-ups of padding alone, which change no state
                 self._stage(bucket, None, 0, [])
                 self.forward(self.batch)
                 stream.synchronize()
