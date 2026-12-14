@@ -147,9 +147,11 @@ def brief(root, model=None):
 
 
 def cuttable(model):
-    """Whether the preflight can cut the checkpoint: a folder with a config.json and safetensors weight files."""
+    """Whether the preflight can cut the checkpoint: a folder with a config.json and safetensors weight files, beside
+    it or where its index names them (in a subfolder too), the files the cut reads (cut.shards)."""
+    from .cut import shards
     model = Path(model)
-    return model.is_dir() and (model / "config.json").is_file() and any(model.glob("*.safetensors"))
+    return model.is_dir() and (model / "config.json").is_file() and bool(shards(model))
 
 
 def now():

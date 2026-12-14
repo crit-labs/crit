@@ -125,6 +125,18 @@ class OffloadTests(unittest.TestCase):
         wrong = offload.replay_pinned(trace, 6, 64, 60, cold)
         self.assertLess(wrong[3]["hit_rate"], wrong[0]["hit_rate"] - 0.2)
 
+    def test_a_trace_holds_the_draft_layers_routes_past_the_decoders(self):
+        # A checkpoint with a routed draft (MTP) layer: the engine's cache numbers its experts past the decoder's
+        # routed layers, and the trace record-routes writes holds them; the replay takes them as a layer of their own.
+        import numpy  # noqa: F401  (before plan() patches sys.modules: the replay's import is not taken back)
+        trace = [(layer, [layer, layer + 1]) for _ in range(50) for layer in range(7)]
+        with self.assertRaisesRegex(ValueError, "outside 6 layers"):
+            self.plan(placement(cache_bytes=60 * self.size, floors={"cpu": 1.0}), trace=trace)
+        text = {**CONFIG["text_config"], "num_nextn_predict_layers": 1}
+        (self.model / "config.json").write_text(json.dumps({**CONFIG, "text_config": text}), encoding="utf-8")
+        value = self.plan(placement(cache_bytes=60 * self.size, floors={"cpu": 1.0}), trace=trace)
+        self.assertGreater(value["trace"]["best"]["hit_rate"], 0.9)
+
     def test_a_trace_reads_from_json_or_json_lines(self):
         path = self.model / "trace.json"
         path.write_text(json.dumps([[0, [1, 2]], [1, [3]]]), encoding="utf-8")

@@ -157,7 +157,8 @@ class ResidentRuntime:
             if action == "load":
                 self.attached = key
             elif action in ("unload", "close"):   # a closed engine's memory goes back with its host's process
-                self.announce(f"closed: one engine, one process: the {action}ed engine's host ends")
+                self.announce(f"closed: one engine, one process: the {'unloaded' if action == 'unload' else 'closed'} "
+                              "engine's host ends")
                 self.attached = None
                 self._ended(self.status().get("last_close"), closed=True)
                 self.close()

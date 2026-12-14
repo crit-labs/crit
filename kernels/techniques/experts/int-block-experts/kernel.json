@@ -11,7 +11,7 @@
     "integer-block-rows"
   ],
   "sources": [
-    "int_block_cuda/binding.cu",
+    "int_block_cuda/binding.cpp",
     "int_block_cuda/int_block.cu",
     "torch-ext/torch_binding.cpp"
   ],

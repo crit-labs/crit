@@ -36,6 +36,17 @@ if triton is not None:
 
 
 class CompileGuardTests(unittest.TestCase):
+    def setUp(self):
+        # A Triton cache of the test's own: a watch counts the cache's new entries, and the suite's other processes
+        # write the shared one at the same time (a second entry the specialization test's watch counted).
+        if triton is not None:
+            import shutil
+            import tempfile
+            folder = tempfile.mkdtemp(prefix="crit-compile-guard-")
+            self.addCleanup(shutil.rmtree, folder, True)
+            self.addCleanup(setattr, triton.knobs.cache, "dir", triton.knobs.cache.dir)
+            triton.knobs.cache.dir = folder
+
     def test_a_torch_extension_build_is_caught_and_the_builder_put_back(self):
         if torch is None:
             self.skipTest("torch is not installed")
@@ -182,3 +193,38 @@ class CompileGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TritonKeyTests(unittest.TestCase):
+    def test_triton_key_is_kept_while_its_files_are_unchanged(self):
+        # Triton's key of its own files is computed once and kept in crit's cache: a later process reads it back,
+        # and a file of Triton's that changes size makes it computed again.
+        import os
+        import tempfile
+        import types
+        from unittest import mock
+        from crit_plugins import compiles as watched
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "triton"
+            (root / "runtime").mkdir(parents=True)
+            (root / "_C").mkdir()
+            (root / "_C" / "libtriton.so").write_bytes(b"x" * 10)
+            calls = []
+
+            def made(name):
+                cache = types.ModuleType(name)
+                cache.__file__ = str(root / "runtime" / "cache.py")
+                cache.triton_key = lambda: calls.append(1) or "3.0-key"
+                return cache
+            self.enterContext(mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": str(Path(folder) / "cache")}))
+            for expected in (1, 1, 2):
+                if expected == 2:
+                    (root / "_C" / "libtriton.so").write_bytes(b"x" * 11)
+                cache = made("triton.runtime.cache")
+                with mock.patch.dict(sys.modules, {"triton.runtime.cache": cache}):
+                    watched._keep_triton_key()
+                    watched._keep_triton_key()   # once a process
+                    self.assertTrue(cache.triton_key.crit_kept)
+                    self.assertEqual(cache.triton_key(), "3.0-key")
+                    self.assertEqual(cache.triton_key(), "3.0-key")
+                self.assertEqual(len(calls), expected)

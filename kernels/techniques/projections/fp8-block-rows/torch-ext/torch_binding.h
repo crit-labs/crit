@@ -1,6 +1,6 @@
 #pragma once
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // table: one Matrix per matrix (uint8); jobs: RowJob or GemmJob records (uint8); codes [rows, cols] uint8 E4M3 and
 // scales [rows, cols / group] fp32: the quantized activations; out [rows, out_ld] fp32.

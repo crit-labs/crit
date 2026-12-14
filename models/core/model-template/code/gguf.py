@@ -293,6 +293,7 @@ def placed_name(config, template, what):
 class GgufCheckpoint:
     """A GGUF model's tensors under Hugging Face names (the template's Checkpoint interface): `name in ck`, names(),
     nbytes(), shape(), get(name, device), headers[name] (shape, dtype, nbytes, shard, data_begin), close()."""
+    crit_holds_nothing = True   # its index: host data alone, which unobserve and the census never walk (observe)
 
     def __init__(self, path, config, layout=None):
         """layout: the model plugin's layout: its gguf ({general.architecture: entry}) and its draft prefix."""

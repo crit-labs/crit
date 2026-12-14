@@ -87,14 +87,65 @@ struct Proc {
     const std::int32_t* counts = nullptr;
     const std::uint8_t* seen = nullptr;
     double repetition = 1., frequency = 0., presence = 0.;
+    const std::int32_t* dry_key = nullptr;    // the row's DRY table (dry_kernel), null without DRY
+    const double* dry_penalty = nullptr;
+    std::uint32_t dry_mask = 0;
 };
+
+// ---- DRY's match tables -----------------------------------------------------------------------------
+// Per row, an open-addressing table of `slots` (a power of two, at least twice the window, so at most half full):
+// key[i] the token a match ends before (-1: empty), length[i] its longest match, penalty[i] its DRY penalty. dry_kernel
+// fills it before a launch's laws read it; insertion takes the largest length per token with atomics, so its contents
+// never depend on timing.
+__host__ __device__ constexpr std::uint32_t dry_slots(std::uint32_t window) {
+    std::uint32_t slots = 2;
+    while(slots < 2ull * window) slots <<= 1;
+    return slots;
+}
+struct DryTable {
+    std::int32_t* key = nullptr;
+    std::int32_t* length = nullptr;
+    double* penalty = nullptr;
+    std::uint32_t mask = 0;
+};
+__host__ __device__ inline std::size_t dry_row_bytes(std::uint32_t window) {
+    return std::size_t(dry_slots(window)) * (2 * sizeof(std::int32_t) + sizeof(double));
+}
+__device__ __forceinline__ bool has_dry(const Rows& rows, const Request& q) {
+    return rows.dry && q.dry_multiplier > 0. && q.dry_window > 0;
+}
+__device__ __forceinline__ DryTable dry_table(const Rows& rows, std::size_t row) {
+    DryTable d;
+    const std::uint32_t slots = dry_slots(rows.dry_window);
+    char* base = static_cast<char*>(rows.dry) + row * dry_row_bytes(rows.dry_window);
+    d.key = reinterpret_cast<std::int32_t*>(base);
+    d.length = d.key + slots;
+    d.penalty = reinterpret_cast<double*>(base + std::size_t(slots) * 2 * sizeof(std::int32_t));
+    d.mask = slots - 1;
+    return d;
+}
+// The row's table for load_proc, an empty one where the row does not apply DRY.
+__device__ __forceinline__ DryTable dry_of(const Rows& rows, const Request& q, std::size_t row) {
+    return has_dry(rows, q) ? dry_table(rows, row) : DryTable{};
+}
+__device__ __forceinline__ std::uint32_t dry_hash(std::int32_t t) {
+    std::uint32_t x = std::uint32_t(t);
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+__device__ __forceinline__ bool dry_breaks(const Request& q, std::int32_t t, std::uint32_t vocab) {
+    return q.dry_breakers && t >= 0 && std::uint32_t(t) < vocab && ((q.dry_breakers[t >> 5] >> (t & 31)) & 1u);
+}
 
 // Every thread of the block calls it with the same arguments. It starts with a barrier (a tree path written just
 // before) and ends with one: the lists are readable on return.
 __device__ Proc load_proc(Lists& ls, const Request& q, const std::int32_t* staged, std::uint32_t staged_count,
-                          bool penalties, bool suppressing) {
+                          bool penalties, bool suppressing, const DryTable& dry) {
     __syncthreads();
     Proc P;
+    P.dry_key = dry.key;
+    P.dry_penalty = dry.penalty;
+    P.dry_mask = dry.mask;
     P.bias_count = q.bias_count;
     P.bias_id = q.bias_ids;
     P.bias_value = q.bias_values;
@@ -187,6 +238,16 @@ __device__ double process_value(const Proc& P, std::int32_t t, float x, bool& to
         v = __dsub_rn(v, __dadd_rn(__dmul_rn(P.frequency, double(n)), P.presence));
         touched = true;
     }
+    if(P.dry_key)
+        for(std::uint32_t at = dry_hash(t) & P.dry_mask;; at = (at + 1) & P.dry_mask) {
+            const std::int32_t k = P.dry_key[at];
+            if(k < 0) break;
+            if(k == t) {
+                v = fmax(__dsub_rn(v, P.dry_penalty[at]), -DBL_MAX);
+                touched = true;
+                break;
+            }
+        }
     return v;
 }
 
@@ -1220,7 +1281,7 @@ __device__ RowPlan plan_row(const Rows& rows, std::uint32_t row, const std::int3
     p.staged_count = v.staged_count;
     p.fast = !(q.temperature > 0.) || (q.top_k >= 1 && q.top_k <= kMaxTopK);
     p.open = !p.fast && (q.top_k <= 0 || std::uint32_t(q.top_k) >= rows.vocab);
-    p.penalties = has_penalties(q);
+    p.penalties = has_penalties(q) || has_dry(rows, q);
     p.suppressing = q.suppress_count > 0 && p.position < q.min_tokens && !v.yields;
     p.modified = q.bias_count > 0 || p.penalties || p.suppressing;
     p.K = p.fast ? (q.temperature > 0. ? q.top_k + 1 : 2) : (p.open ? kCand : 0);
@@ -1297,7 +1358,7 @@ __global__ void __launch_bounds__(kStageThreads, 2) stage_kernel(const Rows rows
         block_top(key, p.K, L.cand + at * kCand, s);
         return;
     }
-    const Proc P = load_proc(ls, q, p.staged, p.staged_count, p.penalties, p.suppressing);
+    const Proc P = load_proc(ls, q, p.staged, p.staged_count, p.penalties, p.suppressing, dry_of(rows, q, row));
 #pragma unroll
     for(int i = 0; i < kStageItems; ++i) {
         const int t = lo + i * kStageThreads + int(threadIdx.x);
@@ -1544,7 +1605,7 @@ __device__ bool settle(const Rows& rows, const RowPlan& p, std::uint32_t row, bo
     const std::size_t at = std::size_t(row) * B;
     merge_lists(L.cand + at * kCand, B, kCand, p.K, top, s);
     Proc P;
-    if(p.modified) P = load_proc(lists, q, p.staged, p.staged_count, p.penalties, p.suppressing);
+    if(p.modified) P = load_proc(lists, q, p.staged, p.staged_count, p.penalties, p.suppressing, dry_of(rows, q, row));
     const int n = exact_candidates(top, p.K, p.modified, P, x, ls);
     // The candidates are the exact best ones unless two inexact keys of one float straddle the last needed one.
     const int need = p.fast ? p.K - 1 : kMaxTopK;
@@ -1808,10 +1869,10 @@ __global__ void __launch_bounds__(kLaw) exact_select_kernel(const float* logits,
 }
 
 // The full law's processing of row view r: Core's steps 2 to 5 into the row's scratch values.
-__device__ void full_process(const RowView& r, const Request& q, int vocab, Lists& lists, int tid) {
-    const bool penalties = has_penalties(q);
+__device__ void full_process(const Rows& rows, const RowView& r, const Request& q, int vocab, Lists& lists, int tid) {
+    const bool penalties = has_penalties(q) || has_dry(rows, q);
     const bool suppressing = q.suppress_count > 0 && r.position < q.min_tokens && !r.yields;
-    const Proc P = load_proc(lists, q, r.staged, r.staged_count, penalties, suppressing);
+    const Proc P = load_proc(lists, q, r.staged, r.staged_count, penalties, suppressing, dry_of(rows, q, r.row));
     process_row(r.logits, r.values, vocab, P, tid);
 }
 
@@ -1845,7 +1906,7 @@ sample_kernel(Rows rows, std::uint32_t purpose, std::int32_t* out, float* probab
     }
     const Request q = *r.q;
     const int vocab = int(rows.vocab);
-    full_process(r, q, vocab, lists, g.tid);
+    full_process(rows, r, q, vocab, lists, g.tid);
     const Law law = compute_law(r.values, vocab, q.temperature, q.top_k, q.top_p, q.min_p, g);
     const double u = crit::core::uniform(q.seed, r.position, q.stream, crit::core::DrawPurpose(purpose));
     const std::int32_t token = q.draw ? race_draw(r.values, vocab, law, q, r.position, g) : draw(r.values, vocab, law, u, g);
@@ -1883,7 +1944,7 @@ __global__ void __launch_bounds__(kLaw / (Parts ? Parts : 1)) verify_kernel(Veri
     }
     const Request q = *r.q;
     const int vocab = int(rows.vocab);
-    full_process(r, q, vocab, lists, g.tid);
+    full_process(rows, r, q, vocab, lists, g.tid);
     const Law law = compute_law(r.values, vocab, q.temperature, q.top_k, q.top_p, q.min_p, g);
     std::int32_t token;
     const std::size_t col = std::size_t(blockIdx.y) * K + c;
@@ -2049,6 +2110,55 @@ __global__ void mask_kernel(float* logits, int vocab, int stride, const std::uin
         logits[static_cast<std::size_t>(r) * stride + t] = __int_as_float(0xff800000);  // -inf
 }
 
+// DRY's table of row (r, c) = (blockIdx.y, blockIdx.x), Core's rule (inference/core/src/sampling/README.md#dry) over
+// the last n tokens of the history ring and the column's staged tokens: the trailing run of non-breakers, then every
+// end position's match length, compared back from the end and stopped where the penalty saturates (crit::core::
+// dry_saturation: a longer match gets the same +inf), each token's longest in the table, then each token's penalty
+// (crit::core::dry_penalty, Core's bits). Rows without DRY exit at once.
+constexpr unsigned kDryThreads = 256;
+__global__ void __launch_bounds__(kDryThreads) dry_kernel(const Rows rows, const std::int32_t* fallback_staged) {
+    __shared__ std::int32_t path[64];
+    __shared__ long long last_breaker;
+    const RowView v = view_of(rows, blockIdx.y, blockIdx.x, fallback_staged, rows.columns - 1, path);
+    const Request& q = *v.q;
+    if(!has_dry(rows, q)) return;
+    const DryTable d = dry_table(rows, v.row);
+    for(std::uint32_t i = threadIdx.x; i <= d.mask; i += blockDim.x) { d.key[i] = -1; d.length[i] = 0; }
+    if(threadIdx.x == 0) last_breaker = -1;
+    __syncthreads();   // the tree path, the cleared table
+    const std::uint64_t total = q.history_count + v.staged_count;
+    const std::uint64_t kept = std::uint64_t(q.history_capacity) + v.staged_count;   // the ring keeps the last capacity
+    const std::uint64_t n = umin(umin(u64(q.dry_window), u64(rows.dry_window)), umin(total, kept));
+    if(n < 2) return;
+    const std::uint64_t first = total - n;
+    const auto at = [&](std::uint64_t i) {
+        const std::uint64_t s = first + i;
+        return s < q.history_count ? q.history[s % q.history_capacity] : v.staged[s - q.history_count];
+    };
+    for(std::uint64_t i = threadIdx.x; i < n; i += blockDim.x)
+        if(dry_breaks(q, at(i), rows.vocab)) atomicMax(&last_breaker, (long long)i);
+    __syncthreads();
+    const std::uint64_t run = std::uint64_t((long long)(n - 1) - last_breaker);
+    const std::uint64_t allowed = q.dry_allowed;
+    if(run < allowed) return;
+    const std::uint64_t saturates = q.dry_base == 1. ? 0 : crit::core::dry_saturation(q.dry_multiplier, q.dry_base, n);
+    const std::uint64_t limit = umin(run, allowed + saturates);
+    for(std::uint64_t e = allowed - 1 + threadIdx.x; e + 1 < n; e += blockDim.x) {
+        const std::int32_t t = at(e + 1);
+        if(t < 0 || std::uint32_t(t) >= rows.vocab || dry_breaks(q, t, rows.vocab)) continue;
+        std::uint64_t length = 0;
+        while(length < limit && length <= e && at(e - length) == at(n - 1 - length)) ++length;
+        if(length < allowed) continue;
+        for(std::uint32_t slot = dry_hash(t) & d.mask;; slot = (slot + 1) & d.mask) {
+            const std::int32_t was = atomicCAS(d.key + slot, -1, t);
+            if(was == -1 || was == t) { atomicMax(d.length + slot, int(length)); break; }
+        }
+    }
+    __syncthreads();
+    for(std::uint32_t i = threadIdx.x; i <= d.mask; i += blockDim.x)
+        if(d.key[i] >= 0) d.penalty[i] = crit::core::dry_penalty(q.dry_multiplier, q.dry_base, std::uint64_t(d.length[i]) - allowed);
+}
+
 __global__ void commit_kernel(Request* requests, std::uint32_t count, std::uint32_t vocab, const std::int32_t* tokens,
                               std::uint32_t token_stride, const std::int32_t* emitted, std::uint32_t emitted_stride) {
     const std::uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2062,6 +2172,10 @@ __global__ void commit_kernel(Request* requests, std::uint32_t count, std::uint3
             const std::int32_t t = row[i];
             if(t >= 0 && std::uint32_t(t) < vocab) q.counts[t] += 1;
         }
+    if(q.history && q.history_capacity) {
+        for(std::int32_t i = 0; i < n; ++i) q.history[(q.history_count + std::uint64_t(i)) % q.history_capacity] = row[i];
+        q.history_count += std::uint64_t(n);
+    }
     q.position += std::uint64_t(n);
 }
 
@@ -2078,7 +2192,8 @@ bool valid_rows(const Rows& rows) {
            rows.columns >= 1 && fast_grid(std::uint64_t(rows.requests) * rows.columns, rows.vocab) &&
            std::uint64_t(rows.requests) * rows.columns <= std::uint64_t(INT_MAX) / 2 &&
            (!rows.staged || rows.staged_stride >= rows.staged_base + rows.columns - 1) &&
-           (!rows.tree || (rows.tree_tokens && rows.columns <= 64));
+           (!rows.tree || (rows.tree_tokens && rows.columns <= 64)) &&
+           (!rows.dry || (aligned8(rows.dry) && rows.dry_window >= 1 && rows.dry_window <= 0x40000000u));
 }
 
 bool valid_logprobs(const Logprobs& lp, std::uint32_t vocab) {
@@ -2196,6 +2311,7 @@ cudaError_t enqueue_sample(const Rows& rows, crit::core::DrawPurpose purpose, st
     o.out = out;
     o.sparse = sparse;
     o.purpose = std::uint32_t(purpose);
+    if(rows.dry) dry_kernel<<<dim3(rows.columns, rows.requests), kDryThreads, 0, stream>>>(rows, nullptr);
     if(lp) stage_kernel<true><<<count * std::uint32_t(L.B), kStageThreads, 0, stream>>>(rows, nullptr, lp_k, L);
     else stage_kernel<false><<<count * std::uint32_t(L.B), kStageThreads, 0, stream>>>(rows, nullptr, 0, L);
     if(lp) law_kernel<false, true><<<2 * count, kMergeThreads, 0, stream>>>(rows, probabilities != nullptr, o, logprobs, L);
@@ -2229,6 +2345,7 @@ cudaError_t enqueue_verify(const Verify& v, cudaStream_t stream) {
     const Layout L = rows_layout(rows);
     LawOutputs o;
     o.verify = v;
+    if(rows.dry) dry_kernel<<<dim3(rows.columns, rows.requests), kDryThreads, 0, stream>>>(rows, v.drafts);
     if(lp) stage_kernel<true><<<count * std::uint32_t(L.B), kStageThreads, 0, stream>>>(rows, v.drafts, lp_k, L);
     else stage_kernel<false><<<count * std::uint32_t(L.B), kStageThreads, 0, stream>>>(rows, v.drafts, 0, L);
     if(lp) law_kernel<true, true><<<2 * count, kMergeThreads, 0, stream>>>(rows, false, o, v.logprobs, L);
@@ -2245,6 +2362,11 @@ cudaError_t enqueue_verify(const Verify& v, cudaStream_t stream) {
     }
     if(v.rule == VerifyRule::block && rows.columns > 1) block_kernel<<<rows.requests, 32, 0, stream>>>(v, L.result);
     return cudaGetLastError();
+}
+
+std::size_t dry_scratch_bytes(std::uint32_t window, std::uint32_t rows) noexcept {
+    if(window < 1 || window > 0x40000000u) return 0;
+    return std::size_t(rows) * dry_row_bytes(window);
 }
 
 std::size_t logprob_scratch_bytes(int vocab, int rows, int n) noexcept {

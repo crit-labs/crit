@@ -44,6 +44,9 @@ class NextStepTests(RunFixture, unittest.TestCase):
         self.assertEqual((found["step"], found["command"].split(f"--id {self.run_id} ")[1]),
                          ("seal", f"seal --candidate {cid} --lifecycle built"))
         self.assertEqual(found["state"]["candidates"][0]["state"], "serve_checked")
+        # Rung 1 is sealed without an Eval: its seal step says to sweep and record routes first, as a seal ends both.
+        self.assertIn(f"ablate --candidate {cid} --set", found["why"])
+        self.assertIn(f"record-routes --candidate {cid}", found["why"])
         self.store.seal(self.run_id, cid, "built")
         self.assertEqual(self.step()["step"], "plan")
         # plan --draft writes the skeleton of candidate 2's plan, the plugin round from candidate 1.
@@ -113,6 +116,12 @@ class TransitionTableTests(RunFixture, unittest.TestCase):
         # show lists the same state and the operations the table allows in it
         self.assertEqual(self.store.get(self.run_id)["candidate_states"][cid],
                          {"state": "created", "allowed": ["build", "seal"]})
+        # A plugin package with no build step is packaged from its retained source, as the step's why says.
+        import re
+        source = re.search(r'package --candidate \S+ --source "([^"]+)"', found["why"]).group(1)
+        self.store.package(self.run_id, cid, source,
+                           {"build": {"toolchain": {"identity": "host fixture"}, "dependencies": [], "command": ["none"]}})
+        self.assertEqual(self.store.next(self.run_id)["step"], "serve_check")
 
     def test_reserve_holds_every_caller_to_the_phase_order(self):
         # No Eval before a passed serve --check, no measurement before a completed Eval, for every caller of reserve

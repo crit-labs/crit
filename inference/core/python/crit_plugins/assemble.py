@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 from pathlib import Path
 import sys
+import time
 import types
 
 from .manifest import (HOST, ID, MANIFEST, REQUIRED_SLOTS, SLOT, PluginError, load_manifest, options_for,
@@ -575,9 +576,11 @@ class Assembly:
         self.approximations = []   # [{plugin, option, value, exact, what}] the options set (assemble: approximations)
         self.instances, self.memory = instances, memory
         self.measured = {}
+        self.seconds = {}   # each plugin's import and factory, in seconds (crit_core.start: the start's plugins)
         self.parts = None   # what the factories were handed (assemble's _Parts)
         self.made_with = (None, ())   # the context and engine facts assemble() made it with
         self.policy = None  # the engine's policy (crit_plugins.policy), its context's: what its facts report
+        self.ahead = None   # the Triton compiles made ahead (crit_plugins.ahead), which the load finishes at its end
 
     def declared_device(self):
         """The device bytes the plugins' own memory counts as planned: each plugin's declaration, at most what its
@@ -714,6 +717,8 @@ class Assembly:
 
     def close(self):
         """Close the plugins in the reverse of their creation; the first error is raised after every close ran."""
+        if self.ahead is not None:
+            self.ahead.finish()
         failure = None
         for plugin_id in reversed(self.order):
             close = getattr(self.instances.get(plugin_id), "close", None)
@@ -844,6 +849,17 @@ def assemble(selection, registry, context=None, facts=(), budget=None, device=No
     if not isinstance(registry, Registry):
         registry = Registry.discover(registry)
     use, order, options = check(selection, registry, facts, device=device)
+    cuda = device is not None and str(device).startswith("cuda")
+    if cuda:   # every kernel the plugins declare, built at once, before a memory() that loads one waits for it
+        from .kernels import prebuild, use_model
+        if getattr(context, "model", None) is not None:   # the shipped tables' entries of this engine's shapes
+            use_model(context.model, getattr(context, "package", None))
+        prebuild([k["name"] for plugin_id in order for k in registry[plugin_id].get("kernels") or ()
+                  if not k.get("backend")])
+        from .rounds import build_core_extensions   # Core's own round extensions too, beside them
+        build_core_extensions()
+        from .native import build_core_libraries   # and its host libraries, where crit core build left none
+        build_core_libraries()
     memory = memory_of(registry, order, options, context)
     for kind in ("device", "host"):
         limit = (budget or {}).get(kind)
@@ -859,14 +875,19 @@ def assemble(selection, registry, context=None, facts=(), budget=None, device=No
     assembly.approximations = approximations(registry, options)
     parts = assembly.parts = _Parts(use, instances, observe, registry, context)
     measure = measure or device_bytes
+    if cuda:   # the Triton compiles the engine's earlier loads made
+        from .kernels import compile_ahead
+        assembly.ahead = compile_ahead(device)
     try:
         for plugin_id in order:
             held, seen = measure(), len(observe.plans) if observe is not None else 0
+            began = time.perf_counter()
             module = load_module(registry[plugin_id])
             factory = getattr(module, registry[plugin_id]["entry"][1], None)
             if not callable(factory):
                 raise PluginError(f"{plugin_id}: {'.'.join(registry[plugin_id]['entry'])} is no function")
             instances[plugin_id] = factory(context, options[plugin_id], parts)
+            assembly.seconds[plugin_id] = time.perf_counter() - began
             if device is not None and device != HOST:
                 for slot in registry[plugin_id]["fills"]:
                     lacking = registry.contracts.device_missing(slot, instances[plugin_id])

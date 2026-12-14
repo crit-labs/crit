@@ -1,4 +1,4 @@
-// A test-only binding of decode_gemv.cu for another target of the device (tests/test_decode_gemv.py builds it for the
+// A test-only binding of decode_gemv.cu and gemv_<format>.cu for another target of the device (tests/test_decode_gemv.py builds it for the
 // plain target, sm_120 on an sm_120a device, where E2M1 decodes by the bit pattern), to compare its bits with the build's.
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>

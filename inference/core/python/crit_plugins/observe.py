@@ -89,6 +89,10 @@ class Counted:
             calls.plans.append((dict(tensors or {}), dict(result)))
         return Observed(result, self.slot, calls) if _plugin_made(result) else result
 
+    @property
+    def __wrapped__(self):   # inspect.signature() of a counted method is the method's
+        return self.method
+
     def __repr__(self):
         return f"Counted({self.slot}: {self.method!r})"
 
@@ -118,6 +122,7 @@ class Observed:
 
 
 _SCALARS = (type(None), bool, int, float, complex, str, bytes, bytearray, range, memoryview)
+_SCALAR_TYPES = frozenset(_SCALARS)   # exactly these: _entries leaves them out of a container's entries
 
 
 def _skipped(value):
@@ -152,20 +157,32 @@ def _plain(value):
     return value, False
 
 
+# A class attribute: objects of a class that sets it true hold no plugin object, proxy or device tensor, so unobserve
+# and the device memory census (crit_plugins.memory's holdings) never look into them. For an object that keeps a
+# checkpoint's index (a safetensors header of each of its tensors: hundreds of thousands of objects for a mixture of
+# experts, which the two walks took about 9 s of an engine's load to go through).
+HOLDS_NOTHING = "crit_holds_nothing"
+
+
 def _entries(holder):
-    """(key, value, put) for every value `holder` holds that unobserve looks at, `put(new)` storing a replacement."""
+    """(key, value, put) for every value `holder` holds that unobserve looks at, `put(new)` storing a replacement;
+    none for an object whose class says it holds nothing (HOLDS_NOTHING)."""
     import collections
     import functools
     import types
+    if getattr(type(holder), HOLDS_NOTHING, False) is True:
+        return []
     if isinstance(holder, dict):
         if any(isinstance(key, (Observed, Counted)) for key in holder):   # proxies as keys: the dict rebuilt in order
             items = [(unwrap(key), value) for key, value in holder.items()]
             holder.clear()
             holder.update(items)
-        return [(key, value, lambda new, key=key: holder.__setitem__(key, new)) for key, value in list(holder.items())]
+        # a scalar holds nothing either walk looks into (unobserve, the census): a plan of 124k names is no entries
+        return [(key, value, lambda new, key=key: holder.__setitem__(key, new)) for key, value in list(holder.items())
+                if type(value) not in _SCALAR_TYPES]
     if isinstance(holder, (list, collections.deque)):
         return [(index, value, lambda new, index=index: holder.__setitem__(index, new))
-                for index, value in enumerate(list(holder))]
+                for index, value in enumerate(list(holder)) if type(value) not in _SCALAR_TYPES]
     if isinstance(holder, (tuple, set, frozenset)):
         return [(None, value, None) for value in holder]   # replaced through the holder's own holder (_plain)
     if isinstance(holder, functools.partial):

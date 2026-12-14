@@ -39,10 +39,11 @@ ahead makes it a copy from memory); work of the graph that does not need the row
 """
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
+import contextlib
 import os
 import threading
 
-from crit_plugins.files import pread
+from crit_plugins.files import pread, read_into, uncache
 
 try:
     from . import row_reader, table_encoding
@@ -163,6 +164,8 @@ class _PythonReader:
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 FORMATS = (None, "nvfp4", "fp8", "fp8:row")   # and "gguf:<TYPE>" (gguf_type)
 ENCODED_VERSION = 1   # of the files a re-encoded table is cached in: another version is another file
+JOINED_VERSION = 1    # of the file a resident table's rows are joined into in the host's cache (_Part._joined)
+JOIN_PIECE = 64 << 20   # the joined file's writes (_Part._join_later): a close waits for one at most
 
 
 def gguf_type(format):
@@ -175,6 +178,34 @@ def gguf_type(format):
     return TYPES[format[5:]]
 
 
+def _on(device):
+    """The device as the calling thread's current CUDA device while entered (a thread of its own starts on device 0)."""
+    if device.type != "cuda" or device.index is None:
+        return contextlib.nullcontext()
+    import torch
+    return torch.cuda.device(device)
+
+
+class _Reading:
+    """from_resident's read of a table's rows, on a thread of its own: wait() waits for it and raises what failed."""
+
+    def __init__(self, work):
+        self.failure = None
+
+        def run():
+            try:
+                work()
+            except BaseException as failure:  # noqa: BLE001 - raised where the rows are first used (wait)
+                self.failure = failure
+        self.thread = threading.Thread(target=run, name="lookup-table-rows-read", daemon=True)
+        self.thread.start()
+
+    def wait(self):
+        self.thread.join()
+        if self.failure is not None:
+            raise RuntimeError(f"the table's rows were not read: {self.failure}") from self.failure
+
+
 class _Part:
     """One source of rows of row_bytes: a device tensor, registered host memory, or files through a reader."""
 
@@ -184,9 +215,25 @@ class _Part:
         self.native = False
         self.native_unavailable = None   # why the Python reader serves where the native one was wanted
         self._mapping = self._registered = None
+        self._reading = None   # from_resident's read, until the rows are first used (rows_u8)
+        self._joining = None   # _join_later's write: (thread, stop)
+        self._host_at = None   # where the registered range starts, where it is not the mapping's first byte
         self._sites = {}
         self._captured = []   # sites a captured graph reads: out of the eager ring for the graph's life
         self.rows_count = 0
+
+    @property
+    def rows_u8(self):
+        """The rows, uint8 [rows][row_bytes] (on the device: a view of registered host memory where they are held
+        there), once from_resident's read of them is done: their first use waits for it."""
+        if self._reading is not None:
+            self._reading.wait()
+            self._reading = None
+        return self._rows_u8
+
+    @rows_u8.setter
+    def rows_u8(self, rows):
+        self._rows_u8 = rows
 
     def from_device(self, rows):
         import torch
@@ -219,22 +266,131 @@ class _Part:
         self._view(nbytes, read_only=False)
 
     def from_resident(self, files):
-        """The files' rows read once into registered host memory (no reader, no file kept open): a table held in
-        memory, gathered over the link as a tensor's rows are."""
-        nbytes = sum(rows * self.row_bytes for _, _, rows in files)
-        self._mapping = self.owner._need_memory().map_anonymous(nbytes)
+        """The files' rows held in registered host memory (no reader): a table held in memory, gathered over the link
+        as a tensor's rows are. Rows of one file are the file's own pages (_file_resident: the page cache's, read-only,
+        so the table is in host memory once, not a second time in a copy beside the cache); rows spread over files and
+        spans are a file of the host's cache that joins them (_joined), else read once into memory of their own, which
+        then become that file once the load is over (_join_later): written during the load, a MoE engine's 20 GB of
+        n-gram rows took its first start 20-30 s beside the weights' reads, read alone 6. That read runs on a thread
+        of its own beside the rest of the load (_Reading), and the rows' first use waits for it (rows_u8): before the
+        rest, those 6 s were 6 s of the first start, its experts reading the drive at a fifth of its rate meanwhile."""
+        if len(files) == 1 and self._file_resident(*files[0]):
+            return
+        rows = sum(rows for _, _, rows in files)
+        joined, kept = self._joined(files)
+        if kept and self._file_resident(str(joined), 0, rows):
+            return
+        nbytes = rows * self.row_bytes
+        memory = self.owner._need_memory()
+        self._mapping = memory.map_anonymous(nbytes)
         out = memoryview(self.owner.memory.host_tensor(self._mapping.address, nbytes).numpy())
-        at = 0
-        for path, offset, rows in files:
-            end = at + rows * self.row_bytes
-            with open(path, "rb", buffering=0) as handle:
-                handle.seek(offset)
-                while at < end:
-                    got = handle.readinto(out[at:end])
-                    if not got:
-                        raise ValueError(f"{path} ends before its {rows} rows of {self.row_bytes} bytes from {offset}")
-                    at += got
-        self._view(nbytes, read_only=False)
+        spans = [(path, offset, rows * self.row_bytes) for path, offset, rows in files]
+        self.rows_count, self.mode = rows, "mapped"
+
+        def read():
+            # in pieces read at once (crit_plugins.files.read_into): one read after another filled it at about 1 GB/s;
+            # the page cache's copy dropped as read, the rows held here
+            read_into(spans, out, cached=False)
+            # registered from this thread in relaxed capture mode: a graph the load captures meanwhile is not failed
+            relaxed = getattr(memory, "relaxed_capture", None) if self.device.type == "cuda" else None
+            with relaxed() if relaxed is not None else contextlib.nullcontext(), _on(self.device):
+                self._view(nbytes, read_only=False)
+        self._reading = _Reading(read)
+        if joined is not None and not kept:
+            self._join_later(joined, out)
+
+    def _joined(self, files):
+        """(path, kept): the file of the host's cache (the owner's `cache`) that joins the rows of `files` ([(path,
+        offset, rows)]) while the files are unchanged, and whether the cache holds it; (None, False) where there is no
+        cache or no CUDA device. A table stored in pieces (a MoE engine's n-gram rows: 128 tensors over five files) is
+        then served from one file's pages too."""
+        cache = getattr(self.owner, "cache", None)
+        if cache is None or self.device.type != "cuda" or os.name == "nt":
+            return None, False
+        import hashlib
+        import json
+        from pathlib import Path
+        from crit_plugins import disk_cache
+        identity = [[str(Path(p).resolve()), int(o), int(r), os.stat(p).st_size, os.stat(p).st_mtime_ns]
+                    for p, o, r in files] + [self.row_bytes, JOINED_VERSION]
+        path = Path(cache) / f"rows-{hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]}.bin"
+        try:
+            if path.is_file() and path.stat().st_size == sum(rows for _, _, rows in files) * self.row_bytes:
+                disk_cache.touch(path, [])
+                return path, True
+        except OSError:
+            pass
+        return path, False
+
+    def _join_later(self, path, rows):
+        """Writes `rows` (the part's memory, in order) as the joined file `path` on a thread once the load is over
+        (crit_plugins.memory's served: the device serves), within crit_plugins.disk_cache's cap and free-space floor,
+        so the next load maps it (_joined); close() ends the write, which then leaves no file. Each piece is synced
+        and dropped from the OS's page cache once written (where it takes such advice): the part keeps its own copy,
+        and a MoE engine's first start held its 19 GiB of n-gram rows twice."""
+        from crit_plugins.memory import of
+        served, stop, reading = of(self.device).served, threading.Event(), self._reading
+
+        def write():
+            from crit_plugins import disk_cache
+            while not served.wait(1.0):
+                if stop.is_set():
+                    return
+            if reading is not None:   # the rows it writes, read whole
+                reading.thread.join()
+                if reading.failure is not None:
+                    return
+            part = path.with_suffix(f".{os.getpid()}.part")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if not disk_cache.admit(path, len(rows), [])[0]:
+                    return
+            except OSError:
+                return
+            try:
+                with open(part, "wb") as out:
+                    for at in range(0, len(rows), JOIN_PIECE):
+                        if stop.is_set():
+                            raise OSError("the table closed before its joined file was written")
+                        out.write(rows[at:at + JOIN_PIECE])
+                        if hasattr(os, "posix_fadvise"):   # on the disk and out of the cache before the next piece
+                            out.flush()
+                            os.fdatasync(out.fileno())
+                            uncache(out.fileno(), at, JOIN_PIECE)
+                os.replace(part, path)
+            except OSError:
+                part.unlink(missing_ok=True)
+                disk_cache.forget(path)
+        thread = threading.Thread(target=write, name="lookup-table-rows-join", daemon=True)
+        self._joining = (thread, stop)
+        thread.start()
+
+    def _file_resident(self, path, offset, rows):
+        """The rows in the file's own pages, mapped read-only, faulted in at once (host_memory.populate) and
+        registered for the device to read; False where they cannot be (no CUDA device, a device that registers no
+        read-only memory, an OS without the advice), and from_resident copies them."""
+        memory = self.owner._need_memory()
+        if self.device.type != "cuda" or not hasattr(memory, "populate") or \
+                not memory.read_only_supported(self.device.index or 0):
+            return False
+        import os
+        page, nbytes = os.sysconf("SC_PAGE_SIZE"), rows * self.row_bytes
+        first = offset // page * page
+        size = -(-(offset + nbytes) // page) * page - first
+        mapping = memory.map_file(path)
+        try:
+            if first + size > -(-mapping.size // page) * page or not memory.populate(mapping.address + first, size):
+                mapping.close()
+                return False
+            registered = memory.register(mapping.address + first, size, read_only=True)
+        except BaseException:
+            mapping.close()
+            raise
+        self._mapping, self._registered, self._host_at = mapping, registered, mapping.address + first
+        self.rows_count = rows
+        view = memory.device_tensor(registered + (offset - first), nbytes, self.device)
+        self.rows_u8, self.mode = view.view(rows, self.row_bytes), "mapped"
+        return True
 
     def _view(self, nbytes, read_only):
         memory = self.owner.memory
@@ -336,12 +492,20 @@ class _Part:
         return self.mode == "file" and self.reader.failed()
 
     def close(self):
+        if self._reading is not None:   # the read ends before the memory it fills goes
+            self._reading.thread.join()
+            self._reading = None
+        if self._joining is not None:   # the joined file's write ends before the memory it writes goes
+            thread, stop = self._joining
+            self._joining = None
+            stop.set()
+            thread.join()
         if self.mode == "file" and not self.native and self.reader is not None:
             self.reader.close()
         self.reader, self._sites, self.rows_u8 = None, {}, None
         if self._registered is not None:
-            self.owner.memory.unregister(self._mapping.address)
-            self._registered = None
+            self.owner.memory.unregister(self._host_at or self._mapping.address)
+            self._registered = self._host_at = None
         if self._mapping is not None:
             self._mapping.close()
             self._mapping = None

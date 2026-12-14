@@ -9,7 +9,9 @@
   "needs": [
     [
       "model_type:qwen4_exp",
-      "model_type:qwen4_exp_text"
+      "model_type:qwen4_exp_text",
+      "model_type:qwen4_moe",
+      "model_type:qwen4_moe_text"
     ]
   ],
   "requires": [
@@ -39,6 +41,7 @@
     "expert-tensors",
     "experts-reference",
     "fused-norms",
+    "greedy-head-drafter",
     "memory-table-rows",
     "projections-dense",
     "quantized-projections",

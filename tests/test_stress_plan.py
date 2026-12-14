@@ -21,7 +21,7 @@ PLANNED = {
         ["fnext-fp4local", "speed", "extreme", ["32k", "cancel", "short", "smoke"], False],
         ["fnext-fp4local", "speed", "floor", ["short", "smoke"], False],
         ["fnext-nvfp4-deep", "speed", "natural", ["32k", "cancel", "short", "smoke"], False],
-        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "ladder", "precheck", "short"], False],
+        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "decode", "ladder", "precheck", "short"], False],
     ],
     'full/False/True': [
         ["fnext-nvfp4", "speed", "natural", ["32k", "cancel", "drafting", "lower", "precheck", "same", "short"], True],
@@ -36,7 +36,7 @@ PLANNED = {
         ["fnext-fp4local", "speed", "floor", ["short", "smoke"], False],
         ["fnext-nvfp4-deep", "speed", "natural", ["32k", "cancel", "short", "smoke"], False],
         ["fnext-nvfp4-deep", "speed", "tight", ["arithmetic", "cancel", "short", "smoke"], False],
-        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "ladder", "precheck", "short"], False],
+        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "decode", "ladder", "precheck", "short"], False],
     ],
     'full/True/False': [
         ["fnext-nvfp4", "speed", "natural", ["32k", "cancel", "drafting", "lower", "precheck", "same", "short", "spread"], True],
@@ -50,7 +50,7 @@ PLANNED = {
         ["fnext-fp4local", "speed", "extreme", ["32k", "cancel", "short", "smoke"], False],
         ["fnext-fp4local", "speed", "floor", ["short", "smoke"], False],
         ["fnext-nvfp4-deep", "speed", "natural", ["32k", "cancel", "short", "smoke"], False],
-        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "ladder", "precheck", "short"], False],
+        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "decode", "ladder", "precheck", "short"], False],
     ],
     'full/True/True': [
         ["fnext-nvfp4", "speed", "natural", ["32k", "cancel", "drafting", "lower", "precheck", "same", "short", "spread"], True],
@@ -65,7 +65,7 @@ PLANNED = {
         ["fnext-fp4local", "speed", "floor", ["short", "smoke"], False],
         ["fnext-nvfp4-deep", "speed", "natural", ["32k", "cancel", "short", "smoke"], False],
         ["fnext-nvfp4-deep", "speed", "tight", ["arithmetic", "cancel", "short", "smoke"], False],
-        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "ladder", "precheck", "short"], False],
+        ["fnext-fp4local-full", "speed", "natural", ["32k", "cancel", "decode", "ladder", "precheck", "short"], False],
     ],
     'quick/False/False': [
         ["fnext-nvfp4", "speed", "natural", ["32k", "cancel", "drafting", "lower", "precheck", "same", "short"], True],
@@ -132,7 +132,7 @@ class PlanTests(unittest.TestCase):
         # are opt-in flags).
         planned = extras_of(stress.plan_loads(self.cuts, None, "full", spread=True, arithmetic=True))
         for extra in ("short", "ladder", "32k", "cancel", "smoke", "drafting", "arithmetic", "lower", "same",
-                      "spread", "precheck"):
+                      "spread", "precheck", "decode"):
             self.assertIn(extra, planned)
 
     def test_the_plan_is_the_one_before_its_code_moved_into_crit_preflight(self):

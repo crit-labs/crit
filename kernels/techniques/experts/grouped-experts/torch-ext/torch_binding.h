@@ -3,7 +3,7 @@
 #include <optional>
 #include <vector>
 
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 
 // ids [routes] (int64 or int32), slots [experts] int32 or empty; the items int32: item_slot [capacity], item_routes
 // [capacity][width] (width 8, 32 or 64), item_count [1]. plan takes up to 1024 routes; items the larger ones from a stable

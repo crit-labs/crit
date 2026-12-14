@@ -69,3 +69,39 @@ class TokenConstraintsTests(PluginTestCase):
             repaired.add(out[0])
         self.assertTrue(repaired <= {0, 2, 5})
         self.assertGreater(len(repaired), 1)
+
+    def _sampler_drawing(self, draw):
+        import sys
+        import types
+        module = sys.modules[type(self.assemble()["sampler"]).__module__]
+        return module, module.create(types.SimpleNamespace(scratch=None), {"rounds": "torch", "draw": draw}, {})
+
+    def test_the_race_draws_as_token_samplings_race_over_the_masked_row(self):
+        # Unconstrained, the race is token-sampling's race; constrained, the race over the row masked to its set.
+        module, sampler = self._sampler_drawing("race")
+        sampling = module.sampling
+        for position in range(40):
+            for allowed in (None, [0, 2, 5]):
+                rule = {"temperature": 0.8, "top_p": 0.95, "seed": 7, "position": position, "stream": 1}
+                if allowed is not None:
+                    rule["allowed"] = allowed
+                masked = [v if allowed is None or t in allowed else -math.inf for t, v in enumerate(ROW)]
+                want = sampling.select(masked, 0.8, 0.95, 0, 7, position, 1, 0.0, "race")
+                self.assertEqual(sampler.select([ROW], rule), [want], (position, allowed))
+
+    def test_under_the_race_every_column_predicts_the_targets_own_draw(self):
+        # A draft drawn with the target's keys stands exactly when it equals the target's draw: the draft laws are
+        # not read, and a constrained row's predictions stay inside its set.
+        _, sampler = self._sampler_drawing("race")
+        for position in range(30):
+            rule = {"temperature": 1.0, "seed": 3, "position": position, "allowed": [0, 2, 5]}
+            own = [sampler.select([ROW], dict(rule, position=position + c))[0] for c in range(3)]
+            found = sampler.predictions([ROW, ROW, ROW], [5, 2], rule, [{5: 0.9, 0: 0.1}, {2: 1.0}])
+            self.assertEqual(found, own)
+            self.assertTrue(set(found) <= {0, 2, 5})
+
+    def test_the_draw_reaches_the_round_and_staged_forms(self):
+        _, sampler = self._sampler_drawing("race")
+        self.assertEqual(sampler._round_sampling().inner.draw, "race")
+        _, plain = self._sampler_drawing("inverse")
+        self.assertEqual(plain._round_sampling().inner.draw, "inverse")

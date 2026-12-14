@@ -752,10 +752,7 @@ class SparseStreamsTests(q4.StreamsTests):
         # its own, its own last mix) drafts in captured rounds; every draft is verified, so replies are the plain ones.
         if self.device != "cuda":
             self.skipTest("drafting runs in captured rounds")
-        type(self).library = self.library + ["greedy-head-drafter"]
-        from crit.plugins import add
-        add(self.package / "plugins", ["greedy-head-drafter"])
-        drafting = self.load({"drafter": "greedy-head-drafter"}, mtp=True, width=2)
+        drafting = self.load({"drafter": "greedy-head-drafter"}, mtp=True, width=2)   # in the streams tests' library
         self.assertTrue(drafting.info()["speculative"])
         self.assertIn("mtp-index", drafting.model.pools)
         prompts = self.prompts(3, 13)

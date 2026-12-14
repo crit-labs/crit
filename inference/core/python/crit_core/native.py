@@ -742,6 +742,7 @@ class NativeRounds:
                                   self._boundary, 1 if stage is not None else 0, self._buckets, int(max_buckets),
                                   launch_packed if launch_packed is not None else _LAUNCH_PACKED())
         self.max_rows, self._handles, self._close = max_rows, {}, None
+        self._reopen = self._closer = None
         self.stage = stage
         # The result block as Core reads it, for a constrained slot's token (emitted).
         self._block = ctypes.cast(int(block), ctypes.POINTER(ctypes.c_int64 if entry_bytes == 8 else ctypes.c_int32))
@@ -755,11 +756,39 @@ class NativeRounds:
         self._boundary[0] = 1
 
     def asked(self, clear=False):
-        """Whether a step was asked for; clear ends the asking (the step engine, as that step begins)."""
+        """Whether a step was asked for; clear ends the asking (the step engine, as that step begins), unless the
+        rounds are held (hold()): then every decode step goes to step()."""
         found = bool(self._boundary[0])
-        if clear:
+        if clear and not self.held:
             self._boundary[0] = 0
         return found
+
+    # Rounds whose graphs are captured after the engine opened (crit_plugins.rounds' captures "background"): held
+    # until then, every decode step through the model's step(); `later(guard)`, set by whoever holds them, starts the
+    # captures once the step engine has opened, guard() the context that keeps the engine's callbacks out meanwhile.
+    held, later, stop = False, None, None   # stop(): ends captures still running (the engine closes)
+
+    def hold(self):
+        """Every decode step runs through step() until release() (from any thread)."""
+        self.held = True
+        self._boundary[0] = 1
+
+    def release(self):
+        """Core may run native rounds again from the next decode step on."""
+        self.held = False
+
+    def reopen(self, graphs, logprob_graphs=None):
+        """Launch from these graphs from now on (cuda()'s tables, every graph the rounds launch captured): a new
+        launcher in place of the one opened with the rounds, which closes. Only while held, so no round is in flight
+        on the old one."""
+        if not self.held or self._reopen is None:
+            raise NativeError("native rounds take new graphs only while held, and only over CUDA graphs")
+        user, tables = self._reopen(graphs, logprob_graphs)
+        close, self._close = self._close, self._closer(user)
+        self.struct.user = user
+        self._keep = (self._keep[0], tables, self._keep[2])
+        if close is not None:
+            close()
 
     @property
     def runs(self):
@@ -784,12 +813,15 @@ class NativeRounds:
                     raise ValueError(f"a graph for {rows} rows at width {width} is outside the table")
                 out[(rows - 1) * (max_width + 1) + width] = int(handle)
             return out
-        tables = (table(graphs), table(graphs if logprob_graphs is None else logprob_graphs))
-        user = lib.crit_rounds_cuda_open(int(stream), tables[0], tables[1], max_rows, max_width)
-        if not user:
-            message = ctypes.create_string_buffer(512)
-            lib.crit_rounds_cuda_error(message, 512)
-            raise NativeError("native rounds: " + message.value.decode("utf-8", "replace"))
+        def opened(graphs, logprob_graphs):
+            tables = (table(graphs), table(graphs if logprob_graphs is None else logprob_graphs))
+            user = lib.crit_rounds_cuda_open(int(stream), tables[0], tables[1], max_rows, max_width)
+            if not user:
+                message = ctypes.create_string_buffer(512)
+                lib.crit_rounds_cuda_error(message, 512)
+                raise NativeError("native rounds: " + message.value.decode("utf-8", "replace"))
+            return user, tables
+        user, tables = opened(graphs, logprob_graphs)
         launch = _LAUNCH(ctypes.cast(lib.crit_rounds_cuda_launch, ctypes.c_void_p).value)
         wait = _WAIT(ctypes.cast(lib.crit_rounds_cuda_wait, ctypes.c_void_p).value)
         packed, launch_packed = (), None
@@ -817,7 +849,10 @@ class NativeRounds:
                      top_ids=top_ids, top_logprobs=top_logprobs, top=top, stage=stage,
                      buckets=buckets if packed_graphs else 0, max_buckets=max_buckets if packed_graphs else 0,
                      launch_packed=launch_packed)
-        rounds._close = lambda: lib.crit_rounds_cuda_close(user)
+        rounds._closer = lambda user: (lambda: lib.crit_rounds_cuda_close(user))
+        rounds._close = rounds._closer(user)
+        if not packed_graphs:   # reopen(): rectangular rounds only
+            rounds._reopen = opened
         return rounds
 
     def bind(self, slot, session):
@@ -1095,6 +1130,9 @@ class StepEngine(_Runtime):
             _SCORE(self._score) if settings.get("scoring") else _SCORE(), _ERROR(self._error_message),
             _FACTS(self._facts) if self._request_facts is not None else _FACTS())
         configuration = json.dumps({"engine": settings, "facts": facts}).encode("utf-8")
+        # Held by every callback, and by the round captures that run after the engine opened (NativeRounds.later),
+        # one at a time between them: a capture and a step never touch the model's buffers at once.
+        self._model_lock = threading.RLock()
         make = getattr(model, "native_rounds", None)
         self.rounds = make(self.library) if callable(make) else None
         if self.rounds is not None:
@@ -1110,13 +1148,32 @@ class StepEngine(_Runtime):
             raise NativeError("opening the step engine failed: " + self._error())
         self._attach(handle)
 
+    def start_later(self, after=None):
+        """Starts the round captures the rounds left for after the engine opened (NativeRounds.later), once: Core's
+        loader calls it when its load is over (the warm requests ran, the givers settled), so they take no seconds of
+        the load. Each capture holds the model lock the engine's callbacks take, so a step never runs beside one.
+        after: run on that thread once they are done (or failed): the loader's work left for then (warm requests that
+        size nothing), as requests of the engine's like any other."""
+        later = getattr(self.rounds, "later", None)
+        if later is None or getattr(self, "_later_started", False):
+            return False
+        self._later_started = True
+        scope, lock = self._scope, self._model_lock
+
+        @contextmanager
+        def guard():
+            with lock, scope():
+                yield
+        later(guard, after)
+        return True
+
     def _guard(self, run):
         """Runs a callback body; an exception is kept for error() and fails the engine (never unwinds through C)."""
         ident = threading.get_ident()
         if ident not in self._threads:
             _keep_thread_state(ident, self._threads)
         try:
-            with self._scope():
+            with self._model_lock, self._scope():
                 result = run()
             return 0 if result is None else result
         except BaseException as error:
@@ -1511,6 +1568,10 @@ class StepEngine(_Runtime):
                          "native_logprob_rounds": native[2], "prompt_tokens": counted["prompt_tokens"],
                          "pass_steps": counted["pass_steps"],
                          "step_seconds": round(counted["step_s"], 6)}
+        if getattr(getattr(self, "rounds", None), "later", None) is not None:
+            # rounds whose graphs are captured after the engine opened: held (every decode step through step())
+            # until all are
+            found["core"]["rounds_held"] = bool(self.rounds.held)
         if counted.get("nonfinite_requests"):   # requests failed for logits that were not finite
             found["core"]["nonfinite_requests"] = counted["nonfinite_requests"]
         if counted.get("drafts"):   # the drafting of the requests served so far (count_drafts)
@@ -1575,6 +1636,8 @@ class StepEngine(_Runtime):
         return self._guard(run)
 
     def close(self):
+        if getattr(getattr(self, "rounds", None), "stop", None) is not None:
+            self.rounds.stop()   # captures still running end first: nothing captures while the engine closes
         super().close()
         if getattr(self, "rounds", None) is not None:
             self.rounds.close()

@@ -169,5 +169,112 @@ class TechniqueTests(unittest.TestCase):
             self.assertEqual(calls, [(False, None)], change)
 
 
+    def test_an_experts_plugin_that_keeps_stores_restores_a_layer_instead_of_loading_it(self):
+        # load_experts asks the experts plugin to restore the layer's store for what it is packed from (the
+        # checkpoint's identity of the layer's tensors and the reading code); only where none is kept does it load
+        # every expert and keep the store, with the model facts the loads set. Without identity (a GGUF) or without
+        # restore/keep it loads as before.
+        from types import SimpleNamespace
+        from crit.models import mounted
+        moe = mounted("moe")
+        kept, loads = {}, []
+
+        class Experts:
+            def restore(self, slot, key):
+                return kept.get(json.dumps(key, sort_keys=True))
+
+            def keep(self, slot, key, facts):
+                kept[json.dumps(key, sort_keys=True)] = facts
+
+        identities = []
+
+        def model(identity=True, experts=None):
+            ck = SimpleNamespace(hold=lambda prefix, lend=False: None, release=lambda: None)
+            if identity:
+                ck.identity = lambda prefix: identities.append(prefix) or [
+                    [prefix + "0.gate_proj.weight", "model.safetensors", 10, 20, 0, 8]]
+            return SimpleNamespace(ck=ck, experts=experts or Experts(), device="cuda", layers=2, expert_format="nvfp4",
+                                   parts=SimpleNamespace(facts=lambda slot: {"experts:bundles"}))
+
+        def layer(m, number=2):
+            found = moe.MoE.__new__(moe.MoE)
+            found.m, found.layer, found.slot, found.count = m, number, number, 4
+            found.prefix, found.interleaved = f"layers.{number}.mlp.experts.", False
+
+            def load(device):
+                loads.append(number)
+                m.draft_experts = "stored bf16, re-encoded to nvfp4"
+            found._load_experts = load
+            return found
+
+        first = model()
+        self.assertEqual(moe.MoE._kept_key(layer(first), "cuda"), moe.MoE._kept_key(layer(first), "cuda"))
+        self.assertEqual(identities, ["layers.2.mlp.experts."])   # read once a model, its digest the key's
+        layer(first).load_experts()
+        self.assertEqual(loads, [2])
+        self.assertEqual(len(identities), 1)
+        (facts,) = kept.values()
+        self.assertEqual(facts, {"draft_experts": "stored bf16, re-encoded to nvfp4", "decoded": False})
+        again = model()
+        layer(again).load_experts()
+        self.assertEqual(loads, [2])
+        self.assertEqual(again.draft_experts, "stored bf16, re-encoded to nvfp4")
+        layer(model(identity=False)).load_experts()
+        layer(model(experts=SimpleNamespace())).load_experts()
+        self.assertEqual(loads, [2, 2, 2])
+        self.assertEqual(len(kept), 1)
+
+    def test_an_experts_plugin_that_loads_a_layer_at_once_gets_each_experts_gate_and_up_apart(self):
+        # Experts read as stored go to an experts plugin's load_layer in one call, each expert's gate and up apart
+        # (the plugin stacks them as it packs them); a plugin without load_layer gets load() of each expert, its gate
+        # and up stacked (expert()), as does a model whose matrices hand no parts (a GGUF's).
+        from types import SimpleNamespace
+        from crit.models import mounted
+        moe = mounted("moe")
+        calls = []
+
+        class Matrices:
+            def has(self, base):
+                return False
+
+            def format(self, base):
+                return "nvfp4"
+
+            def expert_parts(self, gate, up, down, device):
+                return "nvfp4", (gate, up), down
+
+            def expert(self, gate, up, down, want, device):
+                return "nvfp4", f"{gate}+{up}", down
+
+        class Each:
+            def load(self, slot, expert, gate_up, down, format="bf16"):
+                calls.append(("load", slot, expert, gate_up, down, format))
+
+        class AtOnce(Each):
+            def load_layer(self, slot, experts, format="bf16"):
+                calls.append(("layer", slot, experts, format))
+
+        def load(experts, matrices=None):
+            m = SimpleNamespace(ck=set(), experts=experts, matrices=matrices or Matrices(), layers=2, torch=None,
+                                expert_format="nvfp4")
+            found = moe.MoE.__new__(moe.MoE)
+            found.m, found.layer, found.slot, found.count = m, 1, 1, 2
+            found.prefix, found.interleaved = "layers.1.mlp.experts.", False
+            found._load_experts("cpu")
+            got = list(calls)
+            calls.clear()
+            return got
+
+        p = "layers.1.mlp.experts."
+        self.assertEqual(load(AtOnce()), [("layer", 1, [((f"{p}0.gate_proj", f"{p}0.up_proj"), f"{p}0.down_proj"),
+                                                        ((f"{p}1.gate_proj", f"{p}1.up_proj"), f"{p}1.down_proj")],
+                                           "nvfp4")])
+        each = [("load", 1, e, f"{p}{e}.gate_proj+{p}{e}.up_proj", f"{p}{e}.down_proj", "nvfp4") for e in (0, 1)]
+        self.assertEqual(load(Each()), each)
+
+        class Whole(Matrices):
+            expert_parts = None
+        self.assertEqual(load(AtOnce(), Whole()), each)
+
 if __name__ == "__main__":
     unittest.main()

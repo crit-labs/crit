@@ -2,6 +2,7 @@
 // crit_tuning.h (structures rows-int-block and rows-fp8-block, the knobs int-block-experts' and fp8-block-rows' rows
 // had, the same defaults). No knob changes an output's operations or their order.
 #include "declared_rows.h"
+#include "crit_kcore/declared_rows.cuh"
 #include "crit_tuning.h"
 
 namespace crit::kernels::decode_gemv {

@@ -135,6 +135,14 @@ and the gated add's operands), which fused-norms' `stream_add_norm` combines in 
 so the combine runs no launch at all; `Routes.join()` is the combine itself, for any other caller. A call in parts
 gives its rows as the gated_add epilogue does.
 
+Kept stores: a layer's store is a function of the stored matrices it was packed from and of this plugin's code, so
+`keep(layer, key, facts)` writes it into the host's cache (`context.cache`: crit run's and crit serve's plugin cache)
+once the layer's loads are done, and `restore(layer, key)` reads it back at a later load, bytes as packed, where the
+model plugin reads the layer's experts from the same tensors (`key`: model-template's `Checkpoint.identity`, the
+format asked, the reading code). A layer of hundreds of experts otherwise reads and packs them one expert at a time
+at every load (Qwen4-35B-A3B NVFP4: 89 s of a 236 s start). The files count against crit_plugins.disk_cache's cap and
+free-space floor; a store the cache cannot take is packed again at the next load.
+
 ## What the code supplies
 
 - [bundles.py](code/bundles.py): `layout`, `kernel_layout`, `inter_of`, `pack`, `operands`, `matrices`, `inputs`.

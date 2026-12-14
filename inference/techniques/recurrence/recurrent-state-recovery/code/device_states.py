@@ -1095,7 +1095,7 @@ def convolve(layer, x, weight, bias, pool, batch, activation="silu", out=None):
             found = [rows[r] for r in prompts]
             index = torch.tensor([i for _, i, _, _ in found], dtype=torch.int64, device=pool.device)
             windows = pool.windows[li].index_select(0, index).contiguous()
-            finals = torch.empty_like(windows)
+            finals = _final_store(pool, li, len(found), windows.dtype)
             starts = torch.tensor([[first, count] for _, _, first, count in found], dtype=torch.int32,
                                   device=pool.device)
             pool.kernels.conv_segments_rows(out, windows, finals, x, starts, weight, bias, silu=silu,
@@ -1103,10 +1103,11 @@ def convolve(layer, x, weight, bias, pool, batch, activation="silu", out=None):
             for r, (sequence, _, _, _) in enumerate(found):
                 pool.final_windows.setdefault(sequence, {})[li] = finals[r]
             return out
-        for r in prompts:
+        store = _final_store(pool, li, len(prompts), torch.float32)
+        for k, r in enumerate(prompts):
             sequence, i, first, count = rows[r]
             span = slice(first, first + count)
-            final = torch.empty(pool.channels, pool.span, dtype=torch.float32, device=pool.device)
+            final = store[k]
             pool.kernels.conv_segments(out[span], pool.windows[li, i], final, x[span], weight, bias, silu=silu)
             pool.final_windows.setdefault(sequence, {})[li] = final
         return out
@@ -1118,6 +1119,19 @@ def convolve(layer, x, weight, bias, pool, batch, activation="silu", out=None):
         if prompt:
             pool.final_windows.setdefault(sequence, {})[li] = final
     return out
+
+
+def _final_store(pool, li, count, dtype):
+    """[count][channels][span] of the pool's own store for layer li's prompt rows' final windows, held from the step to
+    the commit (accept() copies them in): made once (grown where a step has more prompt rows), so no window a step made
+    outlives it in Core's step pool."""
+    torch = pool.torch
+    store = getattr(pool, "_finals_store", None)
+    if store is None or store.shape[1] < count or store.dtype != dtype:
+        rows = max(count, 4, store.shape[1] if store is not None else 0)
+        store = pool._finals_store = torch.empty(pool.windows.shape[0], rows, pool.channels, pool.span, dtype=dtype,
+                                                 device=pool.device)
+    return store[li, :count]
 
 
 # -- the torch formula (the fallback, and the CPU's) -------------------------------------------------------------------

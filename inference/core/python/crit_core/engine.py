@@ -34,8 +34,9 @@ import weakref
 from pathlib import Path
 
 from crit_core.native import NativeError, StepEngine
-from crit_core.serving import (ENGINE_FACTS, EXPERT_FACTS, REQUEST_FACTS, SAMPLING, TOP_LOGPROBS, PreparedPrompt,
-                               RequestRejected, ResidentChat, ScoreRows, image_parts)
+from crit_core.start import Start
+from crit_core.serving import (DRY_FIELDS, ENGINE_FACTS, EXPERT_FACTS, REQUEST_FACTS, SAMPLING, TOP_LOGPROBS,
+                               PreparedPrompt, RequestRejected, ResidentChat, ScoreRows, image_parts)
 from crit_core.serving import capabilities as serving_capabilities
 from crit_plugins import IMAGES, Image, PluginError, Registry, assemble, check, model_problems
 from crit_plugins.assemble import exactness_shortfalls, normalize, resolution_problems, resolve as resolve_selection
@@ -53,7 +54,7 @@ DEVICE = "cuda"                        # the device an engine serves on unless t
 CORE_SAMPLING = ("temperature", "top_p", "top_k", "min_p", "seed")
 PENALTY, PENALTIES = "penalties", ("presence_penalty", "frequency_penalty", "repetition_penalty")
 SAMPLER_FIELDS = {"sampling:penalties": PENALTIES, "sampling:logit_bias": ("logit_bias",),
-                  "sampling:min_tokens": ("min_tokens",)}
+                  "sampling:min_tokens": ("min_tokens",), "sampling:dry": DRY_FIELDS}
 # The slots a selection drafts with; Eval's plain engine (speculative False) leaves them empty.
 SPECULATIVE_SLOTS = ("drafter", "verifier")
 # The penalties at the values that change nothing, for requests that must not take an engine's defaults (Eval's).
@@ -64,6 +65,12 @@ NEUTRAL_PENALTIES = {"presence_penalty": 0.0, "frequency_penalty": 0.0, "repetit
 # overrides of --attribute-drift and of a wider-draft probe.
 FACTS = tuple(key for key in ENGINE_FACTS if key not in ("speculative", "plain", "decode_via_prompt")) + (
     "kernel_work", "exact_variants", "wider_draft")
+
+
+def support_flag(field):
+    """The flag of a model's info "sampling" (Core's SamplingSupport) that says it applies request field `field`:
+    penalties for the three penalties, dry for every DRY field, else the field's own name."""
+    return PENALTY if field in PENALTIES else "dry" if field in DRY_FIELDS else field
 
 
 def read_configuration(package):
@@ -94,13 +101,21 @@ def tuning_of(package, configuration):
     return folder
 
 
+DECISIONS_FILE = "decisions.json"   # the record a package carries where its configuration names none
+
+
 def decisions_of(package, configuration):
     """The decisions record a package carries: configuration "decisions", a file inside the package (relative to
     it) that `crit plugins decisions` wrote, from which the engine's plugins settle the choices they would otherwise
     time at load (its policy's record, crit_plugins.decisions), so every process of the package decides alike;
-    without it CRIT_DECISIONS, else every load measures. Returns the file or None; PluginError for a file that is not
-    one inside it."""
-    name = configuration.get("decisions")
+    a configuration that names none takes the package's DECISIONS_FILE where it has one (a sealed configuration
+    stays as its Eval measured it, and its record joins it), and "decisions": null none at all; without a record
+    CRIT_DECISIONS, else every load measures. Returns the file or None; PluginError for a file that is not one inside
+    it."""
+    if "decisions" not in configuration:
+        found = Path(package) / DECISIONS_FILE
+        return found.resolve() if found.is_file() else None
+    name = configuration["decisions"]
     if name is None:
         return None
     path = (Path(package) / str(name)).resolve()
@@ -576,7 +591,7 @@ def serving_problems(info, speculative, fields):
     if lacking:
         problems.append(f"info() declares no {', '.join(lacking)}: every engine scores fixed text (chat-score-v1)")
     support = info.get("sampling") or {}
-    unapplied = [field for field in fields if not support.get(PENALTY if field in PENALTIES else field)]
+    unapplied = [field for field in fields if not support.get(support_flag(field))]
     if unapplied:
         problems.append(f"info()'s sampling does not apply {', '.join(unapplied)}")
     if bool(info.get("speculative")) != speculative:
@@ -754,11 +769,13 @@ def load(package, model, configuration=None, *, context_tokens=None, speculative
     package = Path(package)
     configuration = read_configuration(package) if configuration is None else dict(configuration)
     policy = policy_of(package, configuration, cache)
+    # The start's clock and its caches' entries (crit_core.start): the engine's telemetry carries it as load.start.
+    start = Start(policy.cache)
     full_speed()   # every process that loads an engine keeps its speed behind another window (crit_core.machine)
     with policy.active():
         return _load(package, model, configuration, policy, context_tokens=context_tokens, speculative=speculative,
                      device=device, serving=serving, library=library, kept=kept,
-                     max_concurrent_requests=max_concurrent_requests, pending_timeout=pending_timeout)
+                     max_concurrent_requests=max_concurrent_requests, pending_timeout=pending_timeout, start=start)
 
 
 _FULL_SPEED = {}   # the process's answer, asked once: whether Windows took the opt-out from power throttling
@@ -778,8 +795,10 @@ def full_speed():
 
 
 def _load(package, model, configuration, policy, *, context_tokens, speculative, device, serving, library, kept,
-          max_concurrent_requests=None, pending_timeout=None):
-    """load()'s body, with the engine's policy active."""
+          max_concurrent_requests=None, pending_timeout=None, start=None):
+    """load()'s body, with the engine's policy active. start: the load's clock (crit_core.start.Start), each step
+    timed as one of its phases."""
+    start = start or Start(policy.cache)
     asked_activations = policy.activations
     chosen = selection(configuration, speculative)
     registry = registry_of(package)
@@ -806,9 +825,14 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
     # every compile from here to the engine's close: one after load says what changed since the load's (Watch)
     recording = compiles.record()
     try:
+        start.lap("setup")   # the context, the device's memory and the facts
         resolved = resolve_selection(registry, *check(chosen, registry, known, device=device), context)
+        start.lap("resolve")
         assembly = assemble(chosen, registry, context, known, device=device, observe=calls,
                             measure=lambda: device_bytes(device))
+        start.lap("plugins")
+        for plugin_id, seconds in assembly.seconds.items():
+            start.plugin(plugin_id, seconds)
     except BaseException as failure:   # what the plugins made is closed (assemble): the device has it back
         recording.stop()
         try:
@@ -831,6 +855,8 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         # The plugins' own facts (prompt_activations, ...), where the model's info states none of its own.
         stated = step_model.info()
         facts = {key: value for key, value in assembly.facts().items() if key == "plugins" or key not in stated}
+        from crit_plugins.kernels import record_shapes   # the shapes the next build of its kernels compiles for
+        record_shapes({**assembly.facts(), **stated}.get("matrices"))
         if IMAGES in registry[assembly.use["model"]]["provides"]:
             facts["images"] = True
             if not callable(getattr(step_model, "prepare", None)):
@@ -888,7 +914,12 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
             found["host"] = context.host.report()
             found["decisions"] = policy.decisions.report()
             return found
+        kernel_record = []   # record_kernels' engine, recorded again at the close (a kernel first used serving)
+
         def close():   # the watches of the device's memory and of compiles, the engine's plugins, then the scratch
+            if kernel_record and kernel_record[0]:
+                from crit_plugins.kernels import record_kernels
+                record_kernels(*kernel_record[0], triton=getattr(recording, "triton", ()))
             memory.unwatch()
             if watched.get("compiles") is not None:
                 watched.pop("compiles").stop()
@@ -902,19 +933,41 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         def health():   # a host handoff that failed (its job threw, or ran past the job budget) ends the engine
             failed = context.host.failures()
             return "; ".join(f"the host handoff {label} failed: {why}" for label, why in failed.items()) or None
+        start.lap("checks")
         engine = StepEngine(step_model, library, facts=facts, close=close, telemetry=telemetry, frames=frames,
                             relieve=memory.relieve, health=health, memory=memory, timed=context.steps.observe,
                             scope=policy.active, max_concurrent_requests=max_concurrent_requests,
                             pending_timeout=pending_timeout, returned=opened.close)
+        start.lap("open")   # Core's runtime over the model: its native rounds capture
         engine.policy, engine.steps = policy, context.steps
         # An engine dropped without close() leaves the device (crit_plugins.lifetime: measured at the next load),
         # instead of staying open beside every later engine, whose closes would then go unjudged.
         weakref.finalize(engine, opened.dropped)
         weakref.finalize(engine, recording.stop)   # and its compile recording ends with it
-        problems = slot_problems(engine, assembly.use, calls, contracts=registry.contracts)
-        if problems:
-            raise PluginError(f"{assembly.use['model']}: the engine is not its plugins: " + "; ".join(problems))
-        load["warmed"] = warm_requests(engine, largest=context.steps.largest())
+        # Round captures left for after the load (crit_plugins.rounds.captures "background"): the warm requests
+        # that size the step arena (the largest prompt and score steps) run now, the others once the captures are
+        # done, on their thread (start_later's after), so the load runs no eager rounds it need not
+        later = getattr(getattr(engine, "rounds", None), "later", None) is not None
+        # A load that captures later (crit serve's) whose engine, files, code and device are those of an earlier
+        # load that passed its first request's checks takes that load's answers (kept_checks): the checks are the
+        # same code on the same files, and the steps the sizing requests took size the arena as they did then. Every
+        # warm request then runs after the captures.
+        checks = kept_checks(package, model, configuration, context) if later else None
+        known = read_checks(checks)
+        if known is None:
+            problems = slot_problems(engine, assembly.use, calls, contracts=registry.contracts)
+            if problems:
+                raise PluginError(f"{assembly.use['model']}: the engine is not its plugins: " + "; ".join(problems))
+            load["warmed"] = warm_requests(engine, largest=context.steps.largest(), only="sizing" if later else None)
+            if checks is not None:
+                keep_checks(checks, {"most": dict(memory.most)})
+        else:
+            for kind, took in known["most"].items():
+                memory.most[kind] = max(memory.most.get(kind, 0), int(took))
+            load["warmed"], load["checks"] = [], "kept"
+        start.lap("warm")
+        from crit_plugins.kernels import record_kernels   # the kernels' order, CUDA variants and Triton compiles
+        kernel_record.append(record_kernels(triton=getattr(recording, "triton", ())))   # for the next start
         load["warm"] = held()
         # The step arena: what the warm requests' steps took from Core's allocator (the largest prompt and score
         # steps among them), or the model's word for its deepest step (info's step_bytes, a step at a position no
@@ -942,10 +995,25 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         # The load is over: from here on a kernel compile or extension build is a request's (its first token waits
         # for it), which every plugin should have done at load. Core watches for them while the engine lives and its
         # telemetry says what compiled (core.compiles_after_load), which crit run serve --check fails.
+        ahead = getattr(assembly, "ahead", None)
+        if ahead is not None:   # the Triton compiles made ahead end with the load, before the watch
+            load["triton_ahead"] = ahead.finish()
         from crit_plugins.compiles import Watch
         watched["compiles"] = Watch()
         # an engine dropped without its close stops watching compiles once it is collected, as its close would
         weakref.finalize(engine, _stop_watch, watched)
+        start.lap("settle")   # the arena, the givers, the census and the plan's check
+        load["start"] = start.report()
+        # Round captures left for after the load (crit_plugins.rounds.captures "background") start now: the engine
+        # serves meanwhile, its decode steps through step()
+        def warm_later():
+            load["warmed"] = load["warmed"] + warm_requests(engine, largest=context.steps.largest(),
+                                                            only="rest" if known is None else None)
+            # what those requests compiled was the load's: the watch starts anew after them
+            if watched.get("compiles") is not None:
+                watched.pop("compiles").stop()
+                watched["compiles"] = Watch()
+        load["captures_later"] = bool(later and engine.start_later(warm_later))
         return engine
     except BaseException as failure:
         if engine is not None:
@@ -1044,12 +1112,75 @@ def slot_problems(engine, use, calls, prompt_tokens=8, output_tokens=2, contract
     return problems
 
 
+# The answers of a load's first-request checks (slot_problems passed, the steps the sizing requests took: Core's
+# memory's most), kept under crit_core.cache_home by kept_checks' key.
+LOAD_CHECKS = "load-checks"
+
+
+def kept_checks(package, model, configuration, context):
+    """The file of a load's kept check answers (LOAD_CHECKS) for this engine: named by everything the checks and the
+    sizes depend on, the package's and the model folder's files (paths, sizes, modification times), the
+    configuration, crit's Core and plugin library sources, Core's native library, torch's version, the device (its
+    name and memory) and the load's context, lanes and drafting, so any change runs the checks again. None where a
+    file cannot be read."""
+    try:
+        import torch
+        import crit_plugins
+        from crit_core import cache_home
+        from crit_core.native import step_library
+        def files(root, pattern="*"):
+            root = Path(root)
+            found = sorted(root.rglob(pattern)) if root.is_dir() else [root]
+            return [(str(path), info.st_size, info.st_mtime_ns)
+                    for path in found if path.is_file() for info in (path.stat(),)]
+        device = str(context.device)
+        if device.startswith("cuda") and torch.cuda.is_available():
+            properties = torch.cuda.get_device_properties(torch.device(device))
+            device = (device, properties.name, properties.total_memory, torch.version.cuda)
+        library = step_library()
+        identity = (1, files(package), files(model), json.dumps(configuration, sort_keys=True, default=str),
+                    files(Path(__file__).parent, "*.py"), files(Path(crit_plugins.__file__).parent, "*.py"),
+                    files(library) if library else None, torch.__version__, device, context.context_tokens,
+                    context.steps.cap, context.speculative, context.memory.headroom)
+        import hashlib
+        name = hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()
+        return cache_home(LOAD_CHECKS) / f"{name}.json"
+    except (OSError, RuntimeError, AttributeError):
+        return None
+
+
+def read_checks(path):
+    """The answers kept in `path` ({"most": {kind: bytes}}), or None where there are none."""
+    if path is None:
+        return None
+    try:
+        found = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    most = found.get("most") if isinstance(found, dict) else None
+    if not isinstance(most, dict) or not all(isinstance(value, int) for value in most.values()):
+        return None
+    return found
+
+
+def keep_checks(path, answers):
+    """Write a load's check answers to `path` at once (a file that cannot be written: nothing kept)."""
+    try:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_suffix(f".{os.getpid()}.part")
+        part.write_text(json.dumps(answers), encoding="utf-8")
+        part.replace(path)
+    except OSError:
+        pass
+
+
 # Prompt lengths the warm-up serves beside its short prompt: past an attention window and the default prompt buckets
 # (eager prompt rows, longer chunks of the recurrence and the projections), none a multiple of 16.
 WARM_PROMPTS = (37, 601)
 
 
-def warm_requests(engine, prompt_tokens=8, output_tokens=4, largest=0):
+def warm_requests(engine, prompt_tokens=8, output_tokens=4, largest=0, only=None):
     """Serve at load every kind of request the first one (slot_problems) is not, so the kernels their paths launch
     compile here and none on a request (crit_plugins.testing.compiles): a sampled request, one with
     log-probabilities, a plain one (an engine that drafts), a replay of the greedy reply with log-probabilities and
@@ -1064,7 +1195,10 @@ def warm_requests(engine, prompt_tokens=8, output_tokens=4, largest=0):
     fixed text of as many tokens scored with the most alternatives a request asks for (TOP_LOGPROBS), so a score's
     logits, their log-softmax and their ranking at a full slice of rows are measured (an 8-token score at load left
     a 32,768-token score's 1.1 GiB of them to the model's estimate, and the arena at 0.7 GiB). Returns the kinds
-    run, which the engine's load telemetry records."""
+    run, which the engine's load telemetry records.
+
+    only "sizing": those largest steps alone (what the arena is sized from); "rest": every other kind, run later
+    (the engine's round captures after its load); None: all of them."""
     from concurrent.futures import ThreadPoolExecutor
     info = engine.info()
     vocabulary = int(info.get("vocabulary") or 2)
@@ -1074,43 +1208,53 @@ def warm_requests(engine, prompt_tokens=8, output_tokens=4, largest=0):
         return [1 + (seed * 104729 + i * 7919) % (vocabulary - 1) for i in range(count)]
     prompt = [1 + i % (vocabulary - 1) for i in range(prompt_tokens)]
     greedy = {"temperature": 0.0}
-    ran = []
-    first, _ = engine.generate(prompt, output_tokens, stop_tokens=[], sampling=greedy)
-    engine.generate(prompt, output_tokens, stop_tokens=[], sampling={"temperature": 1.0})
-    ran.append("sampled")
-    engine.generate(prompt, output_tokens, stop_tokens=[], sampling=greedy, logprobs=TOP_LOGPROBS)
-    ran.append("logprobs")
-    if info.get("speculative") and info.get("plain"):
-        engine.generate(prompt, output_tokens, stop_tokens=[], sampling=greedy, plain=True)
-        ran.append("plain")
-    if first:
-        engine.generate(prompt, len(first), stop_tokens=[], sampling=greedy, replay=list(first), logprobs=TOP_LOGPROBS)
-        ran.append("replay")
     paths = info.get("score_paths") or []
     path = "prefill" if "prefill" in paths else ""
-    engine.score(prompt, 1, path, top_k=TOP_LOGPROBS)
-    ran.append("score")
     widest = max(int(largest or 0), WARM_PROMPTS[-1])   # the largest score step: a full chunk, every row scored
     widest = min(widest, context - 1) if context else widest
-    if widest > prompt_tokens:
-        engine.score(prompt_of(widest, 99), 1, path, top_k=TOP_LOGPROBS)
-        ran.append(f"score:{widest}")
     # Past an attention window and the default buckets, and past every length the model says its paths switch at
     # (info's warm_prompts: a sparse attention's budget, past which a prompt's rows select their blocks), so the
     # kernels of a long prompt's paths compile here and not on the first long request.
     stated = [int(n) for n in info.get("warm_prompts") or () if isinstance(n, int) and not isinstance(n, bool) and n > 0]
-    served = set()
     chunk = [int(largest)] if largest else []   # the largest prompt step: the longest chunk a budget gives
-    for seed, length in enumerate(list(WARM_PROMPTS) + sorted(set(stated) | set(chunk)), 1):
+    lengths = []
+    for length in list(WARM_PROMPTS) + sorted(set(stated) | set(chunk)):
         length = min(length, context - output_tokens - 1) if context else length
-        if length > prompt_tokens and length not in served:
-            served.add(length)
-            engine.generate(prompt_of(length, seed), output_tokens, stop_tokens=[], sampling=greedy)
-            ran.append(f"prompt:{length}")
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(lambda seed: engine.generate(prompt_of(prompt_tokens + seed, 10 + seed), output_tokens,
-                                                   stop_tokens=[], sampling=greedy), range(2)))
-    ran.append("together")
+        if length > prompt_tokens and length not in lengths:
+            lengths.append(length)
+    sizing = {f"score:{widest}", f"prompt:{max(lengths)}" if lengths else None}
+
+    def wanted(kind):
+        return only is None or (kind in sizing) == (only == "sizing")
+    ran = []
+
+    def run(kind, call):
+        if wanted(kind):
+            call()
+            ran.append(kind)
+    first = []
+    if only != "sizing":
+        first, _ = engine.generate(prompt, output_tokens, stop_tokens=[], sampling=greedy)
+    run("sampled", lambda: engine.generate(prompt, output_tokens, stop_tokens=[], sampling={"temperature": 1.0}))
+    run("logprobs", lambda: engine.generate(prompt, output_tokens, stop_tokens=[], sampling=greedy,
+                                            logprobs=TOP_LOGPROBS))
+    if info.get("speculative") and info.get("plain"):
+        run("plain", lambda: engine.generate(prompt, output_tokens, stop_tokens=[], sampling=greedy, plain=True))
+    if first:
+        run("replay", lambda: engine.generate(prompt, len(first), stop_tokens=[], sampling=greedy,
+                                              replay=list(first), logprobs=TOP_LOGPROBS))
+    run("score", lambda: engine.score(prompt, 1, path, top_k=TOP_LOGPROBS))
+    if widest > prompt_tokens:
+        run(f"score:{widest}", lambda: engine.score(prompt_of(widest, 99), 1, path, top_k=TOP_LOGPROBS))
+    for seed, length in enumerate(lengths, 1):
+        run(f"prompt:{length}", lambda: engine.generate(prompt_of(length, seed), output_tokens, stop_tokens=[],
+                                                        sampling=greedy))
+
+    def together():
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda seed: engine.generate(prompt_of(prompt_tokens + seed, 10 + seed), output_tokens,
+                                                       stop_tokens=[], sampling=greedy), range(2)))
+    run("together", together)
     return ran
 
 
@@ -1169,7 +1313,7 @@ class EvalEngine:
         if self.speculative:
             self.generate_plain = self._generate_plain
         # Eval's sampled suite (crit-eval-v7): the engine samples at the settings Eval names, applying these fields.
-        self.sampling_fields = {key for key in SAMPLING if support.get(PENALTY if key in PENALTIES else key)}
+        self.sampling_fields = {key for key in SAMPLING if support.get(support_flag(key))}
         self.generate_sampled = self._generate_sampled
         self.score = self._score
 
@@ -1339,6 +1483,17 @@ def _release_after_request(engine):
         steps.release()
 
 
+def _text_modules():
+    """The modules ResidentChat reads a model's text with, imported on the calling thread."""
+    import importlib
+    for name in ("typing", "crit_core.model", "crit_core.text", "crit_core.text.model", "crit_core.text.prompt_cache",
+                 "jinja2", "jinja2.sandbox", "tokenizers"):
+        try:
+            importlib.import_module(name)
+        except ImportError:   # the thread meets it and says so
+            pass
+
+
 class ResidentEngine(ResidentChat):
     """chat-resident-v1 (docs/SERVING.md) over a package's engine, for crit serve: crit_core.serving.ResidentChat with
     the engine's stop tokens, context and sampling fields, token log-probabilities (chat-logprobs-v1), fixed-text
@@ -1360,18 +1515,37 @@ class ResidentEngine(ResidentChat):
         # the served checkpoint's folder (a lone GGUF has no config.json file: Core derives it)
         folder = getattr(context, "model_folder", None)
         model = Path(folder()) if folder is not None else Path(context.model_file("config.json")).parent
-        super().__init__(context, model, configuration=configuration)
+        # The model's text (its tokenizer, templates and generation defaults: ResidentChat) is read on a thread of its
+        # own while the engine loads, instead of before it: the second its tokenizer takes is off the start.
+        text = {}
+        # Its modules are imported here first: two threads importing the same modules at once can meet one half
+        # made (to break a wait on each other's import locks, Python hands one of them the module as it stands).
+        _text_modules()
+
+        def read_text():
+            try:
+                ResidentChat.__init__(self, context, model, configuration=configuration)
+            except BaseException as failure:  # noqa: BLE001 - raised on the loading thread below
+                text["failure"] = failure
+        reading = threading.Thread(target=read_text, name="crit-model-text", daemon=True)
+        reading.start()
         limits = getattr(context, "limits", {}) or {}
         # crit serve's cap on the requests run at once (--max-concurrency) is Core's runtime's to apply.
-        self.native = load(package, model, self.configuration, context_tokens=limits.get("kv_tokens"),
-                           serving=context, max_concurrent_requests=limits.get("max_concurrent_requests"))
+        try:
+            self.native = load(package, model, dict(configuration), context_tokens=limits.get("kv_tokens"),
+                               serving=context, max_concurrent_requests=limits.get("max_concurrent_requests"))
+        finally:
+            reading.join()
+        if "failure" in text:
+            self.native.close()
+            raise text["failure"]
         self.facts = self.native.info()
         self.max_concurrent_requests = int(self.facts["max_concurrent_requests"])
         self._owns_native = True
         self.capacity = min(int(self.facts["context"]), int(limits.get("kv_tokens") or self.facts["context"]))
         self.stop_ids = set(self.facts.get("stop_tokens") or [])
         support = self.facts.get("sampling") or {}
-        self.sampling = tuple(key for key in SAMPLING if support.get(PENALTY if key in PENALTIES else key))
+        self.sampling = tuple(key for key in SAMPLING if support.get(support_flag(key)))
         self.logprobs = self.scores = True
         self.plain = bool(self.facts.get("speculative"))
         self.prompt_cache = True   # a request may turn the model plugin's prompt cache off (chat-prompt-cache-v1)

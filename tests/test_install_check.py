@@ -87,6 +87,56 @@ class StepLibraryTests(unittest.TestCase):
             self.assertTrue(Path(result.stdout.strip()).is_file())
 
 
+class CoreBuildBindingsTests(unittest.TestCase):
+    """crit core build precompiles the torch headers kernels' bindings include, and goes on without them."""
+
+    def test_the_build_makes_them_and_says_where(self):
+        from crit import core
+        sys.path.insert(0, str(ROOT / "kernels"))
+        from crit_kernels import build
+        header = Path("/cache/.binding-pch/abc/crit_binding.h")
+        with patch.object(build, "precompile_bindings", return_value=header), patch("sys.stderr") as err:
+            self.assertEqual(core.bindings(), header)
+        self.assertIn("crit_binding.h.gch", "".join(c.args[0] for c in err.write.call_args_list))
+        with patch.object(build, "precompile_bindings", side_effect=RuntimeError("no torch")):
+            self.assertIsNone(core.bindings())
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(core, "source", return_value=(Path(folder), Path(folder))), \
+                patch.object(core.shutil, "which", return_value="cmake"), \
+                patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                patch.object(core, "library", return_value=Path(folder) / "lib"), \
+                patch.object(core, "runtime"), patch.object(core, "bindings") as made:
+            core.build()
+        made.assert_called_once_with()
+
+
+class CoreBuildRuntimeTests(unittest.TestCase):
+    """crit core build builds Core's other native pieces for this machine (its host libraries, its CUDA extensions),
+    says which, and goes on without those that do not build here."""
+
+    def test_the_build_makes_them_and_says_which(self):
+        from crit import core
+        from crit_plugins import host, native, rounds
+        with patch.object(native, "core_libraries", return_value={"crit_host": None, "crit_alloc": "no compiler"}), \
+                patch.object(rounds, "core_extensions", return_value={"crit_round_clock": True,
+                                                                      "crit_round_steps": False}), \
+                patch.object(host, "handoff_module") as handoff, patch("sys.stderr") as err:
+            self.assertEqual(core.runtime(), ["crit_host", "crit_round_clock", "crit_host_handoff"])
+        handoff.assert_called_once_with()
+        self.assertIn("crit_round_clock", "".join(c.args[0] for c in err.write.call_args_list))
+        with patch.object(native, "core_libraries", side_effect=RuntimeError("no compiler")), \
+                patch.object(rounds, "core_extensions", side_effect=RuntimeError("no torch")):
+            self.assertEqual(core.runtime(), [])
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(core, "source", return_value=(Path(folder), Path(folder))), \
+                patch.object(core.shutil, "which", return_value="cmake"), \
+                patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                patch.object(core, "library", return_value=Path(folder) / "lib"), \
+                patch.object(core, "bindings"), patch.object(core, "runtime") as made:
+            core.build()
+        made.assert_called_once_with()
+
+
 class StepSourceTests(unittest.TestCase):
     """A crit_core_steps library carries the digest of the Core source it was built from (crit_core_steps_source);
     Core refuses one built from other source, or from source before the stamp, with what to rebuild."""

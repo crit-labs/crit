@@ -69,7 +69,7 @@
         "host",
         "files"
       ],
-      "description": "where every lookup table lives (token embeddings read in place, a block's hashed n-gram rows), read by the model plugin: auto (the default), where its placement plugin's plan puts it (device-placement keeps tables on the device unless off_device names tables., then host memory while it holds them, else files); device, on the device (VRAM); host, in registered host memory (RAM) gathered over the link; files, read where the checkpoint stores it (SSD) by the native row reader, a re-encoded table from the host's cache. A table placed off the device is priced in host memory or left out of the device's plan"
+      "description": "where every lookup table lives (token embeddings read in place, a block's hashed n-gram rows), read by the model plugin: auto (the default), where its placement plugin's plan puts it (device-placement keeps tables on the device unless off_device names tables., then host memory while it holds them, else files; files too where the routed experts are off the device, whose tier the host memory is left to); device, on the device (VRAM); host, in registered host memory (RAM) gathered over the link; files, read where the checkpoint stores it (SSD) by the native row reader, a re-encoded table from the host's cache. A table placed off the device is priced in host memory or left out of the device's plan"
     }
   },
   "sources": {

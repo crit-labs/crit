@@ -381,6 +381,22 @@ class ReconTests(unittest.TestCase):
         self.assertIn("came from the weights' own metadata", recon.scaffold(
             {"model_path": str(model), "created_at": "now", "sources": rows, "gathered": gathered, "frozen": frozen}))
 
+    def test_copy_acceptance_replays_recorded_replies_on_the_runs_model(self):
+        records = self.root / "records.jsonl"
+        records.write_text(json.dumps({"messages": [{"role": "user", "content": "say hello world hello world"}],
+                                       "output": "hello world hello world hello world"}) + "\n" +
+                           json.dumps({"prompt_ids": [1, 2, 3, 4, 1, 2], "output_ids": [3, 4, 1, 2, 3]}) + "\n",
+                           encoding="utf-8")
+        result = self.store.recon_copy_acceptance(self.run_id, records, 0.05)
+        self.assertEqual(result["cases"], 2)
+        self.assertEqual(len(result["settings"]), 9)
+        self.assertEqual(result["best"], result["settings"][0])
+        self.assertGreater(result["best"]["accepted"], 0)
+        self.assertFalse((self.directory / recon.RECON_JSON).exists())   # written nowhere
+        with patch("sys.stdout"):
+            self.assertEqual(main(["--project", str(ROOT), "--root", str(self.root / "runs"), "--id", self.run_id,
+                                   "recon", "--copy-acceptance", str(records)]), 0)
+
     def test_cli_and_single_file_models(self):
         self.assertEqual(main(["--project", str(ROOT), "--root", str(self.root / "runs"), "--id", self.run_id, "recon"]), 0)
         self.assertTrue((self.directory / recon.RECON_JSON).is_file())

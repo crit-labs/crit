@@ -13,12 +13,24 @@
     "int4-group-projection"
   ],
   "sources": [
-    "decode_gemv_cuda/binding.cu",
+    "decode_gemv_cuda/gemv_nvfp4.cu",
+    "decode_gemv_cuda/gemv_int4.cu",
+    "decode_gemv_cuda/gemv_mxfp8.cu",
+    "decode_gemv_cuda/gemv_fp8.cu",
+    "decode_gemv_cuda/gemv_bf16.cu",
     "decode_gemv_cuda/decode_gemv.cu",
     "decode_gemv_cuda/declared_rows.cu",
-    "decode_gemv_cuda/declared_binding.cu",
+    "decode_gemv_cuda/binding.cpp",
+    "decode_gemv_cuda/declared_binding.cpp",
     "torch-ext/torch_binding.cpp"
   ],
+  "formats": {
+    "nvfp4": ["decode_gemv_cuda/gemv_nvfp4.cu"],
+    "fp8": ["decode_gemv_cuda/gemv_fp8.cu"],
+    "mxfp8": ["decode_gemv_cuda/gemv_mxfp8.cu"],
+    "bf16": ["decode_gemv_cuda/gemv_bf16.cu"],
+    "int4_zp": ["decode_gemv_cuda/gemv_int4.cu"]
+  },
   "capabilities": [
     "8.0",
     "8.6",

@@ -3,7 +3,7 @@
 // stream, and the Request rows it stages. Host code only; built by crit's kernel build (crit_kernels.build) for the
 // device. An empty tensor stands for an absent buffer.
 #include <torch/library.h>
-#include <torch/torch.h>
+#include "crit_kcore/torch.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 

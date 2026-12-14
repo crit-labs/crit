@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include <crit/sampling.h>
+
 namespace crit::oracle {
 namespace {
 constexpr double negative_infinity = -std::numeric_limits<double>::infinity();
@@ -80,6 +82,17 @@ void validate_into(const SamplingParams& p, std::uint32_t vocabulary, std::vecto
         throw std::invalid_argument("frequency_penalty must be finite and in [-2, 2]");
     if(!std::isfinite(p.presence_penalty) || p.presence_penalty < -2 || p.presence_penalty > 2)
         throw std::invalid_argument("presence_penalty must be finite and in [-2, 2]");
+    if(!std::isfinite(p.dry_multiplier) || p.dry_multiplier < 0)
+        throw std::invalid_argument("dry_multiplier must be finite and nonnegative");
+    if(!std::isfinite(p.dry_base) || p.dry_base < 1) throw std::invalid_argument("dry_base must be finite and at least 1");
+    if(p.dry_allowed_length < 1) throw std::invalid_argument("dry_allowed_length must be at least 1");
+    if(p.dry_penalty_last_n < -1) throw std::invalid_argument("dry_penalty_last_n must be at least -1");
+    for(std::size_t i = 0; i < p.dry_breakers.size(); ++i) {
+        const Token token = p.dry_breakers[i];
+        if(token < 0 || std::uint32_t(token) >= vocabulary) throw std::invalid_argument("dry_breakers token outside vocabulary");
+        if(std::find(p.dry_breakers.begin(), p.dry_breakers.begin() + std::ptrdiff_t(i), token) != p.dry_breakers.begin() + std::ptrdiff_t(i))
+            throw std::invalid_argument("dry_breakers tokens must be unique");
+    }
     if(p.logit_bias.size() > logit_bias_limit) throw std::invalid_argument("logit_bias exceeds 1024 entries");
     for(const auto& entry:p.logit_bias) {
         if(entry.token < 0 || std::uint32_t(entry.token) >= vocabulary)
@@ -144,6 +157,11 @@ SamplingParams resolve_sampling(const SamplingOptions& options, const SamplingPa
     p.frequency_penalty = options.frequency_penalty.value_or(defaults.frequency_penalty);
     p.presence_penalty = options.presence_penalty.value_or(defaults.presence_penalty);
     p.min_tokens = options.min_tokens.value_or(defaults.min_tokens);
+    p.dry_multiplier = options.dry_multiplier.value_or(defaults.dry_multiplier);
+    p.dry_base = options.dry_base.value_or(defaults.dry_base);
+    p.dry_allowed_length = options.dry_allowed_length.value_or(defaults.dry_allowed_length);
+    p.dry_penalty_last_n = options.dry_penalty_last_n.value_or(defaults.dry_penalty_last_n);
+    p.dry_breakers = options.dry_breakers.empty() ? defaults.dry_breakers : options.dry_breakers;
     p.seed = options.seed.value_or(defaults.seed);
     p.stream = defaults.stream;
     p.logit_bias = bias;
@@ -159,6 +177,7 @@ void validate(const SamplingParams& params, std::uint32_t vocabulary) {
 TokenHistory::TokenHistory(std::span<const Token> prompt, bool count_prompt_for_repetition) {
     if(prompt.size() > history_limit) throw std::runtime_error("token history prompt exceeds 2^31 - 1 tokens");
     check_history_tokens(prompt);
+    sequence_.assign(prompt.begin(), prompt.end());
     if(!count_prompt_for_repetition) return;
     // Room grows with the distinct tokens (doubling), so a long repetitive prompt stays small.
     for(const Token token:prompt) {
@@ -170,7 +189,7 @@ TokenHistory::TokenHistory(std::span<const Token> prompt, bool count_prompt_for_
     }
 }
 // A vector copy keeps only size(): restore the source's capacities so the copy keeps the room stage() reserved.
-TokenHistory::TokenHistory(const TokenHistory& other) : table_(other.table_), outputs_(other.outputs_) {
+TokenHistory::TokenHistory(const TokenHistory& other) : table_(other.table_), sequence_(other.sequence_), outputs_(other.outputs_) {
     entries_.reserve(other.entries_.capacity());
     entries_.assign(other.entries_.begin(), other.entries_.end());
     staged_.reserve(other.staged_.capacity());
@@ -182,12 +201,13 @@ TokenHistory& TokenHistory::operator=(const TokenHistory& other) {
 }
 TokenHistory::TokenHistory(TokenHistory&& other) noexcept
     : entries_(std::move(other.entries_)), table_(std::move(other.table_)), staged_(std::move(other.staged_)),
-      outputs_(std::exchange(other.outputs_, 0)) {}
+      sequence_(std::move(other.sequence_)), outputs_(std::exchange(other.outputs_, 0)) {}
 TokenHistory& TokenHistory::operator=(TokenHistory&& other) noexcept {
     TokenHistory taken(std::move(other));                  // leaves `other` empty, also on self-move
     entries_.swap(taken.entries_);
     table_.swap(taken.table_);
     staged_.swap(taken.staged_);
+    sequence_.swap(taken.sequence_);
     std::swap(outputs_, taken.outputs_);
     return *this;
 }
@@ -208,6 +228,7 @@ void TokenHistory::stage(std::span<const Token> provisional) {
     if(provisional.size() > history_limit - outputs_) throw std::overflow_error("token history output count overflow");
     if(provisional.size() > staged_.capacity()) staged_.reserve(std::bit_ceil(std::max<std::size_t>(provisional.size(), 16)));
     reserve(entries_.size() + provisional.size());
+    sequence_.reserve(sequence_.size() + provisional.size());
     staged_.assign(provisional.begin(), provisional.end());
 }
 void TokenHistory::commit(std::size_t accepted) {
@@ -221,6 +242,7 @@ void TokenHistory::commit(std::size_t accepted) {
         entries_.push_back({staged_[i], 1, false});
         *at = std::uint32_t(entries_.size());
     }
+    sequence_.insert(sequence_.end(), staged_.begin(), staged_.begin() + std::ptrdiff_t(accepted));
     outputs_ += accepted;
     staged_.clear();
 }
@@ -234,6 +256,7 @@ std::uint32_t TokenHistory::output_count(Token token) const noexcept {
     return *at ? entries_[*at - 1].outputs : 0;
 }
 std::size_t TokenHistory::distinct() const noexcept { return entries_.size(); }
+std::span<const Token> TokenHistory::sequence() const noexcept { return sequence_; }
 std::size_t TokenHistory::host_bytes(std::size_t prompt, std::size_t outputs) noexcept {
     constexpr std::size_t cap = std::numeric_limits<std::size_t>::max()/256;
     if(prompt > cap || outputs > cap - prompt) return std::numeric_limits<std::size_t>::max();
@@ -241,7 +264,8 @@ std::size_t TokenHistory::host_bytes(std::size_t prompt, std::size_t outputs) no
     const std::size_t entries = std::bit_ceil(std::max<std::size_t>(prompt + outputs, 16));
     const std::size_t slots = 2*std::bit_ceil(std::max<std::size_t>(prompt + outputs, 8));
     const std::size_t staged = std::bit_ceil(std::max<std::size_t>(outputs, 16));
-    return 3*(entries*sizeof(Entry) + slots*sizeof(std::uint32_t) + staged*sizeof(Token))/2;
+    // The sequence grows by exact reservations, so a reallocation holds the old and the new array.
+    return 3*(entries*sizeof(Entry) + slots*sizeof(std::uint32_t) + staged*sizeof(Token))/2 + 2*(prompt + outputs)*sizeof(Token);
 }
 
 // Kept set after the filters: candidates_[0, kept), in rank order up to `sorted`, their total weight, and the
@@ -321,6 +345,40 @@ void Sampler::penalize(const SamplingParams& p, const TokenHistory& history, std
         apply(id, true, outputs);
     }
 }
+// DRY over the last dry_penalty_last_n tokens of the sequence plus staged[0, column) (inference/core/src/sampling/README.md#dry),
+// directly from the rule: every end position's match length by comparison, each token's largest in counts_ (all
+// zero on entry and on exit), then the penalty. O(window x match length): the fixtures' oracle, not an engine's form.
+void Sampler::dry(const SamplingParams& p, const TokenHistory& history, std::size_t column) noexcept {
+    const auto sequence = history.sequence();
+    const auto staged = history.staged_tokens().first(column);
+    const std::size_t total = sequence.size() + staged.size();
+    const std::size_t n = p.dry_penalty_last_n < 0 ? total : std::min<std::size_t>(total, std::size_t(p.dry_penalty_last_n));
+    if(!(p.dry_multiplier > 0) || n < 2) return;
+    const std::size_t first = total - n;
+    const auto at = [&](std::size_t i) { const std::size_t s = first + i; return s < sequence.size() ? sequence[s] : staged[s - sequence.size()]; };
+    const auto breaker = [&](Token t) { return std::find(p.dry_breakers.begin(), p.dry_breakers.end(), t) != p.dry_breakers.end(); };
+    std::size_t run = 0;
+    while(run < n && !breaker(at(n - 1 - run))) ++run;
+    const std::size_t allowed = p.dry_allowed_length;
+    if(run < allowed) return;
+    for(std::size_t e = 0; e + 1 < n; ++e) {
+        const Token t = at(e + 1);
+        if(breaker(t) || std::uint32_t(t) >= vocabulary_) continue;
+        std::size_t length = 0;
+        while(length < run && length <= e && at(e - length) == at(n - 1 - length)) ++length;
+        auto& longest = counts_[std::uint32_t(t)];
+        if(length >= allowed && length > longest) longest = std::uint32_t(length);
+    }
+    constexpr double highest = std::numeric_limits<double>::max();
+    for(std::size_t e = 0; e + 1 < n; ++e) {
+        const Token t = at(e + 1);
+        if(std::uint32_t(t) >= vocabulary_ || !counts_[std::uint32_t(t)]) continue;
+        double& value = candidates_[std::uint32_t(t)].value;
+        if(value != negative_infinity)
+            value = std::max(value - crit::core::dry_penalty(p.dry_multiplier, p.dry_base, counts_[std::uint32_t(t)] - allowed), -highest);
+        counts_[std::uint32_t(t)] = 0;
+    }
+}
 // Ensures candidates_[0, need) are the `need` best of [0, count) in rank order, given that [0, sorted) already
 // are: one partial selection of the next block, then a sort of that block. Blocks grow geometrically.
 void Sampler::sort_prefix(std::size_t need, std::size_t count, std::size_t& sorted) {
@@ -374,7 +432,8 @@ Sampler::Law Sampler::prepare(std::span<const float> logits, const SamplingParam
                           !(allowed && suppression_yields(*allowed, p));
     const bool penalties = (p.repetition_penalty != 1.0 || p.frequency_penalty != 0.0 || p.presence_penalty != 0.0) &&
                            (!history.entries_.empty() || column);
-    const bool modified = !p.logit_bias.empty() || suppress || penalties || allowed;
+    const bool repeats = p.dry_multiplier > 0 && p.dry_penalty_last_n != 0;
+    const bool modified = !p.logit_bias.empty() || suppress || penalties || repeats || allowed;
     Law law;
     law.raw_max = raw.max;
     if(p.temperature == 0 && !modified) {
@@ -404,6 +463,7 @@ Sampler::Law Sampler::prepare(std::span<const float> logits, const SamplingParam
         if(suppress) for(const Token token:p.suppress_until_min)
             if(std::uint32_t(token) < vocabulary_) candidates_[std::size_t(token)].value = negative_infinity;
         if(penalties) penalize(p, history, column);
+        if(repeats) dry(p, history, column);
         for(std::size_t i = 0; i < logits.size(); ++i) if(candidates_[i].value != negative_infinity) push(candidates_[i]);
     } else {
         for(std::size_t i = 0; i < logits.size(); ++i)

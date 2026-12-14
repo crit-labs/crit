@@ -1,7 +1,11 @@
 """crit core: build Core's native runtime, the crit_core_steps library every engine runs on (crit_core.native), where
 Core's loader finds it without CRIT_CORE_STEP_LIBRARY (crit_core.native.step_library): in a crit checkout its
 build/core-steps/<sys.platform>; for a crit installed from its wheel, which carries no C++, Core's source at the installed release's
-tag (crit X.Y.Z is published from vX.Y.Z), fetched once into Core's cache and built there."""
+tag (crit X.Y.Z is published from vX.Y.Z), fetched once into Core's cache and built there. The build also precompiles
+the torch headers kernels' bindings include (crit_kernels.build.precompile_bindings), the part of a kernel build that
+is the same on any GPU, and builds Core's other native pieces, the same for every engine on the machine (runtime):
+its host libraries and its CUDA extensions for this machine's device. An engine's first start then compiles only what
+its GPU and checkpoint need."""
 import argparse
 from pathlib import Path
 import shutil
@@ -59,7 +63,52 @@ def build(build_type="Release", jobs=None):
     built = library(folder)
     if built is None:
         raise ValueError(f"Core's build finished without a crit_core_steps library in {folder}")
+    bindings()
+    runtime()
     return built
+
+
+def bindings():
+    """Precompile the torch headers kernels' bindings include (crit_kernels.build.precompile_bindings), saying so;
+    a machine without them (no torch, no GCC, Windows) builds its kernels as before."""
+    if str(ROOT / "kernels") not in sys.path and (ROOT / "kernels" / "crit_kernels").is_dir():
+        sys.path.insert(0, str(ROOT / "kernels"))
+    try:
+        from crit_kernels.build import precompile_bindings
+        header = precompile_bindings()
+    except Exception:  # noqa: BLE001 - optional: kernels' bindings parse torch's headers themselves
+        header = None
+    if header is not None:
+        print(f"crit core: precompiled the torch headers kernels' bindings include ({header}.gch)", file=sys.stderr,
+              flush=True)
+    return header
+
+
+def runtime():
+    """Build Core's native pieces beside crit_core_steps, saying so: its host libraries (crit_plugins.native.
+    core_libraries: the host's pool, the device allocator) and its CUDA extensions for this machine's device
+    (crit_plugins.rounds.core_extensions, the rounds' clock and steps; crit_plugins.host.handoff_module). They are
+    Core's, the same for every engine here, so a first start finds them built where it compiled them beside its
+    kernels (about 40 s of CPU, nearly all of it torch's headers). A machine without a compiler, a CUDA toolkit or a
+    device builds what it can; a load builds the rest where it needs it. Returns the names built."""
+    found = []
+    try:
+        from crit_plugins.native import core_libraries
+        found += [name for name, why in core_libraries().items() if why is None]
+    except Exception:  # noqa: BLE001 - optional: a load builds them where they are missing
+        pass
+    try:
+        from crit_plugins.rounds import core_extensions
+        found += [name for name, built in core_extensions().items() if built]
+        from crit_plugins.host import handoff_module
+        handoff_module()
+        found.append("crit_host_handoff")
+    except Exception:  # noqa: BLE001 - no torch, no CUDA toolkit or device here: a load builds them where it can
+        pass
+    if found:
+        print(f"crit core: built Core's native pieces for this machine ({', '.join(found)})", file=sys.stderr,
+              flush=True)
+    return found
 
 
 def parser():

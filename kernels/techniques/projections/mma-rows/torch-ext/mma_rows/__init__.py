@@ -25,6 +25,7 @@ import math
 
 import torch
 
+from ._crit_formats import ops_for
 from ._crit_tuning import knobs
 from ._ops import ops
 from .orders import ORDERS
@@ -135,7 +136,7 @@ def mm_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str, s
     quantizer gives them, each E4M3 value in BF16 (what quantize_fp8_rows' codes decode to), and act_scale their
     scales, written by the kernel that made the rows: the call launches no pre-pass and takes no scratch, and every
     output has the bits it has with x the unquantized rows."""
-    ops.mm_rows(x, w, scales, row_scale, WEIGHTS[weights], ACTS[acts], float(input_scale), blocked, groups, warps,
+    ops_for(weights).mm_rows(x, w, scales, row_scale, WEIGHTS[weights], ACTS[acts], float(input_scale), blocked, groups, warps,
                 splits, scratch, partial, counters, out, zeros, int(group), int(bool(glu)), act_scale)
     return out
 
@@ -153,7 +154,7 @@ def mm_prompt(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str,
     run in several CTAs (prompt_ctas) where the partial sums fit, each split's chain stored and added in split order,
     so the bits stay those of one CTA running them all; a short prompt or a narrow matrix then fills the GPU.
     act_scale: as mm_rows' (rows already quantized: no pre-pass, no scratch)."""
-    ops.mm_prompt(x, w, scales, row_scale, WEIGHTS[weights], ACTS[acts], float(input_scale), blocked, splits, scratch,
+    ops_for(weights).mm_prompt(x, w, scales, row_scale, WEIGHTS[weights], ACTS[acts], float(input_scale), blocked, splits, scratch,
                   out, zeros, int(group), int(bool(glu)), partial, counters, act_scale)
     return out
 
@@ -162,7 +163,7 @@ def prompt_ctas(tokens: int, rows: int, columns: int, weights: str, acts: str = 
                 partial_elements: int = 0, counters: int = 0) -> int:
     """The CTAs mm_prompt launches for `tokens` rows of a rows x columns matrix with this build's tuning, given a
     partial buffer of partial_elements FP32 elements and `counters` counters (its quantizing pre-pass not counted)."""
-    return int(ops.prompt_ctas(tokens, rows, columns, WEIGHTS[weights], ACTS[acts], splits, partial_elements,
+    return int(ops_for(weights).prompt_ctas(tokens, rows, columns, WEIGHTS[weights], ACTS[acts], splits, partial_elements,
                                counters))
 
 

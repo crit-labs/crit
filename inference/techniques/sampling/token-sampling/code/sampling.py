@@ -2,7 +2,7 @@
 
 This mirror lets Python tools and the worked example reproduce device tokens. Processing follows Core's steps 2 to 5 (bias,
 min_tokens suppression, repetition, frequency and presence over committed plus staged
-outputs). Candidates rank by (value descending, index ascending). Greedy (temperature
+outputs, then DRY over the sequence's last tokens). Candidates rank by (value descending, index ascending). Greedy (temperature
 <= 0) returns the first. Otherwise weights are exp((value - best) / temperature); top_k
 (0 = the full vocabulary) keeps a rank prefix, top-p the shortest rank prefix whose
 weight reaches top_p of the top-k weight (at least one), min_p the weights >= min_p;
@@ -82,13 +82,54 @@ def candidates(logits, k):
     return sorted(range(len(logits)), key=lambda i: (-logits[i], i))[:k]
 
 
+def dry_penalty(multiplier, base, excess):
+    """DRY's penalty of a match `excess` tokens past the allowed length: the multiplier times `base`, `excess` times,
+    left to right (crit::core::dry_penalty's bits); +inf once it overflows."""
+    penalty = multiplier
+    if base == 1.0:
+        return penalty
+    for _ in range(excess):
+        if penalty == math.inf:
+            break
+        penalty *= base
+    return penalty
+
+
+def dry_lengths(sequence, allowed=2, last_n=-1, breakers=()):
+    """Each token's DRY match length, for the tokens whose length reaches `allowed` (Core's rule,
+    inference/core/src/sampling/README.md#dry): over the last `last_n` tokens of `sequence` (-1: all of it, 0: none),
+    the longest run of tokens before an occurrence of the token that repeats the end of the sequence, never across
+    a breaker. Returns {token: length}."""
+    h = list(sequence) if last_n < 0 else list(sequence)[len(sequence) - min(last_n, len(sequence)):]
+    breakers = set(breakers)
+    n = len(h)
+    run = 0
+    while run < n and h[n - 1 - run] not in breakers:
+        run += 1
+    found = {}
+    if n < 2 or run < allowed:
+        return found
+    for e in range(n - 1):
+        t = h[e + 1]
+        if t in breakers:
+            continue
+        length = 0
+        while length < run and length <= e and h[e - length] == h[n - 1 - length]:
+            length += 1
+        if length >= allowed and length > found.get(t, 0):
+            found[t] = length
+    return found
+
+
 def process(logits, *, bias=None, repetition=1.0, frequency=0.0, presence=0.0, counts=None, prompt=(),
-            staged=(), min_tokens=0, suppress=(), outputs=0, yields=False):
+            staged=(), min_tokens=0, suppress=(), outputs=0, yields=False, dry=None, sequence=None):
     """Core's steps 2 to 5: values after bias, suppression and penalties.
 
     counts maps tokens to committed output counts; `staged` tokens count as outputs too (the drafts
     before a verify column); `outputs` is the committed outputs + column for the min_tokens rule. `yields` skips
-    suppression, as Core's rules do for a constraint that allows only suppressed tokens."""
+    suppression, as Core's rules do for a constraint that allows only suppressed tokens. `dry` holds DRY's rules
+    (multiplier, base, allowed_length, last_n, breakers: Core's dry_ fields), applied over `sequence` (the prompt then
+    the committed outputs, in order) followed by the staged tokens."""
     n = dict(counts or {})
     for t in staged:
         n[t] = n.get(t, 0) + 1
@@ -102,6 +143,13 @@ def process(logits, *, bias=None, repetition=1.0, frequency=0.0, presence=0.0, c
             if n.get(t, 0) > 0:
                 v -= frequency * n[t] + presence
         out.append(v)
+    if dry and dry.get("multiplier", 0.0) > 0 and dry.get("last_n", -1) != 0:
+        allowed = dry.get("allowed_length", 2)
+        lengths = dry_lengths(list(sequence or ()) + list(staged), allowed, dry.get("last_n", -1), dry.get("breakers", ()))
+        for t, length in lengths.items():
+            if 0 <= t < len(out) and out[t] != -math.inf:
+                penalty = dry_penalty(dry["multiplier"], dry.get("base", 1.75), length - allowed)
+                out[t] = max(out[t] - penalty, -1.7976931348623157e308)
     if outputs < min_tokens and not yields:
         for t in suppress:
             if 0 <= t < len(out):

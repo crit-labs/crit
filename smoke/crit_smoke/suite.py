@@ -14,8 +14,8 @@ import time
 from crit_plugins.exactness import LEVELS, PHASES, SETTING_LEVELS, label
 
 from .client import CONCURRENT, LOGPROBS, PLAIN, SCORE, TOKENIZE, Unsupported
-from .compare import (DECODE, TOLERANCES, at_end, compare, is_choice, lean, lean_summary, measure, nll, same_tokens,
-                      summary, within)
+from .compare import (DECODE, ROUNDING, TOLERANCES, at_end, compare, is_choice, lean, lean_summary, measure, nll,
+                      same_tokens, summary, within)
 from .reference import ABSOLUTE_PERPLEXITY, LIMITS, judge, validate
 from .texts import PROMPTS, PROSE, recall_words
 
@@ -341,8 +341,8 @@ def decoded_against_prefill(ctx, ids, split, steps, expected):
     """One comparison of decode_matches_prefill and decode_long: `steps` tokens decoded after `split` against
     prefill's rows. Returns (failure, None) or (None, what passed). Over the limit, the rounding diagnosis
     (rounding_or_fault) decides: a fault, no verdict, or top-1 disagreements beyond the limit fail in every setting;
-    in relaxed (priced_by_drift) a gap that is rounding passes, the measured gap, the limit and the suspect plugins
-    stated."""
+    in relaxed (priced_by_drift) a gap that is rounding passes within ROUNDING's looser top-1 limit, the measured gap,
+    the limit and the suspect plugins stated."""
     _, rows = ctx.client.score(ids[:split], ids[split:split + steps], prompt_rows=False)
     problem = check_rows(rows, "continuation")
     if problem:
@@ -355,9 +355,10 @@ def decoded_against_prefill(ctx, ids, split, steps, expected):
     if within(measured, limit):
         return None, said
     verdict, why = rounding_or_fault(ctx, ids[:split], ids[split:split + steps], expected)
-    if verdict == "rounding" and priced_by_drift(ctx) and within(measured, limit, ("disagree",)):
+    if verdict == "rounding" and priced_by_drift(ctx) and within(measured, ROUNDING, ("disagree",)):
         suspects = suspect_plugins(ctx.client.facts())
-        return None, (f"{said}, over the decode limit (mean {limit['mean']} nats, {limit['big_share']:.0%} large); "
+        return None, (f"{said}, over the decode limit (mean {limit['mean']} nats, {limit['big_share']:.0%} large, "
+                      f"{limit['disagree_share']:.0%} top-1 disagreements; rounding's {ROUNDING['disagree_share']:.0%}); "
                       "passed as rounding priced by crit Eval's drift budget in exactness relaxed: decoded through "
                       "the prompt path the rows match prefill, so KV, positions and masking are right and the gap is "
                       "the decode arithmetic's; suspect plugins: " + (", ".join(suspects) or "none the facts name"))

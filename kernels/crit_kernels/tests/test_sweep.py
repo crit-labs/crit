@@ -376,3 +376,29 @@ def test_configurations_that_compile_alike_are_next_to_each_other():
     assert [(c["CHUNK"], c["RAMP"]) for c in found[:6]] == [(0, 0), (0, 1), (128, 0), (128, 1), (256, 0), (256, 1)]
     # a bench that names none: kernel.json's product order, as before
     assert [c["WARPS"] for c in sweep.configurations(manifest, "s")[:4]] == [4, 4, 8, 8]
+
+
+def test_a_configuration_compiles_only_for_the_key_values_its_table_names():
+    """crit_reachable_<S>_<field>: the CUDA header says which configurations the lookup can answer for a key value,
+    so a kernel instantiated per value (a weight format) compiles only those; every one in a sweep build."""
+    manifest = {"id": "toy", "structures": {"s": {"key": ["W", "D"], "rows": [1, 64],
+                                                  "knobs": {"CHUNK": {"values": [0, 256, 512], "default": 0}}}}}
+    tuning = {"schema": kbuild.TUNING_SCHEMA, "kernel": "toy",
+              "structures": {"s": {"configs": [{"CHUNK": 0}, {"CHUNK": 256}, {"CHUNK": 512}],
+                                   "table": [{"key": {"W": 1, "D": 64}, "rows": [1, 8], "config": 1},
+                                             {"key": {"W": 2, "D": 64}, "rows": [1, 8], "config": 2},
+                                             {"key": {"W": 3, "D": 64}, "rows": [9, 64], "config": 2}]}}}
+    checked = kbuild.check_tuning(manifest, tuning)
+    header = kbuild.tuning_header(manifest, checked)
+    weights = header[header.index("crit_reachable_s_W("):]
+    weights = weights[:weights.index("}\n") + 1]
+    assert "case 0: return true;" in weights
+    assert "case 1: return value == 1;" in weights
+    assert "case 2: return value == 2 || value == 3;" in weights
+    assert "crit_reachable_s_D(" in header
+    # an entry for every key reaches every value; a sweep build reaches every configuration
+    tuning["structures"]["s"]["table"].append({"key": None, "rows": [1, 64], "config": 1})
+    header = kbuild.tuning_header(manifest, kbuild.check_tuning(manifest, tuning))
+    assert "case 1: return true;" in header
+    swept = kbuild.tuning_header(manifest, checked, sweep=True)
+    assert "case 1:" not in swept and "  return true;" in swept

@@ -47,4 +47,24 @@ CRIT_HOST_DEVICE constexpr double race_uniform(std::uint64_t seed, std::uint64_t
     const std::uint64_t high = static_cast<std::uint32_t>((position >> 32) + token);
     return uniform(seed, (position & 0xffffffffull) | (high << 32), stream, DrawPurpose::race);
 }
+// DRY's penalty of a match `excess` tokens past the allowed length (core/src/sampling/README.md#dry): `multiplier`
+// multiplied by `base` `excess` times, left to right in IEEE double, so the host and a device get the same bits.
+// The product stays +inf once it overflows; base 1 leaves the multiplier.
+CRIT_HOST_DEVICE constexpr double dry_penalty(double multiplier, double base, std::uint64_t excess) noexcept {
+    double penalty = multiplier;
+    if(base == 1.) return penalty;
+    for(std::uint64_t i = 0; i < excess && penalty <= 1.7976931348623157e308; ++i) penalty *= base;
+    return penalty;
+}
+// The shortest excess whose DRY penalty is +inf: a longer match changes nothing, so a matcher may stop there. Returns
+// `limit` when none up to it is (base 1, a zero multiplier, or a product that stays finite).
+CRIT_HOST_DEVICE constexpr std::uint64_t dry_saturation(double multiplier, double base, std::uint64_t limit) noexcept {
+    double penalty = multiplier;
+    if(base == 1. || !(penalty > 0.)) return limit;
+    for(std::uint64_t i = 0; i < limit; ++i) {
+        penalty *= base;
+        if(!(penalty <= 1.7976931348623157e308)) return i + 1;
+    }
+    return limit;
+}
 }

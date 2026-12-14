@@ -12,11 +12,11 @@
     "ssd-scan"
   ],
   "sources": [
-    "recurrent_scans_cuda/binding.cu",
-    "recurrent_scans_cuda/recurrent_kernels.cu",
-    "recurrent_scans_cuda/delta_tensor_cores.cu",
-    "recurrent_scans_cuda/pool_binding.cu",
     "recurrent_scans_cuda/recurrent_rows.cu",
+    "recurrent_scans_cuda/delta_tensor_cores.cu",
+    "recurrent_scans_cuda/recurrent_kernels.cu",
+    "recurrent_scans_cuda/binding.cpp",
+    "recurrent_scans_cuda/pool_binding.cpp",
     "torch-ext/torch_binding.cpp"
   ],
   "capabilities": [

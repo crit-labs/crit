@@ -37,7 +37,9 @@ X86 = platform.machine().lower() in ("x86_64", "amd64")
 FLAGS = ("-std=c++20", "-O3", "-fPIC", "-pthread", "-ffp-contract=off")
 HEADERS = (".h", ".hpp", ".inc", ".cuh")
 
-_lock = threading.RLock()
+_lock = threading.RLock()   # the tables below, held only to read or write them: a build holds a lock of its own
+_library_builds = {}       # (name, digest) -> the lock its build holds: a library's build waits for no other build
+_extension_build = threading.Lock()   # torch's builder, which builds one extension at a time in a process
 _libraries = {}    # (name, digest) -> ctypes library
 _extensions = {}   # (name, digest, arch) -> module
 _built = {}        # name -> the record of its last request
@@ -82,6 +84,12 @@ def cache_root():
         torch_ext = os.environ.get("TORCH_EXTENSIONS_DIR")
         root = os.path.join(torch_ext, "crit-native") if torch_ext else str(cache_home("native"))
     return Path(root)
+
+
+def _build_lock(key):
+    """The lock the build of library `key` holds (its compile, its copy, its load), made at the first ask."""
+    with _lock:
+        return _library_builds.setdefault(key, threading.Lock())
 
 
 def _folders(sources, includes):
@@ -159,11 +167,12 @@ def library(name, units, includes=(), defines=(), flags=FLAGS):
         key = h.hexdigest()[:16]
         # Where this copy of the sources lies: each copy opens a library of its own (its state is its engine's).
         copy = hashlib.sha256(repr([str(path.resolve()) for path, _ in units]).encode()).hexdigest()[:12]
-        with _lock:
-            if (name, key, copy) in _libraries:
-                return _libraries[(name, key, copy)]
-            if (name, key) in _failed:
-                raise NativeUnavailable(_failed[(name, key)])
+        with _build_lock((name, key)):   # not the tables' lock: built() and other builds do not wait for a compile
+            with _lock:
+                if (name, key, copy) in _libraries:
+                    return _libraries[(name, key, copy)]
+                if (name, key) in _failed:
+                    raise NativeUnavailable(_failed[(name, key)])
             folder = cache_root() / f"{name}-{key}"
             path = folder / f"lib{name}.so"
             if not path.exists():
@@ -175,7 +184,8 @@ def library(name, units, includes=(), defines=(), flags=FLAGS):
                         try:
                             _compile(cxx, units, includes, tuple(flags), tuple(defines), folder, path)
                         except NativeUnavailable as error:
-                            _failed[(name, key)] = str(error)
+                            with _lock:
+                                _failed[(name, key)] = str(error)
                             raise
             # The build as this copy's own file: a library is opened once a file (a link to it would be the same one).
             opened = folder / "copies" / f"lib{name}-{copy}.so"
@@ -187,10 +197,12 @@ def library(name, units, includes=(), defines=(), flags=FLAGS):
             try:
                 loaded = ctypes.CDLL(str(opened), mode=ctypes.RTLD_LOCAL)
             except OSError as error:
-                _failed[(name, key)] = f"{opened} does not load: {error}"
+                with _lock:
+                    _failed[(name, key)] = f"{opened} does not load: {error}"
                 raise NativeUnavailable(_failed[(name, key)]) from error
-            _libraries[(name, key, copy)] = loaded
-            _record(name, "library", "built", target=Path(cxx).name)
+            with _lock:
+                _libraries[(name, key, copy)] = loaded
+                _record(name, "library", "built", target=Path(cxx).name)
             return loaded
     except NativeUnavailable as error:
         with _lock:
@@ -213,6 +225,25 @@ def _compile(cxx, units, includes, flags, defines, folder, library_path):
         if run.returncode:
             raise NativeUnavailable(f"{library_path.name} did not link:\n{run.stderr[-3000:]}")
         os.replace(partial, library_path)
+
+
+def _prebuilt(name):
+    """The torch extension `name` an earlier process built, imported without torch's builder, or None where none was
+    built (or it does not import). The name carries the digest of the sources, headers and flags, so a library ninja
+    logged as built under it is the build load() would make: load() writes the build file again and runs ninja to
+    learn that, about 1.4 s an extension at every start."""
+    try:
+        from torch.utils import cpp_extension as builder
+        folder = Path(builder._get_build_directory(name, verbose=False))
+        library = f"{name}{builder.LIB_EXT}"
+        log = folder / ".ninja_log"
+        # ninja logs an edge once its output is whole: a build that stopped mid-link is not in it
+        if not (folder / library).is_file() or not log.is_file() or not any(
+                library in line.rstrip().split("\t") for line in log.read_text(errors="replace").splitlines()):
+            return None
+        return builder._import_module_from_library(name, str(folder), True)
+    except Exception:   # noqa: BLE001 - torch's builder then builds or reports it
+        return None
 
 
 def device_arch(device=None):
@@ -246,11 +277,18 @@ def extension(name, sources, includes=(), headers=(), arch=None, flags=("-O3", "
         _content(h, sources, includes, headers)
         digest = h.hexdigest()[:12]
         key = (name, digest, arch)
-        with _lock:
-            if key in _extensions:
-                return _extensions[key]
-            if key in _failed:
-                raise NativeUnavailable(_failed[key])
+        with _extension_build:   # not the tables' lock: built() and the libraries' builds do not wait for a build
+            with _lock:
+                if key in _extensions:
+                    return _extensions[key]
+                if key in _failed:
+                    raise NativeUnavailable(_failed[key])
+            module = _prebuilt(f"{name}_{arch.replace('.', '_')}_{digest}")
+            if module is not None:
+                with _lock:
+                    _extensions[key] = module
+                    _record(name, "extension", "built", target=arch)
+                return module
             try:
                 from torch.utils.cpp_extension import load
                 sources, includes = _stage(f"{name}_{arch.replace('.', '_')}", digest, sources, includes)
@@ -262,11 +300,13 @@ def extension(name, sources, includes=(), headers=(), arch=None, flags=("-O3", "
                               verbose=False)
             except Exception as error:   # noqa: BLE001 - no compiler, no toolkit, a source that does not compile
                 text = str(error).strip()
-                _failed[key] = (f"{name} did not build for {arch}: "
-                                f"{text.splitlines()[0][:300] if text else type(error).__name__}")
+                with _lock:
+                    _failed[key] = (f"{name} did not build for {arch}: "
+                                    f"{text.splitlines()[0][:300] if text else type(error).__name__}")
                 raise NativeUnavailable(_failed[key]) from error
-            _extensions[key] = module
-            _record(name, "extension", "built", target=arch)
+            with _lock:
+                _extensions[key] = module
+                _record(name, "extension", "built", target=arch)
             return module
     except NativeUnavailable as error:
         with _lock:
@@ -274,5 +314,30 @@ def extension(name, sources, includes=(), headers=(), arch=None, flags=("-O3", "
         raise
 
 
-__all__ = ["FLAGS", "NativeUnavailable", "X86", "built", "cache_root", "compiler", "device_arch", "extension",
-           "library"]
+def core_libraries():
+    """Core's own libraries, built here where they are not built yet: the host's pool (crit_plugins.host) and the
+    device allocator (crit_plugins.memory). They are host C++, the same whatever the device, so crit core build builds
+    them once an install, and a load builds the ones it finds missing on a thread beside its kernels
+    (build_core_libraries) instead of an engine's report or first step compiling them. {name: None, or why it is
+    unavailable}."""
+    from .host import pool_library
+    from .memory import allocator_library
+    found = {}
+    for name, build in (("crit_host", pool_library), ("crit_alloc", allocator_library)):
+        try:
+            build()
+            found[name] = None
+        except NativeUnavailable as error:
+            found[name] = str(error).splitlines()[0][:300]
+    return found
+
+
+def build_core_libraries():
+    """core_libraries() on a thread of its own (a load's first start: beside its kernels). Returns the thread."""
+    thread = threading.Thread(target=core_libraries, name="crit-core-libraries", daemon=True)
+    thread.start()
+    return thread
+
+
+__all__ = ["FLAGS", "NativeUnavailable", "X86", "build_core_libraries", "built", "cache_root", "compiler",
+           "core_libraries", "device_arch", "extension", "library"]

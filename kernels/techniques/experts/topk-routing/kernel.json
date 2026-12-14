@@ -10,7 +10,7 @@
     "expert-routing"
   ],
   "sources": [
-    "topk_routing_cuda/binding.cu",
+    "topk_routing_cuda/binding.cpp",
     "topk_routing_cuda/topk_routing.cu",
     "torch-ext/torch_binding.cpp"
   ],

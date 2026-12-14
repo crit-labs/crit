@@ -222,12 +222,27 @@ class Handoff:
         self.native = None
 
 
+def pool_library():
+    """Core's host library (pool.cpp), built here at its first use in a process or found built in crit_plugins.native's
+    cache: host C++, the same whatever the device, which crit core build builds once an install
+    (crit_plugins.native.core_libraries). NativeUnavailable where it does not build."""
+    return _declare(library("crit_host", [HERE / "pool.cpp"], [HERE]))
+
+
+def handoff_module():
+    """Core's handoff (handoff_module.cu, handoff.cu), a torch extension for this machine's device, built at its first
+    use in a process or found built: Core's, the same for every engine on the machine, which crit core build builds
+    once an install. NativeUnavailable where it does not build."""
+    return extension("crit_host_handoff", [HERE / "handoff_module.cu", HERE / "handoff.cu"], [HERE])
+
+
 class Host:
     """The host's processors. cores: the first logical CPU of each physical core this process may run on (given
     for a test; read from the OS through the pool's library otherwise)."""
 
     def __init__(self, cores=None):
         self._lock = threading.RLock()
+        self._building = threading.Lock()   # the library's build: what holds _lock (failures()) waits for no compile
         self._cores = None if cores is None else [int(c) for c in cores]
         self._lib = self._why = None
         self._pool = None
@@ -241,13 +256,14 @@ class Host:
 
     # -- the cores and the plan --------------------------------------------------------------------------------------
     def _library(self):
-        """Core's host library (pool.cpp), built at first use; NativeUnavailable where it does not build."""
-        with self._lock:
+        """Core's host library (pool_library), built at first use; NativeUnavailable where it does not build. Built
+        under a lock of its own, not _lock: an engine's health check (failures()) never waits for a compile."""
+        with self._building:
             if self._lib is None:
                 if self._why is not None:
                     raise NativeUnavailable(self._why)
                 try:
-                    self._lib = _declare(library("crit_host", [HERE / "pool.cpp"], [HERE]))
+                    self._lib = pool_library()
                 except NativeUnavailable as error:
                     self._why = str(error)
                     raise
@@ -255,15 +271,17 @@ class Host:
 
     @property
     def cores(self):
-        with self._lock:
-            if self._cores is None:
-                try:
-                    lib = self._library()
-                    found = (ctypes.c_int * MAX_CPUS)()
-                    self._cores = list(found[:min(MAX_CPUS, lib.crit_host_core_leaders(found, MAX_CPUS))])
-                except NativeUnavailable:
-                    self._cores = []
-            return list(self._cores)
+        if self._cores is None:   # read through the library, which may be built first: outside _lock
+            try:
+                lib = self._library()
+                found = (ctypes.c_int * MAX_CPUS)()
+                cores = list(found[:min(MAX_CPUS, lib.crit_host_core_leaders(found, MAX_CPUS))])
+            except NativeUnavailable:
+                cores = []
+            with self._lock:
+                if self._cores is None:
+                    self._cores = cores
+        return list(self._cores)
 
     def plan(self, workers=None, pin=None):
         """Who runs where: {"service": the CPU of the thread that answers the device's doorbells (None: not
@@ -283,9 +301,9 @@ class Host:
     def pool(self, workers=None, pin=None):
         """The process's worker pool, made at the first call with the plan (workers, pin size it then). A later
         call gets the pool as it is, whatever it asks: one pool serves the process."""
+        lib = self._library() if self._pool is None else None   # built outside _lock (_library)
         with self._lock:
             if self._pool is None:
-                lib = self._library()
                 self._sized = (workers, pin)
                 self._pool = Pool(lib, self.plan(workers, pin)["workers"])
             return self._pool
@@ -294,7 +312,7 @@ class Host:
     def _handoff_module(self):
         with self._lock:
             if self._module is None:
-                self._module = extension("crit_host_handoff", [HERE / "handoff_module.cu", HERE / "handoff.cu"], [HERE])
+                self._module = handoff_module()
             return self._module
 
     def joins(self, device):
@@ -379,8 +397,9 @@ class Host:
         """The host as an engine's telemetry reads it: its cores and memory, the pool's workers and counters, the
         service thread's CPU, each handoff's join and jobs, the measured joins, and what was built on this machine
         for it and for the plugins (crit_plugins.native's record)."""
+        cores = len(self.cores)   # outside _lock: the first read builds the library
         with self._lock:
-            out = {"cores": len(self.cores), "cpus": os.cpu_count() or 0, "memory": memory_bytes()}
+            out = {"cores": cores, "cpus": os.cpu_count() or 0, "memory": memory_bytes()}
             if self._pool is not None:
                 out["pool"] = self._pool.stats()
             elif self._why is not None:

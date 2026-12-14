@@ -23,6 +23,7 @@ The CUDA GEMVs are one kernel (kernel.json's structure gemv-cuda) with the weigh
 codes mma-rows uses too); gemv, gemv_fp8, gemv_bf16 and gemv_int4 call it for their format."""
 import torch
 
+from ._crit_formats import ops_for
 from ._ops import ops
 from .triton_gemv import MAX_ROWS as TRITON_ROWS, decode, decode_fp8, gemv_triton, hardware
 from .dot_gemv import MAX_ROWS as DOT_ROWS, STREAM_PARTS, counter_count as dot_counter_count, gemv_fp8_dot, \
@@ -49,7 +50,7 @@ def gemv(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, inverse: to
     """out [M][N] (FP32 or x's dtype) = x [M][K] (M 1..16, BF16 or FP16, rows on 16-byte boundaries, K a multiple of
     32) times the NVFP4 matrix, on CUDA cores. blocked: the E4M3 block scales are in cuBLASLt's 128 x 4 tiled layout
     (what its block-scaled GEMM reads; rows padded to 128, blocks to 4) instead of row major [N][K / 16]."""
-    ops.gemv(x, codes, scales, inverse, blocked, out)
+    ops_for("nvfp4").gemv(x, codes, scales, inverse, blocked, out)
     return out
 
 
@@ -57,14 +58,14 @@ def gemv_fp8(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, out: to
     """out [M][N] (FP32 or x's dtype) = x [M][K] (M 1..16, BF16 or FP16, rows on 16-byte boundaries) times the FP8
     matrix: codes [N][K] E4M3 (float8_e4m3fn or uint8, K a multiple of 16) with scales FP32 [N] (one per row, applied
     after the sum) or uint8 E8M0 [N][K / 32] (MXFP8, each value times its power of two), on CUDA cores."""
-    ops.gemv_fp8(x, codes.view(torch.uint8), scales, out)
+    ops_for("fp8" if scales.dtype == torch.float32 else "mxfp8").gemv_fp8(x, codes.view(torch.uint8), scales, out)
     return out
 
 
 def gemv_bf16(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor):
     """out [M][N] (FP32 or BF16) = x [M][K] (M 1..16, BF16, rows on 16-byte boundaries) times w [N][K] BF16 (K a
     multiple of 8), on CUDA cores."""
-    ops.gemv_bf16(x, w, out)
+    ops_for("bf16").gemv_bf16(x, w, out)
     return out
 
 
@@ -74,7 +75,7 @@ def gemv_int4(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, zeros:
     matrix in crit's rows with a zero point a group (repack_awq, repack_gptq): codes [N][K / 2] uint8, scales FP16 and
     zeros uint8 [N][K / group], group a multiple of 32 dividing K; a value is (code - zero) * scale. On CUDA cores, FP32
     sums of exact products in the order of every other format (a row's bits independent of the rows beside it)."""
-    ops.gemv_int4(x, codes, scales, zeros, int(group), out)
+    ops_for("int4_zp").gemv_int4(x, codes, scales, zeros, int(group), out)
     return out
 
 
