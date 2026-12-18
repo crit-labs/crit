@@ -1,11 +1,14 @@
 """Published companion drafters that read the target's hidden states, as one description whatever their config format.
 
-Two drafter kinds share one runtime contract:
+Two drafter kinds share one runtime contract, and a third drafts with the target itself:
 
 - ``eagle3``: an autoregressive drafter (usually one decoder layer) whose input at position p is the target's hidden
   states at p from a few layers, concatenated and projected, with the embedding of the token at p + 1.
 - ``block``: a block drafter (DFlash, DSpark) that drafts a whole block in one non-causal pass over
   [anchor, mask x (block_size - 1)], with the same target hidden states injected as context.
+- ``adapter``: a self-drafting adapter (SoloSpec): a PEFT LoRA adapter on the target's own attention and linear-attention
+  output projections (target_modules within o_proj and out_proj), whose folder holds adapter_config.json and no
+  config.json. The target with the adapter on drafts a whole block in one pass over its own cache; no taps.
 
 Taps are residual-stream indices: tap k is the hidden state after k target decoder layers (index k of transformers'
 ``hidden_states``: 0 is the embeddings). Formats spell them differently, and this table is the one place that knows:
@@ -18,7 +21,7 @@ or top-level keys; default taps (2, L // 2, L - 3) for an L-layer target), nativ
 DSpark (a ``DSpark`` architecture); a ``DFlash2`` architecture with ``dflash_config`` is DFlash 2, a ``DSpine`` one
 DSpine (DFlash layers with a code bridge). ``Drafter.format`` names the published format, the key the library's
 drafter technique of it is registered under. Anything else is not a hidden-state
-drafter (read_drafter returns None).
+drafter (read_drafter returns None). read_adapter reads a PEFT adapter_config.json (format solospec).
 """
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,7 +30,9 @@ from pathlib import Path
 from .. import jsonfile
 from .config import CONFIG_NAME, MAX_CONFIG_BYTES, ConfigError
 
-EAGLE3, BLOCK = "eagle3", "block"
+EAGLE3, BLOCK, ADAPTER = "eagle3", "block", "adapter"
+ADAPTER_CONFIG = "adapter_config.json"
+SELF_DRAFT_MODULES = {"o_proj", "out_proj"}   # a SoloSpec adapter's targets: the output projections
 _SPECULATORS = {"eagle3": EAGLE3, "peagle": EAGLE3, "dflash": BLOCK, "dflash2": BLOCK, "dspark": BLOCK}
 
 
@@ -50,14 +55,16 @@ class Drafter:
 
     @property
     def format(self):
-        """The published format (eagle3, peagle, dflash, dflash2, dspark, dspine): the name the library's drafter technique of
+        """The published format (eagle3, peagle, dflash, dflash2, dspark, dspine, solospec): the name the library's drafter technique of
         its arithmetic is registered under (models/techniques/drafters, DRAFTERS)."""
         return self.source.split(":", 1)[-1]
 
     @property
     def drafts_per_pass(self):
         """Draft tokens one drafter pass yields: 1 for EAGLE-3 and MTP heads, block_size - 1 (or block_size) for block
-        drafters."""
+        drafters, None for a self-drafting adapter (the engine's width: one pass of the target drafts the block)."""
+        if self.kind == ADAPTER:
+            return None
         if self.kind != BLOCK:
             return 1
         return self.block_size if self.sample_from_anchor else self.block_size - 1
@@ -184,9 +191,36 @@ def read_drafter(config, source=CONFIG_NAME, target_layers=None):
     return None
 
 
+def read_adapter(config, source=ADAPTER_CONFIG):
+    """The Drafter a parsed PEFT adapter_config.json describes: a self-drafting adapter (format solospec) where it is a
+    LoRA adapter on output projections only (target_modules within o_proj and out_proj), else None."""
+    if not isinstance(config, Mapping):
+        raise ConfigError(f"{source}: expected a JSON object")
+    if str(config.get("peft_type", "")).upper() != "LORA":
+        return None
+    modules = config.get("target_modules")
+    if isinstance(modules, str) or not modules or not set(modules) <= SELF_DRAFT_MODULES:
+        return None
+    _int(config.get("r"), source, "r", 1)
+    if not isinstance(config.get("lora_alpha"), (int, float)) or isinstance(config.get("lora_alpha"), bool):
+        raise ConfigError(f"{source}: key 'lora_alpha': expected a number")
+    verifier = config.get("base_model_name_or_path")
+    return Drafter(ADAPTER, (), None, None, None, None, None, None, False, False, False, None,
+                   verifier if isinstance(verifier, str) else None, "peft:solospec")
+
+
 def read_drafter_file(path, target_layers=None):
-    """read_drafter over a drafter directory's config.json (or the file itself)."""
+    """read_drafter over a drafter directory's config.json (or the file itself); a directory with adapter_config.json
+    and no config.json, read_adapter over it."""
     path = Path(path)
+    if path.is_dir() and not (path / CONFIG_NAME).is_file() and (path / ADAPTER_CONFIG).is_file():
+        path = path / ADAPTER_CONFIG
+    if path.name == ADAPTER_CONFIG:
+        try:
+            config = jsonfile.read(path, max_bytes=MAX_CONFIG_BYTES)
+        except (OSError, ValueError) as error:
+            raise ConfigError(f"{path}: {error}") from None
+        return read_adapter(config, str(path))
     if path.is_dir():
         path = path / CONFIG_NAME
     try:

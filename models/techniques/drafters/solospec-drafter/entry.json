@@ -1,0 +1,29 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "solospec-drafter",
+  "category": "drafters",
+  "summary": "SoloSpec's self-drafting adapter (a drafter folder of format solospec: a PEFT LoRA adapter on the target's o_proj and out_proj) as the device draft head: the target's own trunk with the adapter on fills a whole block of drafts in one pass over the target's cache, the block's columns seeing each other, each block seeded with the last verify's soft predictions (carry)",
+  "provides": {
+    "drafters": [
+      "solospec"
+    ]
+  },
+  "source": "solospec_drafter",
+  "needs_sources": [
+    "template"
+  ],
+  "path": "models/techniques/drafters/solospec-drafter/README.md",
+  "code_path": "models/techniques/drafters/solospec-drafter/code",
+  "code_files": [
+    {
+      "path": "models/techniques/drafters/solospec-drafter/code/solospec_drafter.py",
+      "purpose": "The drafter technique (DRAFTERS), its draft head (SoloSpecHead) and the carry arithmetic both the head and the tests run (carry_top, carry_next)"
+    }
+  ],
+  "reads": {
+    "tensors": [],
+    "config": [],
+    "layout": []
+  },
+  "reads_of": "companion"
+}

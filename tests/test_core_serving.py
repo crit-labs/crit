@@ -133,10 +133,44 @@ class ResidentChatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "decode must be plain"):
             engine.generate(request(decode="greedy"), threading.Event())
 
+    def test_a_predicted_reply_reaches_a_decoder_that_drafts_from_one_as_tokens(self):
+        """chat-prediction-v1: the request's predicted text reaches generate_tokens as prediction= token ids only on
+        an engine that sets `predicts`, never for a plain or constrained reply, and the telemetry then counts the
+        drafts taken from it. Any other engine leaves it unread: the reply and the telemetry are those without it."""
+        engine = Decoder(self.context, self.model)
+        seen = []
+
+        def decode(ids, max_new_tokens, sampling, on_tokens, cancelled, plain=False, prediction=None, constraint=None):
+            seen.append(prediction)
+            tokens, timing = Decoder.generate_tokens(engine, ids, max_new_tokens, sampling, on_tokens, cancelled)
+            return tokens, dict(timing, **({} if prediction is None else {"prediction_drafted": 3,
+                                                                         "prediction_accepted": 2}))
+        engine.generate_tokens = decode
+        predicted = request(prediction="Hi there, friend")
+        plain = engine.generate(request(), threading.Event())
+        found = engine.generate(predicted, threading.Event())          # predicts is off: unread
+        self.assertEqual(seen, [None, None])
+        self.assertEqual((found["assistant"], found["telemetry"]), (plain["assistant"], plain["telemetry"]))
+        engine.predicts = True
+        found = engine.generate(predicted, threading.Event())
+        self.assertEqual(seen[-1], engine.text.tokenizer.encode("Hi there, friend", add_special_tokens=False))
+        self.assertEqual(found["assistant"], plain["assistant"])
+        self.assertEqual((found["telemetry"]["prediction_drafted"], found["telemetry"]["prediction_accepted"]), (3, 2))
+        self.assertEqual(reply(found, dict(predicted, limits={"max_output_tokens": 8, "kv_tokens": 4096,
+                                                              "timeout_seconds": 60}))[1]["prediction_accepted"], 2)
+        engine.plain = engine.constraints = True
+        for extra in ({"decode": "plain"}, {"response_format": {"type": "json_object"}}, {"prediction": ""}):
+            with self.subTest(extra=extra):
+                found = engine.generate(request(**{"prediction": "Hi there", **extra}), threading.Event())
+                self.assertIsNone(seen[-1])
+                self.assertNotIn("prediction_drafted", found["telemetry"])
+        with self.assertRaisesRegex(ValueError, "predicted reply's text"):
+            engine.generate(request(prediction={"type": "content", "content": "Hi"}), threading.Event())
+
     def test_capabilities_follow_the_template_and_the_decoder(self):
         engine = Decoder(self.context, self.model)
         self.assertEqual(capabilities(engine.text, Decoder.sampling),
-                         ["chat-json-v1", "chat-resident-v1", "chat-fit-output-v1", "chat-stream-v1",
+                         ["chat-json-v1", "chat-resident-v1", "chat-fit-output-v1", "chat-prediction-v1", "chat-stream-v1",
                           "chat-config-v1", "chat-continue-v1", "completion-v1", "chat-tokenize-v1", "chat-tools-v1",
                           "chat-tool-stream-v1", "chat-sampling-temperature-v1",
                           "chat-sampling-seed-v1"])

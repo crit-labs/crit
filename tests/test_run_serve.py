@@ -227,6 +227,50 @@ class StartItemTests(unittest.TestCase):
         self.assertEqual([start["seconds"] for start in found.starts], [9.0])
 
 
+class WarmedTests(unittest.TestCase):
+    """Served.warmed: an engine loaded crit serve's way (its round captures and some warm requests after it opened,
+    telemetry load.warming) is measured once they are done, as a served engine's first requests come after them."""
+
+    def served(self):
+        found = served.Served.__new__(served.Served)
+        self.logged = []
+        found.log = self.logged.append
+        return found
+
+    def test_waits_while_the_engine_warms_and_not_for_one_that_cannot_say(self):
+        reports = [{"load": {"warming": True}}, {"load": {"warming": True}}, {"load": {"warming": False}},
+                   {"load": {"warming": True}}]
+
+        class Engine:
+            def telemetry(self):
+                return reports.pop(0)
+        self.served().warmed(Engine(), poll=0)
+        self.assertEqual(len(reports), 1, "it read until the engine had warmed, and no further")
+
+        class Silent:
+            asked = 0
+
+            def telemetry(self):
+                self.asked += 1
+                return None
+        silent = Silent()
+        self.served().warmed(silent, poll=0)
+        self.assertEqual(silent.asked, 3)
+
+        class Captured:   # an engine that captured in its load reports no warming
+            def telemetry(self):
+                return {"load": {}}
+        self.served().warmed(Captured(), poll=0)
+
+    def test_an_engine_that_never_ends_warming_is_measured_at_the_bound(self):
+        class Engine:
+            def telemetry(self):
+                return {"load": {"warming": True}}
+        found = self.served()
+        found.warmed(Engine(), seconds=0, poll=0)
+        self.assertIn("still captures its rounds", self.logged[0])
+
+
 class CloseItemTests(unittest.TestCase):
     """close_returns_memory: every engine close a check made in the resident host, as crit serve reports each one
     (last_close), read into Served.closes once per close."""

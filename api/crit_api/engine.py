@@ -17,6 +17,7 @@ from crit.run.store import ROOT, RunStore
 
 from crit_core.serving import (COMPLETION_CAPABILITY, CONCURRENT_CAPABILITY, CONSTRAINTS_CAPABILITY,
                                CONTINUE_CAPABILITY, FIT_OUTPUT_CAPABILITY, GRAMMAR_CAPABILITY, IMAGES_CAPABILITY,
+                               PREDICTION_CAPABILITY,
                                MIN_LOGPROB, PLAIN_CAPABILITY, PROMPT_CACHE_CAPABILITY, REQUEST_FACTS, SCORE_CAPABILITY, STREAM_CAPABILITY,
                                THINKING_BUDGET_CAPABILITY,
                                TOKENIZE_CAPABILITY, unpacked_scores)
@@ -95,7 +96,9 @@ def telemetry(value, request):
     Optional accepted (drafts accepted in each of those rounds), drafted (drafts made in each, for an engine whose
     draft width varies), verify_ms and draft_ms (device time in verify passes and draft steps) pass through for Eval's
     headroom, and so do expert_reads and expert_hits (the decode's routed expert reads and those the device's expert
-    cache served), which Eval's memory tiers price an offloading engine's floor at."""
+    cache served), which Eval's memory tiers price an offloading engine's floor at. prediction_drafted and
+    prediction_accepted, together and only for a request that carried a prediction: the drafts taken from it, and
+    those of them the target accepted."""
     keys(value, {"prompt_tokens", "output_tokens", "prefill_tokens", "prefill_ms",
                  "decode_tokens", "decode_ms", "ttft_ms", "missing"}, {"decode_rounds", *REQUEST_FACTS})
     prompt = number(value["prompt_tokens"], "prompt tokens", 1, request["limits"]["kv_tokens"], integer=True)
@@ -147,6 +150,13 @@ def telemetry(value, request):
     if "expert_reads" in value:
         reads = number(value["expert_reads"], "expert reads", 0, 1 << 62, integer=True)
         number(value["expert_hits"], "expert hits", 0, reads, integer=True)
+    if ("prediction_drafted" in value) != ("prediction_accepted" in value):
+        raise ValueError("Prediction drafts and those accepted go together")
+    if "prediction_drafted" in value:
+        if "prediction" not in request:
+            raise ValueError("Prediction drafts are reported for a request that carried a prediction")
+        drafted = number(value["prediction_drafted"], "prediction drafts", 0, 1 << 62, integer=True)
+        number(value["prediction_accepted"], "accepted prediction drafts", 0, min(drafted, output), integer=True)
     return value | rates
 
 
@@ -726,7 +736,7 @@ class ServedEngine:
                  sampling=None, tool_options=None, on_tools=None, on_reasoning=None, on_started=None, logprobs=None,
                  decode=None, template_kwargs=None, fit_output=False, on_admitted=None, priority=0, request_id=None,
                  timeout=None, continue_final_message=False, prompt=None, echo=False, thinking_tokens=None,
-                 prompt_cache=None):
+                 prompt_cache=None, prediction=None):
         """Run one request. `on_text(text)` receives each piece of accepted text as the adapter streams it.
         `response_format` (from crit_api.server.response_format or structured_outputs) goes into the request record
         for adapters that declare chat-constraints-v1, and also chat-constraints-grammar-v1 for type grammar.
@@ -738,6 +748,9 @@ class ServedEngine:
         context, and the telemetry then carries the cap it applied as max_output_tokens; continue_final_message asks
         a chat-continue-v1 adapter to continue the final assistant message, its reply only what follows it;
         thinking_tokens asks a chat-thinking-budget-v1 adapter to end the reply's reasoning after that many tokens.
+        `prediction` (text: the reply the client predicts) goes to a chat-prediction-v1 adapter, which may draft from
+        it and verifies every draft; another adapter never sees it. Either way the telemetry carries
+        prediction_drafted and prediction_accepted (0 where nothing was drafted from it).
         `prompt`, {"text"} or {"ids"} in place of messages (None), asks a completion-v1 adapter to continue a raw
         prompt without the chat template; with `echo` the reply also returns the prompt, and with logprobs its rows
         (from a chat-score-v1 adapter's score path).
@@ -803,6 +816,8 @@ class ServedEngine:
                 extra["prompt_cache"] = bool(prompt_cache)
             if continue_final_message:
                 extra["continue_final_message"] = True
+            if prediction and PREDICTION_CAPABILITY in capabilities:
+                extra["prediction"] = prediction
             try:
                 applied = sampling_options(sampling or {}, spec["capabilities"])
                 extra.update(validate_tool_options(tool_options or {}, spec["capabilities"]))
@@ -842,6 +857,8 @@ class ServedEngine:
             if status != "completed":
                 return status, None, None
             assistant, measured = replied
+            if prediction is not None:   # a hint the engine left unread counts no drafts
+                measured = {"prediction_drafted": 0, "prediction_accepted": 0, **measured}
             return "completed", assistant, measured
         finally:
             self.lock.release()

@@ -1,0 +1,101 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "householder-recurrence",
+  "title": "The DeltaProduct recurrence: several gated delta-rule updates a token (a product of Householder transforms) over recurrent-state-recovery's pools",
+  "description": "A gated DeltaProduct layer takes a fixed number of gated delta-rule updates a token (the decay on the first, the query read on the last): the token's state transition is a product of generalized Householder transforms. This plugin runs recurrent-state-recovery's pooled gated-delta recurrence (the column scan, its deferred commit, the chunked prefill, crit's kernel recurrent-scans where it builds, a torch formula otherwise) over sub-tokens, `steps` a token: the state lives in a pool whose rows hold steps x the tokens (a verify window of w + 1 tokens is steps x (w + 1) columns; accept and a round's commit keep steps x the tokens), the causal convolution's window in a second pool that counts tokens. The model hands the recurrence steps rows a token and reads every steps-th output; its block sets steps (householder()) before the pools are made. Without steps (1) it is the plain pooled recurrence.",
+  "fills": [
+    "recurrence"
+  ],
+  "provides": [
+    "rounds:recurrence",
+    "prompts:recurrence"
+  ],
+  "reference": [
+    "sequential-recurrence"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "options": {
+    "steps": {
+      "type": "int",
+      "default": 1,
+      "min": 1,
+      "max": 8,
+      "description": "the updates a token takes (the model's block sets its own before the pools are made)"
+    },
+    "prompt_rows": {
+      "type": "choice",
+      "default": "auto",
+      "choices": [
+        "auto",
+        "chunked",
+        "scan"
+      ],
+      "description": "sequential-recurrence's: which prompt rows run the exact column scan (auto: the level the engine asks of its prompt rows)"
+    },
+    "exact_rows": {
+      "type": "int",
+      "default": 512,
+      "min": 0,
+      "max": 12288,
+      "description": "prompt rows of at most this many sub-tokens run the exact column scan, longer ones the chunked prefill (a prompt chunk of n tokens is steps x n sub-tokens)"
+    },
+    "chunk_fp32": {
+      "type": "bool",
+      "default": true,
+      "description": "sequential-recurrence's"
+    },
+    "prefill": {
+      "type": "choice",
+      "default": "auto",
+      "choices": [
+        "auto",
+        "tensor_cores",
+        "fp32"
+      ],
+      "description": "sequential-recurrence's: recurrent-scans' chunked prefill for rows past exact_rows (auto: fp32)"
+    },
+    "scan": {
+      "type": "choice",
+      "default": "pool-delta-pipe",
+      "choices": [
+        "pool-delta-pipe",
+        "pool-delta"
+      ],
+      "description": "sequential-recurrence's: recurrent-scans' structure for the scanned rows"
+    },
+    "commit": {
+      "type": "choice",
+      "default": "deferred",
+      "choices": [
+        "deferred",
+        "checkpoints",
+        "recompute"
+      ],
+      "description": "sequential-recurrence's: how a captured round keeps its accepted prefix"
+    },
+    "kernels": {
+      "type": "bool",
+      "default": true,
+      "description": "run the rows through crit's kernel recurrent-scans where it builds; false: the torch formula"
+    },
+    "elastic": {
+      "type": "bool",
+      "default": false,
+      "description": "sequential-recurrence's: the pools' per-sequence entries in a paged range of device memory"
+    }
+  },
+  "kernels": [
+    {
+      "name": "recurrent-scans",
+      "fallback": "the column scan, its commit replay and the causal convolution in torch (recurrent-state-recovery's device_states.py), capture-safe, a row at a time"
+    }
+  ],
+  "sources": {
+    "householder": "code",
+    "recurrence": "../recurrent-state-recovery/code"
+  },
+  "entry": "plugin.py:create"
+}

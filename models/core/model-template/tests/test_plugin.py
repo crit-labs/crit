@@ -737,6 +737,35 @@ class CheckpointTests(PluginTestCase):
             import gc
             gc.collect()
 
+    def test_fp8_matrices_each_with_its_own_tensor_scale_stack_as_rows_with_that_scale(self):
+        # ModelOpt stores one scale per FP8 matrix, and two matrices of one input (a gated delta layer's qkv and z)
+        # may differ: stacked, the codes stay as stored and every row keeps its own matrix's scale (fp8:channel).
+        try:
+            import torch
+            from safetensors.torch import save_file
+        except ImportError:
+            self.skipTest("torch and safetensors")
+        import tempfile
+        checkpoint = template("checkpoint")
+        a, b = torch.randn(3, 32).to(torch.float8_e4m3fn), torch.randn(2, 32).to(torch.float8_e4m3fn)
+        with tempfile.TemporaryDirectory() as folder:
+            save_file({"a.weight": a, "a.weight_scale": torch.tensor(0.5), "b.weight": b,
+                       "b.weight_scale": torch.tensor(0.25), "c.weight": b.clone(), "c.weight_scale": torch.tensor(0.5)},
+                      str(Path(folder) / "model.safetensors"))
+            ck = checkpoint.Checkpoint(Path(folder))
+            matrices = checkpoint.Matrices(ck, None, {}, "cpu")
+            self.assertEqual(matrices.format("a"), "fp8:tensor")
+            kind, stacked = matrices.stacked(["a", "b"])
+            self.assertEqual(kind, "fp8:channel")
+            self.assertTrue(torch.equal(stacked["weight"].view(torch.uint8), torch.cat([a, b]).view(torch.uint8)))
+            self.assertEqual(stacked["scale"].tolist(), [0.5, 0.5, 0.5, 0.25, 0.25])
+            kind, same = matrices.stacked(["a", "c"])   # one scale for both: still one for the stack
+            self.assertEqual((kind, same["scale"].dim(), float(same["scale"])), ("fp8:tensor", 0, 0.5))
+            ck.close()
+            del matrices, stacked, same
+            import gc
+            gc.collect()
+
     def test_expert_stacks_under_a_layouts_names_read_as_stored(self):
         # A checkpoint that names its tensors its own way (the layout's `names`) and stores its experts as two stacks:
         # NVFP4 whose factor is an amax over a denominator, one amax an expert, with each gate row beside its up row;
@@ -1200,9 +1229,12 @@ class ExactnessTests(PluginTestCase):
         def block(decode, prompt):
             return SimpleNamespace(exactness=lambda: {"decode": decode, "prompt": prompt})
         glue = SimpleNamespace()   # a block without exactness(): element-wise glue, the slots' rows
-        model.residual = glue
+        model.residual, model.images = glue, None
         model.decoder = [SimpleNamespace(mixer=glue, ffn=glue, before=[])]
         self.assertEqual(model.exactness(), {"decode": None, "prompt": None})
+        model.images = block(None, "repeatable")   # the layout's images block states its prompt rows too
+        self.assertEqual(model.exactness(), {"decode": None, "prompt": "repeatable"})
+        model.images = None
         model.decoder = [SimpleNamespace(mixer=block("row-exact", "exact"), ffn=glue, before=[]),
                          SimpleNamespace(mixer=block("row-exact", "repeatable"), ffn=block(None, None),
                                          before=[block("declared", "declared")])]
@@ -1253,6 +1285,29 @@ class ExactnessTests(PluginTestCase):
                 self.assertEqual(block.exactness(), dict(zip(("decode", "prompt"), levels)))
                 self.assertTrue(torch.equal(block.forward(h, None), (h.bfloat16() * 2).to(h.dtype)))
                 self.assertEqual(calls, shapes)
+
+
+class PredictionTests(PluginTestCase):
+    def test_a_round_slot_is_bound_with_its_requests_predicted_reply(self):
+        """A request's predicted reply (StepRequest.prediction) goes to the round driver with the slot's tokens, for a
+        drafter that drafts from one; a plain request and a replay draft nothing from it."""
+        from types import SimpleNamespace
+        model = template("model")
+        bound = []
+        rounds = SimpleNamespace(bind=lambda *arguments, **keywords: bound.append(keywords))
+
+        def request(**extra):
+            return SimpleNamespace(**{"sampling": {}, "output_tokens": 8, "stop_tokens": [], "logprobs": None,
+                                      "replay": None, "plain": False, "prediction": None, **extra})
+        for extra, want in (({"prediction": [5, 6, 7]}, [5, 6, 7]), ({}, None), ({"prediction": [5], "plain": True}, None),
+                            ({"prediction": [5], "replay": [1, 2]}, None)):
+            with self.subTest(extra=extra):
+                composed = SimpleNamespace(slots=[], draft_head=None, rounds=rounds, width=2)
+                session = SimpleNamespace(slot=None, request=request(**extra), prompt=[1, 2, 3], pending=4, outputs=[4],
+                                          handle=1)
+                model.ComposedModel._bind(composed, session)
+                self.assertEqual((bound[-1]["prediction"], bound[-1]["tokens"], bound[-1]["outputs"]),
+                                 (want, [1, 2, 3, 4], 1))
 
 
 if __name__ == "__main__":

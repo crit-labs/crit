@@ -84,8 +84,9 @@ Use github.com/crit-labs/crit to optimize my own inference engine in <engine_ref
 > [`crit-labs/mtp3-exact-prompt-rows`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp3-exact-prompt-rows),
 > [`crit-labs/block-drafter-fp4-experts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/block-drafter-fp4-experts),
 > [`crit-labs/expert-cache-keep7-mtp3`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/expert-cache-keep7-mtp3),
-> [`crit-labs/cpu-split-keep12`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/cpu-split-keep12) and
-> [`crit-labs/mtp-rate-captured-2k-chunks`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-captured-2k-chunks).
+> [`crit-labs/cpu-split-keep12`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/cpu-split-keep12),
+> [`crit-labs/mtp-rate-captured-2k-chunks`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-captured-2k-chunks) and
+> [`crit-labs/mtp-rate-expert-offload`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-expert-offload).
 
 We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let it cook autonomously.
 
@@ -101,6 +102,7 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | **A holdout** | Nemotron 3.5 Super VL 120B, an architecture crit had never seen (Mamba-2, relu² latent experts): the agent wrote its model plugin and kernel support into crit's library and reached 43.0 tok/s sampled decode at 200,000 tokens, certified |
 | **Fits VRAM, built for speed** | Qwen4-35B-A3B NVFP4 with exactness relaxed: 442.1 tok/s sampled decode, 9,824 tok/s prefill and a 161 ms first token (51 ms on a chat prompt) at 200,000 tokens, certified after 8h 19m and five candidates; 2,048-token prompt chunks captured as CUDA graphs and draft widths chosen by rate carried it |
 | **Against llama.cpp** | The same Qwen4-35B-A3B NVFP4 checkpoint on the same GPU, measured by the same crit Eval run: crit decodes 1.89x faster sampled and 1.77x greedy than llama.cpp at its best setting (MTP drafts of 2), reaches a chat prompt's first token in 51 ms against 213, and uses 45% less energy a token; llama.cpp, with Q8_0 where crit runs FP8, stays closer to BF16 (58% of the drift budget against 79%, both pass) |
+| **A second holdout** | NemoChonk-Nano-95B-A7B-Preview, with no transformers class (wide residual streams, DeltaProduct mixers, 512 latent experts): the agent ported it and wrote its model plugin: 85.5 tok/s sampled decode at 200,000 tokens, its experts in host memory, in 4h 23m; sealed built, measured in process, since Eval has no path for it yet |
 | **Next** | Gemma 4 31B (dense) |
 
 > [!CAUTION]
@@ -808,6 +810,120 @@ settings (temperature 1.0, top_p 0.95, top_k 20), the geometric mean over Eval's
 
 ---
 
+<details>
+<summary><strong>📋 [NemoChonk architecture] Wide-stream DeltaProduct MoE larger than VRAM, a holdout</strong></summary>
+
+<br />
+
+**Goal:** Build an engine for an architecture crit had never seen, a holdout, from crit and crit-eval alone.
+**Limit:** A fixed candidate budget of five, crit's own defaults for every term but the quality mode.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="16%">
+      <strong>
+
+4h 23m</strong>
+
+Development time
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+85.5 tok/s</strong>
+
+Sampled decode
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+1,493 tok/s</strong>
+
+Prefill
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+23.0 s</strong>
+
+Warm start
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
++0.9%</strong>
+
+Perplexity vs port
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+98%</strong>
+
+Top-1 agreement
+    </td>
+  </tr>
+</table>
+</div>
+
+<br />
+
+`mtp-rate-expert-offload` runs NemoChonk-Nano-95B-A7B-Preview on one 32 GB RTX 5090 with 200,000 tokens of context, in
+the `speed` quality mode, from sojufx's NVFP4 repack of Mistral's checkpoint (revision `2a7dd862`): 72 sublayers over
+three wide residual streams, gated DeltaProduct mixers with three Householder updates a token, 8 sparse MQA sublayers
+whose DSA indexer picks 2,048 positions, latent shortcut MoE layers with 512 experts (10 a token), clamped relu² MLPs
+and a 3-deep MTP layer. crit had none of it and no transformers class existed: the agent ported the model to
+transformers to have a reference, then wrote `nemochonk-model` and `householder-recurrence` as the engine's own plugins
+over crit's library (model-template, expert-offload, quantized-projections, greedy-head-drafter). The 51 GB of NVFP4
+experts live in host memory behind a device cache of about 41% of them; a miss is computed on the CPU or copied over
+the link. The trunk runs FP8, the KV cache FP8.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-nemochonk-holdout.svg" width="720" alt="NemoChonk-Nano: sampled decode by crit Eval speed case at temperature 1.0, from 80.9 tok/s (chat) to 96.3 (math), geometric mean 85.5; prefill by prompt length, 597 tok/s at 1K, 1,493 at 8K and about 1,440 at 200K" />
+</p>
+
+| Candidate | What changed | serve --check | State |
+| --- | --- | --- | --- |
+| 1 | The new model plugin, FP8 trunk, NVFP4 experts through expert-offload, plain decode | plugin tests, step memory, start time | check failed |
+| 2 | Plugin tests, the indexer's fixed-size score buffer, recorded decisions | start time (54.2 s) | check failed |
+| 3 | The checkpoint's MTP layer drafting at width 3 | start time (53.1 s) | check failed |
+| 4 | Draft width chosen per round by rate over 1, 2 and 3 | start time (50.6 s) | check failed |
+| 5 | Candidate 4 unchanged, checked under crit's fixed serve --check | every check passes, warm start 23.0 s | built |
+
+- **What shaped it:** a width-3 round costs about two plain steps (21 ms against 10.6 to 12.6), since each verify row
+  routes 10 of 512 experts on 40 MoE sublayers and brings its own cache misses, so wide drafts barely pay; narrow
+  rounds keep most of the acceptance at a fraction of the cost, and the engine chooses each round's width by rate over
+  1, 2 and 3. The start-time failures of candidates 1 to 4 were crit's: serve --check
+  judged a start crit serve never makes (graphs captured and every warm request run inside the load). crit fixed the
+  check (`212792d2`) and candidate 5, the same engine, starts warm in 23.0 s, cold in 32.2 s.
+- **The run:** 4h 23m from the build's first command to the sealed engine (the run record covers the last 3h 17m: the
+  agent ported the model and wrote the first plugin pieces before it created the run), five candidates, $65 at API list
+  prices. Open track.
+
+Not certified by `crit-eval`: Eval scores its fixed texts through a transformers class and there is none for
+`nemochonk`, so no candidate could be certified and candidate 5 is sealed `built`. Its decode comes from crit Eval's
+speed part against the served engine; its other figures from serve --check, crit smoke and measurement in process at
+batch 1 against the agent's transformers port.
+
+- **Speed:** 85.5 tok/s sampled decode at temperature 1.0 (the protocol's default; the checkpoint ships no generation
+  config), crit Eval's speed part over the served engine at 200,000 tokens, 3 seeds a case: chat 80.9, code 81.2, math
+  96.3, long-summary 84.7 (standard error 2.6%), 1.82 tokens a round, first token 1,023 ms. Four of the six speed
+  cases: agent-long's document is too short under this tokenizer and tool-call needs tools the engine does not
+  declare, so the result is partial. Prefill 597 tok/s at 1K tokens, 1,493 at 8K, about 1,440 over serve --check's
+  199,973-token prompt
+- **Quality:** on the port's fixed texts, NLL 1.858 against the port's 1.849 a token (perplexity x1.009), top-1 98%,
+  mean |Δ logp| 0.11; the greedy chat reply is the BF16 trunk's token for token; crit smoke's fluent perplexity 3.40,
+  decode-matches-prefill, causal, recall and concurrency pass at 200,000 and 49,152 tokens
+- **Drafts:** the engine's first drafts are accepted exactly where the port's MTP layer predicts the next token in
+  183 of 191 rounds (the other 8 within 1.5 logits of a tie); serve --check accepted 986 drafts over 1,058 rounds
+- **What is left:** a wider drafter pays only once a verify row's expert misses cost less (a larger device cache, or
+  verify rows that share routes); Eval needs a path for a model without a transformers class
+
+</details>
+
+---
+
 ## How `crit` works
 
 An agent builds the engine as a series of candidates. Each candidate is a complete,
@@ -875,12 +991,12 @@ in its slot as a plugin.
 
 | Bottleneck | Example entries |
 | --- | --- |
-| One token per pass | [Speculative decoding](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/mtp-decode/README.md), [draft trees](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/draft-trees/README.md), [device-side rounds](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/device-speculative-round/README.md), [EAGLE-3 and DFlash drafters](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/hidden-state-drafters/README.md) |
+| One token per pass | [Speculative decoding](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/mtp-decode/README.md), [draft trees](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/draft-trees/README.md), [device-side rounds](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/device-speculative-round/README.md), [EAGLE-3 and DFlash drafters](https://github.com/crit-labs/crit/blob/main/inference/techniques/speculation/hidden-state-drafters/README.md), [self-drafting SoloSpec adapters](https://github.com/crit-labs/crit/blob/main/models/techniques/drafters/solospec-drafter/README.md) |
 | Weight bytes per pass | [Quantized projections](https://github.com/crit-labs/crit/blob/main/inference/techniques/projections/quantized-projections/README.md), on crit's GEMM and GEMV [kernels](https://github.com/crit-labs/crit/blob/main/kernels/README.md) |
 | Long context | [Attention state](https://github.com/crit-labs/crit/blob/main/inference/techniques/attention/attention-state/README.md), [prefix checkpoints](https://github.com/crit-labs/crit/blob/main/inference/techniques/memory/checkpoint-storage/README.md), [prompt-step budgets](https://github.com/crit-labs/crit/blob/main/inference/core/python/crit_plugins/steps.py) |
 | Model larger than VRAM | Recon names the placement scenario. Sparse models: a [device expert cache](https://github.com/crit-labs/crit/blob/main/inference/techniques/experts/device-expert-cache/README.md) with [expert residency](https://github.com/crit-labs/crit/blob/main/inference/techniques/experts/expert-residency/README.md) and the checkpoint's drafter from the first candidate, misses [computed on the CPU](https://github.com/crit-labs/crit/blob/main/inference/techniques/experts/host-expert-arithmetic/README.md) or copied by [measured dispatch](https://github.com/crit-labs/crit/blob/main/inference/techniques/experts/heterogeneous-expert-dispatch/README.md); dense models: [dense layer offload](https://github.com/crit-labs/crit/blob/main/inference/techniques/memory/dense-layer-offload/README.md) |
 | Embedding and n-gram tables | [Lookup table rows](https://github.com/crit-labs/crit/blob/main/inference/techniques/memory/lookup-table-rows/README.md): rows read on demand from disk, no read-ahead |
-| Hybrid recurrent layers | [Recurrent state recovery](https://github.com/crit-labs/crit/blob/main/inference/techniques/recurrence/recurrent-state-recovery/README.md) |
+| Hybrid recurrent layers | [Recurrent state recovery](https://github.com/crit-labs/crit/blob/main/inference/techniques/recurrence/recurrent-state-recovery/README.md), [DeltaProduct's Householder recurrence](https://github.com/crit-labs/crit/blob/main/inference/techniques/recurrence/householder-recurrence/README.md) |
 
 All entries are in the [full guide](https://github.com/crit-labs/crit/blob/main/inference/README.md), or run `crit inference search <query>`.
 

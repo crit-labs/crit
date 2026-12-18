@@ -60,3 +60,23 @@ class ExactnessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkspaceTests(unittest.TestCase):
+    def test_the_selection_scores_into_one_size_whatever_the_step_holds(self):
+        # Sized to each step's tokens and blocks, the kernel's buffer took a new size at every prompt chunk of a
+        # growing sequence, and Core's step pool kept a segment of each: one size keeps one.
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        from types import SimpleNamespace
+        from crit.models import mounted
+        block = mounted("indexed_attention").IndexedAttention.__new__(mounted("indexed_attention").IndexedAttention)
+        block.m = SimpleNamespace(torch=torch)
+        sizes = {block._workspace("cpu", blocks).numel() for blocks in (16, 300, 4096)}
+        self.assertEqual(sizes, {block.score_bytes // 4})
+        self.assertEqual(block._workspace("cpu", 16).dtype, torch.float32)
+        # a bound below one token's scores (a test's score_bytes of 1: a token a group) still holds that token's
+        block.score_bytes = 1
+        self.assertEqual(block._workspace("cpu", 16).numel(), 16)

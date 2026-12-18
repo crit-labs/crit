@@ -46,6 +46,10 @@
   "provides": [
     "draft:head",
     "draft:head-device",
+    "inputs:images",
     "taps:hidden-states"
+  ],
+  "images_when": [
+    "section:vision_config"
   ]
 }

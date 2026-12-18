@@ -23,15 +23,20 @@ from pathlib import Path
 
 # A warm start's budget: crit run serve --check and crit Eval say when a start that built nothing took longer.
 WARM_BUDGET_SECONDS = 30.0
+# The cache-home folder of the loads' kept check answers (crit_core.engine.kept_checks).
+LOAD_CHECKS = "load-checks"
 
 
 def cache_folders(plugin_cache=None):
     """name -> the folder of each cache a load may add to: crit's kernels (CRIT_KERNEL_CACHE, else the cache home's),
     Triton's (TRITON_CACHE_DIR, else ~/.triton/cache), torch's extensions (TORCH_EXTENSIONS_DIR, where set or torch's
-    builder is already imported) and the plugin cache the load is given (None: none)."""
+    builder is already imported), the load's kept check answers (crit_core.engine.LOAD_CHECKS: a load that writes
+    them ran the sizing requests every later start of the engine skips) and the plugin cache the load is given
+    (None: none)."""
     from crit_core import cache_home
     found = {"crit_kernels": Path(os.environ.get("CRIT_KERNEL_CACHE") or cache_home("kernels")),
-             "triton": Path(os.environ.get("TRITON_CACHE_DIR") or Path.home() / ".triton" / "cache")}
+             "triton": Path(os.environ.get("TRITON_CACHE_DIR") or Path.home() / ".triton" / "cache"),
+             "load_checks": cache_home(LOAD_CHECKS)}
     extensions = os.environ.get("TORCH_EXTENSIONS_DIR")
     if not extensions:
         try:

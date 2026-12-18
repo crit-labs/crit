@@ -28,6 +28,8 @@ covers at least `threshold` tokens become the copy).
 """
 import torch
 
+from . import prompt_copy
+
 PAD = -1
 
 
@@ -73,16 +75,34 @@ class HistoryCopies:
         self.ends = torch.zeros(slots, **long)   # each slot's tokens so far in the ring (recall included)
         self.offsets = torch.arange(capacity, **long)
         self.back = torch.arange(1, max(longest, history_window) + 1, **long)
+        # A slot's predicted reply (bind's prediction): the ring positions it holds, [start, end), and how many of
+        # the last proposal's copied tokens came from there (propose writes it, for the round's counters).
+        self.prediction_start = torch.zeros(slots, **long)
+        self.prediction_end = torch.zeros(slots, **long)
+        self.sourced = torch.zeros(slots, **long)
+        self.cuts = {}   # slot -> (recalled tokens, prompt tokens) where a prediction sits between its own tokens
 
     # Slots ------------------------------------------------------------------------------------------------------
-    def bind(self, slot, tokens, recall=()):
+    def bind(self, slot, tokens, recall=(), prediction=(), outputs=1):
         """Round slot `slot` holds a sequence whose tokens so far are `tokens` (the pending token last): its
         prompt for the copies' prompt rule, after `recall` (past text held before it, prompt to the rule too; outside
-        a capture)."""
-        room = max(0, self.span - len(tokens) - self.window)
+        a capture). prediction: the reply the request predicts, held after the prompt (the tokens before the last
+        `outputs`) as prompt_copy.hold_prediction places it, its head where it does not fit the searched span."""
+        tokens = list(tokens)
+        own, prediction, lead = prompt_copy.hold_prediction(
+            tokens, prediction, min(outputs, len(tokens)), max(self.longest, self.history_window),
+            self.span - self.window)
+        extra = len(prediction) + len(lead)
+        room = max(0, self.span - len(tokens) - self.window - extra)
         recall = list(recall)[len(recall) - room:] if recall and room else []   # the nearest the context
-        self.shift[slot] = len(recall)
-        tokens = recall + list(tokens)
+        self.shift[slot] = len(recall) + extra
+        self.prediction_start[slot] = len(recall) + own
+        self.prediction_end[slot] = len(recall) + own + len(prediction)
+        self.sourced[slot] = 0
+        self.cuts.pop(slot, None)
+        if prediction:
+            self.cuts[slot] = (len(recall), own)
+        tokens = recall + tokens[:own] + prediction + lead + tokens[own:]
         n = len(tokens)
         self.ends[slot] = n
         found = torch.full((self.capacity,), PAD, dtype=torch.int64)
@@ -98,16 +118,28 @@ class HistoryCopies:
         self.prompt_end[target] = self.prompt_end[source]
         self.shift[target] = self.shift[source]
         self.ends[target] = self.ends[source]
+        self.prediction_start[target] = self.prediction_start[source]
+        self.prediction_end[target] = self.prediction_end[source]
+        self.sourced[target] = self.sourced[source]
+        self.cuts.pop(target, None)
+        if source in self.cuts:
+            self.cuts[target] = self.cuts[source]
 
     def history(self, slot):
-        """The slot's own tokens (recall left out) as the ring holds them, read back to the host (outside a capture;
-        the most recent `capacity` of them)."""
+        """The slot's own tokens (recall and a prediction left out) as the ring holds them, read back to the host
+        (outside a capture; the most recent `capacity` positions' of them)."""
         end, shift = int(self.ends[slot]), int(self.shift[slot])
-        start = max(shift, end - self.capacity)
-        if end <= start:
-            return []
-        positions = torch.arange(start, end, device=self.device) % self.capacity
-        return self.ring[slot].index_select(0, positions).tolist()
+        spans = [(shift, end)]
+        if slot in self.cuts:   # the prompt, then the outputs past the prediction and its lead
+            recalled, own = self.cuts[slot]
+            spans = [(recalled, recalled + own), (shift + own, end)]
+        found = []
+        for start, stop in spans:
+            start = max(start, end - self.capacity)
+            if stop > start:
+                positions = torch.arange(start, stop, device=self.device) % self.capacity
+                found += self.ring[slot].index_select(0, positions).tolist()
+        return found
 
     def commit(self, view):
         """The round's emitted tokens into each row's history: positions frontier - n_emitted + 1 .. frontier (the
@@ -173,6 +205,10 @@ class HistoryCopies:
         found = key.gather(1, best[:, None])[:, 0] > 0
         count = torch.where(found, reach_left.gather(1, best[:, None])[:, 0], torch.zeros_like(best))
         source = positions.gather(1, best[:, None])[:, 0] + w                  # the copy's first position
+        # How many of the copied tokens are the slot's predicted reply's (0 for a slot without one).
+        start, stop = self.prediction_start[:rows], self.prediction_end[:rows]
+        inside = found & (source >= start) & (source < stop)
+        self.sourced[:rows] = torch.where(inside, torch.minimum(count, stop - source), torch.zeros_like(count))
         column = torch.arange(max(width, 1), **long)[None, :width]
         copied = self.ring[:rows].gather(1, ((source[:, None] + column).clamp(min=0)) % cap)
         copies = torch.where(column < count[:, None], copied, torch.full_like(copied, PAD))
@@ -186,14 +222,16 @@ class HistoryCopies:
         return copies, count, matched
 
 
-def override(view, copies, counts, matched, threshold):
+def override(view, copies, counts, matched, threshold, sourced=None):
     """Where a row's copy match covers at least `threshold` tokens, its first counts[row] drafts become the copied
     tokens, and in sampled rounds their laws are cleared (a copy is drawn from no law: its column is verified by the
-    target's own draw); capture-safe."""
+    target's own draw); capture-safe. sourced ([rows], HistoryCopies.sourced): zeroed where the copy is not used."""
     rows, width = view.rows, view.width
     if not width:
         return
     column = torch.arange(width, device=copies.device)[None, :]
+    if sourced is not None:
+        sourced.mul_((matched >= threshold).long())
     use = (matched >= threshold)[:, None] & (column < counts[:, None])
     drafts = view.drafts[:rows, :width]
     drafts.copy_(torch.where(use, copies[:, :width], drafts))

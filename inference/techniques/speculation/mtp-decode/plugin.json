@@ -2,7 +2,7 @@
   "schema": "crit-plugin-v1",
   "id": "mtp-decode",
   "title": "Prompt and history copy drafts: the continuation of the context's last tokens",
-  "description": "mtp-decode's PromptCopyIndex: the longest earlier continuation of the last `window` tokens, from the prompt or (with a longer match) the output, bounded per round. Needs no draft model; with override, the model's draft head drafts and long copies replace its first drafts. Inside captured decode rounds the copies come from each round slot's token history on the device (draft:device, code/device_drafts.py), with no host between rounds; a copied draft has no law (in sampled rounds its column is verified by the target's own draw).",
+  "description": "mtp-decode's PromptCopyIndex: the longest earlier continuation of the last `window` tokens, from the prompt or (with a longer match) the output, bounded per round. Needs no draft model; with override, the model's draft head drafts and long copies replace its first drafts. Inside captured decode rounds the copies come from each round slot's token history on the device (draft:device, code/device_drafts.py), with no host between rounds; a copied draft has no law (in sampled rounds its column is verified by the target's own draw). A request's predicted reply (draft:prediction, the OpenAI field `prediction`) is one more text the copies continue, held after the prompt; the request's facts count the drafts taken from it and those accepted.",
   "fills": [
     "drafter"
   ],
@@ -11,7 +11,8 @@
     "cuda"
   ],
   "provides": [
-    "draft:device"
+    "draft:device",
+    "draft:prediction"
   ],
   "options": {
     "window": {

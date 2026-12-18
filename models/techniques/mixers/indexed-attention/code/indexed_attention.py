@@ -276,6 +276,13 @@ class IndexedAttention(Attention):
         both = torch.cat([picked.to(torch.int32), torch.full_like(tail, -1)[:, None]], dim=1)
         return both.scatter_(1, (picked >= 0).sum(dim=1, keepdim=True), tail[:, None])
 
+    def _workspace(self, device, blocks):
+        """The kernel selection's FP32 scores buffer: score_bytes whatever the step holds, or one token's scores over
+        its `blocks` where score_bytes holds fewer. Sized to the step's tokens and blocks (the kernel's own default)
+        it took another size at every prompt chunk as the sequence grew, and Core's step pool kept a segment of each,
+        so a long prompt's segments came to several times the tensors they held, past the step arena."""
+        return self.m.torch.empty(max(self.score_bytes // 4, blocks), dtype=self.m.torch.float32, device=device)
+
     def _ones(self, tokens, device):
         """The kernel's head weights: every one 1, as None where the kernel takes that (no launch), else a tensor."""
         if self._own_block is not None:
@@ -318,7 +325,8 @@ class IndexedAttention(Attention):
                 raise RuntimeError("model-template: a captured prompt chunk's blocks are scored by crit's kernel "
                                    "sparse-indexer, which this indexer's shape or device does not take")
             picked = self.kernel.select(q.contiguous(), store, self._ones(q.shape[0], q.device), plan.ends, self.top,
-                                        slots=plan.keys, workspace_bytes=self.score_bytes, **self._own("select", p))
+                                        slots=plan.keys, workspace=self._workspace(q.device, int(plan.keys.shape[0])),
+                                        **self._own("select", p))
             return self._picked(picked, p, "select")
         found = []
         for first, end, done, slots in plan.rows:
@@ -329,7 +337,8 @@ class IndexedAttention(Attention):
             elif self.kernel is not None:
                 ends = ((positions + 1) // size).to(torch.int32)
                 picked = self.kernel.select(q[first:end].contiguous(), store, self._ones(end - first, q.device), ends,
-                                            self.top, slots=slots, workspace_bytes=self.score_bytes,
+                                            self.top, slots=slots,
+                                            workspace=self._workspace(q.device, int(slots.shape[0])),
                                             **self._own("select", positions))
                 found.append(self._picked(picked, positions, "select"))
             else:

@@ -286,6 +286,46 @@ class ApiCases(ServeFixture):
         self.assertEqual(value["model"], self.run_id + "/" + self.b)
         self.assertEqual(json.loads(value["choices"][0]["message"]["content"])["calls"], 1)
 
+    def test_a_prediction_is_a_hint_the_reply_never_depends_on(self):
+        """OpenAI's `prediction` is accepted by every package: one declaring chat-prediction-v1 gets its text and
+        reports the drafts it took from it; any other never sees it, and usage counts none."""
+        declared = "chat-prediction-v1" in self.capabilities()
+        details = ({"accepted_prediction_tokens": 2, "rejected_prediction_tokens": 1} if declared
+                   else {"accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0})
+        for content, text in (("the reply", "the reply"), ([{"type": "text", "text": "the "},
+                                                             {"type": "text", "text": "reply"}], "the reply")):
+            with self.subTest(content=content):
+                response, value = self.chat("predicted", prediction={"type": "content", "content": content})
+                self.assertEqual(response.status, 200, value)
+                self.assertIsNone(response.getheader("X-Crit-Ignored-Parameters"))
+                self.assertEqual(json.loads(value["choices"][0]["message"]["content"]),
+                                 {"prediction": text if declared else None})
+                self.assertEqual(value["usage"]["completion_tokens_details"], details)
+                self.assertEqual(value["usage"]["completion_tokens"], 4)
+                self.assertEqual("prediction_drafted" in value["crit_telemetry"], True)
+        response, data = self.chat("predicted", prediction={"type": "content", "content": "the reply"}, stream=True,
+                                   stream_options={"include_usage": True})
+        chunks = [json.loads(line[6:]) for line in data.decode().split("\n\n") if line.startswith("data: {")]
+        self.assertEqual(chunks[-1]["usage"]["completion_tokens_details"], details)
+        # Without the field, or with null, usage has no prediction details; an empty prediction drafts nothing.
+        for options in ({}, {"prediction": None}):
+            response, value = self.chat("predicted", **options)
+            self.assertEqual(json.loads(value["choices"][0]["message"]["content"]), {"prediction": None})
+            self.assertNotIn("completion_tokens_details", value["usage"])
+        response, value = self.chat("predicted", prediction={"type": "content", "content": ""})
+        self.assertEqual(value["usage"]["completion_tokens_details"],
+                         {"accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0})
+        for invalid, param in (("the reply", "prediction"), ({"content": "x"}, "prediction"),
+                               ({"type": "text", "content": "x"}, "prediction"),
+                               ({"type": "content", "content": "x", "extra": 1}, "prediction"),
+                               ({"type": "content"}, "prediction.content"),
+                               ({"type": "content", "content": 3}, "prediction.content"),
+                               ({"type": "content", "content": [{"type": "image_url"}]}, "prediction.content")):
+            with self.subTest(invalid=invalid):
+                response, value = self.chat("predicted", prediction=invalid)
+                self.assertEqual((response.status, value["error"]["param"]), (400, param), value)
+        self.assertEqual(self.served.status()["engine_loads"], 1)
+
     def test_length_finish_when_the_output_cap_is_reached(self):
         response, value = self.chat("words:a b c d e", max_tokens=5)
         self.assertEqual(value["choices"][0]["finish_reason"], "length")
@@ -662,6 +702,42 @@ class FitOutputTests(ApiTests):
                 response, value = self.chat(max_tokens=invalid)
                 self.assertEqual((response.status, value["error"]["param"]), (400, "max_tokens"))
         self.assertEqual(self.served.status()["engine_loads"], 1)
+
+
+class PredictionTests(ApiCases, unittest.TestCase):
+    """A package declaring chat-prediction-v1 gets a request's predicted reply and reports the drafts taken from it
+    (ApiCases' prediction case reads what it declares); its other cases are unchanged."""
+    extra_capabilities = ("chat-prediction-v1",)
+
+
+class PredictionTelemetryTests(unittest.TestCase):
+    """An engine reports prediction drafts only for a request that carried a prediction, and no more accepted than
+    drafted or than the reply holds."""
+    request = {"request_id": "r", "candidate_id": "c", "package_sha256": "p", "prediction": "the reply",
+               "limits": {"max_output_tokens": 63, "kv_tokens": 64, "timeout_seconds": 60}}
+
+    def value(self, **telemetry):
+        return {"schema_version": 1, "record_kind": "chat_response", "request_id": "r", "candidate_id": "c",
+                "package_sha256": "p", "assistant": "hi",
+                "telemetry": {"prompt_tokens": 10, "output_tokens": 4, "prefill_tokens": 10, "prefill_ms": 1,
+                              "decode_tokens": 3, "decode_ms": 1, "ttft_ms": 1, "missing": {}, **telemetry}}
+
+    def test_prediction_drafts_are_checked(self):
+        measured = engine_reply(self.value(prediction_drafted=5, prediction_accepted=3), self.request)[1]
+        self.assertEqual((measured["prediction_drafted"], measured["prediction_accepted"]), (5, 3))
+        self.assertEqual(Api(mock.Mock()).usage(measured)["completion_tokens_details"],
+                         {"accepted_prediction_tokens": 3, "rejected_prediction_tokens": 2})
+        self.assertNotIn("prediction_drafted", engine_reply(self.value(), self.request)[1])
+        for telemetry in ({"prediction_drafted": 5}, {"prediction_accepted": 3},
+                          {"prediction_drafted": 2, "prediction_accepted": 3},      # more accepted than drafted
+                          {"prediction_drafted": 9, "prediction_accepted": 5},      # more accepted than the reply holds
+                          {"prediction_drafted": -1, "prediction_accepted": 0},
+                          {"prediction_drafted": 1.5, "prediction_accepted": 1}):
+            with self.subTest(telemetry=telemetry), self.assertRaises(ValueError):
+                engine_reply(self.value(**telemetry), self.request)
+        plain = {k: v for k, v in self.request.items() if k != "prediction"}
+        with self.assertRaisesRegex(ValueError, "carried a prediction"):
+            engine_reply(self.value(prediction_drafted=5, prediction_accepted=3), plain)
 
 
 class FittedReplyTests(unittest.TestCase):

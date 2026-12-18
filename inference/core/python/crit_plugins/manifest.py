@@ -268,7 +268,7 @@ def load_manifest(folder, _through=()):
     required = {"schema", "id", "title", "fills"}
     optional = {"entry", "provides", "needs", "needs_when", "conflicts", "options", "reference", "test_with", "sources",
                 "tests", "description", "requires", "requires_when", "devices", "kernels", "tool_format",
-                "reasoning_format", "extends", "defines", "steps", "supports"}
+                "reasoning_format", "extends", "defines", "steps", "supports", "images_when"}
     missing, unknown = required - set(data), set(data) - required - optional
     if missing or unknown:
         raise PluginError(f"{where}: " + "; ".join(
@@ -308,6 +308,12 @@ def load_manifest(folder, _through=()):
     if not isinstance(manifest["description"], str):
         raise PluginError(f"{where}: description is text")
     manifest["entry"] = _entry(data.get("entry"), manifest, folder, where)
+    # A model plugin that takes images (inputs:images) of some of the checkpoints it serves: the checkpoint facts
+    # (crit_core.engine.architecture_facts) one of which says a checkpoint carries them
+    manifest["images_when"] = _strings(data.get("images_when", []), "images_when", FACT, where)
+    if manifest["images_when"] and "inputs:images" not in manifest["provides"]:
+        raise PluginError(f"{where}: images_when names the checkpoints whose images a plugin that provides "
+                          "inputs:images takes")
     manifest["tool_format"] = _text_format("tool_format", data.get("tool_format"), manifest, folder, where)
     manifest["reasoning_format"] = _text_format("reasoning_format", data.get("reasoning_format"), manifest, folder,
                                                 where)

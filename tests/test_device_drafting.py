@@ -576,6 +576,90 @@ class CoreRoundTests(unittest.TestCase):
                     with self.subTest(mode=mode, options=options, graphs=graphs):
                         self.assertEqual(outputs, host)
 
+    def predicted(self, graphs, mode, rules, prompts, counts, predictions, width=6, options=None, vocab=40):
+        """Rounds of mtp-decode's copies with each row's predicted reply (None: none) handed to bind: (outputs,
+        rounds run until every row ended, [drafted, accepted] prediction drafts per row)."""
+        from crit_plugins.rounds import Rounds
+        options = {"window": 2, "capacity": 256, **(options or {})}
+        assembly = plugins({"drafter": "mtp-decode", "verifier": "chain-verifier", "sampler": "token-sampling"},
+                           {"mtp-decode": options}, facts=HEAD)
+        target, sampler, rows = Target(vocab, 21), assembly["sampler"], len(prompts)
+        head = Head(vocab, width, 22).like(target)
+        rounds = Rounds(target, sampler, rows=rows, widest=width, device=DEVICE, drafter=assembly["drafter"],
+                        head=head, verifier=assembly["verifier"], stops=2, vocabulary=vocab, sampled=mode == "sampled")
+        self.assertTrue(rounds.predicts)
+        self.assertEqual(rounds.counter_names, ("prediction_drafted", "prediction_accepted"))
+        if graphs:
+            rounds.capture(rows, width, mode)
+        firsts = [sampler.select([target.host(p[-1], len(p) - 1)], dict(rules[r], position=0))[0]
+                  for r, p in enumerate(prompts)]
+        for slot, (prompt, rule) in enumerate(zip(prompts, rules)):
+            rounds.bind(slot, ("sequence", slot), len(prompt), firsts[slot], counts[slot] - 1,
+                        len(prompt) + counts[slot] + width + 1, stops=(), params=rule,
+                        tokens=list(prompt) + [firsts[slot]], prediction=predictions[slot])
+        outputs, counted, ran = [[f] for f in firsts], [[0, 0] for _ in prompts], 0
+        while any(len(o) < c for o, c in zip(outputs, counts)):
+            held = [r for r in range(rows) if len(outputs[r]) >= counts[r]]
+            rounds.launch(rows, width, mode, hold=held)
+            ran += 1
+            for r, found in enumerate(rounds.read()):
+                outputs[r] += found["tokens"]
+                counted[r][0] += found["prediction_drafted"]
+                counted[r][1] += found["prediction_accepted"]
+                self.assertLessEqual(found["prediction_accepted"], found["prediction_drafted"])
+                self.assertLessEqual(found["prediction_accepted"], max(len(found["tokens"]) - 1, 0))
+            self.assertLess(ran, 400)
+        return outputs, ran, counted
+
+    def test_a_predicted_reply_drafts_the_reply_and_changes_no_token(self):
+        """A request's predicted reply (Rounds.bind's prediction) is drafts for the copy drafter: the tokens are the
+        ones decoded without it, whatever it holds, and a prediction that matches the reply takes fewer rounds. Greedy
+        rounds, and sampled rounds of copies (a copied draft has no law: the target's own draw verifies its column).
+        A sampled round over a head's chain keeps the request's law, not its tokens, whatever its drafts are."""
+        rng = random.Random(5)
+        prompts, counts = [[1, 2, 3], [4, 5, 6, 7, 8], [9, 10]], [40, 33, 26]
+        sampled = [{"temperature": 0.9, "top_k": 12, "seed": 3}, {"temperature": 1.1, "seed": 5},
+                   {"temperature": 0.8, "top_p": 0.9, "seed": 7}]
+        greedy = [{"temperature": 0.0}] * 3
+        for mode, rules, options in (("greedy", greedy, {}), ("greedy", greedy, {"override": 2}), ("sampled", sampled, {})):
+            for graphs in GRAPHS:
+                with self.subTest(mode=mode, options=options, graphs=graphs):
+                    plain, alone, counted = self.predicted(graphs, mode, rules, prompts, counts, [None] * 3,
+                                                           options=options)
+                    self.assertEqual(counted, [[0, 0]] * 3)   # no prediction: nothing drafted from one
+                    # The reply itself; the reply with an edit in its middle, as a client rewriting a text predicts
+                    # it; and other text, for one row only.
+                    exact = [reply[:] for reply in plain]
+                    edited = [reply[:len(reply) // 2] + [39] + reply[len(reply) // 2 + 1:] for reply in plain]
+                    wrong = [[rng.randrange(40) for _ in range(30)], None, exact[2]]
+                    outputs, ran, counted = self.predicted(graphs, mode, rules, prompts, counts, exact, options=options)
+                    self.assertEqual(outputs, plain)
+                    self.assertLess(ran, alone / 2)
+                    for reply, (drafted, accepted) in zip(plain, counted):
+                        self.assertGreaterEqual(accepted, len(reply) * 3 // 4)   # most of the reply came from it
+                        # a window that recurs in the reply with another continuation costs rejected drafts
+                        self.assertLessEqual(accepted, drafted)
+                    outputs, ran, counted = self.predicted(graphs, mode, rules, prompts, counts, edited, options=options)
+                    self.assertEqual(outputs, plain)
+                    self.assertLess(ran, alone)
+                    self.assertTrue(all(accepted >= len(reply) // 2 for reply, (_, accepted) in zip(plain, counted)))
+                    outputs, ran, counted = self.predicted(graphs, mode, rules, prompts, counts, wrong, options=options)
+                    self.assertEqual(outputs, plain)
+                    self.assertEqual(counted[1], [0, 0])
+                    self.assertGreater(counted[2][1], 0)
+
+    def test_a_drafter_without_the_form_leaves_a_prediction_unread(self):
+        from crit_plugins.rounds import Rounds
+        assembly = plugins({"drafter": "greedy-head-drafter", "verifier": "chain-verifier", "sampler": "token-sampling"},
+                           facts=HEAD)
+        target = Target(40, 21)
+        rounds = Rounds(target, assembly["sampler"], rows=1, widest=3, device=DEVICE, drafter=assembly["drafter"],
+                        head=Head(40, 3, 22).like(target), verifier=assembly["verifier"], stops=2, vocabulary=40)
+        self.assertFalse(rounds.predicts)
+        rounds.bind(0, "sequence", 2, 7, 5, 16, params={"temperature": 0.0}, tokens=[1, 2, 7], prediction=[3, 4, 5])
+        rounds.launch(1, 3)
+        self.assertNotIn("prediction_drafted", rounds.read()[0])
+
     def test_hidden_state_and_subset_rounds_decode_plain_greedy(self):
         """Greedy rounds emit plain greedy decoding whatever the drafts: the hidden-state drafter's mapped and cut
         drafts and the subset drafter's, held and truncated, eager and captured."""
