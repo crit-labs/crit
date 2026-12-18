@@ -936,6 +936,27 @@ class EchoDraftTests(q4.StreamsTests):
         with self.assertRaisesRegex(Exception, "never asks the model's draft head"):
             self.load({"drafter": "mtp-decode"}, mtp=True, width=2)
 
+    def test_a_requests_predicted_reply_is_drafted_and_changes_no_token(self):
+        """StepRequest.prediction through a whole engine's captured rounds: the copy drafter drafts the predicted
+        reply, the reply's tokens are the ones decoded without it (a matching prediction, another text), and the
+        request's facts count the drafts taken from it."""
+        from crit.plugins import add
+        if "mtp-decode" not in self.library:
+            type(self).library = self.library + ["mtp-decode"]
+            add(self.package / "plugins", ["mtp-decode"])
+        drafting = self.load({"drafter": "mtp-decode"}, {"mtp-decode": {"override": 1, "window": 2}}, mtp=True, width=2)
+        self.assertIs(drafting.info().get("predicts"), True)
+        for prompt in self.prompts(2, 13):
+            plain, alone = drafting.generate(prompt, 12, stop_tokens=[], sampling=GREEDY)
+            self.assertEqual((alone.get("prediction_drafted", 0), alone.get("prediction_accepted", 0)), (0, 0))
+            tokens, result = drafting.generate(prompt, 12, stop_tokens=[], sampling=GREEDY, prediction=plain)
+            self.assertEqual(tokens, plain)
+            self.assertGreater(result["prediction_accepted"], 0)
+            self.assertLessEqual(result["prediction_accepted"], result["prediction_drafted"])
+            self.assertLess(result["rounds"], alone["rounds"])
+            tokens, result = drafting.generate(prompt, 12, stop_tokens=[], sampling=GREEDY, prediction=plain[::-1])
+            self.assertEqual(tokens, plain)
+
 
 @unittest.skipIf(torch is None, "torch")
 class GgufSandwichTests(t.GgufEngines, gemma.SandwichTests):

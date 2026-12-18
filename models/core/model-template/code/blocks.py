@@ -52,6 +52,9 @@ class Context:
     def __init__(self, model, batch, groups, slots, ids=None, windows=None):
         self.model, self.batch, self.groups, self.slots = model, batch, groups, slots
         self.ids, self.windows, self.shared = ids, windows, {}
+        # A draft pass's low-rank adapters ({id(matrix): (A [in][r], scaling * B [r][out])}, BF16): the batch's `lora`
+        # (solospec-drafter's draft pass), added to those matrices' products; None for every target pass
+        self.lora = getattr(batch, "lora", None)
         self.residual = None   # the stream a layer's FFN output is added to (a residual that gives it: sandwich)
         # Whether the call the FFN's output goes to next takes an experts block's routes uncombined (crit_plugins.fused's
         # Routes): set by a residual around the FFN it adds that way (streams: the next stream_add_norm)
@@ -65,8 +68,15 @@ class Context:
 
     def mm(self, x, matrix, out_dtype=None, **hook):
         """The product of rows x and matrix over the step's row groups; hook: prologue=NAME or epilogue=(NAME, *args)
-        where fuses(matrix, NAME) said yes (crit_plugins.fused)."""
-        return self.model.rows.matmul(x, matrix, self.groups, out_dtype, **hook)
+        where fuses(matrix, NAME) said yes (crit_plugins.fused). A matrix the batch adapts (lora) adds its low-rank
+        term x A B, in FP32 where the product's dtype is not the adapter's."""
+        y = self.model.rows.matmul(x, matrix, self.groups, out_dtype, **hook)
+        found = None if self.lora is None else self.lora.get(id(matrix))
+        if found is not None:
+            a, b = found
+            low = x.to(a.dtype) @ a
+            y = self.model.torch.addmm(y, low, b) if y.dtype == b.dtype else (y.float() + (low @ b).float()).to(y.dtype)
+        return y
 
     def beside(self, fn, *args):
         """fn(*args) as a branch (crit_plugins.branches): on a second stream beside what the step queues next, where
@@ -83,8 +93,8 @@ class Context:
         call, crit_plugins.fused): the norms plugin lists the hook as fusable and every group's call takes it. The
         fused call gives the separate calls' bits, so a block that asks here computes the same rows either way."""
         from crit_plugins.fused import hook_name
-        if hook_name(hook) not in self.model.fusable:
-            return False
+        if hook_name(hook) not in self.model.fusable or (self.lora is not None and id(matrix) in self.lora):
+            return False   # an adapted matrix's hook runs apart: its low-rank term reads the hook's own rows
         key = ("fuses", hook, id(matrix))
         if key not in self.shared:
             self.shared[key] = self.model.rows.fuses(matrix, hook, self.groups)
@@ -215,6 +225,35 @@ def own_sources():
     return parent, found
 
 
+def _mounted():
+    """[(package, key)] of the model techniques the plugin's sources mount: the core's, then the own ones of the
+    model plugin that extends it (library())."""
+    parent = __package__.rsplit(".", 1)[0]
+    mounted = [(parent, key) for key, folder in sources().items()
+               if key != __package__.rsplit(".", 1)[1] and (folder / f"{key}.py").is_file()]
+    package, own = own_sources()
+    return mounted + [(package, key) for key, folder in own.items() if (folder / f"{key}.py").is_file()]
+
+
+def _registered(kind, found):
+    """`found` with every {name: class} the mounted techniques give under `kind` (BLOCKS, RESIDUALS, DRAFTERS,
+    INPUTS); a name two techniques give is refused."""
+    import importlib
+    for where, key in _mounted():
+        module = importlib.import_module(f"{where}.{key}.{key}")
+        for name, cls in getattr(module, kind, {}).items():
+            if name in found and found[name] is not cls:
+                raise ValueError(f"model-template: two techniques give the {kind.lower()[:-1]} {name}")
+            found[name] = cls
+    return found
+
+
+def input_blocks():
+    """{name: class} of the input blocks the mounted techniques give (INPUTS): what a layout's `images` names, the
+    rows a request's images take in its prompt (models/techniques/inputs)."""
+    return _registered("INPUTS", {})
+
+
 def library():
     """(blocks, residuals, drafters): {name: class} of every model technique the plugin's sources mount. A technique's
     code is the source under a key, KEY.py in its folder, which gives BLOCKS, RESIDUALS or DRAFTERS (the draft blocks
@@ -225,19 +264,5 @@ def library():
     models/cache/<family>/techniques), beside the core's; a name two techniques give is refused. The core's own
     block, transformers (fallback.py: a stateless block through the checkpoint's transformers module), is among
     them."""
-    import importlib
-    parent = __package__.rsplit(".", 1)[0]
-    mounted = [(parent, key) for key, folder in sources().items()
-               if key != __package__.rsplit(".", 1)[1] and (folder / f"{key}.py").is_file()]
-    package, own = own_sources()
-    mounted += [(package, key) for key, folder in own.items() if (folder / f"{key}.py").is_file()]
     from .fallback import BLOCKS as CORE_BLOCKS   # the core's own: the transformers fallback (fallback.py)
-    blocks, residuals, drafters = dict(CORE_BLOCKS), {}, {}
-    for where, key in mounted:
-        module = importlib.import_module(f"{where}.{key}.{key}")
-        for found, kind in ((blocks, "BLOCKS"), (residuals, "RESIDUALS"), (drafters, "DRAFTERS")):
-            for name, cls in getattr(module, kind, {}).items():
-                if name in found and found[name] is not cls:
-                    raise ValueError(f"model-template: two techniques give the {kind.lower()[:-1]} {name}")
-                found[name] = cls
-    return blocks, residuals, drafters
+    return _registered("BLOCKS", dict(CORE_BLOCKS)), _registered("RESIDUALS", {}), _registered("DRAFTERS", {})

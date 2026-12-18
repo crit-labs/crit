@@ -16,6 +16,7 @@ crit plugins add ENGINE/plugins qwen4-exp-model    # the plugin, the models core
 | [deepseek-v3-model](deepseek-v3-model/README.md) | deepseek_v3 | DeepSeek V3: latent attention, experts routed by sigmoid scores within the best groups, shared experts |
 | [gemma4-model](gemma4-model/README.md) | gemma4, gemma4_text | Gemma 4 with its mixture-of-experts block: blocks between two norms, sliding and full layers of two head shapes, a GELU-gated MLP beside GELU-gated experts |
 | [inkling2-loop-model](inkling2-loop-model/README.md) | inkling2_loop, inkling2_loop_text | Inkling 2 loop: a middle span of layers run several times, attention residuals over blocks of layers, relative attention, capped SwiGLU experts |
+| [nemochonk-model](nemochonk-model/README.md) | nemochonk | NemoChonk: three wide residual streams, gated DeltaProduct mixers, indexer-picked multi-query attention, latent shortcut experts with NVFP4 routed experts, its MTP layer drafting |
 
 | File | What it holds |
 | --- | --- |

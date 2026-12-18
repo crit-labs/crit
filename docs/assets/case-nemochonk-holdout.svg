@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 290" role="img" aria-label="NemoChonk-Nano engine: sampled decode by Eval speed case and prefill by prompt length of the served engine, not certified by crit Eval, ending at 85.5 tok/s decode and 1,440 tok/s prefill">
+<title>NemoChonk-Nano engine</title><style>svg{font-family:-apple-system,'Segoe UI',Inter,Helvetica,Arial,sans-serif}.s,.t,.n{fill:#7d8590;font-size:12px}.h{fill:#7d8590;font-size:13px;font-weight:600}.v{fill:#7d8590;font-size:12.5px;font-weight:600}.n{font-size:11px}.grid{stroke:#7d8590;stroke-opacity:.25}.axis{stroke:#7d8590;stroke-opacity:.6}.l-a{fill:none;stroke:#d0583f;stroke-width:2;stroke-linejoin:round}.d-a{fill:#d0583f}.g-a{fill:none;stroke:#d0583f;stroke-width:1.5;stroke-dasharray:2 2}</style>
+<text x="0" y="20" class="s">Decode: crit Eval's speed part over the served engine at 200K, temperature 1.0, 3 seeds a case (4 of</text>
+<text x="0" y="36" class="s">6 cases; mean: geometric). Prefill in process by prompt length (200K: serve --check's prompt).</text>
+<text x="0" y="64" class="h">Decode, sampled, by case</text>
+<line x1="44" x2="306" y1="262.0" y2="262.0" class="axis"/>
+<text x="36" y="266.0" class="t" text-anchor="end">0</text>
+<line x1="44" x2="306" y1="219.5" y2="219.5" class="grid"/>
+<text x="36" y="223.5" class="t" text-anchor="end">25</text>
+<line x1="44" x2="306" y1="177.0" y2="177.0" class="grid"/>
+<text x="36" y="181.0" class="t" text-anchor="end">50</text>
+<line x1="44" x2="306" y1="134.5" y2="134.5" class="grid"/>
+<text x="36" y="138.5" class="t" text-anchor="end">75</text>
+<line x1="44" x2="306" y1="92.0" y2="92.0" class="grid"/>
+<text x="36" y="96.0" class="t" text-anchor="end">100</text>
+<polyline points="74.0,124.5 124.5,124.0 175.0,118.0 225.5,98.3 276.0,116.7" class="l-a"/>
+<circle cx="74.0" cy="124.5" r="4.5" class="d-a"/>
+<text x="74.0" y="114.5" class="n" text-anchor="middle">chat</text>
+<circle cx="124.5" cy="124.0" r="4.5" class="d-a"/>
+<text x="124.5" y="114.0" class="n" text-anchor="middle">code</text>
+<circle cx="175.0" cy="118.0" r="4.5" class="d-a"/>
+<text x="175.0" y="108.0" class="n" text-anchor="middle">long</text>
+<circle cx="225.5" cy="98.3" r="4.5" class="d-a"/>
+<text x="225.5" y="88.3" class="n" text-anchor="middle">math</text>
+<circle cx="276.0" cy="116.7" r="4.5" class="d-a"/>
+<text x="276.0" y="106.7" class="n" text-anchor="middle">mean</text>
+<text x="300" y="280.0" class="v" text-anchor="end">85.5 tok/s</text>
+<text x="380" y="64" class="h">Prefill, by prompt length</text>
+<line x1="424" x2="686" y1="262.0" y2="262.0" class="axis"/>
+<text x="416" y="266.0" class="t" text-anchor="end">0</text>
+<line x1="424" x2="686" y1="205.3" y2="205.3" class="grid"/>
+<text x="416" y="209.3" class="t" text-anchor="end">500</text>
+<line x1="424" x2="686" y1="148.7" y2="148.7" class="grid"/>
+<text x="416" y="152.7" class="t" text-anchor="end">1000</text>
+<line x1="424" x2="686" y1="92.0" y2="92.0" class="grid"/>
+<text x="416" y="96.0" class="t" text-anchor="end">1500</text>
+<polyline points="454.0,194.3 555.0,92.8 656.0,98.8" class="l-a"/>
+<circle cx="454.0" cy="194.3" r="4.5" class="d-a"/>
+<text x="454.0" y="184.3" class="n" text-anchor="middle">1K</text>
+<circle cx="555.0" cy="92.8" r="4.5" class="d-a"/>
+<text x="555.0" y="82.8" class="n" text-anchor="middle">8K</text>
+<circle cx="656.0" cy="98.8" r="4.5" class="d-a"/>
+<text x="656.0" y="88.8" class="n" text-anchor="middle">200K</text>
+<text x="680" y="280.0" class="v" text-anchor="end">1,440 tok/s</text>
+</svg>

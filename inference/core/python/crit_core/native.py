@@ -146,7 +146,7 @@ class _Runtime(_Requests):
 
     def _generate(self, prompt, output_tokens, *, stop_tokens=None, sampling=None, replay=None, plain=False,
                   logprobs=None, on_tokens=None, cancelled=None, constraint=None, inputs=None, prompt_cache=False,
-                  decode_via_prompt=False, priority=0):
+                  decode_via_prompt=False, priority=0, prediction=None):
         """Returns (tokens, result) with result's "finish", "timing" (ms, decode_steps) and the engine's request
         facts, or (None, {"cancelled": True}) when cancelled() turned true. stop_tokens None keeps the model's;
         [] disables them. sampling: temperature, top_p, top_k, min_p, seed, penalties and logit_bias.
@@ -160,16 +160,19 @@ class _Runtime(_Requests):
         decode_via_prompt: a debug request whose decode rows the model computes as one-token prompt chunks, never in a
         native round (StepRequest.decode_via_prompt, on a model whose info says decode_via_prompt). priority: the order
         Core's runtime admits the request in while it waits for a lane, a lower value first, the oldest first among
-        equals (next_request)."""
+        equals (next_request). prediction: the tokens of the reply the caller predicts (the OpenAI field), which the
+        model's open() gets as StepRequest.prediction: a drafter may draft from them, every draft verified, so the
+        tokens returned are those of the request without them; a replay or a plain request has none."""
         if cancelled and cancelled():
             return None, {"cancelled": True}
         prompt_cache = bool(prompt_cache) and replay is None
-        if constraint is None and inputs is None and not prompt_cache:
+        prediction = None if replay is not None or plain or not prediction else [int(t) for t in prediction]
+        if constraint is None and inputs is None and not prompt_cache and prediction is None:
             return self._run(prompt, output_tokens, stop_tokens, sampling, replay, plain, logprobs, on_tokens,
                              cancelled, None, decode_via_prompt, priority)
         if replay is not None:
             raise NativeError("a replay is its own continuation: it takes no constraint or inputs")
-        holder = _Attached(None if constraint is None else self._matcher(constraint), inputs, prompt_cache)
+        holder = _Attached(None if constraint is None else self._matcher(constraint), inputs, prompt_cache, prediction)
         stopped = cancelled
         try:
             tokens, result = self._run(prompt, output_tokens, stop_tokens, sampling, replay, plain, logprobs, on_tokens,
@@ -467,14 +470,15 @@ class _TokenSet:
 class _Attached:
     """A request's state on the host side of Core's runtime (its HostAttachment): a constraint's matcher (None when
     unconstrained), the token its last row produced (appended once Core keeps it), the mask that row had and why it
-    failed (None while it keeps to the constraint); the inputs the model prepared from its prompt's images; and
-    whether the request may be served from the model's prompt cache."""
+    failed (None while it keeps to the constraint); the inputs the model prepared from its prompt's images; whether
+    the request may be served from the model's prompt cache; and the tokens of the reply it predicts."""
 
-    __slots__ = ("matcher", "inputs", "pending", "allowed", "failure", "prompt_cache")
+    __slots__ = ("matcher", "inputs", "pending", "allowed", "failure", "prompt_cache", "prediction")
 
-    def __init__(self, matcher, inputs=None, prompt_cache=False):
+    def __init__(self, matcher, inputs=None, prompt_cache=False, prediction=None):
         self.matcher, self.inputs, self.pending, self.allowed, self.failure = matcher, inputs, None, None, None
         self.prompt_cache = bool(prompt_cache)
+        self.prediction = prediction
 
     def close(self):
         if self.matcher is not None:
@@ -892,10 +896,12 @@ class NativeRounds:
 # whether the request may be served from the model's prompt cache (crit_plugins.prompt_cache: False for a request that
 # prefills every prompt token, as Eval's timed and scored ones do); and decode_via_prompt, a debug request whose decode
 # rows the model computes as one-token prompt chunks (its prompt arithmetic) and Core never runs in a native round, on a
-# model whose info says decode_via_prompt (crit smoke tells a decode gap's rounding from a fault by it).
+# model whose info says decode_via_prompt (crit smoke tells a decode gap's rounding from a fault by it); and prediction,
+# the tokens of the reply the request predicts (None: none), which a model hands its round driver for a drafter that
+# drafts from them (crit_plugins.rounds.Rounds.bind's prediction) or leaves unread.
 StepRequest = namedtuple("StepRequest",
                          "key prompt output_tokens sampling stop_tokens logprobs replay plain inputs prompt_cache "
-                         "decode_via_prompt", defaults=(None, False, False))
+                         "decode_via_prompt prediction", defaults=(None, False, False, None))
 # One scheduled row of a step: the session open() returned, its WorkBudget (crit/core.h) and, for a constrained
 # request, the tokens its next token is taken from (crit_plugins.Allowed; None: any), which the model hands its sampler
 # as the row's params["allowed"].
@@ -1204,7 +1210,8 @@ class StepEngine(_Runtime):
                            {key: options[key] for key in SAMPLING if key in options},
                            options.get("stop_tokens", []), options.get("logprobs"), options.get("replay"),
                            bool(options.get("plain")), None if holder is None else holder.inputs,
-                           bool(holder is not None and holder.prompt_cache), bool(options.get("decode_via_prompt")))
+                           bool(holder is not None and holder.prompt_cache), bool(options.get("decode_via_prompt")),
+                           None if holder is None else holder.prediction)
 
     def _held(self, attachment):
         with self._attaching:

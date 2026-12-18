@@ -71,7 +71,10 @@ So a prompt's experts are served three ways, each chosen here and none by the en
 chunks stages each layer once (the link, at the device's arithmetic rate for every chunk after); a short chunk
 copies its routed misses into the ring, or, where the CPU tier serves decode misses in the rows' own order and
 was measured the sooner, has the CPU tier compute them; and decode rows miss to the link or the CPU tier by the same
-measurement (`misses: auto`). `facts()`'s `prompts` and `reasons.misses` say which with the numbers. On a machine
+measurement (`misses: auto`). `facts()`'s `prompts` and `reasons.misses` say which with the numbers. The link's
+and the CPU tier's times size the plan and change no bit, so a package's decisions record keeps them (keyed by the
+device, the bundle size and the tier's shape) and a later start reads them instead of timing a second of copies
+(a 48 GB offloaded store's warm start 25.5 s -> 22.8 s). On a machine
 whose link and CPU tier read host memory at about the same rate (an RTX 5090 on PCIe 5.0 x16 beside a Ryzen 5
 9600: 110 to 140 us a missed expert either way) the short chunk's two ways cost the same and the link keeps it; the
 CPU's way is for a slower link, where the same measurement already sends decode misses to the CPU tier.
@@ -116,8 +119,9 @@ for tens of gigabytes, at every load. A store file is built once and reopened (`
 loads). `store_dir` names a folder for it. Without one, the plugin uses the host's plugin cache (`context.cache`, the
 `CRIT_PLUGIN_CACHE` folder: crit run sets it to `.plugin-cache` in the run's folder, so a candidate's first load
 builds the store and every later load of the run reopens it; `crit run stop` removes the folder). There the file is keyed by the checkpoint, the layout
-and the code of the package's plugins (another model plugin or other packing is another store), the cache holds one
-store a checkpoint (the others of that checkpoint are removed when a new one is built), and a new file is written
+and the code of the package's plugins (another model plugin or other packing is another store), a checkpoint's other
+stores stay until the ledger below retires them (two candidates whose model plugins differ each reopen their own,
+where removing the other rebuilt both by turns), and a new file is written
 only on a local disk and where the machine's plugin cache ledger (`crit_plugins.disk_cache`) makes room for it: every
 run's kept stores together stay under `CRIT_PLUGIN_CACHE_GIB` (default 100) and the disk keeps `CRIT_DISK_FLOOR_GIB`
 (default 50) free after the write, the least recently opened stores of any run, a run never stopped included, removed

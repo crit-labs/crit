@@ -73,6 +73,32 @@ law: in sampled rounds its column's law is cleared and the verify takes the targ
 [device_verify.py](code/device_verify.py) is this entry's verify for every row of a round (chain-verifier's
 `verify:device`): it writes each row's emitted tokens and counts, and the round driver advances its own state.
 
+## A predicted reply
+
+A request may carry the reply its client predicts (the OpenAI field `prediction`: the file an edit rewrites, a
+document to reformat). The plugin takes its tokens as one more text to copy from (`draft:prediction`:
+`seed(slot, tokens, prediction=, outputs=)` on the device, `start(sequence, tokens, prediction=, outputs=)` on the
+host), held where a reply would be (`prompt_copy.hold_prediction`):
+
+    recalled texts | prompt | prediction | the prompt's last tokens again | outputs so far
+
+The context's last `window` tokens at the first round are the prompt's end and the reply's first token, so a reply
+that begins as predicted copies the prediction from its second token on; one that diverges copies again as soon as
+its last `window` tokens occur in the prediction (after an edit, a skipped passage). The prediction counts as prompt
+(an occurrence needs the window alone) and is more recent than the prompt, so of two equally long copies the
+prediction's wins. The device ring holds the prediction's head where it does not fit the searched span with the
+prompt's last tokens, and a slot's own history (recall's store) leaves it out.
+
+Nothing about verification changes: a prediction's tokens are drafts, each verified by the target, so a greedy reply
+has the tokens it has without one and a sampled reply's copied columns take the target's own draw. With `override`
+the copy still needs a match of at least `override` tokens to replace the head's chain. The device form counts, per
+request, `prediction_drafted` (drafts copied from the prediction that a round verified) and `prediction_accepted`
+(those the target accepted) as round counters (`round_counters`), which Core sums into the request's facts and crit
+serve reports as `usage.completion_tokens_details`. In torch on the CPU, a reply of 26 to 40 tokens over a toy target
+at width 6 takes 7 rounds with its exact prediction instead of 34 (tests/test_device_drafting.py); what it saves on a
+GPU is the engine's to measure (the propose adds five elementwise operations over the round's rows, `count_round`
+five more).
+
 ## What the code supplies
 
 | File | Supplies |

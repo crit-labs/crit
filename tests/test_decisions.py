@@ -56,6 +56,39 @@ class Decisions(unittest.TestCase):
         self.assertEqual(row["source"], "measured")
         self.assertIn("another key", row["stale"])
 
+    def test_a_record_holds_a_decision_once_a_key_and_replays_each(self):
+        # A decision keyed by the context (a prompt-span calibration) recorded at the run's context and at the lower
+        # one the checks reopen at: each load replays its own, neither measures.
+        small, large = {"device": "a", "context": 49152}, {"device": "a", "context": 200000}
+        self.settle(50.0, key=large)
+        at_large = decisions.report()["decisions"]
+        decisions.use_record(None)
+        self.settle(90.0, key=small)
+        at_small = decisions.report()["decisions"]
+        rows = decisions.merge(at_large, at_small, at_large)
+        self.assertEqual([row["key"]["context"] for row in rows], [200000, 49152])
+        decisions.write(self.path, rows)
+        calls = self.calls
+        for key, choice in ((small, "link"), (large, "cpu")):
+            decisions.use_record(self.path)
+            self.assertEqual(self.settle(70.0, key=key), choice)
+            self.assertEqual(decisions.settled("offload", "misses")["source"], "recorded")
+        self.assertEqual(self.calls, calls)
+        decisions.use_record(self.path)
+        self.settle(70.0, key={"device": "a", "context": 8192})   # a context recorded at neither is measured
+        self.assertIn("another key", decisions.settled("offload", "misses")["stale"])
+        value = json.loads(self.path.read_text(encoding="utf-8"))
+        value["decisions"].append(value["decisions"][0])
+        self.path.write_text(json.dumps(value), encoding="utf-8")
+        with self.assertRaises(decisions.DecisionError):
+            decisions.read(self.path)
+
+    def test_the_record_command_measures_at_the_checks_lower_context_too(self):
+        from crit.decisions import contexts_of
+        self.assertEqual(contexts_of(None), [None])
+        self.assertEqual(contexts_of(200000), [200000, 49152])
+        self.assertEqual(contexts_of(4096), [4096])   # below the lower context's floor: one context
+
     def test_a_first_loads_measurement_is_not_replayed_and_a_warm_loads_is(self):
         with mock.patch.object(policy, "_LOADS", itertools.count(1)):
             decisions.use_record(None)                  # a process's first load: stores built, pages read cold

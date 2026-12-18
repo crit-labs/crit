@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "inference" / "core" / "python"))
 
 from crit_core.model.config import ConfigError  # noqa: E402
-from crit_core.model.drafters import BLOCK, EAGLE3, read_drafter, read_drafter_file  # noqa: E402
+from crit_core.model.drafters import ADAPTER, BLOCK, EAGLE3, read_adapter, read_drafter, read_drafter_file  # noqa: E402
 
 
 def drafting():
@@ -85,6 +85,32 @@ class DrafterFormatTests(unittest.TestCase):
             Path(folder, "config.json").write_text(json.dumps({"architectures": ["Eagle3Qwen3ForCausalLM"],
                                                                "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 2, 3]}}))
             self.assertEqual(read_drafter_file(folder).taps, (1, 2, 3))
+
+
+class AdapterTests(unittest.TestCase):
+    SOLOSPEC = {"peft_type": "LORA", "r": 128, "lora_alpha": 256, "target_modules": ["o_proj", "out_proj"],
+                "base_model_name_or_path": "org/target", "task_type": "CAUSAL_LM"}
+
+    def test_a_lora_adapter_on_output_projections_is_a_self_drafting_adapter(self):
+        d = read_adapter(self.SOLOSPEC)
+        self.assertEqual((d.kind, d.taps, d.format, d.verifier, d.drafts_per_pass), (ADAPTER, (), "solospec", "org/target", None))
+
+    def test_other_adapters_are_no_drafters_and_a_broken_one_is_refused(self):
+        self.assertIsNone(read_adapter({**self.SOLOSPEC, "target_modules": ["q_proj", "v_proj"]}))
+        self.assertIsNone(read_adapter({**self.SOLOSPEC, "peft_type": "IA3"}))
+        self.assertIsNone(read_adapter({**self.SOLOSPEC, "target_modules": "o_proj"}))
+        with self.assertRaises(ConfigError):
+            read_adapter({**self.SOLOSPEC, "r": 0})
+        with self.assertRaises(ConfigError):
+            read_adapter({**self.SOLOSPEC, "lora_alpha": "256"})
+
+    def test_reads_an_adapter_directory_and_config_json_comes_first(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "adapter_config.json").write_text(json.dumps(self.SOLOSPEC), encoding="utf-8")
+            self.assertEqual(read_drafter_file(folder).format, "solospec")
+            self.assertEqual(read_drafter_file(Path(folder) / "adapter_config.json").format, "solospec")
+            (Path(folder) / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+            self.assertIsNone(read_drafter_file(folder))
 
 
 class DraftingRuleTests(unittest.TestCase):

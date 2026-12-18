@@ -52,6 +52,10 @@ def environment(values):
                 os.environ[key] = value
 
 
+# The most Served waits for an engine's captures and warm requests after it opened (Served.warmed).
+WARMING_SECONDS = 600.0
+
+
 class Served:
     """The candidate served through crit serve. `name` names the measurement in its deadline's message, and `log`
     receives a line when an engine loads and stops; `timeout` bounds each request. `variables`: crit's own
@@ -134,13 +138,15 @@ class Served:
             self.log(f"crit serve: reloading {self.candidate_id} at {tokens:,} tokens of context "
                      + ("in a fresh host (one engine, one process)" if self.one_process else "in the same host"))
             try:
-                engine.reopen(None if tokens == self.kv_tokens else tokens, configuration=configuration)
+                with environment(self.variables):   # a fresh host starts as the engine reloads
+                    engine.reopen(None if tokens == self.kv_tokens else tokens, configuration=configuration)
             except BaseException:
                 self.closed(engine, tokens)   # a close that kept its memory refuses the reload: said here first
                 self.stop()
                 raise
             self.closed(engine, tokens)
             self.started(engine)
+            self.warmed(engine)
             return engine, server.api, server.server_address[1]
         self.stop()  # an engine that failed to open
         run_cache(self.store.directory(self.run_id))
@@ -156,12 +162,34 @@ class Served:
         with environment(self.variables):   # the host process starts as the engine loads
             engine.open()
         self.started(engine)
+        self.warmed(engine)
         api = Api(engine)
         server = Server(self.address, api)
         with self.lock:
             self.current = (engine, server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return engine, api, server.server_address[1]
+
+    def warmed(self, engine, seconds=WARMING_SECONDS, poll=.5):
+        """Wait while the engine runs what its load left for after it opened (its telemetry's load.warming: the
+        round captures and warm requests of an engine that captures in the background, crit serve's way), at most
+        `seconds`: the measurement's requests then find the engine as a served engine's first requests do, after
+        them, and a reopen counts what they compiled as the load's (crit_core.engine). An engine that captured in its
+        load returns at once, and so does one that cannot report (three reports in a row that say nothing)."""
+        until, silent = time.monotonic() + seconds, 0
+        while True:
+            try:
+                found = engine.telemetry()
+            except Exception:   # noqa: BLE001 - an engine that cannot report is not waited for
+                return
+            silent = silent + 1 if not isinstance(found, dict) else 0
+            if silent >= 3 or (silent == 0 and not (found.get("load") or {}).get("warming")):
+                return
+            if time.monotonic() > until:
+                self.log(f"crit serve: the engine still captures its rounds {seconds:.0f} s after it opened; "
+                         "measuring anyway")
+                return
+            time.sleep(poll)
 
     def started(self, engine):
         """Keep the start of the load just served (its status's `start`; an external engine reports none)."""
@@ -280,7 +308,13 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
         tested = _plugin_tests(folder, log) if check and plugin_tests and not external else []
         # With --check crit serve's own bound on a request is the attempt's deadline, as for Eval: the full-context
         # check's prefill can outlast any fixed one, and each check bounds its own requests (checks.CHECK_SECONDS).
+        # The engine loads as crit serve loads it (crit_api.cli.captures): ready before its round captures, which
+        # Served waits for before any request (Served.warmed), its first request's check answers kept for its later
+        # starts (crit_core.engine.kept_checks). Loaded with the captures in the load (Eval's way), every start ran
+        # all its warm requests again, and start_time judged a start no served engine makes: 47 s for an engine crit
+        # serve starts in 25.
         served = serving(store, run_id, candidate_id, attempt, kv_tokens, log, "crit run serve",
+                         environment={"CRIT_CAPTURES": os.environ.get("CRIT_CAPTURES") or "background"},
                          **({"timeout": min(86400, max(1.0, remaining(attempt.deadline_at)))} if check else {}),
                          address=(host, port))
         with served.until(attempt.deadline_at):

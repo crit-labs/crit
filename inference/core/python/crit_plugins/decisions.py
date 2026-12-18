@@ -68,7 +68,8 @@ class Record:
         self.path = None if path is None else Path(path)
         self.load = int(load)
         self._lock = threading.Lock()
-        self._recorded = {}   # (plugin, name) -> {"key", "choice", "measurement", "conditions"} read from the record
+        self._recorded = {}   # (plugin, name) -> [{"key", "choice", "measurement", "conditions"}, ...] read from the
+        #                       record: one a key (a decision keyed by the context, recorded at each one it serves)
         self._read = None     # the file _recorded was read from
         self._settled = {}    # (plugin, name) -> the decision as report() gives it
 
@@ -98,7 +99,8 @@ class Record:
             known = self._settled.get((plugin, name))
             if known is not None and known["key"] == key:
                 return known["choice"]
-            recorded = self._recorded.get((plugin, name))
+            rows = self._recorded.get((plugin, name)) or []
+        recorded = next((row for row in rows if row["key"] == key), rows[0] if rows else None)
         cold = None if recorded is None else _cold(recorded.get("conditions") or {})
         if recorded is not None and recorded["key"] == key and cold is None:
             row = {"plugin": plugin, "name": name, "key": key, "choice": recorded["choice"], "source": "recorded",
@@ -149,8 +151,8 @@ def record_file():
 
 
 def read(path):
-    """A record file's decisions as {(plugin, name): {"key", "choice", "measurement"}}; DecisionError for a file
-    that is not one."""
+    """A record file's decisions as {(plugin, name): [{"key", "choice", "measurement", "conditions"}, ...]}, one a
+    key; DecisionError for a file that is not one, or that holds one decision twice for one key."""
     path = Path(path)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -164,9 +166,26 @@ def read(path):
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k] for k in ("plugin", "name")) \
                 or "choice" not in row or not isinstance(row.get("key"), dict):
             raise DecisionError(f"{path}: a decision is {{plugin, name, key, choice}}, not {row!r}")
-        found[(row["plugin"], row["name"])] = {"key": row["key"], "choice": row["choice"],
-                                               "measurement": row.get("measurement"),
-                                               "conditions": row.get("conditions") or {}}
+        kept = found.setdefault((row["plugin"], row["name"]), [])
+        key = _plain(row["key"], f"{path}: {row['plugin']}.{row['name']}'s key")
+        if any(other["key"] == key for other in kept):
+            raise DecisionError(f"{path}: {row['plugin']}.{row['name']} is recorded twice for one key")
+        kept.append({"key": key, "choice": row["choice"], "measurement": row.get("measurement"),
+                     "conditions": row.get("conditions") or {}})
+    return found
+
+
+def merge(*reports):
+    """The decisions of several engines' reports (report()["decisions"]) as one record's rows: each decision once a
+    key, the first report's where two hold it (a decision whose key names no context is one row whatever context
+    each engine served)."""
+    found, seen = [], set()
+    for rows in reports:
+        for row in rows:
+            mark = (row["plugin"], row["name"], json.dumps(row["key"], sort_keys=True))
+            if mark not in seen:
+                seen.add(mark)
+                found.append(row)
     return found
 
 

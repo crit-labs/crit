@@ -20,5 +20,7 @@
     "sliding_attention": {"block": "attention", "prefix": "self_attn.", "scale": 1.0, "value_norm": true}
   },
   "ffn": {"block": "auto", "prefix": "mlp.", "routed": "parallel-moe"},
-  "draft": {"block": "gemma4-assistant", "companion": "gemma4_assistant"}
+  "draft": {"block": "gemma4-assistant", "companion": "gemma4_assistant"},
+  "images": {"block": "image-rows", "section": "vision_config", "tower": "vision_tower.", "projector": "embed_vision.",
+             "requires": {"use_bidirectional_attention": null}}
 }

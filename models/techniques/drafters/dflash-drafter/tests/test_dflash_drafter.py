@@ -59,6 +59,25 @@ class TechniqueTests(unittest.TestCase):
         self.assertEqual(len(d.settings(broken)["bridge"]["problems"]), 2)
 
 
+    def test_its_weights_are_priced_as_the_draft_encoding_holds_its_matrices(self):
+        from types import SimpleNamespace
+        d = technique()
+        stored = {"layers.0.self_attn.q_proj.weight": ((64, 32), 2), "fc.weight": ((32, 128), 2),
+                  "layers.0.input_layernorm.weight": ((32,), 2)}
+        ck = SimpleNamespace(names=lambda: list(stored), shape=lambda name: stored[name][0],
+                             nbytes=lambda name: stored[name][1] * stored[name][0][0] * (stored[name][0][1:] or (1,))[0])
+        drafter = object.__new__(d.DFlashDrafter)
+        drafter.companion = SimpleNamespace(ck=ck)
+        priced = {}
+        for encode in ("bf16", "fp8", "nvfp4", "auto"):
+            drafter.m = SimpleNamespace(options={"mtp_encode": encode})
+            priced[encode] = drafter.weight_bytes(ck, 0)
+        matrices = 64 * 32 + 32 * 128
+        self.assertEqual(priced["bf16"], 2 * matrices + 64)   # as stored: the norm's 32 BF16 elements
+        self.assertEqual(priced["fp8"], matrices + 64)
+        self.assertEqual(priced["nvfp4"], int(matrices * (0.5 + 1 / 16)) + 64)
+        self.assertEqual(priced["auto"], priced["bf16"])
+
 class HeadStepTests(unittest.TestCase):
     """The device head's elementwise steps on a random DFlash 2 drafter: the context rows and the block pass through
     the head's operations (the norms slot's device form, here torch-norms' arithmetic; a convolution kernel standing

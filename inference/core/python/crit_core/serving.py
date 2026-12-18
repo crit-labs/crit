@@ -93,6 +93,10 @@ PLAIN_CAPABILITY = "chat-plain-v1"
 PROMPT_CACHE_CAPABILITY = "chat-prompt-cache-v1"
 # A request with limits.fit_output cuts its output cap to the room the prompt leaves in the context.
 FIT_OUTPUT_CAPABILITY = "chat-fit-output-v1"
+# A request may carry the reply its client predicts (OpenAI's `prediction`, as "prediction": its text). An engine
+# whose drafter drafts from it (ResidentChat.predicts) verifies those drafts like any other, so the reply's tokens are
+# those of the request without it; any other engine leaves it unread.
+PREDICTION_CAPABILITY = "chat-prediction-v1"
 CONTINUE_CAPABILITY = "chat-continue-v1"
 COMPLETION_CAPABILITY = "completion-v1"
 TOKENIZE_CAPABILITY = "chat-tokenize-v1"
@@ -116,7 +120,9 @@ ENGINE_FACTS = ("speculative", "plain", "draft_width", "bytes_per_pass", "host_b
 # decoding has none of, and the device expert cache's routed reads and hits, which every decode has.
 DRAFT_FACTS = ("accepted", "drafted", "verify_ms", "draft_ms")
 EXPERT_FACTS = ("expert_reads", "expert_hits")
-REQUEST_FACTS = DRAFT_FACTS + EXPERT_FACTS
+# and, of a request that carried a predicted reply, the drafts that came from it and those the target accepted.
+PREDICTION_FACTS = ("prediction_drafted", "prediction_accepted")
+REQUEST_FACTS = DRAFT_FACTS + EXPERT_FACTS + PREDICTION_FACTS
 # The activation formats crit-eval prices a quantized matrix group's prompt GEMMs at (its ceiling.ACTIVATIONS).
 PROMPT_ACTIVATIONS = ("bf16", "fp16_acc", "fp8", "stored")
 TOP_LOGPROBS = 20  # the most alternatives per token a request asks for (OpenAI's top_logprobs range)
@@ -225,12 +231,13 @@ def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=Non
     unless `images`: an images engine passes True when its generate_prepared also takes PreparedPrompt(ids) without
     inputs; tokenize False: its prompt_ids() override is not safe to call beside generation (ResidentChat.render).
     The TEMPLATE_KWARGS the chat templates read are declared with chat-template-kwargs-v1. Every ResidentChat fits
-    its output to the context (chat-fit-output-v1). prompt_cache: it sets ResidentChat.prompt_cache and its
+    its output to the context (chat-fit-output-v1) and takes a request's predicted reply (chat-prediction-v1: drafts
+    for an engine that sets ResidentChat.predicts, unread by any other). prompt_cache: it sets ResidentChat.prompt_cache and its
     generate_tokens takes prompt_cache (chat-prompt-cache-v1)."""
     unknown = sorted(set(sampling) - set(SAMPLING))
     if unknown:
         raise ValueError("Unknown sampling fields: " + ", ".join(unknown))
-    result = [JSON_CAPABILITY, RESIDENT_CAPABILITY, FIT_OUTPUT_CAPABILITY]
+    result = [JSON_CAPABILITY, RESIDENT_CAPABILITY, FIT_OUTPUT_CAPABILITY, PREDICTION_CAPABILITY]
     result += [STREAM_CAPABILITY] if stream else []
     result += [CONFIG_CAPABILITY] if config else []
     result += [CONTINUE_CAPABILITY] if continuation else []
@@ -613,6 +620,9 @@ class ResidentChat:
     scores = False
     plain = False
     prompt_cache = False
+    # generate_tokens takes prediction= (the tokens of the reply a request predicts) and drafts from them, every
+    # draft verified; its timing may then report PREDICTION_FACTS. Off: a request's prediction is left unread.
+    predicts = False
     decode_via_prompt = False
     grammars = False
     constraints = False
@@ -870,6 +880,9 @@ class ResidentChat:
             raise ValueError("prompt_cache is true or false, on an engine that takes it (chat-prompt-cache-v1)")
         if alternatives is not None and not (type(alternatives) is int and 0 <= alternatives <= TOP_LOGPROBS):
             raise ValueError(f"logprobs must be an integer in [0, {TOP_LOGPROBS}]")
+        predicted = request.get("prediction")
+        if predicted is not None and not isinstance(predicted, str):
+            raise ValueError("prediction is the predicted reply's text")
         echo, prompt_rows = raw and bool(request.get("echo")), None
         if echo and alternatives is not None:
             # The prompt's rows come from the score path: one prefill of the prompt reading every position.
@@ -998,6 +1011,10 @@ class ResidentChat:
             options["prompt_cache"] = False   # every prompt token prefilled (chat-prompt-cache-v1)
         if constraint is not None:
             options["constraint"] = constraint
+        elif predicted and self.predicts and not plain:
+            # chat-prediction-v1: the predicted reply's tokens, drafts the target verifies. A plain or constrained
+            # reply decodes one token a pass and drafts nothing, and an engine that does not draft from one leaves it.
+            options["prediction"] = self.text.tokenizer.encode(predicted, add_special_tokens=False)
         # Without a budget the reply is one generation. With one, a generation ends where the reasoning would pass
         # the budget; the reply then gets the format's closing marker, as the model would write it, and the engine
         # continues from the prompt plus everything so far.
@@ -1075,6 +1092,9 @@ class ResidentChat:
             # The decode's routed expert reads and those the device's expert cache served (Eval's memory tiers).
             if all(type(timing.get(key)) is int for key in EXPERT_FACTS):
                 telemetry.update({key: timing[key] for key in EXPERT_FACTS})
+        if "prediction" in options:   # every part's counts (a thinking budget's continuation drafts from it too)
+            drafted, accepted = (sum(t[key] for t in timings if type(t.get(key)) is int) for key in PREDICTION_FACTS)
+            telemetry.update(prediction_drafted=drafted, prediction_accepted=min(accepted, drafted))
         logprobs = None
         if rows is not None:
             # Each token named once by its bytes, so the server can give clients token text and bytes.
@@ -1174,7 +1194,8 @@ __all__ = ["ResidentChat", "PreparedPrompt", "RequestRejected", "ContextExceeded
            "TOOLS_CAPABILITY", "STRICT_TOOLS_CAPABILITY", "TOOL_STREAM_CAPABILITY", "TOOL_CHOICE_CAPABILITY",
            "TOOL_TEMPLATE_CAPABILITY", "CONSTRAINTS_CAPABILITY", "GRAMMAR_CAPABILITY", "LOGPROBS_CAPABILITY",
            "SCORE_CAPABILITY", "PLAIN_CAPABILITY", "PROMPT_CACHE_CAPABILITY",
-           "COMPLETION_CAPABILITY", "CONTINUE_CAPABILITY", "FIT_OUTPUT_CAPABILITY", "TEMPLATE_KWARGS_CAPABILITY",
+           "COMPLETION_CAPABILITY", "CONTINUE_CAPABILITY", "FIT_OUTPUT_CAPABILITY", "PREDICTION_CAPABILITY",
+           "PREDICTION_FACTS", "TEMPLATE_KWARGS_CAPABILITY",
            "TOKENIZE_CAPABILITY", "THINKING_BUDGET_CAPABILITY",
            "TEMPLATE_KWARGS", "ENGINE_FACTS", "DRAFT_FACTS", "EXPERT_FACTS", "REQUEST_FACTS", "TOP_LOGPROBS",
            "capabilities", "engine_facts",

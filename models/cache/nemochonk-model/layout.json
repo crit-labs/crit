@@ -1,0 +1,94 @@
+{
+  "schema": "crit-model-layout-v1",
+  "names": [
+    [
+      "^mtp_layers\\.0\\.",
+      "mtp.layers.0."
+    ],
+    [
+      "^mtp_linear\\.",
+      "mtp.fc."
+    ],
+    [
+      "^mtp_norm_e\\.",
+      "mtp.pre_fc_norm_embedding."
+    ],
+    [
+      "^mtp_norm_h\\.",
+      "mtp.pre_fc_norm_hidden."
+    ],
+    [
+      "^mtp_norm\\.",
+      "mtp.norm."
+    ],
+    [
+      "^tok_embeddings\\.",
+      "embed_tokens."
+    ],
+    [
+      "^output\\.",
+      "lm_head."
+    ],
+    [
+      "^layers\\.(\\d+)\\.(gate|router_biases|experts|routed_expert_\\w+|shared_experts|shortcut_moe_\\w+)(\\.|$)",
+      "layers.\\1.\\2\\3",
+      1
+    ],
+    [
+      "^((?:mtp\\.)?layers\\.\\d+\\.)router_biases$",
+      "\\1gate.e_score_correction_bias"
+    ],
+    [
+      "^((?:mtp\\.)?layers\\.\\d+\\.experts\\.\\d+\\.)w1\\.",
+      "\\1up_proj."
+    ],
+    [
+      "^((?:mtp\\.)?layers\\.\\d+\\.experts\\.\\d+\\.)w2\\.",
+      "\\1down_proj."
+    ]
+  ],
+  "defaults": {
+    "scoring_func": "sigmoid",
+    "norm_topk_prob": true
+  },
+  "residual": {
+    "block": "wide-streams"
+  },
+  "mixers": {
+    "linear_attention": {
+      "block": "gated-delta-product",
+      "prefix": "attention."
+    },
+    "full_attention": {
+      "block": "nemochonk-mqa",
+      "prefix": "attention."
+    },
+    "moe": {
+      "block": "nemochonk-none"
+    },
+    "mlp": {
+      "block": "nemochonk-none"
+    }
+  },
+  "ffn": {
+    "block": "auto",
+    "routed": "nemochonk-moe",
+    "dense": "nemochonk-mlp",
+    "prefix": ""
+  },
+  "expert_hidden": "moe_latent_size",
+  "draft": {
+    "block": "mtp",
+    "prefix": "mtp."
+  },
+  "unread": [
+    {
+      "names": "\\.qscale_weight$",
+      "reason": "the MXFP8 block scales of the trunk's serving quantization in Mistral's stack (one power of two a 32 inputs); the BF16 matrices beside them are the master weights (measured: 6 % of their values lie on that grid), which the engine multiplies as stored"
+    },
+    {
+      "names": "^(vision_encoder|vision_language_adapter|patch_merger|pre_mm_projector_norm)\\.",
+      "reason": "the image encoder and its adapter: this engine serves text"
+    }
+  ]
+}

@@ -215,6 +215,17 @@ def options(library):
            and scored.top == [[(3, -0.5), (4, -0.75)], [(4, -0.5), (5, -0.75)]], scored)
     queried = engine.score([1, 2, 3, 4], 2, "prefill", [[7, 8], [9, 10]])
     expect(queried.query == [[-1.0, -1.0], [-1.0, -1.0]], queried)
+    # A request's predicted reply reaches the model's open() as StepRequest.prediction and changes no token (this
+    # model leaves it unread); a replay or a plain request carries none, nor does a request without one.
+    predicted, opened = [], model.open
+    model.open = lambda request: (predicted.append(request.prediction), opened(request))[1]
+    tokens, result = engine.generate([1, 2, 3], 5, stop_tokens=[], prediction=[9, 8, 7])
+    expect(tokens == oracle([1, 2, 3], 5) and predicted == [[9, 8, 7]], (tokens, predicted))
+    engine.generate([1, 2, 3], 2, stop_tokens=[], replay=[12, 13], prediction=[9, 8, 7])
+    engine.generate([1, 2, 3], 2, stop_tokens=[], prediction=[])
+    engine.generate([1, 2, 3], 2, stop_tokens=[])
+    expect(predicted[1:] == [None, None, None], predicted)
+    model.open = opened
     try:
         engine.generate([1, 2], 3, sampling={"top_p": 0.5})
     except NativeError as error:

@@ -105,7 +105,7 @@
       "default": 128,
       "min": 1,
       "max": 65536,
-      "description": "MiB of partials a launch of the split-KV reader may take from the engine's scratch (crit_plugins.memory: each launch takes what its rows need, nothing is held between launches): a launch reads as many rows as they hold"
+      "description": "MiB of partials a launch of the split-KV reader may take from the engine's scratch (crit_plugins.memory: each launch takes what its rows need, nothing is held between launches): a launch reads as many rows as they hold, and a row whose partials alone exceed them launches alone with what it needs"
     },
     "flashinfer": {
       "type": "choice",

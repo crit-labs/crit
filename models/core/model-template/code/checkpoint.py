@@ -561,9 +561,12 @@ class Matrices:
                 raise ValueError(f"model-template: {bases} are FP8 in blocks that do not stack by rows")
             tensors["scale"], tensors["block"] = torch.cat([t["scale"] for t in parts]), parts[0]["block"]
         elif fmt == "fp8:tensor":
-            if len({float(t["scale"]) for t in parts}) != 1:
-                raise ValueError(f"model-template: {bases} have different FP8 tensor scales")
-            tensors["scale"] = parts[0]["scale"]
+            if len({float(t["scale"]) for t in parts}) == 1:
+                tensors["scale"] = parts[0]["scale"]
+            else:   # each matrix its own scale (ModelOpt's per-matrix FP8): the same codes, a scale per row
+                fmt = "fp8:channel"
+                tensors["scale"] = torch.cat([t["scale"].float().reshape(()).expand(t["weight"].shape[0])
+                                              for t in parts]).contiguous()
         elif fmt == "nvfp4":
             tensors["scale"] = torch.cat([t["scale"] for t in parts])
             tensors["global_scale"] = torch.cat([t["global_scale"].expand(t["weight"].shape[0]) for t in parts])

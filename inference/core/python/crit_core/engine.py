@@ -34,7 +34,7 @@ import weakref
 from pathlib import Path
 
 from crit_core.native import NativeError, StepEngine
-from crit_core.start import Start
+from crit_core.start import LOAD_CHECKS, Start
 from crit_core.serving import (DRY_FIELDS, ENGINE_FACTS, EXPERT_FACTS, REQUEST_FACTS, SAMPLING, TOP_LOGPROBS,
                                PreparedPrompt, RequestRejected, ResidentChat, ScoreRows, image_parts)
 from crit_core.serving import capabilities as serving_capabilities
@@ -303,7 +303,9 @@ def _is_gguf(model):
 def architecture_facts(model):
     """What the checkpoint's config.json (model_config: a GGUF's derived one) says of it, as facts plugins need:
     model_type:<type> (top level and the text section: text_config, else llm_config), architecture:<class> for each
-    of its architectures, and the formats its matrices are stored in (stored_facts; stored:gguf for a GGUF's block formats)."""
+    of its architectures, section:<key> for each section its config holds (an object at its root: text_config, an
+    image encoder's vision_config), and the formats its matrices are stored in (stored_facts; stored:gguf for a
+    GGUF's block formats)."""
     config = model_config(model)
     if not config:
         return []
@@ -319,7 +321,18 @@ def architecture_facts(model):
     for name in config.get("architectures") or []:
         if isinstance(name, str) and name:
             facts.append("architecture:" + name)
+    from crit_plugins.manifest import FACT
+    facts += ["section:" + key for key, value in config.items()
+              if isinstance(value, dict) and value and FACT.fullmatch("section:" + str(key))]
     return list(dict.fromkeys(facts))
+
+
+def takes_images(manifest, facts):
+    """Whether a model plugin takes the images of a checkpoint with these facts (architecture_facts): it provides
+    crit_plugins.IMAGES, and where its manifest narrows that to some checkpoints (images_when), one of those facts
+    holds."""
+    when = manifest.get("images_when") or []
+    return IMAGES in manifest["provides"] and (not when or any(fact in facts for fact in when))
 
 
 def stored_facts(config):
@@ -504,7 +517,7 @@ def capabilities(package, model, configuration=None):
     speculative = any(chosen["use"].get(slot) for slot in SPECULATIVE_SLOTS)
     kept = constrains(text, text.generation.stop_token_ids)
     registry = registry_of(package)
-    images = IMAGES in registry[chosen["use"]["model"]]["provides"]
+    images = takes_images(registry[chosen["use"]["model"]], architecture_facts(model))
     # a model plugin's own tool-call and reasoning syntax, declared in its manifest: read, never imported, here
     declared = registry[chosen["use"]["model"]].get("tool_format")
     reasoning = registry[chosen["use"]["model"]].get("reasoning_format")
@@ -857,7 +870,9 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         facts = {key: value for key, value in assembly.facts().items() if key == "plugins" or key not in stated}
         from crit_plugins.kernels import record_shapes   # the shapes the next build of its kernels compiles for
         record_shapes({**assembly.facts(), **stated}.get("matrices"))
-        if IMAGES in registry[assembly.use["model"]]["provides"]:
+        # The model's own word counts last: a checkpoint its plugin takes images of by its facts, and this one
+        # lacks what the plugin reads (its info states images false), serves none.
+        if takes_images(registry[assembly.use["model"]], known) and stated.get("images") is not False:
             facts["images"] = True
             if not callable(getattr(step_model, "prepare", None)):
                 problems.append(f"it provides {IMAGES} but has no prepare(ids, images, cancelled)")
@@ -1007,13 +1022,21 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         # Round captures left for after the load (crit_plugins.rounds.captures "background") start now: the engine
         # serves meanwhile, its decode steps through step()
         def warm_later():
-            load["warmed"] = load["warmed"] + warm_requests(engine, largest=context.steps.largest(),
-                                                            only="rest" if known is None else None)
-            # what those requests compiled was the load's: the watch starts anew after them
-            if watched.get("compiles") is not None:
-                watched.pop("compiles").stop()
-                watched["compiles"] = Watch()
+            try:
+                load["warmed"] = load["warmed"] + warm_requests(engine, largest=context.steps.largest(),
+                                                                only="rest" if known is None else None)
+                # what those requests compiled was the load's: the watch starts anew after them
+                if watched.get("compiles") is not None:
+                    watched.pop("compiles").stop()
+                    watched["compiles"] = Watch()
+            finally:
+                load["warming"] = False
+        # load.warming: the captures and warm requests left for after the load still run (crit run serve --check
+        # waits for them before its requests, as a served engine's first requests come after them)
+        load["warming"] = True
         load["captures_later"] = bool(later and engine.start_later(warm_later))
+        if not load["captures_later"]:
+            load["warming"] = False
         return engine
     except BaseException as failure:
         if engine is not None:
@@ -1114,9 +1137,6 @@ def slot_problems(engine, use, calls, prompt_tokens=8, output_tokens=2, contract
 
 # The answers of a load's first-request checks (slot_problems passed, the steps the sizing requests took: Core's
 # memory's most), kept under crit_core.cache_home by kept_checks' key.
-LOAD_CHECKS = "load-checks"
-
-
 def kept_checks(package, model, configuration, context):
     """The file of a load's kept check answers (LOAD_CHECKS) for this engine: named by everything the checks and the
     sizes depend on, the package's and the model folder's files (paths, sizes, modification times), the
@@ -1415,10 +1435,26 @@ class EvalEngine:
         it ended (started, first, last, finished), completion_tokens, finish_reason, cached_tokens (0: no prompt
         cache in process), errors (none: no stream to validate), its tokens and, where the engine reports them, its
         expert_reads and expert_hits}, as a served engine's cohort reports it."""
+        return self._clients(clients, max_new_tokens, sampling, None)
+
+    def arrivals(self, prompts, max_new_tokens, offsets, sampling=None):
+        """One open-loop rate of crit-eval's concurrency part, in process: request i (prompts[i], max_new_tokens or
+        max_new_tokens[i] output tokens, sampling[i] or the engine's own sampling) starts offsets[i] seconds after
+        the start on a thread of its own, whatever the earlier requests are doing. cohort's rows, client i's one
+        request."""
+        lengths = [[int(n)] for n in max_new_tokens] if isinstance(max_new_tokens, (list, tuple)) else max_new_tokens
+        return self._clients([[prompt] for prompt in prompts], lengths,
+                             [[fields] for fields in sampling] if sampling else None, [float(o) for o in offsets])
+
+    def _clients(self, clients, max_new_tokens, sampling, offsets):
+        """cohort's and arrivals' clients, one thread each: client c starts offsets[c] seconds after the start (at
+        once without offsets) and generates its requests one after another."""
         start, rows, failures, epoch = threading.Event(), [], [], [0.0]
 
         def client(index, prompts):
             start.wait()
+            if offsets:
+                time.sleep(max(0.0, epoch[0] + offsets[index] - time.perf_counter()))
             for position, prompt in enumerate(prompts):
                 stamps = []
                 started = time.perf_counter() - epoch[0]
@@ -1549,6 +1585,8 @@ class ResidentEngine(ResidentChat):
         self.logprobs = self.scores = True
         self.plain = bool(self.facts.get("speculative"))
         self.prompt_cache = True   # a request may turn the model plugin's prompt cache off (chat-prompt-cache-v1)
+        # The model plugin's drafter drafts from a request's predicted reply (its info's predicts: StepRequest.prediction).
+        self.predicts = self.facts.get("predicts") is True
         # A score may decode its continuation through the model's prompt arithmetic where the model plugin says it
         # does (its info's decode_via_prompt): crit smoke tells a decode gap's rounding from a fault by it.
         self.decode_via_prompt = self.facts.get("decode_via_prompt") is True
@@ -1599,7 +1637,7 @@ class ResidentEngine(ResidentChat):
                                     **options)
 
     def generate_tokens(self, ids, max_new_tokens, sampling, on_tokens, cancelled, logprobs=None, plain=False,
-                        constraint=None, inputs=None, prompt_cache=True, priority=0):
+                        constraint=None, inputs=None, prompt_cache=True, priority=0, prediction=None):
         # A served request may be answered from the model plugin's prompt cache (crit_plugins.prompt_cache) unless
         # it says otherwise (crit.prompt_cache false: Eval's timed requests). Its priority orders it among the
         # requests waiting for a lane in Core's runtime.
@@ -1609,7 +1647,7 @@ class ResidentEngine(ResidentChat):
             tokens, result = self.native.generate(ids, max_new_tokens, on_tokens=on_tokens, sampling=sampling,
                                                   logprobs=logprobs, plain=plain, cancelled=cancelled,
                                                   constraint=constraint, inputs=inputs, prompt_cache=prompt_cache,
-                                                  priority=priority)
+                                                  priority=priority, prediction=prediction)
         finally:
             _release_after_request(self.native)
         if tokens is None:

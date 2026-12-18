@@ -198,6 +198,12 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
   fused or split, as with plain keys; block lists, `int8_qk` and the flash structures (`flash=True`, `flash="cuda"`)
   refuse it. Each piece's rows are read three times (their squares, then each column with its rotation partner), so a
   derived launch reads the value pages about three times where a plain one reads keys and values once each.
+- **Visible window rows** (`attend(..., visible=True)`, the CUDA tile only): a window row read as a block whose
+  columns all reach the row's last position, every column seeing the whole row (a self-drafting adapter's draft
+  block: [solospec-drafter](../../../../models/techniques/drafters/solospec-drafter/README.md)). The row's pages are
+  read once a row instead of once a column. Split and fused; block lists, trees, `fresh` rows, sliding windows,
+  derived keys and bias refuse it. Its test holds each column to an FP64 reference and to the column read alone at
+  the row's last position, on BF16, FP8 and INT8 pages.
 
 ## Numerics
 

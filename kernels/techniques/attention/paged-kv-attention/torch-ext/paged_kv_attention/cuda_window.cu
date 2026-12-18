@@ -25,7 +25,8 @@
 // split, the longest tiles first, then the next), so a program only ever waits for programs that hold an earlier
 // ticket and are running. ONE_SPLIT launches (a prompt chunk in one range) write the output directly. Every block is
 // masked the same way (causal: a column sees positions up to first + c; trees: those before the window and its
-// ancestors; a block every live row of a row group sees whole needs no mask), positions past the tile's last column
+// ancestors; visible: every column the whole window, up to first + count - 1, as a draft block that sees itself whole
+// does; a block every live row of a row group sees whole needs no mask), positions past the tile's last column
 // are not read (zero filled), so a block a row does not see changes none of its bits.
 //
 // Mechanisms after FlashInfer's batch prefill over paged KV (Apache-2.0): queries in shared memory with 16 rows a warp
@@ -113,7 +114,7 @@ enum : int {
     F_COUNTS = 1, F_OFFSETS = 2, F_TREE = 4, F_LSE = 8, F_FRESH = 16, F_ONE_ROW = 32, F_POS_T = 64, F_FIRST_T = 128,
     F_SEGMENT = 32768,
     F_DEV_CHUNK = 256, F_ONE_SPLIT = 512, F_PAR64 = 1024, F_SINKS = 2048, F_STATE_OUT = 4096, F_STATE_IN = 8192,
-    F_BIAS = 16384
+    F_BIAS = 16384, F_VISIBLE = 65536
 };
 
 }  // namespace
@@ -397,7 +398,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
     const int gid = lane >> 2, tig = lane & 3;
     const int flags = p.flags;
     const bool one_row = flags & F_ONE_ROW, fresh = flags & F_FRESH, tree = flags & F_TREE;
-    const bool one_split = flags & F_ONE_SPLIT;
+    const bool one_split = flags & F_ONE_SPLIT, visible = flags & F_VISIBLE;
     const int mt = w.mt, b = w.b, rk = w.rk;
     const int r = rk / p.hkv, kvh = rk % p.hkv, G = p.g;
 
@@ -414,7 +415,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
     const int c_lo = j0 / G;
     if(c_lo >= count) return;
     const int c_hi = min((j0 + ROWS - 1) / G, count - 1);
-    const int n_keys = first + c_hi + 1;
+    const int n_keys = visible ? first + count : first + c_hi + 1;
     int chunk = p.chunk;
     if(flags & F_DEV_CHUNK) chunk = int(cdivll(cdivll(first + count, p.n_parts), BN) * BN);
     int lo, hi;
@@ -512,7 +513,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
         const int j = j0 + 16 * warp + gid + 8 * h;
         col[h] = j / G, hd[h] = j % G;
         live[h] = col[h] < count;
-        lim[h] = first + col[h];
+        lim[h] = first + (visible ? count - 1 : col[h]);
         anc[h] = 0;
         if(tree && live[h]) {
             const bool p64 = flags & F_PAR64;
@@ -541,11 +542,11 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
     // not see changes none of its bits).
     const int wj_last = j0 + 16 * warp + 15;
     const bool warp_live = (j0 + 16 * warp) / G < count;
-    const int warp_last = first + min(wj_last / G, count - 1);
+    const int warp_last = first + (visible ? count - 1 : min(wj_last / G, count - 1));
     // The row group's first column (its rows are in column order): a block every one of its live rows sees in full
     // (ending at or before first + that column, before the window for trees) needs no mask, which changes no bit (its
     // rows not live are never written).
-    const int warp_seen = tree ? first - 1 : first + (j0 + 16 * warp) / G;
+    const int warp_seen = tree || visible ? first - 1 : first + (j0 + 16 * warp) / G;
 
     // -- the block loader: positions n0 .. n0 + BN - 1 into a stage (codes of the page kind, or 16-bit fresh rows)
     const T* fk = reinterpret_cast<const T*>(p.fk);
@@ -1435,7 +1436,8 @@ __global__ void __launch_bounds__(256) cw_merge(const Params p) {
     const long long start = one_row ? 0 : p.starts[r];
     long long chunk = p.chunk;
     if(flags & F_DEV_CHUNK) chunk = cdivll(cdivll(first + count, p.n_parts), p.block) * p.block;
-    const int nb_all = int(min((long long)p.n_parts, splits_to(first + c + 1, chunk, p.ramp, p.ramp_k)));
+    const long long reach = (flags & F_VISIBLE) ? first + count : first + c + 1;   // the positions column c sees
+    const int nb_all = int(min((long long)p.n_parts, splits_to(reach, chunk, p.ramp, p.ramp_k)));
     // Under a sliding window the splits wholly below the column's window hold nothing (the window launch skips them):
     // the fold starts after them, which changes no bit.
     int below = 0;
@@ -1528,7 +1530,8 @@ __global__ void __launch_bounds__(MERGE2_THREADS) cw_merge2(const Params p) {
     const long long start = one_row ? 0 : p.starts[r];
     long long chunk = p.chunk;
     if(flags & F_DEV_CHUNK) chunk = cdivll(cdivll(first + count, p.n_parts), p.block) * p.block;
-    const int nb_all = int(min((long long)p.n_parts, splits_to(first + c + 1, chunk, p.ramp, p.ramp_k)));
+    const long long reach = (flags & F_VISIBLE) ? first + count : first + c + 1;   // the positions column c sees
+    const int nb_all = int(min((long long)p.n_parts, splits_to(reach, chunk, p.ramp, p.ramp_k)));
     // Under a sliding window the splits wholly below the column's window hold nothing (the window launch skips them):
     // the fold starts after them, which changes no bit.
     int below = 0;

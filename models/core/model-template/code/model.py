@@ -26,7 +26,7 @@ from crit_plugins.prompt_cache import PromptCache
 from crit_plugins.ranking import top_ranked
 
 from . import residual
-from .blocks import Context
+from .blocks import Context, input_blocks
 from .checkpoint import Matrices, open_checkpoint, stop_tokens
 from .passes import Pass
 from .shape import PAGE, Shape
@@ -82,6 +82,10 @@ class Session:
         self.passing = None    # the pass its prompt is in (passes.py): a span run layer by layer over several steps
         self.settled = False   # its last step ended a pass: its pools took the span's state as its layers ran
         self.broken = False    # a pass it did not finish moved its pools past its rows: its sequence is not kept
+        # Its images as the model's prepare() made them (the layout's `images` block), and their rows once its first
+        # prompt chunk computed them: (prompt positions, rows). Their placeholder tokens say nothing of the image, so
+        # such a request neither resumes a kept prompt nor is kept.
+        self.images, self.soft = getattr(request, "inputs", None) or None, None
 
 
 class _MtpRows:
@@ -357,6 +361,20 @@ class ComposedModel(Shape):
                        steps=getattr(context, "steps", None),
                        drafter=self.drafter is not None, facts=parts.facts)
         prefix = self.prefix
+        # The rows a request's images take in its prompt (the layout's `images`: an input block, blocks.inputs()),
+        # where this checkpoint carries what the block reads; images_reason: why it takes none. The block reads the
+        # whole checkpoint: its config's root and its folder.
+        from types import SimpleNamespace
+        self.whole = SimpleNamespace(config=context.config, folder=context.model)
+        self.images, self.images_reason = None, "the layout names no images block"
+        image_spec, image_block = layout.get("images"), None
+        if image_spec is not None:
+            image_block = input_blocks()[image_spec["block"]]
+            unmet = [f"its config's {key} is {config.get(key)!r}, and the layout computes images where it is {want!r}"
+                     for key, want in (image_spec.get("requires") or {}).items() if config.get(key) != want]
+            self.images_reason = unmet[0] if unmet else image_block.serves(self, image_spec)
+            if self.images_reason is not None:
+                image_block = None
         if self.drafter is not None and not (self.mtp or self.draft_block is not None):
             if (layout.get("draft") or {}).get("companion"):
                 raise ValueError(f"model-template drafts from a companion drafter ({layout['draft']['companion']}, "
@@ -496,6 +514,8 @@ class ComposedModel(Shape):
         tensors.update({name: self._table_bytes(sorted(n for n in ck.names() if n.startswith(at) and n.endswith("weight")),
                                                 nbytes) for name, (nbytes, at) in tables.items()})
         tensors.update({"kv": kv_bytes, "states": state_bytes, "activations": self.activations})
+        if image_block is not None:
+            tensors["images"] = image_block.device_bytes(self, image_spec)
         # A drafter technique's cache positions a round slot: the KV's, a round's width and the rows its pass writes
         # past the pending token (spare)
         self.draft_tokens = self.kv_tokens + self.width + (self.draft_block.spare if self.draft_block is not None else 0)
@@ -595,6 +615,8 @@ class ComposedModel(Shape):
         self.window_tokens = max((getattr(block, "token_window", 0) for layer in self.decoder
                                   for block in layer.before), default=0)
         self._check_router()
+        if image_block is not None:
+            self.images = image_block(self, image_spec)
 
         # -- the MTP layer (draft-only: its matrices may be re-encoded, the stored target verifies every draft) ----------
         self.mtp_layer, self.draft_matrix = None, self.head
@@ -1233,7 +1255,7 @@ class ComposedModel(Shape):
         """Whether the row's prompt work is a pass's: one under way, or one that starts at its frontier here and
         runs to the place the prompt cache marks next, or the prompt's end."""
         s = row.session
-        if row.prefill_complete or not self.passes:
+        if row.prefill_complete or not self.passes or s.images:   # a prompt with images runs as prompt chunks
             return False
         if s.passing is None:
             counts = self._pass_counts(s.done, self._stop(s, len(s.prompt)))
@@ -1421,6 +1443,12 @@ class ComposedModel(Shape):
                  **({"prompt_cache": True} if self.cache is not None else {})}
         if self.rounds is not None and self.rounds.counter_names:   # what the round's parts count (an expert cache)
             found["round_counters"] = list(self.rounds.counter_names)
+        if self.rounds is not None and self.rounds.predicts:   # its drafter drafts from a request's predicted reply
+            found["predicts"] = True
+        if self.images is not None:   # a request's images become rows of its prompt (prepare)
+            found["image_rows"] = self.images.facts()
+        elif self.layout.get("images"):   # the layout takes images, and this checkpoint carries none (facts())
+            found["images"] = False
         found["step_bytes"] = self.step_bytes()   # Core's step arena: the most one step takes
         if self.passes:   # Core's prefill passes: a pass runs a chunk through a layer a step at least
             found.update(prefill_pass_tokens=self.pass_tokens,
@@ -1466,6 +1494,8 @@ class ComposedModel(Shape):
                                          for layer in self.decoder if getattr(layer.mixer, "sparse", False)), None),
                 # the layer kinds whose mixer runs the layout's `otherwise` block, and why (Shape._spec)
                 "mixers_instead": dict(self.instead) or None,
+                # why the checkpoint takes no images, where the layout names an images block (None: it takes them)
+                "images_refused": self.images_reason if self.layout.get("images") else None,
                 # the heads' vocabulary shortlists (options head_vocab, draft_vocab), None for a full head
                 "vocab_shortlists": {k: v for k, v in (("head", self.shortlist_facts.get("head_vocab")),
                                                        ("draft", self.shortlist_facts.get("draft_vocab"))) if v}
@@ -1475,12 +1505,13 @@ class ComposedModel(Shape):
         """The level of the arithmetic the model's own blocks do outside the slots (crit_plugins.exactness): for each
         phase the lowest level a block of the target's layers states (its exactness(): latent attention's per-head
         products, relative attention's bias, an indexer's scores, a transformers module, block attention's gates),
-        None where none computes that phase's numbers itself (element-wise glue only: blocks.py). The slots' plugins
-        state their own; a draft layer's and a drafter's rows are drafts, which the target's verify rows decide."""
+        None where none computes that phase's numbers itself (element-wise glue only: blocks.py); with them the
+        layout's images block, which computes the prompt rows an image takes. The slots' plugins state their own; a
+        draft layer's and a drafter's rows are drafts, which the target's verify rows decide."""
         from crit_plugins.exactness import LEVELS, PHASES
         found = dict.fromkeys(PHASES)
-        blocks = [self.residual] + [block for layer in self.decoder
-                                    for block in (layer.mixer, layer.ffn, *layer.before)]
+        blocks = [self.residual, self.images] + [block for layer in self.decoder
+                                                 for block in (layer.mixer, layer.ffn, *layer.before)]
         for block in {id(b): b for b in blocks if b is not None}.values():
             stated = getattr(block, "exactness", None)
             for phase, level in (stated() if callable(stated) else {}).items():
@@ -1521,12 +1552,21 @@ class ComposedModel(Shape):
             found += [joined[i:i + k + 1] for i in range(len(inputs))]
         return self.torch.tensor(found, dtype=self.torch.int64, device=self.device).view(len(found), k + 1)
 
-    def _hidden(self, ids, batch, feature=False, windows=None):
+    def _hidden(self, ids, batch, feature=False, windows=None, rows=None):
         """The hidden rows of the batch's tokens the head reads; with feature, also what a draft layer reads of them
         (the residual's: the same rows, or its streams). windows: _windows of the batch's rows (a round's come from
-        its token ring, a captured prompt chunk's from its batch's history). Each row's arithmetic follows its phase
-        (RowGroups.of)."""
-        x = self.embedded(ids)       # the embedding rows the residual starts from
+        its token ring, a captured prompt chunk's from its batch's history). rows: (the batch's tokens, their rows)
+        of the tokens whose embedding rows are an input block's instead (an image's rows at its placeholders, which
+        the family's embedding scale does not touch). Each row's arithmetic follows its phase (RowGroups.of)."""
+        soft = getattr(batch, "soft", None)
+        if soft is None:
+            x = self.embedded(ids)       # the embedding rows the residual starts from
+        else:   # a draft pass's soft inputs (RoundBatch.soft): each row the weighted sum of K tokens' embedding rows
+            soft_ids, soft_w = soft
+            e = self.embedded(soft_ids.reshape(-1))
+            x = (e.view(*soft_ids.shape, -1).float() * soft_w[..., None]).sum(-2).to(e.dtype).view(-1, e.shape[-1])
+        if rows is not None:
+            x = x.index_copy(0, rows[0], rows[1].to(x.dtype))
         if self.window_tokens and windows is None:
             if getattr(batch, "prompt", False):
                 windows = batch.windows(self.window_tokens)
@@ -1788,7 +1828,11 @@ class ComposedModel(Shape):
         else:
             h, feature = self._hidden(batch.tokens_t, batch, feature=True)
             self.draft_head.keep_features(view, batch.unpack(feature.reshape(feature.shape[0], -1)))
-        return batch.unpack(self._logits_rows(h))
+        logits = batch.unpack(self._logits_rows(h))
+        keep = getattr(self.draft_head, "keep_logits", None)
+        if keep is not None:   # a draft head that reads the verify's own predictions (solospec-drafter's carry)
+            keep(view, logits)
+        return logits
 
     def round_problems(self, packed=False):
         """Why this model's verify cannot run inside a captured round as configured (none: its slots' plugins say),
@@ -1825,9 +1869,30 @@ class ComposedModel(Shape):
         for pool in self.pools.values():
             pool.close(sequence)
 
+    def prepare(self, ids, images, cancelled):
+        """Core's prepare (crit_plugins.IMAGES), on the caller's thread: the prompt's ids with each image's
+        placeholder made the positions its rows take, and the images as the input block reads them (the request's
+        inputs: Session.images). The rows themselves are computed on the device as the prompt's first chunk runs."""
+        if self.images is None:
+            raise ValueError(f"model-template: this checkpoint takes no images ({self.images_reason})")
+        return self.images.prepare(ids, images, cancelled)
+
+    def _image_rows(self, s, first, count, at):
+        """(the batch's tokens, their rows) of the image rows among the session's prompt positions first .. first +
+        count, which stand at the batch's tokens from `at`; None where the chunk holds none."""
+        if s.soft is None:
+            s.soft = self.images.soft(s.images)
+        places, rows = s.soft
+        inside = (places >= first) & (places < first + count)
+        if not bool(inside.any()):
+            return None
+        return places[inside] - first + at, rows[inside]
+
     def open(self, request):
         self.handles += 1
         session = Session(self.handles, request)
+        if session.images and self.images is None:
+            raise ValueError(f"model-template: this checkpoint takes no images ({self.images_reason})")
         prompt, output = len(request.prompt), int(request.output_tokens)
         if self.reservations.admission(prompt, output) == READY:
             session.pages = self.reservations.reserve(prompt, output)
@@ -1835,7 +1900,8 @@ class ComposedModel(Shape):
             self._open(session.handle)
         else:
             self._state()
-            session.done = session.reused = self.cache.open(session.handle, session.prompt, request.prompt_cache)
+            session.done = session.reused = self.cache.open(session.handle, session.prompt,
+                                                            request.prompt_cache and not session.images)
             session.resume = self.cache.resumed(session.handle)
             session.mtp_done = max(session.done - 1, 0)
             self._trim()
@@ -1896,6 +1962,7 @@ class ComposedModel(Shape):
                                       stop=None if row.session.done >= len(row.session.prompt) else self._stop(row.session))
                             for row in rows)
         packed, ids, logit_rows, placed, prompts, graphed, tails, history = [], [], [], [], [], [], [], []
+        image_rows = []   # (the step's tokens, their rows) of the prompt chunks' image rows
         heads = {}   # a captured chunk's head rows where it returns the streams beside them (chunk_streams)
         mtp = self.pools.get("mtp")
         marking = self.cache is not None and mtp is not None
@@ -1915,7 +1982,7 @@ class ComposedModel(Shape):
                     self._mtp_prompt([(s, s.mtp_done, 1, 0)], s.resume[None])
                     s.mtp_done = s.done
                 s.resume = None
-            if placement.phase == PREFILL and self.prompts is not None and self.prompts.graphs:
+            if placement.phase == PREFILL and self.prompts is not None and self.prompts.graphs and not s.images:
                 found = self.prompts.run(s.handle, s.done, inputs,   # the ids before the chunk: its prompt's
                                          s.prompt[max(0, s.done - self.window_tokens):s.done])
                 if found is not None:   # the graph's output, overwritten by its next run
@@ -1946,6 +2013,10 @@ class ComposedModel(Shape):
             if self.window_tokens:   # the row's ids and the sequence's before it (its prompt, then its outputs)
                 before = s.prompt[:s.done] if s.done <= len(s.prompt) else s.prompt + s.outputs[:s.done - len(s.prompt)]
                 history.append((before[-self.window_tokens:], inputs))
+            if placement.phase == PREFILL and s.images:
+                found = self._image_rows(s, s.done, len(inputs), len(ids))
+                if found is not None:
+                    image_rows.append(found)
             ids += inputs
             if marking and placement.phase == PREFILL:
                 tails.append((s, len(ids) - 1))
@@ -1955,8 +2026,10 @@ class ComposedModel(Shape):
         eager_logits, hidden = None, None   # hidden: the eager rows' draft features (the head reads `head_rows`)
         if packed:
             batch = StepBatch.build(packed, self.device)
+            given = (torch.cat([at for at, _ in image_rows]), torch.cat([r for _, r in image_rows])) if image_rows \
+                else None
             head_rows, hidden = self._hidden(torch.tensor(ids, dtype=torch.int64, device=self.device), batch,
-                                             feature=True, windows=self._windows(history))
+                                             feature=True, windows=self._windows(history), rows=given)
             eager_logits = self._logits_at(head_rows, logit_rows)
             del head_rows
             if mtp is not None and prompts:
@@ -2107,7 +2180,8 @@ class ComposedModel(Shape):
                          len(s.prompt) + r.output_tokens + self.width + 1, stops=r.stop_tokens, params=params,
                          session=s, tokens=s.prompt + [s.pending], outputs=len(s.outputs),
                          logprobs=r.logprobs is not None, width=0 if r.plain else None,
-                         continuation=list(r.replay or ()), follow="replay" if r.replay else None)
+                         continuation=list(r.replay or ()), follow="replay" if r.replay else None,
+                         prediction=None if r.plain or r.replay else r.prediction)
 
     def retire(self, session, finish):
         session.draft_rows = None   # a block drafter's prompt rows of a request that never took a round slot
@@ -2142,7 +2216,7 @@ class ComposedModel(Shape):
             for pool in self.draft_pools:
                 pool.keep(session.handle, min(pool.length(session.handle), max(held - 1, 0)))
             self.cache.retire(session.handle, session.prompt[:held], stands=False)
-        session.last_hidden = session.tail = session.resume = None
+        session.last_hidden = session.tail = session.resume = session.soft = None
         if session.pages:
             self.reservations.release(session.pages)
             session.pages = 0

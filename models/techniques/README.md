@@ -2,8 +2,9 @@
 
 The parts a model plugin composes an architecture from, one entry each, as Inference and Kernels keep theirs. A
 technique is code a model plugin mounts as a source under the entry's `source` key (`code/KEY.py`), which gives the
-blocks (`BLOCKS`), residuals (`RESIDUALS`) or draft blocks (`DRAFTERS`: a drafter stored beside the checkpoint, which
-a layout's `draft` names beside the core's own `mtp`) a layout names. A technique's arithmetic on a device comes from
+blocks (`BLOCKS`), residuals (`RESIDUALS`), draft blocks (`DRAFTERS`: a drafter stored beside the checkpoint, which
+a layout's `draft` names beside the core's own `mtp`) or input blocks (`INPUTS`: what a layout's `images` names, the
+rows a request's images take in its prompt) a layout names. A technique's arithmetic on a device comes from
 crit's kernel templates (`model.kernel(id)`: [row-ops](../../kernels/techniques/norms/row-ops/README.md) for the row
 operations between its products, its knobs tuned by `crit kernels sweep`) with its own torch form as the fallback; an
 operation a kernel computes for it is in its `operations.json` with its FP64 reference (`code/reference.py`). Its `entry.json` says what it provides, the sources it
@@ -16,8 +17,10 @@ its code names them: [what a technique reads](#what-a-technique-reads)), whose t
 | drafters | [eagle-drafter](drafters/eagle-drafter/README.md) | drafter: `eagle3` | The published EAGLE-3 drafter (a drafter folder any model plugin drafts from through option draft_folder): one decoder layer over the target's fused taps and the next token's embedding, a step a draft, over a draft vocabulary its d2t maps back |
 | drafters | [dflash-drafter](drafters/dflash-drafter/README.md) | drafter: `dflash`, `dflash2`, `dspine` | The published DFlash, DFlash 2 and DSpine block drafters (a drafter folder any model plugin drafts from through option draft_folder): decoder layers that fill a block in one pass over their own cache of the target's tapped rows, through the target's embedding and head; DFlash 2's dynamic convolutions and candidate selector; DSpine's code bridge and its refinement of the last write |
 | drafters | [block-drafter](drafters/block-drafter/README.md) | drafter: `block-drafter` | A drafter stored beside the checkpoint: a few bidirectional layers that fill a whole block of drafts in one pass over their own cache of the target's tapped rows, and a recurrent head that orders the block's drafts |
+| drafters | [solospec-drafter](drafters/solospec-drafter/README.md) | drafter: `solospec` | SoloSpec's self-drafting adapter (a drafter folder any model plugin drafts from through option draft_folder: a PEFT LoRA adapter on o_proj and out_proj): the target's own trunk with the adapter on fills a whole block of drafts in one pass over the target's cache, the block's columns seeing each other, seeded with the last verify's soft predictions |
 | ffn | [moe](ffn/moe/README.md) | block: `moe`, `parallel-moe` | A mixture of experts over the router and experts slots (any experts plugin, expert-offload included), a shared expert and its gate; parallel-moe: a dense MLP and the experts side by side |
 | ffn | [swiglu](ffn/swiglu/README.md) | block: `swiglu` | The gated MLP: SiLU or tanh-GELU gate by the config's activation |
+| inputs | [image-rows](inputs/image-rows/README.md) | input: `image-rows` | An image's patches through the checkpoint's patch encoder (2D rotary attention between four norms a layer), pooled and projected into rows of the token stream at the image's placeholders; the image decoded, resized and cut into patches by the checkpoint's processor config |
 | inputs | [ngram-rows](inputs/ngram-rows/README.md) | block: `ngram-rows` | Rows of a hashed n-gram table gated into the residual ahead of a layer, with a dilated causal convolution |
 | mixers | [attention](mixers/attention/README.md) | block: `attention` | Grouped-query softmax attention: a stacked q, k, v projection, biases, query/key norms, rotary positions (per layer type, partial rotation), sliding windows, sinks and a sigmoid output gate, through the attention slot |
 | mixers | [gated-delta](mixers/gated-delta/README.md) | block: `gated-delta` | Gated delta-rule linear attention through the recurrence slot, either projection layout a checkpoint stores |
@@ -83,6 +86,8 @@ transformers 5.23:
 - transformers' only spelling of the layer kind, which one family brought: parallel-moe (`router.proj`,
   `router.scale`, `router.per_expert_scale`, its paired feed-forward norms), moe's `shared_expert_gate`, sandwich's
   `layer_scalar`, indexed-attention (`indexer.index_qk_proj`, its query and key layernorms), ngram-rows, streams,
+  image-rows (`vision_tower.patch_embedder.*`, `vision_tower.encoder.layers.N.*` with each projection's `linear` and
+  its stored bounds, `embed_vision.embedding_projection`),
   block-attention's block queries (`attention_input`, `mlp_input`, `final_input`, `q_input_layernorm`, ...).
 - Its own, where transformers spells none: block-drafter, block-attention's looped-pass messages (`message_input.*`,
   `*_message_gate.*`), the draft layers' `fc` and `pre_fc_norm_*` (pre-norm, streams).
@@ -97,7 +102,12 @@ transformers 5.23:
 ## Adding a technique
 
 A folder `CATEGORY/ID/` with `entry.json` (schema `crit-model-technique-v1`), `README.md`, `code/KEY.py` giving
-`BLOCKS`, `RESIDUALS` or `DRAFTERS`, and `tests/`. A draft block (`DRAFTERS`) is a class the core asks
+`BLOCKS`, `RESIDUALS`, `DRAFTERS` or `INPUTS`, and `tests/`. An input block (`INPUTS`) is a class the core asks
+`serves(model, spec)` (None, or why this checkpoint takes no images) and `device_bytes(model, spec)`, then makes as
+`Class(model, spec)` (spec: the layout's `images` entry; `model.whole` gives the checkpoint's whole config and its
+folder): its `prepare(ids, images, cancelled)` (Core's, on the request's thread: the ids with each image's
+placeholder made the positions its rows take, and the request's inputs), `soft(inputs)` (the prompt positions and
+their rows, on the device), `exactness()` and `facts()`. A draft block (`DRAFTERS`) is a class the core asks
 `stored(checkpoint, prefix)`, then makes as `Class(model, prefix, spec)` (spec: the layout's draft entry) while the model loads: its `name` (the facts'
 drafter_kind), `taps(applications)` (the layer applications whose entry rows it reads, which the core keeps for any residual that gives its running row: `row(state)`),
 `spare` (cache positions its pass writes past the pending token), `weight_bytes(ck, vocabulary)`,

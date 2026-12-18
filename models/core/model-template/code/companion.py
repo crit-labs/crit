@@ -71,14 +71,15 @@ class Companion:
 
 
 def published(folder, names=None, target_layers=None):
-    """The Companion of the published hidden-state drafter in `folder` (Core's read_drafter describes its config), its
+    """The Companion of the published hidden-state drafter or self-drafting adapter in `folder` (Core's read_drafter
+    describes its config, read_adapter its adapter_config.json), its
     description as `drafter`; None where the folder's config is no such drafter. ValueError where Core's reader
     refuses the config (a hidden-state drafter's config that misses what its format needs)."""
     from crit_core.model.config import ConfigError
     from crit_core.model.drafters import read_drafter_file
     folder = Path(folder).expanduser()
-    if not (folder / "config.json").is_file():
-        return None
+    if not (folder / "config.json").is_file() and not (folder / "adapter_config.json").is_file():
+        return None   # neither a drafter's config nor a self-drafting adapter's (Core's read_adapter)
     try:
         found = read_drafter_file(folder, target_layers)
     except ConfigError as error:

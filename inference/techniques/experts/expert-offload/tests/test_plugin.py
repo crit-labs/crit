@@ -273,3 +273,25 @@ class GgufBundleTests(PluginTestCase):
             experts.begin(2, 4, "gguf", 256, 128, formats={0: ("Q8_0", "Q8_0")}, device="cpu")
         with self.assertRaisesRegex(ValueError, "formats are a GGUF checkpoint's"):
             self.assemble(USE)["experts"].begin(2, 4, "bf16", 256, 128, formats={}, device="cpu")
+
+
+class StoreCacheTests(PluginTestCase):
+    def test_a_checkpoints_other_stores_stay_for_the_ledger_and_an_unfinished_build_goes(self):
+        # Two candidates whose model plugins differ key two stores of one checkpoint: each reopens its own, where
+        # removing the other at every new build rebuilt both from the checkpoint by turns.
+        import tempfile
+        from unittest import mock
+        from crit_plugins import disk_cache
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        other, unfinished = folder / "experts-aaaa.bin", folder / "experts-bbbb.bin"
+        for path in (other, unfinished):
+            path.write_bytes(b"x")
+        Path(str(other) + ".json").write_text('{"identity": {"model": "m"}}', encoding="utf-8")
+        found = offload.ExpertOffload.__new__(offload.ExpertOffload)
+        found.reasons = {}
+        with mock.patch.object(disk_cache, "admit", return_value=(True, "")), \
+                mock.patch.object(offload, "_filesystem", return_value="ext4"):
+            self.assertTrue(found._cached(folder / "experts-cccc.bin", 1))
+        self.assertTrue(other.is_file() and Path(str(other) + ".json").is_file())
+        self.assertFalse(unfinished.exists())

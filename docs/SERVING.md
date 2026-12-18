@@ -121,9 +121,13 @@ where they are the builds this machine would make. A 35B MoE engine's package ca
 compiles.
 
 A warm start has a budget of 30 seconds (`crit_core.start.WARM_BUDGET_SECONDS`): one that takes longer recomputes at
-every start something it could keep, and the ready line says so. `crit run serve --check` judges it: its
-`start_time` item fails when a warm start of the check took longer, and reports the cold one. Where the check's first
-start built something, it starts the engine once more in a fresh host to time the warm start every later one is.
+every start something it could keep, and the ready line says so. `crit run serve --check` judges it on the start crit
+serve makes: it loads the engine crit serve's way, its rounds captured after it is ready (below), and waits for those
+captures before its first request. Its `start_time` item fails when a warm start of the check took longer, and reports
+the cold one. A start that ran its first request's checks and kept their answers (`load-checks` in crit's cache home:
+every later start of that engine at that context reads them instead of running the sizing requests) is cold too.
+Where the check's first start was cold, it starts the engine once more in a fresh host to time the warm start every
+later one is.
 
 crit serve's engines capture the CUDA graphs of their native decode rounds after they are ready
 (`CRIT_CAPTURES=background`, its default; `load` captures them first, as Eval's own engines do): one capture at a time
@@ -347,6 +351,7 @@ refuses them ([a busy engine](#a-busy-engine): `--max-queue`, `--queue-timeout`)
 | `typical_p`, `tfs_z`, `mirostat`, `xtc_probability` | Samplers other servers offer, which crit's sampling law does not have: the value that turns one off (1, 1, 0 and 0) is a no-op, any other valid value 400 (ignored with `--lenient`) |
 | `tools`, `tool_choice`, `parallel_tool_calls` | Function calls for packages declaring `chat-tools-v1`; `tool_choice` `auto` or `none`, and `required` or a named function for packages that also declare `chat-tool-choice-v1` (otherwise 400 `unsupported_parameter`; [ResidentChat](#forced-calls) declares it when its engine decodes to a grammar). Tool-result history is preserved |
 | `logprobs`, `top_logprobs` | [Token log-probabilities](#token-log-probabilities) for packages declaring `chat-logprobs-v1`: every token's own and up to 20 alternatives. Not with `stop` |
+| `prediction` | OpenAI's predicted output, `{"type": "content", "content": TEXT}` (or a list of text parts): the reply the client expects, such as the file it asks the model to rewrite. A hint that never changes what the request asks for: a package declaring `chat-prediction-v1` whose engine's drafter drafts from a prediction ([predicted output](#predicted-output)) proposes its tokens as drafts and the model's own pass verifies each one; any other engine leaves it unread. `usage.completion_tokens_details` then counts `accepted_prediction_tokens` and `rejected_prediction_tokens` (both 0 where nothing was drafted from it). Any other shape is a 400; null is no prediction |
 | `chat_template_kwargs`, `reasoning_effort` | [Thinking controls](#thinking-controls) for packages declaring `chat-template-kwargs-v1`: the chat-template variables the package declares (`enable_thinking`, `thinking`, `reasoning_effort`), and `reasoning_effort` `none`, `minimal`, `low`, `medium`, `high` or `xhigh` mapped onto them; otherwise 400 `unsupported_parameter` (ignored with `--lenient`) |
 | `crit` | crit's own extension: `{"decode": "plain"}` decodes the reply one token per target pass, without drafting, for packages declaring `chat-plain-v1` ([plain decoding](#engine-facts-and-plain-decoding)); `{"timeout": SECONDS}`, a positive number, limits this request's turn as `--timeout` does, at most `--timeout` (a larger value keeps it): a turn that runs out is a 504 and a cooperative engine stays loaded; `{"prompt_cache": false}` has the engine prefill every prompt token, whatever its [prompt cache](PLUGINS.md#the-prompt-cache) holds, for packages declaring `chat-prompt-cache-v1` (a measured request: without it a prompt that begins as an earlier request did is served from the cache, and `usage.prompt_tokens_details.cached_tokens` counts the tokens it did not compute) |
 | `priority` | An extension to the OpenAI API: an integer, default 0 (also when null). Requests waiting for the engine go lower values first, then in arrival order (Core's rule, [request priority](../inference/core/src/runtime/README.md#request-priority): the request carries it to Core's scheduler, which orders the requests the engine holds, and crit serve's queue hands over the ones waiting for room in the same order), and are reordered only among requests for the same model: a request never moves ahead of a queued model switch, nor a switch ahead of requests queued before it, so priority adds no model loads. A running request is never preempted, and a higher value waits while lower ones keep arriving. Anthropic and `/api/chat` requests, whose APIs have no such field, and fixed-text scores wait at 0 |
@@ -361,7 +366,9 @@ rates, TTFT, and `tokens_per_round` (output tokens per target
 pass) when the engine reports its decode rounds, with `accepted` (drafts accepted in each of
 those rounds), `drafted` (drafts made in each, from an engine whose draft width varies),
 `verify_ms` and `draft_ms` (device time in verify passes and draft steps), and `expert_reads` and `expert_hits`
-(the decode's routed expert reads and those the device's expert cache served) when it reports them. A stream's usage
+(the decode's routed expert reads and those the device's expert cache served) when it reports them, and for a request
+that carried a `prediction`, `prediction_drafted` and `prediction_accepted` (the drafts taken from it and those the
+model's pass confirmed; `usage.completion_tokens_details` holds the accepted ones and the difference). A stream's usage
 chunk carries both.
 Sampling overrides are validated before generation, including for streaming requests.
 Unknown parameters and unsupported generation controls return 400 rather than being
@@ -369,8 +376,8 @@ silently ignored, unless the server runs with [`--lenient`](#lenient-requests). 
 (`user`, `metadata`, `store`, `service_tier`, `prompt_cache_key`, `prompt_cache_retention`,
 `safety_identifier`) is ignored and listed in `X-Crit-Ignored-Parameters`; no storage, service tier or
 cache routing is applied.
-`audio`, `modalities`, `prediction` and legacy `functions`/`function_call` return 400
-`unsupported_parameter` unless null (`--lenient` ignores `prediction`), as do `reasoning_effort` and
+`audio`, `modalities` and legacy `functions`/`function_call` return 400
+`unsupported_parameter` unless null, as do `reasoning_effort` and
 `chat_template_kwargs` for a package without `chat-template-kwargs-v1` ([thinking
 controls](#thinking-controls), which `--lenient` ignores there), and an unsupported `response_format`
 returns 400. Errors use the OpenAI shape, `type` `server_error` from 500 up
@@ -450,7 +457,7 @@ adapter that applies and declares them. Never edit a sealed package's manifest.
 Chat UIs often send fields an engine does not apply: sampling presets, extra samplers, newer
 OpenAI options. `crit serve --lenient` ignores them instead of answering 400: unknown top-level keys (on
 `/v1/responses`, `/v1/messages`, `/api/chat` and `/api/generate` too), unknown `stream_options` keys and
-unknown `/api/chat` `options`, `prediction`, sampling fields the package does not declare, the extra samplers when not off,
+unknown `/api/chat` `options`, sampling fields the package does not declare, the extra samplers when not off,
 and the [thinking controls](#thinking-controls) the package cannot apply: `reasoning_effort` and
 `chat_template_kwargs` without `chat-template-kwargs-v1`, and with it a template variable crit does not
 set or the package does not declare and a control its template cannot take.
@@ -506,6 +513,31 @@ where the context ended it. A prompt that fills the context by itself is still r
 cap below `context_length` is never fitted, so Eval's requests, which always leave their output
 room, reach the engine unchanged. Other packages, such as those sealed before the capability, keep
 refusing a cap at or above `context_length` with 400.
+
+### Predicted output
+
+A client that knows most of the reply in advance (an edit of a file it holds, a reformatted document, a regenerated
+answer) sends it as OpenAI's `prediction`: `{"type": "content", "content": "..."}`. crit serve hands its text to a
+package declaring `chat-prediction-v1`, and an engine whose drafter drafts from a request's predicted reply (the fact
+`draft:prediction`: [mtp-decode](../inference/techniques/speculation/mtp-decode/README.md#a-predicted-reply)'s copy
+drafts in captured rounds) proposes the prediction's tokens as drafts of its speculative rounds. Each draft is
+verified by the model's own pass like any other draft, so a prediction only changes how many passes the reply takes:
+
+- a greedy reply (`temperature` 0) has exactly the tokens it has without the field, whatever the prediction holds;
+- a sampled reply keeps its law, as every drafted sampled reply does: a copied draft is verified by the target's own
+  draw at its position, and where the engine also drafts from a draft head, the tokens of one seed can differ from
+  the ones drawn without the field, as they can between any two draft widths;
+- a reply that decodes one token a pass drafts nothing from it: plain decoding (`crit.decode`), `response_format`,
+  `structured_outputs` and forced tool calls.
+
+An engine without such a drafter, and a package that does not declare the capability, take the field as a no-op, so
+a client can always send it. A request that carried one reports, as OpenAI does, `usage.completion_tokens_details`:
+`accepted_prediction_tokens`, the drafts taken from the prediction that the model's pass confirmed (they are tokens
+of the reply), and `rejected_prediction_tokens`, the ones it verified and did not confirm. Rejected drafts are never
+part of the reply and are not counted in `completion_tokens`; crit has no prices, so they cost the request only the
+verify columns they took. Both are 0 where nothing was drafted from the prediction. What a matching prediction saves
+depends on the engine's draft width: a round accepts at most that many drafts, so the passes of a fully predicted
+reply fall towards one per `width + 1` tokens.
 
 ### A busy engine
 
@@ -588,6 +620,15 @@ and calls the model plugin's `prepare` on the request's thread with the rendered
 positions in place of its placeholder, and the request's inputs, which reach the model plugin's `open()` with the
 request (`StepRequest.inputs`); the vision arithmetic runs in the request's prompt rows. The contract below is the
 one that adapter keeps.
+
+A model plugin over the models core takes images where its layout names an input block under `images`
+([image-rows](../models/techniques/inputs/image-rows/README.md): the checkpoint's patch encoder, its rows put at the
+image's placeholders) and its manifest provides `inputs:images`, narrowed by `images_when` to the checkpoints that
+carry the encoder (`section:vision_config`, a fact of the checkpoint's config.json), so the same plugin serves a
+text-only checkpoint without declaring `chat-images-v1` for it. An image is resized, rescaled and cut into patches as
+the checkpoint's processor config says; a PNG is decoded with no dependency beyond torch, any other format through
+Pillow where it is installed (else the request is refused with that reason). A prompt with images is neither
+answered from the prompt cache nor kept in it.
 
 A `ResidentChat` engine sets `images = True` and declares
 `capabilities(text, sampling, images=True)`. Its `prepare_prompt(request,
@@ -1320,6 +1361,10 @@ share the 65,536-character reply budget, and telemetry counts all generated toke
   return that cap as the response's `max_output_tokens`; raise `ContextExceeded` only when
   the prompt alone fills the context. ResidentChat does this, and `capabilities(text,
   sampling)` declares the capability.
+- `prediction` (text) reaches only a package declaring **`chat-prediction-v1`**, for a request that carried a
+  non-empty one: the reply its client predicts ([predicted output](#predicted-output)). The reply must be the one the
+  request has without it; an adapter that cannot draft from it ignores it. ResidentChat declares the capability and
+  hands the text's tokens to an engine that sets `predicts` (`generate_tokens(..., prediction=ids)`).
 - `limits.thinking_tokens` reaches only a package declaring **`chat-thinking-budget-v1`**:
   end the reply's reasoning after that many tokens with the reasoning format's closing marker
   and continue the reply, all within `max_output_tokens`. ResidentChat does this where it has
@@ -1381,6 +1426,9 @@ each of those rounds, at least the accepted ones, for an engine whose draft widt
 routed expert reads and those its device expert cache served, the hit rate crit Eval's
 [memory tiers](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#memory-tiers) price an
 offloading engine at) pass through to `crit_telemetry`; ResidentChat takes them from `generate_tokens`' timing.
+Optional `prediction_drafted` and `prediction_accepted`, together and only for a request whose record carried a
+`prediction` (integers, accepted at most drafted and at most `output_tokens`): the drafts the engine took from the
+predicted reply and those its target pass accepted.
 Synchronize device work at phase boundaries, exclude startup and loading, and never
 estimate tokens from characters.
 

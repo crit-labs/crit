@@ -1,0 +1,57 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "nemochonk-model",
+  "title": "The model plugin of NemoChonk checkpoints: gated DeltaProduct and sparse MQA sublayers, wide residual streams, latent shortcut experts",
+  "description": "Mistral's NemoChonk text decoder (vLLM's mistral_large5): 72 sublayers, each one block, joined by three wide residual streams. Gated DeltaProduct mixers (num_householder gated delta-rule updates a token, over householder-recurrence), multi-query attention without positions over the positions a token-level indexer picks (crit's sparse-indexer at blocks of one position), dense clamped relu^2 MLPs, and latent mixtures of relu^2 experts routed from a shortcut row read before the mixer, with a shared clamped relu^2 MLP. A model plugin of an engine's own: its layout (layout.json) composed by the models core it extends (model-template) from the family's own pieces (techniques/nemochonk).",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:nemochonk"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings",
+    "recurrence",
+    "router",
+    "experts"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "draft:head-tree"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "kernels": [
+    {
+      "name": "sparse-indexer",
+      "fallback": "the indexer's scores and choice in torch, a token at a time (eager prompt chunks)"
+    }
+  ],
+  "sources": {
+    "core": "../../core/model-template",
+    "nemochonk": "techniques/nemochonk/code"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "expert-tensors",
+    "fused-norms",
+    "greedy-head-drafter",
+    "grouped-experts",
+    "householder-recurrence",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "topk-router",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create"
+}

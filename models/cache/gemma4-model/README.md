@@ -8,6 +8,13 @@ Its layout runs its full layers through shared-kv-attention where the config set
 attention plugin provides `attention:latent` (else the library's attention), and drafts from the companion drafter
 (option `draft_folder`, or the folder beside the checkpoint) where the selection has a drafter and `mtp` is set.
 
+It takes images of the checkpoints that carry the family's image encoder (config.json's `vision_config`, the
+manifest's `images_when`): the layout's `images` names [image-rows](../../techniques/inputs/image-rows/README.md),
+which puts the encoder's rows at each image's placeholders, for the checkpoints whose decoder reads them causally
+(the larger ones, whose config sets `use_bidirectional_attention` to `vision`, are served as text only: the
+manifest's fact cannot tell them apart before the load, so their package still declares `chat-images-v1` and the
+engine refuses each request with an image; audio and video are not served).
+
 A finished model plugin, built once and kept: `crit plugins add gemma4-model` copies it into an engine with the models core it extends ([model-template](../../core/model-template/README.md)) and the techniques that core mounts.
 
 | File | What it holds |

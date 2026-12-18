@@ -1,0 +1,12 @@
+{
+  "schema": "crit-model-checkpoints-v1",
+  "layouts": {
+    "safetensors (the release's own names)": [
+      "models/cache/nemochonk-model/tests/test_device.py::NemoChonkTests",
+      "models/cache/nemochonk-model/tests/test_device.py::NemoChonkDraftTests"
+    ],
+    "safetensors (transformers-style names, which names rules map back)": [
+      "models/cache/nemochonk-model/tests/test_device.py::RespelledNemoChonkTests"
+    ]
+  }
+}

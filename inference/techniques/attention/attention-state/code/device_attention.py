@@ -136,28 +136,21 @@ class Windows:
 
     def launches(self, capacity):
         """[(rows, partial rows)]: the rows of each launch (a slice: consecutive rows) whose partials fit `capacity`
-        partial rows (None: any), and the partial rows it takes (None without offsets: rows x columns)."""
+        partial rows (None: any), and the partial rows it takes (None without offsets: rows x columns). The capacity
+        bounds how many rows share a launch: a row whose partials alone exceed it (a verify window at a long context)
+        is a launch of its own and takes what it needs."""
         count = int(self.starts.shape[0])
         if self.offsets is None:
-            step = count if capacity is None else capacity // self.columns
-            if step < 1:
-                raise _too_small(self.columns)
+            step = count if capacity is None else max(1, capacity // self.columns)
             return [(slice(a, min(count, a + step)), None) for a in range(0, count, step)]
         found, first, used = [], 0, 0
         for r, bound in enumerate(self.bounds):
-            if capacity is not None and min(used + bound, self.total) > capacity:
-                if r == first:
-                    raise _too_small(bound)
+            if capacity is not None and r > first and min(used + bound, self.total) > capacity:
                 found.append((slice(first, r), min(used, self.total)))
                 first, used = r, 0
             used += bound
         found.append((slice(first, count), min(used, self.total)))
         return found
-
-
-def _too_small(tokens):
-    return ValueError(f"a row of {tokens} tokens needs more partials than the split-KV reader's workspace holds: raise "
-                      "the attention plugin's workspace_mib")
 
 
 _OWNERS = itertools.count(1)
@@ -397,8 +390,8 @@ class DeviceAttention:
 
     def _partials(self, floats=None):
         """A launch's partials: `floats` FP32 of the engine's scratch (None: as many as partial_bytes holds), taken
-        by every launch."""
-        nbytes = self.partial_bytes if floats is None else min(self.partial_bytes, 4 * int(floats))
+        by every launch: within partial_bytes, but for a row whose partials alone exceed it (Windows.launches)."""
+        nbytes = self.partial_bytes if floats is None else 4 * int(floats)   # a lone row may take more (launches)
         return self.scratch.take(nbytes).view(_torch().float32)
 
     def exactness(self):
@@ -780,10 +773,22 @@ class DeviceAttention:
         # round's rows (RoundBatch.fill_packed) are window rows of their own counts, in launches of the round's width.
         out = queries.new_empty(queries.shape[0], queries.shape[1], pool.value_dim)
         found = queries.new_empty(queries.shape[0], queries.shape[1], dtype=torch.float32) if lse else None
-        meta = Windows(tables, batch.slots_t, batch.starts_t[:rows], batch.counts_t, batch.frontier_t, cols)
         split = paged and self._split_reads(pool, q)
+        # A visible batch (RoundBatch.visible: a draft block that sees itself whole, SoloSpec's draft pass): every column
+        # reaches the block's last position. The CUDA tile reads it as the verify's window rows, the cache once a row
+        # (kernels' attend visible=); elsewhere each column is a window row of its own reaching that position.
+        visible = bool(getattr(batch, "visible", False))
+        if visible and not (split and blocks is None and parents is None and self._bias is None and not self._sliding
+                            and self._flash_of(pool, q, out) == "cuda"):
+            visible, n = False, rows * cols
+            meta = Windows(tables, batch.slots_t[:rows].repeat_interleave(cols),
+                           torch.arange(n, dtype=batch.starts_t.dtype, device=queries.device), None,
+                           (batch.frontier_t[:rows] + (cols - 1)).repeat_interleave(cols), 1)
+        else:
+            meta = Windows(tables, batch.slots_t, batch.starts_t[:rows], batch.counts_t, batch.frontier_t, cols)
         gate, self._gate = (self._gate, None) if split else (None, self._gate)   # the kernel's launches take it
-        self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, gate=gate)
+        self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, gate=gate,
+                      visible=visible)
         return (out, found) if lse else out
 
     # -- captured prompt chunks -----------------------------------------------------------------------------------------
@@ -866,10 +871,11 @@ class DeviceAttention:
         self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, extent)
 
     def _windows(self, layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, extent=None,
-                 partitions=None, fresh=None, gate=None):
+                 partitions=None, fresh=None, gate=None, visible=False):
         """Window rows through the split-KV reader, or the torch fallback over the same tables (extent: the positions
         the rows reach, None: every position the tables hold; fresh: a prompt chunk's own keys and values, the torch
-        fallback's; gate: the output gate the kernel's launches take, split only)."""
+        fallback's; gate: the output gate the kernel's launches take, split only; visible: every column of a row sees
+        the whole row, through the CUDA tile only)."""
         if not split:
             windows_torch(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, extent, fresh,
                           sinks=self._sinks, sliding=self._sliding, bias=self._bias)
@@ -911,7 +917,8 @@ class DeviceAttention:
                                 parents=parents, blocks=blocks, block_size=block_size, out=out, lse=found,
                                 workspace=workspace, flash=flash, chunk=chunk, sinks=self._sinks,
                                 sliding=self._sliding, **({"bias": self._bias} if self._bias is not None else {}),
-                                **({"gate": gate} if gate is not None and not flash else {}))
+                                **({"gate": gate} if gate is not None and not flash else {}),
+                                **({"visible": True} if visible else {}))
         if gate is not None and flash:   # the flash structures have no merge to take it: once, over every launch's rows
             self.kernels.sigmoid_gate(out, gate)
 

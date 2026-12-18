@@ -1,0 +1,105 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "nemochonk",
+  "category": "mixers",
+  "summary": "NemoChonk's own pieces: three wide residual streams (wide-streams), gated DeltaProduct mixers, sparse MQA over a token-level indexer, clamped relu^2 MLPs, the latent shortcut MoE",
+  "provides": {
+    "blocks": [
+      "gated-delta-product",
+      "nemochonk-mqa",
+      "nemochonk-mlp",
+      "nemochonk-moe",
+      "nemochonk-none"
+    ],
+    "residuals": [
+      "wide-streams"
+    ]
+  },
+  "source": "nemochonk",
+  "needs_sources": [
+    "template",
+    "attention",
+    "indexed_attention",
+    "moe"
+  ],
+  "path": "models/cache/nemochonk-model/techniques/nemochonk/README.md",
+  "code_path": "models/cache/nemochonk-model/techniques/nemochonk/code",
+  "code_files": [
+    {
+      "path": "models/cache/nemochonk-model/techniques/nemochonk/code/nemochonk.py",
+      "purpose": "The blocks and the residual (BLOCKS, RESIDUALS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "attention_connection.reader.read_logit",
+      "attention_connection.writer.discount.retention_logit",
+      "attention_connection.writer.write_logit",
+      "attention_norm.weight",
+      "decay.A_log",
+      "decay.dt_bias",
+      "fc",
+      "fc.weight",
+      "ffn.ffn.w1",
+      "ffn.ffn.w2",
+      "ffn_connection.reader.read_logit",
+      "ffn_connection.writer.discount.retention_logit",
+      "ffn_connection.writer.write_logit",
+      "ffn_norm.weight",
+      "indexer.k_norm.bias",
+      "indexer.k_norm.weight",
+      "indexer.q_input_norm.bias",
+      "indexer.q_input_norm.weight",
+      "indexer.weights_proj",
+      "indexer.wk",
+      "indexer.wq_b",
+      "k_conv1d.weight",
+      "layers.N.attention_norm.weight",
+      "layers.N.ffn_norm.weight",
+      "layers.N.shortcut_moe_pre_norm.weight",
+      "norm.weight",
+      "o_norm.weight",
+      "pre_fc_norm_embedding.weight",
+      "pre_fc_norm_hidden.weight",
+      "q_conv1d.weight",
+      "routed_expert_down_proj",
+      "routed_expert_norm.weight",
+      "routed_expert_up_proj",
+      "shortcut_moe_pre_norm.weight",
+      "shortcut_moe_reader.read_logit",
+      "v_conv1d.weight",
+      "w1",
+      "w2",
+      "w_beta",
+      "w_decay",
+      "wide_residual_readout.read_logit",
+      "wk",
+      "wo",
+      "wo_gate",
+      "wq",
+      "wv"
+    ],
+    "config": [
+      "activation_tanh_clamp_scale",
+      "index_head_dim",
+      "index_n_heads",
+      "index_topk",
+      "index_topk_pattern",
+      "indexer_norm_eps",
+      "layers_block_type",
+      "linear_conv_kernel_dim",
+      "linear_decay_lower_bound",
+      "linear_key_head_dim",
+      "linear_num_householder",
+      "linear_num_key_heads",
+      "linear_num_value_heads",
+      "linear_value_head_dim",
+      "num_residual_streams",
+      "wide_residual_max_forget"
+    ],
+    "layout": [
+      "at",
+      "module"
+    ]
+  }
+}

@@ -194,6 +194,15 @@ DEVICE_EXTENSIONS = {
                  "capture-safe",
         "commit_round": "commit_round(view): the drafter's own state keeps the round's accepted prefix",
     },
+    # A drafter that drafts from a request's predicted reply (the OpenAI field `prediction`, StepRequest.prediction):
+    # the round driver hands it the tokens as it seeds the slot (crit_plugins.rounds.Rounds.bind's prediction), and
+    # an engine whose drafter provides the fact says so in its info ("predicts"). The drafts are verified like any
+    # other, so the reply's tokens are those of the request without a prediction.
+    "draft:prediction": {
+        "seed": "seed(slot, tokens, prediction=None, outputs=1): the round slot's tokens so far (positions 0 .. "
+                "frontier, the last `outputs` of them output tokens, the pending one last) and the tokens of the reply "
+                "its request predicts (None: none); outside a capture",
+    },
     # A verifier that accepts inside a captured round.
     "verify:device": {
         "accept_device": "accept_device(view) -> None: each row's emitted tokens from view.predictions and "
@@ -429,9 +438,16 @@ class RoundBatch(StepBatch):
     rows x (width + 1); unpack() gives a packed output back as [rows][width + 1] (zero at a column the round did not
     pack) and pack() a [rows][width + 1] tensor's packed tokens. columns_t is the round's [rows][width + 1] input
     tokens in either form. A plugin whose device form cannot read packed rows provides no packed:<slot>, or says why
-    through its round_problems(packed=True) (crit_plugins.rounds.round_problems)."""
+    through its round_problems(packed=True) (crit_plugins.rounds.round_problems).
+
+    A draft head that runs the target's own trunk over a round (SoloSpec's draft pass) marks its batch: `visible`, every
+    column sees the whole row, the block's later columns too (the attention plugin reads each row to its last position);
+    `lora`, low-rank terms the model adds to the products of the matrices it names ({id(matrix): (A [in][r], B [r][out])},
+    the model plugin's, None: none); `soft`, the inputs as weighted sums of token embeddings ((ids [rows][width + 1][K],
+    weights FP32 of the same shape), None: tokens_t's). A verify's batch has none of them."""
 
     round = True
+    visible, lora, soft = False, None, None
 
     def __init__(self, rows_max, widest, device):
         import torch

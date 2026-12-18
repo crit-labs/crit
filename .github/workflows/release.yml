@@ -63,35 +63,51 @@ jobs:
 
   main-ci:
     name: Main's CI passed on this commit
-    # PyPI gets only a commit main's CI ("Host and installed SDK", ci.yml) passed on: the tag must be on a commit main
-    # ran, and this job waits while that run is going. After a failed run, rerun its failed jobs, then this one.
+    # PyPI gets only a commit main's CI passed on: "Host and installed SDK" (ci.yml), which every push to main runs, and
+    # "Kernels for every architecture" (kernels.yml), which a push runs where it touched kernel files (none: nothing to
+    # wait for). The tag must be on a commit main ran, and this job waits while those runs are going. After a failed
+    # run, rerun its failed jobs, then this one.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Wait for main's CI run on the tagged commit
+      - name: Wait for main's CI runs on the tagged commit
         run: |
-          for attempt in $(seq 1 85); do
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" \
-                    --jq '.workflow_runs | max_by(.run_number) // empty | "\(.status) \(.conclusion) \(.html_url)"')
-            if [ -z "$run" ]; then
-              # main's run starts with the merge; a tag on a commit main never ran gets none.
-              [ "$attempt" -ge 10 ] && { echo "::error::main's CI has no run on $GITHUB_SHA: tag a commit on main"; exit 1; }
-            else
+          latest() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?branch=main&event=push&head_sha=$GITHUB_SHA" \
+              --jq '.workflow_runs | max_by(.run_number) // empty | "\(.status) \(.conclusion) \(.html_url)"'
+          }
+          for attempt in $(seq 1 115); do
+            pending=0
+            for workflow in ci.yml kernels.yml; do
+              run=$(latest "$workflow")
+              if [ -z "$run" ]; then
+                # main's runs start with the merge; a tag on a commit main never ran gets no ci.yml run, and a
+                # commit that touched no kernel files no kernels.yml run.
+                if [ "$workflow" = ci.yml ]; then
+                  [ "$attempt" -ge 10 ] && { echo "::error::main's CI has no run on $GITHUB_SHA: tag a commit on main"; exit 1; }
+                  pending=1
+                elif [ "$attempt" -lt 3 ]; then
+                  pending=1
+                fi
+                continue
+              fi
               read -r status conclusion url <<< "$run"
-              echo "main's CI: $status $conclusion $url"
-              if [ "$status" = completed ]; then
-                [ "$conclusion" = success ] && exit 0
-                echo "::error::main's CI $conclusion on $GITHUB_SHA ($url): rerun its failed jobs, then this job"
+              echo "$workflow: $status $conclusion $url"
+              if [ "$status" != completed ]; then
+                pending=1
+              elif [ "$conclusion" != success ]; then
+                echo "::error::$workflow $conclusion on $GITHUB_SHA ($url): rerun its failed jobs, then this job"
                 exit 1
               fi
-            fi
+            done
+            [ "$pending" = 0 ] && exit 0
             sleep 60
           done
-          echo "::error::main's CI did not finish within 85 minutes"
+          echo "::error::main's CI did not finish within 115 minutes"
           exit 1
 
   publish:

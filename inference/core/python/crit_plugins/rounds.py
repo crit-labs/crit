@@ -2153,10 +2153,17 @@ class Rounds(SpeculativeRounds):
                 found.setdefault(id(unwrap(part)), part)
         return list(found.values())
 
+    @property
+    def predicts(self):
+        """Whether the round's drafter drafts from a request's predicted reply (bind's prediction): its seed takes
+        `prediction` and `outputs`."""
+        seed = _method(self.drafter, "seed")
+        return seed is not None and _takes(seed, "prediction") and _takes(seed, "outputs")
+
     # Slots ----------------------------------------------------------------------------------------------------------
 
     def bind(self, slot, sequence, frontier, token, allowance, capacity, *, stops=(), continuation=(), params=None,
-             session=None, tokens=None, outputs=1, follow=None, logprobs=False, width=None):
+             session=None, tokens=None, outputs=1, follow=None, logprobs=False, width=None, prediction=None):
         """Round slot `slot` decodes `sequence` from here (start_row's frontier, token, allowance, outputs, stops,
         continuation, follow: a replay or forced row, which needs the chain accept, and logprobs: its request asks for
         log-probabilities): every pool binds it (a KV pool reserves its pages up to `capacity` positions: the prompt,
@@ -2164,7 +2171,9 @@ class Rounds(SpeculativeRounds):
         the outputs so far, the pending token last) seed every pool and the drafter that have seed(slot, tokens), the
         sampler stages its rules (`params`, select()'s), the drafter binds it where it keeps state of its own, and
         Core's native rounds run `session` in the slot. `width`: the row's own width (start_row's; 0 for a request that
-        does not draft), which the chain accept applies."""
+        does not draft), which the chain accept applies. `prediction`: the tokens of the reply the request predicts
+        (StepRequest.prediction; None: none), which a drafter whose seed takes them drafts from (self.predicts,
+        draft:prediction); any other round leaves them unread, and the target verifies every draft either way."""
         if width is not None and int(width) < self.widest and self._accepts:
             raise ValueError("a row of its own width is accepted by the chain: the selection's verifier accepts on the "
                              "device (a tree)")
@@ -2181,10 +2190,15 @@ class Rounds(SpeculativeRounds):
             tokens = [int(t) for t in tokens]
             if len(tokens) != frontier + 1 or tokens[-1] != int(token):
                 raise ValueError("tokens are the sequence's positions 0 .. frontier, the pending token last")
-            for part in (*(p for p, _ in self.pools), self.drafter):
-                seed = _method(part, "seed")
+            for pool, _ in self.pools:
+                seed = _method(pool, "seed")
                 if seed is not None:
                     seed(slot, tokens)
+            seed = _method(self.drafter, "seed")
+            if seed is not None and prediction and self.predicts:
+                seed(slot, tokens, prediction=[int(t) for t in prediction], outputs=int(outputs))
+            elif seed is not None:
+                seed(slot, tokens)
         stage = _method(self.sampler, "stage")
         if params is not None and stage is not None:
             stage(slot, params)

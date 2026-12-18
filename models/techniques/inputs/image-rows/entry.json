@@ -1,0 +1,98 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "image-rows",
+  "category": "inputs",
+  "summary": "An image's patches through the checkpoint's patch encoder (2D rotary attention between four norms a layer), pooled and projected into rows of the token stream at the image's placeholders",
+  "provides": {
+    "inputs": [
+      "image-rows"
+    ]
+  },
+  "source": "image_rows",
+  "needs_sources": [
+    "template"
+  ],
+  "path": "models/techniques/inputs/image-rows/README.md",
+  "code_path": "models/techniques/inputs/image-rows/code",
+  "code_files": [
+    {
+      "path": "models/techniques/inputs/image-rows/code/image_rows.py",
+      "purpose": "The input block class (prepare on the host, the encoder on the device) and its registry (INPUTS)"
+    },
+    {
+      "path": "models/techniques/inputs/image-rows/code/pixels.py",
+      "purpose": "An image's bytes as the patches the encoder reads: the decoder (Pillow, or a plain PNG without it), the resize, rescale and patches by the checkpoint's processor config"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "embed_vision.embedding_projection.weight",
+      "vision_tower.encoder.layers.N.input_layernorm.weight",
+      "vision_tower.encoder.layers.N.mlp.down_proj.input_max",
+      "vision_tower.encoder.layers.N.mlp.down_proj.input_min",
+      "vision_tower.encoder.layers.N.mlp.down_proj.linear.weight",
+      "vision_tower.encoder.layers.N.mlp.down_proj.output_max",
+      "vision_tower.encoder.layers.N.mlp.down_proj.output_min",
+      "vision_tower.encoder.layers.N.mlp.gate_proj.input_max",
+      "vision_tower.encoder.layers.N.mlp.gate_proj.input_min",
+      "vision_tower.encoder.layers.N.mlp.gate_proj.linear.weight",
+      "vision_tower.encoder.layers.N.mlp.gate_proj.output_max",
+      "vision_tower.encoder.layers.N.mlp.gate_proj.output_min",
+      "vision_tower.encoder.layers.N.mlp.up_proj.input_max",
+      "vision_tower.encoder.layers.N.mlp.up_proj.input_min",
+      "vision_tower.encoder.layers.N.mlp.up_proj.linear.weight",
+      "vision_tower.encoder.layers.N.mlp.up_proj.output_max",
+      "vision_tower.encoder.layers.N.mlp.up_proj.output_min",
+      "vision_tower.encoder.layers.N.post_attention_layernorm.weight",
+      "vision_tower.encoder.layers.N.post_feedforward_layernorm.weight",
+      "vision_tower.encoder.layers.N.pre_feedforward_layernorm.weight",
+      "vision_tower.encoder.layers.N.self_attn.k_norm.weight",
+      "vision_tower.encoder.layers.N.self_attn.k_proj.input_max",
+      "vision_tower.encoder.layers.N.self_attn.k_proj.input_min",
+      "vision_tower.encoder.layers.N.self_attn.k_proj.linear.weight",
+      "vision_tower.encoder.layers.N.self_attn.k_proj.output_max",
+      "vision_tower.encoder.layers.N.self_attn.k_proj.output_min",
+      "vision_tower.encoder.layers.N.self_attn.o_proj.input_max",
+      "vision_tower.encoder.layers.N.self_attn.o_proj.input_min",
+      "vision_tower.encoder.layers.N.self_attn.o_proj.linear.weight",
+      "vision_tower.encoder.layers.N.self_attn.o_proj.output_max",
+      "vision_tower.encoder.layers.N.self_attn.o_proj.output_min",
+      "vision_tower.encoder.layers.N.self_attn.q_norm.weight",
+      "vision_tower.encoder.layers.N.self_attn.q_proj.input_max",
+      "vision_tower.encoder.layers.N.self_attn.q_proj.input_min",
+      "vision_tower.encoder.layers.N.self_attn.q_proj.linear.weight",
+      "vision_tower.encoder.layers.N.self_attn.q_proj.output_max",
+      "vision_tower.encoder.layers.N.self_attn.q_proj.output_min",
+      "vision_tower.encoder.layers.N.self_attn.v_proj.input_max",
+      "vision_tower.encoder.layers.N.self_attn.v_proj.input_min",
+      "vision_tower.encoder.layers.N.self_attn.v_proj.linear.weight",
+      "vision_tower.encoder.layers.N.self_attn.v_proj.output_max",
+      "vision_tower.encoder.layers.N.self_attn.v_proj.output_min",
+      "vision_tower.patch_embedder.input_proj.weight",
+      "vision_tower.patch_embedder.position_embedding_table",
+      "vision_tower.std_bias",
+      "vision_tower.std_scale"
+    ],
+    "config": [
+      "boi_token_id",
+      "eoi_token_id",
+      "image_token_id",
+      "vision_config",
+      "vision_config.head_dim",
+      "vision_config.hidden_activation",
+      "vision_config.num_attention_heads",
+      "vision_config.num_hidden_layers",
+      "vision_config.num_key_value_heads",
+      "vision_config.pooling_kernel_size",
+      "vision_config.rms_norm_eps",
+      "vision_config.rope_parameters",
+      "vision_config.rope_parameters.rope_theta"
+    ],
+    "layout": [
+      "projector",
+      "section",
+      "tokens",
+      "tower"
+    ]
+  }
+}

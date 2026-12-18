@@ -142,7 +142,8 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
   need not give the same bits, and a drafting package without a record verified other widths from one load to the
   next (the same greedy text in 105 to 108 rounds on Qwen4-35B-A3B). Before sealing a candidate whose telemetry shows
   `decisions` with `measured` above 0, and before comparing packages that draft with a timed width policy, run
-  `crit plugins decisions PACKAGE --model MODEL` in its source; it names the file in the configuration
+  `crit plugins decisions PACKAGE --model MODEL --context TOKENS` (the run's context) in its source: it records the
+  decisions at that context and at the lower one crit run's checks and Eval reopen at, names the file in the configuration
   (`"decisions": "decisions.json"`) where none is named, and the package then decides alike wherever it loads
   ([measured decisions](docs/PLUGINS.md#measured-decisions)).
 - **Audit the device's memory before planning it.** `crit plugins memory PACKAGE --model MODEL --context TOKENS`

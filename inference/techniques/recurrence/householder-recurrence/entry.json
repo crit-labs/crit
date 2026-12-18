@@ -1,0 +1,74 @@
+{
+  "id": "householder-recurrence",
+  "category": "recurrence",
+  "summary": "The gated DeltaProduct recurrence: a token's several gated delta-rule updates (a product of generalized Householder transforms) as recurrent-state-recovery's pooled recurrence over sub-tokens",
+  "implementation_status": "reference",
+  "implementation_scope": "Bookkeeping only: a state pool of sub-tokens and a convolution-window pool of tokens opened, forked, accepted and committed together, and each batch's sub-token twin (step rows, captured rounds, captured prompt chunks); the arithmetic, kernels and commit strategies are recurrent-state-recovery's",
+  "agent_guidance": {
+    "use_when": "A model's linear-attention layer takes a fixed number of gated delta-rule updates a token (DeltaProduct, Householder products) and reads the state once a token",
+    "avoid_when": "A token takes one update (the plain pooled recurrence is the same), or the updates differ in kind (another recurrence than the gated delta rule)",
+    "provides": [
+      "A recurrence slot whose pools count the model's tokens while the state counts sub-tokens",
+      "Decode, prompt chunks and captured rounds of several updates a token, bit for bit the plain pool's sub-token rows",
+      "The causal convolution's window over real tokens"
+    ],
+    "engine_supplies": [
+      "steps (the model's block calls householder(steps) before its pools are made)",
+      "Each token's steps rows: keys, values and betas of each update, the decay on the first and 0 after it, the query on the last and zeros before it",
+      "Reading every steps-th output"
+    ],
+    "preserve": [
+      "accept(sequence, n) keeps steps x n sub-tokens of the state and n tokens of the window",
+      "A round's commit keeps steps x n_emitted columns",
+      "A packed round is refused"
+    ],
+    "adapt": [
+      "steps, set by the model's block before its pools are made",
+      "exact_rows in sub-tokens: a prompt chunk of n tokens is steps x n of them",
+      "recurrent-state-recovery's commit strategy, prefill and scan choices, which apply to the sub-token rows unchanged"
+    ]
+  },
+  "path": "inference/techniques/recurrence/householder-recurrence/README.md",
+  "code_path": "inference/techniques/recurrence/householder-recurrence/code",
+  "code_files": [
+    {
+      "path": "inference/techniques/recurrence/householder-recurrence/code/householder.py",
+      "purpose": "The paired pools, the sub-token twins of a batch, the slot's plugin class"
+    }
+  ],
+  "requires": {
+    "hardware": "torch (CUDA or CPU); optionally crit's kernel recurrent-scans through recurrent-state-recovery",
+    "model": "A gated delta-rule recurrence with a fixed number of updates a token",
+    "workload": "Decode, prompt chunks and speculative rounds of a model whose linear-attention layers take several updates a token; rectangular rounds only"
+  },
+  "contract": {
+    "input": "steps rows a token in the recurrence slot's forward and the model's tokens in its convolve, accept and commit",
+    "output": "The plain pool's outputs for the sub-token rows (the model reads every steps-th); state and window as decoding the accepted tokens one by one",
+    "ownership": "The pair of pools owns both pools' per-sequence entries, opened, forked, accepted, committed and closed together under one sequence index; a batch's sub-token twin is cached on the batch it was made from and rebuilt when the batch is refilled",
+    "failure": "Refuse steps below 1 and packed rounds; if the window pool cannot open a sequence the state pool's entry is closed again, so a sequence is in both pools or in neither",
+    "core_boundary": "This entry keeps the token to sub-token bookkeeping only; the recurrence arithmetic, kernels and commit strategies are recurrent-state-recovery's, and it uses Core's batch and round contracts without model-specific Core semantics"
+  },
+  "dependencies": [
+    "torch",
+    "recurrent-state-recovery's code"
+  ],
+  "symbols": [
+    "HouseholderRecurrence",
+    "HouseholderPool",
+    "sub_tokens"
+  ],
+  "interactions": [
+    "recurrent-state-recovery",
+    "device-speculative-round"
+  ],
+  "techniques": [
+    "householder-recurrence",
+    "recurrent-state-recovery"
+  ],
+  "validation": {
+    "host": "With one step, the slot's reference (sequential-recurrence, the token-by-token recurrence) within 1e-10 + 1e-9|x|",
+    "native": "No native code of its own",
+    "performance": "Unmeasured beyond the plain pool's: steps times the columns a token",
+    "device": "Plugin tests on CPU and CUDA: decode tokens, prompt chunks then decoding, and a captured round of width 2 committing 1, 2 or 3 tokens have the bits of the plain pool's sub-token rows and of decoding the accepted tokens one by one, state and convolution window"
+  }
+}

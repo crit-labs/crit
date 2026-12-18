@@ -532,7 +532,7 @@ class ExpertOffload:
             return None
         path = Path(cache) / "expert-offload" / f"experts-{key(parts + [self._code()])}.bin"
         nbytes = self.store_layers * experts * int(self.bundle_layout["bundle_bytes"])
-        return str(path) if self._cached(path, nbytes, self._identity(identity)) else None
+        return str(path) if self._cached(path, nbytes) else None
 
     def _content(self, identity):
         """What the store's bundles hold, beside the plugin code that packs them: the checkpoint and the experts'
@@ -563,30 +563,24 @@ class ExpertOffload:
                 digest.update(path.relative_to(plugins).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
         return digest.hexdigest()
 
-    def _cached(self, path, nbytes, identity):
-        """Whether the store is kept at `path` in the host's cache. The cache holds one store a checkpoint: this
-        checkpoint's other stores there (built by other plugin code or in another layout) and files a build left
-        unfinished are removed first. A store already there is reopened; a new one is written only where the folder
-        is on a local disk and the machine's plugin cache ledger (crit_plugins.disk_cache) makes room for it: under
-        its cap, with its floor of free space left, the least recently used stores of any run removed first.
-        Otherwise the store is built in host memory, as without a cache, and the reason says why."""
+    def _cached(self, path, nbytes):
+        """Whether the store is kept at `path` in the host's cache. Files a build left unfinished (no index) are
+        removed first. A store already there is reopened; a new one is written only where the folder is on a local
+        disk and the machine's plugin cache ledger (crit_plugins.disk_cache) makes room for it: under its cap, with
+        its floor of free space left, the least recently used stores of any run removed first. That ledger alone
+        retires a checkpoint's other stores (built by other plugin code or in another layout): two candidates whose
+        model plugins differ each reopen their own, where removing the other at every load rebuilt both from the
+        checkpoint by turns. Otherwise the store is built in host memory, as without a cache, and the reason says
+        why."""
         from crit_plugins import disk_cache
-        store = self.code["store"]
         folder = path.parent
         try:
             folder.mkdir(parents=True, exist_ok=True)
             for other in sorted(folder.glob("experts-*.bin")):
-                if other == path:
-                    continue
                 index = Path(str(other) + ".json")
-                try:
-                    stale = json.loads(index.read_text(encoding="utf-8")).get("identity") == store._jsonable(identity)
-                except (OSError, ValueError):
-                    stale = True   # no index: a build that did not finish
-                if stale:
+                if other != path and not index.is_file():   # a build that did not finish
                     disk_cache.forget(other)
-                    for gone in (index, other):
-                        gone.unlink(missing_ok=True)
+                    other.unlink(missing_ok=True)
             index = Path(str(path) + ".json")
             if path.is_file() and index.is_file():
                 disk_cache.touch(path, [index])
@@ -767,30 +761,43 @@ class ExpertOffload:
                                         f"({gib:.2f} GiB), no slot padded to their size")
         self.slots = slots
         # The link is timed once, here: before the CPU tier exists (its threads take the processor the copies' host
-        # side runs on) and before the cache takes the device's memory.
-        self.link_trials = self._link_trials(size)
+        # side runs on) and before the cache takes the device's memory. Its time sizes the plan (link_us, the miss
+        # times), so it is kept like a decision (crit_plugins.decisions): a package that carries its record reads it
+        # instead of timing a second of copies and the store's first pages at every start.
+        from crit_plugins import decisions
+        device_name = torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else "cpu"
+        self.link_trials = decisions.settle(
+            "expert-offload", "link", key={"device": device_name, "bundle_bytes": size},
+            measure=lambda: self._link_trials(size), decide=lambda found: found)
         self.link_us = min(self.link_trials[1:]) if self.link_trials else None
         cpu_ready = self._cpu(format, hidden, inter)
         # Over the link every miss takes a slot, so a plan keeps a layer's experts beside the prompt ring's: a cache
         # with fewer slots serves prompts only with the CPU tier computing the misses, whatever the link's time.
         link_slots = 2 * experts + (1 if self._max_slots(lend) > slots else 0)   # an elastic cache: one more
         small = slots < link_slots
+        # What a miss costs each side sizes the plan wherever the CPU tier serves, so its times are kept like a
+        # decision too: under the misses decision where the timing chooses the side, as times of their own where it
+        # does not.
+        times_key = {"device": device_name, "format": format, "hidden": hidden, "inter": inter, "bundle_bytes": size,
+                     "workers": self.options["workers"]}
+
+        def timed_misses():
+            decisions.settle("expert-offload", "miss_times", key=times_key,
+                             measure=lambda: self._miss_times(layers, experts, hidden, size) or {},
+                             decide=lambda found: None)
+            row = decisions.settled("expert-offload", "miss_times")
+            return row["measurement"] or None, (row["source"] if row["measurement"] else None)
         if cpu_ready and self._option("misses") == "auto" and small and format in MISS_FORMATS:
             self.misses = "cpu"
-            self.miss_times = self._miss_times(layers, experts, hidden, size)
-            self.miss_source = "measured" if self.miss_times else None
+            self.miss_times, self.miss_source = timed_misses()
             self.reasons["misses_small"] = (
                 f"every miss on the CPU tier: the cache's {slots:,} slots hold no prompt ring of a layer's {experts} "
                 f"experts beside the {experts} a decode plan keeps when misses go over the link ({link_slots:,} slots)")
         elif cpu_ready and self._option("misses") == "auto":
             # Who computes a miss changes the device rows' arithmetic, so the timed choice is a decision
             # (crit_plugins.decisions): a package that carries its record decides the same in every process.
-            from crit_plugins import decisions
             self.misses = decisions.settle(
-                "expert-offload", "misses",
-                key={"device": torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else "cpu",
-                     "format": format, "hidden": hidden, "inter": inter, "bundle_bytes": size,
-                     "workers": self.options["workers"]},
+                "expert-offload", "misses", key=times_key,
                 measure=lambda: self._miss_times(layers, experts, hidden, size) or {},
                 decide=lambda found: choose_misses(format, True, "auto", found or None))
             row = decisions.settled("expert-offload", "misses")
@@ -798,8 +805,7 @@ class ExpertOffload:
         else:
             self.misses = choose_misses(format, cpu_ready, self._option("misses"))
             if self.misses == "cpu":   # pinned to the CPU tier: timed all the same, for a short prompt chunk's misses
-                self.miss_times = self._miss_times(layers, experts, hidden, size)
-                self.miss_source = "measured" if self.miss_times else None
+                self.miss_times, self.miss_source = timed_misses()
         if self.miss_times:
             times = self.miss_times
             parts = (f" ({times['compute']:.0f} to compute it, {times['handoff']:.0f} for its layer's rows to reach "

@@ -23,9 +23,22 @@ from pathlib import Path
 DEFAULT = "decisions.json"
 
 
+def contexts_of(context):
+    """The contexts a record is measured at: the one given (None: the engine's own) and, for a given one, the lower
+    context crit run's checks and Eval reopen the engine at (crit.run.served.smoke_lower), so a decision keyed by the
+    context (a prompt-span calibration) is replayed at both and never timed in the process that reopens."""
+    if not context:
+        return [None]
+    from .run.served import smoke_lower
+    lower = smoke_lower(int(context))
+    return [int(context)] + ([lower] if lower < int(context) else [])
+
+
 def record(package, model, context=None, out=None, log=None):
-    """Load the engine twice with no record, so every decision measures on a warm load, and write the second load's
-    record. Returns {"path", "rows": the decisions, "named": whether the configuration names the file}."""
+    """Load the engine with no record once to warm the process, then once at each of contexts_of(context), so every
+    decision measures on a warm load, and write what those loads decided as one record (decisions.merge: a decision
+    keyed by the context once at each). Returns {"path", "rows": the decisions, "named": whether the configuration
+    names the file, "contexts"}."""
     from crit_core.engine import load, read_configuration
     from crit_plugins import decisions
     say = log or (lambda text: None)
@@ -34,14 +47,19 @@ def record(package, model, context=None, out=None, log=None):
     name = configuration.get("decisions")
     path = Path(out) if out else package / (name if isinstance(name, str) else DEFAULT)
     fresh = {**configuration, "decisions": None}   # no record at all: every decision measures
+    contexts = contexts_of(context)
     say("loading the engine once to warm it (its measurements are dropped)")
-    load(package, model, fresh, context_tokens=context).close()
-    say("loading it again, warm: its decisions are the record")
-    engine = load(package, model, fresh, context_tokens=context)
-    try:
-        rows = engine.policy.decisions.report()["decisions"]   # what this engine settled (crit_plugins.policy)
-    finally:
-        engine.close()
+    load(package, model, fresh, context_tokens=contexts[0]).close()
+    reports = []
+    for tokens in contexts:
+        say("loading it again, warm" + (f", at {tokens:,} tokens of context" if tokens else "")
+            + ": its decisions are the record")
+        engine = load(package, model, fresh, context_tokens=tokens)
+        try:
+            reports.append(engine.policy.decisions.report()["decisions"])   # this engine's (crit_plugins.policy)
+        finally:
+            engine.close()
+    rows = decisions.merge(*reports)
     decisions.write(path, rows)
     named = isinstance(name, str) and (package / name).resolve() == path.resolve()
     if not named and name is None:
@@ -51,7 +69,7 @@ def record(package, model, context=None, out=None, log=None):
     from crit_plugins.kernels import CARRIED, carry
     inside = path.resolve().is_relative_to(package.resolve())
     kernels = carry(package if inside else path.with_name(CARRIED))
-    return {"path": path, "rows": rows, "named": named, "kernels": kernels}
+    return {"path": path, "rows": rows, "named": named, "kernels": kernels, "contexts": contexts}
 
 
 def name_record(package, path):
@@ -102,7 +120,9 @@ def add_parser(subs):
                                             "decides alike")
     sub.add_argument("package", type=Path, help="The engine's package (its plugins/ and configuration.json)")
     sub.add_argument("--model", type=Path, required=True, help="The checkpoint folder")
-    sub.add_argument("--context", type=int, help="The context tokens the engine serves (default: the engine's own)")
+    sub.add_argument("--context", type=int, help="The context tokens the engine serves (default: the engine's own). "
+                                                 "Given, the record also holds the lower context crit run's checks "
+                                                 "and Eval reopen the engine at")
     sub.add_argument("--out", type=Path, help=f"The record to write (default: the file the configuration's "
                                               f"\"decisions\" names, else PACKAGE/{DEFAULT})")
     return sub

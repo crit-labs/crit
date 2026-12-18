@@ -25,7 +25,8 @@ class StartTests(unittest.TestCase):
         self.addCleanup(__import__("shutil").rmtree, self.root, True)
         self.environment = mock.patch.dict(os.environ, {"CRIT_KERNEL_CACHE": str(self.root / "kernels"),
                                                         "TRITON_CACHE_DIR": str(self.root / "triton"),
-                                                        "TORCH_EXTENSIONS_DIR": str(self.root / "extensions")})
+                                                        "TORCH_EXTENSIONS_DIR": str(self.root / "extensions"),
+                                                        "CRIT_CACHE_HOME": str(self.root / "home")})
         self.environment.start()
         self.addCleanup(self.environment.stop)
 
@@ -41,7 +42,7 @@ class StartTests(unittest.TestCase):
         self.assertEqual(report["phases"], {"resolve": .5, "plugins": 20.0, "warm": 3.25})
         self.assertEqual(report["seconds"], 23.75)
         self.assertEqual(list(report["plugins"]), ["model-template", "token-sampling"])   # longest first
-        self.assertEqual(report["built"], {"crit_kernels": 0, "triton": 0, "torch_extensions": 0})
+        self.assertEqual(report["built"], {"crit_kernels": 0, "triton": 0, "torch_extensions": 0, "load_checks": 0})
         self.assertFalse(report["cold"])
 
     def test_a_start_that_adds_to_a_cache_is_cold(self):
@@ -54,9 +55,24 @@ class StartTests(unittest.TestCase):
         # The plugin cache keeps a folder per plugin: a new file in one is a new entry.
         (self.root / "plugins" / "grouped-experts" / "packed.store").write_bytes(b"x")
         report = start.report()
-        self.assertEqual(report["built"], {"crit_kernels": 1, "triton": 2, "torch_extensions": 0, "plugin_cache": 1})
+        self.assertEqual(report["built"], {"crit_kernels": 1, "triton": 2, "torch_extensions": 0, "load_checks": 0,
+                                           "plugin_cache": 1})
         self.assertTrue(report["cold"])
         self.assertIn("plugin_cache", NESTED)
+
+    def test_a_start_that_keeps_its_check_answers_for_the_first_time_is_cold(self):
+        # A load with no kept answers runs the sizing requests every later start of the engine skips (kept_checks):
+        # it is the engine's first start at that configuration, not the warm one serve --check judges.
+        from crit_core.start import LOAD_CHECKS
+        kept = self.root / "home" / LOAD_CHECKS
+        kept.mkdir(parents=True)
+        (kept / "earlier.json").write_text("{}")
+        start = Start()
+        (kept / "this-engine.json").write_text("{}")
+        report = start.report()
+        self.assertEqual(report["built"]["load_checks"], 1)
+        self.assertTrue(report["cold"])
+        self.assertFalse(Start().report()["cold"], "a start that reads the kept answers again builds nothing")
 
     def test_entries_copied_from_the_packages_compiled_kernels_are_carried_not_built(self):
         start = Start()
@@ -66,7 +82,7 @@ class StartTests(unittest.TestCase):
         copied = {"crit_kernels": {"token-sampling-ab12"}, "triton": {"new1"}}
         with mock.patch("crit_plugins.kernels.carried", return_value=copied):
             report = start.report()
-        self.assertEqual(report["built"], {"crit_kernels": 1, "triton": 0, "torch_extensions": 0})
+        self.assertEqual(report["built"], {"crit_kernels": 1, "triton": 0, "torch_extensions": 0, "load_checks": 0})
         self.assertEqual(report["carried"], {"crit_kernels": 1, "triton": 1})
         self.assertTrue(report["cold"])
         self.assertIn("cold, built 1 crit_kernels, carried 1 crit_kernels, 1 triton", summary(report))
@@ -81,6 +97,7 @@ class StartTests(unittest.TestCase):
         self.assertEqual(folders["triton"], self.root / "triton")
         self.assertEqual(folders["torch_extensions"], self.root / "extensions")
         self.assertEqual(folders["plugin_cache"], self.root / "plugins")
+        self.assertEqual(folders["load_checks"], self.root / "home" / "load-checks")
         self.assertNotIn("plugin_cache", cache_folders(None))
 
     def test_only_a_warm_start_past_the_budget_is_over_it(self):
