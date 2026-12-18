@@ -64,17 +64,14 @@ RETRY_AFTER = 1  # seconds a client the queue refused is asked to wait before it
 IGNORED = {"user", "metadata", "store", "service_tier", "prompt_cache_key", "prompt_cache_retention",
            "safety_identifier"}
 UNSUPPORTED = {"functions": "legacy function calls (use tools)",
-               "function_call": "function calls", "audio": "audio output",
-               "prediction": "predicted output", "modalities": "modalities"}
-# What --lenient ignores of UNSUPPORTED: without them the reply is still the one asked for.
-HINTS = {"prediction"}
+               "function_call": "function calls", "audio": "audio output", "modalities": "modalities"}
 STRUCTURED_OUTPUTS = ("regex", "choice", "grammar", "json")
 # The earlier names for one structured_outputs field.
 GUIDED = {"guided_regex": "regex", "guided_choice": "choice", "guided_grammar": "grammar", "guided_json": "json"}
 KNOWN = {"model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens", "stop", "n",
          "include_stop_str_in_output", "response_format", "structured_outputs", "tools", "tool_choice",
          "parallel_tool_calls", "logprobs", "top_logprobs", "crit", "chat_template_kwargs", "reasoning_effort",
-         "priority", "continue_final_message", "add_generation_prompt",
+         "priority", "continue_final_message", "add_generation_prompt", "prediction",
          "thinking_budget_tokens"} | set(GUIDED) | SAMPLING | set(EXTRA_SAMPLING)
 # POST /v1/completions (completion-v1); suffix is refused until fill-in-the-middle exists.
 COMPLETION_KNOWN = {"model", "prompt", "suffix", "echo", "stream", "stream_options", "max_tokens", "stop", "n", "best_of",
@@ -110,6 +107,23 @@ def late_system(content):
     contract takes system text only before the conversation, and role-play UIs, RAG injectors and agent handoffs send
     it later."""
     return SYSTEM_MARK + content if isinstance(content, str) else [{"type": "text", "text": SYSTEM_MARK}] + content
+
+
+def predicted_output(value):
+    """The text of a request's `prediction` (OpenAI's predicted output: {"type": "content", "content": text or text
+    parts}), or None without one. It is a hint: an engine whose drafter drafts from it verifies every draft, so the
+    reply is the one the request has without it, and any other engine leaves it unread."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or value.get("type") != "content" or set(value) - {"type", "content"}:
+        raise RequestError('prediction must be {"type": "content", "content": ...}', param="prediction")
+    content = value.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(isinstance(part, dict) and part.get("type") == "text"
+                                         and isinstance(part.get("text"), str) for part in content):
+        return "".join(part["text"] for part in content)
+    raise RequestError("prediction.content must be a string or a list of text parts", param="prediction.content")
 
 
 def continuation(body, capabilities):
@@ -613,17 +627,15 @@ class Api:
         enabled, effort and the parameters it never applies), sets the package's chat-template variables
         (thinking_kwargs); without chat-template-kwargs-v1 its params are ignored and listed whatever they hold.
         Its "ignored" lists the client metadata and, with --lenient, what crit does not apply: unknown keys
-        (stream_options' too), HINTS, sampling fields the package does not apply once their values are checked, and
+        (stream_options' too), sampling fields the package does not apply once their values are checked, and
         thinking controls and template variables its chat template cannot take (template_options)."""
         if not isinstance(body, dict):
             raise RequestError("The request body must be a JSON object")
         lenient = [] if self.lenient else None
         for key, feature in UNSUPPORTED.items():
             if key in body and body[key] is not None:
-                if lenient is not None and key in HINTS:
-                    lenient.append(key)
-                    continue
                 raise RequestError(f"This engine does not support {feature} yet", param=key, code="unsupported_parameter")
+        prediction = predicted_output(body.get("prediction"))
         if body.get("n") is not None and (type(body["n"]) is not int or body["n"] != 1):
             raise RequestError("This engine returns one choice per request", param="n")
         if "stream" in body and type(body["stream"]) is not bool:
@@ -690,7 +702,7 @@ class Api:
                 "include_usage": bool(options.get("include_usage")), "stop": stops(body.get("stop")),
                 "include_stop": body.get("include_stop_str_in_output", False), "response_format": constraint,
                 "sampling": sampling, "tool_options": tools, "logprobs": logprobs, "decode": extension["decode"],
-                "prompt_cache": extension["prompt_cache"],
+                "prompt_cache": extension["prompt_cache"], "prediction": prediction,
                 "timeout": extension["timeout"], "template_kwargs": template, "priority": body.get("priority") or 0,
                 "continue_final_message": continuing, "thinking_tokens": budget, "ignored": ignored, "loop": loop}
 
@@ -864,13 +876,21 @@ class Api:
 
     def usage(self, measured):
         """OpenAI usage; prompt_tokens_details.cached_tokens counts the prompt tokens the engine did not compute
-        (its telemetry's prompt_tokens minus prefill_tokens), when it reports them."""
+        (its telemetry's prompt_tokens minus prefill_tokens), when it reports them. A request that carried a
+        prediction has completion_tokens_details: accepted_prediction_tokens, the drafts taken from the prediction
+        that the model's own pass confirmed (tokens of the reply), and rejected_prediction_tokens, the ones it
+        verified and did not confirm (never part of the reply, and not counted in completion_tokens); both 0 on an
+        engine that does not draft from a prediction."""
         if measured is None:
             return None
         usage = {"prompt_tokens": measured["prompt_tokens"], "completion_tokens": measured["output_tokens"],
                  "total_tokens": measured["prompt_tokens"] + measured["output_tokens"]}
         if measured.get("prefill_tokens") is not None:
             usage["prompt_tokens_details"] = {"cached_tokens": measured["prompt_tokens"] - measured["prefill_tokens"]}
+        if "prediction_drafted" in measured:
+            accepted = measured["prediction_accepted"]
+            usage["completion_tokens_details"] = {"accepted_prediction_tokens": accepted,
+                                                  "rejected_prediction_tokens": measured["prediction_drafted"] - accepted}
         return usage
 
     def reasoning_fields(self, text):
@@ -958,6 +978,7 @@ class Api:
                                                                on_started=started, logprobs=request.get("logprobs"),
                                                                decode=request.get("decode"),
                                                                prompt_cache=request.get("prompt_cache"),
+                                                               prediction=request.get("prediction"),
                                                                template_kwargs=request.get("template_kwargs"),
                                                                fit_output=request.get("fit_output", False),
                                                                on_admitted=on_admitted,

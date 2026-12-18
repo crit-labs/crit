@@ -14,6 +14,7 @@
     "template": "code",
     "moe": "../../techniques/ffn/moe/code",
     "swiglu": "../../techniques/ffn/swiglu/code",
+    "image_rows": "../../techniques/inputs/image-rows/code",
     "ngram_rows": "../../techniques/inputs/ngram-rows/code",
     "attention": "../../techniques/mixers/attention/code",
     "gated_delta": "../../techniques/mixers/gated-delta/code",
@@ -27,6 +28,7 @@
     "block_drafter": "../../techniques/drafters/block-drafter/code",
     "dflash_drafter": "../../techniques/drafters/dflash-drafter/code",
     "eagle_drafter": "../../techniques/drafters/eagle-drafter/code",
+    "solospec_drafter": "../../techniques/drafters/solospec-drafter/code",
     "rope": "../../../inference/techniques/attention/attention-state/code",
     "checkpoint_storage": "../../../inference/techniques/memory/checkpoint-storage/code"
   },
@@ -173,7 +175,7 @@
       "type": "int",
       "default": 3,
       "min": 1,
-      "max": 8,
+      "max": 31,
       "description": "the widest round's drafts"
     },
     "widths": {

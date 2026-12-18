@@ -9,6 +9,120 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-18
+
+### Overview
+
+crit 0.31.0 takes images, predicted outputs and a self-drafting adapter. A model plugin's layout can name an input
+block, and the first, `image-rows`, turns a request's images into prompt rows through the checkpoint's own patch
+encoder; gemma4-model composes it, so crit serve's `image_url` parts reach the Gemma 4 checkpoints that carry the
+encoder. `/v1/chat/completions` takes OpenAI's `prediction`, which an engine drafting with mtp-decode proposes as drafts
+its own pass verifies (a greedy reply keeps its tokens) and every other engine takes as a no-op. `solospec-drafter`
+drafts a whole block in one pass of the target's own trunk with NVIDIA's SoloSpec adapter on: on Qwen3.8-27B (RTX 5090)
+about 228 tok/s against MTP's 172 at short context, and 12% slower at 32k. New: nemochonk-model for NemoChonk
+checkpoints and householder-recurrence for gated DeltaProduct layers, with a NemoChonk-Nano-95B-A7B-Preview case study
+in the README (85.5 tok/s sampled decode from Eval's speed part; Eval cannot certify a model with no transformers
+class). Starts are shorter: serve --check times the start crit serve makes, decisions replay one record
+a key, and expert-offload keeps a checkpoint's other stores and its link timings (a 48 GB offloaded engine's warm start
+25.5 s -> 22.8 s). Fixed: dflash-drafter's memory plan priced its matrices as stored, which refused a DFlash 2 drafter
+beside a 200k context, and a verify window at a long context failed on the split-KV reader's workspace. Core's eval
+adapter sends crit-eval's open-loop arrivals. crit 0.31.0 ships with crit-eval 0.10.2, whose protocol crit-eval-v0.10.2
+adds the open loop and image cases, both reported and never judged.
+
+### Added
+
+- solospec-drafter (models/techniques/drafters): NVIDIA's SoloSpec self-drafting adapter as a draft head. A drafter
+  folder holding a PEFT LoRA adapter on the output projections (o_proj, out_proj) is read by Core as format `solospec`
+  (`read_adapter`; `read_drafter_file` reads a folder's adapter_config.json, and model-template and crit run recon take
+  it as a drafter folder). The draft pass runs every decoder layer of the target with the adapter on over a block of
+  the pending token and `width` guesses, the block's columns seeing each other, each guess seeded with the last
+  verify's softmax over its top 8 tokens (the reference rollout's carry), widths up to 31. Under it: model-template's
+  Context.mm adds a batch's low-rank term, `_hidden` reads soft inputs as weighted embedding rows and verify hands its
+  logits to a draft head that keeps them; paged-kv-attention's `attend(visible=True)` reads such a block once a row
+  (CUDA tile), and attention-state sends a visible round there or, where the tile does not serve, each column as a
+  row of its own. Engine-tested on llama-qwen3-model in two checkpoint layouts. Measured on the Qwen3.8-27B engine on
+  an RTX 5090 at width 15: about 228 tok/s against MTP's 172 at short context, 134 against 154 at 32k
+  (wsl-evidence/2026-12-16-try-qwen3-8-27b-solospec).
+
+- householder-recurrence (inference/techniques/recurrence): the recurrence slot for gated DeltaProduct layers, a
+  token's several gated delta-rule updates run as recurrent-state-recovery's pooled recurrence over sub-tokens (its
+  state pool counting sub-tokens, its convolution window tokens; rounds and prompt chunks as their sub-token twins),
+  bit for bit the plain pool's rows; with one step it is the plain recurrence.
+- nemochonk-model (models/cache): the finished model plugin of NemoChonk checkpoints (`model_type` nemochonk), its
+  family's pieces in techniques/nemochonk, tested on small random checkpoints in two tensor layouts against a
+  transformers port of the architecture, with MTP drafting in captured rounds.
+- Images in the models core: a layout's new `images` key names an input block, a new kind of model technique
+  (`INPUTS`, beside blocks, residuals and drafters), and a model plugin whose layout has one takes a request's images
+  (Core's `inputs:images`, so crit serve's `image_url` parts reach it and the package declares `chat-images-v1`). The
+  first is `image-rows` (models/techniques/inputs): the image decoded, resized, rescaled and cut into patches as the
+  checkpoint's processor config says (bit for bit transformers' processor), the patches through the checkpoint's
+  patch encoder (a learned table a coordinate, layers of four RMSNorms with 2D rotary attention, stored clamps, mean
+  pooling, standardisation, one projection), and the rows put in place of the placeholders' embedding rows. It reads
+  its tensors, config keys and token ids through the layout and names no model. A PNG is decoded with no dependency
+  beyond torch; other formats through Pillow where it is installed. gemma4-model composes it for the checkpoints that
+  carry the encoder and whose decoder reads image rows causally, engine-tested on tiny random checkpoints in two
+  checkpoint layouts against transformers on the CPU and on a GPU (its replies and their distributions over images,
+  which a reply held to another image's reference misses several times over). A prompt with images is neither answered
+  from the prompt cache nor kept, and runs outside the captured prompt graphs and the passes. Not timed and not run on
+  a released checkpoint: the encoder is one design, eager torch in FP32, an image at a time.
+- Plugin manifests: `images_when`, the checkpoint facts for which a model plugin that provides `inputs:images` takes
+  images, for a plugin that also serves checkpoints without; a model whose `info()` states `images: false` serves
+  none. Checkpoint facts gain `section:<key>` for each section of config.json (`section:vision_config`).
+- Predicted output: `/v1/chat/completions` takes OpenAI's `prediction` (`{"type": "content", "content": ...}`, a
+  string or text parts), the reply a client expects, such as the file an edit rewrites. An engine whose drafter
+  drafts from one (the new fact `draft:prediction`, which mtp-decode's copy drafts provide in captured rounds)
+  proposes the prediction's tokens as drafts of its speculative rounds, each verified by the model's own pass, and
+  every other engine takes the field as a no-op where crit serve answered 400 before (`--lenient` ignored it). A
+  greedy reply has exactly the tokens it has without the field; a sampled reply keeps its law, as drafted sampled
+  replies do (where the engine also drafts from a draft head, the tokens of one seed can differ from those without
+  the field, as between two draft widths). A plain, constrained or replayed request drafts nothing from it. The
+  request reports `usage.completion_tokens_details` (`accepted_prediction_tokens`, `rejected_prediction_tokens`) and
+  `crit_telemetry`'s `prediction_drafted` and `prediction_accepted`. Path: the resident record's `prediction` for
+  packages declaring `chat-prediction-v1` (every ResidentChat package does), `generate_tokens(..., prediction=ids)`
+  on an engine that sets `predicts`, `StepRequest.prediction`, `Rounds.bind(..., prediction=)` and the drafter's
+  `seed(slot, tokens, prediction=, outputs=)`. mtp-decode holds the prediction between the prompt and the reply in
+  its token ring (`prompt_copy.hold_prediction`; its head where the ring cannot hold it all) and counts its drafts
+  in the round counters `prediction_drafted` and `prediction_accepted`. Measured in torch on the CPU only: over a
+  toy target at width 6, replies of 26 to 40 tokens take 7 rounds with their exact prediction instead of 34, with
+  the same tokens; with an edited or an unrelated prediction the tokens are the same too. No GPU measurement was
+  taken: mtp-decode's propose and round count gain about ten elementwise operations over a round's rows, also for
+  requests without a prediction, whose cost on a GPU is still to be measured.
+- Core's eval adapter sends crit-eval's open-loop arrivals in process (`arrivals(prompts, max_new_tokens, offsets,
+  sampling=None)` beside `cohort`): each request starts at its own offset on a thread of its own, whatever the
+  earlier ones are doing, and its row is a cohort's. crit-eval's concurrency part (protocol `crit-eval-v0.10.2`)
+  reports its open loop on a package through it.
+
+### Changed
+
+- README: a NemoChonk-Nano-95B-A7B-Preview case study ("Wide-stream DeltaProduct MoE larger than VRAM, a holdout"),
+  after the Qwen4-35B-A3B one: the NVFP4 engine built for an architecture with no transformers class (candidate 5,
+  sealed `built`, since Eval cannot certify a model without one): MTP draft widths chosen by rate, 85.5 tok/s
+  sampled decode at temperature 1.0 (crit Eval's speed part over the served engine at 200K, four of its six cases),
+  1,493 tok/s prefill at 8K, a 23.0 s warm start, perplexity x1.009 and top-1 98% against the agent's transformers
+  port; 4h 23m, five candidates, $65. A chart of sampled decode by Eval case and prefill by prompt length
+  (`case_charts.py` gains `decode_title`, `prefill_points` and `plotted` for panels that are not one point a
+  candidate), a row in the case-study table and the engine in the crit-hub list
+  (wsl-evidence/2026-12-17-build-nemochonk-nano-engine, wsl-evidence/2026-12-18-add-nemochonk-engine-case-study).
+
+### Fixed
+
+- dflash-drafter's memory plan priced the drafter's matrices as stored (BF16) while mtp_encode holds them re-encoded
+  (FP8 or NVFP4): a 3.8 GB DFlash 2 drafter held in 1.0 GB was refused beside a 200k context.
+- attention-state: a split-KV row whose partials alone exceed the reader's workspace (a verify window at a long
+  context) launches alone and takes what it needs, where it failed asking to raise `workspace_mib`.
+- model-template stacks matrices with different per-matrix FP8 scales (ModelOpt's) as per-row scales, where it
+  refused them.
+- release.yml: PyPI also waits for main's kernels workflow on the tagged commit, where the push ran it.
+- serve --check times the start crit serve makes: captures and the remaining warm requests in the background, the
+  kept load checks in the cache folders, and the warm start judged after the background warming ends.
+- indexed-attention: the kernel selection's scores in one fixed-size buffer, not a new allocation a call.
+- expert-offload: a checkpoint's other expert stores stay in the plugin cache until its ledger retires them, so two
+  candidates taking turns no longer rebuild the store at every load; the link's and the CPU tier's timings are kept
+  like decisions instead of measured at every start (a 48 GB offloaded engine's warm start 25.5 s -> 22.8 s).
+- Decisions: a record holds a decision once a key and replays the one whose key matches, and
+  `crit plugins decisions --context` records the checks' lower context too, so the reopen at that context no longer
+  measures prompt spans in process (its warm start 34.5 s -> 24.9 s).
+
 ## [0.30.0] - 2026-12-14
 
 ### Overview

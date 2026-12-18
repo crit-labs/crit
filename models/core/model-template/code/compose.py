@@ -16,7 +16,7 @@ from pathlib import Path
 
 from crit_plugins.steps import CORE
 
-from .blocks import library
+from .blocks import input_blocks, library
 from .model import ComposedModel
 from .residual import DEFAULT
 
@@ -24,7 +24,7 @@ SCHEMA = "crit-model-layout-v1"
 LAYOUT = "layout.json"   # a model plugin's layout, beside its plugin.json
 KEYS = {"schema", "norm_offset", "mixers", "ffn", "draft", "pre_norm",
         "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "routed_if", "requires",
-        "names", "expert_caps", "head_rows", "gguf", "companions", "expert_hidden", "unread"}
+        "names", "expert_caps", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images"}
 
 # The options every composed model reads, with their defaults: this core's plugin.json declares the same
 # (tests/test_plugin.py holds them equal), and a model plugin takes them by extending it.
@@ -84,6 +84,10 @@ def check(layout, where="layout", blocks=None, residuals=None):
         problems.append(f"{where}: companions maps a published drafter format (eagle3, dflash, ...) to "
                         "{names: [[pattern, replacement], ...]}, the rules that rename a release's tensors to the "
                         "names its drafter technique reads")
+    images = layout.get("images")
+    if images is not None and (not isinstance(images, dict) or images.get("block") not in input_blocks()):
+        problems.append(f"{where}: images names the input block that turns a request's images into rows of its "
+                        f"prompt ({', '.join(sorted(input_blocks())) or 'none mounted'})")
     if not isinstance(layout.get("norm_offset", 0.0), (int, float)):
         problems.append(f"{where}: norm_offset is a number")
     residual = layout.get("residual", {"block": DEFAULT})

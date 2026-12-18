@@ -70,6 +70,10 @@ MATRICES = ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_p
             "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight", "fc.weight",
             "attention_conv.kernel_projection.weight", "mlp_conv.kernel_projection.weight",
             "candidate_selector.hidden_projection.weight")
+# The bytes an element of a draft-only matrix takes in each encoding it may be held in (mtp_encode; nvfp4 with its
+# E4M3 scale a 16 elements)
+ELEMENT = {"nvfp4": 0.5 + 1 / 16, "fp8": 1.0, "bf16": 2.0}
+
 # DSpine's code bridge (under selected_prefix_bridge.) and its versions, which the reference requires to be 1.
 BRIDGE = ("codebook", "feature_write_weights", "gate.weight", "gate.bias", "predecessor_gate.weight", "prev.weight",
           "out.weight", "read_weight", "independent_write_version", "terminal_disabled_version")
@@ -602,8 +606,20 @@ class DFlashDrafter:
         return tuple(sorted(entry_taps(self.companion.drafter, applications)))
 
     def weight_bytes(self, ck, vocabulary):
-        """The bytes a block pass reads: the companion's tensors as stored."""
-        return int(self.companion.stored_bytes())
+        """The bytes a block pass reads: its matrices as the draft encoding holds them (option mtp_encode: FP8 or
+        NVFP4 where it re-encodes them, BF16 otherwise), the other tensors as stored."""
+        held = self.m.options.get("mtp_encode")
+        held = ELEMENT.get(held, ELEMENT["bf16"])
+        companion, total = self.companion.ck, 0.0
+        for name in companion.names():
+            if not name.endswith(MATRICES):
+                total += companion.nbytes(name)
+                continue
+            count = 1
+            for size in companion.shape(name):
+                count *= size
+            total += count * held
+        return int(total)
 
     def device_bytes(self, ck, vocabulary, rows, tokens):
         """Its weights, every round slot's cache of `tokens` positions and its block's logits."""

@@ -124,6 +124,36 @@ def test_a_fused_cuda_launch_has_the_split_launchs_bits_in_groups_of_any_size(ki
 
 
 @pytest.mark.kernels_ci
+@pytest.mark.parametrize("kind", ["bf16", "fp8", "int8"])
+@pytest.mark.parametrize("hq,hkv,d,dv", [(24, 4, 256, 256), (8, 2, 128, 128)])
+def test_a_visible_cuda_window_sees_itself_whole(kind, hq, hkv, d, dv):
+    """visible=True: every column of a row sees the whole row (positions up to first + count - 1), split or fused, with
+    the bits of the same column read alone at that reach."""
+    cache = Cache(kind, hkv, d, dv, 16, [130, 2517])
+    rows, starts, firsts, counts = [0, 1], [0, 16], [114, 2400], [16, 9]
+    q = _q(32, hq, d, 7)
+    qd = q.to(torch.bfloat16).double()
+    count_t = torch.tensor(counts, dtype=torch.int32, device=dev)
+    found = {}
+    for fused in (False, True):
+        out = cache.attend(q, rows, starts, firsts, 16, counts=count_t, fused=fused, chunk=256 if fused else None,
+                           visible=True, **CUDA)
+        found[fused] = out
+        for s, start, first, count in zip(rows, starts, firsts, counts):
+            keys, values = cache.rows(s, first + count)
+            seen = torch.ones(first + count, dtype=torch.bool, device=dev)
+            for c in range(count):
+                want, _ = reference(qd[start + c], keys, values, seen, d ** -0.5)
+                torch.testing.assert_close(out[start + c].double(), want, atol=8e-3, rtol=2e-2)
+    for s, start, first, count in zip(rows, starts, firsts, counts):
+        for c in (0, count // 2, count - 1):
+            alone = cache.attend(q[start + c:start + c + 1], [s], [0], [first + count - 1], 1, **CUDA)
+            assert torch.equal(alone[0], found[False][start + c])
+    with pytest.raises(ValueError):
+        cache.attend(q, rows, starts, firsts, 16, counts=count_t, visible=True)
+
+
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("kind", ["bf16", "int8"])
 def test_a_cuda_tree_sees_its_ancestors_and_a_chain_is_causal(kind):
     cache = Cache(kind, 2, 128, 128, 16, [400])

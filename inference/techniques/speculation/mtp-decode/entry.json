@@ -20,7 +20,8 @@
       "Explicit supported budgets, issued producing-width/configuration tickets, stale/replay rejection and separately recorded preparation costs",
       "Native incremental exact-window accepted-history index with bounded occurrence search, rollback and context-capacity-independent lookup",
       "Executable independent physical batch integration with actual host scratch, fixed logical draft width, private state recovery and recorded cap replay",
-      "Copy proposals from round slots' token history rings on the device (no host between rounds), a chain over a model's device draft head, long copies over it, and the chain verify of every row of a captured round with acceptance by depth kept on the device (code/device_drafts.py, code/device_verify.py)"
+      "Copy proposals from round slots' token history rings on the device (no host between rounds), a chain over a model's device draft head, long copies over it, and the chain verify of every row of a captured round with acceptance by depth kept on the device (code/device_drafts.py, code/device_verify.py)",
+      "Copy drafts from the reply a request predicts (draft:prediction), held beside the slot's token history and verified like any other draft, with the drafts taken from it and those accepted counted per request"
     ],
     "engine_supplies": [
       "Exact target arithmetic and causal D+1 predictions; native target fork, append and rewind restoring logits and non-KV state",
@@ -57,7 +58,7 @@
     },
     {
       "path": "inference/techniques/speculation/mtp-decode/code/prompt_copy.py",
-      "purpose": "Bounded exact-window prompt/history index, rewind and rectangular verification budgeting"
+      "purpose": "Bounded exact-window prompt/history index, rewind and rectangular verification budgeting; hold_prediction, where a request's predicted reply sits in the indexed text"
     },
     {
       "path": "inference/techniques/speculation/mtp-decode/code/device_drafts.py",

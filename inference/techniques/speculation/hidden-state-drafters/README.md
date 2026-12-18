@@ -26,7 +26,9 @@ than the tokens they add.
 **One description.** `crit_core.model.drafters.read_drafter(config, target_layers=...)`
 reads speculators configs (`speculators_model_type` eagle3, peagle, dflash, dflash2,
 dspark), native EAGLE-3 (an `Eagle3` architecture, default taps `(2, L // 2, L - 3)`),
-native DFlash (`dflash_config`) and native DSpark into a `Drafter`: kind, taps, widths,
+native DFlash (`dflash_config`), native DSpark and a self-drafting LoRA adapter (`read_adapter`: a PEFT
+`adapter_config.json` on o_proj and out_proj alone, format `solospec`, kind adapter, no taps; drafted by
+[solospec-drafter](../../../../models/techniques/drafters/solospec-drafter/README.md)) into a `Drafter`: kind, taps, widths,
 draft vocabulary, block size, mask token, anchor sampling, causality, a confidence head and
 the publisher's draft width. **Taps** are residual-stream indices: tap `k` is the hidden
 state after `k` target decoder layers. EAGLE-3 and speculators spell taps directly; native

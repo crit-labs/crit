@@ -522,7 +522,7 @@ class OffloadDeviceTests(PluginTestCase):
     def test_the_hosts_cache_keeps_the_store_between_loads(self):
         # No store_dir: the store goes to the host's plugin cache (context.cache, which crit run gives every run), so
         # the next load reopens it and needs no expert loads. It is keyed by the package's plugin code: after a
-        # change there the store is built again and the old file removed. A disk that would keep less than the
+        # change there the store is built again beside the old one, which stays until the ledger retires it. A disk that would keep less than the
         # floor of free space keeps none, and the reason says so. The machine's ledger is the test's own.
         from types import SimpleNamespace
         from unittest import mock
@@ -560,8 +560,9 @@ class OffloadDeviceTests(PluginTestCase):
             self.assertTrue(torch.equal(bits(changed.forward(1, x, ids, weights,
                                                              prompt=long_route_call(ids, changed))), want))
             changed.close()
-            (rebuilt,) = sorted(stores.glob("experts-*.bin"))
-            self.assertNotEqual(rebuilt, built)
+            kept = sorted(stores.glob("experts-*.bin"))
+            self.assertIn(built, kept)   # another candidate's code reopens its own store
+            (rebuilt,) = [path for path in kept if path != built]
             code.write_text("READS = 3\n", encoding="utf-8")
             with mock.patch("shutil.disk_usage", return_value=SimpleNamespace(free=1 << 20)), \
                     mock.patch.dict(os.environ, {"CRIT_DISK_FLOOR_GIB": "1"}):

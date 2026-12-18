@@ -180,6 +180,8 @@ def _drafters(paths, target, model=None):
     for path in paths:
         path = Path(path).expanduser().resolve()
         config = path / "config.json" if path.is_dir() else path
+        if path.is_dir() and not config.is_file() and (path / "adapter_config.json").is_file():
+            config = path / "adapter_config.json"   # a self-drafting adapter's folder (SoloSpec)
         try:
             drafter = read_drafter_file(path, target_layers=layers if isinstance(layers, int) and layers > 0 else None)
         except ConfigError as error:
@@ -727,6 +729,10 @@ def scaffold(value):
     drafters = "".join((f"- `{d['path']}`: {d['kind']} ({d['format']}), read by {d['read_by']} as its draft block "
                         f"{d['block']} (its device draft head: the selection's drafter, option mtp, option "
                         f"draft_folder where it is not beside the checkpoint), 1 draft per pass\n") if d.get("read_by") else
+                       (f"- `{d['path']}`: self-drafting adapter ({d['format']}): the target with the adapter on drafts "
+                        "a block of the round's width in one pass of the whole model, so a round is two target passes "
+                        "(the draft and the verify; the library's drafter technique of its format, option "
+                        "draft_folder)\n") if d["kind"] == "adapter" else
                        f"- `{d['path']}`: {d['kind']} ({d['format']}), taps {d['taps']}, {d['drafts_per_pass']} draft(s) per "
                        f"pass" + (f", block {d['block_size']}, mask token {d['mask_token_id']}" if d["block_size"] else "")
                        + (f", draft vocabulary {d['draft_vocab_size']} (map through d2t)" if d["draft_vocab_size"] else "")

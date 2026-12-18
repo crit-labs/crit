@@ -124,6 +124,13 @@ class Engine:
             return self.response(request, json.dumps({k: request.get(k) for k in
                 ('sampling', 'tools', 'tool_choice', 'parallel_tool_calls', 'messages', 'tool_grammars',
                  'template_kwargs', 'limits', 'continue_final_message')}))
+        if self.mode == 'predicted':
+            # The predicted reply as the request record carries it (chat-prediction-v1), three drafts taken from it
+            # and two of them accepted.
+            response = self.response(request, json.dumps({'prediction': request.get('prediction')}))
+            if 'prediction' in request:
+                response['telemetry'].update(prediction_drafted=3, prediction_accepted=2)
+            return response
         if self.mode == 'crash':
             os._exit(17)
         if self.mode.startswith('overflow:'):

@@ -122,6 +122,24 @@ class PromptCopyIndex:
         return best, matched
 
 
+def hold_prediction(tokens, prediction, outputs=1, keep=64, room=None):
+    """Where a request's predicted reply sits among the tokens its copies search: (own, prediction, lead) for the
+    held order tokens[:own] + prediction + lead + tokens[own:]. `tokens` are the request's so far (the prompt, then its
+    `outputs` output tokens, the pending one last) and own = the prompt's length, so the prediction follows the prompt
+    as a reply would: the context continues into it as soon as its last `window` tokens (the prompt's end and the
+    reply's first tokens) occur there. lead: the prompt's last `keep` tokens again, so the context a copy is matched
+    against is unbroken behind the outputs. The prediction and the lead are prompt to the copy rule (an occurrence
+    there needs the window alone) and more recent than the prompt (a copy of equal length comes from the prediction).
+    room: the most positions the prediction and the lead may take (None: any), the prediction's head kept; without a
+    prediction that fits, (own, [], [])."""
+    tokens, prediction = list(tokens), list(_tokens(prediction or ()))
+    own = max(0, len(tokens) - _integer(outputs, "outputs"))
+    lead = tokens[max(0, own - _integer(keep, "keep")):own]
+    if room is not None:
+        prediction = prediction[:max(0, room - len(lead) - (len(tokens) - own))]
+    return (own, prediction, lead) if prediction else (own, [], [])
+
+
 class RecallStore:
     """Past requests' texts (prompt and output, in the order they ended) that a new request's copies may continue:
     SuffixDecoding's and TensorFold's recall over earlier requests, as an exact-window store. At most `max_tokens`

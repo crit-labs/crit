@@ -508,7 +508,8 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
            offsets=None, tokens=None, key_scales=None, value_scales=None, multipliers=(1.0, 1.0), scale=None,
            partitions=None, parents=None, blocks=None, block_size=None, out=None, lse=None, workspace=None, piece=None,
            fused=False, fresh=None, vsplit=None, tile=None, num_warps=None, num_stages=None, maxnreg=None,
-           flash=False, chunk=None, ramp=None, sinks=None, sliding=0, derive=None, bias=None, gate=None):
+           flash=False, chunk=None, ramp=None, sinks=None, sliding=0, derive=None, bias=None, gate=None,
+           visible=False):
     """Decode and verify windows over paged KV (see the module's description).
 
     q [tokens][heads][dim] BF16 or FP16 (FP16 for "fp16" pages); key_pages/value_pages one layer's pages, key_scales/
@@ -561,7 +562,15 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
 
     gate: [tokens][heads][value_dim] (the token rows of q, unit stride in a head's row, 16-bit or FP32), each head's
     output gate: out = out * sigmoid(gate) on the output as rounded to its dtype (the module's Output gates), in the
-    merge's launch on the split launch and block lists, in a launch of its own (sigmoid_gate) on the others."""
+    merge's launch on the split launch and block lists, in a launch of its own (sigmoid_gate) on the others.
+
+    visible: every column of a row sees the whole row, up to firsts + count - 1 (a draft block that attends to itself
+    in both directions over the cache before it: SoloSpec's draft pass), on flash "cuda" without block lists, trees,
+    fresh rows or a sliding window; each column's bits are those of the same column read alone with that reach."""
+    if visible and (flash != "cuda" or blocks is not None or parents is not None or fresh is not None or sliding or
+                    derive is not None or bias is not None):
+        raise ValueError("visible= reads windows through flash \"cuda\", without block lists, trees, fresh rows, a "
+                         "sliding window, derived keys or a bias")
     if gate is not None:
         _check_gate(gate, q.shape[0], q.shape[1], _width(value_pages.shape[-1], KINDS.get(kind, 0)), q.device)
         if fused or (flash and blocks is None):
@@ -571,7 +580,7 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
                          block_size=block_size, out=out, lse=lse, workspace=workspace, piece=piece, fused=fused,
                          fresh=fresh, vsplit=vsplit, tile=tile, num_warps=num_warps, num_stages=num_stages,
                          maxnreg=maxnreg, flash=flash, chunk=chunk, ramp=ramp, sinks=sinks, sliding=sliding,
-                         derive=derive, bias=bias)
+                         derive=derive, bias=bias, visible=visible)
             return sigmoid_gate(out, gate)
     if derive is not None:
         _refuse_flash_derive(derive, flash)
@@ -598,7 +607,8 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
     if flash == "cuda" and blocks is None:
         return _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, firsts, columns, page,
                             counts, offsets, tokens, key_scales, value_scales, multipliers, scale, parents, out, lse,
-                            workspace, fused, fresh, vsplit, chunk, num_warps, num_stages, ramp, sinks, sliding)
+                            workspace, fused, fresh, vsplit, chunk, num_warps, num_stages, ramp, sinks, sliding,
+                            visible=visible)
     if flash and blocks is None:
         return _attend_flash(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, firsts, columns, page,
                              counts, offsets, tokens, key_scales, value_scales, multipliers, scale, parents, out, lse,
@@ -946,7 +956,7 @@ CUDA_RAMP_SPLITS = 16     # splits a band of a ramp (cuda_ramp)
 CUDA_WIDTHS = (64, 128, 256)
 CUDA_FLAGS = {"counts": 1, "offsets": 2, "tree": 4, "lse": 8, "fresh": 16, "one_row": 32, "pos_t": 64, "first_t": 128,
               "dev_chunk": 256, "one_split": 512, "par64": 1024, "sinks": 2048, "state_out": 4096, "state_in": 8192,
-              "bias": 16384, "segment": 32768}
+              "bias": 16384, "segment": 32768, "visible": 65536}
 FUSED_GROUP = 16                  # splits a fused tile's program folds at once at most (scheduling only, never a bit)
 FUSED_WORKSPACE = 64 << 20        # bytes a fused launch's ring of states may take before its groups shrink
 FUSED_PARTIALS = 128 << 20        # workspace bytes (workspace_floats) a fused launch may take as a window launch
@@ -1376,7 +1386,7 @@ def _fused_as_window(partial_rows, heads, parts, dv):
 
 def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, firsts, columns, page, counts, offsets,
                  tokens, key_scales, value_scales, multipliers, scale, parents, out, lse, workspace, fused, fresh,
-                 vsplit, chunk, num_warps, num_stages, ramp=None, sinks=None, sliding=0):
+                 vsplit, chunk, num_warps, num_stages, ramp=None, sinks=None, sliding=0, visible=False):
     """attend(..., flash="cuda"): windows through the CUDA flash tile (split launch and merge, or fused)."""
     T, hq, d = q.shape
     hkv, dv = key_pages.shape[-2], _width(value_pages.shape[-1], k_kind)
@@ -1470,6 +1480,8 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
         P.parents = par.data_ptr()
     if lse is not None:
         flags |= CUDA_FLAGS["lse"]
+    if visible:
+        flags |= CUDA_FLAGS["visible"]
     if sinks is not None:
         flags |= CUDA_FLAGS["sinks"]
         P.sinks = sinks.data_ptr()

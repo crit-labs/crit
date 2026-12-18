@@ -614,6 +614,19 @@ class LoadTests(PackageFixture, unittest.TestCase):
             prompt, length = clients[row["client"]][row["index"]], lengths[row["client"]][row["index"]]
             self.assertEqual(row["tokens"], oracle(prompt, length, stops=()))
             self.assertEqual(row["completion_tokens"], length)
+        # An open-loop rate (crit-eval's concurrency.open_loop): each request starts at its own offset, whatever the
+        # others are doing, and decodes what it decodes alone.
+        prompts, offsets = [[5, 6], [7], [8], [9, 10, 11]], [0.0, 0.05, 0.05, 0.12]
+        arrived = evaluated.arrivals(prompts, [3, 4, 2, 5], offsets)
+        self.assertEqual([(r["client"], r["index"]) for r in arrived["requests"]], [(0, 0), (1, 0), (2, 0), (3, 0)])
+        for row, prompt, length, offset in zip(arrived["requests"], prompts, [3, 4, 2, 5], offsets):
+            self.assertEqual(row["tokens"], oracle(prompt, length, stops=()))
+            self.assertGreaterEqual(row["started"], offset)
+            self.assertLess(row["started"], offset + 0.05)
+        drawn = evaluated.arrivals(prompts, 4, offsets, [{"temperature": 1.0, "seed": i} for i in range(4)])
+        for row, prompt in zip(drawn["requests"], prompts):
+            alone = evaluated.generate_sampled(prompt, 4, lambda tokens: None, {"temperature": 1.0, "seed": row["client"]})
+            self.assertEqual(row["tokens"], alone["tokens"])
 
     def test_a_drafting_engine_decodes_plainly_on_request_and_eval_s_plain_engine_drafts_nothing(self):
         drafting = write_package(self.root / "drafting", drafting=True)
@@ -949,6 +962,43 @@ class ImageTests(PackageFixture, unittest.TestCase):
         self.assertIn("chat-images-v1", capabilities(self.vision, self.seeing))
         self.assertNotIn("chat-images-v1", capabilities(self.package, self.seeing))
         self.assertTrue(self.engine.images)
+
+    def test_a_plugin_takes_images_only_of_the_checkpoints_its_manifest_names(self):
+        # images_when: the checkpoint facts one of which says a checkpoint carries images (section:<key>: a section
+        # of its config), for a model plugin that also serves checkpoints without. And the model's own word counts
+        # last: a checkpoint of the right facts that lacks what the plugin reads (its info states images false).
+        import json
+        from crit_core.engine import architecture_facts
+        some = write_package(self.root / "some", model="toy-vision")
+        manifest = some / "plugins" / "toy-vision" / "plugin.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest.write_bytes(json.dumps({**data, "images_when": ["section:vision_config"]}).encode())
+        config = {"model_type": "llama", "eos_token_id": 1, "vision_config": {"hidden_size": 8},
+                  "text_config": {"eos_token_id": 4, "vocab_size": VOCAB}}
+        eyed = write_files(self.root / "eyed", llama_files(**{"chat_template.jinja": VISION_TEMPLATE,
+                                                              "config.json": config}))
+        self.assertIn("section:vision_config", architecture_facts(eyed))
+        self.assertNotIn("section:vision_config", architecture_facts(self.seeing))
+        self.assertIn("chat-images-v1", capabilities(some, eyed))
+        self.assertNotIn("chat-images-v1", capabilities(some, self.seeing))
+
+        def images(package, model):
+            context = types.SimpleNamespace(configuration={}, limits={"kv_tokens": 1024},
+                                            model_file=lambda name: str(model / name))
+            engine = resident(context, package)
+            self.addCleanup(engine.close)
+            return engine.images
+        self.assertEqual((images(some, eyed), images(some, self.seeing)), (True, False))
+        lacking = write_package(self.root / "lacking", model="toy-vision")
+        code = lacking / "plugins" / "toy-vision" / "plugin.py"
+        code.write_bytes(code.read_bytes() + b"\n\nToyVision.info = lambda self, _info=ToyVision.info: "
+                         b"{**_info(self), 'images': False}\n")
+        self.assertFalse(images(lacking, eyed))
+        manifest.write_bytes(json.dumps({**{k: v for k, v in data.items() if k != "provides"},
+                                         "provides": [p for p in data["provides"] if p != "inputs:images"],
+                                         "images_when": ["section:vision_config"]}).encode())
+        with self.assertRaisesRegex(PluginError, "images_when names the checkpoints"):
+            capabilities(some, eyed)
 
     def test_what_the_engine_writes_depends_on_the_image(self):
         from crit_core.model import open_model
