@@ -1,0 +1,12 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 1.0,
+  "logit_multiplier": "output_multiplier",
+  "logit_softcap": "final_logit_softcapping",
+  "residual": {"block": "normed-sandwich"},
+  "mixers": {
+    "sliding_attention": {"block": "split-gated-attention", "prefix": "self_attn."},
+    "full_attention": {"block": "split-gated-attention", "prefix": "self_attn.", "rotary": false}
+  },
+  "ffn": {"block": "swiglu", "prefix": "mlp."}
+}

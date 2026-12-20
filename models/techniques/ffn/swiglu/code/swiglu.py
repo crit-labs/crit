@@ -7,7 +7,8 @@ and composes the block swiglu a layout names (README.md)."""
 class SwiGLU:
     """The dense gated MLP: act(gate) * up through one stacked gate|up matrix, then down. The gate is the model's
     activation (ComposedModel.activation, the config's hidden_act or hidden_activation): SiLU (SwiGLU), or GELU in
-    its tanh form."""
+    its tanh form; a gate with caps (ComposedModel.caps: softcapped_silu, clamped_silu) by crit_plugins.primitives'
+    formula in FP32, unfused."""
 
     def __init__(self, model, layer, prefix, spec):
         m = self.m = model
@@ -17,6 +18,11 @@ class SwiGLU:
 
     def forward(self, h, ctx):
         m = self.m
+        if m.activation not in ("silu", "gelu_tanh"):   # a gate with caps: the table's formula in FP32
+            from crit_plugins.primitives import gate_product
+            both = ctx.mm(h, self.gate_up)
+            gate, up = both.float().chunk(2, dim=-1)
+            return ctx.mm(gate_product(m.activation, gate, up, m.caps).to(both.dtype), self.down)
         quantize = ctx.quantize(self.down)
         # The gated product in the down projection's own launch where it takes it, else in the gate|up product's
         # (crit_plugins.fused): the same bits, one launch less

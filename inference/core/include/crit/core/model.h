@@ -40,6 +40,13 @@ struct ModelInfo {
     // such a pass (zero: no passes, every prefill step consumes prompt tokens), prefill_pass_steps the most steps
     // in a row its prefill may take without consuming any.
     std::uint32_t prefill_pass_tokens = 0, prefill_pass_steps = 0;
+    // Preemption by replay. The model rebuilds a request's state exactly from its prompt and the tokens Core accepted
+    // for it: a replay prefill gives the bits its own steps gave (a strict engine: prompt rows exact), and its
+    // sampling draws are keyed by output position, so a replayed request continues as it would have. Core may then
+    // preempt running requests the model lacks memory for (Model::pressure, Model::held) and requeue them; the model
+    // may admit on actual use instead of reserving a request's whole output. False: a running request is never
+    // preempted.
+    bool replay_exact = false;
 };
 struct WorkBudget {
     std::uint32_t prefill_tokens, output_tokens;
@@ -69,5 +76,6 @@ struct Progress {
     std::span<const float> logprobs = {};
     std::span<const TokenLogprob> top_logprobs = {};
 };
-enum class Finish { length, stop, cancelled, failed };
+// preempted: retire() only, never a result's finish. The request runs again by replay (ModelInfo::replay_exact).
+enum class Finish { length, stop, cancelled, failed, preempted };
 }

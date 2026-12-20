@@ -145,6 +145,39 @@ def bridge_settings(config, section, layers):
                        "head_topk": min(widths) if widths else 0, "problems": problems}}
 
 
+class StoredMatrices:
+    """A companion's matrices stored quantized (a published drafter in NVFP4, W4A16): which are, and their stored
+    tensors stacked as the projections slot's load takes them (the models core's Matrices, over the companion's
+    checkpoint and its own quantization config)."""
+
+    def __init__(self, companion, projections, device):
+        from ..template.checkpoint import Matrices
+        config = getattr(companion, "config", None) or {}
+        quant = config.get("quantization_config") or (getattr(companion, "text", None) or {}).get("quantization_config")
+        self.matrices = Matrices(companion.ck, projections, quant, device)
+
+    def quantized(self, name):
+        """Whether the matrix whose weight is `name` is stored in a format other than 16 bits. A matrix stored in a
+        scheme crit cannot run as stored is the checkpoint's error (SchemeError), never read as 16-bit values."""
+        base = name[:-len(".weight")] if name.endswith(".weight") else name
+        return self.matrices.has(base) and self.matrices.format(base) != "bf16"
+
+    def stacked(self, bases, columns=None):
+        """(format, tensors) of matrices `bases` stacked by rows; columns: (order, blocks): the stack's columns cut
+        into `blocks` equal blocks put in `order` (a row's codes and its block scales cut alike)."""
+        import torch
+        m = self.matrices
+        fmt, tensors = m._stack([m.stored(b) for b in bases], bases)
+        if columns is not None and list(columns[0]) != sorted(columns[0]):
+            order, blocks = columns
+            tensors = dict(tensors)
+            for key in ("weight", "scale"):   # NVFP4: two codes a byte, a scale a 16 columns, both cut by blocks
+                found = tensors[key]
+                width = found.shape[1] // blocks
+                tensors[key] = torch.cat([found[:, j * width:(j + 1) * width] for j in order], dim=1).contiguous()
+        return fmt, tensors
+
+
 def causal(cfg, layer):
     """Whether layer `layer` is causal inside the block (the reference: is_causal where the config states it, else
     its sliding layers)."""
@@ -377,7 +410,11 @@ class DFlashHead(FeatureCache):
         dev = model.device
         encode = None if model.options["mtp_encode"] == "bf16" else model.options["mtp_encode"]
 
+        stored = StoredMatrices(companion, model.proj, dev)
+
         def load(name, tensor):
+            if name.endswith(MATRICES) and tensor.dtype == torch.uint8:   # packed codes: read as stored below
+                return torch.empty(0, 0, dtype=torch.bfloat16, device=dev)
             if name.endswith(MATRICES) or name.endswith("_codebook") or name == "codebook":
                 return tensor.to(dev).to(torch.bfloat16)
             return tensor.to(dev).float()
@@ -385,14 +422,27 @@ class DFlashHead(FeatureCache):
         def held(t):
             return model.proj.load({"weight": t.contiguous()}, "bf16", role="draft", encode=encode)
 
+        def held_stored(bases, columns=None):
+            """The matrices `bases` stacked by rows as the companion stores them quantized (a published W4A16 NVFP4
+            drafter, say): draft-only, so they stay in their stored format (or re-encode where mtp_encode asks for
+            another the slot takes); `columns`: the column blocks of the stack in their order (fc's taps)."""
+            fmt, tensors = stored.stacked(bases, columns)
+            return model.proj.load(tensors, fmt, role="draft", encode=fmt if fmt == "nvfp4" else encode)
+
         per, top = arrange(*weights(companion.ck, cfg, load, self.second),
                            lambda *parts, dim=0: torch.cat(parts, dim=dim), order)
-        for w in per:
+        for i, w in enumerate(per):
+            layer = f"layers.{i}."
+            groups = {"qkv": ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+                      "kv": ("self_attn.k_proj", "self_attn.v_proj"), "o": ("self_attn.o_proj",),
+                      "gate_up": ("mlp.gate_proj", "mlp.up_proj"), "down": ("mlp.down_proj",)}
             for name in ("qkv", "kv", "o", "gate_up", "down") + (("attention_conv.kernel_projection.weight",
                                                                    "mlp_conv.kernel_projection.weight") if self.second
                                                                   else ()):
-                w[name] = held(w[name])
-        top["fc"] = held(top["fc"])
+                bases = [layer + b for b in groups.get(name, (name[:-len(".weight")],))]
+                w[name] = held_stored(bases) if stored.quantized(bases[0] + ".weight") else held(w[name])
+        top["fc"] = held_stored(["fc"], (order, len(order))) \
+            if stored.quantized("fc.weight") else held(top["fc"])
         self.spine = cfg["bridge"] is not None
         if self.spine:   # the bridge's matrices through the projections slot, draft-only
             top["bridge.packed"] = held(top["bridge.packed"].to(torch.bfloat16))
@@ -611,8 +661,9 @@ class DFlashDrafter:
         held = self.m.options.get("mtp_encode")
         held = ELEMENT.get(held, ELEMENT["bf16"])
         companion, total = self.companion.ck, 0.0
+        stored = StoredMatrices(self.companion, None, "cpu")
         for name in companion.names():
-            if not name.endswith(MATRICES):
+            if not name.endswith(MATRICES) or stored.quantized(name):   # its codes and scales as stored
                 total += companion.nbytes(name)
                 continue
             count = 1

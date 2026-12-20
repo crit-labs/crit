@@ -57,6 +57,7 @@ PRE_TOKENIZERS = {
     "qwen35": (_WORDS_MARKS_DIGITS, None, False, False),
     "llama-bpe": (_WORDS_DIGIT_TRIPLES, None, True, True), "llama3": (_WORDS_DIGIT_TRIPLES, None, True, True),
     "llama-v3": (_WORDS_DIGIT_TRIPLES, None, True, True),
+    "glm4": (_WORDS_DIGIT_TRIPLES, None, True, False), "glm5": (_WORDS_DIGIT_TRIPLES, None, True, False),
     "deepseek-v3": (_DIGITS_CJK_WORDS, None, False, False), "joyai-llm": (_DIGITS_CJK_WORDS, None, False, False),
     "gpt-2": (None, None, False, False),
 }

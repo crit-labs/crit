@@ -40,7 +40,7 @@ class ShutdownFixture(ServeFixture):
         def run():
             try:
                 outcome["result"] = action()
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - asserted by the test
                 outcome["error"] = exc
             finally:
                 done.set()

@@ -8,10 +8,9 @@ the build's tuning (kernel.json's knobs).
 """
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
 
 from crit_kcore import epilogue   # the kernel core's sigmoid and activations (kernels/core)
-from crit_kcore.load import HAS_GDC, gdc_launch_dependents, gdc_wait   # programmatic dependent launch
+from crit_kcore.load import HAS_GDC, gdc_launch_dependents, gdc_wait   # noqa: F401 - HAS_GDC: the package reads it here
 
 # NORM: 0 none, 1 RMS (mean of squares), 2 L2 (sum of squares). GATE: 0 none, 1 silu, 2 sigmoid.
 # ROPE: 0 none, 1 half (pairs j, j + R / 2), 2 interleaved (pairs 2j, 2j + 1). ACT: 0 silu, 1 gelu, 2 gelu_tanh,

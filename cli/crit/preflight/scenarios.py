@@ -155,7 +155,7 @@ class Report:
         found = {"state": "passed", "detail": ""}
         try:
             yield found
-        except Exception as error:   # the scenario's failure, named in the report; the sweep goes on
+        except Exception as error:  # noqa: BLE001 - the scenario's failure is its report item; the sweep goes on
             found = {"state": "failed", "detail": f"{type(error).__name__}: {error}"}
             traceback.print_exc()
         self.add(name, found["state"], time.perf_counter() - began, found["detail"])
@@ -603,7 +603,7 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
             result = serve(store, run_id, candidate_id, ready=ready, check=True,
                            data=str(data) if data is not None and "precheck" in extras else None,
                            smoke=("smoke" not in extras) if smoke is None else smoke, plugin_tests=plugin_tests)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - the load's failure is its report item (or the refusal it expects)
         refused = refusal is not None and refusal in str(error)
         # Where no cache can stage a prompt the right outcome is a refusal at load naming what it needs.
         report.add(prefix + "load", "passed" if refused else "failed", time.perf_counter() - began,

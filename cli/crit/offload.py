@@ -17,7 +17,11 @@ from crit_plugins.exactness import DEFAULT_QUALITY_MODE
 
 GIB = 1 << 30
 INFERENCE = Path(__file__).resolve().parents[2] / "inference" / "techniques"
-CPU_FORMATS = ("nvfp4", "int4")   # the formats the CPU expert tier computes in the device's bits
+# The formats whose misses the CPU expert tier computes in the device's bits: its own bundles', and a GGUF's experts as
+# stored (expert-offload's MISS_FORMATS)
+CPU_FORMATS = ("nvfp4", "int4", "gguf")
+# A GGUF's routed experts: each layer's stacks, the gate and up rows stacked apart or together
+GGUF_EXPERTS = r"blk\.(\d+)\.ffn_(gate_up|gate|down)_exps\.weight"
 SIZES = (0.75, 1.0, 1.25)         # cache sizes replayed, as fractions of the planned slots
 SWAPS = (64, 128, 256)            # copies a round replayed (expert-offload's swaps)
 PINNED = (0.25, 0.5, 0.75)        # the pinned core's shares of the slots a profile is replayed at
@@ -75,6 +79,33 @@ def bundle_bytes(format, hidden, inter, gated=True):
     """One expert's bundle in the experts:bundles layout (grouped-experts' bundles, the CPU tier's for its formats)."""
     bundles = _load(INFERENCE / "experts" / "grouped-experts" / "code" / "bundles.py", "crit_offload_bundles")
     return int(bundles.layout(format, hidden, inter, gated)["bundle_bytes"])
+
+
+def gguf_formats(weights, layers):
+    """{routed layer: (gate_up type, down type)} of a GGUF's (a crit_core GgufModel's) first `layers` routed layers, in
+    layer order, as its tensors store them."""
+    import re
+    stacks = {}
+    for name, tensor in weights.tensors.items():
+        match = re.fullmatch(GGUF_EXPERTS, name)
+        if match:
+            stacks.setdefault(int(match[1]), {})[match[2]] = tensor.dtype
+    found = {}
+    for k, (layer, types_) in enumerate(sorted(stacks.items())[:layers]):
+        gate_up = types_.get("gate_up") or types_.get("gate")
+        if not gate_up or "down" not in types_:
+            raise ValueError(f"GGUF layer {layer} stores its experts' stacks only in part: {sorted(types_)}")
+        found[k] = (gate_up, types_["down"])
+    if len(found) != layers:
+        raise ValueError(f"the GGUF stores the experts of {len(found)} layers, not the config's {layers}")
+    return found
+
+
+def gguf_bundle_bytes(weights, layers, hidden, inter):
+    """The slot bytes of a GGUF's experts as expert-offload lays them out (gguf_experts.layout: one slot size the
+    stored formats of most layers fill, a few wide layers in pieces)."""
+    gguf = _load(INFERENCE / "experts" / "expert-offload" / "code" / "gguf_experts.py", "crit_offload_gguf")
+    return int(gguf.layout(gguf_formats(weights, layers), hidden, inter)["bundle_bytes"])
 
 
 def _trace_replay():
@@ -153,16 +184,24 @@ def _recurrent(config):
 
 def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom_bytes=None, ram_headroom_bytes=None,
          reserve_bytes=None, trace=None, settings=None, cores=None, profile=None):
-    """The offload plan of MODEL (a checkpoint folder) on DEVICE (a crit eval probe result, a dict) at `tokens` of
-    context: the placement Eval prices, the derived plugin options and, with a trace, the replayed hit rates."""
-    config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
+    """The offload plan of MODEL (a checkpoint folder, or a GGUF file or folder) on DEVICE (a crit eval probe result, a
+    dict) at `tokens` of context: the placement Eval prices, the derived plugin options and, with a trace, the
+    replayed hit rates."""
+    from crit_core.model import open_model
+    source = open_model(model)
+    raw = source.files.read("config.json")   # the folder's own, or the one a GGUF's metadata derives (Core's rules)
+    if raw is None:
+        raise ValueError(f"{model}: no config.json, and none derives from its weights")
+    config = json.loads(raw)
     shape = expert_shape(config)
     if shape is None:
         raise ValueError("the model routes no experts: there is nothing to offload")
     layers, experts, top, hidden, inter = shape
-    format = expert_format(config)
-    gated = expert_gated(config)
-    size = bundle_bytes(format, hidden, inter, gated)
+    if source.format == "gguf":   # the experts as the file stores them, each layer in its own formats
+        format, size = "gguf", gguf_bundle_bytes(source.weights, layers, hidden, inter)
+    else:
+        format = expert_format(config)
+        size = bundle_bytes(format, hidden, inter, expert_gated(config))
     if vram_headroom_bytes is None:   # the machine's setting, else Core's default (crit_plugins.memory.HEADROOM)
         from crit.settings import vram_headroom_bytes as headroom_of
         from crit_eval import machine_settings
@@ -309,7 +348,9 @@ def main(args):
 def add_parser(subs):
     sub = subs.add_parser("offload", help="Derive the library plugins' options for experts larger than the device, "
                                           "and replay a routing trace through the expert cache")
-    sub.add_argument("--model", type=Path, required=True, help="The checkpoint folder (its config.json)")
+    sub.add_argument("--model", type=Path, required=True,
+                     help="The checkpoint folder (its config.json), or a GGUF file or folder (the config its metadata "
+                          "derives)")
     sub.add_argument("--device-file", type=Path, required=True, help="A crit eval probe result for this machine")
     sub.add_argument("--context", type=int, required=True, help="The context tokens the engine must serve")
     from crit_plugins.exactness import QUALITY_MODES

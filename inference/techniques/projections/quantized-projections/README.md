@@ -489,6 +489,12 @@ stored under `trunk_kept`. The facts' `prompt_activations` say what they serve: 
 every NVFP4 matrix was re-encoded, else (beside a checkpoint's W4A4 matrices) each re-encoded role's under
 `nvfp4_by_role`.
 
+**A checkpoint's own weight-only NVFP4 matrices.** A mixed checkpoint stores some NVFP4 matrices without an
+`input_scale` beside W4A4 ones (ModelOpt's `W4A16_NVFP4` group under `MIXED_PRECISION`: a model's attention
+projections and head, its MLP W4A4). Under `activations: nvfp4` such a matrix multiplies 16-bit activations, the ones
+the checkpoint stores it for, so the facts' `prompt_activations` still say `stored` for NVFP4 and name its roles apart
+under `nvfp4_weight_only`.
+
 ## Worked example
 
 Run from `code/`. An odd number of 4-bit elements leaves one padded nibble.

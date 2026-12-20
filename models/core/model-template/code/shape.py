@@ -199,8 +199,10 @@ class Shape:
                                      else self.kv_tokens),
                           "sliding": window})
         if self.mtp:
-            found.append({"key": "mtp", "kind": "mtp", "layers": [self.layers], "kv_heads": self.kv_heads,
-                          "head_dim": self.head_dim, "value_dim": None, "dtype": self.options["mtp_kv"],
+            # the draft layer's attention as its spec states it (a latent attention's one head of kv_lora_rank)
+            heads, dim = self.kv_shape(self.layers, self._spec("full_attention"))
+            found.append({"key": "mtp", "kind": "mtp", "layers": [self.layers], "kv_heads": heads,
+                          "head_dim": dim, "value_dim": None, "dtype": self.options["mtp_kv"],
                           "tokens": self.kv_tokens, "sliding": 0})
         for d in self.declared:
             if d["kind"] == "keys":
@@ -363,6 +365,11 @@ class Shape:
     def _window(self, layer):
         spec = self._layer_spec(layer)
         window = spec.get("window")
+        if isinstance(window, str):   # the config key that holds it
+            key, window = window, self.setting(window)
+            if window is None:
+                raise ValueError(f"model-template: the layout's window is the config's {key}, which neither the config "
+                                 "nor the layout's defaults hold")
         if window is None and self.kinds[layer] == "sliding_attention":
             window = self.config.sliding_window
         return int(window or 0)

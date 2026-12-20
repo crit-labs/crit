@@ -1,0 +1,33 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "normed-sandwich",
+  "category": "residuals",
+  "summary": "The sandwich residual with the embedding rows normed without a weight before layer 0, the norms after a block at post_norm_eps and a final norm of plain weights",
+  "provides": {
+    "residuals": [
+      "normed-sandwich"
+    ]
+  },
+  "source": "normed_sandwich",
+  "needs_sources": [
+    "template",
+    "sandwich"
+  ],
+  "path": "models/cache/muse-glimmer-model/techniques/normed-sandwich/README.md",
+  "code_path": "models/cache/muse-glimmer-model/techniques/normed-sandwich/code",
+  "code_files": [
+    {
+      "path": "models/cache/muse-glimmer-model/techniques/normed-sandwich/code/normed_sandwich.py",
+      "purpose": "The residual class and its registry (RESIDUALS)"
+    }
+  ],
+  "reads": {
+    "tensors": [],
+    "config": [
+      "post_norm_eps"
+    ],
+    "layout": [
+      "post_eps"
+    ]
+  }
+}

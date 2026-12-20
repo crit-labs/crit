@@ -585,7 +585,7 @@ def _measure_build(kernel_id, root, manifest, item, benches, shape_sets, results
         return   # its build failed: nothing to time
     try:
         module = kbuild.load(kernel_id, configs={s: group}, sweep=True, root=root)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:  # noqa: BLE001 - a configuration that does not load is dropped with the error
         for _, c in indices:
             dropped.setdefault((s, json.dumps(c, sort_keys=True)), f"load: {error}")
         return
@@ -813,7 +813,7 @@ def choose(manifest, chosen, shape_sets, results, dropped, benches):
                     if hasattr(bench, "bytes"):
                         try:
                             entry["tuned_GBs"] = round(bench.bytes(shape, r) / tuned / 1e3, 1)
-                        except Exception:   # noqa: BLE001 - the GB/s column is a courtesy
+                        except Exception:  # noqa: BLE001, S110 - the GB/s column is a courtesy
                             pass
                     rows_report.append(entry)
                 if lengths:

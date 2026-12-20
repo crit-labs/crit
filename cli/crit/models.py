@@ -58,7 +58,7 @@ def core_keys():
         spelled = json.loads((Path(module.__file__).parent / "config_keys.json").read_text(encoding="utf-8"))
         for value in spelled.values():
             for item in value if isinstance(value, list) else ():
-                keys |= set(item.values()) if isinstance(item, dict) else {item}
+                keys |= {v for v in item.values() if isinstance(v, str)} if isinstance(item, dict) else {item}
     keys |= {"linear_" + k for k in ("num_key_heads", "num_value_heads", "key_head_dim", "value_head_dim",
                                      "conv_kernel_dim")}
     return {k for k in keys if isinstance(k, str)}
@@ -287,22 +287,36 @@ def companions_near(model, plugin=None):
 TINY = {"hidden_size": 64, "intermediate_size": 128, "moe_intermediate_size": 32, "shared_expert_intermediate_size": 32,
         "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 256,
         "num_experts": 8, "num_local_experts": 8, "n_routed_experts": 8, "num_experts_per_tok": 2,
-        "kv_lora_rank": 32, "q_lora_rank": 32, "qk_rope_head_dim": 8, "qk_nope_head_dim": 8, "v_head_dim": 16,
+        "kv_lora_rank": 32, "q_lora_rank": 32, "o_lora_rank": 32, "qk_rope_head_dim": 8, "qk_nope_head_dim": 8,
+        "v_head_dim": 16,
+        # a sparse-attention indexer's heads and width (its rotary part the qk_rope_head_dim above)
+        "index_n_heads": 4, "index_head_dim": 16,
         "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 16, "linear_value_head_dim": 16,
         "max_position_embeddings": 4096, "n_group": 2, "topk_group": 1,
         # a hashed n-gram table's rows (each head's vocabulary from this base) and width: tables of gigabytes else
         "ngram_vocab_size_base": 48, "ple_embed_dim": 64}
 
 
-def tiny_config(config, layers=None):
+# The sections of a config that describe an encoder beside the decoder (shrunk by tiny_config as the text's are)
+ENCODER_SECTIONS = ("vision_config",)
+
+
+def tiny_config(config, layers=None, others=()):
     """config.json (a dict) shrunk to a tiny checkpoint's: the size keys of TINY where the config has them (in its
-    text section too), a per-layer list cut to the layers kept, the rest as it is."""
+    text section and an encoder's too), a per-layer list cut to the layers kept, no quantization config, the special
+    token ids past the shrunk vocabulary moved into it (special_ids; in `others` too, such as the generation config,
+    in place), the rest as it is."""
     from crit_models.checkpoint import CheckpointView
     out = json.loads(json.dumps(config))
+    # the tiny checkpoint's weights are the reference's random 16-bit ones: no quantization config describes them
+    out.pop("quantization_config", None)
     nested = CheckpointView(out).text_key   # text_config, llm_config: the checkpoint's view finds it
-    for section in [out] + ([out[nested]] if nested else []):
+    # an encoder's section (a vision tower) is shrunk too: its own layers, cut as the text's are
+    encoders = [out[key] for key in ENCODER_SECTIONS if isinstance(out.get(key), dict)]
+    for section in [out] + ([out[nested]] if nested else []) + encoders:
         # the text section's layers as the view counts them (num_hidden_layers, else its layers' kinds' list)
-        total = section.get("num_hidden_layers") if nested and section is out else CheckpointView(section).layers
+        total = (section.get("num_hidden_layers") if (nested and section is out) or section in encoders
+                 else CheckpointView(section).layers)
         keep = layers or (min(total, 4) if isinstance(total, int) else None)
         for key, value in TINY.items():
             if isinstance(section.get(key), int) and not isinstance(section.get(key), bool):
@@ -313,7 +327,57 @@ def tiny_config(config, layers=None):
             for key, value in list(section.items()):
                 if isinstance(value, list) and len(value) == total:
                     section[key] = value[:keep]
+    moved = special_ids(out, *others)
+    for data in (out, *others):
+        moved_ids(data, moved)
     return out
+
+
+def _token_ids(value):
+    return [value] if isinstance(value, int) and not isinstance(value, bool) else \
+        [v for v in value if isinstance(v, int) and not isinstance(v, bool)] if isinstance(value, list) else []
+
+
+def _sections(data):
+    return [data] + [v for v in data.values() if isinstance(v, dict)]
+
+
+def special_ids(config, *others):
+    """{id: row}: every special token id (a key ending in _token_id, in a section too) of `config` and `others` past
+    the vocabulary of `config` (its text section's), each given one of the vocabulary's top rows in order, so a
+    tiny checkpoint's ends and padding are tokens its embedding holds."""
+    from crit_models.checkpoint import CheckpointView
+    nested = CheckpointView(config).text_key
+    vocab = ((config.get(nested) or {}).get("vocab_size") if nested else None) or config.get("vocab_size")
+    if not isinstance(vocab, int):
+        return {}
+    found = sorted({i for data in (config, *others) for d in _sections(data) for k, v in d.items()
+                    if k.endswith("_token_id") for i in _token_ids(v) if i >= vocab})
+    return {i: vocab - len(found) + n for n, i in enumerate(found)}
+
+
+def moved_ids(data, moved):
+    """`data` with its special token ids (special_ids) moved to their rows, in place."""
+    for d in _sections(data):
+        for key, value in list(d.items()):
+            if key.endswith("_token_id") and _token_ids(value):
+                d[key] = ([moved.get(v, v) if isinstance(v, int) else v for v in value] if isinstance(value, list)
+                          else moved.get(value, value))
+    return data
+
+
+def generating_class(config, trust_remote_code=False):
+    """transformers' auto class whose model generates text for `config` (a config object, or a folder or file it is
+    read from): its causal LM where transformers maps one, else its image-text-to-text model, the class of a
+    multimodal family whose only generating model takes images (its logits as a causal LM's)."""
+    import transformers
+    if not isinstance(config, transformers.PretrainedConfig):
+        config = transformers.AutoConfig.from_pretrained(str(config), trust_remote_code=trust_remote_code)
+    mapped = type(config) in transformers.AutoModelForCausalLM._model_mapping
+    vision = getattr(transformers, "AutoModelForImageTextToText", None)
+    if not mapped and vision is not None and type(config) in vision._model_mapping:
+        return vision
+    return transformers.AutoModelForCausalLM
 
 
 def tiny(model, out, layers=None, trust_remote_code=False, seed=0, companion=None):
@@ -326,20 +390,30 @@ def tiny(model, out, layers=None, trust_remote_code=False, seed=0, companion=Non
     it finds several); False: none."""
     import torch
     import transformers
+    from crit_core.model import open_model
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     source = Path(model)
-    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    small = tiny_config(config, layers)
+    files = open_model(source).files   # a folder's own files, or a lone GGUF's derived from its metadata
+    raw = files.read("config.json")
+    if raw is None:
+        raise ValueError(f"{source} has no config.json, and none derives from it")
+    config = json.loads(raw)
+    generation = files.read("generation_config.json")
+    generation = json.loads(generation) if generation is not None else None
+    small = tiny_config(config, layers, others=[generation] if generation is not None else [])
     (out / "config.json").write_text(json.dumps(small, indent=2), encoding="utf-8")
     torch.manual_seed(seed)
     built = transformers.AutoConfig.from_pretrained(str(out), trust_remote_code=trust_remote_code)
-    reference = transformers.AutoModelForCausalLM.from_config(built, trust_remote_code=trust_remote_code)
+    reference = generating_class(built).from_config(built, trust_remote_code=trust_remote_code)
     reference.save_pretrained(str(out), safe_serialization=True)
     for name in ("generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
                  "chat_template.jinja"):
-        if (source / name).is_file() and not (out / name).exists():
-            shutil.copy2(source / name, out / name)
+        data = None if (out / name).exists() else files.read(name)
+        if data is not None:
+            (out / name).write_bytes(data)
+    if generation is not None:   # the checkpoint's own, its end and padding ids where tiny_config moved them
+        (out / "generation_config.json").write_text(json.dumps(generation, indent=2), encoding="utf-8")
     if companion is None:
         near = companions_near(source)
         if len(near) > 1:
@@ -370,7 +444,7 @@ def tiny_companion(companion, out, target, small, seed=1):
     (out / "config.json").write_text(json.dumps(shrunk, indent=2), encoding="utf-8")
     torch.manual_seed(seed)
     built = transformers.AutoConfig.from_pretrained(str(out))
-    drafter = transformers.AutoModelForCausalLM.from_config(built)
+    drafter = generating_class(built).from_config(built)
     drafter.save_pretrained(str(out), safe_serialization=True)
     return out
 
@@ -431,10 +505,11 @@ def options_for(model, use, layout=None):
     return {"topk-router": mounted("moe").router_rule(config.moe, layout.get("defaults"))}
 
 
-def selection_for(model, plugin=None):
+def selection_for(model, plugin=None, requires=()):
     """The plain selection for a checkpoint: the model plugin `plugin` (an id; default: the finished one that serves
-    its model_type), PLAIN, the experts' slots where its config routes experts and the recurrence slot where it has
-    linear-attention layers."""
+    its model_type), PLAIN, the experts' slots where its config routes experts, the recurrence slot where it has
+    linear-attention layers, and the plain plugin of every other slot the model plugin requires (its manifest's
+    `requires`; `requires` names them for a plugin given by id)."""
     config = _config(model)
     if plugin is None:
         found = plugin_for(_types(model))
@@ -443,19 +518,28 @@ def selection_for(model, plugin=None):
                              "models list): build one from the model techniques (models/README.md) and name its "
                              "folder with --plugin")
         plugin = found["id"]
+        requires = json.loads((found["folder"] / MANIFEST).read_text(encoding="utf-8")).get("requires", ())
     use = {"model": plugin, **PLAIN}
     if config.moe is not None:
         use.update(ROUTED)
     if any(kind == "linear_attention" for kind in config.layer_kinds()):
         use.update(RECURRENT)
+    plain = {**PLAIN, **ROUTED, **RECURRENT}
+    for slot in requires:
+        if slot not in use:
+            if slot not in plain:
+                raise ValueError(f"{plugin} requires the {slot} slot, which has no plain plugin: name a selection "
+                                 "that fills it")
+            use[slot] = plain[slot]
+            if slot in ROUTED:   # the experts' slots go together
+                use.update({k: v for k, v in ROUTED.items() if k not in use})
     return use
 
 
 def reference_logprobs(model, ids, trust_remote_code=False):
     """The reference's log-probabilities over `ids` (FP32, its own modeling code)."""
     import torch
-    import transformers
-    reference = transformers.AutoModelForCausalLM.from_pretrained(str(model), dtype=torch.float32,
+    reference = generating_class(model, trust_remote_code).from_pretrained(str(model), dtype=torch.float32,
                                                                   trust_remote_code=trust_remote_code)
     with torch.no_grad():
         return torch.log_softmax(reference(torch.tensor([ids])).logits[0].float(), -1)
@@ -478,7 +562,9 @@ def engine_scores(model, ids, use=None, plugin=None, info=None):
             raise ValueError("; ".join(problems))
         plugin = Path(plugin).resolve()
         layout = json.loads((plugin / LAYOUT).read_text(encoding="utf-8"))
-    use = use or selection_for(model, plugin.name if plugin is not None else None)
+    use = use or selection_for(model, plugin.name if plugin is not None else None,
+                               json.loads((plugin / MANIFEST).read_text(encoding="utf-8")).get("requires", ())
+                               if plugin is not None else ())
     with tempfile.TemporaryDirectory() as folder:
         package = Path(folder) / "package"
         if plugin is not None:

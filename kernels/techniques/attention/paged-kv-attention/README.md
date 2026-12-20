@@ -235,11 +235,11 @@ its row counts can read, so a prompt chunk of another length compiles nothing.
 | --- | --- | --- | --- |
 | `write` | D, DV, HKV, KIND | tokens | `WARPS` (0: one up to 128 values a head, two past) |
 | `split` | D, DV, HKV, KIND | decode rows | `PIECE`, `PARTS` (order knobs) |
-| `window` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (0: two, four over a 64-row tile), `STAGES` (0: three, four) |
+| `window` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (0: two, four over a 64-row tile and past 256-wide heads), `STAGES` (0: three, four; one past 256-wide heads) |
 | `merge` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (4), `CHUNK` (16 partitions a turn) |
-| `fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (4), `STAGES` (3), `VSPLIT` (0: two past 128 value columns) |
-| `sparse` | D, DV, HQ, HKV, PAGE, KIND | tokens | `WARPS` (2), `STAGES` (3) |
-| `prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_M` (64), `BLOCK_N` (0: 64 up to 128-wide heads, 32 past), `WARPS` (4): order knobs; `STAGES` (0: three with int8_qk, two) |
+| `fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (4), `STAGES` (0: three, one past 256-wide heads), `VSPLIT` (0: two past 128 value columns, four past 256) |
+| `sparse` | D, DV, HQ, HKV, PAGE, KIND | tokens | `WARPS` (0: two, four past 256-wide heads), `STAGES` (0: three, one past 256-wide heads) |
+| `prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_M` (64), `BLOCK_N` (0: 64 up to 128-wide heads, 32 up to 256, 16 past), `WARPS` (4): order knobs; `STAGES` (0: three with int8_qk, two) |
 | `flash-window` | D, DV, HQ, HKV, PAGE, KIND | columns | `CHUNK` (0: 1,024), `BLOCK_N` (0: 32), `ROWS` (0: 32), `WARPS` (0: four): order knobs; `STAGES` (0: one past 128-wide heads, two up to them) |
 | `flash-fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `STAGES` as `flash-window`'s, `VSPLIT` (0: two from 128 value columns, else one); the tile, block and chunk `flash-window`'s |
 | `flash-prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_M`, `BLOCK_N` (0: 32), `WARPS` (0: four), `STAGES` (0: one past 128-wide heads, two up to them), `SPLITS` (0: about two programs an SM); `exactness: repeatable` |
@@ -326,7 +326,9 @@ or not, at a device position, with fresh rows, and its knobs); the kernel core's
 `tests/test_low_prefill.py` checks `prefill_low` in each arithmetic the GPU takes against the FP64 host form and
 against exact attention within the contract's variant, a row's bits in one chunk and in chunks split elsewhere, a
 shorter chunk, another tile, a device position and a captured graph replayed at another position, fresh rows, sinks,
-log-sum-exps and the feature checks.
+log-sum-exps and the feature checks. `tests/test_wide_heads.py` checks 512-wide heads on the split, fused and sparse
+launches and the prompt chunks (every page kind the split launch reads, sliding windows, sinks, log-sum-exps) against
+float64, a fused launch's bits against its split launch's, `head_chunk()` and the structures that refuse them.
 
 `bench.py` holds one bench a structure: the model's attention shape (head widths, query and KV heads, 16-position
 pages) for BF16, `fp8:row` and INT8 pages (other kinds through `--shapes`, e.g. `{"window": [{"D": 128, "DV": 128,
@@ -336,8 +338,10 @@ write bench: codes and scales equal to the encoding rule) and row 0 against row 
 
 ## GPUs and shapes
 
-Head dims 16..256 (powers of two; keys and values may differ), any page size, grouped query heads (query heads a
-multiple of the KV heads), any number of rows. GPUs: CUDA GPUs Triton supports (sm_80 and newer); tested on an RTX 5090
+Head dims 16..512 on the split, fused and sparse launches and the Triton prompt chunk (powers of two; keys and values
+may differ, the wider within four chunks of the narrower: `head_chunk()`), 16..256 on the flash structures and 64, 128
+or 256 on the CUDA tile; any page size, grouped query heads (query heads a multiple of the KV heads), any number of
+rows. GPUs: CUDA GPUs Triton supports (sm_80 and newer); tested on an RTX 5090
 (sm_120).
 
 ## Measured
@@ -412,6 +416,31 @@ state after each, which the bits fix. The tile holds 250 registers a thread and 
 busy. The launch knobs measured no faster than the defaults (2 or 3 stages 1.33-1.36x slower, 8 warps 1.18x, 2 warps
 1.24x, VSPLIT 2 even); reading a block's page a block ahead (the page table off the copies' path) took 8 x 256 @ 4,096
 from 2,295 to 2,136 us but FP8 pages from 1,654 to 2,868 (registers), and was left out.
+
+### Heads wider than 256
+
+A head of 512 (DeepSeek-V4's one K=V head under 64 query heads) is read in four chunks of 128 (`head_chunk()`: up to
+256-wide heads the chunks stay 64, or the narrower head's width, so their bits are as before); its defaults where no
+tuning answers: pieces of 16 positions over 16-bit pages (8,192 head values, half the narrower heads' 16,384), one
+stage, four warps, a fused launch's value columns over four programs (`VSPLIT` 4: one 128-wide chunk each), and the
+prompt chunk's `BLOCK_N` 16. A piece of 32 positions at 512 takes 64 KiB of keys and values a stage and failed to fit
+an SM's 101,376 bytes with the tile's own buffers.
+
+Measured 2026-12-19 on one RTX 5090 (time of the call, synchronized, after a warm-up), 64 query heads over one 512-wide
+head of BF16 pages of 16, a 128-position sliding window with log-sum-exps, a 512-token prompt chunk at position 8,192:
+
+| call | defaults, ms | fastest of the sweep (its own run), ms |
+| --- | --- | --- |
+| prompt chunk as 8 fused windows of 64 columns (`fused=True`) | 1.29 | the defaults: 1.47 (piece 32 or 2 stages: 2.2 to 30) |
+| prompt chunk (`prefill`) | 0.40 | BLOCK_M 32, BLOCK_N 32, 8 warps, 2 stages: 0.19 (left to a sweep) |
+| one decode token (split + merge) | 0.12 | piece 16, 8 warps, 2 stages: 0.095 (the defaults 0.097 in that run) |
+
+Through attention-state and softmax-attention at that shape (a sequence's 512-token chunk at position 4,096 and decode
+tokens after it, the slot's call as an engine makes it), before which such heads ran the torch fallback over the page
+tables (both trees in one job): a chunk read in the decode's reduction (`prompt_reader decode`, what the exact levels
+take) 221 ms -> 4.3 ms, a chunk through the prompt reader (`prompt_reader prefill`) 31.7 ms -> 1.5 ms, a decode token
+3.0 ms -> 1.0 ms (the host's planning dominates the latter; a captured round replays without it). Outputs within 2e-3
+of the torch reader's.
 
 ## Yardstick
 

@@ -575,7 +575,8 @@ def main(argv=None):
             return {"offload": offload, "memory": audit, "decisions": decisions, "compile": compiled,
                     "resolve": resolve}[args.action].main(args)
         except (OSError, ValueError, ImportError, PluginError) as error:
-            print(f"crit plugins {args.action}: {error}", file=sys.stderr)
+            from .errors import report
+            report(error, f"crit plugins {args.action}: ", sys.stderr)   # the traceback too under CRIT_DEBUG
             return 1
     try:
         if args.action == "add":
@@ -652,6 +653,9 @@ def main(argv=None):
             for name, skip in skipped:
                 print(f"  {name}: {skip['test']}: {skip['reason']}"
                       + (" (unchecked: fails the plugin)" if skip.get("unchecked") else ""))
+            for item in items:
+                if item.get("beside"):
+                    print(f"  {item['name']}: {item['detail'].splitlines()[0]}")
             return 1 if failed else 0
         for variant in variants(_selection(args.selection), registry, args.fact or None):
             switched = ", ".join(f"{slot}={pid or '-'}" for slot, pid in variant["plugins"]["use"].items())

@@ -79,6 +79,11 @@ struct Engine::Impl : std::enable_shared_from_this<Engine::Impl> {
     // worker.cpp: the worker, lane retirement and failure.
     void retire(Lane& lane, Finish finish);
     void retire_ended();
+    // Preemption by replay (ModelInfo::replay_exact): while the model lacks memory for the next step, the running
+    // request preempt() prices lowest leaves its lane and waits, at the head of its priority, to be replayed.
+    void preempt();
+    void requeue(Lane& lane);
+    std::uint32_t held_tokens(const Lane& lane) const;   // Occupancy::tokens
     void fail(std::exception_ptr error) noexcept;
     void run() noexcept;
 };

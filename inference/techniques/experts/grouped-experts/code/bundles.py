@@ -165,7 +165,7 @@ ACTIVATIONS = primitives.kernel_ids()
 def kernel_layout(found, activation="silu", caps=None):
     """The layout as the grouped experts kernel takes it: [format, bytes, offsets of _KEYS (-1 absent), hidden, inter],
     an int4_zp group after them, and for a block not gated by SiLU the group (0 for none) and then the activation;
-    softcapped_silu's two caps after it, each an FP32's bits."""
+    the two caps of an activation that takes them (softcapped_silu, clamped_silu) after it, each an FP32's bits."""
     components = found["components"]
     if primitives.gated(activation) != found.get("gated", True):
         raise ValueError(f"a {activation} block's bundles are " + ("gated" if primitives.gated(activation)
@@ -175,7 +175,7 @@ def kernel_layout(found, activation="silu", caps=None):
              + [components[k][0] if k in components else -1 for k in _KEYS] + [found["hidden"], found["inter"]])
     if activation != "silu":
         found = plain + [group or 0, ACTIVATIONS[activation]]
-        if activation == "softcapped_silu":
+        if primitives.activation(activation)["caps"]:
             import struct
             found += [struct.unpack("<i", struct.pack("<f", float(cap)))[0] for cap in caps]
         return found

@@ -14,10 +14,11 @@ rounds mask, Core staging its allowed set between rounds); replays, other constr
 run through step(); fixed-text scores run the prompt path in the same spans; Core's prompt cache keeps
 ended requests' sequences in the pools. Every tensor kept on the device is planned through the placement plugin
 first, the experts excepted where the experts plugin places them itself (experts:offload)."""
+import math
 import time
 from pathlib import Path
 
-from crit_core.batch import DECODE, DEFERRED, PREFILL, READY, PageReservations, StepLayout, step_item
+from crit_core.batch import DECODE, DEFERRED, PREFILL, READY, PageReservations, StepLayout, UsePages, step_item
 from crit_core.native import Scores, StepResult
 from crit_plugins import StepBatch
 from crit_plugins.device import RoundBatch, free_device_bytes
@@ -70,6 +71,9 @@ def _kept_tail(session, row):
 class Session:
     def __init__(self, handle, request):
         self.handle, self.request, self.prompt = handle, request, list(request.prompt)
+        # A replay after Core preempted it (StepRequest.replayed): the prompt's last `replayed` tokens are its own
+        # accepted output, so its next token is output position replayed + len(outputs)
+        self.replayed = int(getattr(request, "replayed", 0) or 0)
         self.done, self.outputs, self.pending = 0, [], None    # rows committed; published outputs
         self.phase, self.produced, self.rows = None, [], 0
         self.slot, self.pages, self.last_hidden, self.mtp_done = None, 0, None, 0
@@ -289,9 +293,33 @@ class MtpHead:
         self.features[:rows, :cols] = self.torch.where(held, self.features[:rows, :cols], along)
 
 
+def replay_exact(asked):
+    """Whether rows of the asked exactness levels ({phase: level}, None: the relaxed setting) let Core replay a request
+    (core/src/runtime/README.md "Preemption by replay"): its accepted tokens prefilled give the bits they were decoded
+    with, prompt rows exact and decode rows row-exact (the strict setting's floor)."""
+    from crit_plugins.exactness import LEVELS, SETTING_LEVELS
+    floor = SETTING_LEVELS["strict"]
+    return asked is not None and all(LEVELS.index(asked.get(phase, "repeatable")) >= LEVELS.index(level)
+                                     for phase, level in floor.items())
+
+
 def _tiers_asked(options):
     """Whether the options ask the prompt cache for a host or a disk tier."""
     return float(options.get("prompt_cache_host_share") or 0.0) > 0 or bool(options.get("prompt_cache_disk"))
+
+
+def configured_options(parts):
+    """The options the engine's configuration sets for the plugins filling its slots ({plugin: {option: value}}, the
+    ones it leaves at their defaults left out): what a measured decision depends on besides the shapes (the spans'
+    timings and the per-row bytes Core's step arena is sized by follow exact_rows, a prefill arithmetic, a tile). {}
+    where no Core context gave the configuration (a test, a bench)."""
+    configuration = getattr(getattr(parts, "context", None), "configuration", None) or {}
+    if not isinstance(configuration.get("plugins"), dict):
+        return {}
+    from crit_plugins.assemble import normalize
+    given = normalize(configuration["plugins"]).get("options") or {}
+    used = {parts.plugin(slot) for slot in parts.slots()} - {None}
+    return {plugin: dict(set_) for plugin, set_ in sorted(given.items()) if plugin in used and set_}
 
 
 def _host_available():
@@ -302,6 +330,7 @@ def _host_available():
 
 class ComposedModel(Shape):
     head_shortlist = draft_shortlist = None   # the heads' vocabulary shortlists (head_vocab, draft_vocab): none
+    logit_multiplier = 1.0                     # the layout's logit_multiplier: the family's fixed factor on its logits
     shortlist_facts = {}
 
     def __init__(self, context, options, parts, layout, blocks=None, folder=None, residuals=None):
@@ -339,6 +368,13 @@ class ComposedModel(Shape):
         # engine asks its rows more than relaxed's floor; their fast paths where it asks nothing or relaxed
         asked = asked_exactness()
         self.rows_alone = asked is not None and any(level != "repeatable" for level in asked.values())
+        # Preemption by replay (option admission): Core may preempt a request and replay its accepted tokens as a
+        # prompt only where a prompt row has the bits of the same token decoded (strict exactness, prompt exact)
+        self.replay = options["admission"] == "replay"
+        if self.replay and not replay_exact(asked):
+            raise ValueError(f"model-template: admission replay preempts requests and replays their output as a "
+                             f"prompt, which gives the same text only where prompt rows are exact; this engine asks "
+                             f"{asked or 'the relaxed setting'} (set exactness strict, or admission reserve)")
         # Speed mode: short convolutions read their 16-bit rows as they are (their outputs in 16 bits), not FP32 copies
         self.conv_rows_as_stored = self.speed
         self.offload = "experts:offload" in parts.facts("experts")
@@ -417,6 +453,15 @@ class ComposedModel(Shape):
         caps = tuple(float(self.setting(key)) for key in layout.get("expert_caps") or ())
         if caps and self.activation == "silu":
             self.activation = "softcapped_silu"
+        # SwiGLU whose gate is clamped from above and its up into [-limit, limit], in the experts and the MLPs alike
+        # (the layout's mlp_clamp: the config key of the limit; none, or a limit of 0, clamps nothing)
+        limit = float(self.setting(layout["mlp_clamp"]) or 0) if layout.get("mlp_clamp") else 0.0
+        if limit > 0:
+            if self.activation != "silu" or caps:
+                raise ValueError(f"model-template: the layout's mlp_clamp clamps a SwiGLU gate, and the checkpoint's "
+                                 f"is {self.activation}")
+            self.activation, caps = "clamped_silu", (limit, limit)
+        self.caps = caps or None   # the activation's caps (gate, up): the experts' and the MLPs' (swiglu)
         if self.routed and self.activation != "silu" and self.experts is not None:
             if "experts:activations" not in parts.facts("experts"):
                 raise ValueError(f"model-template: the checkpoint's experts are gated by {self.activation}, and the "
@@ -436,8 +481,10 @@ class ComposedModel(Shape):
         slot_of = {source: k for k, source in enumerate(sorted(routed))}
         self.expert_ids = {layer: slot_of[self.sources[layer]] for layer in sorted(self.routed)}
         # The routed experts' input width: the hidden size, or a latent one (the layout's expert_hidden names its config
-        # key: experts that run between a down and an up projection of the hidden row)
-        self.expert_hidden = int(self.setting(layout["expert_hidden"]) if layout.get("expert_hidden") else self.hidden)
+        # key: experts that run between a down and an up projection of the hidden row; a config without that key runs
+        # them in the hidden width)
+        self.expert_hidden = int((self.setting(layout["expert_hidden"]) if layout.get("expert_hidden") else None)
+                                 or self.hidden)
         self.expert_slots = len(slot_of)
         self._slots_needed()
 
@@ -475,12 +522,15 @@ class ComposedModel(Shape):
         # plugin's page (its `page` option: one definition, the pools made below take it too).
         self.page = int(getattr(parts["kv_cache"], "page", None) or PAGE)
         kv_bytes = self.kv_device_bytes(getattr(parts["kv_cache"], "position_bytes", None))
+        self.page_bytes = max(1, int(kv_bytes or 0) // -(-self.kv_tokens // self.page))   # a KV page, every pool
         state_bytes = 0
         if linear:
             heads, keys, values, conv, kernel, key_heads = self.state_shape()
             n, cap = self.sequences + 1, self.width + 1
+            # a pool whose key rows decay apart (the recurrence plugin's decay_keys) stashes a decay a key row
+            decays = keys if getattr(self.recurrence, "decay_keys", False) else 1
             state_bytes = len(linear) * n * (heads * keys * values + conv * (kernel - 1) + 2 * conv * cap
-                                             + 2 * cap * (key_heads * keys + heads + heads * values)) * 4
+                                             + 2 * cap * (key_heads * keys + heads * decays + heads * values)) * 4
             state_bytes = int(state_bytes * 1.05) + (32 << 20)
         declared = self.declared
         for d in declared:
@@ -543,6 +593,9 @@ class ComposedModel(Shape):
                                   if self.matrices.has(first + "gate_up_proj")   # stacks stored as matrices
                                   else self.matrices.format(first + ("0.gate_proj" if self.matrices.has(first + "0.gate_proj")
                                                                      else "0.up_proj")))   # ungated: up alone
+        # The target layers' experts re-encoded as they load (option experts_encode): the slot is begun with the format
+        # they are held in, every expert block re-encodes to it (expert_want), and the plan counts them at its bytes.
+        self.experts_encode = self._experts_encode(tensors, experts_prefixes)
         if self.offload:
             moe, fmt, stored = config.moe, self.expert_format, {}
             if fmt.startswith("gguf:") and not self.matrices.stored_experts:
@@ -600,6 +653,8 @@ class ComposedModel(Shape):
             raise ValueError(f"model-template: the layout's embed_scale is sqrt_hidden, not {scale!r}")
         self.embed_scale = float(torch.tensor(self.hidden ** 0.5).to(torch.bfloat16)) if scale else None
         self.softcap = float(self.setting(layout["logit_softcap"]) or 0.0) if layout.get("logit_softcap") else 0.0
+        if layout.get("logit_multiplier"):
+            self.logit_multiplier = float(self.setting(layout["logit_multiplier"]) or 1.0)
         # The recurrence's geometry, from the block that runs the linear-attention layers (gated-delta's geometry())
         geometry = next((cls.geometry for spec in (self.layout.get("mixers") or {}).values()
                          for cls in [self.blocks.get(spec.get("block"))] if callable(getattr(cls, "geometry", None))),
@@ -665,6 +720,8 @@ class ComposedModel(Shape):
             self.pools["states"] = self.recurrence.pool(linear, heads, keys, values, self.device, self.sequences,
                                                         widest=self.width, conv=(conv, kernel),
                                                         key_heads=key_heads, rows=self.concurrency)
+            if hasattr(self.recurrence, "spans"):   # a span past its exact_rows rounds by the prompt's chunking
+                self.recurrence.spans(self.chunk)
         for d in declared:
             if d["kind"] == "window":   # a convolution's window (the pools of keys are KV pools, made above)
                 if self.recurrence is None:
@@ -689,7 +746,11 @@ class ComposedModel(Shape):
         self.draft_pools = [self.pools[k] for k in self.draft_keys]
         self.states = self.state_pools[0] if self.state_pools else None
         pages = -(-self.kv_tokens // self.page)
-        self.reservations = PageReservations(pages, self.page, self.context, verify_rows=self.width + 1)
+        # Admission: every request's prompt, output and a round's verify rows reserved as it opens (a running request is
+        # never preempted), or with option admission replay on actual use, Core preempting and replaying a request the
+        # pages run short for (UsePages; pressure, held)
+        self.reservations = (UsePages(pages, self.page, self.context, step_rows=self.width + 1) if self.replay else
+                             PageReservations(pages, self.page, self.context, verify_rows=self.width + 1))
         self.stops = stop_tokens(context.model, context.config)
         self.handles = 0
         if self.offload:
@@ -779,6 +840,9 @@ class ComposedModel(Shape):
             # A captured chunk's forward reads the batch's device tensors alone and gives the head's rows: a block
             # that plans a chunk on the host (its sequence's page table) keeps every chunk eager.
             self.prompts_refused = f"prompt chunks run eager: {', '.join(eager)} plan a chunk on the host"
+            if self.device.type == "cuda":   # a fallback the engine's facts carry (plain_steps)
+                from crit_plugins.policy import record_plain_steps
+                record_plain_steps("prompts", [self.prompts_refused])
         elif buckets:
             from crit_plugins.prompt_graphs import PromptGraphs
             # A drafter technique's head that reads the feature rows and positions alone has its prompt rows computed
@@ -887,22 +951,28 @@ class ComposedModel(Shape):
 
     def kernel(self, name):
         """crit's kernel `name` for a block, built for this machine, or None (the block then runs its torch form):
-        the model plugin's plugin.json declares it, else the models core's (the kernels its techniques load)."""
+        the model plugin's plugin.json declares it, else the models core's (the kernels its techniques load). A kernel
+        no folder declares is the plugin's error (PluginError); one that fails to load here is the declared torch
+        form, recorded as a fallback with the error (crit_plugins.kernels.record_fallback), so the engine's facts say
+        so."""
         if self.device.type != "cuda":
             return None
-        from crit_plugins.kernels import load_kernel
+        from crit_plugins.kernels import load_kernel, record_fallback
         from crit_plugins.manifest import PluginError
         from .blocks import core_folder
-        for folder in (self.folder, core_folder()):
-            if folder is None:
-                continue
+        folders = [folder for folder in (self.folder, core_folder()) if folder is not None]
+        for folder in folders:
             try:
                 return load_kernel(name, folder=folder)
             except (PluginError, FileNotFoundError):   # not declared there: the next folder's declaration
                 continue
-            except Exception:     # a kernel that cannot load here: the torch form
+            except Exception as error:  # noqa: BLE001 - the declared torch form, recorded with the error's cause
+                text = str(error).strip()
+                record_fallback(name, folder=folder,
+                                reason=f"{type(error).__name__}: {text.splitlines()[-1] if text else ''}"[:300])
                 return None
-        return None
+        raise PluginError(f"model-template: kernel {name} is declared by neither the model plugin's plugin.json nor "
+                          "the models core's: add it to the plugin's \"kernels\" with its fallback")
 
     def _mixer(self, layer, p):
         spec = self._layer_spec(layer)
@@ -1135,6 +1205,40 @@ class ComposedModel(Shape):
         fmt = "gguf:" + self.ck.headers[names[0]].dtype
         return self.lookup_table(plan, names, width, self.torch.bfloat16, format=fmt)
 
+    def expert_want(self, layer):
+        """The format the experts of `layer` are re-encoded to as they load, None where they load as stored: the slot's
+        format for the draft layer's experts stored otherwise (draft-only), and for every layer's where the target
+        experts are re-encoded (option experts_encode)."""
+        return self.expert_format if (layer == self.layers or self.experts_encode) else None
+
+    # the experts_encode choices and the format each holds the experts in (crit_plugins.encodings' names)
+    EXPERT_ENCODINGS = {"nvfp4": "nvfp4", "fp8": "fp8:channel"}
+
+    def _experts_encode(self, tensors, prefixes):
+        """The format the target layers' experts are re-encoded to (option experts_encode), None where they are held
+        as stored; sets expert_format to it and counts the experts' planned bytes (tensors) at it: NVFP4 a 16-element
+        block of half bytes and one FP8 scale, FP8 per channel a byte an element and an FP32 scale a row."""
+        encode = self.options.get("experts_encode", "stored")
+        if not self.routed or encode == "stored":
+            return None
+        from crit_plugins import encodings
+        want = self.EXPERT_ENCODINGS[encode]
+        if self.expert_format == want:
+            return None
+        if self.expert_format not in encodings.SOURCES:
+            raise ValueError(f"model-template: experts_encode {encode} re-encodes experts stored in "
+                             f"{', '.join(encodings.SOURCES)}; this checkpoint stores them {self.expert_format}")
+        targets = tuple(p + "." for p in prefixes if not (self.mtp and p == self._draft_experts()))
+        for name in list(tensors):
+            if name.startswith(targets) and name.endswith(".weight"):
+                shape = [int(size) for size in self.ck.shape(name)]
+                elements = math.prod(shape)
+                tensors[name] = elements // 2 + elements // 16 if want == "nvfp4" else elements + 4 * shape[0]
+            elif name.startswith(targets):
+                tensors[name] = 0   # a stored format's scales: the re-encoded matrix carries its own
+        self.expert_format = want
+        return want
+
     def _held_bytes(self, tensors, head_name, tied, experts):
         """The plan's bytes of each target matrix stored in 16 bits as the projections slot holds it (its held_bytes:
         quality mode speed's FP8 trunk and head, the roles it keeps, its row padding and the shapes it keeps as
@@ -1176,6 +1280,12 @@ class ComposedModel(Shape):
         if self._stored_rows(name):
             return self.gguf_table([name], int(ck.shape(name)[1]), self.embed_plan)
         dtype = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}.get(ck.headers[name].dtype)
+        table = getattr(self.matrices, "nvfp4_table", None)   # a GGUF's matrices have no NVFP4 tables
+        nvfp4 = dtype is None and table is not None and name.endswith(".weight") and table(name[:-len(".weight")])
+        if nvfp4:   # NVFP4 rows (a W4A16 group's embedding): the slot holds and decodes them as stored
+            scales, scale = nvfp4
+            return self.lookup_table(self.embed_plan, [name], 2 * int(ck.shape(name)[1]), torch.bfloat16,
+                                     format="nvfp4", scales=[scales], scale=scale)
         if dtype is None or self.placed.get(self.embed_plan, "device") == "device" and \
                 not hasattr(self.embeddings, "held_bytes"):
             # rows the slot cannot hold as stored (a quantized embedding read as BF16 values), or a plugin without
@@ -1333,7 +1443,10 @@ class ComposedModel(Shape):
         key = {"device": torch.cuda.get_device_name(self.device), "layers": self.layers, "hidden": self.hidden,
                "kinds": sorted(set(self.kinds)), "chunk": self.chunk, "context": self.context,
                "vocabulary": self.vocabulary, "kv": self.kv_dtype,
-               "plugins": {slot: self.parts.plugin(slot) for slot in self.parts.slots()}}
+               "plugins": {slot: self.parts.plugin(slot) for slot in self.parts.slots()},
+               # The options the candidate sets: spans calibrated under a parent's options (a decisions record its
+               # package carries) sized the step arena for steps the candidate's do not take.
+               "options": configured_options(self.parts)}
         room = None
         if not self.offload:   # an experts plugin that gives memory back has the device make a step's room
             # The device keeps the run's headroom (crit_plugins.memory's, which Core's loader sets): a span's peak
@@ -1436,11 +1549,12 @@ class ComposedModel(Shape):
                  "max_pending": self.pending_max, "max_batch_tokens": self.chunk + self.concurrency * (self.width + 1),
                  "max_row_tokens": self.width + 1, "decode_token_work": self.width + 1, "stop_tokens": self.stops,
                  "sampling": dict.fromkeys(CORE_SAMPLING, True), "token_logprobs": True, "max_top_logprobs": TOP,
-                 "scoring": True, "query_scoring": True, "score_paths": ["prefill"], "replay": True,
+                 "scoring": True, "query_scoring": True, "score_paths": ["prefill", "decode"], "replay": True,
                  "speculative": self.mtp or self.draft_block is not None,
                  "plain": self.mtp or self.draft_block is not None,
-                 "decode_via_prompt": True, "step_contract": CONTRACT,
-                 **({"prompt_cache": True} if self.cache is not None else {})}
+                 "decode_via_prompt": True, "prefill_continuation": True, "step_contract": CONTRACT,
+                 **({"prompt_cache": True} if self.cache is not None else {}),
+                 **({"replay_exact": True} if self.replay else {})}
         if self.rounds is not None and self.rounds.counter_names:   # what the round's parts count (an expert cache)
             found["round_counters"] = list(self.rounds.counter_names)
         if self.rounds is not None and self.rounds.predicts:   # its drafter drafts from a request's predicted reply
@@ -1767,6 +1881,8 @@ class ComposedModel(Shape):
             logits = self.rows.matmul(h, matrix, groups).float()
         if short is None and logits.shape[-1] > self.vocabulary:
             logits = logits[..., :self.vocabulary]
+        if self.logit_multiplier != 1.0:   # the family's fixed factor, ahead of its cap
+            logits.mul_(self.logit_multiplier)
         if self.softcap:   # the family's cap on its logits: cap * tanh(logits / cap), one FP32 copy, not two
             logits = (logits / self.softcap).tanh_().mul_(self.softcap)
         return logits if short is None else short.scatter(logits)
@@ -1847,7 +1963,7 @@ class ComposedModel(Shape):
     # -- Core's step model -----------------------------------------------------------------------------------------------
     def admission(self, request):
         prompt, output = len(request.prompt), int(request.output_tokens)
-        found = self.reservations.admission(prompt, output)
+        found = self.reservations.admission(prompt, output)   # UsePages: on actual use (option admission replay)
         if found != READY:
             return found
         return READY if self._state() else DEFERRED
@@ -1894,7 +2010,9 @@ class ComposedModel(Shape):
         if session.images and self.images is None:
             raise ValueError(f"model-template: this checkpoint takes no images ({self.images_reason})")
         prompt, output = len(request.prompt), int(request.output_tokens)
-        if self.reservations.admission(prompt, output) == READY:
+        if self.replay:
+            self.reservations.open(session.handle, prompt, output)
+        elif self.reservations.admission(prompt, output) == READY:
             session.pages = self.reservations.reserve(prompt, output)
         if self.cache is None:
             self._open(session.handle)
@@ -2084,12 +2202,12 @@ class ComposedModel(Shape):
             if allowed is not None:
                 s.constrained = True
         params = [dict({k: s.request.sampling[k] for k in CORE_SAMPLING if k in s.request.sampling},
-                       position=len(s.outputs), **({} if allowed is None else {"allowed": allowed}))
+                       position=s.replayed + len(s.outputs), **({} if allowed is None else {"allowed": allowed}))
                   for s, allowed in sampled]
         tokens = self.sampler.sample(logits, params).tolist() if sampled else []
         found = []
         for j, (s, _) in enumerate(sampled):
-            token, logprobs = s.request.replay[len(s.outputs)] if s.request.replay else tokens[j], None
+            token, logprobs = s.request.replay[s.replayed + len(s.outputs)] if s.request.replay else tokens[j], None
             if s.request.logprobs is not None:
                 row = torch.log_softmax(logits[j], -1)
                 ranked, order = top_ranked(row, min(int(s.request.logprobs), TOP))
@@ -2177,11 +2295,20 @@ class ComposedModel(Shape):
             if self.feature_head is not None:
                 self.feature_head.seed_session(s.slot, s)
         self.rounds.bind(s.slot, s.handle, len(s.prompt), s.pending, r.output_tokens - len(s.outputs),
-                         len(s.prompt) + r.output_tokens + self.width + 1, stops=r.stop_tokens, params=params,
-                         session=s, tokens=s.prompt + [s.pending], outputs=len(s.outputs),
+                         self._capacity(s, len(s.prompt) + len(s.outputs)), stops=r.stop_tokens, params=params,
+                         session=s, tokens=s.prompt + [s.pending], outputs=s.replayed + len(s.outputs),
                          logprobs=r.logprobs is not None, width=0 if r.plain else None,
                          continuation=list(r.replay or ()), follow="replay" if r.replay else None,
                          prediction=None if r.plain or r.replay else r.prediction)
+
+    def _capacity(self, s, tokens):
+        """The KV positions session s's round slot holds pages for while its sequence holds `tokens`: its prompt, its
+        output limit and the widest round, or with option admission replay its next round's pages alone
+        (UsePages.need), which pressure() grows between rounds."""
+        full = len(s.prompt) + int(s.request.output_tokens) + self.width + 1
+        if not self.replay:
+            return full
+        return min(full, self.reservations.need(len(s.prompt), int(s.request.output_tokens), tokens) * self.page)
 
     def retire(self, session, finish):
         session.draft_rows = None   # a block drafter's prompt rows of a request that never took a round slot
@@ -2217,11 +2344,33 @@ class ComposedModel(Shape):
                 pool.keep(session.handle, min(pool.length(session.handle), max(held - 1, 0)))
             self.cache.retire(session.handle, session.prompt[:held], stands=False)
         session.last_hidden = session.tail = session.resume = session.soft = None
-        if session.pages:
+        if self.replay:
+            self.reservations.close(session.handle)
+        elif session.pages:
             self.reservations.release(session.pages)
             session.pages = 0
         if self.cache is not None:
             self._trim()
+
+    # -- preemption by replay (option admission replay; core/src/runtime/README.md) -------------------------------------
+    def pressure(self, open_):
+        """The KV bytes the open sessions' next step lacks, given the tokens Core counts each holding: Core preempts a
+        request while there are some. The prompt cache keeps only what they leave (_trim)."""
+        lacking = self.reservations.lacking({s.handle: tokens for s, tokens in open_})
+        if self.cache is not None:
+            self._trim()
+        if not lacking:   # the next step runs: each round slot takes the pages its next round may write
+            for s, tokens in open_:
+                if s.slot is not None:
+                    self.rounds.grow(s.slot, self._capacity(s, tokens))
+        return lacking * self.page_bytes
+
+    def held(self, session):
+        """The KV bytes preempting the session releases; none for one a replay could not rebuild the same way (a
+        constrained request's matcher, a prompt's image rows)."""
+        if session.constrained or session.images:
+            return 0
+        return self.reservations.pages_of(session.handle) * self.page_bytes
 
     def _score_rows(self, rows):
         """A score's eager prompt chunk of up to `rows` rows within the device memory free now: it runs outside the
@@ -2253,7 +2402,10 @@ class ComposedModel(Shape):
 
     def score(self, ids, first_target, path="", queries=None, top_k=0):
         """A fixed text's scores through the prompt path, in the prompt's spans, each chunk's KV and recurrent state
-        kept for the next; the logits of the scored rows score_slice() at a time."""
+        kept for the next; the logits of the scored rows score_slice() at a time. Path "decode" chunks the text as a
+        request's decode runs it through the prompt path (decode_via_prompt): the prompt ids[:first_target] in its
+        spans, its last chunk ending at first_target, then every later token a one-token chunk (crit smoke compares
+        a decode's rows with the same tokens prefilled in the decode's own chunking: info's prefill_continuation)."""
         torch = self.torch
         sequence = ("score", self.handles)
         wanted = range(first_target - 1, len(ids) - 1)
@@ -2285,10 +2437,12 @@ class ComposedModel(Shape):
                                      .tolist() if row else [])
                 del logp
 
+        split = first_target if path == "decode" else len(ids)   # one-token chunks from here
         try:
             start = 0
             while start < wanted.stop:   # the last token predicts nothing scored
-                counts = self._pass_counts(start, wanted.stop)
+                limit = min(wanted.stop, split) if start < split else start + 1
+                counts = self._pass_counts(start, limit) if start < split else []
                 if counts:   # the spans from here layer by layer (passes.py), each chunk scored as its layers end
                     made = Pass(self, sequence, ids, start, counts)
                     self.passed["open"] += 1
@@ -2301,7 +2455,7 @@ class ComposedModel(Shape):
                     for pool in self.kv_pools:
                         pool.keep(sequence, start)
                     continue
-                end = min(start + self._score_rows(self.spans.stop(start) - start), wanted.stop)
+                end = min(start + self._score_rows(self.spans.stop(start) - start), limit)
                 batch = StepBatch.build([(sequence, start, end - start, PREFILL)], self.device)
                 before = ids[max(0, start - self.window_tokens):start]
                 h = self._hidden(torch.tensor(ids[start:end], dtype=torch.int64, device=self.device), batch,

@@ -220,7 +220,7 @@ def model_rules(model):
 def attempt(function, *args):
     try:
         return function(*args)
-    except Exception as error:  # the type is the result being compared
+    except Exception as error:  # noqa: BLE001 - the type is the result being compared
         return type(error)
 
 
@@ -578,6 +578,23 @@ class ModelConfigTests(unittest.TestCase):
                                 ({"num_hidden_layers": 0}, "expected a positive integer, got 0"),
                                 ({"num_hidden_layers": 3, "layer_types": ["full_attention"]}, "1 entries for 3 layers"),
                                 ({"num_hidden_layers": mc.MAX_LAYERS + 1}, "layer limit")):
+            with self.subTest(config=config), self.assertRaisesRegex(mc.ConfigError, message):
+                mc.layer_kinds(config)
+
+    def test_layer_kinds_from_a_pattern_string_a_letter_a_layer(self):
+        """A config that spells its layers' types as one string (config_keys.json layer_type_patterns) instead of a
+        list: each letter is its layer's type, an unknown letter is refused and a list wins where both are given."""
+        pattern = {"num_hidden_layers": 6, "hybrid_override_pattern": "MEM*EM", "n_routed_experts": 4,
+                   "num_experts_per_tok": 2}
+        parsed = mc.parse_model_config(pattern)
+        self.assertEqual(parsed.layer_types, ("mamba", "moe", "mamba", "attention", "moe", "mamba"))
+        self.assertEqual(parsed.layer_kinds(), (mc.LINEAR_ATTENTION, mc.OTHER, mc.LINEAR_ATTENTION,
+                                                mc.FULL_ATTENTION, mc.OTHER, mc.LINEAR_ATTENTION))
+        self.assertEqual(parsed.routed_layers(), (1, 4))
+        listed = dict(pattern, layers_block_type=["attention"] * 6)
+        self.assertEqual(mc.layer_kinds(listed), (mc.FULL_ATTENTION,) * 6)
+        for config, message in ((dict(pattern, hybrid_override_pattern="MEM*EX"), "letters no layer type"),
+                                (dict(pattern, hybrid_override_pattern="MEM"), "3 entries for 6 layers")):
             with self.subTest(config=config), self.assertRaisesRegex(mc.ConfigError, message):
                 mc.layer_kinds(config)
 
@@ -2209,7 +2226,7 @@ class TensorReaderTests(SafetensorsFixture):
                     try:
                         reader.read(name, out)
                         mapped = bytes(reader.map(name))
-                    except Exception as error:   # a seek raced by another thread reads past the end
+                    except Exception as error:  # noqa: BLE001 - a seek raced by another thread: reported
                         wrong.append(f"{name}: {error}")
                         return
                     if bytes(out) != expected[name] or mapped != expected[name]:

@@ -119,7 +119,7 @@ def spec_of(package, model, configuration, resolved, *, context_tokens=None, con
     if configuration.get("exactness") is not None:
         values["exactness"] = value(levels, provenance.get("exactness", "package"))
     else:
-        values["exactness"] = value(levels, "default", note="the strict setting's, which a configuration stating no "
+        values["exactness"] = value(levels, "default", note="the relaxed setting's, which a configuration stating no "
                                                             "exactness asks")
     if context_tokens:
         values["context_tokens"] = value(int(context_tokens),

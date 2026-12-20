@@ -32,14 +32,16 @@ The exactness setting is the user's choice of what the levels promise, independe
                 (the arithmetic order other engines use: a chunked recurrence, a split of K, FP8 prompt operands),
                 and the checks a level no longer promises judge by the run's drift budget. Real faults fail in both.
 
-The default is strict. An engine's configuration states its exactness ("exactness": "strict", "relaxed", one level for
-both phases, or a level per phase); a phase it leaves out takes the strict setting's level (setting()). label() names
-the setting completed levels keep, which the engine's facts state beside the levels asked and kept.
+The default is relaxed. An engine's configuration states its exactness ("exactness": "strict", "relaxed", one level
+for both phases, or a level per phase); a phase it leaves out takes the relaxed setting's level (setting()), so an
+engine asks strict, or a level above repeatable, only where it says so. label() names the setting completed levels
+keep, which the engine's facts state beside the levels asked and kept. A run record or a crit-hub card from before
+the setting states none and was measured strict (UNRECORDED_EXACTNESS).
 
 The quality mode is the trade a run makes between quality and speed in the operands' precision and the drift budget
 (speed: the stored format's activations, FP8 KV and every 16-bit target matrix, the head among them, in FP8 are the
-starting arithmetic; preserve: each precision change is measured first). It gives no level: a speed engine keeps
-strict unless it states relaxed.
+starting arithmetic; preserve: each precision change is measured first). It gives no level: an engine in either mode
+keeps relaxed unless it states strict.
 
 Who states a level. A plugin states the levels its rows keep as it is loaded (its optional exactness(): {phase:
 level}), and None for a phase it computes none of the rows' numbers in (a KV cache whose pages hold the rows as
@@ -59,7 +61,8 @@ PHASES = ("decode", "prompt")
 QUALITY_MODES = ("preserve", "speed")
 DEFAULT_QUALITY_MODE = "speed"   # the mode a run, a plan or Eval judges in where it names none
 EXACTNESS_SETTINGS = ("strict", "relaxed")
-DEFAULT_EXACTNESS = "strict"   # the setting a run, a configuration or Eval keeps where it names none
+DEFAULT_EXACTNESS = "relaxed"   # the setting a run, a configuration or Eval keeps where it names none
+UNRECORDED_EXACTNESS = "strict"   # the setting a run record or card from before the setting was measured in
 # The levels each setting asks (the module's description): strict's are the floor of a strict engine.
 SETTING_LEVELS = {"strict": {"decode": "row-exact", "prompt": "exact"},
                   "relaxed": {"decode": "repeatable", "prompt": "repeatable"}}
@@ -123,7 +126,7 @@ def check_setting(name):
 def setting(value=None, base=DEFAULT_EXACTNESS):
     """An engine's exactness as {"decode": level, "prompt": level}. value: a setting (strict, relaxed: its
     SETTING_LEVELS), one level for both phases, or a level per phase; a phase it leaves out, or all of them where it is
-    None, takes the `base` setting's level (strict by default). The decode rows' exact is written row-exact, the one
+    None, takes the `base` setting's level (DEFAULT_EXACTNESS, relaxed, by default). The decode rows' exact is written row-exact, the one
     level it is there."""
     check_setting(base)
     if isinstance(value, str):
@@ -162,5 +165,5 @@ def short_of(levels, name):
 
 
 __all__ = ["COMPUTES_NO_ROWS", "DEFAULT_EXACTNESS", "DEFAULT_QUALITY_MODE", "EXACTNESS_SETTINGS", "LEVELS", "PHASES",
-           "QUALITY_MODES", "SETTING_LEVELS", "check_mode", "check_setting", "computes_rows", "keeps", "label",
+           "QUALITY_MODES", "SETTING_LEVELS", "UNRECORDED_EXACTNESS", "check_mode", "check_setting", "computes_rows", "keeps", "label",
            "phase_rank", "rank", "setting", "short_of", "unstated"]

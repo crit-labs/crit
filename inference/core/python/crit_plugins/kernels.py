@@ -461,7 +461,7 @@ def tuning_file(name):
 def use_exactness(value):
     """The exactness the engine asks of its rows (crit_plugins.exactness): a setting (strict, relaxed), one level
     (declared, exact, row-exact, repeatable) for both phases or {"decode": level, "prompt": level}, a phase left out
-    taking the strict setting's level. None: the engine asks nothing. Returns the levels asked, or None; ValueError for
+    taking the default (relaxed) setting's level. None: the engine asks nothing. Returns the levels asked, or None; ValueError for
     a setting, level or phase that does not exist."""
     current().exactness = None if value is None else setting(value)
     return exactness()
@@ -779,7 +779,7 @@ def prebuild(names, workers=None):
                     data = None
                 if build_module.built(name, tuning=data, **_model_args(name, capability)):
                     continue
-            except Exception:  # noqa: BLE001 - load_kernel meets it and says why
+            except Exception:  # noqa: BLE001, S112 - an optional prebuild: load_kernel builds it, says why
                 continue
             todo.append((key, name, data))
         if not todo:
@@ -871,7 +871,7 @@ def _ninja_folder():
     try:
         import ninja as package
         candidates.append(Path(package.BIN_DIR) / "ninja")
-    except Exception:  # noqa: BLE001 - no ninja package: the PATH's
+    except (ImportError, AttributeError):  # no ninja package, or one without its BIN_DIR: the PATH's
         pass
     if shutil.which("ninja"):
         candidates.append(Path(shutil.which("ninja")))

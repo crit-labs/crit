@@ -20,6 +20,26 @@ import re
 
 from crit.records import digest, keys, number, read_json, safe_path, text, verify_inventory
 
+DRAFT_FOLDER = "draft_folder"
+
+
+def given_drafters(configuration, drafters):
+    """The configuration an installed engine loads with: a plugin option draft_folder (the model plugins' companion
+    drafter folder) that names no folder on this machine is the engine's first drafter download, when the card has
+    one. A sealed run's configuration names the folder its drafter was read from on the builder's machine; the
+    configuration on disk stays the one the run measured (card.lock.json's provenance), only the engine's load
+    reads the folder crit pull fetched."""
+    if not drafters:
+        return configuration
+    options = (configuration.get("plugins") or {}).get("options") or {}
+    moved = {plugin: {**values, DRAFT_FOLDER: drafters[0]} for plugin, values in options.items()
+             if isinstance(values, dict) and DRAFT_FOLDER in values
+             and not (values[DRAFT_FOLDER] and Path(str(values[DRAFT_FOLDER])).expanduser().is_dir())}
+    if not moved:
+        return configuration
+    return {**configuration, "plugins": {**configuration["plugins"], "options": {**options, **moved}}}
+
+
 ENGINE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 INSTALL = "install.json"
 MANIFEST = "manifest.json"
@@ -114,6 +134,7 @@ class InstallStore:
                 raise ValueError(f"{engine}'s drafter {download['repository']} is missing from {self.root / 'models'}; "
                                  f"crit pull {engine} --force fetches it again")
             drafters.append(str(drafter))
+        configuration = given_drafters(configuration, drafters)
         return dict(run_id="installed", candidate_id=engine, selector=engine, package_sha256=digest(manifest),
                     package_path=str(package), model_path=str(model), model_manifest=rows, configuration=configuration,
                     limits=dict(limits),

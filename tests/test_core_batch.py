@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "core" / "python"))
 
 from crit_core.batch import (DECODE, DEFERRED, INFEASIBLE, PREFILL, READY, PageReservations, StepItem,  # noqa: E402
-                             StepLayout, row_pages, step_item)
+                             StepLayout, UsePages, row_pages, step_item)
 
 
 def row(prefill_tokens=0, token_work=0, prefill_complete=False):
@@ -86,6 +86,31 @@ class PageTests(unittest.TestCase):
         for bad in ((0, 16, 16), (1, 16, 17), (1, 16, 16, 17)):
             with self.assertRaises(ValueError):
                 PageReservations(*bad)
+
+    def test_use_pages(self):
+        # 10 pages of 16 rows, a round of 4 rows: a request's next step is its prompt or what it holds, and 4 rows,
+        # never more than the reserving need (53 + 24 + 3 rows: 5 pages).
+        pool = UsePages(10, 16, 160, 4)
+        self.assertEqual([pool.need(53, 24, t) for t in (0, 53, 60, 61, 76, 200)], [4, 4, 4, 5, 5, 5])
+        self.assertEqual(PageReservations(10, 16, 160, 4).need(53, 24), 5)
+        # Admission counts the open requests' next two steps, so a third 53-token prompt waits and a short one fits.
+        pool.open("a", 53, 24)
+        pool.open("b", 53, 24)
+        self.assertEqual((pool.reserved, pool.admission(53, 24)), (8, DEFERRED))   # 4 + 4 ahead + 4 > 10
+        self.assertEqual(pool.admission(20, 4), READY)                              # 4 + 4 + 2 <= 10
+        with self.assertRaises(RuntimeError):
+            pool.open("c", 53, 24)
+        pool.open("c", 20, 4)
+        # As they decode, what they hold grows past the pool: lacking() says by how much, pages_of() what each frees.
+        self.assertEqual(pool.lacking({"a": 54, "b": 54, "c": 21}), 0)
+        self.assertEqual(pool.lacking({"a": 61, "b": 61, "c": 23}), 2)              # 5 + 5 + 2 (c at its cap)
+        self.assertEqual((pool.pages_of("a"), pool.pages_of("c"), pool.reserved), (5, 2, 12))
+        pool.close("b")
+        self.assertEqual((pool.lacking({"a": 70, "c": 23}), pool.reserved), (0, 7))
+        self.assertEqual((pool.admission(0, 4), pool.admission(100, 61)), (INFEASIBLE, INFEASIBLE))
+        for bad in ((0, 16, 16), (1, 16, 17), (1, 16, 16, 17)):
+            with self.assertRaises(ValueError):
+                UsePages(*bad)
 
 
 if __name__ == "__main__":

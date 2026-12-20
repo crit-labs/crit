@@ -42,6 +42,13 @@ class RecurrenceSlot:
         self.prompts = []   # each pool's prompt rows: where the scan hands them to the chunked kernel
         self.elastic = False   # the pools' states backed for the sequences that are open (the elastic option)
         self.made = []   # the device pools made, which close() discards
+        self.decay_keys = False   # a decay a key row (decays_keys), set by the model's block before its pools are made
+
+    def decays_keys(self):
+        """The model's layers decay each key row of the state by its own factor (a channel-wise forget
+        gate: log decays [tokens][heads][keys] in forward): its block says so before the pools are made, and
+        the pools then keep a decay vector a token (device_states.StatePool's decay_keys, the torch formula)."""
+        self.decay_keys = True
 
     def close(self):
         """The engine closes: every pool made gives its device memory back (device_states.StatePool.discard)."""
@@ -74,8 +81,8 @@ class RecurrenceSlot:
     def pool(self, layers, heads, keys, values, device, sequences=None, widest=0, conv=None, key_heads=None, rows=None):
         """The device form: every sequence's state per layer (device_states.StatePool), committed by `commit`."""
         pool = device_states.StatePool(layers, heads, keys, values, device, sequences, widest, conv, key_heads, rows,
-                                       self.commit, self.kernels(device, keys, conv), elastic=self.elastic,
-                                       owner=self.owner)
+                                       self.commit, None if self.decay_keys else self.kernels(device, keys, conv),
+                                       elastic=self.elastic, owner=self.owner, decay_keys=self.decay_keys)
         if self.decode == "chunk":   # every row through the chunk-aligned exact form (chunk_states)
             pool.chunk = chunk_states.ChunkState(pool)
         self.prompted(pool)
@@ -102,6 +109,33 @@ class RecurrenceSlot:
                              "scan_rows_captured": None if chunked is None else pool.scan_rows_captured,
                              "source": "exact_rows", "default": device_states.DEFAULT_EXACT_ROWS,
                              "scan": self.scan if pool.kernels is not None else None})
+
+    def spans(self, longest):
+        """The model's longest prompt span (model-template's prefill_chunk), told once its pools are made: where it
+        passes exact_rows on a pool whose long prompt rows reach the chunked kernel, a chunk's rows past exact_rows sum
+        in the chunked kernel's order, so a long prompt's rows follow its chunking and a prefix's leave the whole
+        prompt's past exact_rows tokens (crit smoke's causal_long: a hybrid MoE candidate at exact_rows 1024 under
+        2,048-token spans). Each pool's prompt record keeps the span (facts: longest_span); stderr says it once.
+        Returns the warning, or None."""
+        longest = int(longest)
+        past = [record for record in self.prompts
+                if record["chunked"] is not None and record["decode"] == "scan" and record["scan_rows"] is not None
+                and record["scan_rows"] < longest]
+        for record in self.prompts:
+            record["longest_span"] = longest
+        if not past:
+            return None
+        rows = min(record["scan_rows"] for record in past)
+        message = (f"{self.owner}: prompt spans of up to {longest} tokens pass exact_rows {rows}: a span's rows past "
+                   f"{rows} tokens run the chunked kernel ({past[0]['chunked']}), so a long prompt's rows follow its "
+                   f"length and chunking and a prefix's differ from the whole prompt's past {rows} tokens (crit "
+                   f"smoke's causal_long). Set exact_rows to {longest} or more, or the model's prefill_chunk to "
+                   f"{rows} or less, where every prompt span should run the scan")
+        if not getattr(self, "warned", False):
+            import sys
+            print("crit: " + message, file=sys.stderr)
+            self.warned = True
+        return message
 
     def round_problems(self, packed=False):
         """Why its pools cannot run as configured inside a captured round (none), and with packed, why they cannot

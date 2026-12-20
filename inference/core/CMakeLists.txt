@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(crit_core VERSION 0.31.0 LANGUAGES CXX)
+project(crit_core VERSION 0.32.0 LANGUAGES CXX)
 find_package(Threads REQUIRED)
 function(crit_strict_warnings target)
   if(MSVC)
@@ -122,6 +122,7 @@ if(BUILD_TESTING AND PROJECT_IS_TOP_LEVEL)
   endfunction()
 
   crit_core_cases(progress_tests 30 progress_separate progress_mixed)
+  crit_core_cases(preemption_tests 30 preemption_replay preemption_priority preemption_youngest preemption_opt_in)
 
   crit_core_cases(sampling_tests 60 sampling_philox sampling_uniform sampling_race)
 

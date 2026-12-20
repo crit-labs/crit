@@ -38,6 +38,9 @@ SLIDING_WINDOW_KEYS = tuple(_KEYS["sliding_window"])
 ROUTED_SCALING_KEYS = tuple(_KEYS["routed_scaling_factor"])
 LAYER_PASS_KEYS = tuple(MappingProxyType(dict(entry)) for entry in _KEYS["layer_passes"])
 LAYER_TYPE_NAMES = MappingProxyType(dict(_KEYS["layer_type_names"]))
+# Configs that spell their layers' types as one string, a letter a layer: (key, {letter: layer type}).
+LAYER_TYPE_PATTERNS = tuple((entry["key"], MappingProxyType(dict(entry["letters"])))
+                            for entry in _KEYS["layer_type_patterns"])
 # A layer type's kind; "mamba" (Mamba-2's state-space scan, a decayed linear recurrence) is linear attention.
 LAYER_KINDS = MappingProxyType({"full_attention": FULL_ATTENTION, "attention": FULL_ATTENTION,
                                 "sliding_attention": SLIDING_ATTENTION, "linear_attention": LINEAR_ATTENTION,
@@ -117,13 +120,25 @@ class LinearAttentionConfig:
 
 
 def _layer_types(config, source):
-    # The first LAYER_TYPE_KEYS entry the config has (layers_block_type: "mamba", "moe", "mlp", "attention"); else,
+    # The first LAYER_TYPE_KEYS entry the config has (layers_block_type: "mamba", "moe", "mlp", "attention"); else a
+    # LAYER_TYPE_PATTERNS string, a letter a layer; else,
     # where the config lists the layers that attend a sliding window (SLIDING_LAYER_ID_KEYS), "sliding_attention" for
     # those and "full_attention" for the others.
     key = next((key for key in LAYER_TYPE_KEYS if key in config), None)
     if key:   # a family's own names of the types read as the names they stand for (config_keys.json)
         found = _strings(config, key, source)
         return None if found is None else tuple(LAYER_TYPE_NAMES.get(name, name) for name in found)
+    for key, letters in LAYER_TYPE_PATTERNS:   # one string, a letter a layer (config_keys.json layer_type_patterns)
+        if key not in config:
+            continue
+        pattern = _string(config, key, source)
+        if pattern is None:
+            return None
+        unknown = sorted(set(pattern) - set(letters))
+        if unknown:
+            _fail(source, key, f"holds letters no layer type is spelled with: {''.join(unknown)!r} "
+                               f"(config_keys.json layer_type_patterns: {''.join(letters)!r})")
+        return tuple(letters[letter] for letter in pattern)
     key = next((key for key in SLIDING_LAYER_ID_KEYS if key in config), None)
     ids = _integers(config, key, source) if key else None
     if ids is None:

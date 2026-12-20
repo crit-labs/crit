@@ -74,9 +74,10 @@ tree's change touches ([tests/select_tests.py](../tests/select_tests.py): the mo
 through the tests' own modules and crit's packages, or that name a changed library item, which is loaded by path),
 and `--changed main` those of the branch's commits as well. `--fast 30` leaves out the units recorded as longer than
 30 s and lists them. A changed file no test module imports or names is listed: run that item's own tests (`crit
-plugins test --only ID` for a plugin, `python -m pytest kernels/techniques/CATEGORY/ID/tests` for a kernel). Before a push, `ruff check .`, `python -B tests/test_model_neutral.py` and
-`python -B tests/test_technique_reads.py` are CI's lint job, half a minute together; the two guards run there and
-not among the host tests (`tests/run_parallel.py --only test_model_neutral test_technique_reads` runs them too). The whole suite is the check of
+plugins test --only ID` for a plugin, `python -m pytest kernels/techniques/CATEGORY/ID/tests` for a kernel). Before a push, `ruff check .` (Pyflakes and the [fail-fast](CONTRIBUTION_CRITERIA.md#fail-fast) rules, kernels/
+included), `python -B tests/test_fail_fast.py`, `python -B tests/test_model_neutral.py` and
+`python -B tests/test_technique_reads.py` are CI's lint job, half a minute together; the guards run there and
+not among the host tests (`tests/run_parallel.py --only test_model_neutral test_technique_reads test_fail_fast` runs them too). The whole suite is the check of
 a finished change, and CI runs all of it.
 
 CI installs no transformers, so the fixtures that compare against transformers' own code (expert routing, RoPE
@@ -137,7 +138,7 @@ and installs the wheel from a clean snapshot:
 mkdir -p build/package-source
 git archive HEAD | tar -x -C build/package-source
 python -B -c "import os; from setuptools.build_meta import build_sdist, build_wheel; os.chdir('build/package-source'); build_sdist('../dist'); build_wheel('../dist')"
-python -m pip install build/dist/crit-0.31.0-py3-none-any.whl
+python -m pip install build/dist/crit-0.32.0-py3-none-any.whl
 ```
 
 The `crit` wheel holds `crit`, `crit_api`, `crit_kernels`, `crit_mcp` and `crit_smoke`, and

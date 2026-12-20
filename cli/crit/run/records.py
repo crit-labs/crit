@@ -40,7 +40,8 @@ from crit_plugins.exactness import DEFAULT_QUALITY_MODE   # noqa: E402 - Core's,
 # The exactness setting (Core's, crit_plugins.exactness), independent of the quality mode: strict, a prompt row the bits
 # of the same token decoded and every serving check without a tolerance; relaxed, the levels' floor, the checks a level
 # no longer promises judged by the drift budget. Every new run records its setting, strict unless the request names one.
-from crit_plugins.exactness import DEFAULT_EXACTNESS, EXACTNESS_SETTINGS   # noqa: E402 - Core's, one definition
+from crit_plugins.exactness import (DEFAULT_EXACTNESS, EXACTNESS_SETTINGS,   # noqa: E402 - Core's, one definition
+                                    UNRECORDED_EXACTNESS)
 # Every run follows the current rules: a plan for every candidate, the plan rules of crit.run.plans, lever fates in
 # every proposal and a candidate budget counted on the candidate ladder (crit.run.ladder). Runs created by earlier crit
 # releases recorded which version of those rules they followed in these spec keys; crit still reads such runs (to
@@ -209,8 +210,9 @@ def exactness_value(value, what):
 
 def exactness_setting(correctness, amendments=()):
     """The run's exactness setting (strict or relaxed) with each resume's amendment applied in order: what every
-    candidate's configuration is completed from and held to. A run recorded before the setting states none: strict."""
-    found = correctness.get("exactness", DEFAULT_EXACTNESS)
+    candidate's configuration is completed from and held to. A run recorded before the setting states none: it was
+    built strict (UNRECORDED_EXACTNESS), whatever today's default for a new run."""
+    found = correctness.get("exactness", UNRECORDED_EXACTNESS)
     for change in amendments:
         found = change.get("exactness", found)
     return found

@@ -93,7 +93,8 @@ class ToyStepModel:
             s.staged, s.produced = inputs, []
             if placement.logits:
                 replay = s.request.replay
-                s.produced = [replay[len(s.outputs)] if replay else successor(s.rows + inputs)]
+                # A replay after preemption (StepRequest.replayed) continues the reply at its output position.
+                s.produced = [replay[s.request.replayed + len(s.outputs)] if replay else successor(s.rows + inputs)]
             logprobs = None
             if s.request.logprobs is not None and s.produced:
                 token = s.produced[0]
@@ -194,6 +195,86 @@ def admission(library):
     else:
         raise AssertionError("a request beyond the context must fail")
     engine.close()
+
+
+class ReplayModel(ToyStepModel):
+    """Admits on actual use (`pages` pages of 4 rows: a request's prompt and the row after what it holds) and declares
+    replay exact, so Core preempts requests that outgrow the pages and replays them (core/src/runtime/README.md
+    "Preemption by replay")."""
+
+    def __init__(self, pages):
+        super().__init__(6)
+        self.pages, self.live, self.replays, self.prompts_opened = pages, [], [], set()
+
+    def info(self):
+        return {**super().info(), "replay_exact": True}
+
+    @staticmethod
+    def tokens(s):
+        """The tokens Core counts the session holding: its prompt rows consumed, then its accepted output."""
+        return len(s.rows) + (1 if s.outputs else 0)
+
+    def need(self, s):
+        return -(-(max(len(s.prompt), self.tokens(s)) + 1) // 4)
+
+    def admission(self, request):
+        if -(-(len(request.prompt) + request.output_tokens + 1) // 4) > self.pages:
+            return "infeasible"
+        used = sum(self.need(s) for s in self.live)
+        return "ready" if used + -(-(len(request.prompt) + 1) // 4) <= self.pages else "deferred"
+
+    def open(self, request):
+        session = super().open(request)
+        self.live.append(session)
+        # A replay is opened again: with its accepted tokens after its prompt, or with none (replayed 0) when Core
+        # preempted it before it accepted a token, which a slower step loop does (CI's clang and MSVC builds).
+        if request.replayed or tuple(request.prompt) in self.prompts_opened:
+            self.replays.append(request)
+        self.prompts_opened.add(tuple(request.prompt))
+        return session
+
+    def retire(self, session, finish):
+        super().retire(session, finish)
+        self.live.remove(session)
+
+    def pressure(self, open_):
+        expect(sorted(map(id, (s for s, _ in open_))) == sorted(map(id, self.live)), "pressure names every open session")
+        for s, tokens in open_:
+            expect(tokens == self.tokens(s), ("Core's count is the session's own", tokens, self.tokens(s)))
+        return max(0, sum(self.need(s) for s, _ in open_) - self.pages) * 4096
+
+    def held(self, session):
+        return self.need(session) * 4096
+
+
+def preemption(library):
+    # 20 pages: these requests need 9 to 14 pages at their longest, 6 to 11 as they are admitted, so more start than
+    # fit at the end; Core preempts the ones that do not and replays them. Every reply is the oracle's, a forced
+    # continuation's included, and a replay's prompt is its own prompt and the tokens published before it. Whether they
+    # overlap enough to preempt depends on the threads' timing (about 1 run in 12 has every request finish first), so the
+    # round runs again until Core preempted, every round's replies checked; preemption_tests prove the choice itself.
+    later = prompts()[4:]
+    forced = [(i * 13) % VOCAB + 8 for i in range(12)]
+    for _ in range(8):
+        model = ReplayModel(20)
+        engine = StepEngine(model, library)
+        with ThreadPoolExecutor(len(later) + 1) as pool:
+            replies = [pool.submit(engine.generate, p, 12, stop_tokens=[]) for p in later]
+            continued = pool.submit(engine.generate, prompts()[3], 12, stop_tokens=[], replay=forced)
+            got = [f.result(timeout=60)[0] for f in replies]
+            expect(continued.result(timeout=60)[0] == forced, "a preempted forced continuation keeps following it")
+        expect(got == [oracle(p, 12) for p in later], "preempted requests decode the oracle's tokens")
+        for request in model.replays:
+            original = next(p for p in later + [prompts()[3]] if request.prompt[:len(p)] == p)
+            expect(len(request.prompt) == len(original) + request.replayed
+                   and request.output_tokens == 12 - request.replayed, "a replay's prompt and limit")
+            expect(request.replay is None or request.prompt[len(original):] == forced[:request.replayed],
+                   "a forced continuation's replay replays its accepted tokens")
+        expect(not model.live, "every session retired")
+        engine.close()
+        if "preempted" in model.retired:
+            break
+    expect("preempted" in model.retired and model.replays, ("Core preempted and replayed", model.retired))
 
 
 def options(library):
@@ -982,6 +1063,7 @@ def main(library):
     prefill_passes(library)
     cancellation_and_retirement(library)
     admission(library)
+    preemption(library)
     options(library)
     step_frames(library)
     failure(library)

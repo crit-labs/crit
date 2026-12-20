@@ -38,6 +38,27 @@ class RecurrentStateRecoveryTests(PluginTestCase):
         self.assertEqual(plugin.arithmetic, "auto")
         self.assertEqual(self.assemble(options={"prefill": "tensor_cores"})["recurrence"].arithmetic, "tensor_cores")
 
+    def test_a_prompt_span_past_exact_rows_is_warned_of_once(self):
+        # A pool whose long prompt rows reach the chunked kernel (a CUDA pool's record, as prompted() writes it): a
+        # model whose prompt spans pass exact_rows hears that a long prompt's rows then follow its chunking.
+        import contextlib
+        import io
+        plugin = self.assemble(options={"exact_rows": 1024})["recurrence"]
+        record = {"decode": "scan", "chunked": "two_pass", "scan_rows": 1024}
+        plugin.prompts.append(record)
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertIsNone(plugin.spans(1024))
+            message = plugin.spans(2048)
+            self.assertEqual(plugin.spans(4096).split(":")[0], "recurrent-state-recovery")
+        self.assertIn("prompt spans of up to 2048 tokens pass exact_rows 1024", message)
+        self.assertIn("Set exact_rows to 2048 or more, or the model's prefill_chunk to 1024 or less", message)
+        self.assertEqual(said.getvalue().count("crit: recurrent-state-recovery: prompt spans"), 1)
+        self.assertEqual(record["longest_span"], 4096)
+        # Rows that never reach a chunked kernel (prompt_rows scan, or no kernel for the shape) keep the scan's bits.
+        plugin.prompts[:] = [dict(record, chunked=None, scan_rows=None)]
+        self.assertIsNone(plugin.spans(2048))
+
     def test_no_steps_keep_the_state(self):
         geometry = {"keys": 2, "values": 1}
         self.assertEqual(self.assemble()["recurrence"].prefill((0.5, 0.25), [], geometry), ([], (0.5, 0.25)))

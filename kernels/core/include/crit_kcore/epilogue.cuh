@@ -58,6 +58,15 @@ __device__ __forceinline__ float softcapped_swiglu(float gate, float up, float g
     return __fmul_rn(__fmul_rn(capped, sig), __fmul_rn(up_cap, tanhf(__fdiv_rn(up, up_cap))));
 }
 
+// SwiGLU whose gate is clamped from above and its up projection into [-up_cap, up_cap]: silu(min(gate, gate_cap)) times
+// clamp(up, -up_cap, up_cap). The CUDA math library's expf (within its ulp bound), every other operation rounded, so a
+// row's bits are its own whatever shares its launch.
+__device__ __forceinline__ float clamped_swiglu(float gate, float up, float gate_cap, float up_cap) {
+    const float g = fminf(gate, gate_cap);
+    const float u = fminf(fmaxf(up, -up_cap), up_cap);
+    return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u);
+}
+
 // ------------------------------------------------------------------------------------------- activations
 // The CUDA math library's functions (expf: within its ulp bound, not declared bits).
 

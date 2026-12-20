@@ -124,12 +124,38 @@ def _architecture(config):
             for key in ARCHITECTURE_KEYS if merged.get(key) is not None}
 
 
+# Keys a config sets that describe no architecture (ids, bookkeeping, runtime switches) and that _config_other leaves
+# out; nested configs (a key ending in _config) are their own sections.
+NOT_ARCHITECTURE = {"transformers_version", "auto_map", "use_cache", "initializer_range", "_name_or_path", "name_or_path",
+                    "output_attentions", "output_hidden_states", "return_dict", "torchscript", "is_encoder_decoder",
+                    "tie_encoder_decoder", "problem_type", "id2label", "label2id", "task_specific_params"}
+
+
+def _config_other(config):
+    """The keys of the text section (as _architecture reads it) outside ARCHITECTURE_KEYS and NOT_ARCHITECTURE: what an
+    architecture of its own sets beyond the keys every family shares (a compressed attention's ratios, a residual's
+    stream count, an indexer's heads), for recon.md to show. Not in the fingerprint; long lists shortened as
+    quantization_config's are."""
+    from crit_core.model.config import text_section
+    merged = text_section(config)
+    out = {}
+    for key in sorted(merged):
+        value = merged[key]
+        if key in ARCHITECTURE_KEYS or key in NOT_ARCHITECTURE or value is None or key.endswith(("_token_id", "_config")):
+            continue
+        if isinstance(value, list) and len(value) > QUANT_LISTS_KEPT:
+            value = {"count": len(value), "first": value[:QUANT_LISTS_KEPT]}
+        out[key] = value
+    return out
+
+
 def _template_variables(source):
     from jinja2 import meta
     from crit_core.text import environment
+    from jinja2 import TemplateError
     try:
         names = meta.find_undeclared_variables(environment(None).parse(source))
-    except Exception:  # a template Core cannot parse still gets recorded; rendering reports the error
+    except TemplateError:  # a template Core cannot parse still gets recorded; rendering reports the error
         return []
     return sorted(names - STANDARD_VARIABLES)
 
@@ -215,10 +241,7 @@ def _companion_draft(path, model):
     if model is None:
         return None
     from ..models import _types, companion_draft, plugin_for
-    try:
-        plugin = plugin_for(_types(model))
-    except Exception:  # a model whose config crit cannot read: no model plugin reads its drafter
-        return None
+    plugin = plugin_for(_types(model))   # a config crit cannot read stops recon with its cause
     draft = companion_draft(plugin, path)
     return {**draft, "plugin": plugin["id"]} if draft else None
 
@@ -228,10 +251,7 @@ def family(model):
     its techniques, its tool-call and reasoning syntax): {plugin, pieces}, or None where no finished plugin serves it
     or it holds none."""
     from ..models import _types, plugin_for
-    try:
-        plugin = plugin_for(_types(model))
-    except Exception:  # a model whose config crit cannot read
-        return None
+    plugin = plugin_for(_types(model))   # a config crit cannot read stops recon with its cause
     if not plugin or not plugin["pieces"]:
         return None
     return {"plugin": plugin["id"], "pieces": [{k: v for k, v in piece.items() if k != "folder"}
@@ -241,9 +261,9 @@ def family(model):
 def _drafter_bytes(path, model):
     try:
         from crit_eval.limits.context import companion_drafter_bytes
-        found = companion_drafter_bytes(path, model) if model is not None else None
-    except Exception:  # no Eval checkout, or weights this host cannot read: unknown
-        found = None
+    except ImportError:  # no Eval installed: unknown, as the record says (None)
+        return {"weight_bytes": None, "pass_bytes": None}
+    found = companion_drafter_bytes(path, model) if model is not None else None
     return found or {"weight_bytes": None, "pass_bytes": None}
 
 
@@ -316,6 +336,7 @@ def gather(model, run=None, drafters=()):
         "special_tokens": dict(tokenizer.special_tokens) if tokenizer is not None else {},
         "chat_templates": chat,
         "architecture": architecture,
+        "architecture_other": _config_other(config),
         "fingerprint": print_,
         "model_card": MODEL_CARD if card is not None else None,
         # Files the weights' own metadata supplied (a GGUF without the base model's files beside it).
@@ -784,6 +805,10 @@ candidate; its sampling is not yours to change.
 ## Architecture (config.json)
 
 {_items(g['architecture'])}
+Other keys the config sets (the family's own, not in the fingerprint; the reference implementation says what each
+does):
+
+{_items(g.get('architecture_other') or {})}
 ## Fingerprint
 
 `{g['fingerprint']['sha256']}` ({g['fingerprint']['version']}): architecture `{g['fingerprint']['hashes']['architecture'][:16]}`,

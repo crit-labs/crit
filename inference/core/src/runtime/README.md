@@ -28,13 +28,37 @@ readiness to wait for. See [current contracts](../../contracts/README.md).
 `Profile.max_concurrency` and `ModelInfo.max_concurrency` admit up to
 `max_request_concurrency` (4096) active generation lanes. This bounds scheduler
 metadata, not device memory: the model must still admit each request's complete
-memory entitlement.
+memory entitlement, unless it declares [preemption by replay](#preemption-by-replay).
 
 Admission goes by [priority](#request-priority), the oldest first among equal
 values: the next request, once deferred, holds the others until it is ready,
 cancelled, failed or expired, and a score is always a barrier. Admission
-decisions come from the model; Core does not guess KV costs, evict live state or
-assume recomputation is safe.
+decisions come from the model; Core does not guess KV costs, and evicts live
+state only from a model that declares recomputation exact.
+
+## Preemption by replay
+
+A model that rebuilds a request's state exactly from its prompt and the tokens
+Core accepted for it declares `ModelInfo::replay_exact` (a step engine's
+`"replay_exact"`): a replay prefill gives the bits the request's own steps gave
+(a strict engine, prompt rows exact), and its sampling draws are keyed by output
+position. Such a model may admit on actual use instead of reserving every
+request's whole output. Between steps ([worker.cpp](worker.cpp), `preempt`)
+Core asks it what memory it lacks for the next step of its open sessions, each
+with the tokens Core counts its sequence holding (`Model::pressure`); while it lacks some, Core preempts one running request and
+asks again. The victim is the lowest priority, then the one releasing the most
+bytes (`Model::held`, zero for a session the model cannot replay) per token of
+work its preemption loses (prompt tokens computed and output decoded since it
+was opened), then the youngest; Core never preempts the last running request.
+The model retires a preempted session with `Finish::preempted`, which is never
+a result's finish. The request keeps its accepted tokens, published output,
+sampling options and any host attachment (a constraint's matcher stays where it
+was), and waits at the head of its priority, with no pending deadline, to be
+opened again: its prompt followed by its accepted tokens, `RequestView::replayed`
+of them, its output limit less those. The replay prefill samples, emits and
+advances nothing already accepted; the token after it is output position
+`replayed`. A request's timing keeps its first admission, prefill and first token
+and counts its `preemptions`.
 
 ## Request priority
 
@@ -44,7 +68,8 @@ served (crit serve and crit Eval's in-process adapter alike). `RequestOptions::p
 generations waiting for a lane: of those queued before the first score, the
 lowest value is admitted first, the oldest among equal values
 ([admission.cpp](admission.cpp), `next_waiting`). A running request is never
-preempted. A score stays an exclusive barrier: no request overtakes it, it
+preempted, except on a model that declares [replay exact](#preemption-by-replay),
+where a preempted request waits ahead of every equal priority. A score stays an exclusive barrier: no request overtakes it, it
 overtakes none, and a score takes no priority (a nonzero one is a generation
 option, which scoring rejects). `crit_core.native.next_request` states the same
 rule for a server that holds requests before the engine takes them, so crit
@@ -249,6 +274,7 @@ Every `Result` carries `timing` (`RequestTiming`), host steady-clock phases:
 | `total_ns` | Admission to completion |
 | `prefill_tokens`, `decode_steps` | Prompt tokens the model reported; steps after prefill |
 | `reused_prompt_tokens` | Of `prefill_tokens`, those restored from retained state |
+| `preemptions` | Times Core [preempted](#preemption-by-replay) the request; its replays' prompt tokens count in `prefill_tokens` |
 
 Phases that did not occur stay zero. Times are taken when a callback returns, so they
 include its device work. Divide published tokens by `decode_ns`, or prefill tokens
@@ -317,11 +343,13 @@ Core's loader is what constructs one, over an assembly whose model plugin it che
 
 | Model method | Called with | Returns |
 | --- | --- | --- |
-| `info()` | | Facts plus Core's settings: `vocabulary` and `context` (required), `max_concurrency` (2 or more), `max_pending`, `max_batch_tokens` (mixed batches; 0 separates prefill and decode steps), `prefill_chunk`, `prefill_work_quantum` (prompt work granted in its multiples: the prefill chunk keeps a prompt's chunk boundaries whatever shares its steps, which a model whose chunked kernels give other bits at other boundaries declares), `prefill_pass_tokens` and `prefill_pass_steps` ([prefill passes](#model-progress): the most prompt tokens a request holds in a pass, and the most steps in a row its prefill takes without consuming a prompt token), `batch_policy`, `max_row_tokens` (most tokens a row reports), `sampling`, `token_logprobs`, `max_top_logprobs`, `scoring`, `score_paths` |
+| `info()` | | Facts plus Core's settings: `vocabulary` and `context` (required), `max_concurrency` (2 or more), `max_pending`, `max_batch_tokens` (mixed batches; 0 separates prefill and decode steps), `prefill_chunk`, `prefill_work_quantum` (prompt work granted in its multiples: the prefill chunk keeps a prompt's chunk boundaries whatever shares its steps, which a model whose chunked kernels give other bits at other boundaries declares), `prefill_pass_tokens` and `prefill_pass_steps` ([prefill passes](#model-progress): the most prompt tokens a request holds in a pass, and the most steps in a row its prefill takes without consuming a prompt token), `replay_exact` ([preemption by replay](#preemption-by-replay)), `batch_policy`, `max_row_tokens` (most tokens a row reports), `sampling`, `token_logprobs`, `max_top_logprobs`, `scoring`, `score_paths` |
 | `open(request)` | `StepRequest`: key, prompt, output limit, set sampling fields, effective stop tokens, `logprobs`, `replay`, `plain`, `decode_via_prompt`, `prediction` (the tokens of the reply the request predicts, None without one: drafts for a drafter that takes them, never part of the request's result) | A session object |
 | `step(rows)` | One `StepRow` per scheduled request: session, prefill grant, output allowance, token work, prefill complete, and a constrained request's `allowed` | One `StepResult` per row: prompt tokens consumed, tokens produced, prefill complete, reused prefix, token work, log-probability rows, for a decode row the drafts its round verified (`drafted`), and the prompt tokens the row holds in a prefill pass after the step (`pass_tokens`) |
 | `commit(decisions)` | Core's `StepDecision` per row of the last step (tokens kept, terminal, cancelled) | |
-| `retire(session, finish)` | `length`, `stop`, `cancelled` or `failed` | |
+| `retire(session, finish)` | `length`, `stop`, `cancelled`, `failed` or `preempted` ([preemption by replay](#preemption-by-replay): opened again later with `replayed` accepted tokens after its prompt) | |
+| `pressure(open)` | With `replay_exact`: `(session, tokens)` per open session, the tokens its sequence holds | The bytes the model lacks for their next step (0: none) |
+| `held(session)` | With `replay_exact` | The bytes preempting the session releases (0: never preempt it) |
 | `request_facts(session)` | Optional, as the session retires | A dict of the request's facts (`verify_ms`, `draft_ms`, the expert reads and hits of rounds it ran in `step()`, ...) |
 | `telemetry()` | Optional (Core's loader passes the assembly's) | The engine's work so far, by section (`StepEngine.telemetry()`, with Core's `core` step counters) |
 | `admission(request)` | Optional | `ready`, `deferred` or `infeasible` |

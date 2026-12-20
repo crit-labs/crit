@@ -150,8 +150,9 @@ class OriginTests(RunFixture, unittest.TestCase):
             records.validate_origin(origin)
 
     def test_a_results_row_exactness_is_kept_and_a_lower_level_than_the_runs_is_named(self):
-        # The run is strict (the default, whatever its mode), which asks exact prompt rows; the origin was measured
+        # The run is strict (named: the default is relaxed), which asks exact prompt rows; the origin was measured
         # asking repeatable ones.
+        self.data = {**self.data, "exactness": "strict"}
         self.start(self.hub_engine(quality_mode="preserve", exactness={"decode": "row-exact", "prompt": "repeatable"}),
                    quality_mode="preserve")
         evidence = self.run["spec"]["origin_engine"]["evidence"]

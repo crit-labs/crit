@@ -13,7 +13,7 @@ GIB = 1 << 30
 # What settings.toml may hold, with each value's type.
 SETTINGS = {"wsl_run_root": str, "ram_headroom_gib": (int, float), "vram_headroom_gib": (int, float),
             "context_reserve_gib": (int, float), "device": str, "context_tokens": int,
-            "eval_packages": str, "quality_mode": str, "gpu_lock": str}
+            "eval_packages": str, "quality_mode": str, "gpu_lock": str, "trust_remote_code": bool}
 # The host memory a run leaves available where settings.toml names no ram_headroom_gib: Core's
 # (crit_plugins.memory.HOST_HEADROOM, the one default, which crit Eval and the engine's spec take too).
 from crit_plugins.memory import HOST_HEADROOM  # noqa: E402
@@ -32,7 +32,7 @@ def load(project):
     for key, item in value.items():
         if key not in SETTINGS:
             raise ValueError(f"{path}: unknown setting {key!r}; known: {', '.join(SETTINGS)}")
-        if isinstance(item, bool) or not isinstance(item, SETTINGS[key]):
+        if (isinstance(item, bool) and SETTINGS[key] is not bool) or not isinstance(item, SETTINGS[key]):
             raise ValueError(f"{path}: {key} has the wrong type")
     return value
 

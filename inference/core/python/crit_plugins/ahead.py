@@ -171,7 +171,7 @@ def _on_device(index):
         try:
             import torch
             torch.cuda.set_device(index)
-        except Exception:  # noqa: BLE001 - the current device's: a compile for another target fails, and is left
+        except Exception:  # noqa: BLE001, S110 - a compile for another target fails, and is left
             pass
 
 

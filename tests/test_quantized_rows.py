@@ -11,7 +11,7 @@ from crit_plugins import quantized  # noqa: E402
 
 try:
     import torch
-except Exception:   # the host tests run without torch
+except ImportError:   # the host tests run without torch
     torch = None
 
 

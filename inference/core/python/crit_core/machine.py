@@ -113,6 +113,49 @@ def under_wsl():
         return False
 
 
+# Windows resets a GPU whose work runs past its watchdog's delay (TDR, timeout detection and recovery: TdrDelay under
+# HKLM\System\CurrentControlSet\Control\GraphicsDrivers, 2 s by default). WSL's GPU is Windows' own, so the same
+# watchdog holds there. A reset loses the device until the machine restarts (one engine build lost its GPU for 18 hours
+# to one 2,048-token prompt step at a 200k context). STEP_SAFE_SHARE of the delay is what a step may take.
+TDR_DEFAULT_SECONDS = 2.0
+STEP_SAFE_SHARE = 0.75
+WATCHDOG_ENV = "CRIT_GPU_WATCHDOG_SECONDS"   # names the delay ("off": none), as on a machine whose TdrDelay was raised
+
+
+def gpu_watchdog_seconds():
+    """The seconds a GPU's work may run before the host's watchdog resets the GPU, or None where none does: on native
+    Windows its TdrDelay (TDR_DEFAULT_SECONDS where the registry names none), under WSL TDR_DEFAULT_SECONDS (Windows'
+    registry is not readable from there: WATCHDOG_ENV names a raised delay), elsewhere None. TdrLevel 0 (recovery
+    off) is None too. WATCHDOG_ENV, where set, wins."""
+    named = os.environ.get(WATCHDOG_ENV, "").strip()
+    if named:
+        return None if named.lower() == "off" else float(named)
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"System\CurrentControlSet\Control\GraphicsDrivers") as key:
+                values = {}
+                for name in ("TdrLevel", "TdrDelay"):
+                    try:
+                        values[name] = winreg.QueryValueEx(key, name)[0]
+                    except OSError:
+                        pass
+        except OSError:
+            values = {}
+        if values.get("TdrLevel") == 0:
+            return None
+        return float(values.get("TdrDelay") or TDR_DEFAULT_SECONDS)
+    return TDR_DEFAULT_SECONDS if under_wsl() else None
+
+
+def step_time_limit():
+    """The seconds one engine step may take on this host before it risks the GPU watchdog's reset
+    (gpu_watchdog_seconds() times STEP_SAFE_SHARE), or None where no watchdog resets the GPU."""
+    watchdog = gpu_watchdog_seconds()
+    return None if watchdog is None else watchdog * STEP_SAFE_SHARE
+
+
 def lease_path():
     """The lease file every OS instance of this machine reads, or None."""
     value = os.environ.get(LEASE_ENV)

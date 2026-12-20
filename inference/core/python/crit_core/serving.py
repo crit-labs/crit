@@ -111,10 +111,13 @@ REOPEN_STEP = 16
 # keeps no prompt cache (crit-eval then sends it no follow-up turns). plugins: the plugin filling each slot of an
 # engine built from plugins (crit_plugins.Assembly.facts), so a client sees which ones the loaded engine runs.
 # decode_via_prompt: a score may decode its continuation through the model's prompt arithmetic (crit smoke tells a
-# decode gap's rounding from a fault by it).
+# decode gap's rounding from a fault by it); prefill_continuation: a score may take its continuation rows from one
+# prefill chunked as that decode runs (crit smoke compares the two). plain_steps: the paths (rounds, prompts) the
+# model runs through step() instead of a captured graph, each with the driver's reasons (a fallback, as a kernel's).
 ENGINE_FACTS = ("speculative", "plain", "draft_width", "bytes_per_pass", "host_bytes_per_pass", "draft_bytes_per_step",
                 "draft_ms", "kv_bytes_per_token", "prompt_activations", "prompt_cache", "plugins", "kernels", "matrices",
-                "exactness", "approximations", "decode_via_prompt", "spec_prices")
+                "exactness", "approximations", "decode_via_prompt", "prefill_continuation", "spec_prices",
+                "plain_steps")
 # What a generation's timing may report beside its phases, for crit serve's telemetry and an Eval adapter's results:
 # the drafting facts (drafts accepted and made per round, device time in verify passes and draft steps), which plain
 # decoding has none of, and the device expert cache's routed reads and hits, which every decode has.
@@ -201,6 +204,15 @@ def special_marker_ids(text, markers):
     return frozenset(marker_ids(text.tokenizer, markers).values())
 
 
+def spelled_special_ids(text, markers):
+    """The ids of the special tokens the markers spell, alone or among text (a header to=self<|message|>)."""
+    tokenizer = text.tokenizer
+    special = set(tokenizer.special_ids)
+    return frozenset(i for marker in markers
+                     for i in tokenizer.encode(marker, add_special_tokens=False, split_special_tokens=False)
+                     if i in special)
+
+
 def kept_special_ids(text, tool_format=None):
     """Special-token ids among the tool-call markers (of `tool_format`, else of the template's registered format):
     the reply text keeps them so the calls can be parsed; every other special token is still skipped."""
@@ -262,7 +274,7 @@ def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=Non
 
 def engine_facts(engine):
     """The ENGINE_FACTS a resident engine holds in its `facts` (crit_core.native's engines hold their info there):
-    booleans for speculative, plain, prompt_cache and decode_via_prompt, {"link", "cpu"} byte counts for
+    booleans for speculative, plain, prompt_cache, decode_via_prompt and prefill_continuation, {"link", "cpu"} byte counts for
     host_bytes_per_pass, non-negative finite numbers for the rest; plain only on a speculative engine that sets
     `plain`. None when it reports none."""
     import math
@@ -275,7 +287,7 @@ def engine_facts(engine):
         if key == "prompt_activations":
             if prompt_activations(value):
                 out[key] = value
-        elif key in ("speculative", "plain", "prompt_cache", "decode_via_prompt"):
+        elif key in ("speculative", "plain", "prompt_cache", "decode_via_prompt", "prefill_continuation"):
             if isinstance(value, bool):
                 out[key] = value
         elif key == "plugins":
@@ -290,6 +302,13 @@ def engine_facts(engine):
                                                v.get("source") in ("tuned", "built", "fallback") for k, v in value.items()):
                 out[key] = {k: {f: v[f] for f in ("source", "tuning", "shipped", "reason", "plugins") if f in v}
                             for k, v in value.items()}
+        elif key == "plain_steps":
+            # The paths the model runs through step() on a GPU, where a captured graph would (crit_plugins.policy
+            # PLAIN_PATHS), each with the driver's reasons: a fallback, which crit run's serve check refuses unplanned.
+            if isinstance(value, dict) and value and all(
+                    k in ("rounds", "prompts") and isinstance(v, list) and v and all(isinstance(r, str) for r in v)
+                    for k, v in value.items()):
+                out[key] = {k: list(v) for k, v in value.items()}
         elif key == "exactness":
             # The exactness of the engine's rows (crit_plugins.Assembly.exactness): the levels its configuration
             # asks per phase (or None), the lowest level its plugins keep in each, and each plugin's own.
@@ -624,6 +643,9 @@ class ResidentChat:
     # draft verified; its timing may then report PREDICTION_FACTS. Off: a request's prediction is left unread.
     predicts = False
     decode_via_prompt = False
+    # score_tokens takes prefill_continuation=True: the continuation rows from one prefill of prompt and continuation
+    # chunked as decode_via_prompt runs them (the prompt in its chunks, every continuation token a one-token chunk).
+    prefill_continuation = False
     grammars = False
     constraints = False
     tool_format = None
@@ -707,7 +729,10 @@ class ResidentChat:
         decode steps. Return None for the rows when cancelled() turned true. timing: prefill_ms, decode_ms.
         An engine whose `decode_via_prompt` is True also takes decode_via_prompt=True (a request's debug option): the
         decode steps then run the model's prompt arithmetic, each row a one-token prompt chunk, with the same KV and
-        positions; ResidentChat.score refuses the option on another engine and passes it only when set."""
+        positions; ResidentChat.score refuses the option on another engine and passes it only when set. One whose
+        `prefill_continuation` is True takes prefill_continuation=True (a debug option too): the continuation rows
+        then come from one prefill of ids and continuation, chunked as that decode runs it (ids in its prompt chunks,
+        the last ending at the continuation, every continuation token a one-token chunk), no decode step run."""
         raise NotImplementedError
 
     def score(self, request, cancellation):
@@ -721,9 +746,16 @@ class ResidentChat:
         if type(via_prompt) is not bool or via_prompt and not self.decode_via_prompt:
             raise ValueError("decode_via_prompt is true or false, on an engine whose model plugin routes decode rows "
                              "through its prompt path (its info's decode_via_prompt)")
+        prefilled = request.get("prefill_continuation", False)
+        if type(prefilled) is not bool or prefilled and not self.prefill_continuation:
+            raise ValueError("prefill_continuation is true or false, on an engine whose model plugin scores a text "
+                             "chunked as its decode runs (its info's prefill_continuation)")
+        if via_prompt and prefilled:
+            raise ValueError("decode_via_prompt and prefill_continuation are two ways to score the continuation: "
+                             "a request asks one")
+        asked = {"decode_via_prompt": True} if via_prompt else {"prefill_continuation": True} if prefilled else {}
         prompt_rows, continuation_rows, timing = self.score_tokens(ids, continuation, top_k, cancellation.is_set,
-                                                                   wanted, **({"decode_via_prompt": True}
-                                                                              if via_prompt else {}))
+                                                                   wanted, **asked)
         if prompt_rows is None or continuation_rows is None:
             cancellation.check()
             raise ValueError("The engine stopped scoring without being cancelled")
@@ -1144,7 +1176,8 @@ class ResidentChat:
         return self._thinking or None
 
     def _kept_markers(self, calls_format, thinking):
-        """Special-token ids the reply text keeps: tool-call markers when tools are offered, reasoning markers."""
+        """Special-token ids the reply text keeps: tool-call markers when tools are offered, reasoning markers and
+        the message headers the splitter drops."""
         cache = getattr(self, "_kept_cache", None)
         if cache is None:
             cache = self._kept_cache = {}
@@ -1152,7 +1185,7 @@ class ResidentChat:
         if key not in cache:
             kept = set(kept_special_ids(self.text, calls_format)) if calls_format is not None else set()
             if thinking is not None:
-                kept |= special_marker_ids(self.text, (thinking.opening, thinking.closing))
+                kept |= spelled_special_ids(self.text, (thinking.opening, thinking.closing, *thinking.headers))
             cache[key] = frozenset(kept)
         return cache[key]
 

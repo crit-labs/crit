@@ -107,6 +107,7 @@ class Manifest(PluginTestCase):
         provides = self.registry()[self.plugin_id()]["provides"]
         found, compose = layout(self.plugin), composing(self.plugin)
         _, residuals, _ = compose.library()
+        residuals.update(compose.plugin_residuals(self.plugin))   # the plugin's own residuals beside the library's
         residual = residuals[(found.get("residual") or {"block": compose.DEFAULT})["block"]]
         taps = any(callable(getattr(residual, name, None)) for name in ("row", "advance_tapped"))
         drafts = "draft" in found or taps

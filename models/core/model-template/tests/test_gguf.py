@@ -371,6 +371,20 @@ class ReaderTests(unittest.TestCase):
                            (p + "attn_hyper_connection.block_inject_weight.weight", inject)):
             self.assertTrue(torch.equal(ck.get(name, "cpu"), want), name)
 
+    def test_an_integer_tensor_reads_as_its_int64_values(self):
+        # A converter writes an index table (a token-to-expert map) as I32; the reader gives its integers unchanged.
+        qwen = LAYOUTS["qwen3"]["gguf"]["qwen3"]
+        layout = {"gguf": {"qwen3": {**qwen, "parts": {**qwen.get("parts", {}), "ffn_gate_map.weight": "mlp.gate.map"}}}}
+        table = np.array([[3, 0, 2], [1, 2**31 - 1, -1]], dtype=np.int32)
+        path = self.root / "integers.gguf"
+        fixture._write(path, {"general.architecture": "qwen3", "qwen3.block_count": 1},
+                       [fixture._Tensor("blk.0.ffn_gate_map.weight", 26, table.shape, table.tobytes())])
+        ck = self.gguf.GgufCheckpoint(path, {"num_hidden_layers": 1}, layout)
+        got = ck.get("model.layers.0.mlp.gate.map", "cpu")
+        self.assertEqual(got.dtype, torch.int64)
+        self.assertEqual(got.tolist(), table.tolist())
+        ck.close()
+
     def test_a_tensor_no_name_maps_to_and_an_unknown_architecture_are_refused(self):
         x = np.zeros((4, 32), np.float32).tobytes()
         path = self.root / "odd.gguf"

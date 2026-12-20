@@ -67,6 +67,9 @@ import re
 
 PREFIX = "model."
 DENSE = ("F32", "F16", "BF16")
+# Integer tensors (an index table such as a token-to-expert map) read as int64, their values unchanged; "I64" is also a
+# constant's type.
+INTEGERS = {"I8": "int8", "I16": "int16", "I32": "int32", "I64": "int64"}
 BLOCK = re.compile(r"blk\.(\d+)\.(.+?)(\.weight|\.bias)?$")
 PLACE = re.compile(r"\{(\w+)\}")   # "{key}" in a name: the one layer a config key lists
 
@@ -210,7 +213,7 @@ class Entry:
 
     @property
     def stored(self):
-        return self.dtype not in DENSE + ("I64",) and self.heads is None
+        return self.dtype not in DENSE + tuple(INTEGERS) and self.heads is None
 
     @property
     def nbytes(self):
@@ -534,7 +537,7 @@ class GgufCheckpoint:
         return blocks[:, heads].reshape(raw.shape[0], -1)
 
     def values(self, name):
-        """FP32 (int64 for a constant) torch tensor of HF tensor `name` on the CPU, its Hugging Face shape and layout."""
+        """FP32 (int64 for a constant or an integer tensor) torch tensor of HF tensor `name` on the CPU, its Hugging Face shape and layout."""
         import numpy as np
         import torch
         from crit_core.model.gguf_blocks import TYPES, stored_values
@@ -555,7 +558,9 @@ class GgufCheckpoint:
         else:
             parts = []
             for info in e.sources:
-                kind = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}[info.dtype]
+                integer = info.dtype in INTEGERS
+                kind = (getattr(torch, INTEGERS[info.dtype]) if integer else
+                        {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}[info.dtype])
                 t = torch.from_numpy(np.array(self.reader.raw(info.name))).view(kind).reshape(info.shape)
                 if e.expert is not None:
                     t = t[e.expert]
@@ -563,7 +568,7 @@ class GgufCheckpoint:
                     t = t[e.rows]
                 if e.columns is not None:
                     t = t[:, e.columns]
-                parts.append(t.float())
+                parts.append(t.long() if integer else t.float())
             tensor = parts[0] if len(parts) == 1 else torch.cat(parts)
             if e.order is not None:
                 index, along, _ = e.order

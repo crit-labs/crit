@@ -9,7 +9,7 @@ format-generic Triton GEMV's dot path (triton_any, structure gemv-triton) on FP8
 import torch
 
 from .triton_any import MUL_FMA, STREAM_PARTS, counter_count, dot, dot_rule, epilogue_width, \
-    partial_elements as _partial_elements, tuned as _tuned
+    partial_elements as _partial_elements, tuned as _tuned   # noqa: F401 - STREAM_PARTS, counter_count: re-exported
 
 MAX_ROWS = 16
 

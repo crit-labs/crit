@@ -2,7 +2,8 @@
 a policy and its options, before any engine is rebuilt.
 
     recent   recent_residency.RecentResidency, the rule the device runs (expert_cache._Recent): every miss copied in
-             beside the round, serving from the next, into the slot of the expert routed longest ago.
+             beside the round, serving from the next, into the slot of the expert routed longest ago (victims
+             "recent"), or of the expert least likely to be routed again (victims "expected": ExpectedUses).
     ranked   ranked_residency.RankedPolicy's rule as the device runs it (expert_cache._Ranked): plans count routes and
              admit nothing; at every `period`-th round each key's score decays and gains its routes since the last
              boundary, the top S keys are wanted, and those not resident are swapped in for empty slots, then for the
@@ -18,6 +19,7 @@ round after it.
 
     rounds = windows(trace)                               # [[(layer, experts array), ...] per round]
     out = recent(rounds, layers, experts, slots=7000)      # {"hit_rate", "route_hit_rate", "misses_per_round", ...}
+    out = recent(rounds, layers, experts, slots=7000, victims="expected")
     out = ranked(rounds, layers, experts, slots=7000, decay=0.85, period=3)
     rows = sweep(rounds, layers, experts, slots=(5000, 7000, 9000), swaps=(64, 256))
     best = static(rounds, layers, experts, slots=7000)     # the same slots holding the trace's own top keys, fixed
@@ -133,11 +135,12 @@ def ranked(rounds, layers, experts, slots, decay=0.85, period=3, max_swaps=96, b
             "max_swaps": max_swaps, "side_swaps": bool(side_swaps)}
 
 
-def recent(rounds, layers, experts, slots, swaps=256, preload=None, warmup=0, pinned=None):
+def recent(rounds, layers, experts, slots, swaps=256, preload=None, warmup=0, pinned=None, victims="recent"):
     """Recent residency (recent_residency.RecentResidency, the device cache's policy "recent") over `rounds` with
     `slots` slots and at most `swaps` copies a round, from an empty cache or `preload`. pinned: keys held for good
     in slots of their own (the cache's pinned core, ExpertCache.pin): they always hit and the rule runs in the
-    slots left. Returns ranked()'s fields, and "pinned"."""
+    slots left. victims: the round's victims, "recent" or "expected" (the cache's victims option). Returns ranked()'s
+    fields, and "pinned" and "victims"."""
     try:
         from .recent_residency import RecentResidency
     except ImportError:   # run from code/
@@ -148,7 +151,7 @@ def recent(rounds, layers, experts, slots, swaps=256, preload=None, warmup=0, pi
     if pinned is not None:
         core[np.asarray(list(pinned), dtype=np.int64)[:max(0, slots - 1)]] = True
     held = int(core.sum())
-    cache = RecentResidency(K, slots - held, swaps)
+    cache = RecentResidency(K, slots - held, swaps, victims=victims, experts=experts)
     if preload is not None:
         cache.preload([int(k) for k in preload if not core[int(k)]])
     routes = route_hits = core_reads = 0
@@ -167,6 +170,8 @@ def recent(rounds, layers, experts, slots, swaps=256, preload=None, warmup=0, pi
                 routes += ids.size
                 route_hits += int(mine.sum()) + int((cache.key_slot[rest] >= 0).sum())
                 core_reads += np.unique(keys[mine]).size
+            if mine.any():
+                cache.note(keys[mine])
             if rest.size:
                 _, at = np.unique(rest, return_index=True)
                 cache.plan(rest[np.sort(at)])   # the distinct experts in the order they are first routed
@@ -176,7 +181,8 @@ def recent(rounds, layers, experts, slots, swaps=256, preload=None, warmup=0, pi
             "route_hit_rate": route_hits / routes if routes else 0.0, "reads": reads, "misses": reads - hits,
             "misses_per_round": (reads - hits) / scored, "swaps": cache.copies,
             "swaps_per_round": cache.copies / max(1, len(rounds)),
-            "final_resident": held + int(cache.resident().size), "max_swaps": swaps, "pinned": held}
+            "final_resident": held + int(cache.resident().size), "max_swaps": swaps, "pinned": held,
+            "victims": victims}
 
 
 def static(rounds, layers, experts, slots, keys=None, warmup=0):

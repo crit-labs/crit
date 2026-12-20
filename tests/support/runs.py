@@ -42,6 +42,8 @@ class RunFixture:
     ladder_scopes = False
     # With model_files, candidate() writes recon.md's plans first, as crit asks before any candidate.
     finish_recon = True
+    # The exactness setting the fixture's request names (None: none, so the default, relaxed).
+    exactness = None
 
     def setUp(self):
         self.patch_ladder()
@@ -73,7 +75,8 @@ class RunFixture:
         # A segment long enough for every test's records: a check or benchmark recorded after the segment's deadline is
         # refused, and a loaded machine takes more than a minute between a test's run and its later records.
         self.data = {"model_path": str(self.model), "correctness_criteria": "Fixed fixture gates", "budget_minutes": 30,
-                     "kv_tokens": 8192, "targets": {"decode_tps": 15}, "workload": {"repetitions": 3}}
+                     "kv_tokens": 8192, "targets": {"decode_tps": 15}, "workload": {"repetitions": 3},
+                     **({"exactness": self.exactness} if self.exactness else {})}
         self.store = RunStore(self.root / "runs")
         self.view = self.store.create(self.data)
         self.run = self.view["run"]

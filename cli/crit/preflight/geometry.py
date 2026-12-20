@@ -75,7 +75,8 @@ def write(config, out, tokenizer=None, seed=0):
         shutil.rmtree(out, ignore_errors=True)
         return None
     torch.manual_seed(seed)
-    model = transformers.AutoModelForCausalLM.from_config(built)
+    from ..models import generating_class
+    model = generating_class(built).from_config(built)
     model.to(torch.bfloat16).save_pretrained(str(out), safe_serialization=True)
     if tokenizer is not None:
         for name in TOKENIZER_FILES:

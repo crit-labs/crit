@@ -95,6 +95,7 @@ void Engine::Impl::complete(const std::shared_ptr<Request>& r, Finish finish, st
             if(p.has_prefilled && p.has_first) t.decode_ns = detail::elapsed_ns(p.prefilled, p.last);
         }
         t.prefill_tokens = p.prefill_tokens; t.reused_prompt_tokens = p.reused_tokens; t.decode_steps = p.decode_steps;
+        t.preemptions = p.preemptions;
     }
     r->cv.notify_all();
 }

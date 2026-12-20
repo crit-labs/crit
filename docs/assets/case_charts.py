@@ -68,6 +68,14 @@ CHARTS = {
         "prefill_points": [("1K", 597), ("8K", 1493), ("200K", 1440)],
         "decode_step": 25, "prefill_step": 500,
     },
+    "case-glimmer-relaxed.svg": {
+        "title": "Muse Glimmer 1.5 30B candidates",
+        "note": ["Each point is one Eval-measured candidate, by its number: 6 to 9 strict, 10 to 13 relaxed exactness",
+                 "(11 failed its checks). Hollow: missed the lower-context gate. 200,000 tokens of context, sampled decode."],
+        "points": [("6", 239.8, 3592, True), ("7", 280.7, 3659, True), ("8", 322.8, 5181, True), ("9", 281.4, 5611, True),
+                   ("10", 375.8, 7847, False), ("12", 364.0, 7703, True), ("13", 376.1, 8113, True)],
+        "decode_step": 100, "prefill_step": 2500,
+    },
 }
 
 TOP, BOTTOM = 92.0, 262.0

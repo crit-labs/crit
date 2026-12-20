@@ -126,6 +126,21 @@ class NativeServingOptionsTests(unittest.TestCase):
         engine.native.score.return_value = Scores([-0.5], None, None, None)
         self.assertEqual(engine.score_tokens([1, 2], [], 0, lambda: False, True)[0], [(-0.5, [])])
 
+    def test_a_prefilled_continuation_is_scored_on_the_decode_path_without_a_decode(self):
+        # prefill_continuation: the continuation's rows from one prefill of the text on the model's "decode" score
+        # path (the prompt in its chunks, each continuation token a one-token chunk), no replay decoded.
+        engine = self.engine()
+        engine.facts = {"score_paths": ["prefill", "decode"]}
+        engine.native.score.side_effect = lambda ids, first, path, **options: (
+            Scores([-0.5] * (len(ids) - first), None, None, [[(t, -0.5)] for t in ids[first:]]))
+        prompt, continuation, timing = engine.score_tokens([1, 2], [3, 4], 1, lambda: False, False,
+                                                           prefill_continuation=True)
+        self.assertEqual(prompt, [])
+        self.assertEqual(continuation, [(-0.5, [(3, -0.5)]), (-0.5, [(4, -0.5)])])
+        self.assertEqual(engine.native.score.call_args.args, ([1, 2, 3, 4], 2, "decode"))
+        engine.native.generate.assert_not_called()
+        self.assertIsNone(timing["decode_ms"])
+
     def test_override_forwarding_and_default_isolation(self):
         engine = self.engine()
         request = {"messages": [{"role": "user", "content": "hi"}], "sampling": {

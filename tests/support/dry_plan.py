@@ -422,7 +422,7 @@ def _plan(manifest, placement, options, attention):
                   "mtp": has_draft, **(options or {})}
         try:
             compose.compose(context, chosen, parts, folder=found["folder"])
-        except Exception as error:   # the load's own refusal: the report names it and where it was raised
+        except Exception as error:  # noqa: BLE001 - the load's refusal is the report's
             frames = traceback.extract_tb(error.__traceback__)
             where = next((f"{Path(f.filename).name}:{f.lineno}" for f in reversed(frames)
                           if "model-template" in f.filename or "dry_template" in f.filename), "")

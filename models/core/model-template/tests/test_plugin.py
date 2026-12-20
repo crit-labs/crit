@@ -88,6 +88,43 @@ class LayoutTests(PluginTestCase):
         del layout["colour"]   # the plugin's own techniques, which compose() takes beside the library's
         self.assertEqual(compose.check(layout, blocks={"lstm": object}, residuals={"braid": object}), [])
 
+    def test_a_mixers_window_is_a_count_of_positions_or_the_config_key_that_holds_it(self):
+        from types import SimpleNamespace
+        compose, shape = template("compose"), template("shape")
+        for window, valid in ((128, True), (0, True), ("sliding_window", True), (-1, False), (1.5, False),
+                              ("", False), (True, False)):
+            layout = {"schema": compose.SCHEMA, "mixers": {"full_attention": {"block": "attention", "window": window}}}
+            self.assertEqual(not compose.check(layout), valid, window)
+        defaults = {"compress_window": 64}
+        for config, spec, want in (({"local_window": 96}, {"window": "local_window"}, 96),
+                                   ({}, {"window": "compress_window"}, 64), ({}, {"window": 32}, 32), ({}, {}, 0)):
+            stand_in = SimpleNamespace(_layer_spec=lambda layer, spec=spec: spec, kinds=["full_attention"],
+                                       setting=lambda key, c=config: c.get(key, defaults.get(key)))
+            self.assertEqual(shape.Shape._window(stand_in, 0), want, spec)
+        stand_in.setting, stand_in._layer_spec = (lambda key: None), (lambda layer: {"window": "missing"})
+        with self.assertRaisesRegex(ValueError, "config's missing"):
+            shape.Shape._window(stand_in, 0)
+
+    def test_a_swiglu_whose_gate_takes_caps_computes_the_tables_formula(self):
+        # mlp_clamp (a clamped SwiGLU in the experts and the MLPs) and expert_caps give the model an activation with
+        # caps; the dense MLP block (a shared expert's too) computes it by crit_plugins.primitives' formula
+        import torch
+        from types import SimpleNamespace
+        from crit_plugins.primitives import gate_product
+        compose = template("compose")
+        base = {"schema": compose.SCHEMA, "mixers": {"full_attention": {"block": "attention"}}}
+        self.assertEqual(compose.check({**base, "mlp_clamp": "swiglu_limit"}), [])
+        swiglu = template("blocks").library()[0]["swiglu"]
+        g = torch.Generator().manual_seed(0)
+        h, gate_up, down = (torch.randn(*shape, generator=g) for shape in ((3, 16), (16, 64), (32, 16)))
+        ctx = SimpleNamespace(mm=lambda x, w, **_: x @ w)
+        for activation, caps in (("clamped_silu", (1.0, 2.0)), ("softcapped_silu", (4.0, 25.0))):
+            block = object.__new__(swiglu)
+            block.m, block.gate_up, block.down = SimpleNamespace(activation=activation, caps=caps), gate_up, down
+            both = h @ gate_up
+            want = gate_product(activation, both[:, :32], both[:, 32:], caps) @ down
+            self.assertTrue(torch.equal(block.forward(h, ctx), want), activation)
+
     def test_the_core_alone_composes_no_model(self):
         compose = template("compose")
         with self.assertRaisesRegex(ValueError, "the core a model plugin extends"):
@@ -138,6 +175,25 @@ class OwnTechniqueTests(PluginTestCase):
             blocks, _ = self.plugin(root, "class Mine:\n    pass\n\n\nBLOCKS = {'attention': Mine}\n")
             with self.assertRaisesRegex(ValueError, "two techniques give the block attention"):
                 blocks.library()
+
+    def test_the_residuals_a_plugin_gives_compose_are_its_own_beside_the_librarys(self):
+        # what the Manifest harness reads where a layout's residual is the plugin's own (it took only the library's)
+        import tempfile
+        from crit_plugins.assemble import load_module
+        from crit_plugins.manifest import load_manifest
+        with tempfile.TemporaryDirectory() as root:
+            _, compose = self.plugin(root, "")
+            folder = next(Path(root).rglob("family-model"))
+            (folder / "layout.json").write_text(json.dumps(
+                {"schema": compose.SCHEMA, "mixers": {"full_attention": {"block": "attention"}},
+                 "residual": {"block": "braid"}}), encoding="utf-8")
+            (folder / "plugin.py").write_text(
+                "from pathlib import Path\nfrom .core.template.compose import model_plugin\n\n\nclass Braid:\n"
+                "    pass\n\n\nresolve, memory, create = model_plugin(Path(__file__).resolve().parent, "
+                "residuals={'braid': Braid})\n", encoding="utf-8")
+            load_module(load_manifest(folder))
+            self.assertEqual(list(compose.plugin_residuals(folder)), ["braid"])
+            self.assertNotIn("braid", compose.library()[1])
 
     def test_the_core_alone_mounts_no_plugins_own_techniques(self):
         self.assertEqual(template("blocks").own_sources()[1], {})
@@ -377,6 +433,23 @@ class SpanTests(PluginTestCase):
         costs = rows.fit({(16, 0): 0.001, (64, 0): 0.002, (64, 1000): 0.003}, {16: 16 << 20, 64: 64 << 20})
         self.assertEqual(costs["m"], float(f"{1 << 20:.4g}"))
         self.assertEqual(set(costs), {"c", "a", "b", "m"})
+
+class SpanKeyTests(PluginTestCase):
+    def test_the_spans_calibration_is_keyed_by_the_options_the_configuration_sets(self):
+        # The spans' timings and per-row bytes (Core's step arena) follow the plugins' options (exact_rows, a prefill
+        # arithmetic): a record measured under another candidate's options does not answer for this one.
+        from types import SimpleNamespace
+        model = template("model")
+        # (plugins named apart from the library's: the test reads the configuration, no plugin)
+        use = {"model": "model-template", "recurrence": "a-recurrence", "experts": None}
+        configuration = {"plugins": {"use": use, "options": {"a-recurrence": {"exact_rows": 4096},
+                                                             "unused-experts": {"tile": 64},
+                                                             "model-template": {}}}}
+        parts = SimpleNamespace(context=SimpleNamespace(configuration=configuration), slots=lambda: list(use),
+                                plugin=use.get)
+        self.assertEqual(model.configured_options(parts), {"a-recurrence": {"exact_rows": 4096}})
+        self.assertEqual(model.configured_options(SimpleNamespace(context=None, slots=list, plugin=use.get)), {})
+
 
 class PromptTierTests(PluginTestCase):
     def composed(self, pools, device="cuda"):
@@ -690,7 +763,10 @@ class CheckpointTests(PluginTestCase):
                        "csf.weight": torch.zeros(16, 16, dtype=torch.uint8),
                        "csf.weight_scale.nvfp4_csf_fixed": fixed,
                        "csf.weight_scale.nvfp4_csf_exceptions": words,
-                       "csf.weight_scale_2": torch.tensor(0.5)}, str(Path(folder) / "model.safetensors"))
+                       "csf.weight_scale_2": torch.tensor(0.5),
+                       "emb.weight": torch.zeros(4, 16, dtype=torch.uint8),
+                       "emb.weight_scale": torch.ones(4, 2).to(torch.float8_e4m3fn),
+                       "emb.weight_scale_2": torch.tensor(0.25)}, str(Path(folder) / "model.safetensors"))
             ck = checkpoint.Checkpoint(Path(folder))
             matrices = checkpoint.Matrices(ck, None, {}, "cpu")
             self.assertEqual([matrices.format(name) for name in ("mx", "wide", "csf")],
@@ -731,6 +807,10 @@ class CheckpointTests(PluginTestCase):
             self.assertEqual((kind, stored["scale"].dtype), ("nvfp4", torch.float8_e4m3fn))
             self.assertTrue(torch.equal(scales, want))
             self.assertEqual(float(stored["global_scale"]), 2.0)   # ModelOpt's multiplier, as crit's divisor
+            # An NVFP4 table (a W4A16 group's embedding) as the embeddings slot reads it: its scales as stored and
+            # the global multiplier; none for compressed scales or another format
+            self.assertEqual(matrices.nvfp4_table("emb"), ("emb.weight_scale", 0.25))
+            self.assertEqual((matrices.nvfp4_table("csf"), matrices.nvfp4_table("mx")), (None, None))
             ck.close()
             # Tensors read in place keep the file mapped, and Windows deletes no mapped file.
             del matrices, stored, stacked, encoded, scales, tensors
@@ -1119,6 +1199,20 @@ class LogitTests(PluginTestCase):
         self.assertTrue(torch.equal(got, torch.tanh(want / 30.0) * 30.0))
         self.assertEqual(got.dtype, torch.float32)
 
+    def test_the_layouts_logit_multiplier_scales_the_logits_ahead_of_the_cap(self):
+        # logit_multiplier: a family's fixed factor on its logits (a config key), applied before the tanh cap.
+        from types import SimpleNamespace
+        import torch
+        model = template("model")
+        engine = object.__new__(model.ComposedModel)
+        head = torch.randn(40, 8, generator=torch.Generator().manual_seed(1))
+        engine.torch, engine.head, engine.vocabulary, engine.softcap = torch, head, 37, 20.0
+        engine.logit_multiplier = 0.25
+        engine.rows = SimpleNamespace(rows=lambda n: None, matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
+        h = torch.randn(5, 8, generator=torch.Generator().manual_seed(2)) * 40
+        want = (h @ head.T).to(torch.bfloat16).float()[..., :37] * 0.25
+        self.assertTrue(torch.allclose(engine._logits_rows(h), torch.tanh(want / 20.0) * 20.0))
+
     def test_a_shortlist_scores_its_rows_alone_and_the_rest_at_minus_infinity(self):
         # head_vocab / draft_vocab: the head's rows of the shortlist's ids multiplied alone, scattered back to the
         # vocabulary (-inf off it); the cap first; a prompt's scores (full) and a draft without one keep the full head.
@@ -1302,12 +1396,59 @@ class PredictionTests(PluginTestCase):
         for extra, want in (({"prediction": [5, 6, 7]}, [5, 6, 7]), ({}, None), ({"prediction": [5], "plain": True}, None),
                             ({"prediction": [5], "replay": [1, 2]}, None)):
             with self.subTest(extra=extra):
-                composed = SimpleNamespace(slots=[], draft_head=None, rounds=rounds, width=2)
+                composed = SimpleNamespace(slots=[], draft_head=None, rounds=rounds, width=2, replay=False)
+                composed._capacity = lambda s, tokens: model.ComposedModel._capacity(composed, s, tokens)
                 session = SimpleNamespace(slot=None, request=request(**extra), prompt=[1, 2, 3], pending=4, outputs=[4],
-                                          handle=1)
+                                          handle=1, replayed=0)
                 model.ComposedModel._bind(composed, session)
                 self.assertEqual((bound[-1]["prediction"], bound[-1]["tokens"], bound[-1]["outputs"]),
                                  (want, [1, 2, 3, 4], 1))
+
+
+class ReplayTests(PluginTestCase):
+    """Option admission replay (core/src/runtime/README.md "Preemption by replay")."""
+
+    def test_only_a_strict_engine_replays(self):
+        model = template("model")
+        self.assertTrue(model.replay_exact({"decode": "row-exact", "prompt": "exact"}))
+        self.assertTrue(model.replay_exact({"decode": "declared", "prompt": "declared"}))
+        for asked in (None, {"decode": "repeatable", "prompt": "repeatable"}, {"decode": "row-exact", "prompt": "row-exact"},
+                      {"decode": "repeatable", "prompt": "exact"}):
+            self.assertFalse(model.replay_exact(asked), asked)
+
+    def test_a_replayed_slot_counts_its_accepted_tokens_and_grows_on_use(self):
+        """A replay's round slot draws at output position replayed + its outputs, holds the pages of what its sequence
+        holds and its next round (not its whole output), and pressure() grows it as Core's count of its tokens does,
+        only while nothing lacks pages; held() prices it in KV bytes, never a constrained one."""
+        from types import SimpleNamespace
+        from crit_core.batch import UsePages
+        model = template("model")
+        bound, grown = [], []
+        rounds = SimpleNamespace(bind=lambda *arguments, **keywords: bound.append((arguments, keywords)),
+                                 grow=lambda slot, capacity: grown.append((slot, capacity)))
+        pages = UsePages(7, 16, 112, step_rows=3)
+        composed = SimpleNamespace(slots=[], draft_head=None, rounds=rounds, width=2, replay=True, reservations=pages,
+                                   page=16, page_bytes=1000, cache=None)
+        composed._capacity = lambda s, tokens: model.ComposedModel._capacity(composed, s, tokens)
+        request = SimpleNamespace(sampling={}, output_tokens=30, stop_tokens=[], logprobs=None, replay=None, plain=False,
+                                  prediction=None)
+        # Its own prompt of 10 tokens, then 3 accepted tokens replayed; the replay prefill gave its next token.
+        session = SimpleNamespace(slot=None, request=request, prompt=list(range(13)), pending=99, outputs=[99], handle=7,
+                                  replayed=3, constrained=False, images=None)
+        pages.open(7, 13, 30)
+        model.ComposedModel._bind(composed, session)
+        arguments, keywords = bound[-1]
+        self.assertEqual(keywords["outputs"], 4)                    # output position: 3 replayed + 1
+        self.assertEqual(arguments[5], 32)                          # 14 tokens and a 3-row round: 2 pages, not 46 rows
+        session.slot = 0
+        other = SimpleNamespace(slot=None, handle=8, constrained=True, images=None)
+        pages.open(8, 60, 4)                                        # 64 rows: 4 pages
+        self.assertEqual(model.ComposedModel.pressure(composed, [(session, 30), (other, 61)]), 0)
+        self.assertEqual(grown, [(0, 46)])                          # 33 rows: 3 pages, within its 46 rows at most
+        self.assertEqual(model.ComposedModel.pressure(composed, [(session, 40), (other, 63)]), 1000)
+        self.assertEqual(grown, [(0, 46)])                          # 3 + 5 pages of 7: Core preempts, nothing grows
+        self.assertEqual((model.ComposedModel.held(composed, session), model.ComposedModel.held(composed, other)),
+                         (3000 + 0, 0))
 
 
 if __name__ == "__main__":

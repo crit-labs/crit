@@ -110,10 +110,34 @@ def _replace(eval_ctx, s, old, new, count=None):
     return jinja_filters.do_replace(eval_ctx, s, old, new, count)
 
 
+_INPUTS = contextvars.ContextVar("crit_template_inputs", default=frozenset())   # ids of the render's input lists
+
+
+def _input_lists(value, found):
+    """The ids of every list reachable from a render's inputs (mappings, lists and tuples), into `found`."""
+    if isinstance(value, list):
+        found.add(id(value))
+    if isinstance(value, Mapping):
+        value = value.values()
+    elif not isinstance(value, (list, tuple)):
+        return found
+    for item in value:
+        _input_lists(item, found)
+    return found
+
+
 class _Sandbox(ImmutableSandboxedEnvironment):
     """Also refuses `*`, `**` and `+` results, and center, indent, join and replace results, that would exceed the
-    render limit before the output cap could apply."""
+    render limit before the output cap could apply. A list the template built may grow by append, as GGUF's reference
+    runtime's template engine allows (GGUF chat templates written for it build their tools' schemas so); the render's
+    inputs stay immutable."""
     intercepted_binops = frozenset(("*", "**", "+"))
+
+    def is_safe_attribute(self, obj, attr, value):
+        if attr == "append" and isinstance(obj, list) and id(obj) not in _INPUTS.get():
+            _limit(len(obj) + 1, "list append")
+            return True
+        return super().is_safe_attribute(obj, attr, value)
 
     def call_binop(self, context, operator, left, right):
         if operator == "*":
@@ -266,6 +290,7 @@ class ChatTemplate:
                    "documents": documents, "add_generation_prompt": add_generation_prompt}
         spans = _Spans() if assistant_spans is not None else None
         reset = _SPANS.set(spans)
+        inputs = _INPUTS.set(frozenset(_input_lists(context, set())))
         try:
             blocks = []
             length = 0
@@ -279,7 +304,7 @@ class ChatTemplate:
             rendered = "".join(blocks)
         except TemplateError:
             raise
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - raised as the template's error, with its line
             lineno = _template_line(error.__traceback__)
             where = f" at line {lineno}" if lineno else ""
             if isinstance(error, MemoryError):
@@ -295,6 +320,7 @@ class ChatTemplate:
             raise self._fail(message, lineno) from None
         finally:
             _SPANS.reset(reset)
+            _INPUTS.reset(inputs)
         if final is not None:
             tag = CONTINUE_TAG.strip()
             if final.strip() not in rendered or tag not in rendered:

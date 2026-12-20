@@ -92,6 +92,8 @@ Settings settings(std::string_view configuration) {
                    flag(*sampling, "dry")};
     }
     i.token_logprobs = flag(e, "token_logprobs");
+    // Preemption by replay (ModelInfo::replay_exact): only with the callbacks that say what memory the engine lacks.
+    i.replay_exact = flag(e, "replay_exact");
     i.max_top_logprobs = count(e, "max_top_logprobs", 0);
     i.scoring = i.query_scoring = flag(e, "scoring");
     if(const auto* paths = e.find("score_paths"); paths && !paths->is_null())
@@ -194,6 +196,7 @@ std::string options_json(const RequestView& view, const ModelInfo& info) {
         out += "true";
     }
     if(o.decode_via_prompt) { key("decode_via_prompt"); out += "true"; }
+    if(view.replayed) { key("replayed"); out += std::to_string(view.replayed); }
     return out + "}";
 }
 
@@ -295,6 +298,7 @@ class StepModel final : public Model {
     std::vector<std::int32_t> tokens_, top_ids_;
     std::vector<float> logprobs_, top_values_;
     std::vector<StepDecision> decisions_;
+    std::vector<StepOccupancy> occupancy_;
     Reservation scores_;
     std::vector<std::uint32_t> slot_of_;
     std::vector<std::uint64_t> words_;   // each native row's words: accepted drafts, then the engine's counters
@@ -592,6 +596,19 @@ public:
         if(finish == Finish::length || finish == Finish::stop) facts_->put(key.request, request_facts(s));
         if(cb_.retire) call(cb_.retire(cb_.user, s.handle, int(finish)), "retire");
     }
+    std::uint64_t pressure(std::span<const Occupancy> open) override {
+        ordinary();
+        occupancy_.clear();
+        for(const auto& o:open) occupancy_.push_back({static_cast<const Row*>(o.session)->handle, o.tokens, 0});
+        std::uint64_t bytes = 0;
+        call(cb_.pressure(cb_.user, occupancy_.data(), std::uint32_t(occupancy_.size()), &bytes), "pressure");
+        return bytes;
+    }
+    std::uint64_t held(const Session& session) override {
+        std::uint64_t bytes = 0;
+        call(cb_.held(cb_.user, static_cast<const Row&>(session).handle, &bytes), "held");
+        return bytes;
+    }
     // The retiring session's facts: Core's of its rounds, with the engine's (StepCallbacks::facts) where it has them. The
     // callback writes into a buffer of the length it asks for; asked again, it writes what it wrote the first time.
     std::string request_facts(const Row& s) const {
@@ -667,6 +684,8 @@ NativeEngine step_engine(std::string_view configuration_json, const StepCallback
     if(!callbacks.open || !callbacks.step) throw std::invalid_argument("a step engine needs open and step callbacks");
     auto s = settings(configuration_json);
     if(s.info.scoring && !callbacks.score) throw std::invalid_argument("a step engine that scores needs a score callback");
+    if(s.info.replay_exact && (!callbacks.pressure || !callbacks.held || !callbacks.retire))
+        throw std::invalid_argument("a step engine with replay_exact needs pressure, held and retire callbacks");
     if(rounds) check_rounds(*rounds, s);
     const auto profile = s.profile;
     const auto facts = s.facts;

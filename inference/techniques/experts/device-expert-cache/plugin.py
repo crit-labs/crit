@@ -27,7 +27,7 @@ class _Device:
             stage_routes=o["stage_routes"] or None, fill_blocks=o["fill_blocks"], fill_vector=int(o["fill_vector"]),
             decay=o["decay"], period=o["period"], max_swaps=o["max_swaps"], burst_swaps=o["burst_swaps"],
             kernel=o["native"], rows=o["round_rows"], record_routes=o["record_routes"],
-            side_swaps=o["side_swaps"], max_slots=o["max_slots"], **extra)
+            side_swaps=o["side_swaps"], max_slots=o["max_slots"], victims=o["victims"], **extra)
         self.caches.append(cache)
         return cache
 
@@ -68,7 +68,7 @@ class _Device:
             return {}
         cache = self.caches[0]
         return {"expert_cache": {"directory": "cuda" if cache.directory.kernel is not None else "torch",
-                                 "policy": cache.policy, "ring": cache.ring_mode, "ring_slots": len(cache.ring_slots),
+                                 "policy": cache.policy, "victims": cache.victims, "ring": cache.ring_mode, "ring_slots": len(cache.ring_slots),
                                  "lent": cache.lend is not None}}
 
     def close(self):
@@ -151,7 +151,8 @@ class RecentExpertCache(_Device):
         self._setup(options)
         self.experts = options["experts"]
         self.directory = recent_residency.RecentResidency(options["layers"] * options["experts"], options["slots"],
-                                                          max(1, options["max_swaps"]))
+                                                          max(1, options["max_swaps"]), victims=options["victims"],
+                                                          experts=options["experts"])
         self.last = None
 
     def plan(self, layer, experts):

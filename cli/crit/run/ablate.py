@@ -117,7 +117,7 @@ def ablate(store, run_id, candidate_id, seconds=None, names=None, repetitions=RE
         found = ablation.variants(selection, registry, names=set(names) if names else {"full"}, known=known)
         found += ablation.option_variants(selection, sets, registry, known=known)
         # A variant that sets the engine's exactness is served asking those levels over the candidate's own (which a
-        # candidate recorded before crit stated them takes from the strict setting).
+        # candidate recorded before crit stated them takes from the default setting, as Core loads it).
         if any(variant.get("exactness") for variant in found):
             from crit_plugins.exactness import setting
             own = setting(configuration.get("exactness"))

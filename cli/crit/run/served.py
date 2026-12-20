@@ -317,9 +317,10 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
                          environment={"CRIT_CAPTURES": os.environ.get("CRIT_CAPTURES") or "background"},
                          **({"timeout": min(86400, max(1.0, remaining(attempt.deadline_at)))} if check else {}),
                          address=(host, port))
-        with served.until(attempt.deadline_at):
-            with _probed(check and not external):
-                engine, _, bound = served.open()
+        # Every host the check starts probes its Core steps (a warm start's and a reload's too): the full-context
+        # check reads the probe of the host it serves on, and a check whose first start was cold serves on the second.
+        with served.until(attempt.deadline_at), _probed(check and not external):
+            engine, _, bound = served.open()
             log(f"Serving {run_id}/{candidate_id} (not sealed, {attempt.id}) at http://{host}:{bound}/v1; Ctrl+C stops")
             if ready is not None:
                 ready(bound)
@@ -333,13 +334,15 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
                 from .checks import CHECK_SECONDS, full_context_checks, serve_checks
                 candidate = read_json(folder / "candidate.json")
                 variables = (candidate["configuration"].get("recon") or {}).get("template_variables") or {}
-                planned = planned_kv = None   # what the candidate's plan declared, where it has a plan
+                planned = planned_kv = planned_fallbacks = None   # what the candidate's plan declared, if it has one
                 if candidate.get("plan_id") and not external:
                     from . import plans
                     stated = plans.load(root, run, candidate["plan_id"])
                     planned, planned_kv = stated.get("prompt_activations"), stated.get("kv_bytes_per_token")
+                    planned_fallbacks = stated.get("fallbacks")
                 report = tested + serve_checks(bound, engine.spec()["capabilities"], variables, CHECK_SECONDS, log,
-                                               planned_activations=planned, planned_kv=planned_kv)
+                                               planned_activations=planned, planned_kv=planned_kv,
+                                               planned_fallbacks=planned_fallbacks)
                 # Smoke's pass at the run's context while the engine has served only the serving checks' short
                 # requests, as a freshly opened engine would be (its pools are elastic: after the full context's
                 # prompt it holds more), then the full context and the pre-check (the run's context, then the lower
@@ -424,7 +427,8 @@ def _probed(on):
 
 def _plugin_tests(folder, log):
     """The packaged plugins' own tests against their references (crit plugins test, one plugin per process, cached by
-    files and environment), as serving-check items plugin_test_ID."""
+    files and environment), as serving-check items plugin_test_ID; a plugin that failed beside other test processes
+    and was run again alone keeps both outcomes (`beside`, run_tests)."""
     from crit_plugins.testing import run_tests
     plugins = folder / "package" / "plugins"
     if not plugins.is_dir():
@@ -432,9 +436,10 @@ def _plugin_tests(folder, log):
     log("crit run serve --check: running the package's plugin tests (crit plugins test)")
     try:
         items = run_tests(plugins, log=lambda line: log("crit plugins test: " + str(line).strip()), cache=True)
-    except Exception as error:   # a registry that does not load is the check's failure, not the attempt's
+    except Exception as error:  # noqa: BLE001 - a registry that does not load is the check's failure, not the attempt's
         return [{"name": "plugin_tests", "state": "failed", "detail": f"{type(error).__name__}: {error}"[:2000]}]
-    return [{"name": f"plugin_test_{item['name']}", "state": item["state"], "detail": item.get("detail", "")}
+    return [{"name": f"plugin_test_{item['name']}", "state": item["state"], "detail": item.get("detail", ""),
+             **({"beside": item["beside"]} if item.get("beside") else {})}
             for item in items]
 
 
@@ -488,7 +493,7 @@ def _smoke(served, port, log, reference=None, full=True, lower=True, exactness=N
             found = run(Client(f"http://127.0.0.1:{port}", timeout=min(served.timeout, 120)),
                         log=lambda line: log("crit smoke" + suffix + ": " + line.strip()), reference=reference,
                         exactness=exactness)
-        except Exception as error:   # an engine that cannot open or answer fails the suite, the item says why
+        except Exception as error:  # noqa: BLE001 - an engine that cannot open or answer fails the suite's item
             found = [{"name": "open", "state": "failed",
                       "detail": f"at {tokens:,} tokens: {type(error).__name__}: {error}"[:2000]}]
         items += [dict(item, name=f"smoke_{item['name']}{suffix}") for item in found]
@@ -519,7 +524,7 @@ def _precheck(served, run, root, data, port, log):
             Reopening(served, load_json(data / PREPARED), port), run["spec"]["model_path"], data, served.kv_tokens,
             quality_mode(run["spec"]["correctness"]), log=log, vram_headroom_bytes=headroom, quality_budget=budget,
             exactness=exactness)]
-    except Exception as error:   # a pre-check that cannot run is a failed check, the report says why
+    except Exception as error:  # noqa: BLE001 - a pre-check that cannot run is a failed check with its cause
         return [{"name": "precheck", "state": "failed", "detail": f"{type(error).__name__}: {error}"[:2000]}]
 
 

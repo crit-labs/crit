@@ -729,7 +729,7 @@ class PluginTestRunnerTests(unittest.TestCase):
                                  tests={"attn-kv-fused": {"test_fused.py": PASSING},
                                         "attn-plain": {"test_plain.py": FAILING}})
             lines = []
-            items = {i["name"]: i for i in run_tests(root, log=lines.append)}
+            items = {i["name"]: i for i in run_tests(root, log=lines.append, jobs=1)}
         self.assertEqual(items["attn-kv-fused"]["state"], "passed", items["attn-kv-fused"])
         # The log names each failed test and its error, not only the output's last line.
         failed = [line.strip() for line in lines if line.strip().startswith(("FAIL ", "ERROR "))]
@@ -764,6 +764,78 @@ class SlowTests(unittest.TestCase):
         # each plugin's own process sleeps 1.5 s: at once, not one after the other
         self.assertLess(took, sum(i["seconds"] for i in items) - 0.5, items)
 
+    def test_a_failure_beside_other_test_processes_runs_again_alone_and_keeps_both_outcomes(self):
+        # attn-plain's test fails while attn-kv-fused's process holds a shared resource (a file standing for the
+        # device both use) and passes alone; FAILING fails alone too.
+        holds = '''import os
+import time
+import unittest
+from pathlib import Path
+
+
+class HoldsTests(unittest.TestCase):
+    def test_holds_the_device(self):
+        busy = Path(os.environ["CRIT_TEST_SHARED"]) / "busy"
+        busy.write_text("held")
+        try:
+            time.sleep(1.5)
+        finally:
+            busy.unlink()
+'''
+        fragile = '''import os
+import time
+import unittest
+from pathlib import Path
+
+
+class FragileTests(unittest.TestCase):
+    def test_needs_the_device_alone(self):
+        time.sleep(0.5)
+        self.assertFalse((Path(os.environ["CRIT_TEST_SHARED"]) / "busy").exists(), "another process holds it")
+'''
+        from unittest.mock import patch
+        from crit import plugins as cli
+        for second, state in ((fragile, "passed"), (FAILING, "failed")):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temp:
+                root = write_plugins(Path(temp) / "plugins", {k: PLUGINS[k] for k in
+                                                              ("attn-fp8", "kv-fp8", "attn-kv-fused", "attn-plain",
+                                                               "kv-bf16")},
+                                     tests={"attn-kv-fused": {"test_fused.py": holds},
+                                            "attn-plain": {"test_plain.py": second}})
+                lines = []
+                with patch.dict("os.environ", {"CRIT_TEST_SHARED": temp}):
+                    items = {i["name"]: i for i in run_tests(root, only={"attn-kv-fused", "attn-plain"},
+                                                             log=lines.append, jobs=2)}
+                found = items["attn-plain"]
+                self.assertEqual(found["state"], state, found)
+                self.assertEqual(found["beside"]["processes"], 1)
+                self.assertEqual(found["beside"]["state"], "failed")
+                self.assertNotIn("beside", items["attn-kv-fused"])
+                self.assertTrue(any(line.split()[:2] == ["again", "attn-plain"] for line in lines), lines)
+                if state == "passed":
+                    self.assertIn("another process holds it", found["beside"]["detail"])
+                    self.assertRegex(found["detail"], r"^passed alone after failing beside 1 other test process \(")
+                    self.assertTrue(found["detail"].endswith("alone: 1 tests"), found["detail"])
+                else:
+                    self.assertTrue(found["detail"].startswith("failed alone too, after failing beside 1 other test "
+                                                               "process: exit code"), found["detail"])
+                    self.assertIn("2.5 differs from 2.0", found["detail"])
+                output = io.StringIO()
+                with patch.object(cli, "run_tests", lambda *a, **k: list(items.values())), \
+                        contextlib.redirect_stdout(output):
+                    self.assertEqual(cli.main(["test", str(root)]), 0 if state == "passed" else 1)
+                self.assertIn(f"  attn-plain: {state} alone", output.getvalue())
+
+    def test_a_failure_with_no_other_test_process_beside_it_is_not_run_again(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = write_plugins(Path(temp) / "plugins", {k: PLUGINS[k] for k in
+                                                          ("attn-fp8", "kv-fp8", "attn-kv-fused", "attn-plain", "kv-bf16")},
+                                 tests={"attn-plain": {"test_plain.py": FAILING}})
+            lines = []
+            found = run_tests(root, only={"attn-plain"}, log=lines.append, jobs=4)[0]
+        self.assertEqual(found["state"], "failed")
+        self.assertNotIn("beside", found)
+        self.assertFalse(any(line.split()[:1] == ["again"] for line in lines), lines)
 
     def test_skipped_tests_are_listed_with_their_reasons(self):
         skipping = PASSING + '''

@@ -131,8 +131,8 @@ chooses between a kernel's structures by the level it asks for:
 A level keeps what the levels below it keep, and no structure is below `repeatable`. Of the 101 structures 17 are
 declared, 18 exact, 53 row-exact and 13 repeatable; `crit kernels list` shows each one's level (`exactness`, and
 `bits_of` for the exact ones). An engine asks for a level per phase, `decode` (its decode and verify rows) and
-`prompt` (its prompt rows), and where it asks for none the run's exactness setting gives it: `strict` (the default)
-asks `row-exact` decode rows and `exact` prompt rows, `relaxed` `repeatable` for both (Core's `crit_plugins.exactness`:
+`prompt` (its prompt rows), and where it asks for none the run's exactness setting gives it: `relaxed` (the default)
+asks `repeatable` for both, `strict` `row-exact` decode rows and `exact` prompt rows (Core's `crit_plugins.exactness`:
 the levels, the settings, `setting()`, `label()` and `short_of()`; `crit_kernels.exactness` reads a kernel.json against
 them, `choices()` giving the structures of a kernel a phase may then run). The quality mode gives no level: it sets the
 precision and the drift budget, and a strict run refuses a candidate that asks less than strict. For the decode rows `exact` and `row-exact` are one level, the bits a

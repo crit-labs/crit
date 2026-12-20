@@ -502,14 +502,17 @@ class Api:
 
     def score_request(self, body):
         """A fixed-text score request (chat-score-v1, POST /v1/crit/score): {"model", "prompt_ids",
-        "continuation_ids", "top_logprobs", "prompt_rows", "format", "decode_via_prompt"}, ids as the model's
+        "continuation_ids", "top_logprobs", "prompt_rows", "format", "decode_via_prompt", "prefill_continuation"},
+        ids as the model's
         tokenizer numbers them; prompt_rows false (default true) returns no prompt rows; format "packed" (default
         "json") returns each part's rows as packed arrays (packed_rows); decode_via_prompt true (a debug option, on an
-        engine whose facts say decode_via_prompt) decodes the continuation through the model's prompt arithmetic."""
+        engine whose facts say decode_via_prompt) decodes the continuation through the model's prompt arithmetic;
+        prefill_continuation true (one too, on an engine whose facts say prefill_continuation) scores the continuation
+        from one prefill of prompt and continuation, chunked as that decode runs it."""
         if not isinstance(body, dict):
             raise RequestError("The request body must be a JSON object")
         unknown = sorted(set(body) - {"model", "prompt_ids", "continuation_ids", "top_logprobs", "prompt_rows",
-                                      "format", "decode_via_prompt"})
+                                      "format", "decode_via_prompt", "prefill_continuation"})
         if unknown:
             raise RequestError("Unknown score parameter " + unknown[0], param=unknown[0])
         candidate = self.candidate(body.get("model"))
@@ -530,9 +533,16 @@ class Api:
         via_prompt = body.get("decode_via_prompt", False)
         if type(via_prompt) is not bool:
             raise RequestError("decode_via_prompt must be a boolean", param="decode_via_prompt")
+        prefilled = body.get("prefill_continuation", False)
+        if type(prefilled) is not bool:
+            raise RequestError("prefill_continuation must be a boolean", param="prefill_continuation")
+        if via_prompt and prefilled:
+            raise RequestError("decode_via_prompt and prefill_continuation are two ways to score the continuation: "
+                               "a request asks one", param="prefill_continuation")
         return {"model": body.get("model") or self.model, "candidate": candidate, "prompt_ids": body["prompt_ids"],
                 "continuation_ids": body.get("continuation_ids", []), "top_logprobs": top, "prompt_rows": prompt_rows,
-                "format": body.get("format", "json"), "decode_via_prompt": via_prompt}
+                "format": body.get("format", "json"), "decode_via_prompt": via_prompt,
+                "prefill_continuation": prefilled}
 
     @contextmanager
     def tracked(self, request_id, client_id, cancel):
@@ -1659,6 +1669,7 @@ class Handler(BaseHTTPRequestHandler):
                                                               prompt_rows=request["prompt_rows"],
                                                               packed=request["format"] == "packed",
                                                               decode_via_prompt=request["decode_via_prompt"],
+                                                              prefill_continuation=request["prefill_continuation"],
                                                               request_id=self.request_id,
                                                               on_started=lambda _: self.api.metrics.dispatched(timing))
         except EngineError as exc:

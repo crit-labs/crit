@@ -1042,7 +1042,7 @@ class ServedEngine:
         return time.time() + max(0, self.lock.used + self.idle_unload - time.monotonic())
 
     def score(self, prompt_ids, continuation_ids, top_logprobs, stop, candidate_id=None, prompt_rows=True,
-              request_id=None, on_started=None, packed=False, decode_via_prompt=False):
+              request_id=None, on_started=None, packed=False, decode_via_prompt=False, prefill_continuation=False):
         """Score fixed text through the engine's serving paths (chat-score-v1): every prompt position from its
         prefill (none with prompt_rows false) and every continuation token from its decode, forced to the
         continuation, each with the token's log-probability and top_logprobs ranked alternatives. Returns (status,
@@ -1051,7 +1051,9 @@ class ServedEngine:
         id and `on_started(deadline)` runs once the command goes to the engine, as for generate(). The request offers
         the engine the packed format, so a ResidentChat's rows cross the host's channel as arrays. decode_via_prompt
         (a debug option the request record carries only when set) asks the engine to decode the continuation through
-        its model's prompt arithmetic, which an engine whose model plugin does not refuses."""
+        its model's prompt arithmetic, which an engine whose model plugin does not refuses; prefill_continuation (one
+        too) takes the continuation rows from one prefill chunked as that decode runs, on an engine that says
+        prefill_continuation."""
         candidate_id = candidate_id or self.default
         needs_load = self._admit(candidate_id, stop)
         if needs_load is None:
@@ -1075,7 +1077,8 @@ class ServedEngine:
                              prompt_ids=list(prompt_ids), continuation_ids=list(continuation_ids),
                              top_logprobs=top_logprobs, prompt_rows=bool(prompt_rows), format="packed",
                              limits={"kv_tokens": limits["kv_tokens"], "timeout_seconds": self.timeout},
-                             **({"decode_via_prompt": True} if decode_via_prompt else {}))
+                             **({"decode_via_prompt": True} if decode_via_prompt else {}),
+                             **({"prefill_continuation": True} if prefill_continuation else {}))
             status, scored = self._command("score", spec, request, stop, self.timeout,
                                            lambda response, request: score_reply(response, request, packed),
                                            on_started=on_started)
@@ -1172,7 +1175,7 @@ class ServedEngine:
         self.runtime.announce(f"retired after an error, its weights released: {error}")
         try:
             self.runtime.close()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - a failed cleanup blocks the host, saying why
             self.ownership.block("Engine cleanup failed after an error (%s): %s" % (error, exc))
 
     def close(self):

@@ -10,6 +10,10 @@ several model families share; a package whose model writes another one supplies 
 
 - "think-tags": <think>REASONING</think>REPLY.
 
+A template whose reply is a run of headed messages (each opened by a header naming its recipient or channel, the
+reasoning one of them) states the literal headers and separators of the other messages as `headers`: the reply text
+drops them, so it holds the messages' bodies alone.
+
 Reasoning begins where the reply begins: when the generation prompt ends with the opening marker, or when the reply's
 first text (after whitespace) is the opening marker. A marker anywhere else is reply text. A reply cut before the
 closing marker is all reasoning. Whitespace around the markers belongs to the format and is dropped.
@@ -27,12 +31,17 @@ class ReasoningFormat(NamedTuple):
     reasoning is a message of its own that a reply may open again after text (each opening marker more reasoning).
     `label`: text right after the opening marker that names the channel the reasoning is written in (a template that
     opens a named channel), dropped with the whitespace around it; reasoning that does not begin with it is kept
-    whole."""
+    whole. `headers`: literal text the reply writes at the head of and between its messages outside the reasoning (a
+    reply of headed messages: a message start, a recipient's header, a message's end marker), dropped from the reply
+    text with the whitespace after it, the longest that matches first; a single special token among them is matched
+    by identity as the markers are. The special tokens the markers and headers spell, alone or among text, stay in the
+    reply text for this (ResidentChat)."""
     opening: str
     closing: str
     delimiters: str = "auto"
     repeated: bool = False
     label: str = ""
+    headers: tuple = ()
 
 
 REASONING_FORMATS = {
@@ -72,7 +81,9 @@ class ReasoningSplitter:
 
     def __init__(self, format, *, opened=False, tokenizer=None):
         self.format = reasoning_format(format)
-        self.token_ids = marker_ids(tokenizer, (self.format.opening, self.format.closing), self.format.delimiters)
+        self.token_ids = marker_ids(tokenizer, (self.format.opening, self.format.closing, *self.format.headers),
+                                    self.format.delimiters)
+        self._headers = sorted(self.format.headers, key=len, reverse=True)   # the longest that matches first
         self.state = "reasoning" if opened else "start"   # start -> reasoning -> text, or start -> text
         self.buffer, self.finished, self._leading = MarkerBuffer(), False, True
         self._label = bool(self.format.label)   # the channel's label may still follow the opening marker
@@ -88,6 +99,23 @@ class ReasoningSplitter:
     def _text(self, text, events):
         events.extend(("text", part) for part in text.parts())
 
+    def _header_at(self, buffer, at=0):
+        """The header that begins `buffer` at `at`, or None."""
+        return next((h for h in self._headers if buffer.find(h, self.token_ids) == at
+                     and (h in self.token_ids or buffer.text.startswith(h, at))), None)
+
+    def _dropped(self, buffer):
+        """`buffer` past the headers (and the whitespace after each) at its head, and whether what is left could
+        still begin one (text held back until it is known)."""
+        while True:
+            buffer = buffer.lstrip()
+            header = self._header_at(buffer)
+            if header is None:
+                held = not self._finishing and any(h not in self.token_ids and h.startswith(buffer.text)
+                                                   for h in self._headers) and bool(buffer.text)
+                return buffer, held
+            buffer = buffer.slice(len(header))
+
     def push(self, text):
         if self.finished:
             raise TextError("the reasoning splitter has finished")
@@ -96,6 +124,11 @@ class ReasoningSplitter:
         opening, closing = self.format.opening, self.format.closing
         if self.state == "start":
             stripped = self.buffer.lstrip()
+            if self._headers:
+                stripped, held = self._dropped(stripped)
+                self.buffer = stripped
+                if held:
+                    return events   # perhaps a header still
             if stripped.find(opening, self.token_ids) == 0:
                 self.state, self.buffer = "reasoning", stripped.slice(len(opening))
                 self._label = bool(self.format.label)
@@ -125,19 +158,34 @@ class ReasoningSplitter:
             self.state, self.buffer = "after", self.buffer.slice(end + len(closing))
         if self.state == "after":
             stripped = self.buffer.lstrip()
+            if self._headers:
+                stripped, held = self._dropped(stripped)
+                if held:
+                    self.buffer = stripped
+                    return events
             if not stripped.text:
                 self.buffer = MarkerBuffer()
                 return events
             self.state, self.buffer = "text", stripped
+        if self.state == "text" and self._headers:   # a header ends a message: the next begins after it
+            found = [(at, -len(h), h) for h in self._headers for at in [self.buffer.find(h, self.token_ids)]
+                     if at >= 0 and self._header_at(self.buffer, at) == h]
+            start = self.buffer.find(opening, self.token_ids) if self.format.repeated else -1
+            if found and (start < 0 or min(found)[0] < start):
+                at, _, header = min(found)
+                self._text(self.buffer.slice(0, at), events)
+                self.state, self.buffer = "after", self.buffer.slice(at + len(header))
+                return events + self.push("")
         if self.state == "text":
-            if self.format.repeated:   # reasoning opened again after text
-                start = self.buffer.find(opening, self.token_ids)
+            if self.format.repeated or self._headers:   # reasoning opened again after text, or a header to come
+                start = self.buffer.find(opening, self.token_ids) if self.format.repeated else -1
                 if start >= 0:
                     self._text(self.buffer.slice(0, start), events)
                     self.state, self.buffer, self._leading = "reasoning", self.buffer.slice(start + len(opening)), True
                     self._label = bool(self.format.label)
                     return events + self.push("")
-                keep = self.buffer.held(opening, self.token_ids)
+                keep = max([self.buffer.held(opening, self.token_ids)] * self.format.repeated +
+                           [self.buffer.held(h, self.token_ids) for h in self._headers])
                 self._text(self.buffer.slice(0, len(self.buffer.text) - keep), events)
                 self.buffer = self.buffer.slice(len(self.buffer.text) - keep)
                 return events

@@ -1,0 +1,43 @@
+{
+  "schema": "crit-model-layout-v1",
+  "gguf": {"glm5-next": {
+    "parts": {"hc_attn_fn.weight": "hc_attn_fn", "hc_attn_base.weight": "hc_attn_base",
+              "hc_attn_scale.weight": "hc_attn_scale", "hc_ffn_fn.weight": "hc_ffn_fn",
+              "hc_ffn_base.weight": "hc_ffn_base", "hc_ffn_scale.weight": "hc_ffn_scale",
+              "ssm_a": "self_attn.A_log", "ssm_dt.bias": "self_attn.dt_bias",
+              "ssm_f_a": "self_attn.f_a_proj", "ssm_f_b": "self_attn.f_b_proj",
+              "ssm_conv1d_q": "self_attn.q_conv1d", "ssm_conv1d_k": "self_attn.k_conv1d",
+              "ssm_conv1d_v": "self_attn.v_conv1d",
+              "ssm_beta": "self_attn.b_proj", "ssm_g_a": "self_attn.g_a_proj", "ssm_g_b": "self_attn.g_b_proj",
+              "ssm_norm": "self_attn.o_norm",
+              "attn_q_a": "self_attn.q_a_proj", "attn_q_a_norm": "self_attn.q_a_layernorm",
+              "attn_q_b": "self_attn.q_b_proj", "attn_kv_a_mqa": "self_attn.kv_a_proj_with_mqa",
+              "attn_kv_a_norm": "self_attn.kv_a_layernorm",
+              "indexer.attn_q_b": "self_attn.indexer.wq_b", "indexer.attn_k": "self_attn.indexer.wk",
+              "indexer.k_norm": "self_attn.indexer.k_norm", "indexer.proj": "self_attn.indexer.weights_proj",
+              "indexer_compressor_ape.weight": "self_attn.indexer.index_kpool_compress_ape",
+              "indexer_compressor_gate.weight": "self_attn.indexer.index_kpool_compress_gate",
+              "ffn_gate_shexp": "mlp.shared_experts.gate_proj", "ffn_up_shexp": "mlp.shared_experts.up_proj",
+              "ffn_down_shexp": "mlp.shared_experts.down_proj",
+              "exp_probs_b.bias": "mlp.gate.e_score_correction_bias"},
+    "draft": {"nextn.eh_proj": "eh_proj", "nextn.enorm": "enorm", "nextn.hnorm": "hnorm",
+              "nextn.shared_head_norm": "shared_head.norm"},
+    "transforms": {
+      "negated-exp": ["self_attn.A_log"],
+      "split-heads": {"self_attn.kv_b_proj": {"parts": ["attn_k_b", "attn_v_b"], "heads": "num_attention_heads",
+                                              "rows": "qk_nope_head_dim"}}}}},
+  "norm_offset": 0.0,
+  "defaults": {"scoring_func": "sigmoid", "group_score_top": 2, "norm_topk_prob": true, "latent_kv_heads": 1,
+               "hc_mult": 4, "hc_sinkhorn_iters": 20, "hc_eps": 1e-6, "index_kpool_always_select_tail": true},
+  "mlp_clamp": "swiglu_limit",
+  "residual": {"block": "hyper-streams"},
+  "mixers": {
+    "linear_attention": {"block": "kimi-delta", "prefix": "self_attn."},
+    "indexed_attention": {"block": "glm5-latent-attention", "prefix": "self_attn.", "kv_heads": "latent_kv_heads",
+                          "head_dim": "kv_lora_rank"},
+    "full_attention": {"block": "glm5-latent-attention", "prefix": "self_attn.", "kv_heads": "latent_kv_heads",
+                       "head_dim": "kv_lora_rank"}
+  },
+  "ffn": {"block": "auto", "prefix": "mlp.", "weights": "fp32"},
+  "draft": {"block": "mtp", "prefix": "mtp."}
+}

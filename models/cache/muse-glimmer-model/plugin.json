@@ -1,0 +1,47 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "muse-glimmer-model",
+  "title": "The model plugin of Muse Glimmer checkpoints",
+  "description": "A dense decoder whose blocks sit between two zero-centred RMSNorms each (the norms after a block at their own epsilon), the embedding rows normed without a weight before the first layer and a final norm of plain weights; grouped-query attention with a separate sigmoid output-gate projection, query and key norms without weights (the queries scaled by a fixed factor), rotary positions on the sliding-window layers and none on the full ones; a SwiGLU MLP; logits scaled by a fixed multiplier and capped by a tanh. Its layout (layout.json) composed by the models core it extends (model-template), with the family's own attention block and residual (techniques/), and its message format (tools.py): reasoning to=self, replies to=user, atem function calls.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:muse_glimmer",
+      "model_type:muse_glimmer_text"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "taps:hidden-states"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "sources": {
+    "core": "../../core/model-template",
+    "split_gated_attention": "techniques/split-gated-attention/code",
+    "normed_sandwich": "techniques/normed-sandwich/code"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "fused-norms",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create",
+  "tool_format": "tools.py:TOOL_FORMAT",
+  "reasoning_format": "tools.py:REASONING_FORMAT"
+}

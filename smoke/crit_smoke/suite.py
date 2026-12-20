@@ -286,6 +286,11 @@ LOCALISER = ("crit diff --package PACKAGE --model MODEL names the first layer wh
              "rounding, its blocks and the plugins they call")
 
 
+# How rounding_or_fault's verdict begins where the rows matched the same tokens prefilled alone.
+BY_LENGTH = "; rounding by the prompt's length"
+CHUNKED = "prefilled alone in the decode's chunking"   # the same tokens as an engine with prefill_continuation scores them
+
+
 def rounding_or_fault(ctx, prompt, continuation, expected):
     """Why a decode comparison failed: (verdict, text for its item). On an engine whose facts say decode_via_prompt,
     the same tokens decoded again with the decode rows through the model's prompt arithmetic (each a one-token prompt
@@ -293,12 +298,14 @@ def rounding_or_fault(ctx, prompt, continuation, expected):
     say the gap was rounding between the decode and prompt arithmetic (verdict "rounding"); rows that still move say
     a fault the paths share: KV writes or reads, positions, masking ("fault"). In relaxed (priced_by_drift), where
     prompt rows may follow the prompt's length and chunking, rows that move from the long prefill but match the same
-    tokens prefilled alone are rounding too (by the prompt's length). None: no verdict."""
+    tokens prefilled alone are rounding too (by the prompt's length): prefilled in the decode's own chunking (the
+    prompt in its chunks, every continuation token a one-token chunk) on an engine whose facts say
+    prefill_continuation, else as one prompt. None: no verdict."""
     if not ctx.client.facts().get("decode_via_prompt"):
         return None, "; the engine offers no decode_via_prompt to tell rounding from a fault"
     try:
         _, rows = ctx.client.score(prompt, continuation, prompt_rows=False, decode_via_prompt=True)
-    except Exception as error:   # the failed comparison stands; the item says why it has no verdict
+    except Exception as error:  # noqa: BLE001 - the item says why it has no verdict
         return None, f"; decoding through the prompt path failed ({type(error).__name__}: {error})"[:600]
     ok, said = compare(rows, expected, ctx.prompt_tolerance)
     if ok:
@@ -310,21 +317,29 @@ def rounding_or_fault(ctx, prompt, continuation, expected):
         # GEMM picked by row count), so a long prefill may round apart from rows decoded one token at a time
         # however right the KV cache is. The same tokens prefilled as one prompt of the decode's own length tell the
         # two apart: rows decoded through the prompt path that match them leave the long prefill's length as the gap,
-        # which causal judges; rows that still move are a fault decode shares with its prompt path.
+        # which causal judges; rows that still move are a fault decode shares with its prompt path. Where the engine
+        # can, those tokens are prefilled in the decode's own chunking (prefill_continuation): a chunked kernel whose
+        # rows follow their chunk's boundaries (a recurrence's tiles) then rounds alike on both, which one prompt
+        # chunked otherwise does not.
+        chunked = bool(ctx.client.facts().get("prefill_continuation"))
+        how = CHUNKED if chunked else "prefilled alone"
         try:
-            prompt_rows, _ = ctx.client.score(list(prompt) + list(continuation))
-        except Exception as error:   # the failed comparison stands as a fault; the item says why
-            return "fault", (f"; fault: decoded through the prompt path the rows still move ({said}), and prefilling "
-                             f"the same tokens alone failed ({type(error).__name__}: {error})")[:800]
-        alone = prompt_rows[len(prompt) - 1:len(prompt) - 1 + len(continuation)]
+            if chunked:
+                _, alone = ctx.client.score(prompt, continuation, prompt_rows=False, prefill_continuation=True)
+            else:
+                prompt_rows, _ = ctx.client.score(list(prompt) + list(continuation))
+                alone = prompt_rows[len(prompt) - 1:len(prompt) - 1 + len(continuation)]
+        except Exception as error:  # noqa: BLE001 - the failed comparison stands as a fault, with why
+            return "fault", (f"; fault: decoded through the prompt path the rows still move ({said}), and the same "
+                             f"tokens {how} failed ({type(error).__name__}: {error})")[:800]
         same, against = compare(rows, alone, ctx.prompt_tolerance)
         if same:
-            return "rounding", (f"; rounding by the prompt's length: decoded through the prompt path the rows move "
+            return "rounding", (f"{BY_LENGTH}: decoded through the prompt path the rows move "
                                 f"from the long prefill ({said}) but match the same {len(prompt) + len(continuation)} "
-                                f"tokens prefilled alone ({against}), so the gap is the repeatable prompt rows' "
+                                f"tokens {how} ({against}), so the gap is the repeatable prompt rows' "
                                 "length and chunking, not the KV cache, positions or masking"
                                 + rounding_suspects(ctx.client.facts()))
-        said = f"{said}; against the same tokens prefilled alone: {against}"
+        said = f"{said}; against the same tokens {how}: {against}"
     return "fault", (f"; fault: decoded through the prompt path the rows still move ({said}): KV cache writes or "
                      "reads, positions or masking, which decode shares with it")
 
@@ -357,11 +372,15 @@ def decoded_against_prefill(ctx, ids, split, steps, expected):
     verdict, why = rounding_or_fault(ctx, ids[:split], ids[split:split + steps], expected)
     if verdict == "rounding" and priced_by_drift(ctx) and within(measured, ROUNDING, ("disagree",)):
         suspects = suspect_plugins(ctx.client.facts())
+        matched, gap = "prefill", "the decode arithmetic's"
+        if why.startswith(BY_LENGTH):   # the rows matched the same tokens prefilled alone, not the long prefill
+            matched = "the same tokens " + (CHUNKED if CHUNKED in why else "prefilled alone")
+            gap = "the long prefill's length and chunking"
         return None, (f"{said}, over the decode limit (mean {limit['mean']} nats, {limit['big_share']:.0%} large, "
                       f"{limit['disagree_share']:.0%} top-1 disagreements; rounding's {ROUNDING['disagree_share']:.0%}); "
                       "passed as rounding priced by crit Eval's drift budget in exactness relaxed: decoded through "
-                      "the prompt path the rows match prefill, so KV, positions and masking are right and the gap is "
-                      "the decode arithmetic's; suspect plugins: " + (", ".join(suspects) or "none the facts name"))
+                      "the prompt path the rows match " + matched + ", so KV, positions and masking are right and the "
+                      "gap is " + gap + "; suspect plugins: " + (", ".join(suspects) or "none the facts name"))
     return f"{steps} tokens decoded after {split}: {said}" + asked_note(ctx, decode=True) + why, None
 
 
@@ -499,7 +518,7 @@ def concurrent(ctx):
     def run(index):
         try:
             together[index] = _reply(ctx, PROMPTS[index])
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - the item fails with the first
             errors.append(error)
     threads = [threading.Thread(target=run, args=(i,)) for i in range(width)]
     for thread in threads:
@@ -574,7 +593,7 @@ def run(client, only=None, profile="loose", long=4096, log=print, budget=300, re
                 state, detail = function(ctx)
             except Unsupported as error:
                 state, detail = "skipped", f"not offered: {error}"
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - a check's error is its failed state, with the cause
                 state, detail = "failed", f"{type(error).__name__}: {error}"[:2000]
         item = {"name": name, "state": state, "detail": detail, "seconds": round(time.perf_counter() - started, 3)}
         items.append(item)

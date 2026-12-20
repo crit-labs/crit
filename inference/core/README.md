@@ -75,7 +75,7 @@ made outside Core. If they would, Core makes it, once, and everything above Core
 library's plugins) reads Core's answer instead of keeping a copy. Core decides:
 
 - **The policy levels:** the exactness levels of an engine's rows and their phases, the exactness settings with the
-  levels each asks (`strict`, the default: row-exact decode rows and exact prompt rows; `relaxed`: repeatable), the
+  levels each asks (`relaxed`, the default: repeatable; `strict`: row-exact decode rows and exact prompt rows), the
   label of the setting an engine's levels keep, and the quality modes, which ask no level (`crit_plugins.exactness`).
   crit_kernels reads a kernel.json against these levels; it does not define them.
 - **The engine's policy:** what one load gives its plugins (its kernel tuning, its decisions record, the exactness,
@@ -143,10 +143,10 @@ cmake --build build/consumer
 ctest --test-dir build/consumer --output-on-failure
 ```
 
-The SDK is version 0.31.0. Include `<crit/core.h>` and link the installed target:
+The SDK is version 0.32.0. Include `<crit/core.h>` and link the installed target:
 
 ```cmake
-find_package(critCore 0.31.0 EXACT CONFIG REQUIRED)
+find_package(critCore 0.32.0 EXACT CONFIG REQUIRED)
 target_link_libraries(your_engine PRIVATE crit::core)
 ```
 

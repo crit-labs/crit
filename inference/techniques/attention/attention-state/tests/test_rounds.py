@@ -64,6 +64,24 @@ class RoundSlotTests(PluginTestCase):
         for sequence in "ab":
             self.assertNotIn(pool.dump, pool.table(sequence))
 
+    def test_a_bound_slot_grows_between_rounds(self):
+        """grow(): a slot bound to what its sequence holds and its next round (a model that admits on actual use)
+        takes more pages as its rows do, and a round then writes where its table says instead of the dump page."""
+        pool = self.pool()
+        self.prefill(pool, "a", 20)
+        pool.bind(0, "a", 24)
+        self.assertEqual(len(pool.table("a")), 2)
+        self.assertEqual(pool.reserve(self.round(1, 3, [30])).tolist(), [pool.dump * pool.page] * 4)   # past 24
+        free = pool.free_pages()
+        pool.grow(0, 40)
+        self.assertEqual((len(pool.table("a")), free - pool.free_pages()), (3, 1))
+        self.assertEqual(pool.reserve(self.round(1, 3, [30])).tolist(), self.expected(pool, "a", range(30, 34)))
+        self.assertEqual(pool.round_tables[0, 3:].unique().tolist(), [pool.dump])
+        pool.grow(0, 33)                                    # below its capacity: nothing taken, nothing lowered
+        self.assertEqual((len(pool.table("a")), int(pool.round_capacity[0])), (3, 40))
+        with self.assertRaisesRegex(ValueError, "holds no sequence"):
+            pool.grow(1, 40)
+
     def test_a_round_commits_its_lengths_on_the_device_and_unbind_reads_them_back(self):
         pool = self.pool()
         self.prefill(pool, "a", 20)

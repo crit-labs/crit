@@ -32,6 +32,12 @@
         "gated": false, "kernel_id": 3, "caps": 0, "config_names": ["relu2"],
         "formula": "relu(up)^2 of an ungated block, whose gate_up holds the up rows alone",
         "absent": {"gguf": "no GGUF converter writes ungated experts"}
+      },
+      "clamped_silu": {
+        "gated": true, "kernel_id": 4, "caps": 2, "config_names": [],
+        "formula": "silu(min(gate, cap_g)) * clamp(up, -cap_u, cap_u), caps (cap_g, cap_u) > 0",
+        "absent": {"declared": "the declared order is SwiGLU's and relu2's",
+                   "cpu": "the CPU tier's C++ computes SwiGLU and relu2 bundles"}
       }
     }
   },

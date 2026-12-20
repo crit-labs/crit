@@ -148,12 +148,13 @@ def _bytes_per_pass(room, model):
     found = _positive(room.get("bytes_per_pass"))
     if found:
         return found, "headroom.bytes_per_pass"
+    from crit_core.model import ModelSourceError
     try:
         from crit_eval import EVAL_DIR
         from crit_eval.limits.context import pass_bytes
         settings = json.loads((EVAL_DIR / "protocol.json").read_text(encoding="utf-8"))["context"]
         found = _positive(pass_bytes(Path(model), float(settings["kv_bytes_per_element"])))
-    except Exception:  # no Eval checkout, no weight headers, or a model this host cannot read: unknown
+    except (ImportError, ModelSourceError):  # no Eval installed, or no model at the run's path on this host: unknown
         found = None
     return (found, "model files (crit_eval.limits.context.pass_bytes)") if found else (None, None)
 
@@ -164,10 +165,11 @@ def _draft_bytes(room, model):
     found = _positive(room.get("draft_bytes_per_step"))
     if found:
         return found, "headroom.draft_bytes_per_step"
+    from crit_core.model import ModelSourceError
     try:
         from crit_eval.limits.context import draft_step_bytes
         found = _positive(draft_step_bytes(Path(model)))
-    except Exception:  # no Eval checkout, no draft layers, or a model this host cannot read: unknown
+    except (ImportError, ModelSourceError):  # no Eval installed, or no model at the run's path on this host: unknown
         found = None
     return (found, "model files (crit_eval.limits.context.draft_step_bytes)") if found else (None, None)
 
@@ -565,7 +567,7 @@ CRIT_FIELDS = {"plan_id", "segment_id", "created_at", "request_sha256", "inputs"
 
 
 OPTIONAL = {"supersedes", "estimated_limits", "forecast_justification", "weakest", "review", "prompt_activations",
-            "round", "engine", "kv_bytes_per_token", "retroactive"}
+            "round", "engine", "kv_bytes_per_token", "retroactive", "options", "fallbacks"}
 # A plan for an external engine (crit.run.external) says so: its candidate declares configuration.engine, and its rungs
 # name levers by technique or kernel taken into the engine's own code, not by plugin.
 EXTERNAL = "external"
@@ -668,6 +670,29 @@ def objective(number, last=False, origin=False, external=False):
             "eval": ladder.rung(number, last, origin)}
 
 
+FALLBACK_KINDS = ("kernels", "plain_steps")   # what a plan's fallbacks name: crit kernels, plain-step paths
+PLAIN_PATHS = ("rounds", "prompts")           # crit_plugins.policy.PLAIN_PATHS
+
+
+def fallbacks_field(value):
+    """A plan's fallbacks: the fallbacks its candidate is built to take, each with why, {"kernels": {kernel id: why},
+    "plain_steps": {"rounds" or "prompts": why}}. serve --check's fallbacks check refuses a candidate whose engine
+    facts record one the plan does not name (crit.run.checks.fallbacks)."""
+    if not isinstance(value, dict) or not value or not set(value) <= set(FALLBACK_KINDS):
+        raise ValueError("fallbacks names the fallbacks the planned candidate takes, each with why: {\"kernels\": "
+                         "{kernel id: why}, \"plain_steps\": {\"rounds\" or \"prompts\": why}}")
+    for kind, named in value.items():
+        if not isinstance(named, dict) or not named:
+            raise ValueError(f"fallbacks.{kind} maps each fallback to why the candidate takes it")
+        if kind == "plain_steps" and not set(named) <= set(PLAIN_PATHS):
+            raise ValueError(f"fallbacks.plain_steps names the paths a model runs through step() "
+                             f"({', '.join(PLAIN_PATHS)})")
+        for name, why in named.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"fallbacks.{kind} names each fallback by its id")
+            text(why, f"fallbacks.{kind}.{name} (why the candidate takes it)", 2000)
+
+
 def _fields(data):
     """Fields, types and text limits; unknown keys are refused."""
     keys(data, FIELDS, OPTIONAL)
@@ -694,6 +719,14 @@ def _fields(data):
             raise ValueError("kv_bytes_per_token is the device bytes one more token of context takes in the planned "
                              "engine's KV pools, as its plugins resolve them before a load (crit plugins resolve; the "
                              "engine facts' kv_bytes_per_token once it loads): a positive integer")
+    if "options" in data:
+        options = data["options"]
+        if (not isinstance(options, dict) or not options
+                or not all(isinstance(plugin, str) and isinstance(row, dict) and row for plugin, row in options.items())):
+            raise ValueError("options maps plugin ids to the options the planned candidate sets otherwise than its "
+                             "parent ({plugin: {option: value}}), from which crit projects its prompt step")
+    if "fallbacks" in data:
+        fallbacks_field(data["fallbacks"])
     if "forecast_justification" in data:
         text(data["forecast_justification"], "forecast_justification", 8000)
     if "review" in data:
@@ -1378,15 +1411,15 @@ def _gate_repairs(plan):
     return sorted(named)
 
 
-def _newest_checks(root, candidate_id, gate):
-    """The candidate's newest check record of `gate` per case (crit run ... check --from-eval, serve --check, check
-    --record), {case_id: (path, record)}, the records in the order crit numbered them."""
-    newest = {}
+def _gate_checks(root, candidate_id, gate):
+    """The candidate's check records of `gate` (crit run ... check --from-eval, serve --check, check --record), [(case_id,
+    path, record)] in the order crit numbered them."""
+    found = []
     for path in sorted(safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}/checks").glob("check-*.json")):
         value = read_json(path)
         if value.get("gate") == gate:
-            newest[value.get("case_id")] = (path, value)
-    return newest
+            found.append((value.get("case_id"), path, value))
+    return found
 
 
 def _memory_failed_benchmarks(root, run, candidate_id):
@@ -1406,10 +1439,11 @@ def _memory_failed_benchmarks(root, run, candidate_id):
 
 def _check_repairs(plan):
     """The checks crit run requires that the plan's requirement levers repair (serves "check:NAME"): {NAME: the
-    parent's newest NAME check of each case that failed, {path, sha256, check_id, case_id, recorded_by}}; resources
-    also by the parent's benchmarks below the run's memory headroom ({path, sha256, benchmark_id, case_id,
-    recorded_by}), when no check of it failed. A named check that is not a required one, that the parent has no record
-    of, or whose newest records all did not fail is refused."""
+    parent's failed NAME checks, {path, sha256, check_id, case_id, recorded_by}}; resources also by the parent's
+    benchmarks below the run's memory headroom ({path, sha256, benchmark_id, case_id, recorded_by}), when no check of
+    it failed. Any failed record counts, not only a case's newest: crit run measure keeps a failed check lasting
+    whatever passed after it (measure.unqualified), so the parent's engine returns only as a repair. A named check
+    that is not a required one, that the parent has no record of, or none of whose records failed is refused."""
     named = {lever["serves"][len(CHECK_REPAIR):] for lever in plan.data["levers"]
              if lever.get("kind") == "requirement" and str(lever.get("serves", "")).startswith(CHECK_REPAIR)}
     if not named:
@@ -1423,8 +1457,8 @@ def _check_repairs(plan):
         raise ValueError("A check repair names a failed check of the parent: the run's first plan has none")
     found, unfailed, unrecorded = {}, [], False
     for name in sorted(named):
-        newest = _newest_checks(plan.root, plan.parent, name)
-        failed = [(case, path, value) for case, (path, value) in sorted(newest.items()) if value.get("status") == "failed"]
+        records = _gate_checks(plan.root, plan.parent, name)
+        failed = [(case, path, value) for case, path, value in records if value.get("status") == "failed"]
         if not failed and name == "resources":
             # A benchmark fails resources by its own memory samples (records.series_gates: free host or device memory
             # below the run's headroom), with no failed check record: select refuses the parent all the same.
@@ -1433,9 +1467,9 @@ def _check_repairs(plan):
                 found[name] = measured
                 continue
         if not failed:
-            unrecorded |= not newest
-            unfailed.append(f"{name} (" + ("; ".join(f"its newest, {path.stem} for {case}, {value.get('status')}"
-                                                   for case, (path, value) in sorted(newest.items()))
+            unrecorded |= not records
+            unfailed.append(f"{name} (" + ("; ".join(f"{path.stem} for {case}, {value.get('status')}"
+                                                   for case, path, value in records)
                                            or f"no {name} check recorded") + ")")
             continue
         found[name] = [{"path": path.relative_to(plan.root).as_posix(), "sha256": file_sha(path),
@@ -1443,7 +1477,7 @@ def _check_repairs(plan):
                         "recorded_by": (value.get("extensions") or {}).get("recorded_by")} for case, path, value in failed]
     if unfailed:
         raise ValueError(f"A check repair names checks {plan.parent} did not fail: " + "; ".join(unfailed) +
-                         f". {CHECK_REPAIR}NAME repairs a check whose newest record of {plan.parent} failed"
+                         f". {CHECK_REPAIR}NAME repairs a check a record of {plan.parent} failed"
                          + (f"; record its checks first (crit run ... check --candidate {plan.parent} --from-eval)"
                             if unrecorded else ""))
     return found
@@ -1533,6 +1567,37 @@ def _check_review(plan):
                              f"{facts_review['plan_id']}: plan it again (same id) or give review.levers.{largest} "
                              "evidence and structure: the other kernel structure or vendor library measured on it")
         _evidence_file(root, row["evidence"], f"review {largest}")
+
+
+def planned_configuration(parent, options):
+    """The parent's configuration with a plan's options set over its plugins' options."""
+    plugins = dict(parent.get("plugins") or {})
+    merged = {plugin: dict(row) for plugin, row in (plugins.get("options") or {}).items()}
+    for plugin, row in options.items():
+        merged[plugin] = {**merged.get(plugin, {}), **row}
+    return {**parent, "plugins": {**plugins, "options": merged}}
+
+
+def _check_steps(plan):
+    """A build plan that states the options its candidate sets otherwise than its parent (options) has its prompt step
+    projected from the parent's records (crit.run.projection): a step no budget can shorten past this host's GPU
+    watchdog is refused, one that passes the watchdog, the cancel grace or the room the parent left for its step arena
+    is a warning naming the figure and the chunk that fits; the projection is in the plan's inputs."""
+    options = plan.data.get("options")
+    if not options or plan.first or plan.decision != "build" or plan.data.get("engine") == EXTERNAL:
+        return
+    from crit_core.machine import step_time_limit
+    from . import projection
+    folder = safe_path(plan.root, f"candidates/{plan.parent}")
+    parent = projection.parent_record(folder)
+    constraints = plan.run["spec"]["hardware_constraints"]
+    found = projection.project(parent, planned_configuration(parent["configuration"], options),
+                               constraints["kv_tokens"], constraints["vram_headroom_bytes"], step_time_limit())
+    plan.inputs["step_projection"] = found
+    if found["state"] == "refused":
+        raise ValueError(f"The plan's prompt step is refused before any code: {found['detail']}")
+    if found["state"] in ("warned", "unavailable"):
+        plan.warnings.append(f"step projection ({found['state']}): {found['detail']}")
 
 
 def _check_supersedes(plan):
@@ -1814,7 +1879,7 @@ CHECKS = (_check_decision, _check_gap_names, _check_answered_gaps, _check_stated
           _check_measured_only,
           _prioritize, _check_levers, _check_forecast, _check_forecast_priorities, _check_reach, _check_objective,
           _check_review, _check_activations, _check_round, _check_stale_rejections, _check_cpu_tier,
-          _check_lever_sources, _check_supersedes)
+          _check_lever_sources, _check_supersedes, _check_steps)
 
 
 def _reach(root, data, facts, computed, forecast, needed, warnings):

@@ -93,6 +93,7 @@ class PromptGraphs:
         self._observer = getattr(parts, "observer", None) if parts is not None else None
         self.slot_calls = {}  # bucket -> the slots its capture called (each replay counts as a call of each)
         self.problems = self._problems()
+        self._record()
         self.graphs = {}      # bucket -> (graph, its output)
         self.captured_bytes, self._planned = 0, 0
         self._engine_pool = getattr(getattr(parts, "context", None), "graphs", None)
@@ -167,9 +168,17 @@ class PromptGraphs:
 
     # Capturing --------------------------------------------------------------------------------------------------------
 
+    def _record(self):
+        """On a GPU, a selection with prompt_problems runs its chunks through the model's step(): a fallback, recorded
+        with the problems (crit_plugins.policy.record_plain_steps)."""
+        if self.problems and self.device.type == "cuda":
+            from .policy import record_plain_steps
+            record_plain_steps("prompts", self.problems)
+
     def prepare(self):
         """Capture every bucket where the selection can (a GPU, no prompt_problems); returns the buckets captured."""
         self.problems = self._problems()
+        self._record()
         if self.problems or self.device.type != "cuda":
             return []
         for bucket in self.buckets:

@@ -611,8 +611,11 @@ class Assembly:
         and the engine facts a plugin knows of its own work (a plugin object's optional facts(), such as the
         projections plugin's prompt_activations), the first plugin in creation order winning a key; and the
         approximations its options set (approximations(): an option whose manifest says it approximates the model,
-        set to a value that does), which Eval's drift and an ablation judge by quality, not speed alone."""
+        set to a value that does), which Eval's drift and an ablation judge by quality, not speed alone; and the
+        fallbacks it took: kernels with source fallback (crit_plugins.kernels) and plain_steps (the paths its model
+        runs through step() instead of a captured graph, crit_plugins.policy.record_plain_steps)."""
         from .kernels import loaded
+        from .policy import plain_steps
         found = {}
         for plugin_id in self.order:
             report = getattr(self.instances.get(plugin_id), "facts", None)
@@ -626,6 +629,10 @@ class Assembly:
         kernels = {name: record for name, record in loaded().items() if set(record.get("plugins") or ()) & set(self.order)}
         if kernels:
             found["kernels"] = kernels
+        # The paths its model runs through step() instead of a captured graph, and why (crit_plugins.policy).
+        plain = plain_steps()
+        if plain:
+            found["plain_steps"] = plain
         # The exactness the engine asks and what its plugins' rows keep (exactness()).
         kept = self.exactness()
         if kept is not None:
@@ -642,10 +649,10 @@ class Assembly:
         none of the rows' numbers in). A plugin that computes the rows' numbers (crit_plugins.exactness.computes_rows:
         a slot outside COMPUTES_NO_ROWS) and leaves a phase out is unstated there: no level is proven for it, so the
         setting is relaxed. Otherwise the setting is crit_plugins.exactness.label over each phase's lowest of the
-        level asked and the levels stated (a phase neither names counted at strict's level). None where the
+        level asked and the levels stated (a phase neither names counted at the default setting's level). None where the
         configuration asks nothing and no plugin states or leaves out a level. A level that does not exist is the
         plugin's error (PluginError)."""
-        from .exactness import LEVELS, PHASES, SETTING_LEVELS, label, unstated
+        from .exactness import DEFAULT_EXACTNESS, LEVELS, PHASES, SETTING_LEVELS, label, unstated
         from .kernels import exactness as asked_levels
         slots = {}
         for slot, plugin_id in self.use.items():
@@ -679,7 +686,7 @@ class Assembly:
             found["setting"] = "relaxed"
             return found
         kept = {phase: min([level for level in ((asked or {}).get(phase), found.get(phase)) if level]
-                           or [SETTING_LEVELS["strict"][phase]], key=LEVELS.index) for phase in PHASES}
+                           or [SETTING_LEVELS[DEFAULT_EXACTNESS][phase]], key=LEVELS.index) for phase in PHASES}
         found["setting"] = label(kept)
         return found
 
@@ -907,7 +914,7 @@ def assemble(selection, registry, context=None, facts=(), budget=None, device=No
     except BaseException:
         try:
             assembly.close()
-        except BaseException:  # noqa: BLE001 - the creation failure is the one to report
+        except BaseException:  # noqa: BLE001, S110 - the creation failure is the one raised
             pass
         raise
     return assembly

@@ -102,6 +102,23 @@ class DecoderTests(t.Layout):
         self.assertLess(max(abs(a - b) for a, b in zip(via, scored)), 0.25, (via, scored))
         self.assertLess(max(abs(a - b) for a, b in zip(via, plain)), 0.25, (via, plain))
 
+    def test_a_score_on_the_decode_path_chunks_the_text_as_decode_via_prompt_runs_it(self):
+        # Score path "decode" (info's prefill_continuation): the prompt in its spans, then every continuation token a
+        # one-token prompt chunk, as a replay asking decode_via_prompt runs them; crit smoke compares a decode's rows
+        # with these, the same tokens prefilled in the decode's own chunking.
+        model = self.engine.model
+        self.assertIs(model.info()["prefill_continuation"], True)
+        self.assertIn("decode", model.info()["score_paths"])
+        prompt, continuation = self.prompts(2, 21)
+        continuation = continuation[:12]
+        rows = []
+        self.engine.generate(prompt, len(continuation), stop_tokens=[], replay=continuation, sampling=GREEDY,
+                             logprobs=1, decode_via_prompt=True, on_tokens=lambda _tokens, found: rows.extend(found))
+        via = [logprob for logprob, _ in rows]
+        scored = self.engine.score(prompt + continuation, len(prompt), "decode", top_k=1)
+        self.assertEqual(len(scored.target), len(continuation))
+        self.assertLess(max(abs(a - b) for a, b in zip(via, scored.target)), 1e-3, (via, scored.target))
+
     def test_a_selection_without_a_slot_the_layout_calls_is_refused_before_load(self):
         from crit_plugins import PluginError
         from crit_core.engine import load
@@ -163,8 +180,9 @@ class GgufDenseDecoderTests(t.GgufEngines, DecoderTests):
         found = self.engine.facts
         self.assertIn("Q8_0", found["gguf_formats"], found)
         self.assertIn("bf16", found["gguf_formats"], found)   # the F32 matrices, dense
-        engine = load(self.package, self.model, {"plugins": self.selection(), "quality_mode": "preserve"},
-                      device=self.device)
+        # strict, named: the default setting is relaxed, whose prompt rows need not have the decode rows' bits
+        engine = load(self.package, self.model, {"plugins": self.selection(), "quality_mode": "preserve",
+                                                 "exactness": "strict"}, device=self.device)
         self.engines.append(engine)
         facts = engine.facts
         self.assertEqual(facts["row_invariance"]["prompt_exact"], True, facts)

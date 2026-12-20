@@ -39,10 +39,12 @@ gx::Layout layout_of(c10::ArrayRef<int64_t> v) {
         std::memcpy(&L.up_cap, &up_bits, sizeof(float));
     }
     TORCH_CHECK(v[0] >= 0 && v[0] <= 7, "unknown format ", v[0]);
-    TORCH_CHECK(L.activation >= 0 && L.activation <= 3, "unknown activation ", L.activation,
-                " (0 silu, 1 gelu_tanh, 2 softcapped_silu, 3 relu2: ungated, the up rows in the gate's place)");
-    TORCH_CHECK((L.activation == 2) == (v.size() == 15) && (L.activation != 2 || (L.gate_cap > 0 && L.up_cap > 0)),
-                "softcapped_silu, and only it, takes two positive caps after the activation");
+    TORCH_CHECK(L.activation >= 0 && L.activation <= 4, "unknown activation ", L.activation,
+                " (0 silu, 1 gelu_tanh, 2 softcapped_silu, 3 relu2: ungated, the up rows in the gate's place, "
+                "4 clamped_silu)");
+    const bool capped = L.activation == 2 || L.activation == 4;
+    TORCH_CHECK(capped == (v.size() == 15) && (!capped || (L.gate_cap > 0 && L.up_cap > 0)),
+                "softcapped_silu and clamped_silu, and only they, take two positive caps after the activation");
     return L;
 }
 gx::Items items_of(const torch::Tensor& slot, const torch::Tensor& routes, const torch::Tensor& count) {

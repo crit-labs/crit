@@ -27,7 +27,7 @@ torch, transformers, GREEDY = t.torch, t.transformers, t.GREEDY
 try:
     from eagle.model.cnets import Model as Official
     from eagle.model.configs import EConfig
-except Exception:   # the EAGLE authors' repository, not one of crit's dependencies
+except ImportError:   # the EAGLE authors' repository, not one of crit's dependencies
     Official = EConfig = None
 
 TARGET = dict(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4,

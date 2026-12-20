@@ -23,7 +23,7 @@ class RunServeTests(MeasureFixture, unittest.TestCase):
         def run():
             try:
                 out["result"] = served.serve(self.store, self.run_id, candidate, port=0, ready=bound, stop=stop)
-            except BaseException as exc:  # reported by the test
+            except BaseException as exc:  # noqa: BLE001 - reported by the test
                 out["error"] = exc
                 ready.set()
         thread = threading.Thread(target=run)
@@ -98,6 +98,36 @@ class CoreItemsTests(unittest.TestCase):
         self.assertIn("2 kernel compiles or extension builds after load", item["detail"])
         self.assertIn("k.prompt(x: *bf16) constexprs BLOCK=64", item["detail"])
         self.assertEqual(self.items({})["compiles_after_load"]["state"], "unverified")   # an engine Core did not load
+
+    def test_a_reopened_engine_that_decides_otherwise_fails_the_check(self):
+        def report(*rows):
+            return {"decisions": {"record": None, "decisions": [
+                {"plugin": plugin, "name": name, "key": {"device": "gpu", "width": 3}, "choice": choice,
+                 "source": source} for plugin, name, choice, source in rows]}}
+        # The first open at the run's context and the reopen at the lower one measured the misses path again, and a
+        # near-tie went the other way: the reopened engine serves at another speed
+        first = report(("expert-offload", "misses", "cpu", "measured"), ("rounds", "width-costs:rate", [1, 2], "measured"))
+        reopened = report(("expert-offload", "misses", "link", "measured"),
+                          ("rounds", "width-costs:rate", [1, 2], "measured"))
+        item = self.items(first, reopened)["decisions_alike"]
+        self.assertEqual(item["state"], "failed")
+        self.assertIn('expert-offload.misses chose "cpu" at load 1 and "link" at load 2', item["detail"])
+        self.assertIn("crit plugins decisions PACKAGE", item["detail"])
+        # Alike, but measured: the next process may part
+        alike = self.items(first, first)["decisions_alike"]
+        self.assertEqual(alike["state"], "unverified")
+        self.assertIn("2 decisions measured at load, without the package's record: expert-offload.misses (load 1, 2)",
+                      alike["detail"])
+        recorded = report(("expert-offload", "misses", "cpu", "recorded"))
+        self.assertEqual(self.items(recorded, recorded)["decisions_alike"]["state"], "passed")
+        self.assertEqual(self.items({"decisions": {"decisions": []}})["decisions_alike"]["state"], "passed")
+        self.assertEqual(self.items({})["decisions_alike"]["state"], "unverified")
+        # A decision keyed otherwise at the lower context (spans: keyed by the context) is no parting
+        lower = {"decisions": {"decisions": [{"plugin": "model-template", "name": "spans", "key": {"context": 49152},
+                                              "choice": {"c": 0.4}, "source": "recorded"}]}}
+        upper = {"decisions": {"decisions": [{"plugin": "model-template", "name": "spans", "key": {"context": 200000},
+                                              "choice": {"c": 0.5}, "source": "recorded"}]}}
+        self.assertEqual(self.items(upper, lower)["decisions_alike"]["state"], "passed")
 
     def test_a_drafting_engine_that_keeps_none_of_its_drafts_fails_the_check(self):
         def drafts(rounds, accepted, drafted=None):
@@ -394,6 +424,50 @@ class PlanKvTests(unittest.TestCase):
         self.assertIn("29,952 bytes a token, the candidate's plan budgeted 12,288 (2.44x)", detail)
         self.assertEqual(plan_kv(29952, {"kv_bytes_per_token": 29952})[0], "passed")
         self.assertEqual(plan_kv(29952, {})[0], "failed")
+
+
+
+class FallbackTests(unittest.TestCase):
+    """serve --check refuses a candidate whose engine facts record a fallback its plan does not name."""
+
+    FACTS = {"kernels": {"grouped-experts": {"source": "fallback", "reason": "RuntimeError: nvcc not found"},
+                         "row-ops:untuned": {"source": "fallback", "reason": "a shape it does not cover"},
+                         "decode-gemv": {"source": "tuned"}},
+             "plain_steps": {"rounds": ["moe-experts in experts does not provide rounds:experts"]}}
+
+    def test_an_unplanned_fallback_fails_and_a_named_one_passes(self):
+        from crit.run.checks import fallbacks
+        state, detail = fallbacks(None, self.FACTS)
+        self.assertEqual(state, "failed")
+        self.assertIn("kernel grouped-experts runs its fallback (RuntimeError: nvcc not found)", detail)
+        self.assertIn("kernel row-ops:untuned runs its fallback", detail)
+        self.assertIn("the rounds run through the model's step() (moe-experts", detail)
+        self.assertNotIn("decode-gemv", detail)
+        # Naming the kernel (by its id, the untuned record too) and the path passes, and says what it takes.
+        planned = {"kernels": {"grouped-experts": "no kernel for this format yet", "row-ops": "a shape it lacks"},
+                   "plain_steps": {"rounds": "the experts' file tier cannot be captured"}}
+        state, detail = fallbacks(planned, self.FACTS)
+        self.assertEqual(state, "passed", detail)
+        self.assertIn("kernel grouped-experts", detail)
+        # One left out still fails, naming only it.
+        state, detail = fallbacks({"kernels": planned["kernels"]}, self.FACTS)
+        self.assertEqual(state, "failed")
+        self.assertNotIn("grouped-experts", detail)
+        self.assertEqual(fallbacks(None, {"kernels": {"decode-gemv": {"source": "built"}}})[0], "passed")
+        self.assertEqual(fallbacks(None, {})[0], "passed")
+
+    def test_a_plan_names_its_fallbacks_each_with_why(self):
+        from crit.run import plans
+        required = dict.fromkeys(plans.FIELDS)
+        # A well-formed field passes its own check: the next check refused is the empty skeleton's decision.
+        with self.assertRaisesRegex(ValueError, "decision is build or stop"):
+            plans._fields({**required, "fallbacks": {
+                "kernels": {"grouped-experts": "no kernel for MXFP4 yet"},
+                "plain_steps": {"prompts": "the indexer plans a chunk on the host"}}})
+        for wrong in ({}, {"kernel": {"a": "b"}}, {"kernels": {}}, {"plain_steps": {"decode": "why"}},
+                      {"kernels": {"grouped-experts": ""}}, ["grouped-experts"]):
+            with self.assertRaisesRegex(ValueError, "fallbacks", msg=wrong):
+                plans._fields({**required, "fallbacks": wrong})
 
 
 if __name__ == "__main__":

@@ -214,6 +214,10 @@ class FileStore:
         self._reads = None
         self.counted = {"host_hits": 0, "file_reads": 0, "retained": 0, "dropped": 0}
 
+    def region(self):
+        """A file tier holds no region the device reads in place: RuntimeError, as the link's trials expect."""
+        raise RuntimeError("a file tier's bundles live in its file: the device cannot read them in place")
+
     def put(self, layer, expert, bundle, compressed=None):
         data = bundle.detach().contiguous().cpu().numpy().tobytes() if hasattr(bundle, "numpy") else bytes(bundle)
         if len(data) != self.bundle_bytes:
@@ -323,8 +327,8 @@ class ExpertOffload:
         self.miss_trials = None    # each timed batch's microseconds a missed expert, the uncounted first included
         self.link_us = None        # microseconds the link takes a bundle, measured at open() (a mapped store on CUDA)
         self.link_trials = None    # each timed batch's microseconds a bundle over the link, the uncounted first included
-        self.activation = "silu"   # the blocks' gate (activate): silu; gelu_tanh or softcapped_silu (caps) in the
-        self.caps = None           # tensor arithmetic
+        self.activation = "silu"   # the blocks' gate (activate): silu; gelu_tanh, softcapped_silu or clamped_silu
+        self.caps = None           # (caps) in the tensor arithmetic
         self.reasons = {}
         self.bundle_layout = None
         self.formats = None        # gguf: {layer: (gate_up type, down type)}, as the checkpoint stores each layer
@@ -368,10 +372,10 @@ class ExpertOffload:
         return primitives.gated(self.activation)
 
     def activate(self, name, caps=None):
-        """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh or softcapped_silu
-        with caps (gate, up) (experts:activations), before open(). The CPU tier computes SwiGLU blocks alone, so a
-        block gated otherwise has its misses copied over the link and every row in the kernel's tensor arithmetic
-        (GGUF experts: silu and gelu_tanh)."""
+        """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh, or softcapped_silu
+        or clamped_silu with caps (gate, up) (experts:activations), before open(). The CPU tier computes SwiGLU blocks
+        alone, so a block gated otherwise has its misses copied over the link and every row in the kernel's tensor
+        arithmetic (GGUF experts: silu, gelu_tanh and clamped_silu, on the device and in the CPU tier)."""
         primitives.check_activation(name, caps, "expert-offload")
         if self.part is not None:
             raise ValueError("the blocks' activation is set before open()")
@@ -848,7 +852,8 @@ class ExpertOffload:
             fill_blocks=int(self._option("fill_blocks")), side_swaps=bool(self._option("side_swaps")),
             rows=int(self._option("round_rows")), max_slots=self._max_slots(lend), owner="expert-offload",
             ring_slots=self.settings.get("ring_slots"),   # 0 in a settings file: a decode-only cache (tests)
-            link_layers=self.link_layers, link_slots=reserve)
+            link_layers=self.link_layers, link_slots=reserve,
+            victims=self._option("victims") if self.policy == "recent" else "recent")
         if self._elastic():
             # A giver: the device keeps its headroom and a prompt step's room (crit_plugins.memory's step frames).
             self.memory.give(f"expert-offload:{id(self)}", self._release, self._regrow, rank=COPIES,
@@ -1031,7 +1036,7 @@ class ExpertOffload:
         try:
             from crit_plugins.kernels import load_kernel
             self.kernel, self.kernel_reason = load_kernel(name, folder=self.code["folder"]), None
-        except Exception as error:   # the plugin refuses below: there is no exact fallback fast enough to serve
+        except Exception as error:  # noqa: BLE001 - the plugin refuses below, with the reason
             self.kernel, self.kernel_reason = None, str(error).splitlines()[0] if str(error) else type(error).__name__
         if self.kernel is None:
             raise RuntimeError(f"expert-offload runs on crit's {name} kernel, which is not here "
@@ -1039,9 +1044,8 @@ class ExpertOffload:
 
     def _part(self, format, hidden, inter, declared=False):
         if format == "gguf":   # gguf-rows over the slots (the CPU tier's GGUF rows are its declared order)
-            if self.caps is not None:
-                raise ValueError("expert-offload: GGUF experts are gated by silu or gelu_tanh, not softcapped_silu")
-            return self.code["gguf"].GgufRoutes(self.kernel, self.bundle_layout, activation=self.activation)
+            return self.code["gguf"].GgufRoutes(self.kernel, self.bundle_layout, activation=self.activation,
+                                                caps=self.caps)
         dispatch = self.code["dispatch"]
         # A call's route rows are scratch (the engine's: Core's): the prompt chunk sizes a server meets cost the
         # largest call's rows, not a set each, in bytes every other plugin's calls compute in too.
@@ -1086,11 +1090,11 @@ class ExpertOffload:
                 gguf = c["gguf"]
                 tier = gguf.GgufCpuTier(self.bundle_layout, self.shape[1],
                                         gguf.tier_splits(self.kernel, self.bundle_layout, self.device),
-                                        activation=self.activation)
+                                        activation=self.activation, caps=self.caps)
             else:
                 tier = c["cpu_tier"].CpuTier(hidden, inter, format, c["arithmetic"], c["quantized"], native=True,
                                              workers=o["workers"], pin=o["pin"], gated=self.gated)
-        except Exception as error:   # no native tier here: misses over the link
+        except Exception as error:  # noqa: BLE001 - misses over the link, in facts' reasons
             self.reasons["misses"] = f"the native CPU tier does not build: {str(error).splitlines()[0]}"
             return False
         layers, experts = self.shape[0], self.shape[1]
@@ -1203,7 +1207,7 @@ class ExpertOffload:
         import torch
         try:
             _, mapped = self.store.region()
-        except Exception:   # a store the device cannot read in place (a file tier)
+        except RuntimeError:   # a store the device cannot read in place (a file tier says so)
             return None
         if mapped is None or self.device.type != "cuda":
             return None
@@ -1521,8 +1525,10 @@ class ExpertOffload:
         for save in (self.save_profile, self.save_trace):
             try:
                 save()
-            except Exception:   # a profile or trace that cannot be written never keeps the engine from closing
-                pass
+            except Exception as error:  # noqa: BLE001 - a profile or trace never keeps the engine from closing; said
+                import sys
+                print(f"expert-offload: {save.__name__} failed at close ({type(error).__name__}: {error})",
+                      file=sys.stderr)
         if self._elastic():
             self.memory.ungive(f"expert-offload:{id(self)}")
         if self.dispatch is not None:

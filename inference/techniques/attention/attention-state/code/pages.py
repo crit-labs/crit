@@ -765,6 +765,28 @@ class KVPool:
         self.bound[slot], self.slot_of[sequence] = sequence, slot
         self.device_tables.pop(sequence, None)
 
+    def grow(self, slot, capacity):
+        """Round slot `slot`'s sequence takes its pages up to `capacity` positions now, past bind's (crit_plugins.rounds
+        Rounds.grow: a model that admits on actual use grows its slots between rounds as their rows do); a capacity
+        below the slot's leaves it. The pages added are new, so none is shared. Outside a capture."""
+        if slot not in self.bound:
+            raise ValueError(f"round slot {slot} holds no sequence")
+        sequence = self.bound[slot]
+        table, capacity = self._table(sequence), int(capacity)
+        if capacity > self.table_pages * self.page:
+            raise ValueError(f"a capacity of {capacity} positions is past the pool's page tables "
+                             f"({self.table_pages * self.page} positions: KVPool positions)")
+        logical = math.ceil(capacity / self.page)
+        while len(table) < self._held(logical):
+            table.append(self._take())
+        reach = logical if self.sliding else max(logical, len(table))
+        if self.sliding:
+            self.reached[sequence] = max(self.reached[sequence], logical)
+        expanded = self._logical(table, reach)
+        self.round_tables[slot, :len(expanded)].copy_(self.torch.tensor(expanded, dtype=self.torch.int32))
+        self.round_capacity[slot:slot + 1].clamp_(min=capacity)   # on the device: no wait for the slot's capacity
+        self.device_tables.pop(sequence, None)
+
     def unbind(self, slot):
         """Round slot `slot` holds no sequence; its sequence's valid length is read back from the device (one wait) and
         the pages past it are freed. Outside a capture."""

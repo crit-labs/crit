@@ -44,8 +44,8 @@ def reference_rows(model, ids, dtype, trust_remote_code=False, declared=False, d
     quantized as declared (declared_inputs); None where the checkpoint declares none. device: where the reference runs
     (TF32 off: FP32 is FP32 on a GPU too)."""
     import torch
-    import transformers
-    reference = transformers.AutoModelForCausalLM.from_pretrained(str(model), dtype=dtype,
+    from .models import generating_class
+    reference = generating_class(model, trust_remote_code).from_pretrained(str(model), dtype=dtype,
                                                                   trust_remote_code=trust_remote_code).to(device)
     if declared and not declared_inputs(reference, model):
         return None

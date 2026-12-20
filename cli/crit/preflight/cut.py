@@ -6,7 +6,8 @@ A cut keeps the decoder layers that cover every kind of layer the model has, and
 layers a text model reads: embeddings, head, final norms, the draft (MTP) layer, lookup tables (hashed n-gram rows)
 and the residual's own mixers. Vision and audio towers are left out. Its config.json (and its text_config), its
 quantization configs (config.json's quantization_config, hf_quant_config.json) and its index are rewritten to the
-kept layers: num_hidden_layers, every per-layer list (layer_types and any list as long as the layers), the layer ids
+kept layers: num_hidden_layers, every per-layer list (layer_types and any list as long as the layers) and layer-type
+pattern string (a letter a layer), the layer ids
 lists (ple_layer_ids, numbered from 1; mlp_only_layers, from 0) and every module name or pattern naming a decoder
 layer (renumbered, or dropped with its layer).
 
@@ -121,6 +122,10 @@ class Cut:
         for key, value in list(text.items()):
             if isinstance(value, list) and len(value) == count and key not in ("ple_layer_ids", "mlp_only_layers"):
                 text[key] = [value[i] for i in self.layers]
+        from crit_models.config import LAYER_TYPE_PATTERNS   # a letter a layer: the kept layers' letters
+        for key, _ in LAYER_TYPE_PATTERNS:
+            if isinstance(text.get(key), str) and len(text[key]) == count:
+                text[key] = "".join(text[key][i] for i in self.layers)
         if "num_hidden_layers" in text or not view.layer_types:   # a config that lists its layers' kinds: their count
             text["num_hidden_layers"] = len(self.layers)
         if "ple_layer_ids" in text:

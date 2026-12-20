@@ -1,0 +1,11 @@
+{
+  "schema": "crit-model-checkpoints-v1",
+  "layouts": {
+    "safetensors (transformers names)": [
+      "models/cache/muse-glimmer-model/tests/test_device.py::GlimmerTests"
+    ],
+    "safetensors (a release's own tensor names, which names rules map back)": [
+      "models/cache/muse-glimmer-model/tests/test_device.py::RespelledGlimmerTests"
+    ]
+  }
+}

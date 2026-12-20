@@ -171,9 +171,9 @@ class GroupedExperts:
         return loaded().get(KERNEL, {}).get("reason") or "it did not load"
 
     def activate(self, name, caps=None):
-        """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh or softcapped_silu
-        with caps (gate, up), or relu2, an ungated block (experts:activations), for every layer; before the first
-        forward. The declared arithmetic computes those the table's declared tier does (crit_plugins.primitives)."""
+        """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh, softcapped_silu or
+        clamped_silu with caps (gate, up), or relu2, an ungated block (experts:activations), for every layer; before the
+        first forward. The declared arithmetic computes those the table's declared tier does (crit_plugins.primitives)."""
         from crit_plugins.primitives import check_activation
         check_activation(name, caps, "grouped-experts" + (" arithmetic declared" if self.arithmetic == "declared"
                                                           else ""),

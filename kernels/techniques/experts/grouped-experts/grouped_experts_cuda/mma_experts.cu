@@ -379,6 +379,7 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
                                                         : __fmul_rn(acc[t][n][2 + c], fu[t]);
                     hv[t] = L.activation == 1   ? kc::gelu_tanh_mul(gv, uv)
                             : L.activation == 2 ? kc::softcapped_swiglu(gv, uv, L.gate_cap, L.up_cap)
+                            : L.activation == 4 ? kc::clamped_swiglu(gv, uv, L.gate_cap, L.up_cap)
                             : L.activation == 3 ? kc::relu_mul(gv, uv)
                                                 : kc::swiglu_declared(gv, uv);
                 }
@@ -1549,7 +1550,7 @@ bool common_layout(const Layout& L) {
     return L.bytes > 0 && L.bytes % 16 == 0 && L.hidden % 128 == 0 && L.inter % 128 == 0 && L.hidden >= 128 &&
            L.inter >= 128 && L.gate_up >= 0 && L.down >= 0 && L.gate_up_scale >= 0 && L.down_scale >= 0 &&
            (L.activation == 0 || L.activation == 1 || L.activation == 3 ||
-            (L.activation == 2 && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
+            ((L.activation == 2 || L.activation == 4) && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
            L.gate_up % 16 == 0 && L.down % 16 == 0;
 }
 bool fp4_layout(const Layout& L) {

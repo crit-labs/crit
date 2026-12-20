@@ -1,5 +1,5 @@
 """crit Core for Python: model files, model config and the text layer (tokenizer, chat templates, stops)."""
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 
 
 def cache_home(*parts):

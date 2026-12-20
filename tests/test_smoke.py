@@ -35,11 +35,15 @@ class Toy:
     260 tokens as decode_drift moves decode rows (a chunked recurrence past its scan rows: a long prefill rounds apart
     from the same tokens decoded, a prompt of the decode's own length does not). length_noise moves the prompt rows of
     prompts over 260 tokens (past their first 20 rows) by noise that leaves the text's tokens as likely as before on average (a long prefill's other
-    sum order, rounding apart from its prefixes without a lean).
+    sum order, rounding apart from its prefixes without a lean). tile_rounding moves every prompt row past the first 20
+    that a prompt chunk of more than one token computes, as decode_drift moves decode rows (a chunked recurrence whose
+    rows follow their tiles: a long prefill and the same tokens prefilled as one prompt round apart from the tokens
+    decoded through the prompt path, the same tokens prefilled in the decode's own chunking do not).
     `known` is how sure the model is of PROSE's word pairs (a low one: a noisy checkpoint, which reads the prose at a
     high perplexity itself), and `jitter` moves every logit by up to that much, as an engine's rounding does.
     A score asking decode_via_prompt decodes with the prompt rows' arithmetic: decode_rounding's change goes, a
-    fault (offset, which reads the wrong position) stays."""
+    fault (offset, which reads the wrong position) stays. One asking prefill_continuation prefills the text in the
+    decode's chunking, each continuation token a one-token chunk: no decode row, so no decode fault either."""
 
     def __init__(self, bug=None, known=9.0, jitter=0.0):
         self.bug, self.words, self.last = bug, {}, 0
@@ -61,7 +65,7 @@ class Toy:
     def encode(self, text, special=False):
         return ([BOS] if special else []) + [self.id(w) for w in text.split()]
 
-    def logits(self, ids, p, seen, decode, extra=None, via_prompt=False):
+    def logits(self, ids, p, seen, decode, extra=None, via_prompt=False, one_token=False):
         last = ids[p]
         values = [((t * 2654435761 + last * 97) % 1000) / 2000 for t in range(VOCAB)]
         q = p - 1 if decode and self.bug == "offset" and p >= 3 else p
@@ -82,6 +86,8 @@ class Toy:
             values = [v * (0.9 if decode else 0.8) for v in values]
         if self.bug == "decode_drift" and decode and not via_prompt:
             values = [v * 0.55 for v in values]
+        if self.bug == "tile_rounding" and not decode and not one_token and p >= 20:
+            values = [v * 0.55 for v in values]
         if self.bug == "chunk_rounding" and not decode and len(ids) > 260:
             values = [v * 0.55 for v in values]
         if self.bug == "length_noise" and not decode and len(ids) > 260 and p >= 20:
@@ -97,13 +103,14 @@ class Toy:
         ranked = sorted(range(VOCAB), key=lambda t: -values[t])[:top]
         return [token, values[token] - total, [[t, values[t] - total] for t in ranked]]
 
-    def walk(self, ids, top, decode_from, start=0, extra=None, via_prompt=False):
+    def walk(self, ids, top, decode_from, start=0, extra=None, via_prompt=False, one_token_from=None):
         """Rows for positions start..len(ids)-2 (row p scores ids[p+1]); positions from decode_from decode (with the
-        prompt rows' arithmetic where via_prompt)."""
+        prompt rows' arithmetic where via_prompt), and prompt positions from one_token_from are one-token chunks."""
         seen, rows = {}, []
         for p in range(len(ids) - 1):
             if p >= start:
-                values = self.logits(ids, p, seen, p >= decode_from, extra, via_prompt)
+                values = self.logits(ids, p, seen, p >= decode_from, extra, via_prompt,
+                                     one_token_from is not None and p >= one_token_from)
                 if (self.bug == "leak" or self.bug == "leak_long" and p > 2000) and p < decode_from:
                     for later in ids[p + 2:p + 6]:
                         values[later] += 4
@@ -112,8 +119,11 @@ class Toy:
                 seen[tuple(ids[p - 2:p + 1])] = ids[p + 1]
         return rows
 
-    def score(self, prompt, continuation, top, prompt_rows, via_prompt=False):
+    def score(self, prompt, continuation, top, prompt_rows, via_prompt=False, prefilled=False):
         ids = prompt + continuation
+        if prefilled:   # the continuation's rows from one prefill in the decode's chunking
+            rows = self.walk(ids, top, len(ids), len(prompt) - 1, one_token_from=len(prompt))
+            return [] if not prompt_rows else self.walk(ids, top, len(ids))[:len(prompt) - 1], rows
         rows = self.walk(ids, top, len(prompt), 0 if prompt_rows else len(prompt) - 1, via_prompt=via_prompt)
         if not prompt_rows:
             return [], rows
@@ -174,10 +184,12 @@ def serve(toy, capabilities, facts=None, concurrency=1):
                     tokens = toy.encode(body["prompt"], body.get("add_special_tokens", True))
                 return self.answer({"tokens": tokens, "count": len(tokens)})
             if self.path == "/v1/crit/score":
-                if body.get("decode_via_prompt") and not (facts or {}).get("decode_via_prompt"):
-                    return self.send_error(400)
+                for option in ("decode_via_prompt", "prefill_continuation"):
+                    if body.get(option) and not (facts or {}).get(option):
+                        return self.send_error(400)
                 prompt, continuation = toy.score(body["prompt_ids"], body["continuation_ids"], body["top_logprobs"],
-                                                 body.get("prompt_rows", True), body.get("decode_via_prompt", False))
+                                                 body.get("prompt_rows", True), body.get("decode_via_prompt", False),
+                                                 body.get("prefill_continuation", False))
                 return self.answer({"prompt": prompt, "continuation": continuation})
             if self.path == "/v1/chat/completions":
                 prompt = toy.encode("user: " + body["messages"][-1]["content"] + " assistant:", True)
@@ -369,6 +381,29 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(fault["state"], "failed", fault)
         self.assertIn("; fault: decoded through the prompt path the rows still move", fault["detail"])
         self.assertIn("against the same tokens prefilled alone", fault["detail"])
+
+    def test_a_long_prefill_that_rounds_by_its_chunking_is_compared_in_the_decodes_own_chunking(self):
+        """A chunked kernel whose rows follow their chunk's tiles rounds a long prefill, and the same tokens prefilled
+        as one prompt, apart from the tokens decoded through the prompt path (one-token chunks). An engine whose facts
+        say prefill_continuation prefills those tokens in the decode's own chunking: the gap then passes as rounding
+        in relaxed, which one prompt chunked otherwise called a fault; a real fault (decode reading the position
+        before) still fails."""
+        exact = {"plugins": {"recurrence-x": {"decode": "row-exact", "prompt": "repeatable"}}}
+        chunked = {"decode_via_prompt": True, "prefill_continuation": True, "exactness": exact}
+        priced = self.results("tile_rounding", facts=chunked, only={"decode_matches_prefill"},
+                              exactness="relaxed")["decode_matches_prefill"]
+        self.assertEqual(priced["state"], "passed", priced)
+        self.assertIn("prefilled alone in the decode's chunking", priced["detail"])
+        self.assertIn("passed as rounding priced by crit Eval's drift budget in exactness relaxed", priced["detail"])
+        one = self.results("tile_rounding", facts={"decode_via_prompt": True, "exactness": exact},
+                           only={"decode_matches_prefill"}, exactness="relaxed")["decode_matches_prefill"]
+        self.assertEqual(one["state"], "failed", one)
+        self.assertIn("against the same tokens prefilled alone:", one["detail"])
+        fault = self.results("offset", facts=chunked, only={"decode_matches_prefill"},
+                             exactness="relaxed")["decode_matches_prefill"]
+        self.assertEqual(fault["state"], "failed", fault)
+        self.assertIn("; fault: decoded through the prompt path the rows still move", fault["detail"])
+        self.assertIn("against the same tokens prefilled alone in the decode's chunking", fault["detail"])
 
     def test_a_prefix_that_rounds_by_the_prompts_length_without_a_lean_is_priced_in_exactness_relaxed(self):
         """Repeatable prompt rows may round a long prompt apart from its prefixes (a chunked recurrence past its scan

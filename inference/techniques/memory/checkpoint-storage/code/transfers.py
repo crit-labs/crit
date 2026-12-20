@@ -254,7 +254,7 @@ class BoundedTransfer:
                     self.read_bytes += size
                     submitted += size
                     calls += 1
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - the transfer fails with it (_fail)
                 self._fail(error)
             return submitted
 
@@ -266,14 +266,14 @@ class BoundedTransfer:
             if self.state == "active":
                 try:
                     self._observe()
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - the transfer fails with it
                     self.state, self.failure = "failed", error
             if self.state == "complete":
                 return True
             if self.state in {"failed", "cancelled"}:
                 try:
                     return all(w._settled(check_result=False) for w in self._windows)
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - an unproven settlement is unsettled
                     return False
             return False
 
@@ -308,7 +308,7 @@ class BoundedTransfer:
             for window in self._windows:
                 try:
                     settled = window._settled(check_result=False)
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - an unproven settlement is unsettled
                     settled = False
                 if not settled and settle is not None:
                     try:
@@ -317,7 +317,7 @@ class BoundedTransfer:
                             window._uncertain = False
                             for work in window._work:
                                 work.settled = True
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - an unproven settlement is unsettled
                         settled = False
                 pending |= not settled
             if pending:
@@ -337,7 +337,7 @@ def _file_window(window, file, base, write):
         file.seek(base + window.offset)
         count = file.write(window.buffer) if write else file.readinto(window.buffer)
         receipt.set_result(count)
-    except BaseException as error:
+    except BaseException as error:  # noqa: BLE001 - the receipt carries it
         receipt.set_exception(error)
     return receipt
 

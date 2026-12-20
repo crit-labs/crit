@@ -1,0 +1,102 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "glm5next",
+  "category": "mixers",
+  "summary": "GLM-5.3-Flash's own pieces: mHC residual streams (hyper-streams), Kimi delta attention (kimi-delta), latent attention without positions over the pools a k-pool indexer picks (glm5-latent-attention)",
+  "provides": {
+    "blocks": [
+      "kimi-delta",
+      "glm5-latent-attention"
+    ],
+    "residuals": [
+      "hyper-streams"
+    ]
+  },
+  "source": "glm5next",
+  "needs_sources": [
+    "template",
+    "attention",
+    "indexed_attention"
+  ],
+  "path": "models/cache/glm5-next-model/techniques/glm5next/README.md",
+  "code_path": "models/cache/glm5-next-model/techniques/glm5next/code",
+  "code_files": [
+    {
+      "path": "models/cache/glm5-next-model/techniques/glm5next/code/glm5next.py",
+      "purpose": "The blocks and the residual (BLOCKS, RESIDUALS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "A_log",
+      "b_proj",
+      "dt_bias",
+      "eh_proj",
+      "eh_proj.weight",
+      "enorm.weight",
+      "f_a_proj",
+      "f_b_proj",
+      "g_a_proj",
+      "g_b_proj",
+      "hc_attn_base",
+      "hc_attn_fn",
+      "hc_attn_scale",
+      "hc_ffn_base",
+      "hc_ffn_fn",
+      "hc_ffn_scale",
+      "hnorm.weight",
+      "indexer.index_kpool_compress_ape",
+      "indexer.index_kpool_compress_gate",
+      "indexer.k_norm.bias",
+      "indexer.k_norm.weight",
+      "indexer.weights_proj",
+      "indexer.wk",
+      "indexer.wq_b",
+      "input_layernorm.weight",
+      "k_conv1d.weight",
+      "k_proj",
+      "kv_a_layernorm.weight",
+      "kv_a_proj_with_mqa",
+      "kv_b_proj.weight",
+      "layers.N.input_layernorm.weight",
+      "layers.N.post_attention_layernorm.weight",
+      "norm.weight",
+      "o_norm.weight",
+      "o_proj",
+      "post_attention_layernorm.weight",
+      "q_a_layernorm.weight",
+      "q_a_proj",
+      "q_b_proj",
+      "q_conv1d.weight",
+      "q_proj",
+      "shared_head.norm.weight",
+      "v_conv1d.weight",
+      "v_proj"
+    ],
+    "config": [
+      "hc_eps",
+      "hc_mult",
+      "hc_sinkhorn_iters",
+      "index_head_dim",
+      "index_kpool",
+      "index_kpool_always_select_tail",
+      "index_n_heads",
+      "index_topk",
+      "indexer_types",
+      "linear_conv_kernel_dim",
+      "linear_head_dim",
+      "linear_lower_bound",
+      "linear_num_heads"
+    ],
+    "layout": [
+      "count",
+      "ffn",
+      "head_dim",
+      "kv_heads",
+      "mixer",
+      "pool",
+      "post_norm",
+      "pre_norm"
+    ]
+  }
+}

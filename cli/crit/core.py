@@ -90,24 +90,29 @@ def runtime():
     (crit_plugins.rounds.core_extensions, the rounds' clock and steps; crit_plugins.host.handoff_module). They are
     Core's, the same for every engine here, so a first start finds them built where it compiled them beside its
     kernels (about 40 s of CPU, nearly all of it torch's headers). A machine without a compiler, a CUDA toolkit or a
-    device builds what it can; a load builds the rest where it needs it. Returns the names built."""
-    found = []
+    device builds what it can, and says what it left and why; a load builds the rest where it needs it. Returns the
+    names built."""
+    found, left = [], []
     try:
         from crit_plugins.native import core_libraries
-        found += [name for name, why in core_libraries().items() if why is None]
-    except Exception:  # noqa: BLE001 - optional: a load builds them where they are missing
-        pass
+        for name, why in core_libraries().items():
+            (found if why is None else left).append(name if why is None else f"{name} ({why})")
+    except Exception as error:  # noqa: BLE001 - optional: a load builds them where they are missing; said below
+        left.append(f"Core's host libraries ({type(error).__name__}: {error})")
     try:
         from crit_plugins.rounds import core_extensions
         found += [name for name, built in core_extensions().items() if built]
         from crit_plugins.host import handoff_module
         handoff_module()
         found.append("crit_host_handoff")
-    except Exception:  # noqa: BLE001 - no torch, no CUDA toolkit or device here: a load builds them where it can
-        pass
+    except Exception as error:  # noqa: BLE001 - no torch, toolkit or device here: a load builds them; said below
+        left.append(f"Core's CUDA extensions ({type(error).__name__}: {error})")
     if found:
         print(f"crit core: built Core's native pieces for this machine ({', '.join(found)})", file=sys.stderr,
               flush=True)
+    if left:
+        print("crit core: not built here, a load builds them where it can: " + "; ".join(left)[:4000],
+              file=sys.stderr, flush=True)
     return found
 
 

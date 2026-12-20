@@ -9,6 +9,283 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-20
+
+### Overview
+
+crit 0.32.0 makes `relaxed` the default exactness setting and makes crit fail fast. A run, configuration or `crit
+eval` run that names no setting now asks `repeatable` rows, so plugins left on `auto` take their fastest way; `strict`
+is asked for by name, and a record or card from before the setting still reads as strict. A fallback is allowed only
+where it is declared and recorded: a kernel that fails to load and a round driver that steps where a captured graph
+would run land in the engine's facts, serve --check refuses a candidate taking a fallback its plan does not name, and
+ruff's blind-except rules hold crit's code, kernels included. Two model plugins are new: `muse-glimmer-model` for Muse
+Glimmer checkpoints, with a README case study of its DFlash 2 companion-drafter engine (376 tok/s sampled decode at
+200,000 tokens, certified; crit pull now installs the drafter as the engine's draft folder), and `glm5-next-model` for
+GLM-5.3-Flash (Kimi delta attention with a decay a key row, latent attention over an indexer's pools, hyper-connected
+streams, MTP drafting and its own tool-call syntax). Core gains preemption by replay, opt-in per strict model (on
+Qwen3.8-27B at 1.6 req/s, TTFT p50 1.8 s instead of 4.5 s with identical replies); paged-kv-attention takes heads up
+to 512 wide (a DeepSeek-V4 decode token 1.0 ms instead of 3.0 ms); every expert tier runs a clamped SwiGLU; 16-bit
+routed experts can be re-encoded to NVFP4 or FP8 as they load; and the expert cache's `expected` victims miss 1.3 to
+3.6% fewer experts on Nemotron 3.5 Super. Builds lose fewer hours: no prompt step is sized past a Windows or WSL GPU
+watchdog, a plan projects its candidate's prompt step and step arena before building, and serve --check's
+`decisions_alike` names an engine that measures its way to another speed when it is opened again. crit 0.32.0 ships
+with crit-eval 0.10.3, whose protocol crit-eval-v0.10.3 judges a run that names no setting in relaxed.
+
+### Added
+
+- Preemption by replay, opt-in per model: a model that declares replay exact (model-template's `admission: replay`,
+  only on a strict engine) admits on actual use instead of reserving each request's whole reply. Under memory pressure
+  (`Model::pressure`, the bytes lacking) Core retires a victim with `Finish::preempted` (highest priority value, then
+  the most bytes `held` releases per token it holds, then the youngest), keeps its prompt and accepted tokens and
+  requeues it at the front; its replay prefill reads them back and sampling continues at the same draw position
+  (`RequestView::replayed`), so replies are token-identical. Models that do not opt in keep the never-preempt rule.
+  Qwen3.8-27B strict at 5,120 KV tokens, 8 lanes, crit Eval's open loop (48 requests, 256 output tokens, 3 runs each):
+  identical replies; at 1.6 req/s 307 vs 267 tok/s, TTFT p50 1.8 vs 4.5 s and p90 8.8 vs 13.7 s, queue growth share
+  0.47 vs 0.56; at 1.0 req/s TTFT p90 3.6 vs 4.8 s; at 0.5 req/s level. The step engine ABI gains `pressure` and `held`
+  callbacks, finish 4 and the request's `replayed`; RequestTiming gains `preemptions`.
+- Attention heads of 512 on crit's own kernels: paged-kv-attention's split, fused and sparse launches and its Triton
+  prompt chunk take heads up to 512 wide (`head_chunk()`: a 512-wide head in four chunks of 128; up to 256 the chunks
+  and every bit stay as before), with defaults measured on an RTX 5090 (pieces of 16 positions, one stage, four warps,
+  a fused launch's values over four programs, the prompt chunk's BLOCK_N 16), and attention-state reads such pools
+  through them. DeepSeek-V4's one K=V head of 512 ran the torch fallback over the page tables: at its shape (64 query
+  heads, a 128-position window, log-sum-exps) a 512-token chunk in the decode's reduction takes 4.3 ms instead of
+  221 ms, through the prompt reader 1.5 ms instead of 31.7 ms, and a decode token 1.0 ms instead of 3.0 ms. The flash
+  structures (16 to 256) and the CUDA tile (64, 128, 256) keep their widths.
+
+- model-template's option `experts_encode` (`stored`, `nvfp4`, `fp8`): a checkpoint's 16-bit routed experts re-encoded
+  to NVFP4 or FP8 per channel as they load, transformed target weights the run's weights policy must allow. Every memory
+  plan counts the experts at the bytes they are held in, so a mixture whose BF16 experts exceed the device fits it:
+  Nemotron Cascade 3's 58.7 GB of BF16 experts are 15.5 GiB in NVFP4 on a 32 GB card, served from the device instead
+  of expert-offload's host tier (recon's 16 to 27 tokens a second ceiling).
+- Layer types spelled as one string, a letter a layer (config_keys.json's `layer_type_patterns`, Nemotron-H's
+  `hybrid_override_pattern`: M mamba, * attention, - mlp, E moe). crit_models.config read only lists, so a Nemotron
+  Nano 3 or Cascade 3 checkpoint read as all attention and its preflight refused the recurrence plugins; a preflight
+  cut keeps the letters of the layers it keeps.
+
+- settings.toml's `trust_remote_code` (default false): crit run create, crit run eval and crit eval let crit Eval's
+  reference score a model transformers has no modeling code for with the code its checkpoint ships (crit-eval's
+  trust_remote_code, read from the checkpoint's folder only). nemochonk-model's tests check that the reference
+  scores a NemoChonk checkpoint with its own modeling_nemochonk.py exactly as the port does, so a NemoChonk engine
+  can now be certified.
+
+- A build plan's optional `options` (the plugin options its candidate sets otherwise than its parent): `crit run plan`
+  and `plan --check` project the candidate's full-context prompt step and step arena from the parent's own records
+  (crit.run.projection: its package's spans calibration, its serve --check report's slowest full-context prompt step,
+  arena and least free memory; nothing measured), and creating the candidate projects its configuration the same way.
+  A `prefill_chunk` whose step no budget can shorten (`span_seconds` 0, or a step's fixed part alone) past the host's
+  GPU watchdog is refused before a build; one past the watchdog, the cancel grace or the room the parent left above
+  the VRAM headroom is a warning with the figure and the chunk that fits (`inputs.step_projection`). One build lost its
+  GPU for 18 hours to a 2,048-token chunk at 200k, and another failed step_memory on a 2,048-token chunk's arena, each
+  found only by a 30-minute serve --check. serve --check's full_context_prompt_step and step_memory items now carry
+  their figures as fields (`slowest_seconds`, `prompt_tokens`; `arena_bytes`, `least_free_bytes`, `most_bytes`).
+
+- serve --check's `decisions_alike`: from each load the check served (the first open, a warm restart, the reopen at
+  the lower context), what its plugins decided by measurement. It fails where two loads settled one decision with the
+  same key otherwise: an engine opened again in the same host measured again and took the other path (expert-offload's
+  misses, a rate width policy's round costs), so it serves at another speed than its first open, and the item names
+  the decision and `crit plugins decisions`. It is unverified where a load measured a decision its package's record
+  does not hold. A same-host reopen serving slower than the first open was the largest class of Eval failures in the
+  builds since November, and nothing named a measurement taken again as its cause.
+- A layout's mixer `window` may name the config key that holds the positions its layers read (`"window":
+  "sliding_window"`), read with the layout's defaults where the config is silent. It took only a number, and a key
+  crashed the load in int(); compose's check now refuses a window that is neither a count nor a key.
+- **A clamped SwiGLU, in the experts and the MLPs.** A new expert activation `clamped_silu`, `silu(min(gate, L)) * clamp(up, -L, L)`, the form several recent MoE families use (config key `swiglu_limit`). It lands in crit_plugins.primitives' table and in every tier that can run it: the scalar reference, the grouped-experts torch fallback and CUDA kernel (activation 4, both item widths), and GGUF experts on the device and in the CPU tier. A model plugin's layout names the limit with `mlp_clamp`, and the dense or shared MLP (swiglu) then computes the same clamp. Before this such a model ran its experts unclamped. The declared and CPU-tier arithmetic state why they do not compute it.
+
+- `muse-glimmer-model` (models/cache), the finished model plugin of Muse Glimmer checkpoints (`muse_glimmer`,
+  `muse_glimmer_text`): blocks between two zero-centred norms (technique `normed-sandwich`), attention with a gate
+  projection of its own and rotary positions on the sliding layers only (`split-gated-attention`), and its message
+  format in tools.py (reasoning as a `to=self` message, the answer after a header, tool calls as messages). The README
+  adds the Muse Glimmer 1.5 30B case study: its engine with Meta's DFlash 2 companion drafter, built strict and then
+  amended to relaxed (+34% decode, +45% prefill over the strict engine).
+- `glm5-next-model` (models/cache), the model plugin of GLM-5.3-Flash: Kimi delta attention and latent attention
+  without positions over an indexer's pools of four positions, over four hyper-connected residual streams
+  (techniques/glm5next), with clamped SwiGLU MLPs and sigmoid-routed experts, from safetensors in the release's names
+  or GGUF (`glm5-next`). It drafts from the checkpoint's MTP layer (GGUF's nextn block) and parses the tool calls its
+  chat template teaches (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>`, values typed by
+  the function's schema, streamed pair by pair), which crit serve answered with 400. Tested against transformers'
+  glm5_next_text on small random checkpoints.
+- A recurrence that decays each key row of its state by its own factor (Kimi delta attention's forget gate, log
+  decays [tokens][heads][keys]): the recurrence slot's `decays_keys()` makes a pool keep a decay vector a token
+  (StatePool's `decay_keys`), the stash and its replay keep it, and prompt rows past exact_rows run a chunked WY form
+  in torch. model-template plans the stash at a decay a key row for such a recurrence; recurrent-scans keeps one decay
+  a head and never loads such a pool.
+- device-expert-cache and expert-offload's option `victims` = `expected` (default `recent`): a round evicts the open
+  slots whose expert is least likely to be routed again, measured per layer from how often an expert at each place of
+  the layer's history order is routed in the next round, under the half-life that predicted the layer best (a
+  capture-safe device twin gives the host rule's slots plan for plan). Replayed on recorded routing it misses fewer
+  experts in 10 of 11 cells; on the GPU Nemotron 3.5 Super's certified configuration misses 1.3 to 3.6% fewer and
+  decodes 0.5 to 1.2% faster, and Qwen3.8-Flash-Next (94% hits) is unchanged.
+- `crit_core.text.ReasoningFormat.headers`: a reply that is a run of headed messages (each opened by a header naming
+  its recipient or channel, the reasoning one of them) names the literal headers and separators of its other messages,
+  and the reply text drops them and keeps the messages' bodies; a tool call's message stays for the tool parser.
+- model-template's layout key `logit_multiplier`, the config key of a family's fixed factor on its logits, applied
+  ahead of the soft-cap.
+- model-template holds token embeddings stored in NVFP4 as stored, through the embeddings slot.
+- crit models tiny, diff and preflight take a multimodal family whose only generating class takes images (an
+  image-text-to-text model): tiny_config shrinks the vision tower's section, drops the quantization config the random
+  16-bit weights do not follow and moves special token ids past the shrunk vocabulary into its top rows.
+- GLM-4 and GLM-5 GGUF tokenizers: their pre-tokenizer splits as llama-bpe's.
+- `crit plugins memory`, `offload`, `decisions`, `compile` and `resolve` print the traceback of an error under
+  `CRIT_DEBUG`.
+
+### Changed
+
+- Fail fast: four catches that waived the lint with a reason but caught every error now catch only `ImportError`, the
+  one fault they handle (a missing optional piece): the torch import in an engine's fingerprint (a CUDA device that
+  cannot say its capability now fails the load instead of giving a fingerprint without it), crit_kernels' manifests in
+  a plugin test's key, and the torch-extensions folder and carried-kernels count in Core's start report.
+- crit's lint holds the fail-fast rule: ruff selects BLE001 (blind except), S110 (try-except-pass) and S112
+  (try-except-continue) beside Pyflakes, and lints `kernels/` too. Every broad catch that stays carries `# noqa: CODE
+  - REASON` in its line (a teardown, a telemetry reading, a check that records the error as its failed state, a
+  thread's error raised on its caller's), which the new guard `tests/test_fail_fast.py` holds in CI's lint job.
+- expert-offload: a profile or trace that cannot be written at close says so on stderr with its cause, where it was
+  dropped silently; the device-region probe catches only a file tier's refusal (RuntimeError).
+- Core's ninja lookup and its NVML device handle catch only what they handle (no ninja package; no torch or no card
+  UUID property), where any error passed for one of those.
+- `crit run`: a model whose config crit cannot read stops recon with its cause, where recon quietly recorded no
+  companion drafter and no family pieces; a model at the run's path that a format's reader refuses (a broken GGUF or
+  safetensors header) stops the plan's limits and the recon check with its cause, where it read as "unknown" or "no
+  description files". A missing crit-eval install or no model at the run's path on this host still reads as unknown,
+  and a template Core cannot parse still records no variables (only jinja2's TemplateError is caught).
+- `crit core build` says which of Core's native pieces it did not build here and why (a host library's reason, the
+  error that stopped the CUDA extensions), where it said nothing of them.
+- A fail-fast rule (charter rule 7, a guardrail, and [What belongs in crit](docs/CONTRIBUTION_CRITERIA.md#fail-fast)
+  with a checklist line): an error stops the step that met it and says its cause, and a fallback is allowed only where
+  it is declared and recorded in the engine's facts or the run's records. Nothing degrades quietly to a slower or
+  emptier path. The charter's later rules move one number up (rule 7 is now rule 8, and so on).
+- `crit run ... serve --check` refuses a candidate that takes a fallback its plan does not name: its new
+  `fallbacks` check reads the engine's facts and fails for each crit kernel with source `fallback` and each
+  `plain_steps` path, with the recorded reason. A plan names the fallbacks its candidate is built to take, each with
+  why, in its new optional `fallbacks` field (`{"kernels": {KERNEL: why}, "plain_steps": {"rounds" or "prompts":
+  why}}`; [fallbacks](docs/RUN_RECORDS.md#fallbacks)). Before, such a candidate was sealed and measured slow, with a
+  warning on stderr the only trace.
+- A round driver that runs the model's decode rounds or prompt chunks through `step()` on a GPU, where a captured
+  graph would run them, records it as a fallback: `crit_plugins.policy.record_plain_steps` keeps the path (`rounds`,
+  `prompts`) with the driver's reasons (a plugin without its `rounds:<slot>` or `prompts:<slot>` fact, a reason a
+  plugin's `round_problems()` gives, model-template's blocks that plan a chunk on the host), stderr says so once, and
+  the engine's facts serve it as `plain_steps` (crit serve's `engine_facts`). Before, only the model plugin's own
+  facts named the driver's problems, and nothing a client or `crit run` reads did. The engine's served facts now take
+  the kernels and plain steps its warm requests first asked for too.
+- The default exactness setting is `relaxed` (`crit_plugins.exactness.DEFAULT_EXACTNESS`), not `strict`: a run whose
+  request and `create --exactness` name none, a configuration that states no `exactness`, a phase a configuration
+  leaves out, and a `crit eval` run without `--exactness` all ask `repeatable` rows, so every plugin left on `auto`
+  takes its fastest way and the serving checks a level no longer promises are judged by the drift budget. `strict`
+  is asked for by name. Engine builds ran strict only because it was the default, and paid for it in prefill (a
+  pinned GEMM, the decode kernels on prompt calls, no FP8 prompt projections). A run record or crit-hub card from
+  before the setting states none and still reads as `strict`, the setting it was measured in
+  (`UNRECORDED_EXACTNESS`).
+- Docs: AGENTS.md says a model plugin you write ships its tests in tests/, which serve --check runs; nemotron-h-model
+  gets its README, its technique's README and its row in the finished plugins table.
+
+### Fixed
+
+- model-template sizes an MTP draft layer's KV pool by its attention's spec: a draft layer of latent attention keeps
+  one head of kv_lora_rank, where the pool took the model's key/value heads and head width.
+- quantized-projections multiplies NVFP4 matrices stored without an input scale beside W4A4 ones (a checkpoint that
+  mixes the two) as weight-only, where it looked for the missing scale.
+
+- dflash-drafter: a companion matrix stored in a scheme crit cannot run as stored is the checkpoint's error
+  (SchemeError), where the drafter read it as 16-bit values.
+- model-template's `kernel()` records a kernel that fails to load as a fallback with the error
+  (`crit_plugins.kernels.record_fallback`) instead of returning the torch form and recording nothing, so the engine's
+  facts name it; a kernel neither the model plugin's nor the models core's `plugin.json` declares is the plugin's
+  error (PluginError), where it ran the torch form quietly.
+- hidden-state-drafters' dflash-drafter reads a companion drafter stored in W4A16 NVFP4 (Meta's DFlash 2 drafter for
+  Muse Glimmer 1.5 30B NVFP4) as stored, through quantized-projections, instead of refusing its packed weights.
+- quantized-projections multiplies a draft-only NVFP4 matrix stored without an activation scale (`input_scale`) with
+  16-bit activations, as weight-only; it looked for the scale and failed at load.
+- crit pull: an installed engine whose configuration names a drafter folder (a plugin option `draft_folder`) that is
+  not a folder on this machine, the build machine's path its sealed run recorded, drafts from the engine's first
+  drafter download instead. An engine published with a companion drafter served nothing after crit pull.
+- A speed run's brief names the head's NVFP4 under exactness relaxed: quantized-projections' `auto` holds the head
+  in NVFP4 and the trunk in FP8 there (`speed_encoding`), but the brief told every speed run's agent both were FP8 and
+  4-bit dense weights a lever to measure. Relaxed is now the default, so most runs read the wrong precision. Under
+  relaxed the brief says NVFP4 head, FP8 trunk, and a 4-bit trunk or KV as the levers; strict runs read as before.
+
+- recon.md's Architecture section lists the keys a config sets beyond the ones every family shares (recon.json's
+  `architecture_other`, outside the fingerprint), so a family's own structure shows before the first candidate: a
+  DeepSeek-V4 build's recon named none of its compress ratios, hyper-connection streams or indexer widths.
+- Core's call grammar lets a forced tool-call reply end with the newline chat templates write after the last call
+  (`</tool_call>\n` before the turn's end marker). The grammar allowed a newline only between calls, so a model that
+  wrote it under `tool_choice: required` was held to write call after call until max_tokens, and the reply's last
+  call was cut off: serve --check's tool_call failed with "Unterminated string" on a Nemotron Cascade 3 engine.
+- nemotron-h-model runs experts without latent projections (fc1_latent_proj, fc2_latent_proj) in the hidden width,
+  and model-template reads a layout's `expert_hidden` key as the hidden width where the config leaves it null: a
+  Nemotron Nano 3 or Cascade 3 checkpoint crashed the load in int(None).
+- Preflight makes its cut again where a cached cut keeps other layers than this crit's cut would, and drops the eval
+  data scored on it: a cut made before crit read a config's layers held one layer for a 52-layer model.
+- crit.models' core_keys reads config_keys.json entries that are objects, not only names.
+- serve --check probes the steps of every engine host it starts. A check whose first start built kernels starts the
+  engine again to time a warm start, and that host started without Core's step probe, so full_context_prompt_step and
+  full_context_device_memory came back unverified ("the engine reports no probed prompt steps") and step_memory read
+  nothing: every check on a freshly built engine.
+- crit run package takes a source that carries its configuration.json as it was written, before crit completed it
+  (the candidate's retained source, which crit run next tells you to package where nothing is built), and packages the
+  completed configuration in its place, as crit run build's folder already did. It refused it, so next's own command
+  failed.
+
+- Core's prompt-step budget never sizes a span past the host's GPU watchdog: on Windows and WSL, whose GPU Windows
+  resets after about 2 s of work (TDR) and loses until the machine restarts, a span is predicted at what the steps
+  took over the load's fit, learned per depth in both modes and carried on to depths not run yet where it grows with
+  depth, and shortened below three quarters of the watchdog (crit_core.machine.step_time_limit, 1.5 s at Windows'
+  default; CRIT_GPU_WATCHDOG_SECONDS names a raised delay or turns it off). One engine build lost its GPU for 18 hours
+  to a 2,048-token prompt step at a 200k context.
+- serve --check's full-context request, on a host whose GPU watchdog resets a GPU after a long step, projects the
+  prompt's last step from its steps up to an eighth of the context and, where it passes the watchdog's limit, cancels
+  the request there: full_context_prompt_step fails naming prefill_chunk and the prompt spans before any step near the
+  full context runs, where the check used to find a step too long by running it.
+- crit plugins test and serve --check: a plugin whose tests failed while other plugins' test processes shared the
+  device runs them again alone once the others are done, and its item keeps both outcomes (passed alone after failing
+  beside N others, or failed alone too). Plugin tests run up to 4 processes on one GPU, and a candidate failed its
+  serve --check on expert-offload's tests, which passed alone every time.
+- plan: a `check:NAME` repair accepts a parent whose NAME check failed in any record, not only its newest. measure keeps
+  a failed check lasting whatever passed after it, while plan refused the repair once a later check passed, so the
+  parent's engine could only return under a new lever.
+- crit smoke's decode_matches_prefill in relaxed compares a decode through the prompt path with the same tokens
+  prefilled in the decode's own chunking (the prompt in its chunks, then each decoded token a one-token chunk), where
+  it prefilled them as one prompt. A kernel whose rows follow their chunk's tiles rounds one prompt apart from
+  one-token chunks, so a right engine read as `fault`: a tile_rows lever was refused for it. The score request takes
+  the debug option `prefill_continuation` for it, on an engine whose facts say so (model-template's score path
+  `decode`); an engine built before keeps the one-prompt comparison.
+- sequential-recurrence and recurrent-state-recovery say at load when the model's prompt spans (model-template's
+  prefill_chunk) pass their exact_rows on a pool whose long prompt rows reach the chunked kernel: those rows then
+  follow the prompt's chunking, and a prefix's leave the whole prompt's past exact_rows tokens. A Qwen4-35B-A3B
+  candidate at exact_rows 1024 under 2,048-token spans failed causal_long so, with nothing naming the two options.
+- crit run create refuses, before any build, a candidate whose plan asks the stored activations of an FP8 (or
+  NVFP4) format's prompt rows while quantized-projections would run them on the prompt tile (exact prompt rows) with
+  16-bit decode activations (decode_activations or decode_formats bf16, weight-only formats): the tile gives a prompt
+  row the decode row's bits, so it multiplies what the decode rows do. Its resolve() now says so, which the
+  candidate's plan check reads; the loader refused it only after a whole build (a Qwen4-35B-A3B candidate).
+- model-template's prompt-spans calibration (the decision "spans", whose per-row bytes size Core's step arena) is
+  keyed by the plugin options the configuration sets as well as by the shapes and plugins. A decisions record measured
+  under another candidate's options (another exact_rows, prefill arithmetic or tile) answered for this one, so its
+  arena could hold less than the candidate's steps take (a candidate at exact_rows 4096 failed step memory over its
+  arena).
+- model-template's GGUF reader reads integer tensors (I8, I16, I32, I64) as their int64 values. It took an I32
+  tensor for quantized blocks and could not read it; converters write index tables (a token-to-expert map) as I32.
+- crit_models.testing.Manifest's draft-head test reads the residuals the model plugin gives compose beside the
+  library's (compose.plugin_residuals). It looked a layout's residual up among the library's only and failed with a
+  KeyError for a plugin whose layout names a residual of its own.
+- crit models diff (and engine_scores) select the plain plugin of every slot the model plugin's manifest `requires`.
+  The plain selection added the recurrence slot only for linear-attention layers and the experts' slots only for a
+  config that routes, so a plugin that convolves without linear attention, or routes by keys the config reader does
+  not know, was refused until its whole selection was written by hand.
+- attention-state's torch fallback over page tables starts a sliding window's rows at the pass their window reaches
+  (`origin`, the rows' first position, which every caller knows on the host), with the same bits. It read every pass
+  from position 0, so heads the split-KV reader does not take (wider than 256) read 196 passes for a 128-position
+  window near position 200,000, and an engine of such a model never finished its full-context prompt calibration.
+- Core's chat-template sandbox lets a list the template built grow by append (bounded by the render limit), as
+  llama.cpp's template engine does; the render's inputs (messages, tools, documents, variables and every list inside
+  them) stay immutable. GGUF chat templates written for llama.cpp build their tools' schemas so, and crit refused to
+  render a GGUF's own template, so crit eval prepare could not prepare data for it.
+- crit models tiny shrinks a low-rank output projection's rank (`o_lora_rank`) and a sparse-attention indexer's
+  heads and width (`index_n_heads`, `index_head_dim`). They stayed full size, so a tiny checkpoint's indexer was
+  64 heads of 128 beside 4 attention heads of 16.
+- crit models tiny takes a lone .gguf: it reads the config, tokenizer and generation files through Core's model
+  source, which derives them from the GGUF's metadata as a load does. It read config.json from the path as a folder
+  and failed with "Not a directory".
+- **`crit plugins offload` reads a lone GGUF.** It read `config.json` from the model folder, so a GGUF file failed. It now takes the config the GGUF's metadata derives, and sizes the experts as expert-offload's GGUF bundles in each layer's stored formats.
+
 ## [0.31.0] - 2026-12-18
 
 ### Overview

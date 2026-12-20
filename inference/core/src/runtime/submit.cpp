@@ -138,6 +138,9 @@ Handle Engine::Impl::submit(std::vector<Token> prompt,std::uint32_t output,bool 
     // Account retained prompt and maximum result bytes, including handle lifetime.
     const auto result_items = scoring ? prompt.size()-first : output;
     std::size_t bytes = 0;
+    // A request Core may preempt keeps room for its accepted tokens after its prompt (Request::prompt).
+    const bool replayable = declaration.replay_exact && !scoring;
+    if(replayable) prompt.reserve(prompt.size()+output);
     charge_bytes(bytes,prompt.capacity(),sizeof(Token));
     charge_bytes(bytes,result_items,scoring ? sizeof(float) : sizeof(Token));
     if(queries) {
@@ -158,6 +161,7 @@ Handle Engine::Impl::submit(std::vector<Token> prompt,std::uint32_t output,bool 
     request->storage = resources.reserve(Memory::host,bytes);
     request->staging_storage = resources.reserve(Memory::host,std::size_t(output)*sizeof(Token));
     request->staging.reserve(output);
+    request->prompt_tokens = std::uint32_t(prompt.size());
     request->prompt = std::move(prompt);
     request->options = std::move(options);
     request->output = output; request->scoring = scoring; request->first_target = first;

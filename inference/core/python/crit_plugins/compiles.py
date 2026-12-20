@@ -188,7 +188,7 @@ def _install():
                     if _watches:
                         _tell(described, jit=True)
                     _keep(kwargs)
-            except Exception:   # noqa: BLE001 - a description never breaks a compile
+            except Exception:  # noqa: BLE001, S110 - a description never breaks a compile
                 pass
             return previous(*args, **kwargs) if previous else False
         runtime.jit_cache_hook = hook

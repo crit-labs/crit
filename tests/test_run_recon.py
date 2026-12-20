@@ -81,6 +81,21 @@ class ReconTests(unittest.TestCase):
             self.assertEqual((found["model_type"], found["hidden_size"]), ("text", 64))
             self.assertNotIn("vocab_size", found)
 
+    def test_the_family_keys_beyond_the_shared_ones_are_listed_outside_the_fingerprint(self):
+        # DeepSeek-V4's compressed attention, hyper-connections and indexer keys: none of ARCHITECTURE_KEYS, so
+        # recon.md listed nothing about them; ids, bookkeeping and nested configs stay out
+        config = {"model_type": "deepseek_v4", "hidden_size": 64, "compress_ratios": list(range(12)), "hc_mult": 4,
+                  "index_n_heads": 64, "swiglu_limit": 10.0, "eos_token_id": 1, "transformers_version": "5.20.2",
+                  "use_cache": True, "vision_config": {"hidden_size": 8}, "o_lora_rank": None}
+        found = recon._config_other(config)
+        self.assertEqual(found, {"compress_ratios": {"count": 12, "first": list(range(8))}, "hc_mult": 4,
+                                 "index_n_heads": 64, "swiglu_limit": 10.0})
+        self.assertNotIn("hc_mult", recon._architecture(config))
+        value = self.store.recon(self.run_id)
+        self.assertEqual(value["gathered"]["architecture_other"], {})
+        notes = (self.directory / recon.RECON_MD).read_text(encoding="utf-8")
+        self.assertIn("Other keys the config sets", notes)
+
     def test_gathers_sampling_stops_template_and_architecture_with_sources(self):
         value = self.store.recon(self.run_id)
         gathered, frozen = value["gathered"], value["frozen"]
@@ -412,7 +427,7 @@ class ReconTests(unittest.TestCase):
         self.store, self.run_id, self.directory = store, run_id, store.directory(run_id)
         self.assertEqual(self.candidate({"batch": 1})["configuration"],
                          {"batch": 1, "plugins": selection(),
-                          "exactness": {"decode": "row-exact", "prompt": "exact"},
+                          "exactness": {"decode": "repeatable", "prompt": "repeatable"},
                           "quality_mode": "speed", "prompt_activations": "stored",
                           "vram_headroom_bytes": store.get(run_id)["run"]["spec"]["hardware_constraints"][
                               "vram_headroom_bytes"],
