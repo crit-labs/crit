@@ -53,7 +53,8 @@ class ReferenceExperts:
 
     def activate(self, name, caps=None):
         """The gate of the blocks' product, act(gate) * up: silu (SwiGLU, the default), gelu_tanh, or softcapped_silu
-        with caps (gate, up): cap_g * tanh(gate / cap_g) * sigmoid(gate) * cap_u * tanh(up / cap_u); relu2, an
+        with caps (gate, up): cap_g * tanh(gate / cap_g) * sigmoid(gate) * cap_u * tanh(up / cap_u), or clamped_silu
+        with caps (gate, up): silu(min(gate, cap_g)) * clamp(up, -cap_u, cap_u); relu2, an
         ungated block's relu(up)^2 over its up rows alone (experts:activations). Before the loads."""
         check_activation(name, caps, "experts-reference", tier="reference")
         self.activation, self.caps = name, None if caps is None else (float(caps[0]), float(caps[1]))

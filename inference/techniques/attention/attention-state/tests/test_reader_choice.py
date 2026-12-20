@@ -64,3 +64,35 @@ class ReaderChoiceTests(PluginTestCase):
         self.assertEqual(attention._decoded(nvfp4, False), {})
         attention._decode_buffer, attention.partial_bytes = None, 0
         self.assertEqual(attention._decoded(nvfp4, "cuda"), {})   # no planned scratch: the nvfp4 form
+
+
+class SplitWidthTests(PluginTestCase):
+    """The pools crit's split-KV reader reads (DeviceAttention._split_reads): the widths the kernel's head_chunk takes
+    (a 512-wide head, DeepSeek-V4's, among them), or 16 to 256 from a kernel without it."""
+
+    def reads(self, kernels, head_dim, value_dim=None, heads=8, kv_heads=1, dtype="bf16"):
+        module = load_module(self.registry()["attention-state"]).device_attention
+        attention = object.__new__(module.DeviceAttention)
+        attention.kernels = kernels
+        pool = SimpleNamespace(dtype=dtype, head_dim=head_dim, value_dim=value_dim or head_dim, kv_heads=kv_heads)
+        return attention._split_reads(pool, SimpleNamespace(is_cuda=True, shape=(4, heads, head_dim)))
+
+    def test_the_kernels_head_chunk_decides_the_widths(self):
+        taken = []
+
+        def head_chunk(d, dv):
+            taken.append((d, dv))
+            return 128 if (d, dv) == (512, 512) else 0
+        kernels = SimpleNamespace(head_chunk=head_chunk)
+        self.assertTrue(self.reads(kernels, 512))
+        self.assertFalse(self.reads(kernels, 1024))
+        self.assertEqual(taken, [(512, 512), (1024, 1024)])
+        self.assertFalse(self.reads(kernels, 512, dtype="fp32"))      # a page kind the kernel does not read
+        self.assertFalse(self.reads(kernels, 512, heads=6, kv_heads=4))
+        self.assertEqual(len(taken), 2)
+
+    def test_a_kernel_without_head_chunk_reads_16_to_256(self):
+        old = SimpleNamespace()
+        self.assertTrue(self.reads(old, 256) and self.reads(old, 16))
+        self.assertFalse(self.reads(old, 512) or self.reads(old, 96))
+        self.assertFalse(self.reads(None, 128))

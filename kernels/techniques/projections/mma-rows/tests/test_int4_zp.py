@@ -31,7 +31,7 @@ def activations(m, k, seed=8):
 
 def call(module, x, stored, group, dtype=torch.float32, groups=1, warps=4, splits=1):
     codes, scales, zeros = stored
-    m, n, k = x.shape[0], codes.shape[0], x.shape[1]
+    m, n = x.shape[0], codes.shape[0]
     out = torch.empty(m, n, dtype=dtype, device=dev)
     partial = torch.empty(max(1, module.partial_elements(m, n, splits)), dtype=torch.float32, device=dev)
     counters = torch.zeros(module.row_tiles(n, 1, warps), dtype=torch.int32, device=dev)

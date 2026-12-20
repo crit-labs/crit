@@ -77,6 +77,18 @@ def placement_of(root, run):
     return recon.placement(run)
 
 
+def _current_cut(model, folder):
+    """Whether `folder` holds a finished cut of `model` that keeps the layers this crit's cut keeps (cut.default_layers):
+    a cut an older crit made (one that read fewer of the config's layer kinds, say) is made again."""
+    from .cut import default_layers
+    try:
+        kept = json.loads((folder / "layer_cut.json").read_text(encoding="utf-8"))["layers"]
+        config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError):
+        return False
+    return kept == default_layers(config)
+
+
 def cut_basis(model, run):
     """crit-eval's sizing of the cut on the run's device at its context: (basis, kv_bytes_per_token), or None where the
     run names no device file or Eval cannot size the cut."""
@@ -172,11 +184,12 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
         found = candidate.facts(model, plugin)
         extra["facts"] = found
         cut_folder = cache / "cut"
-        if not (cut_folder / "layer_cut.json").is_file():
+        if not _current_cut(model, cut_folder):
             began = time.perf_counter()
-            if cut_folder.exists():
-                import shutil
-                shutil.rmtree(cut_folder)
+            import shutil
+            for stale in (cut_folder, cache / "eval-data"):   # the data's reference scores are the old cut's
+                if stale.exists():
+                    shutil.rmtree(stale)
             from .cut import DRAFT, cut
             summary = cut(model, cut_folder, None, True, (found["draft_prefix"],) if found["draft_prefix"] else DRAFT)
             report.add("cut", "info", time.perf_counter() - began,
@@ -243,7 +256,7 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
                                companion=read, published=published)
     except StopPreflight:
         pass
-    except Exception as error:   # what stopped the preflight is its report's last item
+    except Exception as error:  # noqa: BLE001 - what stopped the preflight is its report's last item
         traceback.print_exc()
         report.add("preflight", "failed", time.perf_counter() - started, f"{type(error).__name__}: {error}")
     value = records.write(report.items, out, title=f"crit preflight of {run_id} at {extra['commit']} ({key})",

@@ -71,6 +71,10 @@ class DeviceMatrices:
     trunk_kept = {}   # role -> why its 16-bit matrices stayed as stored under trunk fp8 or nvfp4, for facts()
     nvfp4_stored = False   # whether a target matrix the checkpoint stores in NVFP4 is loaded (nvfp4_activations)
     nvfp4_encoded = {}   # role -> the prompt arithmetic of the target matrices re-encoded to NVFP4 (weight only)
+    # the roles of target NVFP4 matrices the checkpoint stores weight only (no calibrated activation scale: a mixed
+    # checkpoint's W4A16 group beside W4A4 matrices), which multiply 16-bit activations as stored (facts'
+    # nvfp4_weight_only)
+    nvfp4_weight_only = frozenset()
     stored_copies = ()   # (weak reference, device) of each stored 16-bit target matrix re-encoded here, until
     # release_dropped()
     scratch = None        # the engine's scratch (context.scratch), which the calls on its device compute in
@@ -164,6 +168,13 @@ class DeviceMatrices:
                 self.head_encoding = group
             else:
                 self.trunk_encoding = {**group, "roles": sorted({*group.get("roles", ()), role or stored})}
+        elif format == "nvfp4" and not draft and activations == "nvfp4" and "input_scale" not in tensors:
+            # Stored without a calibrated activation scale (a mixed checkpoint's W4A16 group, ModelOpt's W4A16_NVFP4
+            # under MIXED_PRECISION): weight only, the activations the checkpoint stores it for, so its prompt rows
+            # still take the stored format's activations ("stored"), named apart under nvfp4_weight_only.
+            activations = "bf16"
+            self.nvfp4_stored = True
+            self.nvfp4_weight_only = self.nvfp4_weight_only | {role or "trunk"}
         elif format == "nvfp4" and not draft:
             self.nvfp4_stored = True
         if draft:
@@ -176,6 +187,10 @@ class DeviceMatrices:
                 if kept is None:
                     tensors, format = device_matrices.reencode(tensors, format, encode, self.device)
                     activations = "bf16"
+            elif format == "nvfp4" and "input_scale" not in tensors:
+                # Stored in the encode format without a calibrated activation scale (a published W4A16 NVFP4
+                # drafter's matrices): weight only, its rows multiply 16-bit activations as a re-encoded one's do.
+                activations = "bf16"
             # One group per role and stored format: a role whose matrices are stored in two formats (a draft layer's
             # BF16 and FP8 matrices) records each apart, under role:stored for the second; a matrix kept as stored,
             # under role:kept.
@@ -527,7 +542,8 @@ class DeviceMatrices:
         each draft-only role re-encoded at load (draft_encoding: stored and encoded format, matrices, bytes), and the
         output head where it was re-encoded to FP8 or NVFP4 at load (head_encoding: the same, and what chose it), the
         other 16-bit target matrices re-encoded so (trunk_encoding: the same, and their roles) and the roles whose
-        matrices trunk left as stored for their shape (trunk_kept)."""
+        matrices trunk left as stored for their shape (trunk_kept), and the roles of the target NVFP4 matrices the
+        checkpoint stores weight only (nvfp4_weight_only)."""
         self._drop_staging()   # the model's load is done: the kept matrices' locked buffers go
         self.release_dropped()
         exact = self.exact()
@@ -571,6 +587,7 @@ class DeviceMatrices:
                 **({"trunk_encoding": dict(self.trunk_encoding)} if self.trunk_encoding else {}),
                 **({"kept_encodings": dict(self.kept_encodings)} if self.kept_encodings else {}),
                 **({"trunk_kept": dict(self.trunk_kept)} if self.trunk_kept else {}),
+                **({"nvfp4_weight_only": sorted(self.nvfp4_weight_only)} if self.nvfp4_weight_only else {}),
                 **({"matrices": [{"N": n, "K": k, "format": f} for n, k, f in sorted(self.shapes)]} if self.shapes else {}),
                 "fusion": {"on": getattr(self, "fusion", True), "hooks": sorted(device_matrices.HOOKS)}}
 
@@ -774,7 +791,68 @@ def resolve(context, options, dry):
         role = HEAD_ROLE if name.endswith(HEADS_NAMED) else None
         stored += int(info.nbytes)
         held += pricer.held_bytes("bf16", int(shape[0]), int(shape[1]), int(info.nbytes), role)
+    encoded = {pricer.head, pricer.trunk} & {"fp8", "nvfp4"} if held != stored else set()
+    refused = tile_activation_problems(options, tensors, encoded)
+    if refused:
+        raise ValueError("quantized-projections: " + "; ".join(refused))
     return {"stored_matrix_bytes": stored, "held_matrix_bytes": held}
+
+
+def stored_formats(tensors):
+    """The quantized formats the checkpoint stores target matrices in, from their headers: fp8 (an E4M3 weight) and
+    nvfp4 (packed bytes beside a block scale)."""
+    found = set()
+    for name, info in tensors.items():
+        if not name.endswith(".weight") or len(tuple(getattr(info, "shape", ()))) != 2 \
+                or any(part in name for part in NOT_TARGET):
+            continue
+        dtype = str(info.dtype).upper()
+        if dtype.startswith("F8_E4M3"):
+            found.add("fp8")
+        elif dtype == "U8" and name + "_scale" in tensors:
+            found.add("nvfp4")
+    return found
+
+
+# The manifest's defaults of the options tile_activation_problems reads (a resolve() may be given fewer).
+ACTIVATION_DEFAULTS = {"prompt_gemm": "auto", "gemv": "auto", "decode_activations": "prompt", "decode_formats": "",
+                       "fp8_activations": "fp8", "activations": "nvfp4"}
+
+
+def tile_activation_problems(options, tensors, encoded=()):
+    """Why the engine would not serve the prompt activations its configuration asks, known before a load: with the
+    prompt tile (prompt_gemm tile, or its auto where exact prompt rows are asked: asked_gemm) every prompt row has the
+    bits of the row decoded, so a stored format's prompt rows multiply what its decode rows do, 16-bit activations
+    where decode_activations (or decode_formats for the format) or the format's own activation option says bf16. A
+    format the plan asks "stored" of then fails the loader's check (crit_core.engine.activation_problems) after a
+    whole build: a candidate asking exact prompt rows of an FP8 checkpoint with decode_activations bf16 did.
+    encoded: the formats head or trunk re-encode 16-bit matrices to (an NVFP4 one weight only, its rows 16-bit)."""
+    from crit_plugins.kernels import activation, asks
+    options = {**ACTIVATION_DEFAULTS, **options}
+    gemm, _, level = asked_gemm(options["prompt_gemm"], options["gemv"], asks("prompt"))
+    if gemm != "tile":
+        return []
+    by = f"prompt_gemm tile ({'auto for the ' + level + ' prompt rows the configuration asks' if level else 'set'})"
+    decode, named = options["decode_activations"], decode_formats(options["decode_formats"])
+    own = {"fp8": options["fp8_activations"], "nvfp4": options["activations"]}
+    problems, kept = [], stored_formats(tensors)
+    for format in sorted(kept | set(encoded)):
+        if activation(format) != "stored":
+            continue
+        if format == "nvfp4" and format not in kept:
+            why = "re-encoded at load (head or trunk nvfp4), its matrices carry no activation scale: weight only"
+        elif own[format] == "bf16":
+            why = f"the {'fp8_activations' if format == 'fp8' else 'activations'} option keeps them weight only"
+        elif named.get(format, decode) == "bf16":
+            why = (f"decode_formats names {format}=bf16" if format in named
+                   else "decode_activations bf16 has its decode rows multiply 16-bit activations")
+        else:
+            continue
+        problems.append(f"the configuration asks the {format} matrices' prompt rows to multiply {format} "
+                        f"activations (prompt_activations stored), and with {by} they multiply what their decode "
+                        f"rows do, 16-bit activations: {why}. Set decode_activations (or decode_formats) to prompt, "
+                        f"ask bf16 of {format} in the plan, or set prompt_gemm to a GEMM that keeps the level asked")
+    return problems
 
 
 def memory(context, options):

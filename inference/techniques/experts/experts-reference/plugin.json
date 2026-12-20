@@ -78,7 +78,7 @@
       },
       "experts:activations": {
         "methods": {
-          "activate": "activate(name, caps=None): the gate of the blocks' product, act(gate) * up, for every layer the plugin computes: silu (SwiGLU, the default), gelu_tanh (GELU in its tanh form) or softcapped_silu with caps (gate, up): cap_g * tanh(gate / cap_g) * sigmoid(gate) times cap_u * tanh(up / cap_u); before the first forward (an offload plugin: before open()); a plugin refuses a name it does not compute. A model plugin calls it where the checkpoint's activation is not SiLU"
+          "activate": "activate(name, caps=None): the gate of the blocks' product, act(gate) * up, for every layer the plugin computes: silu (SwiGLU, the default), gelu_tanh (GELU in its tanh form) or softcapped_silu with caps (gate, up): cap_g * tanh(gate / cap_g) * sigmoid(gate) times cap_u * tanh(up / cap_u), or clamped_silu with caps (gate, up): silu(min(gate, cap_g)) times clamp(up, -cap_u, cap_u); before the first forward (an offload plugin: before open()); a plugin refuses a name it does not compute. A model plugin calls it where the checkpoint's activation is not SiLU"
         },
         "about": "Routed blocks gated otherwise than by SiLU, in the experts slot."
       }

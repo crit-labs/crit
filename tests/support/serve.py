@@ -326,7 +326,7 @@ class ServeFixture(RunFixture):
         engine = shared['engine']
         try:
             status = engine.status()
-        except Exception:   # a host that went away answers nothing
+        except Exception:  # noqa: BLE001 - a host that went away answers nothing
             return False
         return (status.get('state') == 'ready' and engine.ready(status) and status.get('active_requests') == 0
                 and _loaded(engine, status) == shared['loaded'])

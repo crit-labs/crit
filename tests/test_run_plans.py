@@ -1149,8 +1149,8 @@ class ObjectiveTests(PlanFixture, unittest.TestCase):
         parent, attempt = self.packaged_parent()
         repair = self.CHECK_REPAIR
         with self.assertRaisesRegex(ValueError, "A check repair names checks candidate-0001 did not fail: resources "
-                                                "\\(no resources check recorded\\)\\. check:NAME repairs a check whose "
-                                                "newest record of candidate-0001 failed; record its checks first "
+                                                "\\(no resources check recorded\\)\\. check:NAME repairs a check a "
+                                                "record of candidate-0001 failed; record its checks first "
                                                 "\\(crit run \\.\\.\\. check --candidate candidate-0001 --from-eval\\)"):
             self.store.plan(self.run_id, plan(parent, forecast=self.SAME, levers=[repair]))
         self.check(parent, attempt, "arithmetic", "passed")
@@ -1165,8 +1165,8 @@ class ObjectiveTests(PlanFixture, unittest.TestCase):
                                                 "Eval's status: a lever repairing a failed one serves check:resources"):
             self.store.plan(self.run_id, plan(parent, forecast=self.SAME, levers=[{**repair, "serves": "gate:resources"}]))
         with self.assertRaisesRegex(ValueError, "A check repair names checks candidate-0001 did not fail: arithmetic "
-                                                "\\(its newest, check-0002 for case-0001, passed\\)\\. check:NAME "
-                                                "repairs a check whose newest record of candidate-0001 failed$"):
+                                                "\\(check-0002 for case-0001, passed\\)\\. check:NAME repairs a check a "
+                                                "record of candidate-0001 failed$"):
             self.store.plan(self.run_id, plan(parent, forecast=self.SAME,
                                               levers=[repair, {**repair, "id": "x", "serves": "check:arithmetic"}]))
         with self.assertRaisesRegex(ValueError, "A check repair names checks crit run does not require: capacity "
@@ -1198,8 +1198,7 @@ class ObjectiveTests(PlanFixture, unittest.TestCase):
             path = self.directory / "candidates" / parent / "checks" / f"{check_id}.json"
             checks.append({"path": path.relative_to(self.directory).as_posix(), "sha256": file_sha(path)})
         package = read_json(self.directory / "candidates" / parent / "package/manifest.json")
-        with self.assertRaisesRegex(ValueError, "did not fail: resources \\(its newest, check-0004 for case-0001, "
-                                                "passed\\)"):
+        with self.assertRaisesRegex(ValueError, "did not fail: resources \\(check-0004 for case-0001, passed\\)"):
             self.store.plan(self.run_id, plan(parent, forecast=self.SAME, levers=[self.CHECK_REPAIR]))
         within = self.benchmark_data(package, checks)
         self.store.append(self.run_id, parent, "benchmark", within)
@@ -1217,20 +1216,25 @@ class ObjectiveTests(PlanFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, f"{parent} is not eligible: required gate resources is failed"):
             self.store.select(self.run_id, parent)
 
-    def test_a_check_repair_follows_the_parents_newest_check(self):
+    def test_a_check_repair_cites_every_failed_record_as_measure_keeps_them_lasting(self):
         # The run's first plan has no parent whose check it could repair.
         with self.assertRaisesRegex(ValueError, "A check repair names a failed check of the parent: the run's first "
                                                 "plan has none"):
             self.store.plan(self.run_id, plan(levers=[self.CHECK_REPAIR], forecast=None))
         parent, attempt = self.packaged_parent()
-        self.check(parent, attempt, "resources", "failed")
         passed = self.check(parent, attempt, "resources", "passed")
-        with self.assertRaisesRegex(ValueError, f"did not fail: resources \\(its newest, {passed} for case-0001, "
-                                                "passed\\)"):
+        with self.assertRaisesRegex(ValueError, f"did not fail: resources \\({passed} for case-0001, passed\\)"):
             self.store.plan(self.run_id, plan(parent, forecast=self.SAME, levers=[self.CHECK_REPAIR]))
+        # A failed check stays lasting after a passing one (crit run measure refuses the parent for it), so the plan
+        # repairs it: refusing it left the parent's engine no way back but a new lever.
         failed = self.check(parent, attempt, "resources", "failed")
+        again = self.check(parent, attempt, "resources", "passed")
+        from crit.run.measure import unqualified
+        self.assertEqual(unqualified(self.directory, self.run, parent)["failed"], {"resources"})
         recorded = self.store.plan(self.run_id, plan(parent, forecast=self.SAME, levers=[self.CHECK_REPAIR]))
-        self.assertEqual(recorded["inputs"]["objective"]["check_repairs"]["resources"][0]["check_id"], failed)
+        self.assertEqual([r["check_id"] for r in recorded["inputs"]["objective"]["check_repairs"]["resources"]],
+                         [failed])
+        self.assertNotEqual(failed, again)
 
     def test_a_critique_round_names_the_parents_two_weakest_terms_and_other_levers(self):
         self.recreate(candidate_budget=8)
@@ -1620,6 +1624,38 @@ class PlanKvResolutionTests(PlanFixture, unittest.TestCase):
         with patched:
             self.assertIsNone(plans.check_kv({"plan_id": "plan-0001", "kv_bytes_per_token": 12288}, "package",
                                              "model", {"plugins": {}}))
+
+
+class StepProjectionTests(PlanFixture, unittest.TestCase):
+    """A build plan's options (what its candidate sets otherwise than its parent) have its prompt step projected from
+    the parent's records (crit.run.projection) as the plan is checked: a refusal stops the plan, a warning and the
+    projection stay in its inputs."""
+
+    def parent_record(self, parent):
+        # Qwen3.8-27B's candidate-0007, as its records give it (test_run_projection): 0.532 s at 512 rows
+        return {"candidate_id": parent, "configuration": {"plugins": {"use": {"model": "toy-model"}, "options": {}}},
+                "chunk": 512, "costs": None, "missing": [],
+                "observed": {"slowest_seconds": 0.532, "prompt_tokens": 199965, "arena_bytes": 286 << 20,
+                             "least_free_bytes": 1090 << 20, "prompt_step_bytes": None}}
+
+    def test_a_plan_s_prompt_chunk_is_projected_from_its_parent(self):
+        from unittest import mock
+        from crit_core import machine
+        parent = self.first()["candidate_id"]
+        with mock.patch("crit.run.projection.parent_record", lambda folder: self.parent_record(parent)), \
+                mock.patch.dict("os.environ", {machine.WATCHDOG_ENV: "2"}):
+            checked = self.store.plan(self.run_id, plan(parent, options={"toy-model": {"prefill_chunk": 2048}}), True)
+            found = checked["inputs"]["step_projection"]
+            self.assertEqual((found["state"], found["parent"], found["chunk"]), ("warned", parent, 2048))
+            self.assertTrue(any("step projection (warned)" in w and "prefill_chunk 1440 or less" in w
+                                for w in checked["inputs"]["warnings"]))
+            with self.assertRaisesRegex(ValueError, "prompt step is refused before any code: .*span_seconds 0"):
+                self.store.plan(self.run_id, plan(parent, options={
+                    "toy-model": {"prefill_chunk": 2048, "span_seconds": 0}}), True)
+            # A plan that states no options is not projected
+            self.assertNotIn("step_projection", self.store.plan(self.run_id, plan(parent), True)["inputs"])
+        with self.assertRaisesRegex(ValueError, "options maps plugin ids"):
+            self.store.plan(self.run_id, plan(parent, options={"toy-model": 2048}), True)
 
 
 class PromptActivationTests(PlanFixture, unittest.TestCase):

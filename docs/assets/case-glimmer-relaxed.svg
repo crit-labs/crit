@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 290" role="img" aria-label="Muse Glimmer 1.5 30B candidates: sampled decode and prefill of each Eval-measured candidate, ending at 376.1 tok/s decode and 8,113 tok/s prefill">
+<title>Muse Glimmer 1.5 30B candidates</title><style>svg{font-family:-apple-system,'Segoe UI',Inter,Helvetica,Arial,sans-serif}.s,.t,.n{fill:#7d8590;font-size:12px}.h{fill:#7d8590;font-size:13px;font-weight:600}.v{fill:#7d8590;font-size:12.5px;font-weight:600}.n{font-size:11px}.grid{stroke:#7d8590;stroke-opacity:.25}.axis{stroke:#7d8590;stroke-opacity:.6}.l-a{fill:none;stroke:#d0583f;stroke-width:2;stroke-linejoin:round}.d-a{fill:#d0583f}.g-a{fill:none;stroke:#d0583f;stroke-width:1.5;stroke-dasharray:2 2}</style>
+<text x="0" y="20" class="s">Each point is one Eval-measured candidate, by its number: 6 to 9 strict, 10 to 13 relaxed exactness</text>
+<text x="0" y="36" class="s">(11 failed its checks). Hollow: missed the lower-context gate. 200,000 tokens of context, sampled decode.</text>
+<text x="0" y="64" class="h">Decode, sampled</text>
+<line x1="44" x2="306" y1="262.0" y2="262.0" class="axis"/>
+<text x="36" y="266.0" class="t" text-anchor="end">0</text>
+<line x1="44" x2="306" y1="219.5" y2="219.5" class="grid"/>
+<text x="36" y="223.5" class="t" text-anchor="end">100</text>
+<line x1="44" x2="306" y1="177.0" y2="177.0" class="grid"/>
+<text x="36" y="181.0" class="t" text-anchor="end">200</text>
+<line x1="44" x2="306" y1="134.5" y2="134.5" class="grid"/>
+<text x="36" y="138.5" class="t" text-anchor="end">300</text>
+<line x1="44" x2="306" y1="92.0" y2="92.0" class="grid"/>
+<text x="36" y="96.0" class="t" text-anchor="end">400</text>
+<polyline points="74.0,160.1 107.7,142.7 141.3,124.8 175.0,142.4 242.3,107.3 276.0,102.2" class="l-a"/>
+<circle cx="74.0" cy="160.1" r="4.5" class="d-a"/>
+<text x="74.0" y="150.1" class="n" text-anchor="middle">6</text>
+<circle cx="107.7" cy="142.7" r="4.5" class="d-a"/>
+<text x="107.7" y="132.7" class="n" text-anchor="middle">7</text>
+<circle cx="141.3" cy="124.8" r="4.5" class="d-a"/>
+<text x="141.3" y="114.8" class="n" text-anchor="middle">8</text>
+<circle cx="175.0" cy="142.4" r="4.5" class="d-a"/>
+<text x="175.0" y="132.4" class="n" text-anchor="middle">9</text>
+<circle cx="208.7" cy="102.3" r="4.5" class="g-a"/>
+<text x="208.7" y="92.3" class="n" text-anchor="middle">10</text>
+<circle cx="242.3" cy="107.3" r="4.5" class="d-a"/>
+<text x="242.3" y="97.3" class="n" text-anchor="middle">12</text>
+<circle cx="276.0" cy="102.2" r="4.5" class="d-a"/>
+<text x="276.0" y="92.2" class="n" text-anchor="middle">13</text>
+<text x="300" y="280.0" class="v" text-anchor="end">376.1 tok/s</text>
+<text x="380" y="64" class="h">Prefill</text>
+<line x1="424" x2="686" y1="262.0" y2="262.0" class="axis"/>
+<text x="416" y="266.0" class="t" text-anchor="end">0</text>
+<line x1="424" x2="686" y1="219.5" y2="219.5" class="grid"/>
+<text x="416" y="223.5" class="t" text-anchor="end">2.5k</text>
+<line x1="424" x2="686" y1="177.0" y2="177.0" class="grid"/>
+<text x="416" y="181.0" class="t" text-anchor="end">5k</text>
+<line x1="424" x2="686" y1="134.5" y2="134.5" class="grid"/>
+<text x="416" y="138.5" class="t" text-anchor="end">7.5k</text>
+<line x1="424" x2="686" y1="92.0" y2="92.0" class="grid"/>
+<text x="416" y="96.0" class="t" text-anchor="end">10k</text>
+<polyline points="454.0,200.9 487.7,199.8 521.3,173.9 555.0,166.6 622.3,131.0 656.0,124.1" class="l-a"/>
+<circle cx="454.0" cy="200.9" r="4.5" class="d-a"/>
+<text x="454.0" y="190.9" class="n" text-anchor="middle">6</text>
+<circle cx="487.7" cy="199.8" r="4.5" class="d-a"/>
+<text x="487.7" y="189.8" class="n" text-anchor="middle">7</text>
+<circle cx="521.3" cy="173.9" r="4.5" class="d-a"/>
+<text x="521.3" y="163.9" class="n" text-anchor="middle">8</text>
+<circle cx="555.0" cy="166.6" r="4.5" class="d-a"/>
+<text x="555.0" y="156.6" class="n" text-anchor="middle">9</text>
+<circle cx="588.7" cy="128.6" r="4.5" class="g-a"/>
+<text x="588.7" y="118.6" class="n" text-anchor="middle">10</text>
+<circle cx="622.3" cy="131.0" r="4.5" class="d-a"/>
+<text x="622.3" y="121.0" class="n" text-anchor="middle">12</text>
+<circle cx="656.0" cy="124.1" r="4.5" class="d-a"/>
+<text x="656.0" y="114.1" class="n" text-anchor="middle">13</text>
+<text x="680" y="280.0" class="v" text-anchor="end">8,113 tok/s</text>
+</svg>

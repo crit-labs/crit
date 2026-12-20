@@ -63,6 +63,15 @@
       "min": 0,
       "description": "ranked: the most experts a boundary swaps in; recent: the most misses a round copies in (the victim slots listed at its start)"
     },
+    "victims": {
+      "type": "choice",
+      "default": "recent",
+      "choices": [
+        "recent",
+        "expected"
+      ],
+      "description": "recent policy: the slots a round's misses take. recent: those whose expert was routed longest ago; expected: those whose expert is least likely to be routed again (each layer's measured rate by history place, recent_residency.ExpectedUses), ties to the one routed longest ago"
+    },
     "burst_swaps": {
       "type": "int",
       "default": 384,

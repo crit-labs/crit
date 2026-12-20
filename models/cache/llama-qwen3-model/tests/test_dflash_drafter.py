@@ -32,11 +32,11 @@ LLAMA = Path(__file__).resolve().parents[1]   # the model plugin these engines s
 torch, transformers, GREEDY = t.torch, t.transformers, t.GREEDY
 try:
     from dflash import model as official
-except Exception:   # the publishers' package, not one of crit's dependencies
+except ImportError:   # the publishers' package, not one of crit's dependencies
     official = None
 try:
     import dspine_ref_utils as spine_reference
-except Exception:   # DSpine's published plain-torch references (its tests/ref_utils.py)
+except ImportError:   # DSpine's published plain-torch references (its tests/ref_utils.py)
     spine_reference = None
 
 TARGET = dict(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4,

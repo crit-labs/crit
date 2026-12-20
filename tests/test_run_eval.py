@@ -99,6 +99,10 @@ class RunEvalTests(RunFixture, unittest.TestCase):
                         # No published reference package: the tests reach no network (a fetch took the 2 s deadline
                         # test's whole reservation before the reference scored).
                         patch("crit_eval.quality.packages.source", lambda given=None: None),
+                        # The run's model is synthetic input, no checkpoint: crit-eval fails fast on a model it cannot
+                        # read, so the result names none and the run declares no quantized activations.
+                        patch("crit_eval.run.runner.model_description", lambda model: None),
+                        patch("crit_eval.limits.schemes.declares_activations", lambda model: False),
                         patch.object(chat, "load_text", lambda model, chat_template=None: Text()),
                         patch.object(chat, "ids_by_bytes",
                                      lambda tokenizer: {chr(i).encode(): i for i in range(1, 0xD800) if i != 0xFFFD})):
@@ -147,9 +151,9 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         self.assertEqual((lower["context"], set(lower["cases"])), (2048, {"chat"}))
         self.assertIsNotNone(lower["cases"]["chat"]["decode_tps"])
         self.assertTrue(result["context"]["points"])  # the long-context curve, served at the run's context
-        # strict judges the speculative match required, whatever the run names (records.quality_terms)
+        # The fixture's request names no exactness: relaxed, which keeps the run's speculative match (reported)
         self.assertEqual((result["requirements"]["exactness"], result["requirements"]["speculative_match"]),
-                         ("strict", "required"))
+                         ("relaxed", "reported"))
         # The fixture's request names no quality mode: the run, and so its Eval, judge in speed.
         self.assertEqual(result["requirements"]["quality_mode"], "speed")
         self.assertEqual(result["requirements"]["quality_budget"]["kld_mean_max"], 0.4)
@@ -307,7 +311,7 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         self.assertEqual(read_json(self.directory / printed["result"]["path"])["label"], "served")
         # Beside Eval's status, the priorities the run's rule gives (evaluation.summary).
         self.assertIn("priorities while decode and prefill are both needed: ", err.getvalue())
-        self.assertIn("judged in exactness strict, quality mode speed, speculative match required", err.getvalue())
+        self.assertIn("judged in exactness relaxed, quality mode speed, speculative match reported", err.getvalue())
 
     def test_a_terminated_eval_settles_as_interrupted_and_exits(self):
         """crit run turns SIGTERM into SystemExit (run/cli.py): the attempt settles as interrupted, as Ctrl+C does,

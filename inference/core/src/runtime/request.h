@@ -28,10 +28,14 @@ using Clock = std::chrono::steady_clock;
 struct PhaseClock {
     Clock::time_point admitted, prefilled, first, last;
     bool has_admitted = false, has_prefilled = false, has_first = false;
-    std::uint32_t prefill_tokens = 0, reused_tokens = 0, decode_steps = 0;
-    void admit() { admitted = Clock::now(); has_admitted = true; }
-    // Reuse is valid only for a prompt prefix: before any computed prompt token.
-    bool reuse_allowed() const { return prefill_tokens == reused_tokens; }
+    std::uint32_t prefill_tokens = 0, reused_tokens = 0, decode_steps = 0, preemptions = 0;
+    // The counts when its latest replay began: a replay prefills its prompt anew, and may reuse a prefix of it again.
+    std::uint32_t replay_prefill = 0, replay_reused = 0;
+    // Admission is the first one: a replay keeps the request's queue time, prefill and first token as they were.
+    void admit() { if(!has_admitted) { admitted = Clock::now(); has_admitted = true; } }
+    void preempt() { ++preemptions; replay_prefill = prefill_tokens; replay_reused = reused_tokens; }
+    // Reuse is valid only for a prompt prefix: before any computed prompt token (of the latest replay's prompt).
+    bool reuse_allowed() const { return prefill_tokens - replay_prefill == reused_tokens - replay_reused; }
     // One accepted step: prompt tokens consumed (of which reused), whether prefill
     // had already completed before the step, whether it completes now, tokens published.
     void step(std::uint32_t prompt_tokens, std::uint32_t reused, bool was_prefilled, bool prefilled_now, std::size_t published) {
@@ -39,7 +43,7 @@ struct PhaseClock {
         prefill_tokens += prompt_tokens;
         reused_tokens += reused;
         if(was_prefilled) ++decode_steps;
-        if(!was_prefilled && prefilled_now) { prefilled = now; has_prefilled = true; }
+        if(!was_prefilled && prefilled_now && !has_prefilled) { prefilled = now; has_prefilled = true; }
         if(published) { if(!has_first) { first = now; has_first = true; } last = now; }
     }
 };
@@ -51,7 +55,10 @@ struct Request {
     std::chrono::steady_clock::time_point submitted;
     PhaseClock phases;
     Reservation storage, staging_storage;
+    // With ModelInfo::replay_exact the prompt holds room for the output: a preempted request's accepted tokens follow
+    // its own prompt_tokens there, the last `replayed` of the prompt its replay prefills (RequestView::replayed).
     std::vector<Token> prompt;
+    std::uint32_t prompt_tokens = 0, replayed = 0;
     RequestOptions options;
     std::uint32_t output = 0, first_target = 0;
     bool scoring = false;

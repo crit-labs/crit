@@ -67,7 +67,7 @@ def swiglu(gate, up):
 
 # The activations this fallback computes (the fallback tier of crit_plugins.primitives' table): SwiGLU in the declared
 # order's bits (swiglu), every other one by the table's formula
-COMPUTES = ("silu", "gelu_tanh", "softcapped_silu", "relu2")
+COMPUTES = ("silu", "gelu_tanh", "softcapped_silu", "relu2", "clamped_silu")
 
 
 def gate_product(activation, gate, up, caps=None):

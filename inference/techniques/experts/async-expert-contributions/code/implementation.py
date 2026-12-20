@@ -29,7 +29,7 @@ class ContributionGroup:
         for position in self.positions:
             try:
                 vectors.append(tuple(self.accepted[position][0].result()))
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - every receipt settles first; raised below
                 errors.append(exc)
         # Every receipt has terminal settlement; only now may source owners go.
         self.accepted.clear()

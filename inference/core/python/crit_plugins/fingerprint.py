@@ -53,11 +53,12 @@ def engine_fingerprint(model, configuration, device=None):
              "decisions": decisions.report().get("digest") if callable(getattr(decisions, "report", None)) else None}
     try:
         import torch
+    except ImportError:   # no torch: a host engine
+        parts["torch"] = None
+    else:   # a CUDA device that cannot say its capability is the load's fault, not a fingerprint without it
         parts["torch"] = torch.__version__
         if device is not None and torch.device(device).type == "cuda":
             parts["capability"] = list(torch.cuda.get_device_capability(torch.device(device)))
-    except Exception:   # noqa: BLE001 - no torch: a host engine
-        parts["torch"] = None
     text = json.dumps(parts, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()
 

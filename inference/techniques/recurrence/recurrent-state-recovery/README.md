@@ -353,6 +353,16 @@ flight. Where the driver has no virtual memory API the pool is one allocation.
   `fallback`. Where it does not build, the same semantics in torch, a row at a time (CPU,
   or a GPU without the kernel), capture-safe.
 
+- **a decay a key row** (`decay_keys`, the slot's `decays_keys()`, which a model's block calls
+  before its pools are made). Kimi delta attention's forget gate decays each row of a head's
+  state by its own factor: `log_decay` is `[tokens][heads][keys]`, and a token computes
+  `S = diag(exp(g)) S`, then the delta rule over that `S` (`delta = beta (v - k . S)`,
+  `S += k delta`, `o = q . S`). Such a pool stashes each column's decay vector and runs the
+  torch formula (recurrent-scans' rows take one decay a head); a prompt row past `scan_rows`
+  runs the chunked form in torch (`chunked_kind` "kda": chunks of 64 in the WY form, each
+  pair of a chunk's tokens decayed by `exp(G_i - G_j)` of the cumulative log decays, never
+  their parts, so nothing overflows; FP32), within the chunked tolerance below.
+
 Each decode or verify row's bits are its own (the rows beside it change nothing), a
 verify row's accepted columns have the bits of decoding them one by one, and a row
 rolled back to any count continues as the serial decode, state and window, by every

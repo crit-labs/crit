@@ -80,7 +80,9 @@ cache.telemetry()                                      # slots, resident, lent, 
   (empty slots first, never one routed this round), so a round copies at most `max_swaps` misses and the rest stay
   the CPU tier's until a later round misses them again. The copies never stall a layer: the CPU tier computes the
   miss now, the link carries it for later. [recent_residency.py](code/recent_residency.py)'s `RecentResidency` is the
-  rule on the host, and the device gives its hits, copies and slots plan for plan.
+  rule on the host, and the device gives its hits, copies and slots plan for plan. With `victims: expected` the
+  victims are instead the open slots whose expert is least likely to be routed again (ties to the one routed longest
+  ago): see "Expected victims" below.
 - **Link layers** (`link_layers`, `link_slots`, recent residency): layers whose experts the CPU tier does not
   compute (a W4A16 draft layer beside W4A4 ones). The round lists `link_slots` more victims, the list's last, as
   their reserve; a link layer's plan admits every miss at once from the list's end down, maps it, stamps it with the
@@ -266,6 +268,31 @@ a round, waiting at the round's end); they do not slow the CPU tier, which is bo
 host memory. `max_swaps` bounds a round's copies; rounds that miss many experts are long anyway, so a bound of a
 layer's experts costs nothing (512 against 96: 94.1% against 90.5% hits).
 
+**Expected victims** (`victims: expected`, recent residency). The expert routed longest ago is not always the one
+least likely to come back: a layer that routes some experts steadily and others once in a while leaves its steady
+experts unrouted for a round or two between uses, and recent residency evicts them for experts that will not return.
+`ExpectedUses` ([recent_residency.py](code/recent_residency.py); `_Expected` in
+[expert_cache.py](code/expert_cache.py) is its device twin, value for value, capture-safe) measures, per layer, how
+often an expert at each place of the layer's history order is routed in the next round: for each half-life of a
+geometric set (1 to 64 rounds) an expert's routed rounds decay, its place in the layer's order falls in one of 32
+parts of the layer's experts, and the layer counts per part the rounds it routed an expert there of those it could.
+An expert's rate is its part's (used + 0.5) / (seen + 1), under the half-life whose rates predicted the layer's routes
+best (squared error). The round's victims are the open slots of the lowest rate (empty slots first), ties to the one
+routed longest ago, then to the lower slot. It is Magnitude's expected uses within the tier's turnover
+(engine/executor/src/experts/reuse.rs) without its near term: on recorded routing the near term moved no hit, the
+turnover scales every expert's long-run term alike, and the gain is the per-layer calibration (raw decayed counts as
+the score did no better than recent residency).
+
+Replayed through `trace_replay.recent` (256 copies a round, the first tenth of each trace warming up), misses a round
+recent / expected: Qwen3.8-Flash-Next (48 x 512, top 10; two recorded traces, 6,000 to 10,000 slots) 311.2 / 309.0,
+198.0 / 195.4, 131.1 / 129.2 and 239.6 / 236.0, 147.1 / 145.9, 90.5 / 92.1 (the one cell it loses); Nemotron 3.5
+Super (40 x 512, top 22) 761.1 / 730.7, 269.2 / 247.2 and 77.4 / 71.2 at 8,000, 12,000 and 16,000 slots, and with its
+draft layer 859.2 / 827.6 and 313.1 / 284.1. On the GPU (RTX 5090, drafter-off greedy decode of 256 tokens at four
+prompt lengths, the same tokens on both sides): Nemotron 3.5 Super (the case study's certified configuration, 81%
+hits) missed 1.3 to 3.6% fewer experts at every length and decoded 0.5 to 1.2% faster on the mean of two loads;
+Qwen3.8-Flash-Next at 94% hits moved neither its hits nor its time beyond the runs' own spread. The default stays
+`recent`: the option pays where a cache is tight against its routing.
+
 **Admission limits and the CPU/link split.** Two limits keep the link from becoming the
 step's bottleneck, and both run inside the plan, so the split needs no host round trip.
 `admit_quota` admits at most that many misses per plan in route order (routers list
@@ -350,9 +377,9 @@ unused prefetch bytes).
 - [ranked_residency.py](code/ranked_residency.py): `RankedOptions`, `RankedPolicy` (`boundary`, `decide` from the
   device's cumulative route counts and the slots' keys) and `RankedSchedule`, which drives a `ClockDirectory`
   window by window.
-- [recent_residency.py](code/recent_residency.py): `RecentResidency` (`preload`, `start_round`, `plan`,
-  `close_slots` and `open_slots`), recent residency's rule on the host, the device cache's twin under
-  `policy: recent`, and [trace_replay.py](code/trace_replay.py): `windows` (a recorded trace cut into rounds),
+- [recent_residency.py](code/recent_residency.py): `RecentResidency` (`preload`, `start_round`, `plan`, `note`,
+  `close_slots` and `open_slots`; `victims` recent or expected, `ExpectedUses` the latter's rates), recent
+  residency's rule on the host, the device cache's twin under `policy: recent`, and [trace_replay.py](code/trace_replay.py): `windows` (a recorded trace cut into rounds),
   `recent`, `ranked`, `static` and `sweep`, a policy's hit rate, misses and copies a round for a slot count and its
   options.
 - [corpus.json](code/corpus.json) / [corpus.py](code/corpus.py): the profile corpus,

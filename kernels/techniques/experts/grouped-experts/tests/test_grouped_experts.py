@@ -176,6 +176,10 @@ class Experts:
                     cg, cu = self.caps
                     gate = cg * torch.tanh(gu[:self.I] / cg) * torch.sigmoid(gu[:self.I])
                     up = cu * torch.tanh(up / cu)
+                elif self.activation == "clamped_silu":
+                    cg, cu = self.caps
+                    gate = torch.nn.functional.silu(gu[:self.I].clamp(max=cg))
+                    up = up.clamp(min=-cu, max=cu)
                 else:
                     gate = (torch.nn.functional.silu(gu[:self.I]) if self.activation == "silu"
                             else torch.nn.functional.gelu(gu[:self.I], approximate="tanh"))
@@ -244,14 +248,15 @@ def test_a_block_gated_by_gelu_matches_the_fp64_reference_and_keeps_a_routes_bit
 
 
 @pytest.mark.kernels_ci
+@pytest.mark.parametrize("activation", ["softcapped_silu", "clamped_silu"])
 @pytest.mark.parametrize("fmt,a4", [("bf16", False), ("nvfp4", False), ("nvfp4", True), ("int4_zp", False),
                                     ("mxfp8", False)])
-def test_a_block_gated_by_a_capped_swiglu_matches_the_fp64_reference_and_keeps_a_routes_bits(fmt, a4):
-    # softcapped_silu: cap_g tanh(gate / cap_g) sigmoid(gate) * cap_u tanh(up / cap_u), the caps small enough here that
-    # they bend most rows; another gate than SwiGLU's, a route's bits its own in either item width, refused with
-    # caps it does not take.
+def test_a_block_gated_by_a_capped_swiglu_matches_the_fp64_reference_and_keeps_a_routes_bits(fmt, a4, activation):
+    # softcapped_silu: cap_g tanh(gate / cap_g) sigmoid(gate) * cap_u tanh(up / cap_u); clamped_silu:
+    # silu(min(gate, cap_g)) * clamp(up, -cap_u, cap_u); the caps small enough here that they bend most rows; another
+    # gate than SwiGLU's, a route's bits its own in either item width, refused with caps it does not take.
     caps = (0.5, 2.0)
-    experts, swiglu = Experts(fmt, a4=a4, activation="softcapped_silu", caps=caps), Experts(fmt, a4=a4)
+    experts, swiglu = Experts(fmt, a4=a4, activation=activation, caps=caps), Experts(fmt, a4=a4)
     g = torch.Generator().manual_seed(4)
     x = (torch.randn(40, experts.H, generator=g) * 4).bfloat16().to(dev)
     ids, w = routes(40, 3, experts.E, g)

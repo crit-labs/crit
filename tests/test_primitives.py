@@ -101,7 +101,8 @@ class TableTests(unittest.TestCase):
             for name, entry in entries.items():
                 self.assertLessEqual(set(entry["absent"]), set(primitives.tiers(kind)), name)
                 self.assertTrue(entry["formula"], name)
-        self.assertEqual(primitives.kernel_ids(), {"silu": 0, "gelu_tanh": 1, "softcapped_silu": 2, "relu2": 3})
+        self.assertEqual(primitives.kernel_ids(), {"silu": 0, "gelu_tanh": 1, "softcapped_silu": 2, "relu2": 3,
+                                                   "clamped_silu": 4})
         self.assertEqual((primitives.of_config("swish"), primitives.of_config("gelu_pytorch_tanh"),
                           primitives.of_config("gelu")), ("silu", "gelu_tanh", None))
         self.assertFalse(primitives.gated("relu2"))
@@ -136,7 +137,8 @@ class TableTests(unittest.TestCase):
         primitives.check_activation("softcapped_silu", (2.0, 3.0), "x")
         for name, caps, said in (("softcapped_silu", None, "positive caps"), ("silu", (1.0, 1.0), "positive caps"),
                                  ("softcapped_silu", (1.0, -1.0), "positive caps"),
-                                 ("gelu", None, "one of silu, gelu_tanh, softcapped_silu, relu2")):
+                                 ("clamped_silu", (1.0, 0.0), "positive caps"),
+                                 ("gelu", None, "one of silu, gelu_tanh, softcapped_silu, relu2, clamped_silu")):
             with self.subTest(name=name, caps=caps), self.assertRaisesRegex(ValueError, said):
                 primitives.check_activation(name, caps, "x")
         with self.assertRaisesRegex(ValueError, "gelu_tanh blocks are not computed on the declared tier"):

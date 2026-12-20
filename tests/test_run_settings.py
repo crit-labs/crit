@@ -215,11 +215,19 @@ class RunSettingsTest(unittest.TestCase):
         self.assertEqual(capacities[3] - capacities[5], 2 * GIB // 65536)
 
     def test_unknown_or_mistyped_setting_is_an_error(self):
-        for value in ("ram_headroom = 8", 'ram_headroom_gib = "8"', "wsl_run_root = true", "device = 1", "not toml"):
+        for value in ("ram_headroom = 8", 'ram_headroom_gib = "8"', "wsl_run_root = true", "device = 1", "not toml",
+                      'trust_remote_code = "yes"', "trust_remote_code = 1"):
             (self.project / "settings.toml").write_text(value, encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_settings(self.project)
             self.assertEqual(self.create()[0], 1)
+
+    def test_trust_remote_code_is_a_setting_crit_eval_reads(self):
+        from crit_eval import machine_settings
+        (self.project / "settings.toml").write_text("trust_remote_code = true\n", encoding="utf-8")
+        self.assertEqual(load_settings(self.project), {"trust_remote_code": True})
+        with patch.dict(os.environ, {PROJECT_VARIABLE: str(self.project)}):
+            self.assertIs(machine_settings()["trust_remote_code"], True)
 
     def test_crit_eval_reads_the_settings_of_the_project_a_command_uses(self):
         """crit run and crit bench name their --project to crit-eval (CRIT_PROJECT, which crit_eval.machine_settings

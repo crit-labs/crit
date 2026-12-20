@@ -346,7 +346,7 @@ def guarded_tree(command, cwd, log, ownership, folder, env=None, deadline=None):
         try:
             tree.close()
             ownership.launch_settled = True
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - a tree that cannot close blocks the ownership; the launch error raises
             ownership.failed_tree = tree
             ownership.block("Launch ownership could not be published or settled")
         raise

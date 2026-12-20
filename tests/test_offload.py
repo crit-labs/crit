@@ -95,6 +95,37 @@ class OffloadTests(unittest.TestCase):
         value = self.plan(placement("fits_device"))
         self.assertEqual(value["options"], {})
 
+    def test_a_lone_gguf_plans_from_its_derived_config_and_its_experts_stored_formats(self):
+        # A GGUF file without a folder of description files: its config is the one its metadata derives, its experts
+        # are expert-offload's GGUF bundles in each layer's stored formats (a wider layer in pieces of the slot)
+        sys.path.insert(0, str(ROOT / "tests"))
+        from crit_core import registry
+        from gguf_writer import gguf_bytes
+        from test_core_source import TENSORS, metadata
+        from crit_core.model.gguf_files import base_config
+
+        def rule(model, get):
+            config, _, _ = base_config(model, get)
+            return {**config, "model_type": "crit_test_moe", "architectures": ["Qwen4ExpForCausalLM"],
+                    "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 64}
+        registry.register("gguf_config", {"crit-test-moe": rule})
+        stacks = [(f"blk.{i}.ffn_{part}_exps.weight", kind, (4, rows, cols))
+                  for i, kind in ((0, "Q8_0"), (1, "Q4_0"))
+                  for part, rows, cols in (("gate", 64, 32), ("up", 64, 32), ("down", 32, 64))]
+        gguf = self.model / "model.gguf"
+        gguf.write_bytes(gguf_bytes(metadata("crit-test-moe"), TENSORS + stacks))
+        (self.model / "config.json").unlink()
+        weights = types.SimpleNamespace(tensors={name: types.SimpleNamespace(dtype=kind) for name, kind, _ in stacks})
+        self.assertEqual(offload.gguf_formats(weights, 2), {0: ("Q8_0", "Q8_0"), 1: ("Q4_0", "Q4_0")})
+        with self.assertRaisesRegex(ValueError, "experts of 2 layers, not the config's 3"):
+            offload.gguf_formats(weights, 3)
+        size = offload.gguf_bundle_bytes(weights, 2, 32, 64)
+        self.model = gguf
+        value = self.plan(placement(cache_bytes=10 * size, floors={"link": 10.0}))
+        self.assertEqual(value["experts"], {"layers": 2, "per_layer": 4, "per_token": 2, "hidden": 32, "inter": 64,
+                                            "format": "gguf", "bundle_bytes": size})
+        self.assertEqual(value["cache"]["slots"], 10)
+
     def test_a_trace_is_replayed_at_several_sizes_and_copy_budgets(self):
         import numpy  # noqa: F401  (before plan() patches sys.modules: the replay's import is not taken back)
         rng = random.Random(3)

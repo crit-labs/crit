@@ -77,6 +77,43 @@ class SplitterTests(unittest.TestCase):
                         found[kind] += value if isinstance(value, str) else value.text
                     self.assertEqual((found["reasoning"], found["text"]), expected)
 
+    def test_a_reply_of_headed_messages_keeps_the_bodies_and_drops_the_headers(self):
+        # A template whose reply is a run of messages, each headed by its recipient: the reasoning one between its
+        # opening and closing, the others' headers and separators dropped, a call's message left whole for a parser
+        headed = ReasoningFormat("to=self[m]", "[e]", repeated=True,
+                                 headers=("[e]", "[s]assistant", "to=user[m]", "to=commentary[m]"))
+        cases = [(" to=self[m]plan it[e][s]assistant to=user[m]The answer.", ("plan it", "The answer.")),
+                 (" to=user[m]Straight away.", ("", "Straight away.")),
+                 (" to=self[m]a[e][s]assistant to=commentary[m]Checking.[e][s]assistant to=self[m]b[e]"
+                  "[s]assistant to=user[m]Done.", ("ab", "Checking.Done.")),
+                 (" to=self[m]a[e][s]assistant to=f[m]<call/>", ("a", "to=f[m]<call/>")),
+                 (" to=self[m]cut inside", ("cut inside", "")),
+                 (" to=user[m]Says to=self[m] here", ("here", "Says "))]   # a later reasoning message opens again
+        for text, expected in cases:
+            for chunk in (None, 1, 3):
+                with self.subTest(text=text, chunk=chunk):
+                    splitter, events = ReasoningSplitter(headed), []
+                    for piece in ([text] if chunk is None else [text[i:i + chunk] for i in range(0, len(text), chunk)]):
+                        events += splitter.push(piece)
+                    events += splitter.finish()
+                    found = {"reasoning": "", "text": ""}
+                    for kind, value in events:
+                        found[kind] += value if isinstance(value, str) else value.text
+                    self.assertEqual((found["reasoning"], found["text"]), expected)
+
+    def test_the_special_tokens_a_marker_spells_among_text_stay_in_the_reply(self):
+        from crit_core.serving import spelled_special_ids
+        vocabulary = {"to": 1, "=": 2, "self": 3, "<|message|>": 90, "<|eom|>": 91, "<|start|>": 92}
+
+        class Tokenizer:
+            special_ids = {90, 91, 92, 93}
+
+            def encode(self, text, *, add_special_tokens, split_special_tokens=None):
+                import re
+                return [vocabulary[part] for part in re.findall(r"<\|[a-z]+\|>|to|=|self", text)]
+        text = types.SimpleNamespace(tokenizer=Tokenizer())
+        self.assertEqual(spelled_special_ids(text, ("to=self<|message|>", "<|eom|>", "<|start|>")), {90, 91, 92})
+
     def test_template_detection_and_package_formats(self):
         self.assertEqual(template_reasoning_format([THINK_TEMPLATE, "{{ x }}"]), "think-tags")
         self.assertIsNone(template_reasoning_format(["{{ messages[0].content }}"]))

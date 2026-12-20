@@ -37,7 +37,8 @@ void Engine::Impl::admit() {
         auto r = *it;
         if(*r->cancelled || stopping) {
             complete(r,Finish::cancelled); it = waiting.erase(it);
-        } else if(now-r->submitted >= std::chrono::milliseconds(profile.pending_timeout_ms)) {
+        } else if(!r->phases.has_admitted &&   // a preempted request waits for its replay without a deadline
+                  now-r->submitted >= std::chrono::milliseconds(profile.pending_timeout_ms)) {
             complete(r,Finish::failed,runtime_failure("pending request deadline expired"));
             it = waiting.erase(it);
         } else ++it;
@@ -54,7 +55,7 @@ void Engine::Impl::admit() {
             if(!r->output) { taken(); complete(r,Finish::length); continue; }
             if(generations[i] == std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("lane generation exhausted");
             RequestKey key{r->id,generations[i]+1,std::uint32_t(i)};
-            RequestView view{key,r->prompt,r->output,&r->options};
+            RequestView view{key,r->prompt,r->output-r->replayed,&r->options,r->replayed};
             const auto admission = unlocked(lock,[&]{return model->admission(view);});
             if(admission == Admission::deferred) break;
             if(admission == Admission::infeasible) {

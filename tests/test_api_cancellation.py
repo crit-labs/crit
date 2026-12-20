@@ -51,7 +51,7 @@ class AbortedClientTests(unittest.TestCase):
             with contextlib.redirect_stderr(printed):
                 try:
                     raise error
-                except Exception:
+                except Exception:  # noqa: BLE001 - handle_error runs inside an except
                     server.handle_error(None, ('127.0.0.1', 5000))
             if traced:
                 self.assertIn('Traceback', printed.getvalue())

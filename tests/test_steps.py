@@ -94,6 +94,56 @@ class LoopTests(unittest.TestCase):
         self.assertEqual((spans.rows(200_000), spans.costs, spans.ratios), (before, prior, {}))
         self.assertEqual(spans.over_bound, 12)
 
+    def test_no_span_is_predicted_past_the_gpu_watchdog_even_where_spans_keep_their_calibration(self):
+        # One engine build ran a 2,048-row prompt step at a 200k context under WSL that passed Windows' 2 s GPU
+        # watchdog (TDR): the GPU was lost until the machine restarted. Its spans kept the calibration's chunk; the
+        # steps that ran deeper each took relatively longer than the form said.
+        prior = {"c": 0.05, "a": 2e-4, "b": 1e-9}             # the load's guess: 0.87 s for 2,048 rows at 200k
+        def truth(rows, position):                            # what they take: the depth cost growing with depth
+            return 0.05 + 2e-4 * rows + 1e-9 * rows * (position + rows) * (1 + position / 25_000)
+        spans = StepBudget(2048, prior=prior, seconds=SECONDS, adaptive=False, limit=1.5)
+        calibrated = StepBudget(2048, prior=prior, seconds=SECONDS, adaptive=False).rows(199_000)
+        self.assertEqual(spans.rows(199_000), calibrated)      # nothing ran yet: the calibration's span
+        position = 0
+        while position < 200_000:                              # one prompt, chunk after chunk
+            rows = spans.rows(position)
+            spans.ran(rows, position)
+            took = truth(rows, position)
+            self.assertLess(took, 2.0, f"a step at {position:,} took {took:.2f} s")   # never past the watchdog
+            spans.observe(took)
+            position += rows
+        self.assertLess(spans.rows(199_000), calibrated)
+        self.assertLessEqual(truth(spans.rows(199_000), 199_000), 1.5 * 1.05)
+        self.assertEqual(spans.rows(0), 2048)                  # shallow steps keep the whole chunk
+        facts = spans.facts()
+        self.assertEqual(facts["limit_seconds"], 1.5)
+        self.assertGreater(facts["guarded"], 0)
+        self.assertEqual(spans.ratios, {})                     # the calibration's spans, not adapted, elsewhere
+        # Without a limit (a host without a watchdog) the same prompt keeps the calibration's chunk all the way.
+        unguarded = StepBudget(2048, prior=prior, seconds=SECONDS, adaptive=False)
+        unguarded.ran(2048, 190_000)
+        unguarded.observe(truth(2048, 190_000))
+        self.assertEqual(unguarded.rows(199_000), calibrated)
+        self.assertNotIn("limit_seconds", unguarded.facts())
+
+    def test_the_guard_carries_a_growing_ratio_to_depths_not_run_yet(self):
+        spans = StepBudget(1024, prior={"c": 0.0, "a": 0.0, "b": 1e-9}, limit=1.5)
+        self.assertEqual(spans.guard_ratio(100_000), 1.0)
+        spans.seen = {0: 1.0, 2: 2.0}                          # 1x at depth 0, 2x at 16k
+        self.assertEqual(spans.guard_ratio(16_384), 2.0)
+        self.assertAlmostEqual(spans.guard_ratio(24 * 8192), 13.0)   # the line carried on to 196k
+        spans.seen = {0: 2.0, 2: 1.0}                          # relatively faster deeper: the most seen
+        self.assertEqual(spans.guard_ratio(24 * 8192), 2.0)
+
+    def test_cores_budgets_take_the_hosts_watchdog(self):
+        from unittest.mock import patch
+        from crit_core import machine
+        with patch.dict("os.environ", {machine.WATCHDOG_ENV: "2"}):
+            self.assertEqual(Steps().budget(512).limit, 1.5)
+            self.assertIsNone(Steps().budget(512, limit=None).limit)
+        with patch.dict("os.environ", {machine.WATCHDOG_ENV: "off"}):
+            self.assertIsNone(Steps().budget(512).limit)
+
     def test_a_step_of_a_pass_counts_the_units_it_ran(self):
         prior = {"c": 0.0, "a": 1e-3, "b": 0.0}               # a chunk through every layer: 1 ms a row
         spans = StepBudget(512, prior=prior, seconds=SECONDS, units=48)

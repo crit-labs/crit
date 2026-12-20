@@ -96,7 +96,7 @@ class PrefetchController:
             if job.abandoned:
                 try:
                     job.prepared.discard()
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - kept as the job's error
                     job.error = str(error)[:256]
                 else:
                     del self._jobs[key]
@@ -122,7 +122,7 @@ class PrefetchController:
                     job.abandoned = True
                 else:
                     job.prepared.transfer.pump(max_bytes=0, max_submissions=0)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - the job is abandoned with its error
                 job.abandoned, job.error = True, str(error)[:256]
         self.collect()
         jobs = [j for j in self._jobs.values() if not j.abandoned]
@@ -136,7 +136,7 @@ class PrefetchController:
                 continue
             try:
                 submitted += job.prepared.transfer.pump(max_bytes=max_bytes - submitted, max_submissions=1)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - the job is abandoned with its error
                 job.abandoned, job.error = True, str(error)[:256]
                 # An ambiguous submission may have consumed the remaining quota.
                 break
@@ -175,7 +175,7 @@ class PrefetchController:
                     del self._jobs[key]
                     job = None
                     alternatives = (ready,) + tuple(a for a in alternatives if a.source.name != ready.source.name)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - the job is abandoned with its error
                 if job is not None:
                     job.abandoned, job.error = True, str(error)[:256]
         while True:
@@ -192,7 +192,7 @@ class PrefetchController:
                         if (now < job.deadline and remaining <= job.deadline - now
                                 and pending.source is not None and total < fallback.predicted_seconds):
                             return PrefetchDecision("wait", predicted_seconds=total, reason="beneficial prefetch within deadline")
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - kept as the job's error
                     job.error = str(error)[:256]
                 job.abandoned = True
             self.collect()
@@ -204,7 +204,7 @@ class PrefetchController:
                 lease = provider.acquire()
                 if lease is None:
                     raise ValueError("prefix acquisition returned no owner")
-            except Exception:
+            except Exception:  # noqa: BLE001 - a source that leases nothing: the next one
                 alternatives = tuple(a for a in alternatives if a is not provider)
                 continue
             return PrefetchDecision("reuse", fallback.source, lease, fallback.predicted_seconds,

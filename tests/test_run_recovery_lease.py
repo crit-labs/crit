@@ -52,7 +52,7 @@ class RecoveryLeaseTests(RunFixture, unittest.TestCase):
         def recover(name):
             try:
                 outcomes[name] = self.store.recover(self.run_id)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - asserted by the test
                 outcomes[name] = exc
             finally:
                 (first_done if name == "first" else second_progress).set()

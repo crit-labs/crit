@@ -82,7 +82,7 @@ def parser():
                                         "needed flags, strategy, levers, forecast and gates; crit freezes the parent's "
                                         "newest Eval and computes the priorities")
     subs.choices["create"].add_argument("--exactness", choices=EXACTNESS_SETTINGS,
-                                        help="The run's exactness setting, frozen at create (default strict, or the "
+                                        help="The run's exactness setting, frozen at create (default relaxed, or the "
                                              "request's exactness): strict holds a prompt row to the bits of the same "
                                              "token decoded and every serving check to zero tolerance; relaxed lets a "
                                              "candidate take the fastest arithmetic order, judged by the drift budget")

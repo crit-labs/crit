@@ -73,7 +73,7 @@ def _byte_level(backend):
 def _backend(text):
     try:
         backend = tokenizers.Tokenizer.from_str(text)
-    except Exception as error:  # the Rust parser reports every malformed file as a plain Exception
+    except Exception as error:  # noqa: BLE001 - the Rust parser raises a plain Exception; re-raised
         raise ModelTextError(f"tokenizer.json is not a valid tokenizer: {error}") from None
     backend.no_truncation()
     backend.no_padding()
@@ -188,7 +188,7 @@ class Tokenizer:
         backend = self._split_backend() if split_special_tokens else self.backend
         try:
             return backend.encode(text, add_special_tokens=add_special_tokens)
-        except Exception as error:  # lone surrogates and similar input the Rust side rejects
+        except Exception as error:  # noqa: BLE001 - what the Rust side rejects is re-raised as a TextError
             raise TextError(f"tokenizer cannot encode the text: {error}") from None
 
     def validate(self, ids):

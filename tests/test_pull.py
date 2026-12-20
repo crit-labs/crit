@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 for _folder in ("inference/core/python", "api", "../crit-eval", "kernels", "cli", "tests"): sys.path.insert(0, str(ROOT / _folder))
 from crit.pull import requirements as machine
 from crit.pull.cli import main, pull
-from crit.pull.store import InstallStore
+from crit.pull.store import InstallStore, given_drafters
 from crit.run.records import digest, file_sha, inventory, read_json, write_json
 from support.engines import selection
 from support.runs import with_plugins
@@ -343,6 +343,23 @@ class PullTests(unittest.TestCase):
         with patch("sys.stderr"):
             self.assertEqual(main(["other/engine", "--hub", str(self.hub), "--store", str(self.store.root),
                                    "--device", str(self.device)]), 1)
+
+
+class DraftFolderTests(unittest.TestCase):
+    def test_a_draft_folder_missing_here_is_the_first_drafter_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp) / "drafter"
+            here.mkdir()
+            configuration = {"plugins": {"use": {"model": "m"}, "options": {
+                "m": {"draft_folder": "/builder/session/models/drafter", "width": 15},
+                "kept": {"draft_folder": str(here)}, "other": {"width": 3}}}}
+            given = given_drafters(configuration, ["/store/models/drafter", "/store/models/second"])
+            self.assertEqual(given["plugins"]["options"]["m"], {"draft_folder": "/store/models/drafter", "width": 15})
+            self.assertEqual(given["plugins"]["options"]["kept"], {"draft_folder": str(here)})
+            self.assertEqual(given["plugins"]["options"]["other"], {"width": 3})
+            self.assertEqual(given["plugins"]["use"], {"model": "m"})
+            self.assertEqual(configuration["plugins"]["options"]["m"]["draft_folder"], "/builder/session/models/drafter")
+            self.assertIs(given_drafters(configuration, []), configuration)
 
 
 class SourcePathTests(unittest.TestCase):

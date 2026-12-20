@@ -7,7 +7,7 @@ its license), then change it.
 """
 from pathlib import Path
 
-import torch
+import torch  # noqa: F401 - the functions a workbench kernel fills in use it
 
 HERE = Path(__file__).resolve().parent
 

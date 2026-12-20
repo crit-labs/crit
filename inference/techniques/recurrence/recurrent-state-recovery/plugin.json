@@ -40,7 +40,7 @@
       "default": 512,
       "min": 0,
       "max": 4096,
-      "description": "prompt rows of at most this many tokens run the exact column scan (one launch a layer, the bits of decoding the tokens one by one), longer ones the two-pass prefill (another summation order), in an eager call and in a captured prompt bucket alike; 0: every prompt row the two-pass prefill. The two give other bits, so the configuration states the value and nothing measures it at load. The default, 512, is the largest of crit_plugins.prompt_graphs' default buckets (see sequential-recurrence's exact_rows); device_states.scan_rows() measures where the two-pass prefill gets faster on a shape and device, to recommend a value"
+      "description": "prompt rows of at most this many tokens run the exact column scan (one launch a layer, the bits of decoding the tokens one by one), longer ones the two-pass prefill (another summation order), in an eager call and in a captured prompt bucket alike; 0: every prompt row the two-pass prefill. The two give other bits, so the configuration states the value and nothing measures it at load. The default, 512, is the largest of crit_plugins.prompt_graphs' default buckets (see sequential-recurrence's exact_rows); device_states.scan_rows() measures where the two-pass prefill gets faster on a shape and device, to recommend a value A model whose prompt spans (model-template's prefill_chunk) pass it says so at load, on stderr and in the pools' facts (longest_span): a span's rows past exact_rows then follow the prompt's chunking."
     },
     "prefill": {
       "type": "choice",

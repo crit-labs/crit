@@ -1,0 +1,52 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "split-gated-attention",
+  "category": "mixers",
+  "summary": "Grouped-query attention with its sigmoid output gate a projection of its own (gate_proj, stacked with q, k and v), query and key RMSNorms without weights (the queries times qk_scale_factor), rotary positions only where the layout's kind has them",
+  "provides": {
+    "blocks": [
+      "split-gated-attention"
+    ]
+  },
+  "source": "split_gated_attention",
+  "needs_sources": [
+    "template",
+    "attention"
+  ],
+  "path": "models/cache/muse-glimmer-model/techniques/split-gated-attention/README.md",
+  "code_path": "models/cache/muse-glimmer-model/techniques/split-gated-attention/code",
+  "code_files": [
+    {
+      "path": "models/cache/muse-glimmer-model/techniques/split-gated-attention/code/split_gated_attention.py",
+      "purpose": "The block class and its registry (BLOCKS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "gate_proj",
+      "k_norm.weight",
+      "k_proj",
+      "k_scale",
+      "o_proj",
+      "q_norm.weight",
+      "q_proj",
+      "sinks",
+      "v_proj",
+      "v_scale"
+    ],
+    "config": [
+      "qk_scale_factor"
+    ],
+    "layout": [
+      "gate",
+      "head_dim",
+      "kv_heads",
+      "output",
+      "pool",
+      "query_scale",
+      "rotary",
+      "scale",
+      "window"
+    ]
+  }
+}

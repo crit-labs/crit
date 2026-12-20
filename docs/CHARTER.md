@@ -97,7 +97,7 @@ What a run takes. Each one is the user's; crit freezes it at `crit run create` a
 | Quality mode | `speed` or `preserve` ([quality modes](RUN_RECORDS.md#quality-modes)) | `speed` |
 | Quality budget | Perplexity ratio, mean KL, p99 KL against Eval's exact reference | the mode's: 1.4 / 0.4 / 4.0 (`speed`), 1.05 / 0.05 / 0.5 (`preserve`) |
 | Weights policy | `as_stored` or `transformable` | `transformable` in `speed` |
-| Exactness | `strict` (prompt rows the bits of the same token decoded, no tolerance in any serving check) or `relaxed` (repeatable rows, rounding priced by the drift budget, near-tie forks allowed), independent of the quality mode ([exactness setting](RUN_RECORDS.md#exactness-setting)) | `strict` |
+| Exactness | `strict` (prompt rows the bits of the same token decoded, no tolerance in any serving check) or `relaxed` (repeatable rows, rounding priced by the drift budget, near-tie forks allowed), independent of the quality mode ([exactness setting](RUN_RECORDS.md#exactness-setting)) | `relaxed` |
 | Speculative match | `reported` or `required`: whether speculative output must equal plain greedy | `reported` |
 | Sampling | The model's `generation_config.json`; only the user overrides it (`eval_sampling`) | the model's |
 | Workload and cases | Prompt and output sizes, concurrency, repetitions, mode | 512 / 128, concurrency 1 |
@@ -157,17 +157,26 @@ Rules hold for every run, every model and every machine. Where crit enforces one
 6. **One code path per concern.** When a general mechanism replaces a specific one, the specific one goes in the same
    change. A kernel's structures are not such copies: each is one way of computing its operation, kept while some GPU
    and shape may pick it.
+7. **Fail fast; fall back only where it is declared and recorded.** An error stops the step that met it and says its
+   cause. A fallback is allowed only where it is declared (a plugin's kernel fallback in its `plugin.json`, a reason
+   a plugin gives for keeping its slot out of a captured round) and recorded where a reader finds it: the engine's
+   facts, or the run's records. Nothing degrades quietly to a slower or emptier path: no swallowed error, no empty
+   answer standing in for a fault, no `except` that hides what it caught. An exception is caught as narrowly as
+   the fault it handles; a broad catch that stays says why in its line (a teardown, a telemetry reading that must
+   never stop a round), and crit's lint holds it to that. A figure Eval reports as `unmeasured` with its reason is
+   explicit, and fits the rule. `crit run`'s serve check refuses a candidate whose facts record a fallback its plan
+   does not name ([fallbacks](RUN_RECORDS.md#fallbacks)).
 
 ### Measurement
 
-7. **Eval reports facts; the agent reasons.** Eval gives each KPI its score, its physical limit, the gap, the noise and
+8. **Eval reports facts; the agent reasons.** Eval gives each KPI its score, its physical limit, the gap, the noise and
    what hides a limit. It issues no verdicts, thresholds, tags or next steps. The only pass/fail is the gates.
-8. **Limits are physical.** A limit never assumes the current implementation (not the current drafter's acceptance,
+9. **Limits are physical.** A limit never assumes the current implementation (not the current drafter's acceptance,
    not the current kernels). If an engine measures beyond a limit, Eval's model of the limit is wrong and gets fixed.
-9. **No blended score.** The end-to-end score is reported as a fact; no KPI is traded against another through it.
-10. **Compare like with like.** Same Eval, data, device, quality mode and exactness setting. Results from different
+10. **No blended score.** The end-to-end score is reported as a fact; no KPI is traded against another through it.
+11. **Compare like with like.** Same Eval, data, device, quality mode and exactness setting. Results from different
     modes or settings never compare.
-11. **The numbers you read are the numbers you get.** Eval measures every candidate through `crit serve`, over the
+12. **The numbers you read are the numbers you get.** Eval measures every candidate through `crit serve`, over the
     chat API a client uses.
 
 ### Runs
@@ -175,31 +184,31 @@ Rules hold for every run, every model and every machine. Where crit enforces one
 These are the principles a run's procedure serves. The procedure itself lives in [AGENTS.md](../AGENTS.md) and
 [Run records](RUN_RECORDS.md); this charter does not restate it.
 
-12. **The budget is candidates, not time.** Effort, time and the candidate count are never a reason to leave a lever
+13. **The budget is candidates, not time.** Effort, time and the candidate count are never a reason to leave a lever
     out, and never the cause of a remaining gap in the stop record ([budget counts](RUN_RECORDS.md#budget-counts)).
-13. **Goals are the user's to set; the default is the limit.** A user may set targets. Without them the goal is
+14. **Goals are the user's to set; the default is the limit.** A user may set targets. Without them the goal is
     to raise speed toward the physical limits while quality stays inside the run's drift budget.
-14. **Candidate 1 is a proof of concept; every later candidate is an ambitious one-shot.** From candidate 2 on,
+15. **Candidate 1 is a proof of concept; every later candidate is an ambitious one-shot.** From candidate 2 on,
     everything expected to close the gaps goes in together; large rewrites and new kernels are expected.
-15. **Plans are records.** Written before code, checked by crit for completeness and consistency with the facts they
+16. **Plans are records.** Written before code, checked by crit for completeness and consistency with the facts they
     freeze (never for whether the reasoning is good), compared with their outcome; every lever gets a fate
     ([plan](RUN_RECORDS.md#plan), [checks](RUN_RECORDS.md#checks)).
-16. **Priorities order work, never what is left out.** Quality and the required context are gates, not goals; how
+17. **Priorities order work, never what is left out.** Quality and the required context are gates, not goals; how
     crit ranks decode, prefill and time to first token is in [AGENTS.md](../AGENTS.md#3-build-and-compare-candidates).
-17. **Measure before you decide.** An estimate stays an estimate and is never raised to pass a check; pruning follows
+18. **Measure before you decide.** An estimate stays an estimate and is never raised to pass a check; pruning follows
     measurement.
-18. **The context is a requirement.** Speed depends on the tokens held, not the capacity.
-19. **Output differences are bugs until explained,** within what the run's exactness setting judges as rounding
+19. **The context is a requirement.** Speed depends on the tokens held, not the capacity.
+20. **Output differences are bugs until explained,** within what the run's exactness setting judges as rounding
     ([exactness setting](RUN_RECORDS.md#exactness-setting)): none in `strict`, near-ties in `relaxed`.
-20. **The user's choices are the user's.** Quality mode, quality budget, exactness setting, speculative match, weights
+21. **The user's choices are the user's.** Quality mode, quality budget, exactness setting, speculative match, weights
     policy, context and sampling change only on the user's word; a resume that amends a run's terms records who approved it.
-21. **Records go through `crit run`.** Changed source, configuration or dependencies make a new candidate; sealed
+22. **Records go through `crit run`.** Changed source, configuration or dependencies make a new candidate; sealed
     candidates and existing projects are never altered. A candidate's state, and what qualifies one, has one
     definition ([states](RUN_RECORDS.md#states)).
 
 ### Quality
 
-22. **Quality is a budget to spend on speed.** Inside the budget, a lever counts in full; drift below what is needed is
+23. **Quality is a budget to spend on speed.** Inside the budget, a lever counts in full; drift below what is needed is
     no gain. Both modes judge against the same exact reference: the checkpoint's stored weights with exact activations.
 
 ## Guardrails
@@ -220,6 +229,8 @@ Things no run, agent or contribution may do. Most are enforced by crit; the rest
   capability a kernel was only compiled for is "compile-checked", not "runs"; a structure leaves a kernel only when it
   loses on every GPU and shape it was measured on, more than one GPU among them, and another structure covers every
   GPU it ran on.
+- **Never hide a fault.** No error swallowed, no fallback taken quietly: a path slower or emptier than the one the
+  engine was built for is either refused or declared and recorded, and a plan that accepts one names it.
 - **Never weaken a check to pass it.** Don't relax agreed criteria, demand byte-identical output where none is
   required, or bend required work into a speed lever.
 - **Keep run data out of crit.** Model-specific source, models, dependencies, builds and results live in the run

@@ -113,8 +113,8 @@ class KernelRoutes:
         # W4A4 at the bundles' input scales: the tier's nvfp4 bundles carry them; a4=False runs weight-only W4A16 rows
         # (tensor arithmetic only: the declared order is W4A4)
         self.a4 = format == "nvfp4" if a4 is None else bool(a4)
-        # activation: the blocks' gate (silu: SwiGLU; gelu_tanh and softcapped_silu with its caps in the tensor
-        # arithmetic only)
+        # activation: the blocks' gate (silu: SwiGLU; gelu_tanh, and softcapped_silu or clamped_silu with its caps, in
+        # the tensor arithmetic only)
         self.layout = (kernel_layout(layout) if activation == "silu" else kernel_layout(layout, activation) if caps is None
                        else kernel_layout(layout, activation, caps))
         self.hidden, self.inter = hidden, inter

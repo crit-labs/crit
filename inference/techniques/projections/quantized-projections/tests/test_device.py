@@ -509,6 +509,23 @@ class DeviceMatrixTests(PluginTestCase):
         w4a4.load(stored, "nvfp4")
         self.assertEqual(w4a4.facts()["prompt_activations"], {"nvfp4": "stored"})
 
+    def test_a_matrix_stored_without_an_input_scale_beside_w4a4_ones_multiplies_weight_only(self):
+        # a mixed checkpoint's W4A16 group: no calibrated activation scale, so its 16-bit activations multiply the
+        # stored values, the activations it is stored for ("stored"); its role is named under nvfp4_weight_only
+        codec, stored = self.nvfp4_weight()
+        plugin = self.assemble()["projections"]
+        plugin.load(stored, "nvfp4", role="gate_up")
+        weight_only = {k: v for k, v in stored.items() if k != "input_scale"}
+        m = plugin.load(weight_only, "nvfp4", role="qkv")
+        x = self.torch.randn(5, 256, generator=self.torch.Generator().manual_seed(8)).cuda().to(self.torch.bfloat16)
+        exact = x.float() @ codec.dense(m).t()
+        for rows in (x[:1], x):
+            found = plugin.matmul(rows, m, prompt=long_call(rows, plugin)).float()
+            want = exact[:len(rows)]
+            self.assertLess(float((found - want).abs().max() / want.abs().max()), 5e-2, len(rows))
+        facts = plugin.facts()
+        self.assertEqual((facts["prompt_activations"], facts["nvfp4_weight_only"]), ({"nvfp4": "stored"}, ["qkv"]))
+
     def test_matrices_stacked_by_rows_keep_each_ones_global_scale(self):
         codec, first = self.nvfp4_weight()
         second = {**first, "global_scale": first["global_scale"] * 4}

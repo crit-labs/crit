@@ -238,11 +238,83 @@ PREFILL_SETTLE_SECONDS = 30.0
 PREFILL_REPORT_SECONDS = 60.0
 
 
+# full_context_checks' limit by default: this host's (crit_core.machine.step_time_limit), read when it runs.
+WATCHDOG = object()
+# The share of the full-context prompt, and the prompt steps after its first, the full-context wait times before it
+# projects the prompt's last step (_step_watch).
+STEP_PROJECT_SHARE = 1 / 8
+STEP_PROJECT_STEPS = 4
+
+
 class PrefillTooSlow(Exception):
     """At the rate its first prompt steps ran, the full-context prompt cannot finish before the check's deadline."""
 
 
-def full_context_checks(port, engine, kv_tokens, headroom, grace, timeout, log, left=None):
+class StepTooLong(Exception):
+    """The full-context prompt's last step, projected from its steps at shorter depth, would run past the time this
+    host's GPU watchdog allows a step (crit_core.machine.step_time_limit)."""
+
+
+def project_last_step(seconds, done, expected):
+    """(the projected seconds of a prompt's step at `expected` tokens of depth, the fit's seconds per token of depth)
+    from the seconds of its prompt steps so far, in order, `done` tokens in: step i of n ends at depth (i+1) * done / n,
+    and a step's time grows linearly with the depth its attention reads. A least-squares line over the steps after
+    the first (which pays for cold caches); never below the slowest step seen. None with fewer than two steps."""
+    timed = [((index + 1) * done / len(seconds), value) for index, value in enumerate(seconds)][1:]
+    if len(timed) < 2:
+        return None
+    mean_x = sum(x for x, _ in timed) / len(timed)
+    mean_y = sum(y for _, y in timed) / len(timed)
+    spread = sum((x - mean_x) ** 2 for x, _ in timed)
+    slope = max(0.0, sum((x - mean_x) * (y - mean_y) for x, y in timed) / spread) if spread else 0.0
+    return max(mean_y + slope * (expected - mean_x), max(seconds[1:])), slope
+
+
+def _step_watch(engine, before, start, expected, limit, log, share=None, steps=None):
+    """The full-context wait's look at the prompt's step times, called at every poll: once the request's prompt steps
+    (Core's probe since `before`, its prompt token count since `start`) reach `share` of the `expected` tokens and `steps` steps after the first, it projects
+    the prompt's last step (project_last_step) once and logs it; past `limit` seconds (the host's GPU watchdog,
+    crit_core.machine.step_time_limit) it raises StepTooLong, which cancels the request before its longer steps run.
+    No limit (a host without a watchdog), or an engine that reports no probe or count, is not judged."""
+    share = STEP_PROJECT_SHARE if share is None else share
+    steps = STEP_PROJECT_STEPS if steps is None else steps
+    judged = []
+
+    def watch():
+        if limit is None or start is None or judged:
+            return
+        counted, probe = _prompt_tokens(engine), _probe(engine)
+        if counted is None or probe is None:
+            return
+        done = counted - start
+        prompt = (probe.get("prompt") or {})
+        taken = prompt.get("steps", 0) - ((before or {}).get("prompt") or {}).get("steps", 0)
+        samples = [sample[0] for sample in prompt.get("recent", [])[-taken:]] if taken > 0 else []
+        if done < expected * share or len(samples) < steps + 1:
+            return
+        projected, slope = project_last_step(samples, done, expected)
+        judged.append(projected)
+        said = (f"the full-context prompt's last step projects to {projected:.2f} s at {expected:,} tokens (its "
+                f"{len(samples)} prompt steps up to {done:,} tokens took {min(samples[1:]):.3f} to "
+                f"{max(samples[1:]):.3f} s, {slope * 1000:.3f} ms more a step per 1,000 tokens of depth)")
+        if projected <= limit:
+            log(f"serve check full context: {said}, within the {limit:.2f} s this host's GPU watchdog allows a step")
+            return
+        raise StepTooLong(
+            f"{said}, past the {limit:.2f} s a step may take here: this host's GPU runs under Windows' watchdog (TDR, "
+            f"native or WSL), which resets a GPU whose work runs past about {limit / _safe_share():.1f} s and loses it "
+            f"until the machine restarts. The request was cancelled at {done:,} of about {expected:,} prompt tokens, "
+            "before its longer steps ran. Lower the model plugin's prefill_chunk (or its prompt spans: model-template's "
+            "spans, passes) so a step at the full context stays under the limit")
+    return watch
+
+
+def _safe_share():
+    from crit_core.machine import STEP_SAFE_SHARE
+    return STEP_SAFE_SHARE
+
+
+def full_context_checks(port, engine, kv_tokens, headroom, grace, timeout, log, left=None, limit=WATCHDOG):
     """One chat request at the full context: a user message of repeated FILLER, as many copies as fit in kv_tokens
     less FULL_CONTEXT_DECODE tokens (sized from the prompt tokens the engine counts for one copy and two), then up to
     FULL_CONTEXT_DECODE decoded tokens, on an engine whose Core steps are probed (crit_core.native.STEP_PROBE).
@@ -251,7 +323,11 @@ def full_context_checks(port, engine, kv_tokens, headroom, grace, timeout, log, 
     none finishes for `timeout` seconds, crit serve's own bound on it being the attempt's deadline. With `left`
     (() -> the seconds the attempt has left) it also fails as soon as the prefill cannot end in them at the rate the
     engine's first prompt steps ran (_prefill_watch: "prefill too slow, about N tok/s", after PREFILL_SETTLE_SECONDS
-    of prompt steps instead of at the deadline), and logs the rate while it waits.
+    of prompt steps instead of at the deadline), and logs the rate while it waits. On a host whose GPU watchdog resets a
+    GPU after a long step (Windows' TDR, native or WSL: `limit`, crit_core.machine.step_time_limit() by default) it
+    projects the prompt's last step from its steps at an eighth of the context (_step_watch) and, past the limit,
+    cancels the request there: full_context_prompt_step fails naming prefill_chunk, full_context_device_memory is
+    unverified, and no step near the full context runs.
     From Core's probe in the engine's telemetry, of this request's steps alone (_since): full_context_prompt_step
     passes when the slowest prompt step finishes within `grace` (a cancel settles only between steps, and the host is
     retired with its weights when a cancel does not settle within crit serve's grace), full_context_device_memory
@@ -259,6 +335,9 @@ def full_context_checks(port, engine, kv_tokens, headroom, grace, timeout, log, 
     vram_headroom_bytes), each step's reading taken as if the memory outside the engine had stayed at the least it
     held during the request (_device_memory). An engine that reports no probe (its steps not on Core's StepEngine, or no CUDA for
     memory) leaves the item unverified."""
+    if limit is WATCHDOG:
+        from crit_core.machine import step_time_limit
+        limit = step_time_limit()
     client = Client(port, timeout)
     names = ("full_context_prompt_step", "full_context_device_memory")
     started = time.perf_counter()
@@ -283,11 +362,20 @@ def full_context_checks(port, engine, kv_tokens, headroom, grace, timeout, log, 
         waiting = Client(port, None)   # bounded by the engine's steps instead (_progressing)
         body = {"model": model, "messages": [{"role": "user", "content": FILLER * copies}],
                 "max_tokens": FULL_CONTEXT_DECODE}
-        watch = _prefill_watch(engine, core.get("prompt_tokens") or 0, expected, left, log)
+        rate = _prefill_watch(engine, core.get("prompt_tokens") or 0, expected, left, log)
+        steps = _step_watch(engine, before, core.get("prompt_tokens"), expected, limit, log)
+
+        def watch():
+            rate()
+            steps()
         prompted = _progressing(lambda: waiting.chat(body), waiting, engine, timeout,
                                 watch=watch)["usage"]["prompt_tokens"]
         probe = _since(before, _probe(engine))
-    except Exception as exc:
+    except StepTooLong as exc:
+        items = [{"name": names[0], "state": "failed", "detail": str(exc)},
+                 {"name": names[1], "state": "unverified", "detail": "the full-context request was cancelled before "
+                                                                     "its prompt reached the full context"}]
+    except Exception as exc:  # noqa: BLE001 - the request's failure is the checks' failed state with its cause
         detail = f"{type(exc).__name__}: {exc}"[:2000]
         items = [{"name": name, "state": "failed", "detail": detail} for name in names]
     else:
@@ -344,7 +432,7 @@ def _prompt_tokens(engine):
     reports none or its report fails."""
     try:
         return ((engine.telemetry() or {}).get("core") or {}).get("prompt_tokens")
-    except Exception:
+    except Exception:  # noqa: BLE001 - a telemetry reading; the check says unverified
         return None
 
 
@@ -360,7 +448,7 @@ def _progressing(call, client, engine, stall, poll=None, watch=None):
     def run():
         try:
             found["value"] = call()
-        except BaseException as exc:   # re-raised on the caller's thread
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
             found["error"] = exc
     thread = threading.Thread(target=run, name="crit full-context request", daemon=True)
     thread.start()
@@ -393,7 +481,7 @@ def _steps(engine):
     """Core's steps so far (telemetry's core.steps), None when the engine reports none or its report fails."""
     try:
         return ((engine.telemetry() or {}).get("core") or {}).get("steps")
-    except Exception:
+    except Exception:  # noqa: BLE001 - a telemetry reading; the check says unverified
         return None
 
 
@@ -427,7 +515,9 @@ def _prompt_step(probe, grace, prompted):
         return {"name": "full_context_prompt_step", "state": "unverified",
                 "detail": "the engine reports no probed prompt steps (Core's StepEngine probes them)"}
     slowest = prompt["slowest_seconds"]
+    # The figures a child's plan projects its own prompt step from (crit.run.projection), beside the detail
     return {"name": "full_context_prompt_step", "state": "passed" if slowest < grace else "failed",
+            "slowest_seconds": round(slowest, 4), "prompt_tokens": prompted, "steps": prompt["steps"],
             "detail": f"the slowest of {prompt['steps']} prompt steps, up to a {prompted:,}-token prompt, took "
                       f"{slowest:.3f} s; "
                       f"a cancel settles between steps and crit serve retires the host after {grace:g} s"
@@ -494,13 +584,15 @@ def core_counts(engine):
     fails."""
     try:
         telemetry = engine.telemetry() or {}
-    except Exception:   # an engine that cannot report counts nothing
+    except Exception:  # noqa: BLE001 - a telemetry reading; the checks say unverified
         return {}
     core = telemetry.get("core") or {}
     found = {key: core[key] for key in ("compiles_after_load", "drafts") if isinstance(core.get(key), dict)}
     steps = (telemetry.get("memory") or {}).get("steps")
     if isinstance(steps, dict):
         found["steps"] = steps
+    if isinstance(telemetry.get("decisions"), dict):   # what the load decided by measurement (crit_plugins.decisions)
+        found["decisions"] = telemetry["decisions"]
     return found
 
 
@@ -547,9 +639,52 @@ def core_items(counts, log):
                   + (f" ({accepted / proposed:.0%} of {proposed} proposed)" if proposed else ""))
     items.append({"name": "drafts_accepted", "state": state, "detail": detail})
     items.append(step_memory_item(counts))
+    items.append(decisions_item(counts))
     for item in items:
         log(f"serve check {item['name']}: {item['state']} ({item['detail']})")
     return items
+
+
+def decisions_item(counts):
+    """decisions_alike, from each load's decisions report (crit_plugins.decisions: what its plugins chose by a
+    measurement, recorded or measured at that load): failed where two loads of the check, the reopen at the lower
+    context or a restart among them, settled one decision with the same key otherwise (a same-host reopen that
+    measures again and picks the other path serves at another speed, and may give other bits); unverified where a
+    load measured a decision its package's record does not hold, alike over this check's loads but free to differ in
+    the next process; passed where every load took every decision from the record (or none was taken). An engine
+    that reports no decisions leaves it unverified."""
+    reports = [c["decisions"] for c in counts if isinstance(c.get("decisions"), dict)]
+    if not reports:
+        return {"name": "decisions_alike", "state": "unverified", "detail": "the engine reports no decisions"}
+    choices, measured = {}, {}
+    for load, report in enumerate(reports, 1):
+        for row in report.get("decisions") or ():
+            name = f"{row.get('plugin')}.{row.get('name')}"
+            key = json.dumps(row.get("key"), sort_keys=True)
+            choices.setdefault((name, key), {}).setdefault(json.dumps(row.get("choice"), sort_keys=True), []).append(load)
+            if row.get("source") == "measured":
+                measured.setdefault(name, []).append(load)
+    record = "crit plugins decisions PACKAGE --model MODEL --context TOKENS records them in the package"
+    parted = {name: found for (name, _), found in choices.items() if len(found) > 1}
+    if parted:
+        said = "; ".join(f"{name} chose " + " and ".join(f"{choice[:80]} at load {', '.join(map(str, loads))}"
+                                                         for choice, loads in found.items())
+                         for name, found in sorted(parted.items()))
+        return {"name": "decisions_alike", "state": "failed",
+                "detail": f"loads of the check decided otherwise by measurement: {said}. An engine opened again in "
+                          "the same host measured again and took the other path, so it serves at another speed than "
+                          f"the first open (and maybe other bits); {record}, so every load decides alike"}
+    if measured:
+        return {"name": "decisions_alike", "state": "unverified",
+                "detail": f"{len(measured)} decisions measured at load, without the package's record: "
+                          + ", ".join(f"{name} (load {', '.join(map(str, loads))})"
+                                      for name, loads in sorted(measured.items()))
+                          + f"; alike over the check's {len(reports)} loads, but the next process can decide "
+                          f"otherwise; {record}"}
+    taken = sum(len(report.get("decisions") or ()) for report in reports)
+    return {"name": "decisions_alike", "state": "passed",
+            "detail": (f"every load took its decisions from the package's record ({taken} over {len(reports)} loads)"
+                       if taken else "no plugin decided by measurement")}
 
 
 def start_item(starts, log, budget=None):
@@ -647,19 +782,23 @@ def step_memory_item(counts):
         ("refused", "segments refused (the device lacked the bytes)"),
         ("overflows", "segments past the step arena (a step larger than any the load measured)"),
         ("breaches", "segments that left less free than the VRAM headroom")) if total[key]]
+    most = {}   # the most a step of each kind took
+    for s in seen:
+        for kind, took in (s.get("most") or {}).items():
+            most[kind] = max(most.get(kind, 0), int(took or 0))
+    # The figures a child's plan projects its step arena from (crit.run.projection), beside the detail
+    figures = {"arena_bytes": arena, **({"least_free_bytes": int(min(least))} if least else {}),
+               **({"most_bytes": most} if most else {})}
     if total["overflows"]:   # which kind of step outgrew the arena: the most each kind took, largest first
-        most = {}
-        for s in seen:
-            for kind, took in (s.get("most") or {}).items():
-                most[kind] = max(most.get(kind, 0), int(took or 0))
         if most:
             said += "; the most a step took, by kind: " + ", ".join(
                 f"{kind} {took / 2**20:,.0f} MiB" for kind, took in sorted(most.items(), key=lambda kv: -kv[1]))
     if wrong:
         return {"name": "step_memory", "state": "failed",
-                "detail": "; ".join(wrong) + f" over the check's requests ({said}). " + step_memory_cure(total, seen)}
+                "detail": "; ".join(wrong) + f" over the check's requests ({said}). " + step_memory_cure(total, seen),
+                **figures}
     return {"name": "step_memory", "state": "passed",
-            "detail": f"every step's segments within the arena and the headroom ({said})"}
+            "detail": f"every step's segments within the arena and the headroom ({said})", **figures}
 
 
 # What sizes the memory a step_memory failure is short of: the arena (crit_plugins.memory size_arena) and what is
@@ -716,6 +855,37 @@ def plan_kv(planned, facts):
     return "passed", f"the engine's KV pools take the {int(served):,} bytes a token its plan budgeted"
 
 
+UNTUNED = ":untuned"   # crit_plugins.kernels' suffix of a kernel built with its default knobs on request
+
+
+def fallbacks(planned, facts):
+    """(state, detail) of the fallbacks check: the fallbacks the engine's facts record (kernels whose source is
+    fallback, the plain_steps its model takes through step()) that the candidate's plan names (its fallbacks:
+    crit.run.plans.fallbacks_field). A fallback runs correct and slower, and a candidate measured on one it did not
+    plan is measured slow: it fails until the cause is fixed (the kernel's build, the plugin's rounds:<slot> or
+    prompts:<slot> fact) or the plan names it with why. planned: the plan's fallbacks, or None where the candidate
+    has no plan."""
+    planned = planned or {}
+    named_kernels = set((planned.get("kernels") or {}))
+    named_paths = set((planned.get("plain_steps") or {}))
+    taken = {name: (record.get("reason") or "no reason recorded")
+             for name, record in (facts.get("kernels") or {}).items() if record.get("source") == "fallback"}
+    unplanned = [f"kernel {name} runs its fallback ({why})" for name, why in sorted(taken.items())
+                 if name.split(UNTUNED)[0] not in named_kernels]
+    paths = facts.get("plain_steps") or {}
+    unplanned += [f"the {path} run through the model's step() ({'; '.join(reasons)})"
+                  for path, reasons in sorted(paths.items()) if path not in named_paths]
+    if unplanned:
+        return "failed", ("; ".join(unplanned) + ". A fallback is correct and slower, and a candidate measured on it "
+                          "is measured slow: fix its cause (the kernel's build: `crit kernels build NAME` shows its "
+                          "errors; the plugin's rounds:<slot> or prompts:<slot> fact), or name it with why in the "
+                          "plan's fallbacks (docs/RUN_RECORDS.md#fallbacks)")[:4000]
+    if taken or paths:
+        return "passed", "the engine takes only the fallbacks its plan names: " + ", ".join(
+            [f"kernel {name}" for name in sorted(taken)] + [f"plain {path}" for path in sorted(paths)])
+    return "passed", "the engine takes no fallback: every kernel built, every round and prompt chunk captured"
+
+
 def repeated_calls(calls, most=2):
     """A warning when a reply made more than `most` tool calls and every one is the same (name and arguments): a
     model that repeats one call instead of stopping, which the tool_call check still passes; else None."""
@@ -730,14 +900,16 @@ def repeated_calls(calls, most=2):
             "of answering may be looping; look at the reply")
 
 
-def serve_checks(port, capabilities, variables, timeout, log, planned_activations=None, planned_kv=None):
+def serve_checks(port, capabilities, variables, timeout, log, planned_activations=None, planned_kv=None,
+                 planned_fallbacks=None):
     """Run the standard serving checks against crit serve at `port`; returns their items (name, state, detail)
     without the final stop_engine item, which the caller adds once the engine has stopped. planned_activations: the
     prompt activations the candidate's plan declared (its prompt_activations), which the engine's facts must match
     (plan_activations): a candidate that serves other activations than it planned is caught at its first check, not
     at the next plan after a whole Eval. planned_kv: the plan's kv_bytes_per_token, which the engine's facts must
     give (plan_kv): a plan that budgeted the device for another KV (the protocol's FP8 price where the kv_cache
-    plugin resolved BF16 and added indexer keys) is caught there too."""
+    plugin resolved BF16 and added indexer keys) is caught there too. planned_fallbacks: the plan's fallbacks (None:
+    the candidate has none, or no plan), against the fallbacks the engine's facts record (fallbacks)."""
     client, items = Client(port, timeout, {"thinking_budget_tokens": CHECK_THINKING_TOKENS}
                                 if THINKING_BUDGET_CAPABILITY in capabilities else None), []
 
@@ -745,7 +917,7 @@ def serve_checks(port, capabilities, variables, timeout, log, planned_activation
         started = time.perf_counter()
         try:
             state, detail = run()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a check's error is its failed state, with the cause
             state, detail = "failed", f"{type(exc).__name__}: {exc}"[:2000]
         items.append({"name": name, "state": state, "detail": detail,
                       "seconds": round(time.perf_counter() - started, 3)})
@@ -863,6 +1035,8 @@ def serve_checks(port, capabilities, variables, timeout, log, planned_activation
 
     if planned_kv is not None:
         check("plan_kv", lambda: plan_kv(planned_kv, seen.get("facts") or {}))
+
+    check("fallbacks", lambda: fallbacks(planned_fallbacks, seen.get("facts") or {}))
 
     switches = {k: not v for k, v in variables.items() if isinstance(v, bool)}
     if switches and TEMPLATE_KWARGS_CAPABILITY in capabilities:

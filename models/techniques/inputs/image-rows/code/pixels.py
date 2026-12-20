@@ -117,7 +117,7 @@ def decode(data, media_type=""):
                 pixels = torch.frombuffer(bytearray(rgb.tobytes()), dtype=torch.uint8).view(rgb.height, rgb.width, 3)
         except ValueError:
             raise
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - re-raised as the image's ValueError
             raise ValueError(f"the image cannot be decoded ({type(error).__name__}: {error})") from None
     elif data.startswith(PNG):
         try:

@@ -186,13 +186,16 @@ class LatentMoE(MoE):
     """NemotronHMoE: the router slot's routes of the layer's normed row (the layout's defaults give the rule's sigmoid
     scores; the correction bias, top k renormalized and routed_scaling_factor are the config's), fc1_latent_proj to the
     experts' latent width, the experts slot's ungated relu^2 experts (each an up and a down matrix), fc2_latent_proj
-    back, plus the shared relu^2 MLP (shared_experts.up_proj, down_proj) of the normed row."""
+    back, plus the shared relu^2 MLP (shared_experts.up_proj, down_proj) of the normed row. A checkpoint without the
+    latent projections (no moe_latent_size: the experts run in the hidden width) routes the normed row itself."""
 
     def __init__(self, model, layer, prefix, spec):
         super().__init__(model, layer, prefix, {**spec, "weights": spec.get("weights", "fp32")})
         m = self.m
-        self.latent_in = m.matrices.load([prefix + "fc1_latent_proj"], "latent_in")
-        self.latent_out = m.matrices.load([prefix + "fc2_latent_proj"], "latent_out")
+        self.latent_in = self.latent_out = None
+        if m.matrices.has(prefix + "fc1_latent_proj"):
+            self.latent_in = m.matrices.load([prefix + "fc1_latent_proj"], "latent_in")
+            self.latent_out = m.matrices.load([prefix + "fc2_latent_proj"], "latent_out")
         self.shared_up = self.shared_down = None
         if m.matrices.has(prefix + "shared_experts.up_proj"):
             self.shared_up = m.matrices.load([prefix + "shared_experts.up_proj"], "up")
@@ -203,7 +206,7 @@ class LatentMoE(MoE):
         layer's experts re-encoded to the slot's format where stored otherwise."""
         m = self.m
         from crit_plugins.encodings import SOURCES
-        want = m.expert_format if self.layer == m.layers else None
+        want = m.expert_want(self.layer)
         stored = m.matrices.format(f"{self.prefix}0.up_proj")
         if stored not in SOURCES:
             want = None
@@ -225,9 +228,12 @@ class LatentMoE(MoE):
     def forward(self, h, ctx):
         torch, m = self.m.torch, self.m
         ids, weights = m.router.select(ctx.mm(h, self.router).float(), self.top, bias=self.bias)
-        latent = ctx.mm(h, self.latent_in)
-        routed = self.routed(latent, ids, weights, ctx)
-        out = ctx.mm(routed.to(h.dtype), self.latent_out)
+        if self.latent_in is None:
+            out = self.routed(h, ids, weights, ctx).to(h.dtype)
+        else:
+            latent = ctx.mm(h, self.latent_in)
+            routed = self.routed(latent, ids, weights, ctx)
+            out = ctx.mm(routed.to(h.dtype), self.latent_out)
         if self.shared_up is None:
             return out
         up = torch.relu(ctx.mm(h, self.shared_up).float())

@@ -71,7 +71,7 @@ def measure(device="cuda"):
         b = torch.randn(n, n, device=device).to(torch.float8_e4m3fn).t()
         one = torch.ones((), device=device)
         rates["fp8"] = 2 * n ** 3 / _best_us(lambda: torch._scaled_mm(a, b, one, one, out_dtype=torch.bfloat16)) / 1e6
-    except Exception:   # noqa: BLE001 - no FP8 GEMM here: FP8 calls stay unpriced
+    except Exception:  # noqa: BLE001, S110 - no FP8 GEMM here: FP8 calls stay unpriced
         pass
     torch.cuda.empty_cache()
     return {"bandwidth_gbs": bandwidth, "tflops": rates, "source": "measured (copy, cuBLAS)"}

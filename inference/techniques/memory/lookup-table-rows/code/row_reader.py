@@ -26,7 +26,7 @@ def _build():
         cuda = torch.cuda.is_available()
         flags = ("-O3", "-std=c++20") + (("-DCRIT_ROWS_CUDA",) if cuda else ())
         return extension("crit_row_reader", [HERE / "row_reader.cpp"], flags=flags, cuda=cuda)
-    except Exception as error:   # no compiler: Python threads read the rows
+    except Exception as error:  # noqa: BLE001 - no compiler: Python threads; warned, in WHY
         WHY.append(str(error).splitlines()[0][:300])
         warnings.warn(f"lookup-table-rows: the native row reader did not build ({WHY[-1]}); Python threads read rows")
         return None

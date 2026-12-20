@@ -53,11 +53,12 @@ FORMATS = {"bf16": 0, "fp8:channel": 1, "fp8:block": 2, "nvfp4": 3, "int4": 4, "
 _FORMAT_NAMES = {code: name for name, code in FORMATS.items()}   # kernel.json's formats, which a build compiles
 # A block's gated product, a layout's 13th integer (after the int4_zp group, 0 for none): silu(gate) * up, crit's
 # declared SwiGLU and the default, gelu(gate) * up with GELU's tanh form, or SwiGLU with its linear gate factor and
-# its up capped by a tanh each, the two caps a layout's 14th and 15th integers (caps_layout) (the tensor arithmetic
-# only).
+# its up capped by a tanh each, or SwiGLU with its gate clamped from above and its up into [-cap, cap], the two caps a
+# layout's 14th and 15th integers (caps_layout) (the tensor arithmetic only).
 # The ids are crit_plugins.primitives' kernel_id, the one table (tests/test_primitives.py holds them to it); this
 # package imports nothing of crit's.
-ACTIVATIONS = {"silu": 0, "gelu_tanh": 1, "softcapped_silu": 2, "relu2": 3}   # relu2: ungated (gate_up its up rows)
+# relu2: ungated (gate_up its up rows)
+ACTIVATIONS = {"silu": 0, "gelu_tanh": 1, "softcapped_silu": 2, "relu2": 3, "clamped_silu": 4}
 DECLARED = ("silu", "relu2")   # the activations the declared arithmetic computes (its host twin's)
 
 
@@ -67,7 +68,7 @@ def _ungated(layout):
 
 
 def caps_layout(caps):
-    """The layout integers of softcapped_silu's (gate cap, up cap): each an FP32's bits."""
+    """The layout integers of softcapped_silu's or clamped_silu's (gate cap, up cap): each an FP32's bits."""
     import struct
     return [struct.unpack("<i", struct.pack("<f", float(cap)))[0] for cap in caps]
 SMALL_PLAN = 1024   # routes the one-block plan takes; larger calls group their routes from a stable sort
@@ -120,7 +121,7 @@ class Workspace:
         """The declared arithmetic's buffers (made at its first call): quantized inputs and intermediate, gate/up rows."""
         if self._declared is None:
             block = 32 if layout[0] == FORMATS["int4"] else 16
-            n, H, I, dev = self.routes, self.hidden, self.inter, self.device
+            n, H, I = self.routes, self.hidden, self.inter
             self._declared = {"x": self._rows("declared.x", n, H, torch.int8),
                               "xs": self._rows("declared.xs", n, H // block, torch.float32),
                               "gu": self._rows("declared.gu", n, (1 if _ungated(layout) else 2) * I, torch.float32),

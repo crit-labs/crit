@@ -396,7 +396,7 @@ class ElasticRange:
     def __del__(self):
         try:
             self.close()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - interpreter teardown
             pass
 
 
@@ -596,7 +596,7 @@ def card_free(index):
             import torch
             uuid = ("GPU-" + str(torch.cuda.get_device_properties(index).uuid)).encode()
             found = lib.nvmlDeviceGetHandleByUUID(ctypes.c_char_p(uuid), ctypes.byref(handle))
-        except Exception:   # a torch without the property: the card of the same number
+        except (ImportError, AttributeError, RuntimeError):   # no torch, or none with the property: the card's number
             found = 1
         if found != 0 and lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(handle)) != 0:
             handle = None
@@ -1326,7 +1326,7 @@ class DeviceMemory:
                 return
             try:
                 free = self.readings.free()
-            except Exception:   # the device went with its engine
+            except Exception:  # noqa: BLE001 - the device went with its engine
                 return
             if free is None or free >= floor or free >= seen:
                 asked[0] = None            # room again, or as short as the engine left it
@@ -1676,7 +1676,7 @@ class DeviceMemory:
                 name = type(holder).__name__
             try:
                 entries = _entries(holder)
-            except Exception:  # noqa: BLE001 - an object whose attributes cannot be read holds nothing countable
+            except Exception:  # noqa: BLE001, S112 - an unreadable object holds nothing countable
                 continue
             for key, value, _ in entries:
                 if isinstance(value, _SCALARS):

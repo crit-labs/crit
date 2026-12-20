@@ -86,6 +86,15 @@
       ],
       "description": "the cache's residency beside the CPU tier: recent, every miss copied in beside the round and serving from the next, in the slot of the expert routed longest ago (what is resident is what was routed last); ranked, decayed route counts ranked at round boundaries and the top keys swapped in. Over the link the clock picks each miss's slot"
     },
+    "victims": {
+      "type": "choice",
+      "default": "recent",
+      "choices": [
+        "recent",
+        "expected"
+      ],
+      "description": "recent policy: the slots a round's misses take. recent: those whose expert was routed longest ago; expected: those whose expert is least likely to be routed again, by each layer's measured rate at the expert's place in its history order (device-expert-cache's victims option)"
+    },
     "keep_routes": {
       "type": "int",
       "default": 0,

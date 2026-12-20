@@ -79,7 +79,7 @@ def computes(tier, kind=ACTIVATIONS):
 
 def check_activation(name, caps=None, who="the experts plugin", tier=None):
     """The checks every experts plugin's activate() makes: a known activation, with as many positive caps as it takes
-    (softcapped_silu: (gate, up)), and one `tier` computes where one is named. ValueError naming `who`."""
+    (softcapped_silu and clamped_silu: (gate, up)), and one `tier` computes where one is named. ValueError naming `who`."""
     entry = activation(name)
     taken = int(entry["caps"])
     if (taken > 0) != (caps is not None) or (caps is not None and (len(caps) != taken or min(caps) <= 0)):
@@ -108,6 +108,8 @@ def gate_product(name, gate, up, caps=None):
         return torch.nn.functional.gelu(gate, approximate="tanh") * up
     if name == "softcapped_silu":
         return caps[0] * torch.tanh(gate / caps[0]) * torch.sigmoid(gate) * (caps[1] * torch.tanh(up / caps[1]))
+    if name == "clamped_silu":
+        return torch.nn.functional.silu(gate.clamp(max=caps[0])) * up.clamp(min=-caps[1], max=caps[1])
     if name == "relu2":
         return torch.relu(up) * torch.relu(up)
     activation(name)   # a known name without a formula here fails the table's test; an unknown one fails now

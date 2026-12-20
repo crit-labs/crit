@@ -556,9 +556,9 @@ class DeviceAttention:
             # torch fallback), so a decode row's bits are the same in a step and in a round; else torch's gathered
             # SDPA.
             if short and (reader == "split" or self.decode == "split"):
-                meta, extent = self._step_windows(pool, batch, short, q.device)
+                meta, extent, origin = self._step_windows(pool, batch, short, q.device)
                 self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found,
-                              reader == "split", extent)
+                              reader == "split", extent, origin=origin)
                 rest = [r for r in range(batch.rows) if batch.prompt_row(r)]
             else:
                 rest = list(range(batch.rows))
@@ -821,7 +821,7 @@ class DeviceAttention:
             else:
                 windows_torch(layer, q, pool, meta, scale, None, None, None, out, found,
                               None if capturing() else batch.frontier + batch.bucket, given, sinks=self._sinks,
-                              sliding=self._sliding, bias=self._bias)
+                              sliding=self._sliding, bias=self._bias, origin=batch.frontier)
             return (out, found) if lse else out
         if paged and blocks is None and self._split_reads(pool, q) and pool.value_dim == pool.head_dim \
                 and (self._bias is None or biased):
@@ -832,7 +832,7 @@ class DeviceAttention:
         extent = None if capturing() else batch.frontier + batch.bucket
         split = paged and self._split_reads(pool, q) and fresh is None
         self._windows(layer, q, pool, meta, scale, blocks, block_size, None, out, found, split, extent,
-                      partitions=PIECE_PARTITIONS, fresh=given)
+                      partitions=PIECE_PARTITIONS, fresh=given, origin=0 if capturing() else batch.frontier)
         return (out, found) if lse else out
 
     def _prompt_windows(self, table, batch, device):
@@ -861,24 +861,26 @@ class DeviceAttention:
         window and every position its table holds (a replay's rows are not known yet), else what the rows take."""
         n = len(windows)
         if capturing():
-            bounds, total, extent = [pool.window] * n, q.shape[0], None
+            bounds, total, extent, origin = [pool.window] * n, q.shape[0], None, 0
         else:
             rows = [batch.row(r) for r in windows]
             bounds = [count for _, _, count, _ in rows]
             total, extent = sum(bounds), max(position + count for _, _, count, position in rows)
+            origin = min(position for _, _, _, position in rows)
         meta = Windows(pool.d_tables, pool.d_rows[:n], pool.d_starts[:n], pool.d_counts[:n], pool.d_firsts[:n],
                        pool.window, offsets=pool.d_offsets[:n], bounds=bounds, total=total)
-        self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, extent)
+        self._windows(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, extent,
+                      origin=origin)
 
     def _windows(self, layer, q, pool, meta, scale, blocks, block_size, parents, out, found, split, extent=None,
-                 partitions=None, fresh=None, gate=None, visible=False):
+                 partitions=None, fresh=None, gate=None, visible=False, origin=0):
         """Window rows through the split-KV reader, or the torch fallback over the same tables (extent: the positions
         the rows reach, None: every position the tables hold; fresh: a prompt chunk's own keys and values, the torch
         fallback's; gate: the output gate the kernel's launches take, split only; visible: every column of a row sees
         the whole row, through the CUDA tile only)."""
         if not split:
             windows_torch(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, extent, fresh,
-                          sinks=self._sinks, sliding=self._sliding, bias=self._bias)
+                          sinks=self._sinks, sliding=self._sliding, bias=self._bias, origin=origin)
             return
         pages = pool.layer_pages(layer)
         scaled = len(pages) == 4
@@ -923,13 +925,15 @@ class DeviceAttention:
             self.kernels.sigmoid_gate(out, gate)
 
     def _step_windows(self, pool, batch, chosen, device):
-        """The chosen short rows' metadata and extent for one step (made at its first layer, kept for the others)."""
+        """The chosen short rows' metadata, extent and first position for one step (made at its first layer, kept for
+        the others)."""
         key = (pool_identity(pool), pool.steps, tuple(chosen))
         cached = self._steps.get("windows")
         if cached is not None and cached[0] == key:
             return cached[1]
         rows = [batch.row(r) for r in chosen]
-        found = (_windows_of(pool, rows, device), max(position + count for _, _, count, position in rows))
+        found = (_windows_of(pool, rows, device), max(position + count for _, _, count, position in rows),
+                 min(position for _, _, _, position in rows))
         self._steps["windows"] = (key, found)
         return found
 
@@ -990,7 +994,7 @@ class DeviceAttention:
         key = (pool_identity(pool), getattr(pool, "steps", None), tuple(planned), fresh is not None, str(q.device))
         cached = self._steps.get("pieces")
         if cached is not None and cached[0] == key and key[1] is not None:
-            meta, marks, extent = cached[1]
+            meta, marks, extent, origin = cached[1]
         else:
             pieces, shifts, firsts = [], [], []
             for sequence, first, count, position, prompt in planned:
@@ -1003,13 +1007,14 @@ class DeviceAttention:
             # Host values cross with the metadata (a step's rows are planned on the host).
             marks = torch.tensor([shifts, firsts], dtype=torch.int64).to(q.device) if fresh is not None else None
             extent = max(position + count for _, _, count, position in pieces)
-            self._steps["pieces"] = (key, (meta, marks, extent))
+            origin = min(position for _, _, _, position in pieces)
+            self._steps["pieces"] = (key, (meta, marks, extent, origin))
         given = (fresh[0], fresh[1], marks[0], marks[1]) if fresh is not None else None
         if split:
             self._fused(layer, q, pool, meta, scale, out, found, given)
         else:
             windows_torch(layer, q, pool, meta, scale, None, None, None, out, found, extent, given, sinks=self._sinks,
-                          sliding=self._sliding, bias=self._bias)
+                          sliding=self._sliding, bias=self._bias, origin=origin)
 
     def _warm(self, layer, queries, pool, lse):
         """Compile at load what a step's rows launch. The first eager call over a pool and query geometry (a
@@ -1391,10 +1396,16 @@ class DeviceAttention:
         return queries if queries.dtype == dtype and queries.stride(-1) == 1 else queries.to(dtype).contiguous()
 
     def _split_reads(self, pool, q):
-        """crit's split-KV reader reads this pool."""
-        return (self.kernels is not None and q.is_cuda and pool.dtype in kv_pages.KERNEL_KINDS
-                and _power_of_two(pool.head_dim) and _power_of_two(pool.value_dim)
-                and 16 <= pool.head_dim <= 256 and 16 <= pool.value_dim <= 256 and q.shape[1] % pool.kv_heads == 0)
+        """crit's split-KV reader reads this pool: the widths its launches take (the kernel's head_chunk: powers of two
+        of 16 to 512, a 512-wide head in four chunks of 128; a kernel without it, 16 to 256)."""
+        if self.kernels is None or not q.is_cuda or pool.dtype not in kv_pages.KERNEL_KINDS \
+                or q.shape[1] % pool.kv_heads:
+            return False
+        chunk = getattr(self.kernels, "head_chunk", None)
+        if chunk is not None:
+            return bool(chunk(pool.head_dim, pool.value_dim))
+        return (_power_of_two(pool.head_dim) and _power_of_two(pool.value_dim)
+                and 16 <= pool.head_dim <= 256 and 16 <= pool.value_dim <= 256)
 
     def _flashinfer_reads(self, pool, q):
         """FlashInfer serves (its wrappers were made) and reads this pool's pages."""
@@ -1616,7 +1627,7 @@ def _visible(n, first, counts, columns, anc, member):
 
 
 def windows_torch(layer, q, pool, meta, scale, blocks, block_size, parents, out, found, extent=None, fresh=None,
-                  sinks=None, sliding=0, bias=None):
+                  sinks=None, sliding=0, bias=None, origin=0):
     """Window rows (Windows) in FP32 torch over the pool's page tables, a masked online softmax over passes of CHUNK
     positions up to `extent` (the positions the rows reach, a host number; None: every position the tables hold, as a
     capture needs): no host work, the plain arithmetic the split-KV reader is tested against. fresh: (keys, values,
@@ -1624,7 +1635,9 @@ def windows_torch(layer, q, pool, meta, scale, blocks, block_size, parents, out,
     pages (shift and first int64 on the device, one a row or one for every row). sinks: FP32 [heads] sink logits,
     each one more position with no value, folded in after the passes. sliding: each column sees the sliding
     positions up to its own (0: all). bias: FP32 [tokens][heads][extent], each token's score added for the positions
-    0 .. extent - 1 behind its own."""
+    0 .. extent - 1 behind its own. origin: a host bound below every row's first position (0: none), from which a
+    sliding window's passes start (a pass before every column's window sees nothing and leaves the sums as they were,
+    so skipping it keeps the bits; in a capture every pass runs)."""
     torch = _torch()
     device = q.device
     R, C = int(meta.starts.shape[0]), meta.columns
@@ -1661,11 +1674,12 @@ def windows_torch(layer, q, pool, meta, scale, blocks, block_size, parents, out,
     outs, sums = [], []
     # Row by row and column by column, each pass the same shapes whatever the rows and columns beside it: a column's
     # bits are its own. A pass past a column's positions sees nothing and leaves its sums as they were.
+    begin = max(0, origin - sliding + 1) // CHUNK * CHUNK if sliding and not capturing() else 0
     for r in range(R):
         m = [torch.full((hkv, g), float("-inf"), device=device) for _ in range(C)]
         l = [torch.zeros(hkv, g, device=device) for _ in range(C)]
         acc = [torch.zeros(hkv, g, dv, device=device) for _ in range(C)]
-        for s0 in range(0, extent, CHUNK):
+        for s0 in range(min(begin, extent - CHUNK), extent, CHUNK):
             n = torch.arange(s0, s0 + CHUNK, device=device)
             page = tables[r, (n // pool.page).clamp(max=width - 1)]
             keys, values = pool.rows_at(layer, page.long() * pool.page + n % pool.page)        # [N, hkv, d]

@@ -140,5 +140,63 @@ class PageReservations:
         self.reserved -= pages
 
 
+class UsePages:
+    """Page admission on actual use, for a step model that declares replay exact (preemption by replay,
+    core/src/runtime/README.md): a request holds the pages of its whole prompt from its admission on, then of what its
+    sequence holds, and of the `step_rows` rows its next step may write past that (a verify's columns), never more than
+    PageReservations would reserve for it. Core preempts requests while their next step needs more pages than the pool
+    has (lacking()) and replays them."""
+
+    def __init__(self, pages, page_tokens, max_tokens, step_rows=1):
+        if pages < 1 or page_tokens < 1 or max_tokens < 1:
+            raise ValueError("use pages need pages, page_tokens and max_tokens")
+        if not 1 <= step_rows <= max_tokens:
+            raise ValueError("step_rows must be in [1, max_tokens]")
+        if pages * page_tokens < max_tokens:
+            raise ValueError("max_tokens exceeds pages x page_tokens")
+        self.pages, self.page_tokens, self.max_tokens, self.step_rows = pages, page_tokens, max_tokens, step_rows
+        self.held = {}   # each open request's [prompt tokens, output tokens, tokens its sequence holds]
+
+    def need(self, prompt_tokens, output_tokens, tokens=0):
+        """The pages of a request's next step: its prompt or what it holds, and step_rows rows, at most every row it
+        can stage."""
+        rows = min(max(prompt_tokens, tokens) + self.step_rows, prompt_tokens + output_tokens + self.step_rows - 1,
+                   self.max_tokens)
+        return row_pages(rows, self.page_tokens)
+
+    @property
+    def reserved(self):
+        """The pages the open requests' next steps need (what a prompt cache may not keep)."""
+        return sum(self.need(*held) for held in self.held.values())
+
+    def admission(self, prompt_tokens, output_tokens):
+        """READY, INFEASIBLE (an empty prompt, or prompt plus output beyond max_tokens) or DEFERRED: the request's
+        prompt and first step do not fit beside the open requests' next two steps (they may have taken one since
+        lacking() last counted them), so admitting it never makes the next count lack pages."""
+        if prompt_tokens < 1 or prompt_tokens + output_tokens > self.max_tokens:
+            return INFEASIBLE
+        ahead = sum(self.need(prompt, output, tokens + self.step_rows) for prompt, output, tokens in self.held.values())
+        return READY if ahead + self.need(prompt_tokens, output_tokens) <= self.pages else DEFERRED
+
+    def open(self, key, prompt_tokens, output_tokens):
+        if self.admission(prompt_tokens, output_tokens) != READY:
+            raise RuntimeError("use pages for a request admission does not admit")
+        self.held[key] = [prompt_tokens, output_tokens, 0]
+
+    def close(self, key):
+        self.held.pop(key, None)
+
+    def pages_of(self, key):
+        """The pages preempting the request would release."""
+        return self.need(*self.held[key])
+
+    def lacking(self, tokens):
+        """The pages the open requests' next steps need beyond the pool, given what each holds now ({key: tokens},
+        Core's count)."""
+        for key, count in tokens.items():
+            self.held[key][2] = int(count)
+        return max(0, self.reserved - self.pages)
+
+
 __all__ = ["DECODE", "PREFILL", "READY", "DEFERRED", "INFEASIBLE", "StepItem", "Placement", "StepLayout", "step_item",
-           "row_pages", "PageReservations"]
+           "row_pages", "PageReservations", "UsePages"]

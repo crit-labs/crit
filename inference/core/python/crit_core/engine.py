@@ -60,10 +60,11 @@ SPECULATIVE_SLOTS = ("drafter", "verifier")
 # The penalties at the values that change nothing, for requests that must not take an engine's defaults (Eval's).
 NEUTRAL_PENALTIES = {"presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 # Engine info facts the eval-v1 adapter passes on (crit-eval's docs/ADAPTER.md): crit serve's engine facts
-# (crit_core.serving.ENGINE_FACTS) but speculative and plain, which the adapter states itself, and decode_via_prompt,
-# a served score's debug option, and what only an in-process adapter reports: kernel classes and the configuration
+# (crit_core.serving.ENGINE_FACTS) but speculative and plain, which the adapter states itself, and decode_via_prompt
+# and prefill_continuation, a served score's debug options, and what only an in-process adapter reports: kernel classes and the configuration
 # overrides of --attribute-drift and of a wider-draft probe.
-FACTS = tuple(key for key in ENGINE_FACTS if key not in ("speculative", "plain", "decode_via_prompt")) + (
+FACTS = tuple(key for key in ENGINE_FACTS if key not in ("speculative", "plain", "decode_via_prompt",
+                                                         "prefill_continuation")) + (
     "kernel_work", "exact_variants", "wider_draft")
 
 
@@ -161,10 +162,10 @@ def exactness_levels(configuration):
     """The exactness a configuration asks of its engine's rows, {"decode": level, "prompt": level}: configuration
     "exactness", a setting (strict, relaxed: crit_plugins.exactness.SETTING_LEVELS), one of Core's levels (declared,
     exact, row-exact, repeatable) for both phases, or a level for each, and for a phase it leaves out, or a
-    configuration that states none, the strict setting's (an exact prompt, a row-exact decode). The quality mode gives
-    no level. This is the one resolution of the levels: crit run completes a candidate's configuration with it, and
+    configuration that states none, the default setting's (relaxed: repeatable rows in both phases). The quality mode
+    gives no level. This is the one resolution of the levels: crit run completes a candidate's configuration with it, and
     Core's loader asks what it gives, so an engine loaded anywhere (crit serve, Eval, a package made outside a run)
-    asks strict unless its configuration says otherwise. PluginError for anything else."""
+    asks relaxed unless its configuration says otherwise. PluginError for anything else."""
     value = configuration.get("exactness")
     if value is not None and not isinstance(value, (str, dict)):
         raise PluginError('configuration "exactness" is a setting (strict, relaxed), a level (declared, exact, '
@@ -177,7 +178,7 @@ def exactness_levels(configuration):
 
 
 def package_exactness(configuration):
-    """The exactness a package asks of its rows (exactness_levels: its own, else strict's), told to the active
+    """The exactness a package asks of its rows (exactness_levels: its own, else relaxed's), told to the active
     engine's (else the process's) policy (crit_plugins.kernels.use_exactness): a plugin that can compute a phase's rows
     in more than one way takes its fastest that keeps the level asked (asks), and the loader refuses the engine where
     one keeps less. Returns the levels asked."""
@@ -981,6 +982,12 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
                 memory.most[kind] = max(memory.most.get(kind, 0), int(took))
             load["warmed"], load["checks"] = [], "kept"
         start.lap("warm")
+        # The fallbacks the engine took once it opened (its round driver's plain steps, a kernel its warm requests
+        # first asked for) join the facts it serves, beside the ones its load recorded.
+        for key in ("kernels", "plain_steps"):
+            found = assembly.facts().get(key)
+            if found and key not in stated:
+                engine.facts[key] = found
         from crit_plugins.kernels import record_kernels   # the kernels' order, CUDA variants and Triton compiles
         kernel_record.append(record_kernels(triton=getattr(recording, "triton", ())))   # for the next start
         load["warm"] = held()
@@ -1590,6 +1597,9 @@ class ResidentEngine(ResidentChat):
         # A score may decode its continuation through the model's prompt arithmetic where the model plugin says it
         # does (its info's decode_via_prompt): crit smoke tells a decode gap's rounding from a fault by it.
         self.decode_via_prompt = self.facts.get("decode_via_prompt") is True
+        # And take its continuation rows from one prefill chunked as that decode runs (score path "decode").
+        self.prefill_continuation = (self.facts.get("prefill_continuation") is True
+                                     and "decode" in (self.facts.get("score_paths") or []))
         self.grammars = self.constraints = constrains(self.text, self.stop_ids)
         self.images = bool(self.facts.get("images"))
         self.tool_format = tool_format(package, self.configuration)   # None: the template's registered syntax
@@ -1660,7 +1670,8 @@ class ResidentEngine(ResidentChat):
                **request_facts(result, plain)}
         return tokens, out
 
-    def score_tokens(self, ids, continuation, top_k, cancelled, prompt_rows, decode_via_prompt=False):
+    def score_tokens(self, ids, continuation, top_k, cancelled, prompt_rows, decode_via_prompt=False,
+                     prefill_continuation=False):
         started = time.monotonic()
         paths = self.facts.get("score_paths") or []
         # The engine's own arrays as ScoreRows (top_k > 0), which ResidentChat.score packs without a row loop.
@@ -1669,7 +1680,18 @@ class ResidentEngine(ResidentChat):
         _release_after_request(self.native)
         prefill_ms = (time.monotonic() - started) * 1000
         rows = []
-        if continuation:
+        if continuation and prefill_continuation:
+            # One prefill of the text on the model's "decode" score path, chunked as a decode through the prompt path
+            # runs it: no decode step (prefill time, no decode_ms), the continuation's rows from its one-token chunks.
+            started = time.monotonic()
+            scored_on = self.native.score(list(ids) + list(continuation), len(ids), "decode", top_k=top_k)
+            _release_after_request(self.native)
+            if cancelled():
+                return None, None, {}
+            rows = list(zip(scored_on.target, scored_on.top if top_k else [[] for _ in scored_on.target]))
+            prefill_ms += (time.monotonic() - started) * 1000
+            decode_ms = None
+        elif continuation:
             # Greedy, with neutral penalties: a sampled replay would accept drafts by the sampling rule instead of by
             # equality, and the engine's default penalties would move the scores.
             greedy = {"temperature": 0.0, **{key: value for key, value in NEUTRAL_PENALTIES.items()

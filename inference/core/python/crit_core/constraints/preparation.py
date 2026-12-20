@@ -175,7 +175,7 @@ class PreparationService:
                         raise ValueError('compiled artifact exceeds admitted byte bound')
                     entry.result = self._result_type(artifact, entry.key.tokenizer_identity, entry.key.pieces, entry.key.eos)
                     size = entry.key.input_bytes + len(artifact.encode())
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - the compile's error is its entry's
                     entry.error, size = f'{type(error).__name__}: {error}'[:512], entry.key.input_bytes
                 entry.future = None
                 self._bytes -= entry.reserved - size
@@ -203,7 +203,7 @@ class PreparationService:
                 # Only these bounded slots ever reach the executor's queue.
                 try:
                     entry.future = self._executor.submit(self._compile, entry.key.kind, entry.key.source)
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - the submit's error is its entry's
                     entry.error, entry.completed_at = str(error)[:512], now
                 entry.started_at = now
                 running += int(entry.future is not None)

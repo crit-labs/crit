@@ -33,7 +33,7 @@ release's tag: records go in the folder `--project` names (default the current o
   limits and the candidate budget come from the user; reuse their decisions, ask about essential gaps, state routine
   assumptions. Set these only when the user asks: `quality_mode` (`speed`, the default, or `preserve`;
   [quality modes](docs/RUN_RECORDS.md#quality-modes)), the context (`kv_tokens` or `context_tokens`), the sampling
-  (`eval_sampling`), `weights_policy`, `exactness` (`strict`, the default, or `relaxed`;
+  (`eval_sampling`), `weights_policy`, `exactness` (`relaxed`, the default, or `strict`;
   [exactness setting](docs/RUN_RECORDS.md#exactness-setting)) and `speculative_match`. Without a user target, record one in `targets` from a
   speed-of-light estimate (section 3).
 - **Create the run** with the user's request ([request](docs/RUN_RECORDS.md#request)) in the user's workspace
@@ -116,7 +116,9 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
   library has changed since and which the engine changed, and `crit plugins update` brings the unchanged ones up
   to the library). Put your own device code inside a plugin where it pays, keep each
   plugin's tests against its reference passing (`crit plugins test`) and declare the devices it runs on. A model
-  plugin you write tests on a small random checkpoint with every part the real one ships (its draft layers too).
+  plugin you write tests on a small random checkpoint with every part the real one ships (its draft layers too), in
+  unittest files `test*.py` in its own `tests/` folder: `serve --check` runs every plugin's tests and fails a plugin
+  that has none.
   The library's host references are oracles and never serve.
 - **The slots do the work.** Core's loader refuses an engine whose model plugin never called a computing slot or
   never asked the placement plugin where its tensors live: a slot's arithmetic lives in that slot's plugin.
@@ -128,8 +130,10 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
   decoding on request.
 - **Rounds and prompt chunks in graphs.** Decode rounds go through Core's round driver (`crit_plugins.rounds`,
   [captured rounds](docs/PLUGINS.md#captured-rounds)) and short prompt chunks through Core's prompt graphs. A plugin
-  that lacks its `rounds:` or `prompts:` fact makes the driver fall back to `step()` (correct, slower): check the
-  driver's `problems` after loading. Requests that ask for log-probabilities, replays and constrained requests go
+  that lacks its `rounds:` or `prompts:` fact makes the driver fall back to `step()` (correct, slower): the
+  engine's facts record it (`plain_steps`, with the driver's problems), and `serve --check` fails `fallbacks` until
+  the plugin provides the fact or the plan names the fallback ([fallbacks](docs/RUN_RECORDS.md#fallbacks)). So does a
+  kernel that runs its torch fallback (`kernels` with source `fallback`): fix its build, or plan it. Requests that ask for log-probabilities, replays and constrained requests go
   through the rounds too; a drafting engine that sends them through `step()` measures one token a pass on Eval's
   long-context point.
 - **The host is Core's.** A plugin starts no threads and carries no build of its own: its C++ and device code is
@@ -330,7 +334,7 @@ How to judge a round:
   --package P --only quality --quality-mode preserve --attribute-drift` with the model plugin's `exact_variants`.
   A difference inside the quality spread (`budget_spread`) is no measurement, in either mode: compare two variants'
   budget used against the 5th-95th percentile spread Eval prints beside it before reading one as better.
-- **Exactness is the user's setting.** The run's `exactness` is `strict` (the default) or `relaxed`, independent of
+- **Exactness is the user's setting.** The run's `exactness` is `relaxed` (the default) or `strict`, independent of
   the quality mode ([exactness setting](docs/RUN_RECORDS.md#exactness-setting)). `configuration.exactness` says how
   exact the engine's rows are, for the `decode` and the `prompt` rows, on [the kernels' scale](kernels/README.md#exactness):
   `declared`, `exact`, `row-exact` or `repeatable`; a candidate that sets none takes its run's setting's. `strict`
@@ -358,7 +362,10 @@ How to judge a round:
   takes (`crit plugins resolve PACKAGE --model M --context N`: its plugins' answer from the checkpoint's headers,
   in seconds, no load; every load is held to it), not from recon.md's figure, which is Eval's protocol price; state
   it in the plan (`kv_bytes_per_token`): creating the candidate refuses a plan its engine does not match, and
-  `serve --check` fails `plan_kv` where the loaded pools take another.
+  `serve --check` fails `plan_kv` where the loaded pools take another. A plan that changes the prompt chunk states
+  its candidate's options (`options`, `{plugin: {option: value}}`): crit projects the full-context prompt step and
+  the step arena from the parent's records before any code and warns, or refuses a step past the host's GPU
+  watchdog that no budget can shorten.
 - **Output differences are bugs until explained.** A drop in plain-greedy equality against an earlier candidate,
   or a difference between repeated identical requests (Eval's `repeatable` and `request_history` gates), is a bug
   until its root cause is demonstrated: the differing kernel or state located and the difference reproduced. Never

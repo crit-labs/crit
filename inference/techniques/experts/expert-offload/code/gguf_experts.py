@@ -31,7 +31,29 @@ outside a capture."""
 ALIGN = 64
 # The activations GGUF experts compute (the gguf tier of crit_plugins.primitives' table): gguf-rows on the device and
 # the CPU tier's GGUF rows, each a gated product
-COMPUTES = ("silu", "gelu_tanh")
+COMPUTES = ("silu", "gelu_tanh", "clamped_silu")
+
+
+
+def _act(activation, gate, up, caps):
+    """act(gate) * up in FP32 (gate and up FP32): the gguf tier's formula, crit_plugins.primitives' for each."""
+    import torch
+    if activation == "silu":
+        return torch.nn.functional.silu(gate) * up
+    if activation == "gelu_tanh":
+        return torch.nn.functional.gelu(gate, approximate="tanh") * up
+    from crit_plugins.primitives import gate_product
+    return gate_product(activation, gate, up, caps)
+
+
+def _checked(activation, caps):
+    if activation not in COMPUTES:
+        raise ValueError(f"GGUF experts are gated by {' or '.join(COMPUTES)}, not {activation!r}")
+    from crit_plugins.primitives import check_activation
+    check_activation(activation, caps, "GGUF experts")
+    return None if caps is None else (float(caps[0]), float(caps[1]))
+
+
 DECODE_ROUTES = 128   # a call of up to this many routes (or a captured one) runs the gathered gemv; the same bits
 OUTSIZED = 1 / 16     # the most of every expert's bytes the layers past the slot size may hold (kept whole on the device)
 
@@ -127,10 +149,9 @@ class GgufRoutes:
 
     decode_arithmetic = "declared"
 
-    def __init__(self, kernel, found, activation="silu"):
+    def __init__(self, kernel, found, activation="silu", caps=None):
         from crit_core.model.gguf_blocks import TYPES
-        if activation not in COMPUTES:
-            raise ValueError(f"GGUF experts are gated by {' or '.join(COMPUTES)}, not {activation!r}")
+        self.caps = _checked(activation, caps)
         self.kernel, self.found, self.activation = kernel, found, activation
         self.hidden, self.inter = found["hidden"], found["inter"]
         self.types = {layer: (TYPES[g], TYPES[d]) for layer, (g, d) in found["formats"].items()}
@@ -158,11 +179,7 @@ class GgufRoutes:
     def _gate(self, both):
         import torch
         gate, up = both.float().split(self.inter, dim=-1)
-        if self.activation == "silu":
-            act = torch.nn.functional.silu(gate)
-        else:
-            act = torch.nn.functional.gelu(gate, approximate="tanh")
-        return (act * up).to(torch.bfloat16)
+        return _act(self.activation, gate, up, self.caps).to(torch.bfloat16)
 
     def route_outputs(self, layer, x, ids, store, slots, arithmetic="declared"):
         """y [tokens * top][hidden] BF16: each route's expert block, its row t * top + j for route j of token t."""
@@ -227,10 +244,9 @@ class GgufCpuTier:
 
     native = False
 
-    def __init__(self, found, experts, splits, activation="silu"):
+    def __init__(self, found, experts, splits, activation="silu", caps=None):
         from crit_core.model.gguf_blocks import TYPES
-        if activation not in COMPUTES:
-            raise ValueError(f"GGUF experts are gated by {' or '.join(COMPUTES)}, not {activation!r}")
+        self.caps = _checked(activation, caps)
         self.found, self.experts, self.splits, self.activation = found, int(experts), dict(splits), activation
         self.hidden, self.inter = found["hidden"], found["inter"]
         self.types = {int(layer): (TYPES[g], TYPES[d]) for layer, (g, d) in found["formats"].items()}
@@ -261,9 +277,7 @@ class GgufCpuTier:
         (gu, g), (dn, d) = self._parts(layer, self.entries[int(key)])
         both = declared_rows(gu, g, self.hidden, x, self.splits[(g, 2 * self.inter, self.hidden)])
         gate, up = both.to(torch.bfloat16).float().split(self.inter, dim=-1)
-        act = (torch.nn.functional.silu(gate) if self.activation == "silu"
-               else torch.nn.functional.gelu(gate, approximate="tanh"))
-        h = (act * up).to(torch.bfloat16).float()
+        h = _act(self.activation, gate, up, self.caps).to(torch.bfloat16).float()
         return declared_rows(dn, d, self.inter, h, self.splits[(d, self.hidden, self.inter)]).to(torch.bfloat16).float()
 
     def compute(self, keys, token, x, out=None):

@@ -92,10 +92,11 @@ def test_a_real_kernels_prompt_structures_by_level():
 
 def test_a_setting_takes_what_it_leaves_out_from_strict_or_relaxed():
     assert exactness.EXACTNESS_SETTINGS == ("strict", "relaxed")
-    assert exactness.setting() == {"decode": "row-exact", "prompt": "exact"}
+    assert exactness.setting() == {"decode": "repeatable", "prompt": "repeatable"}   # the default, relaxed
     assert exactness.setting("strict") == {"decode": "row-exact", "prompt": "exact"}
     assert exactness.setting("relaxed") == {"decode": "repeatable", "prompt": "repeatable"}
-    assert exactness.setting({"prompt": "repeatable"}) == {"decode": "row-exact", "prompt": "repeatable"}
+    assert exactness.setting({"prompt": "exact"}) == {"decode": "repeatable", "prompt": "exact"}
+    assert exactness.setting({"prompt": "repeatable"}, "strict") == {"decode": "row-exact", "prompt": "repeatable"}
     assert exactness.setting({"prompt": "exact"}, "relaxed") == {"decode": "repeatable", "prompt": "exact"}
     assert exactness.setting("declared") == {"decode": "declared", "prompt": "declared"}
     assert exactness.setting("exact") == {"decode": "row-exact", "prompt": "exact"}

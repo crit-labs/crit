@@ -152,7 +152,7 @@ class FileExpertSource:
         for receipt in tuple(self.pending.values()):
             try:
                 receipt.result()
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - all settle first; raised below
                 errors.append(exc)
         self.pending.clear()
         self.closed = True

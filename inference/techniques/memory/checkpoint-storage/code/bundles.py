@@ -297,7 +297,7 @@ class RestoreTransaction:
                     receipt = enqueue(operation)
                     operation.record_copy(receipt)
                     operation.uncertain = False
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - the bundle fails with it (_fail)
                 self._fail(error)
             self.state = "submitted"
             return self
@@ -322,7 +322,7 @@ class RestoreTransaction:
                     work.settled = True
                     work.receipt.result()
                     work.succeeded = True
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - the bundle fails with the first (_fail)
                     failure = failure or error
         if failure is not None:
             self._fail(failure)
@@ -368,7 +368,7 @@ class RestoreTransaction:
                             raise ValueError("receipt settlement proof differs")
                         work.settled = done
                         pending |= not done
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - an unproven settlement stays pending
                         pending = True
                 if pending and settle is not None:
                     try:
@@ -380,7 +380,7 @@ class RestoreTransaction:
                             operation.uncertain = False
                             for work in operation.work:
                                 work.settled = True
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - an unproven settlement stays pending
                         pending = True
                 unresolved |= pending
             if unresolved:

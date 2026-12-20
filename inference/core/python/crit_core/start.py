@@ -42,7 +42,7 @@ def cache_folders(plugin_cache=None):
         try:
             from crit_plugins.compiles import _extension, _extension_root
             extensions = _extension_root(_extension())
-        except Exception:   # noqa: BLE001 - no builder imported: not counted
+        except ImportError:   # no builder installed: not counted
             extensions = None
     if extensions:
         found["torch_extensions"] = Path(extensions)
@@ -100,7 +100,7 @@ class Start:
         try:
             from crit_plugins.kernels import carried
             copied = carried()
-        except Exception:   # noqa: BLE001 - no plugins half: nothing was carried
+        except ImportError:   # no plugins half: nothing was carried
             copied = {}
         new = {name: _entries(folder, name in NESTED) - self.before[name] for name, folder in self.folders.items()}
         built = {name: len(entries - copied.get(name, set())) for name, entries in new.items()}

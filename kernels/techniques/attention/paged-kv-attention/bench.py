@@ -28,15 +28,17 @@ def _power_of_two(n):
     return n > 0 and n & (n - 1) == 0
 
 
-def model_shapes(model, value_dim=True):
-    """The model's attention shape for each page kind: head width, value width, query and KV heads."""
+def model_shapes(model, value_dim=True, widest=256):
+    """The model's attention shape for each page kind: head width, value width, query and KV heads; none past `widest`
+    (512 for the structures whose launches take heads past 256: the split, fused and sparse launches and the Triton
+    prompt chunk, paged_kv_attention.head_chunk)."""
     hq = model.get("num_attention_heads")
     if not hq:
         return []
     d = model.get("head_dim") or model.get("hidden_size", 0) // hq
     dv = model.get("v_head_dim") or d
     hkv = model.get("num_key_value_heads") or hq
-    if not (_power_of_two(d) and _power_of_two(dv) and 16 <= min(d, dv) and max(d, dv) <= 256 and hq % hkv == 0):
+    if not (_power_of_two(d) and _power_of_two(dv) and 16 <= min(d, dv) and max(d, dv) <= widest and hq % hkv == 0):
         return []
     out = []
     for kind in MODEL_KINDS:
@@ -159,6 +161,8 @@ def _close(got, want, arithmetic=None):
 
 
 class _Base:
+    widest = 256   # the widest head the structure's launches take (model_shapes)
+
     def __init__(self):
         self._pages, self._states, self._references = {}, {}, {}
         self._shape = None
@@ -243,7 +247,7 @@ class _Base:
         return found[1]
 
     def shapes(self, model):
-        return model_shapes(model)
+        return model_shapes(model, widest=self.widest)
 
     def _key(self, shape):
         """The shape's key; a new shape drops the previous one's pages, inputs and references."""
@@ -427,15 +431,18 @@ class _Windows(_Base):
 
 class Window(_Windows):
     structure = "window"
+    widest = 512
 
 
 class Merge(_Windows):
     structure = "merge"
+    widest = 512
 
 
 class Fused(_Windows):
     structure = "fused"
     fused = True
+    widest = 512
 
 
 class FlashWindow(_Windows):
@@ -529,6 +536,7 @@ class Split(_Windows):
     """`rows` decode rows of one column each (row r at position N - 7r, N 16,384, over its own sequence): the piece
     size and partition count the sweep tries reach attend through partitions() and piece_size()."""
     structure = "split"
+    widest = 512
     N, SEQUENCES = 16384, 8
 
     def inputs(self, shape, rows, device):
@@ -560,6 +568,7 @@ class Sparse(_Base):
     """`rows` decode tokens (rows of one column, row r over sequence r mod 4 at position N - 1 - 7r, N 8,192), each
     seeing 16 listed blocks of 64 positions (its own block among them), over four partitions as attention-state's
     block-sparse launches take."""
+    widest = 512
     structure = "sparse"
     N, BLOCKS, BLOCK, SEQUENCES = 8192, 16, 64, 4
 
@@ -628,10 +637,11 @@ class Prefill(_Base):
     """A chunk of `rows` tokens of one sequence at position P (1,024) on, its query rows seeded once (row t the same
     for every chunk length); the reference checks three of its rows."""
     structure = "prefill"
+    widest = 512
     P, MAX = 1024, 2048
 
     def shapes(self, model):
-        return [dict(s, INT8=0) for s in model_shapes(model, value_dim=False)]
+        return [dict(s, INT8=0) for s in model_shapes(model, value_dim=False, widest=self.widest)]
 
     def inputs(self, shape, rows, device):
         p0 = int(shape.get("P", self.P))
@@ -688,6 +698,7 @@ class Prefill(_Base):
 class FlashPrefill(Prefill):
     """The flash prompt chunk (prefill(..., flash=True)) over the same chunk and pages."""
     structure = "flash-prefill"
+    widest = 256
     flash = True
 
     def valid_for(self, knobs, shape):
@@ -717,6 +728,7 @@ class LowPrefill(Prefill):
     checked against the FP64 attention of the 16-bit inputs within its arithmetic's tolerance (crit_kernels.contracts,
     paged-attention's int8-qk, int8-qk-fp8-pv and fp4-qk-fp8-pv)."""
     structure = "low-prefill"
+    widest = 256
     FORMS = ((8, 16), (8, 8), (4, 8))   # (QK, PV): int8 / 16-bit, int8 / FP8, MXFP4 / FP8
     NAMES = {8: "int8", 4: "fp4", 16: "16"}
 

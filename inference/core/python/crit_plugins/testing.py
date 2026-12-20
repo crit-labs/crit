@@ -585,7 +585,7 @@ def test_key(registry, manifest):
         try:
             from crit_kernels.build import manifests
             library = manifests()
-        except Exception:   # noqa: BLE001 - without crit's kernel library the plugin tests its fallbacks
+        except ImportError:   # without crit's kernel library the plugin tests its fallbacks
             library = {}
         for kernel in sorted(k["name"] for k in manifest["kernels"]):
             digest.update(kernel.encode())
@@ -627,16 +627,24 @@ def run_tests(registry, only=None, timeout=600, log=print, cache=False, jobs=Non
     tests otherwise passed, and its item lists those skips again as `unchecked`.
     cache: skip a plugin whose tests passed before under the same key (test_key: its files, the plugins its tests
     use, crit's packages and the environment), reported as passed with `cached` true, and keep each new pass
-    (cache_folder()); a library plugin copied unchanged into engine after engine is tested once per machine."""
+    (cache_folder()); a library plugin copied unchanged into engine after engine is tested once per machine.
+    A plugin whose tests failed while other plugins' test processes ran beside it (they share the device) runs them
+    again alone once the others are done, and its item is that run's, with `beside` (how many ran beside it and that
+    first failure's detail) and a detail naming both: passed alone after failing beside N others, or failed alone
+    too."""
     from concurrent.futures import ThreadPoolExecutor
+    import threading
     if not isinstance(registry, Registry):
         registry = Registry.discover(registry)
     package_root = str(Path(__file__).resolve().parents[1])
     chosen = [m for m in registry if not only or m["id"] in only]
     jobs = max(1, jobs or test_jobs())
+    # The plugins whose test processes run now, each with the most other test processes seen running beside it.
+    running, guard = {}, threading.Lock()
 
     def one(manifest):
-        """(item, its log lines)."""
+        """(item, its log lines); item's "beside" is the most other plugins' test processes that ran while its own
+        did, kept only while run_tests decides whether to run it again alone."""
         lines = []
         key = test_key(registry, manifest) if cache else None
         stored = cache_folder() / f"{key}.json" if key else None
@@ -665,6 +673,10 @@ def run_tests(registry, only=None, timeout=600, log=print, cache=False, jobs=Non
         env["PYTHONPATH"] = os.pathsep.join([package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env.setdefault(POISON, "1")   # a scratch hands out poisoned bytes: no call may read what another left
+        with guard:
+            running[manifest["id"]] = len(running)
+            for other in running:
+                running[other] = max(running[other], len(running) - 1)
         try:
             done = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-v", "-s", str(tests),
                                    "-t", str(tests), "-p", "test*.py"], cwd=Path(manifest["folder"]).resolve(),
@@ -688,9 +700,13 @@ def run_tests(registry, only=None, timeout=600, log=print, cache=False, jobs=Non
                     for reason, tests in reasons.items())
         except subprocess.TimeoutExpired:
             passed, detail, skipped, hidden, failures = False, f"the tests ran past {timeout:g} s", [], [], []
+        finally:
+            with guard:
+                beside = running.pop(manifest["id"])
         seconds = time.perf_counter() - started
         item = {"name": manifest["id"], "state": "passed" if passed else "failed", "detail": detail,
-                "seconds": round(seconds, 2), "skipped": skipped, **({"unchecked": hidden} if hidden else {})}
+                "seconds": round(seconds, 2), "skipped": skipped, **({"unchecked": hidden} if hidden else {}),
+                "beside": beside}
         if passed and stored is not None:
             import json
             try:
@@ -712,6 +728,26 @@ def run_tests(registry, only=None, timeout=600, log=print, cache=False, jobs=Non
             items.append(item)
             for line in lines:
                 log(line)
+    # A failure beside other test processes may be theirs (device memory, a shared device's timing): run it again
+    # alone, once, and report both outcomes. Unchecked skips are no such failure.
+    for index, item in enumerate(items):
+        beside = item.pop("beside", 0)
+        if item["state"] != "failed" or not beside or item.get("unchecked"):
+            continue
+        log(f" again   {item['name']:<32}   alone: its tests failed while {beside} other plugin test "
+            f"process{'es' if beside > 1 else ''} ran beside it")
+        alone, lines = one(next(m for m in chosen if m["id"] == item["name"]))
+        alone.pop("beside", None)
+        for line in lines:
+            log(line)
+        first = item["detail"].splitlines()[-1] if item["detail"] else ""
+        alone["beside"] = {"processes": beside, "state": "failed", "detail": item["detail"]}
+        alone["detail"] = (f"passed alone after failing beside {beside} other test process"
+                           f"{'es' if beside > 1 else ''} ({first}); alone: {alone['detail']}"
+                           if alone["state"] == "passed" else
+                           f"failed alone too, after failing beside {beside} other test process"
+                           f"{'es' if beside > 1 else ''}: {alone['detail']}")
+        items[index] = alone
     return items
 
 

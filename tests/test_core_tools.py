@@ -319,6 +319,9 @@ class CallGrammarTests(unittest.TestCase):
                                        (self.CALLS, self.CALLS[:1], self.CALLS[1:]))
                 grammar = call_grammar(format, TOOLS)
                 self.assertTrue(all(matches(grammar, text) for text in (both, first, second)))
+                # the newline a template writes after the last call before the turn's end ends the reply there
+                ended = first.rstrip(b"\n")
+                self.assertEqual((matches(grammar, ended + b"\n"), matches(grammar, ended + b"\n\n")), (True, False))
                 self.assertEqual(joined(events(ToolCallParser(format, TOOLS), both.decode())),
                                  ("", [{"name": name, "arguments": arguments} for name, arguments in self.CALLS]))
                 single = call_grammar(format, TOOLS, parallel=False)

@@ -267,7 +267,7 @@
             8
           ],
           "default": 0,
-          "what": "warps a tile (0: two up to 32 rows, four over a 64-row tile); a tile of 64 rows or more keeps the rule's on GPUs with warpgroup MMA"
+          "what": "warps a tile (0: two up to 32 rows, four over a 64-row tile and past 256-wide heads); a tile of 64 rows or more keeps the rule's on GPUs with warpgroup MMA"
         },
         "STAGES": {
           "values": [
@@ -278,7 +278,7 @@
             4
           ],
           "default": 0,
-          "what": "pipeline stages of a piece's loads (0: three up to 32 rows, four over a 64-row tile)"
+          "what": "pipeline stages of a piece's loads (0: three up to 32 rows, four over a 64-row tile, one past 256-wide heads)"
         }
       },
       "yardstick": {
@@ -377,13 +377,14 @@
         },
         "STAGES": {
           "values": [
+            0,
             1,
             2,
             3,
             4
           ],
-          "default": 3,
-          "what": "pipeline stages of a piece's loads"
+          "default": 0,
+          "what": "pipeline stages of a piece's loads (0: three, one past 256-wide heads)"
         },
         "VSPLIT": {
           "values": [
@@ -393,7 +394,7 @@
             4
           ],
           "default": 0,
-          "what": "programs a tile, each over a part of the value columns and computing the scores again (0: two past 128 value columns, else one)"
+          "what": "programs a tile, each over a part of the value columns and computing the scores again (0: two past 128 value columns, four past 256, else one)"
         }
       },
       "yardstick": {
@@ -428,22 +429,24 @@
       "knobs": {
         "WARPS": {
           "values": [
+            0,
             1,
             2,
             4
           ],
-          "default": 2,
-          "what": "warps a program; a tile of 64 rows or more keeps the rule's on GPUs with warpgroup MMA"
+          "default": 0,
+          "what": "warps a program (0: two, four past 256-wide heads); a tile of 64 rows or more keeps the rule's on GPUs with warpgroup MMA"
         },
         "STAGES": {
           "values": [
+            0,
             1,
             2,
             3,
             4
           ],
-          "default": 3,
-          "what": "pipeline stages of a piece's loads"
+          "default": 0,
+          "what": "pipeline stages of a piece's loads (0: three, one past 256-wide heads)"
         }
       },
       "yardstick": {
@@ -495,7 +498,7 @@
           ],
           "default": 0,
           "order": true,
-          "what": "positions a step of the online softmax (0: 64 up to 128-wide heads, 32 past)"
+          "what": "positions a step of the online softmax (0: 64 up to 128-wide heads, 32 up to 256, 16 past)"
         },
         "WARPS": {
           "values": [

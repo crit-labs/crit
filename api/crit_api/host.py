@@ -87,7 +87,7 @@ def device_free_bytes():
         if torch is None or not torch.cuda.is_initialized():
             return None
         return int(torch.cuda.mem_get_info()[0])
-    except Exception:   # a reading never fails the host
+    except Exception:  # noqa: BLE001 - a memory reading never fails the host
         return None
 
 
@@ -472,7 +472,7 @@ def main():
                     else:
                         raise ValueError("Unknown resident message")
                 wake.set()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - the reader's end closes the host's loop with it
             closed.append(exc)
             wake.set()
 
@@ -494,7 +494,7 @@ def main():
             else:
                 # Refused before generation: the engine settled and stays loaded.
                 status, error, rejection = "rejected", str(exc), exc.record()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - the command's failure is its reply, with the traceback in the log
             # The exception's type and the traceback in the host's log: a KeyError's message alone is only the key
             # ("'request_id'"), which says nothing about where an engine or its adapter failed.
             status, error = "failed", (str(exc) if isinstance(exc, (ValueError, RuntimeError)) and str(exc)

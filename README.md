@@ -85,8 +85,9 @@ Use github.com/crit-labs/crit to optimize my own inference engine in <engine_ref
 > [`crit-labs/block-drafter-fp4-experts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/block-drafter-fp4-experts),
 > [`crit-labs/expert-cache-keep7-mtp3`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/expert-cache-keep7-mtp3),
 > [`crit-labs/cpu-split-keep12`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/cpu-split-keep12),
-> [`crit-labs/mtp-rate-captured-2k-chunks`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-captured-2k-chunks) and
-> [`crit-labs/mtp-rate-expert-offload`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-expert-offload).
+> [`crit-labs/mtp-rate-captured-2k-chunks`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-captured-2k-chunks),
+> [`crit-labs/mtp-rate-expert-offload`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp-rate-expert-offload) and
+> [`crit-labs/dflash2-relaxed-prompt-rows`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/dflash2-relaxed-prompt-rows).
 
 We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let it cook autonomously.
 
@@ -103,6 +104,7 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | **Fits VRAM, built for speed** | Qwen4-35B-A3B NVFP4 with exactness relaxed: 442.1 tok/s sampled decode, 9,824 tok/s prefill and a 161 ms first token (51 ms on a chat prompt) at 200,000 tokens, certified after 8h 19m and five candidates; 2,048-token prompt chunks captured as CUDA graphs and draft widths chosen by rate carried it |
 | **Against llama.cpp** | The same Qwen4-35B-A3B NVFP4 checkpoint on the same GPU, measured by the same crit Eval run: crit decodes 1.89x faster sampled and 1.77x greedy than llama.cpp at its best setting (MTP drafts of 2), reaches a chat prompt's first token in 51 ms against 213, and uses 45% less energy a token; llama.cpp, with Q8_0 where crit runs FP8, stays closer to BF16 (58% of the drift budget against 79%, both pass) |
 | **A second holdout** | NemoChonk-Nano-95B-A7B-Preview, with no transformers class (wide residual streams, DeltaProduct mixers, 512 latent experts): the agent ported it and wrote its model plugin: 85.5 tok/s sampled decode at 200,000 tokens, its experts in host memory, in 4h 23m; sealed built, measured in process, since Eval has no path for it yet |
+| **A companion drafter** | Muse Glimmer 1.5 30B NVFP4 with Meta's DFlash 2 drafter: 376.1 tok/s sampled decode, 8,113 tok/s prefill and a 207 ms first token at 200,000 tokens, certified; amending the same run from strict to relaxed exactness added 34% to decode and 45% to prefill over its strict engine |
 | **Next** | Gemma 4 31B (dense) |
 
 > [!CAUTION]
@@ -919,6 +921,123 @@ batch 1 against the agent's transformers port.
   183 of 191 rounds (the other 8 within 1.5 logits of a tie); serve --check accepted 986 drafts over 1,058 rounds
 - **What is left:** a wider drafter pays only once a verify row's expert misses cost less (a larger device cache, or
   verify rows that share routes); Eval needs a path for a model without a transformers class
+
+</details>
+
+---
+
+<details>
+<summary><strong>📋 [Muse Glimmer architecture] Dense with a companion drafter</strong></summary>
+
+<br />
+
+**Goal:** Build a complete engine for a dense checkpoint and its published companion drafter, then take the same
+run on to relaxed exactness.
+**Limit:** A candidate budget of five under exactness `strict`, then three more after the run was amended to
+`relaxed`; quality mode `speed`.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="16%">
+      <strong>
+
+8h 12m</strong>
+
+Development time
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+376.1 tok/s</strong>
+
+Sampled decode
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+8,113 tok/s</strong>
+
+Prefill
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+207 ms</strong>
+
+TTFT
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
++1.5%</strong>
+
+Perplexity vs reference
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+0.21</strong>
+
+Mean KL divergence
+    </td>
+  </tr>
+</table>
+</div>
+
+<br />
+
+The engine runs Muse Glimmer 1.5 30B on one 32 GB RTX 5090 with 200,000 tokens of context, in quality mode `speed`
+with exactness `relaxed`, from Meta's NVFP4 checkpoint (revision `10be8b0a`): a dense 52-layer decoder of
+sliding-window and global (NoPE) attention layers with gated attention, its MLP W4A4 and its attention, embedding and
+head W4A16. Meta's DFlash 2 companion drafter (5 layers, also stored in NVFP4) drafts a block of 15 tokens a pass and
+the target verifies them in captured rounds, 6.2 tokens a round sampled. The decode and verify rows run on mma-rows
+tiles swept for the model's ten matrix shapes; under relaxed exactness the prompt rows take the native FP4 GEMM, FP8
+rows for the weight-only matrices and the prefill attention reader; the KV cache is FP8. The agent started from
+crit's main after the 0.31 release with the library's `muse-glimmer-model`, and fixed two things in crit's library
+on the way: reading a companion drafter stored in W4A16 NVFP4 as stored, and multiplying a draft-only NVFP4 matrix
+that has no activation scale.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-glimmer-relaxed.svg" width="720" alt="Muse Glimmer 1.5 30B: sampled decode and prefill of each Eval-measured candidate: decode from 239.8 to 376.1 tok/s, prefill from 3,592 to 8,113" />
+</p>
+
+| Candidate | What changed | Sampled decode | Prefill | TTFT | Eval |
+| --- | --- | ---: | ---: | ---: | --- |
+| 6 | The DFlash 2 drafter at a fixed width of 15, a race draw, NVFP4 KV pages (strict) | 239.8 | 3,592 | 441 | small, passes |
+| 7 | mma-rows swept for the model's shapes, prompt chunks captured as CUDA graphs | 280.7 | 3,659 | 398 | medium, passes |
+| 8 | The split-KV attention reader | 322.8 | 5,181 | 280 | medium, passes |
+| 9 | FP8 KV rows, 1,024-token captured chunks | 281.4 | 5,611 | 278 | certified (strict), all gates pass |
+| 10 | Relaxed prompt rows: native FP4 GEMMs, FP8 rows for the weight-only matrices, the prefill reader | 375.8 | 7,847 | 212 | certified, lower context missed |
+| 12 | INT8 prompt attention | 364.0 | 7,703 | 210 | certified, all gates pass |
+| 13 | Candidate 10 with 512 MiB of split-reader partials a launch | 376.1 | 8,113 | 207 | certified, generality flagged |
+
+- **What shaped it:** the mma-rows sweep took the verify round from 22.3 to 17.7 ms and put the round's matmul at its
+  weight floor; captured prompt chunks made short prompts twice as fast, and the split-KV reader added 31% to prefill.
+  Under strict exactness every prompt row had the decode tile's bits, which held prefill at 15% of its ceiling;
+  relaxing it added 40% to prefill and took a 200,000-token prompt's first token from 94 to 57 s. INT8 prompt
+  attention passed its gates but made long-context first tokens 43% slower, and 2,048-token prompt chunks took 1.3 s a
+  step at 200,000 tokens of depth, over crit serve's 1 s cancel bound (candidate 11 failed its checks on it).
+- **The run:** 8h 12m over two segments, eight budgeted candidates, $29 at API list prices. Candidates 1 to 5 were
+  the proof of concept and the plugin round (1 and 2 failed until the two library fixes landed). Open track: the
+  drafter is a companion, not the checkpoint's own draft layers.
+
+Measured with `crit-eval` (`crit-eval-v0.10.2`) at 200,000 tokens of context. Decode is sampled at the model's own
+settings (temperature 1.0, top_p 0.95, top_k 64), the geometric mean over Eval's speed cases.
+
+- **By case:** math and tool calls decode at 860 and 488 tok/s with 13.5 and 8.0 tokens accepted a round, chat and
+  long summaries at 270 and 269 with 4.4 and 4.6; chat and code prompts reach their first token in 62 ms, a long
+  agent prompt in 1.9 s, and a follow-up turn served from the prompt cache in 69 ms
+- **Long context:** 202 tok/s decode at 32K and 140 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its
+  first token in 56 s
+- **Quality:** the worst path (a 32,768-token prompt) uses 70.5% of the drift budget; drafted greedy replies match
+  plain greedy decoding token for token
+- **Concurrency:** 321 tok/s with one client, 300 with two, 330 with four, every reply equal to the serial one
+- **Generality:** flagged against candidate 10, whose decode rows are the same: one held-out set (SQL) drew a reply
+  that decoded at 3.8 tokens a round against 12.8, while held-out decode overall moved 2.1%
+- **What is left:** a model pass takes 16.25 ms against a 10.74 ms floor, prefill runs at 22% of its compute ceiling
+  (the prompt matmul about 103 us a token), a 200,000-token prompt's first token at 24% of its floor, and drafted
+  rounds serve one request at a time
 
 </details>
 

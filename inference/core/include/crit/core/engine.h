@@ -32,6 +32,7 @@ struct RequestTiming {
     std::uint32_t prefill_tokens = 0; // prompt tokens the model reported consuming
     std::uint32_t reused_prompt_tokens = 0; // of prefill_tokens, restored without computation
     std::uint32_t decode_steps = 0;   // generation steps after prefill completed
+    std::uint32_t preemptions = 0;    // times Core preempted it to replay it later (ModelInfo::replay_exact)
 };
 struct Result {
     std::vector<Token> tokens;

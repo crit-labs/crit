@@ -124,9 +124,13 @@ arithmetic. The failed item then names a verdict:
 Prompt rows that follow the prompt's length (a chunked recurrence past its scan rows, a GEMM picked by row count, both
 `repeatable`) round a long prefill apart from those rows however right the cache is: a Qwen4-35B-A3B engine's chunked
 delta-rule prefill read as `fault` this way. So in `relaxed`, where the prompt rows may be repeatable, a failed
-compare against the long prefill is followed by one against the same tokens prefilled alone (the prompt and the
-decoded tokens as one prompt): rows that match it are `rounding` by the prompt's length, which the KV cache, positions
-and masking cannot cause; rows that match neither stay `fault`, and the item names both comparisons.
+compare against the long prefill is followed by one against the same tokens prefilled alone: rows that match it are
+`rounding` by the prompt's length, which the KV cache, positions and masking cannot cause; rows that match neither stay
+`fault`, and the item names both comparisons. On an engine whose facts say `prefill_continuation` those tokens are
+prefilled in the decode's own chunking (the score request's debug option `prefill_continuation`: the prompt in its
+chunks, then each decoded token a one-token chunk), else as one prompt. A kernel whose rows follow their chunk's tiles
+rounds one prompt apart from one-token chunks, so without the decode's chunking a right engine read as `fault` (a
+`tile_rows` lever, 12-12).
 
 In the exactness setting `relaxed` a `rounding` verdict passes the test instead, with the measured gap, the limit it
 is over and the suspect plugins in the item ("passed as rounding priced by crit Eval's drift budget in exactness

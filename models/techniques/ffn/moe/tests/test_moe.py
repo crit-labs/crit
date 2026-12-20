@@ -194,6 +194,7 @@ class TechniqueTests(unittest.TestCase):
                 ck.identity = lambda prefix: identities.append(prefix) or [
                     [prefix + "0.gate_proj.weight", "model.safetensors", 10, 20, 0, 8]]
             return SimpleNamespace(ck=ck, experts=experts or Experts(), device="cuda", layers=2, expert_format="nvfp4",
+                                   expert_want=lambda layer: "nvfp4" if layer == 2 else None,   # the draft layer's
                                    parts=SimpleNamespace(facts=lambda slot: {"experts:bundles"}))
 
         def layer(m, number=2):
@@ -256,7 +257,7 @@ class TechniqueTests(unittest.TestCase):
 
         def load(experts, matrices=None):
             m = SimpleNamespace(ck=set(), experts=experts, matrices=matrices or Matrices(), layers=2, torch=None,
-                                expert_format="nvfp4")
+                                expert_format="nvfp4", expert_want=lambda layer: "nvfp4" if layer == 2 else None)
             found = moe.MoE.__new__(moe.MoE)
             found.m, found.layer, found.slot, found.count = m, 1, 1, 2
             found.prefix, found.interleaved = "layers.1.mlp.experts.", False
