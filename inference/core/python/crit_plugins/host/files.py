@@ -264,12 +264,12 @@ class Reads:
             failure, done = None, []
             try:
                 done.append(self._one(requests[0]))
-            except Exception as error:   # the others still write into the caller's buffers: wait for them
+            except Exception as error:  # noqa: BLE001 - the other reads still write the buffers: raised after
                 failure = error
             for future in futures:
                 try:
                     done.append(future.result())
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - the first failure is raised once all have ended
                     failure = failure or error
             if failure is not None:
                 raise failure

@@ -151,6 +151,8 @@ def gates(**states):
 
 
 class FromEvalTests(RunFixture, unittest.TestCase):
+    exactness = "strict"   # strict runs, which judge the speculative match required whatever they name
+
     def evaluated(self, gate_list, free=2 * 2**30, requirements=None):
         candidate = self.candidate()
         self.package(candidate)
@@ -158,7 +160,7 @@ class FromEvalTests(RunFixture, unittest.TestCase):
         reservation = self.store.reserve(self.run_id, candidate, "eval")
         path = self.directory / "candidates" / candidate / "eval" / (reservation["attempt_id"] + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The run's terms: its request names no quality mode or exactness, so speed, Eval's budget for it and strict.
+        # The run's terms: its request names no quality mode, so speed and Eval's budget for it, and strict.
         path.write_text(json.dumps({"requirements": requirements or {"quality_budget": {
             "ppl_ratio_max": 1.4, "kld_mean_max": 0.4, "kld_p99_max": 4.0}, "exactness": "strict",
             "speculative_match": "required", "quality_mode": "speed"},
@@ -309,12 +311,14 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
                           "stop_string": "passed", "cancel": "passed", "draft_bytes": "passed", "stop_engine": "passed",
                           # The candidate's plan declared its prompt activations, and this engine has none to differ.
                           "plan_activations": "passed",
+                          # Its facts record no kernel fallback and no plain steps.
+                          "fallbacks": "passed",
                           # A scripted adapter's steps are not Core's, so nothing probes them, no compile watch runs
                           # and no request drafts; its close is its host's exit (one engine, one process: crit run's
                           # default), which returns everything the engine held.
                           "full_context_prompt_step": "unverified", "full_context_device_memory": "unverified",
                           "compiles_after_load": "unverified", "drafts_accepted": "passed", "step_memory": "unverified",
-                          "close_returns_memory": "passed",
+                          "decisions_alike": "unverified", "close_returns_memory": "passed",
                           # Its start built nothing (no Core load, no cache): a warm start well inside the budget.
                           "start_time": "passed"})
         self.assertEqual(check["evidence"][1]["path"], f"candidates/{candidate}/logs/serve-attempt-0001.log")
@@ -530,6 +534,87 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
             checks._progressing(hung, client, engine, stall=5, poll=0.02, watch=slow)
         self.assertTrue(closed.is_set())
 
+    def test_the_full_context_prompt_is_cancelled_where_its_last_step_would_pass_the_gpu_watchdog(self):
+        # One engine build ran 2,048-token prompt steps at a 200k context under WSL: a step passed Windows' 2 s GPU
+        # watchdog (TDR) and the GPU was lost for 18 hours. The wait projects the last step from the steps at an
+        # eighth of the context and cancels the request there.
+        from crit.run import checks
+        self.assertIsNone(checks.project_last_step([0.3], 2048, 200_000))
+        projected, slope = checks.project_last_step([0.9, 0.21, 0.22, 0.23, 0.24], 5 * 2048, 200_000)
+        self.assertAlmostEqual(slope, 0.01 / 2048)
+        self.assertAlmostEqual(projected, 0.21 + 0.01 * (200_000 / 2048 - 2), places=6)
+        # A slope at or below zero projects the slowest step seen after the first.
+        self.assertEqual(checks.project_last_step([0.9, 0.3, 0.2, 0.25], 4096, 200_000), (0.3, 0.0))
+
+        def engine(chunk, base, per_token, steps):
+            """An engine whose prompt steps of `chunk` tokens took base + per_token * depth, `steps` of them in."""
+            recent = [[5.0, 1]] + [[base + per_token * (i + 1) * chunk, 1] for i in range(steps)]
+            core = {"prompt_tokens": 1000 + chunk * steps, "probe": {"prompt": {"steps": 1 + steps, "recent": recent}}}
+            return SimpleNamespace(telemetry=lambda: {"core": core})
+        before = {"prompt": {"steps": 1}}
+        lines = []
+        # 2,048-token steps rising 1.2 ms a 1,000 tokens: the step at 200k would take about 2.6 s.
+        # 26,624 tokens in: past an eighth of the prompt, with enough steps.
+        watch = checks._step_watch(engine(2048, 0.2, 1.2e-5, 13), before, 1000, 200_000, 1.5, lines.append)
+        with self.assertRaisesRegex(checks.StepTooLong, r"last step projects to 2\.6\d s at 200,000 tokens .* past "
+                                                        r"the 1\.50 s a step may take here: .*TDR.* cancelled at 26,624 "
+                                                        r"of about 200,000 prompt tokens.*prefill_chunk"):
+            watch()
+        # Before an eighth of the prompt it does not judge; 512-token steps stay within the limit and say so once.
+        checks._step_watch(engine(2048, 0.2, 1.2e-5, 5), before, 1000, 200_000, 1.5, lines.append)()
+        self.assertEqual(lines, [])
+        watch = checks._step_watch(engine(512, 0.05, 1.2e-5 / 4, 60), before, 1000, 200_000, 1.5, lines.append)
+        watch()
+        watch()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("within the 1.50 s this host's GPU watchdog allows a step", lines[0])
+        # A host without a watchdog is not judged.
+        checks._step_watch(engine(2048, 0.2, 1.2e-5, 13), before, 1000, 200_000, None, lines.append)()
+        # The check cancels the request there: the prompt step fails naming the watchdog, the memory is unverified.
+        import threading
+        aborted = threading.Event()
+        probes = iter([{"prompt_tokens": 1000, "probe": before}])
+
+        class Client:
+            def __init__(self, port, timeout, defaults=None):
+                pass
+
+            def models(self):
+                return [{"id": "m"}]
+
+            def chat(self, body):
+                if body["max_tokens"] == checks.FULL_CONTEXT_DECODE:
+                    aborted.wait(10)
+                    raise OSError("connection closed")
+                return {"usage": {"prompt_tokens": 7 + 30 * body["messages"][0]["content"].count(checks.FILLER)}}
+
+            def abort(self):
+                aborted.set()
+        running = engine(2048, 0.2, 1.2e-5, 13).telemetry()["core"]
+        live = SimpleNamespace(telemetry=lambda: {"core": next(probes, None) or {**running, "steps": 14}})
+        with patch.object(checks, "Client", Client), patch.object(checks, "PROGRESS_POLL_SECONDS", 0.02):
+            found = {i["name"]: i for i in checks.full_context_checks(0, live, 200_000, 1, 1, 60, lambda line: None,
+                                                                        limit=1.5)}
+        self.assertTrue(aborted.is_set())
+        self.assertEqual(found["full_context_prompt_step"]["state"], "failed")
+        self.assertIn("Windows' watchdog", found["full_context_prompt_step"]["detail"])
+        self.assertEqual(found["full_context_device_memory"]["state"], "unverified")
+
+    def test_the_gpu_watchdog_is_windows_and_wsl_s_and_a_setting_can_name_or_lift_it(self):
+        from unittest.mock import patch
+        from crit_core import machine
+        with patch.dict("os.environ", {machine.WATCHDOG_ENV: ""}), patch.object(machine, "sys",
+                                                                                SimpleNamespace(platform="linux")):
+            with patch.object(machine, "under_wsl", return_value=True):
+                self.assertEqual(machine.gpu_watchdog_seconds(), 2.0)
+                self.assertEqual(machine.step_time_limit(), 1.5)
+            with patch.object(machine, "under_wsl", return_value=False):
+                self.assertIsNone(machine.step_time_limit())
+        with patch.dict("os.environ", {machine.WATCHDOG_ENV: "8"}):
+            self.assertEqual(machine.step_time_limit(), 6.0)
+        with patch.dict("os.environ", {machine.WATCHDOG_ENV: "off"}):
+            self.assertIsNone(machine.step_time_limit())
+
     def test_the_full_context_request_waits_while_the_engine_steps_and_fails_when_it_stalls(self):
         import threading
         import time
@@ -614,7 +699,7 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
             result = served.serve(self.store, self.run_id, candidate, port=0, check=True, data=self.directory)
         (check,) = result["checks"]
         self.assertEqual(calls, ["run", "full context", "precheck", "lower"])
-        self.assertEqual(settings, ["strict", "strict"])   # the run's request names no setting: strict
+        self.assertEqual(settings, ["relaxed", "relaxed"])   # the run's request names no setting: relaxed
         self.assertEqual(check["status"], "failed")
         self.assertIn("smoke_causal@49152 failed", check["rationale"])
         calls.clear()

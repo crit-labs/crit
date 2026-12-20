@@ -23,19 +23,19 @@ from .residual import DEFAULT
 SCHEMA = "crit-model-layout-v1"
 LAYOUT = "layout.json"   # a model plugin's layout, beside its plugin.json
 KEYS = {"schema", "norm_offset", "mixers", "ffn", "draft", "pre_norm",
-        "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "routed_if", "requires",
-        "names", "expert_caps", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images"}
+        "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "logit_multiplier", "routed_if", "requires",
+        "names", "expert_caps", "mlp_clamp", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images"}
 
 # The options every composed model reads, with their defaults: this core's plugin.json declares the same
 # (tests/test_plugin.py holds them equal), and a model plugin takes them by extending it.
 DEFAULTS = {
     # concurrency, pending, span_seconds and activations_mib: CORE (-1), Core's Steps decide (step contract 3)
-    "concurrency": CORE, "pending": CORE, "context": 4096, "kv_margin": 8192, "kv": "auto",
+    "concurrency": CORE, "pending": CORE, "admission": "reserve", "context": 4096, "kv_margin": 8192, "kv": "auto",
     "prefill_chunk": 512, "span_seconds": float(CORE), "passes": "auto", "pass_mib": 1024,
     "activations_mib": CORE, "release_below_mib": 640,   # release_below_mib: no longer read (Core's Steps.threshold)
     "prompt_cache": 1, "prompt_cache_host_share": 0.1, "prompt_cache_disk": "", "prompt_cache_disk_gib": 0.0,
     "rounds": True, "branches": True, "prompt_buckets": "", "mtp": False, "width": 3, "widths": "",
-    "width_policy": "fixed", "ragged_verify": False, "mtp_encode": "auto", "mtp_kv": "auto", "draft_head": "shared",
+    "width_policy": "fixed", "ragged_verify": False, "mtp_encode": "auto", "mtp_kv": "auto", "draft_head": "shared", "experts_encode": "stored",
     "draft_head_slices": 8,
     "draft_vocab": 0, "head_vocab": 0, "vocab_counts": "", "kernel_tuning": "", "draft_folder": "",
 }
@@ -63,6 +63,11 @@ def check(layout, where="layout", blocks=None, residuals=None):
             elif "otherwise" in spec and spec["otherwise"] not in known - {"auto"}:
                 problems.append(f"{where}: mixers.{kind}.otherwise names the block its layers run where its block does "
                                 "not serve them (a block whose serves() says why not)")
+            window = spec.get("window") if isinstance(spec, dict) else None
+            if window is not None and not (isinstance(window, str) and window or
+                                           isinstance(window, int) and not isinstance(window, bool) and window >= 0):
+                problems.append(f"{where}: mixers.{kind}.window is the positions its layers read (0: all), or the "
+                                "config key that holds them")
     ffn = layout.get("ffn", {"block": "auto"})
     if not isinstance(ffn, dict) or ffn.get("block") not in known or any(
             ffn.get(key, "moe") not in known - {"auto"} for key in ("routed", "dense")):
@@ -225,6 +230,12 @@ def plugin_layout(folder):
         raise ValueError(f"model-template: the plugin.py in {folder} calls no model_plugin()")
     layout, blocks, residuals = _PLUGINS[key]
     return layout_of(layout, folder, blocks, residuals)
+
+
+def plugin_residuals(folder):
+    """{name: class} of the residuals the model plugin in `folder` gives model_plugin() beside the library's."""
+    plugin_layout(folder)
+    return dict(_PLUGINS[str(Path(folder).resolve())][2] or {})
 
 
 def model_plugin(folder, layout=LAYOUT, blocks=None, residuals=None):

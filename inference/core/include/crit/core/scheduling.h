@@ -26,6 +26,10 @@ struct RequestView {
     std::uint32_t output_tokens;
     // Always non-null when supplied by Core; same lifetime as the prompt view.
     const RequestOptions* options = nullptr;
+    // A replay after preemption (ModelInfo::replay_exact): the prompt's last `replayed` tokens are the request's own
+    // accepted output. Its next token is output position `replayed` (sampling draws, penalties and output history
+    // count them), and output_tokens is what remains of its limit.
+    std::uint32_t replayed = 0;
 };
 enum class Admission { ready, deferred, infeasible };
 struct WorkItem {
@@ -34,6 +38,9 @@ struct WorkItem {
     WorkBudget budget;
 };
 struct RowProgress { RequestKey key; Progress progress; };
+// An open request as Core counts it (Model::pressure): the tokens its sequence holds, the prompt tokens consumed (a
+// replay's included) and the output accepted since it was opened.
+struct Occupancy { RequestKey key; Session* session; std::uint32_t tokens; };
 struct CommitDecision {
     RequestKey key;
     Session* session;
@@ -67,7 +74,13 @@ public:
     // it returns successfully. A throw need not roll back model state: it fails
     // the whole engine, with no publication from this group.
     virtual void commit(std::span<const CommitDecision>) = 0;
-    // The request ended with `finish`; its session is destroyed after this returns.
+    // The request ended with `finish`; its session is destroyed after this returns. Finish::preempted: Core preempted
+    // it (replay_exact only) and opens it again later with its accepted tokens replayed (RequestView::replayed).
     virtual void retire(RequestKey, Session&, Finish) = 0;
+    // Preemption (replay_exact only), asked between steps with every open session: the bytes the model lacks to run
+    // their next step, zero when it has them. While it lacks some, Core preempts a running request and asks again.
+    virtual std::uint64_t pressure(std::span<const Occupancy>) { return 0; }
+    // The bytes preempting the session would release; zero: Core never preempts it.
+    virtual std::uint64_t held(const Session&) { return 0; }
 };
 }

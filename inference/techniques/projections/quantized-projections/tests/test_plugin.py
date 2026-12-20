@@ -130,6 +130,49 @@ class QuantizedProjectionsTests(PluginTestCase):
         self.assertEqual(found["held_matrix_bytes"], pricer.held_bytes("bf16", 32, 96, 32 * 96 * 2)
                          + pricer.held_bytes("bf16", 40, 96, 40 * 96 * 2, "head"))
 
+    def test_resolve_refuses_stored_prompt_activations_the_prompt_tile_would_take_to_16_bits(self):
+        # Exact prompt rows run on the prompt tile, with the decode rows' bits: an FP8 checkpoint's prompt rows then
+        # multiply what its decode rows do. A plan asking the stored activations of a configuration whose decode rows
+        # multiply 16-bit ones is refused before any build (the loader refused it only after one).
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from crit_plugins import kernels
+        torch = __import__("torch")
+        from safetensors.torch import save_file
+        self.addCleanup(kernels.use_exactness, None)
+        self.addCleanup(kernels.use_activations, None)
+        module = sys.modules[type(self.assemble()["projections"]).__module__]
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
+        save_file({"model.layers.0.self_attn.q_proj.weight": torch.zeros(32, 96).to(torch.float8_e4m3fn),
+                   "model.layers.0.self_attn.q_proj.weight_scale": torch.ones(32),
+                   "lm_head.weight": torch.zeros(40, 96, dtype=torch.bfloat16)}, str(folder / "model.safetensors"))
+        (folder / "config.json").write_text('{"model_type": "llama", "hidden_size": 96}', encoding="utf-8")
+        context = SimpleNamespace(model=folder)
+        options = {"head": "fp8", "trunk": "stored", "trunk_keep": "router", "decode_activations": "bf16"}
+        kernels.use_activations("stored")
+        kernels.use_exactness({"decode": "row-exact", "prompt": "exact"})
+        with self.assertRaisesRegex(ValueError, "asks the fp8 matrices' prompt rows to multiply fp8 activations "
+                                                ".* prompt_gemm tile \\(auto for the exact prompt rows .*decode_activations bf16"):
+            module.resolve(context, options, None)
+        for fine in ({**options, "decode_activations": "prompt"}, {**options, "prompt_gemm": "pinned"}):
+            with self.subTest(options=fine):
+                module.resolve(context, fine, None)
+        kernels.use_activations({"fp8": "bf16"})   # asked 16-bit prompt rows: what the tile gives
+        module.resolve(context, options, None)
+        kernels.use_activations("stored")
+        kernels.use_exactness({"decode": "row-exact", "prompt": "repeatable"})   # no tile: prompt rows keep fp8
+        module.resolve(context, options, None)
+        with self.assertRaisesRegex(ValueError, "decode_formats names fp8=bf16"):
+            module.resolve(context, {**options, "decode_activations": "prompt", "decode_formats": "fp8=bf16",
+                                     "prompt_gemm": "tile"}, None)
+        # A 16-bit head re-encoded to NVFP4 is weight only: its prompt rows multiply 16-bit activations.
+        with self.assertRaisesRegex(ValueError, "nvfp4 matrices' prompt rows .* weight only"):
+            module.resolve(context, {**options, "decode_activations": "prompt", "head": "nvfp4",
+                                     "prompt_gemm": "tile"}, None)
+
     def test_head_auto_is_4_bit_and_trunk_auto_fp8_in_speed_with_exactness_relaxed(self):
         # speed with exactness relaxed is built for the most tokens a second: auto starts from an NVFP4 head and FP8
         # trunk matrices (weight-only NVFP4 trunks measured slower, asked_trunk); speed in strict keeps both FP8,

@@ -55,7 +55,7 @@ def _kept_key(m, layer, prefix, count, interleaved, device):
     if tensors is None:
         return None
     return {"tensors": tensors, "count": count, "interleaved": interleaved,
-            "want": m.expert_format if layer == m.layers else None,
+            "want": m.expert_want(layer),
             "experts": sorted(m.parts.facts("experts")), "code": _code_digest()}
 
 
@@ -195,7 +195,7 @@ class MoE:
             # A draft layer's 16-bit stacks beside experts the slot holds in a format they re-encode to (nvfp4,
             # fp8:channel): re-encoded, as a draft layer's experts stored one matrix apart are (the stored target
             # verifies every draft).
-            want = m.expert_format if self.layer == m.layers else None
+            want = m.expert_want(self.layer)
             if want in ("nvfp4", "fp8:channel"):
                 m.draft_experts = f"stored bf16, re-encoded to {want}"
                 for e in range(self.count):
@@ -222,7 +222,7 @@ class MoE:
             return
         # The draft layer's experts in the format the slot holds the others in, re-encoded where stored otherwise.
         from crit_plugins.encodings import SOURCES
-        want = m.expert_format if self.layer == m.layers else None
+        want = m.expert_want(self.layer)
         stored = m.matrices.format(f"{self.prefix}0.gate_proj")
         if stored not in SOURCES:   # read as its own format reads it (a GGUF's layers keep theirs)
             want = None

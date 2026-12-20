@@ -221,5 +221,5 @@ class CpuTier:
     def __del__(self):
         try:
             self.close()
-        except Exception:  # noqa: BLE001 - interpreter teardown
+        except Exception:  # noqa: BLE001, S110 - interpreter teardown
             pass

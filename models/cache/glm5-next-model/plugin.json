@@ -1,0 +1,60 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "glm5-next-model",
+  "title": "The model plugin of GLM-5.3-Flash checkpoints: Kimi delta attention and latent attention with a pooled indexer, over four hyper-connected residual streams",
+  "description": "A hybrid decoder over four residual streams joined by manifold-constrained hyper-connections (Sinkhorn-normalised mixing). Kimi delta attention layers (a decay a key channel, over recurrent-state-recovery) and, every fourth layer, multi-head latent attention without positions, read as multi-query attention over the cached latent, whose indexer scores pools of four positions (gated-softmax pooled keys, weighted index heads) and keeps the best within a budget plus the positions after them. Dense clamped SwiGLU MLPs on the first layers, then a mixture of clamped SwiGLU experts routed by sigmoid scores with a shared expert. A model plugin of an engine's own: its layout (layout.json) composed by the models core it extends (model-template) from crit's techniques and the family's own pieces (techniques/glm5next).",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:glm5_next_text",
+      "model_type:glm5_next"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings",
+    "recurrence",
+    "router",
+    "experts"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "draft:head-tree"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "kernels": [
+    {
+      "name": "sparse-indexer",
+      "fallback": "the indexer's pool scores and choice in torch, a token at a time (eager prompt chunks)"
+    }
+  ],
+  "sources": {
+    "core": "../../core/model-template",
+    "glm5next": "techniques/glm5next/code"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "expert-tensors",
+    "experts-reference",
+    "fused-norms",
+    "gguf-projections",
+    "greedy-head-drafter",
+    "memory-table-rows",
+    "projections-dense",
+    "recurrent-state-recovery",
+    "softmax-attention",
+    "token-sampling",
+    "topk-router",
+    "torch-norms"
+  ],
+  "tool_format": "tools.py:TOOL_FORMAT",
+  "entry": "plugin.py:create"
+}

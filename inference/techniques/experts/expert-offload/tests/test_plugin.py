@@ -210,6 +210,27 @@ class GgufBundleTests(PluginTestCase):
         formats[20] = ("Q8_0", "Q8_0")   # a sixth of the bytes: every slot that layer's size
         self.assertEqual(gguf_experts.layout(formats, 256, 128)["pieces"], {})
 
+    def test_a_gguf_experts_gate_is_the_tables_formula_clamped_ones_included(self):
+        # On the device (GgufRoutes) and in the CPU tier (GgufCpuTier) a GGUF block's gate is the table's formula:
+        # silu, gelu_tanh and clamped_silu with its caps (a clamped SwiGLU's experts written as GGUF); a capped tanh
+        # gate no converter writes is refused.
+        import torch
+        from crit_plugins.primitives import gate_product
+        found = gguf_experts.layout({0: ("Q8_0", "Q8_0")}, 64, 32)
+        both = torch.randn(5, 64, generator=torch.Generator().manual_seed(0)) * 4
+        for name, caps in (("silu", None), ("gelu_tanh", None), ("clamped_silu", (1.5, 2.0))):
+            with self.subTest(activation=name):
+                part = gguf_experts.GgufRoutes(None, found, activation=name, caps=caps)
+                want = gate_product(name, both[:, :32], both[:, 32:], caps).to(torch.bfloat16)
+                self.assertTrue(torch.equal(part._gate(both), want))
+                gguf_experts.GgufCpuTier(found, 4, {}, activation=name, caps=caps)
+        self.assertFalse(torch.equal(gguf_experts.GgufRoutes(None, found, "clamped_silu", (1.5, 2.0))._gate(both),
+                                     gguf_experts.GgufRoutes(None, found)._gate(both)))
+        for name, caps, said in (("softcapped_silu", (1.0, 1.0), "not 'softcapped_silu'"),
+                                 ("clamped_silu", None, "positive caps")):
+            with self.subTest(refused=name), self.assertRaisesRegex(ValueError, said):
+                gguf_experts.GgufRoutes(None, found, activation=name, caps=caps)
+
     def test_the_layout_holds_every_layers_formats_in_bundles_of_one_size(self):
         found = gguf_experts.layout({0: ("IQ2_XXS", "Q2_0"), 1: ("IQ2_S", "IQ4_NL")}, 2560, 640)
         gate_up = {0: 2 * 640 * 660, 1: 2 * 640 * 820}            # 2560 values a row: 10 blocks of 66 / 82 bytes

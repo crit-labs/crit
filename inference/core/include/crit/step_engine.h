@@ -22,7 +22,8 @@ namespace crit::core {
 // "logit_bias" as {"id": bias}, a banned token's bias as -Infinity (Python's json spelling), "min_tokens",
 // "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "dry_breakers" as token ids),
 // "stop_tokens" (the effective list), "logprobs" (alternatives per token),
-// "replay" (a forced continuation, ReplayContinuation), "plain" (decode without drafting, PlainDecoding, and every
+// "replayed" (a replay after preemption: the prompt's last tokens that are its own accepted output,
+// RequestView::replayed), "replay" (a forced continuation, ReplayContinuation), "plain" (decode without drafting, PlainDecoding, and every
 // constrained request), "decode_via_prompt" (true: the engine computes each decode row as a one-token prompt chunk,
 // RequestOptions::decode_via_prompt; never in a native round) and "attachment" (the id of host-side state for the
 // request, HostAttachment) with
@@ -62,6 +63,11 @@ struct StepDecision {
     std::uint64_t session = 0;
     std::uint32_t accepted = 0;
     std::int32_t terminal = 0, cancelled = 0;
+};
+// An open session as Core counts it (Model::pressure's Occupancy): the tokens its sequence holds.
+struct StepOccupancy {
+    std::uint64_t session = 0;
+    std::uint32_t tokens = 0, reserved = 0;
 };
 // Native decode rounds (optional: step_engine's `rounds`, crit_engine_open_steps_rounds). A decode step whose rows' sessions all sit in the round's
 // slots runs without the step callback: Core launches the engine's round for those slots (a captured device graph
@@ -145,7 +151,8 @@ struct StepCallbacks {
                 float* logprobs, std::int32_t* top_ids, float* top_logprobs) = nullptr;
     // Optional: Core's decisions for every row of the last step, before it publishes their tokens.
     int (*commit)(void* user, const StepDecision* decisions, std::uint32_t count) = nullptr;
-    // Optional: the request ended (Finish as int: 0 length, 1 stop, 2 cancelled, 3 failed) and its session retires.
+    // Optional: the request ended (Finish as int: 0 length, 1 stop, 2 cancelled, 3 failed, 4 preempted: it is opened
+    // again later, its accepted tokens replayed, "replayed" in its options) and its session retires.
     int (*retire)(void* user, std::uint64_t session, int finish) = nullptr;
     // Optional: the session is destroyed; the engine drops it. Must not fail.
     void (*release)(void* user, std::uint64_t session) = nullptr;
@@ -161,6 +168,11 @@ struct StepCallbacks {
     // length (capacity or more: called again with room for it, when it writes what it wrote the first time), negative
     // to keep Core's facts alone.
     int (*facts)(void* user, std::uint64_t session, const char* core_facts, char* out, int capacity) = nullptr;
+    // With "replay_exact" (preemption by replay, ModelInfo::replay_exact), required: Model::pressure, the bytes the
+    // engine lacks for the next step of its `count` open sessions, and Model::held, the bytes preempting a session
+    // releases.
+    int (*pressure)(void* user, const StepOccupancy* open, std::uint32_t count, std::uint64_t* bytes) = nullptr;
+    int (*held)(void* user, std::uint64_t session, std::uint64_t* bytes) = nullptr;
 };
 
 // StepRounds launchers over captured CUDA graphs, exported by crit_core_steps (the CUDA driver API is loaded at run
@@ -191,7 +203,8 @@ struct StepCallbacks {
 // "decode_token_work" (default 1), "prefill_work_quantum" (default 1: prompt work granted in its multiples, so the
 // prefill chunk as the quantum keeps a prompt's chunk boundaries whatever shares its steps), "sampling" (the fields the
 // engine applies, as ModelInfo::sampling), "token_logprobs" and "max_top_logprobs", "scoring" and "score_paths",
-// "host_limit" (bytes, default 1 GiB), "round_counters" (the names of the counters a native round's words carry); and
+// "host_limit" (bytes, default 1 GiB), "replay_exact" (ModelInfo::replay_exact: Core may preempt a running request
+// and replay it, through the pressure and held callbacks), "round_counters" (the names of the counters a native round's words carry); and
 // "facts", a JSON object merged into crit_engine_info. invalid_argument for a missing or invalid setting, a missing open
 // or step callback, and native rounds the settings cannot hold (a width's columns past max_row_tokens,
 // decode_token_work or, with mixed batches, max_batch_tokens; words inside the widest round's tokens; counters other

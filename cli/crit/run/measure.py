@@ -376,7 +376,7 @@ def _wave(port, body, timeout, clients):
         start.wait()
         try:
             results[index] = _request(port, body, timeout)
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
             failures.append(error)
     threads = [threading.Thread(target=client, args=(index,), daemon=True) for index in range(clients)]
     for thread in threads:

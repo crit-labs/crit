@@ -47,6 +47,15 @@
       "max": 64,
       "description": "the most requests that wait for a lane in Core's runtime, where the configuration bounds them: -1 (the default) leaves them to Core (Steps.pending: PENDING, within the manifest's steps.pending and crit serve's --max-concurrency)"
     },
+    "admission": {
+      "type": "choice",
+      "default": "reserve",
+      "choices": [
+        "reserve",
+        "replay"
+      ],
+      "description": "reserve: a request reserves the KV pages of its prompt, its whole output and a round's verify rows as it is admitted, and a running request is never preempted; replay: admitted on actual use (its prompt and next round's pages, its round slot grown between rounds), Core preempting a request the pages run short for and replaying its accepted tokens as a prompt (core/src/runtime/README.md, preemption by replay; crit_core.batch.UsePages). Needs the exactness setting strict, where a replay gives a greedy request's text again (a sampled drafting request keeps the target's law, as at another width)"
+    },
     "context": {
       "type": "int",
       "default": 4096,
@@ -209,6 +218,16 @@
         "nvfp4"
       ],
       "description": "draft-only re-encoding of the MTP layer's matrices (bf16: as stored); auto by the quality mode the engine's configuration states: in speed the smallest the projections plugin re-encodes to (its facts projections:draft-nvfp4, projections:draft-fp8; nvfp4 is a quarter of a 16-bit layer's bytes every draft step), as stored where it re-encodes none, in preserve and where no mode is stated. The target verifies every draft, so it changes no published token"
+    },
+    "experts_encode": {
+      "type": "choice",
+      "default": "stored",
+      "choices": [
+        "stored",
+        "nvfp4",
+        "fp8"
+      ],
+      "description": "the routed experts of the target layers as the experts slot holds them: as stored, or, where the checkpoint stores them in 16 bits or FP8 (crit_plugins.encodings' sources), re-encoded as they load to NVFP4 (without input scales: a quarter of a 16-bit expert's bytes and its scales) or FP8 per channel. Transformed target weights: only where the run's weights policy allows them (transformable; the candidate declares weights transformed and the experts in configuration.re_encoding), judged by Eval's drift budget. Every memory plan counts the experts at the bytes they are held in, so a mixture of experts whose 16-bit experts exceed the device may fit it re-encoded"
     },
     "mtp_kv": {
       "type": "choice",

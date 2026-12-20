@@ -4,7 +4,7 @@ LayerDirectory's slots, copies, counters, reference bits and hand bit for bit ov
 experts' bundles byte for byte; a plan and its fill capture in a CUDA graph and replay (the torch ops too, with a quota
 table and second touch); the prompt ring never hands a layer a segment its copies have not reached and never
 overwrites one a layer has not read; ranked residency swaps inside captured rounds by RankedPolicy's decisions; recent
-residency gives RecentResidency's hits, copies and slots plan for plan (CUDA ops and torch ops, eager and in a
+residency gives RecentResidency's hits, copies and slots plan for plan (either victim order, CUDA ops and torch ops, eager and in a
 captured round, across a prompt's borrowed ring); a KV pool's unused pages serve as slots and are reclaimed before KV
 lands there, whatever the bundle size; an elastic cache grows and shrinks with its addresses fixed and keeps its
 hottest experts; a cache that could lose a route refuses to be made."""
@@ -37,9 +37,10 @@ def _twin_state(twin, keys):
     return key_slot, slot_key, list(twin.slot_ref)
 
 
-def _recent_twin(cache, swaps):
+def _recent_twin(cache, swaps, victims="recent"):
     """The host twin of a recent cache: its slot positions, the slots it cannot use closed."""
-    twin = recent_residency.RecentResidency(cache.layers * cache.experts, cache.total, swaps)
+    twin = recent_residency.RecentResidency(cache.layers * cache.experts, cache.total, swaps, victims=victims,
+                                            experts=cache.experts)
     twin.close_slots([s for s in range(cache.total) if cache.directory.slot_key[s].item() == dd.UNAVAILABLE])
     return twin
 
@@ -640,15 +641,16 @@ class DeviceTests(PluginTestCase):
         cuda = self.device() == "cuda"
         for native in self.kernels():
             for captured in ((False, True) if cuda and native else (False,)):
-                with self.subTest(native=native, captured=captured):
-                    self.recent_case(native, captured)
+                for victims in ("recent", "expected"):
+                    with self.subTest(native=native, captured=captured, victims=victims):
+                        self.recent_case(native, captured, victims=victims)
 
-    def recent_case(self, native, captured, layers=3, experts=24, slots=20, swaps=6, rounds=40):
+    def recent_case(self, native, captured, layers=3, experts=24, slots=20, swaps=6, rounds=40, victims="recent"):
         torch, device = self.torch, self.device()
         store = self.store(layers, experts, bundle=1024)
         cache = self.cache(store, layers, experts, slots, native=native, policy="recent", cpu_tier=True, ring_slots=0,
-                           max_swaps=swaps)
-        twin = _recent_twin(cache, swaps)
+                           max_swaps=swaps, victims=victims)
+        twin = _recent_twin(cache, swaps, victims)
         profile = [5, 30, 31, 60, 7, 5, 900]
         self.assertEqual([k for k, _ in cache.preload(profile)], twin.preload(profile))
         tokens, top = 3, 4

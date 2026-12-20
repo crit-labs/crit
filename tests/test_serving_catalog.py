@@ -240,7 +240,7 @@ class CatalogTests(ServeFixture, unittest.TestCase):
                                 outcomes.append((response.status, json.loads(response.read())))
                             finally:
                                 connection.close()
-                    except BaseException as exc:
+                    except BaseException as exc:  # noqa: BLE001 - asserted by the test
                         outcomes.append(exc)
                     finally:
                         server.shutdown()

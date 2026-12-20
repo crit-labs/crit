@@ -57,10 +57,11 @@ from collections import deque
 
 try:
     from . import device_directory as dd
-    from . import host_memory
+    from . import host_memory, recent_residency
 except ImportError:   # run from code/
     import device_directory as dd
     import host_memory
+    import recent_residency
 
 
 # A prompt chunk of stage_routes routes or more has every non-resident expert of its layer staged: a long chunk
@@ -110,7 +111,8 @@ class ExpertCache:
                  quota_tables=None, second_touch=False, cpu_tier=False, ring_slots=None, ring="borrow",
                  stage_routes=None, fill_blocks=0, fill_vector=16, decay=0.85, period=3, max_swaps=96,
                  burst_swaps=384, burst_fraction=0.25, kernel=True, raw_chunk=32, rows=64, record_routes=0,
-                 side_swaps=False, max_slots=0, owner="device-expert-cache", link_layers=(), link_slots=0):
+                 side_swaps=False, max_slots=0, owner="device-expert-cache", link_layers=(), link_slots=0,
+                 victims="recent"):
         import torch
         self.torch = torch
         self.device = torch.device(device)
@@ -133,12 +135,16 @@ class ExpertCache:
         if policy == "recent" and not cpu_tier:
             raise ValueError("recent residency copies a miss in beside the round while the CPU tier computes it: give "
                              "cpu_tier=True with a CPU half beside the experts plugin")
+        if victims not in ("recent", "expected"):
+            raise ValueError(f"victims is recent or expected, not {victims!r}")
+        if victims != "recent" and policy != "recent":
+            raise ValueError("the victims option is recent residency's (policy recent)")
         if ring not in ("borrow", "fixed"):
             raise ValueError(f"ring is borrow or fixed, not {ring!r}")
         if (admit_quota >= 0 or quota_tables or second_touch) and not cpu_tier:
             raise ValueError("an admission quota or second touch sends misses to the CPU tier: give cpu_tier=True with "
                              "a CPU half beside the experts plugin")
-        self.policy, self.cpu_tier, self.ring_mode = policy, bool(cpu_tier), ring
+        self.policy, self.cpu_tier, self.ring_mode, self.victims = policy, bool(cpu_tier), ring, victims
         # Link layers: layers whose experts the CPU tier does not compute (a W4A16 draft layer beside W4A4 ones) in a
         # recent cache: their misses are admitted at once from a reserve of `link_slots` victims a round (what one
         # decode round can route in them) and copied before they are read, never sent to the CPU tier.
@@ -294,7 +300,7 @@ class ExpertCache:
             self._ranked = _Ranked(self, decay, period, max_swaps, max(burst_swaps, max_swaps), burst_fraction,
                                    side=bool(side_swaps))
         if policy == "recent":
-            self._recent = _Recent(self, max_swaps, self.link_slots)
+            self._recent = _Recent(self, max_swaps, self.link_slots, victims=victims)
         if lend is not None:
             lend.on_reserve(self._lend_changed)
 
@@ -1157,9 +1163,11 @@ class _Recent:
     directory's plan); its bundle is copied into the slot on a side stream beside the round, the slot and the key
     reserved meanwhile. A round's start maps the copies of the round before (each expert stamped with the round it
     was missed in) and lists the victims: the `swaps` open slots whose expert was routed longest ago, empty slots
-    first, ties to the lower slot. Fixed shapes, capture-safe; the copies need the directory's kernel in a capture."""
+    first, ties to the lower slot; with victims "expected", the open slots whose expert is least likely to be routed
+    again (_Expected, from the directory's route counts), ties to the one routed longest ago, then to the lower slot.
+    Fixed shapes, capture-safe; the copies need the directory's kernel in a capture."""
 
-    def __init__(self, cache, swaps, reserve=0):
+    def __init__(self, cache, swaps, reserve=0, victims="recent"):
         torch = cache.torch
         d, dev = cache.directory, cache.device
         if int(swaps) < 1:
@@ -1184,6 +1192,10 @@ class _Recent:
         self.side = torch.cuda.Stream(dev) if dev.type == "cuda" else None
         self._forked = False
         self.listed = False      # the victims are listed for the round under way
+        self.expected = None
+        if victims == "expected":
+            self.expected = _Expected(torch, d.keys, cache.experts, dev)
+            self._counted = d.route_counts[:d.keys].clone()   # the route counts at the last round's start
 
     def call(self, capturing):
         """The directory's recent tensors for one plan call: (victims, state, pending, this call's range)."""
@@ -1252,14 +1264,79 @@ class _Recent:
         self.state[0:1].add_(1)
         open_slot = self.eligible & (d.slot_key[:S] >= dd.EMPTY)      # not reserved, reclaimed or a prompt's ring now
         stamp = (d.slot_last[:S].long() + (1 << 31)) * (1 << 21) + self._ar_s
-        first = torch.sort(torch.where(open_slot, stamp, 1 << 62)).values[:R]
-        found = first < (1 << 62)
-        self.victims[:R].copy_(torch.where(found, first % (1 << 21), S).int())
+        if self.expected is None:
+            first = torch.sort(torch.where(open_slot, stamp, 1 << 62)).values[:R]
+            found = first < (1 << 62)
+            self.victims[:R].copy_(torch.where(found, first % (1 << 21), S).int())
+        else:
+            K = d.keys
+            counts = d.route_counts[:K]
+            self.expected.observe((counts != self._counted).double())   # the keys the round before routed
+            self._counted.copy_(counts)
+            held = d.slot_key[:S].long()
+            score = torch.where(held >= 0, self.expected.rate(held.clamp(0, K - 1)), -1.0)   # an empty slot first
+            score = torch.where(open_slot, score, float("inf"))
+            by_age = torch.sort(torch.where(open_slot, stamp, 1 << 62)).indices
+            order = by_age[torch.sort(score[by_age], stable=True).indices][:R]
+            found = open_slot[order]
+            self.victims[:R].copy_(torch.where(found, order, S).int())
         self.state[1:2].zero_()
         self.state[2:3].copy_(found.sum().int().view(1))
         self.state[4:5].copy_(self.state[2:3])   # the link layers take victims from the list's end
         self.calls = 0
         self.listed = True
+
+
+class _Expected:
+    """recent_residency.ExpectedUses on the device, value for value (float64, its sort stable with the same ties): the
+    rate at which each layer routes an expert at its place in the layer's history order, under the half-life that
+    predicted the layer best. In place, fixed shapes, capture-safe."""
+
+    def __init__(self, torch, keys, experts, device, half_lives=recent_residency.HALF_LIVES,
+                 buckets=recent_residency.BUCKETS):
+        self.torch = torch
+        K, E = int(keys), int(experts)
+        L = K // E
+        B = min(int(buckets), E)
+        f64 = dict(dtype=torch.float64, device=device)
+        half = torch.tensor(half_lives, **f64)
+        H = int(half.numel())
+        self.K, self.E, self.L, self.B, self.H = K, E, L, B, H
+        self.decay = (0.5 ** (1.0 / half)).view(H, 1)
+        self.forget = float(0.5 ** (1.0 / max(half_lives)))
+        self.layer = torch.arange(K, device=device) // E
+        self.counts = torch.zeros(H, K, **f64)
+        self.seen = torch.zeros(H * L * B, **f64)
+        self.used = torch.zeros(H * L * B, **f64)
+        self.loss = torch.zeros(H, L, **f64)
+        self._ranks = torch.arange(E, device=device).expand(H * L, E).contiguous()
+        self._rank = torch.empty(H * L, E, dtype=torch.int64, device=device)
+        self._base = ((torch.arange(H, device=device).view(H, 1) * L + self.layer.view(1, K)) * B)
+        self._ones = torch.ones(H * K, **f64)
+        self.place = torch.empty(H, K, dtype=torch.int64, device=device)
+        self._places()
+
+    def _places(self):
+        order = self.torch.sort(-self.counts.view(self.H * self.L, self.E), dim=1, stable=True).indices
+        self._rank.scatter_(1, order, self._ranks)
+        self.place.copy_(self._base + (self._rank * self.B // self.E).view(self.H, self.K))
+
+    def observe(self, routed):
+        """A round ended: routed, float64 [keys] (1.0 for the keys it routed)."""
+        p = (self.used[self.place] + 0.5) / (self.seen[self.place] + 1.0)
+        err = ((routed.view(1, -1) - p) ** 2).view(self.H, self.L, self.E).sum(dim=2)
+        self.loss.mul_(self.forget).add_(err)
+        flat = self.place.view(-1)
+        self.seen.index_add_(0, flat, self._ones)
+        self.used.index_add_(0, flat, routed.expand(self.H, self.K).reshape(-1))
+        self.counts.mul_(self.decay).add_(routed.view(1, -1))
+        self._places()
+
+    def rate(self, keys):
+        """float64 [n]: each key's rate under its layer's best half-life."""
+        best = self.torch.argmin(self.loss, dim=0)[self.layer[keys]]
+        cell = self.place[best, keys]
+        return (self.used[cell] + 0.5) / (self.seen[cell] + 1.0)
 
 
 class _Ranked:

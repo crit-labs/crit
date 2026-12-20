@@ -80,6 +80,15 @@ and copied-on-write pages included, as long as the model retires released pages 
 keeps a pool margin for pages still retiring. Credit for shared prefix pages would admit more requests but needs
 eviction or preemption when sharing ends. `row_pages(rows, page_tokens)` is the page count of `rows` rows.
 
+`UsePages(pages, page_tokens, max_tokens, step_rows=1)` admits on actual use instead, for a step model that declares
+`replay_exact` ([preemption by replay](../../src/runtime/README.md#preemption-by-replay)): a request holds the pages of
+its whole prompt from admission on, then of what its sequence holds, plus `step_rows` rows its next step may write,
+never more than `PageReservations` would reserve. `admission()` admits a request whose prompt and first step fit beside
+the open requests' next two steps, `open(key, ...)` and `close(key)` bracket a request, `lacking({key: tokens})` (the
+model's `pressure`, with Core's count of what each sequence holds) returns the pages the next step lacks, for which Core
+preempts a request, and `pages_of(key)` the pages preempting it releases (the model's `held`). `reserved` is the open
+requests' pages, what a prompt cache may not keep.
+
 ## Checks
 
 [test_core_batch.py](../../../../tests/test_core_batch.py) checks the layout (phase order, placements, logits and read

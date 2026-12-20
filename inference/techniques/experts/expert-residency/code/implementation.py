@@ -256,7 +256,7 @@ class BundleDirectory:
         for copy in slot.copies.values():
             try:
                 copy.completion.result()
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - every copy settles first; raised below
                 errors.append(exc)
         if errors:
             self._clear(slot)  # all known readers settled; leave overwritten slot empty

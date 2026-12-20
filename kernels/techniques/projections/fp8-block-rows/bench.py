@@ -294,7 +294,7 @@ class GemmNativeChannel:
     def yardstick(self, s):
         """cuBLASLt's FP8 GEMM with row-wise scales (torch._scaled_mm, E4M3 operands, scale_a [tokens, 1] and
         scale_b [1, rows] FP32, BF16 output): the same arithmetic on the same bytes."""
-        (n, k), rows = s["key"], s["rows"]
+        n, k = s["key"]
         codes, scales = self._matrices[(n, k)]
         b, sb = codes.view(torch.float8_e4m3fn), scales.reshape(1, n)
         a, sa = s["x"].view(torch.float8_e4m3fn), s["xs"].contiguous()

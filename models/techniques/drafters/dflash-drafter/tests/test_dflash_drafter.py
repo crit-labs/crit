@@ -65,7 +65,9 @@ class TechniqueTests(unittest.TestCase):
         stored = {"layers.0.self_attn.q_proj.weight": ((64, 32), 2), "fc.weight": ((32, 128), 2),
                   "layers.0.input_layernorm.weight": ((32,), 2)}
         ck = SimpleNamespace(names=lambda: list(stored), shape=lambda name: stored[name][0],
-                             nbytes=lambda name: stored[name][1] * stored[name][0][0] * (stored[name][0][1:] or (1,))[0])
+                             nbytes=lambda name: stored[name][1] * stored[name][0][0] * (stored[name][0][1:] or (1,))[0],
+                             headers={name: SimpleNamespace(name=name, dtype="BF16", shape=list(shape))
+                                      for name, (shape, _) in stored.items()})
         drafter = object.__new__(d.DFlashDrafter)
         drafter.companion = SimpleNamespace(ck=ck)
         priced = {}
@@ -77,6 +79,49 @@ class TechniqueTests(unittest.TestCase):
         self.assertEqual(priced["fp8"], matrices + 64)
         self.assertEqual(priced["nvfp4"], int(matrices * (0.5 + 1 / 16)) + 64)
         self.assertEqual(priced["auto"], priced["bf16"])
+
+    def test_a_drafter_stored_in_nvfp4_is_read_and_priced_as_stored(self):
+        """A published W4A16 NVFP4 drafter (ModelOpt: packed codes, an E4M3 scale a 16 columns, a global scale): its
+        matrices are known as quantized, stacked by rows as stored (never cast to 16-bit values), fc's tap blocks
+        reordered codes and scales alike, and its pass bytes priced as stored."""
+        import tempfile
+        from types import SimpleNamespace
+        import torch
+        from safetensors.torch import save_file
+        import importlib
+        d = technique()
+        Companion = importlib.import_module(d.__name__.rsplit(".", 2)[0] + ".template.companion").Companion
+        with tempfile.TemporaryDirectory() as folder:
+            codes = {n: torch.randint(0, 255, (rows, 16), dtype=torch.uint8) for n, rows in
+                     (("fc", 8), ("layers.0.self_attn.q_proj", 8), ("layers.0.self_attn.k_proj", 4))}
+            tensors = {"layers.0.input_layernorm.weight": torch.ones(32, dtype=torch.bfloat16)}
+            for n, c in codes.items():
+                tensors[n + ".weight"] = c
+                tensors[n + ".weight_scale"] = torch.rand(c.shape[0], 2).to(torch.float8_e4m3fn)
+                tensors[n + ".weight_scale_2"] = torch.tensor(0.5 if "fc" in n else 0.25)
+            save_file(tensors, f"{folder}/model.safetensors")
+            quant = {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "group_size": 16}
+            Path(folder, "config.json").write_text(json.dumps({"quantization_config": quant}), encoding="utf-8")
+            companion = Companion(folder)
+            stored = d.StoredMatrices(companion, None, "cpu")
+            self.assertTrue(stored.quantized("fc.weight"))
+            self.assertTrue(stored.quantized("layers.0.self_attn.q_proj.weight"))
+            self.assertFalse(stored.quantized("layers.0.input_layernorm.weight"))
+            fmt, qk = stored.stacked(["layers.0.self_attn.q_proj", "layers.0.self_attn.k_proj"])
+            self.assertEqual(fmt, "nvfp4")
+            self.assertTrue(torch.equal(qk["weight"], torch.cat([codes["layers.0.self_attn.q_proj"],
+                                                                 codes["layers.0.self_attn.k_proj"]])))
+            self.assertEqual(list(qk["global_scale"].shape), [12])   # each row its matrix's global scale
+            _, fc = stored.stacked(["fc"], ([1, 0], 2))   # two tap blocks of 16 columns, swapped
+            self.assertTrue(torch.equal(fc["weight"], torch.cat([codes["fc"][:, 8:], codes["fc"][:, :8]], dim=1)))
+            self.assertTrue(torch.equal(fc["scale"].view(torch.uint8), torch.cat(
+                [tensors["fc.weight_scale"][:, 1:], tensors["fc.weight_scale"][:, :1]], dim=1).view(torch.uint8)))
+            drafter = object.__new__(d.DFlashDrafter)
+            drafter.companion, drafter.m = companion, SimpleNamespace(options={"mtp_encode": "bf16"})
+            ck = companion.ck
+            self.assertEqual(drafter.weight_bytes(ck, 0), sum(ck.nbytes(n) for n in ck.names()))
+            companion.close()
+
 
 class HeadStepTests(unittest.TestCase):
     """The device head's elementwise steps on a random DFlash 2 drafter: the context rows and the block pass through

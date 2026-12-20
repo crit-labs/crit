@@ -312,7 +312,10 @@ configuration names it (`"decisions": "decisions.json"`), as it names the kernel
 none takes the package's `decisions.json` where it has one, so a sealed configuration's record joins it; `null`: no
 record), and Core's loader applies it before any plugin is made, so the package Eval measured decides as the package served does. The engine's telemetry
 carries every decision under `decisions` (key, choice, `recorded` or `measured`, the measurement) with one digest
-over the choices: two processes whose texts part show different digests when a decision is why. Kernel choices have
+over the choices: two processes whose texts part show different digests when a decision is why. `crit run serve --check`'s `decisions_alike` reads every load the check served (the reopen at the lower context
+among them): it fails where two loads settled one decision with the same key otherwise (the reopened engine measured
+again and took the other path, so it serves at another speed), and is unverified where a load measured a decision the
+package's record does not hold. Kernel choices have
 their own record, the [tuning tables](#kernels-and-plugins) and a prompt GEMM's pinned algorithm
 ([pinned-gemm](../kernels/techniques/projections/pinned-gemm/README.md)); this is the same rule for everything else, and
 Core's own measurements follow it: the round times a width policy weighs (`crit_plugins.rounds`, `width-costs`) are a
@@ -643,16 +646,17 @@ update (the chunked delta rule in prefill), keeps `repeatable` however small its
 
 | Setting | Levels | What it promises | What it costs |
 |---|---|---|---|
-| `strict` (the default) | decode `row-exact`, prompt `exact` | A prompt row has the bits of the same token decoded, and a decode row does not depend on what else the batch holds: the serving checks compare a prefix with its prompt and decoding with prefilling without a tolerance, and Eval holds its honesty check to 1e-3 nats and fails every output difference | The faster prompt paths that reorder or narrow the arithmetic: a pinned GEMM, the split reader's prompt launch, FP8 prompt projections, the chunked delta rule, FP4 experts at each route's own scale (a 4,096-token prefill of an NVFP4 MoE 671 -> 562 ms on an RTX 5090 at `row-exact`; a Qwen3.8-Flash-Next engine at `exact` prefilled and decoded 2 to 3% slower than at `repeatable`) |
-| `relaxed` | decode `repeatable`, prompt `repeatable` | The same request gives the same output; a prompt row may round apart from the decode row of its token and a decode row with its batch. Decoding is judged against prefilling by the drift quantized arithmetic rounds by (crit smoke's decode tolerance), Eval bounds its honesty check and lets output differences that part at a near-tie pass | Bit-for-bit agreement between the served and the scored paths; every real fault (a stale cache, a race, a wrong prefix) still fails |
+| `strict` | decode `row-exact`, prompt `exact` | A prompt row has the bits of the same token decoded, and a decode row does not depend on what else the batch holds: the serving checks compare a prefix with its prompt and decoding with prefilling without a tolerance, and Eval holds its honesty check to 1e-3 nats and fails every output difference | The faster prompt paths that reorder or narrow the arithmetic: a pinned GEMM, the split reader's prompt launch, FP8 prompt projections, the chunked delta rule, FP4 experts at each route's own scale (a 4,096-token prefill of an NVFP4 MoE 671 -> 562 ms on an RTX 5090 at `row-exact`; a Qwen3.8-Flash-Next engine at `exact` prefilled and decoded 2 to 3% slower than at `repeatable`) |
+| `relaxed` (the default) | decode `repeatable`, prompt `repeatable` | The same request gives the same output; a prompt row may round apart from the decode row of its token and a decode row with its batch. Decoding is judged against prefilling by the drift quantized arithmetic rounds by (crit smoke's decode tolerance), Eval bounds its honesty check and lets output differences that part at a near-tie pass | Bit-for-bit agreement between the served and the scored paths; every real fault (a stale cache, a race, a wrong prefix) still fails |
 
 An engine's configuration names a setting or its own levels (`"exactness": "relaxed"`, or a level per phase), and the
 levels resolve in one place (`crit_core.engine.exactness_levels`, `crit_plugins.exactness.setting`): the
-configuration's own for a phase it names, `strict`'s for a phase it leaves out, and `strict` where it names nothing,
+configuration's own for a phase it names, `relaxed`'s for a phase it leaves out, and `relaxed` where it names nothing,
 whatever its quality mode. `crit run ... candidate` writes the run's setting into every candidate's configuration
 ([the run's exactness](RUN_RECORDS.md#exactness-setting)), and Core's loader asks the same wherever a package loads
-(crit serve, Eval, a package made outside a run), so no load takes every plugin's least exact way because a file left
-the levels out. The engine's facts label what it keeps (`exactness.setting`, `crit_plugins.exactness.label`):
+(crit serve, Eval, a package made outside a run), so an engine asks strict's bits only where its configuration or its
+run says so. A crit-hub card or run record from before the setting states none; it was measured `strict`, and crit
+reads it so (`crit_plugins.exactness.UNRECORDED_EXACTNESS`). The engine's facts label what it keeps (`exactness.setting`, `crit_plugins.exactness.label`):
 `strict` when every phase keeps strict's level, `relaxed` otherwise. A strict run refuses a candidate that asks less,
 naming the phase and level; a relaxed run takes any levels. An engine whose rows multiply quantized activations can
 pass smoke's drift between decoding and prefilling (a Qwen3.8-Flash-Next engine at `row-exact` failed
@@ -1092,7 +1096,13 @@ and Core also tells the plugins:
   chunks a step ran (`ran(rows, position)`); Core's step engine times every step that ran prompt rows and the budget
   fits its time to what the steps took at each depth, the model's calibration at load the first guess, so every
   prompt step stays within the run's bound as the engine serves (where a chunk's boundaries change its rows' bits,
-  the engine asking prompt rows below row-exact, the spans stay the calibration's and overruns are counted).
+  the engine asking prompt rows below row-exact, the spans stay the calibration's and overruns are counted). On a
+  host whose GPU watchdog resets a GPU after a long step (Windows' TDR, native or WSL; `crit_core.machine`'s
+  `step_time_limit()`, three quarters of the watchdog's delay, 1.5 s at Windows' default 2 s, which
+  `CRIT_GPU_WATCHDOG_SECONDS` names or turns `off`), no span is predicted past that limit in either mode: the budget
+  learns per depth what the steps took over its form, carries a ratio that grows with depth on to depths not run
+  yet, and shortens a span that would pass it, counted in its facts (`guarded`). A reset loses the GPU until the
+  machine restarts, which no bit pattern is worth.
 - **Step frames** (`crit_plugins.device.STEP_FRAMES`). A plugin object of any slot that has the method is told of
   every step Core runs: `begin_step(prompt_tokens)` before the model's `step()` (the prompt tokens its rows
   prefill, 0 for decode rows alone) or its `score()` (the text's tokens, with `score=True` where the method takes
@@ -1308,6 +1318,12 @@ fault](../smoke/README.md#rounding-or-fault)); a served score asks for it with `
 ([fixed-text scores](SERVING.md#fixed-text-scores)), which Core refuses on a model that does not say it. The hook is
 the model plugin's opt-in: [model-template](../models/core/model-template/README.md) honours it. The attention plugin
 reads a one-token row as it reads any row of that length, so the hook leaves its reader as it is.
+
+A model plugin whose info says `prefill_continuation: true` also lists the score path `"decode"`: `score(ids,
+first_target, "decode")` chunks the text as such a decode runs it, `ids[:first_target]` in the prompt's spans with the
+last chunk ending at `first_target`, then every later token a one-token chunk. A served score's
+`"prefill_continuation": true` reads the continuation's rows from it, and crit smoke compares a decode through the
+prompt path with those rows, the same tokens in the same chunking, where a long prefill's rows follow its chunks.
 
 #### The prompt cache
 
@@ -1634,7 +1650,11 @@ where a GPU is. [test_captures.py](../tests/test_captures.py) shows a model of t
 ## Each plugin's own tests
 
 `crit plugins test ENGINE/plugins` runs each plugin's `tests/test*.py` in a process of its own (no plugin shares
-another's imports or device state) and fails a plugin that has none. A plugin whose tests passed before under the
+another's imports or device state), several plugins at once (`--jobs`, `CRIT_PLUGIN_TEST_JOBS`, default half the
+cores up to 4), and fails a plugin that has none. Processes at once still share the device, so a plugin whose tests
+failed while others ran beside it runs them again alone once the others are done: its result is that run's, and it
+keeps both outcomes ("passed alone after failing beside 3 other test processes", or "failed alone too"), which
+`crit plugins test` and `serve --check`'s `plugin_test_ID` items report. A plugin whose tests passed before under the
 same key (its files, the plugins its tests use, crit's `crit_plugins` and `crit_core`, and the environment: Python,
 torch, the device, `CRIT_KERNEL_TUNING` and the provider packages' versions) is reported `cached` without running them
 again; `--no-cache` runs every plugin's tests. Every assembly a test makes through `assemble()` or `reference()` is

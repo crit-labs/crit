@@ -2218,6 +2218,22 @@ class Rounds(SpeculativeRounds):
         if self.native is not None:
             self.native.unbind(slot)
 
+    def grow(self, slot, capacity):
+        """Slot `slot`'s sequence takes its KV pages up to `capacity` positions now, past bind's: a model that admits
+        on actual use (crit_core.batch.UsePages, preemption by replay) binds a slot to what its sequence holds and its
+        next round, and grows it between rounds as its rows do, so no round writes past its pages. A capacity at or
+        below the slot's leaves it. Outside a capture."""
+        sequence, held, session, params = self.bound[slot]
+        if capacity <= held:
+            return
+        for pool, arguments in self.pools:
+            if arguments is None or arguments >= 3:
+                grow = _method(pool, "grow")
+                if grow is None:
+                    raise ValueError(f"{type(pool).__name__} binds round slots to a capacity it cannot grow")
+                grow(slot, capacity)
+        self.bound[slot] = (sequence, capacity, session, params)
+
     def move(self, source, target):
         """The sequence in slot `source` moves to slot `target` (empty), so the decoding rows stay at the front."""
         sequence, capacity, session, params = self.bound[source]
@@ -2432,12 +2448,16 @@ class Rounds(SpeculativeRounds):
     def native_rounds(self, library, widths, mode="greedy"):
         """Core's native rounds (SpeculativeRounds.native_rounds) over graphs captured here for every width named,
         or None when the selection cannot run inside a captured round (self.problems) or the device is no GPU: the
-        model then decodes every row through step(). With an adaptive width policy every width of the driver's is
+        model then decodes every row through step(), recorded as a fallback with the problems (record_plain_steps). With an adaptive width policy every width of the driver's is
         captured for each row count given one, and a policy that weighs round times (RateWidth) gets the captured
         rounds' times (calibrate()). Each round is captured in each of the driver's forms. Core opens them before any
         request, so no slot is bound yet; bind() binds each session for Core from then on."""
         self.problems = self._problems()
-        if self.problems or self.device.type != "cuda":
+        if self.device.type != "cuda":
+            return None
+        if self.problems:
+            from .policy import record_plain_steps
+            record_plain_steps("rounds", self.problems)
             return None
         if captures() == "background" and not self.packed:
             return self._native_later(library, widths, mode)

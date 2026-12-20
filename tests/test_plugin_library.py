@@ -447,8 +447,9 @@ class AddTests(unittest.TestCase):
         report = add(self.dest, ["draft-trees", "experts-reference"])
         # the model's: the finished model plugins whose layout has a draft layer (Gemma 4's: its companion), or whose
         # residual gives its running row (a published hidden-state drafter's taps), provide it
-        self.assertEqual(report["unmet"]["draft:head"], ["deepseek-v3-model", "gemma4-model", "inkling2-loop-model",
-                                                         "llama-qwen3-model", "nemochonk-model", "nemotron-h-model",
+        self.assertEqual(report["unmet"]["draft:head"], ["deepseek-v3-model", "gemma4-model", "glm5-next-model",
+                                                         "inkling2-loop-model", "llama-qwen3-model",
+                                                         "muse-glimmer-model", "nemochonk-model", "nemotron-h-model",
                                                          "qwen3-5-model", "qwen4-exp-model"])
         self.assertNotIn("experts:source", report["unmet"])    # its tests bring expert-tensors
         report = add(self.dest, ["heterogeneous-expert-dispatch"])

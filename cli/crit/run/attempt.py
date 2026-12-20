@@ -87,7 +87,7 @@ class Attempt:
                     stream.write(message + "\n")
                     stream.flush()
                 yield log
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - the attempt's end is recorded with its cause (ended)
             self.ended(exc)
 
     def ended(self, exc):

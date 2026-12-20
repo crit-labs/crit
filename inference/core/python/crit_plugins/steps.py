@@ -28,6 +28,14 @@ through its layers, a step a layer) says how many units a step ran (ran(..., uni
 
 Each chunk's span is a multiple of QUANTUM rows (few distinct shapes), at most the model's prefill chunk, and within
 `room` device bytes at `per_row` bytes a row where those are given.
+
+On a host whose GPU watchdog resets a GPU after a long step (Windows' TDR, native or WSL: `limit`,
+crit_core.machine.step_time_limit(), which Steps.budget passes), no span is predicted to pass the limit, whether the
+budget adapts or not: a span is predicted there at what the steps took over what the form said, learned per depth
+in both modes (guard_ratio: the most seen at its depth or shallower, and where deeper steps took relatively longer,
+that growth carried on to depths not run yet), and shortened until it fits. A reset loses the device until the machine restarts, so
+an engine whose chunk boundaries change its rows' bits takes the shorter span too, and the facts count it
+(`guarded`).
 """
 # The step contract a model plugin states in its info ("step_contract"): 3, Core decides the engine's lanes, its
 # waiting places, the prompt spans' bound, the activation reserve planned before Core measures its step arena and
@@ -51,7 +59,7 @@ class StepBudget:
     """The rows of a prompt chunk by the position it starts at (the module's description)."""
 
     def __init__(self, chunk, prior=None, seconds=SECONDS, room=None, per_row=0.0, deepest=0, units=1,
-                 adaptive=True):
+                 adaptive=True, limit=None):
         self.chunk, self.seconds, self.room = int(chunk), float(seconds), room
         self.per_row, self.deepest, self.units = float(per_row or 0.0), int(deepest), max(1, int(units))
         self.adaptive = bool(adaptive)
@@ -62,6 +70,9 @@ class StepBudget:
         self.observed = 0      # the steps that ran prompt chunks and were timed
         self.over_bound = 0    # of them, those that took longer than the bound
         self.slowest = 0.0     # the most seconds one took
+        self.limit = None if limit is None else float(limit)   # the seconds no step may take: the GPU watchdog's
+        self.seen = {}         # {depth bucket: the most a step there took over the form}: the guard's (guard_ratio)
+        self.guarded = 0       # the spans the guard shortened
         self._rows = {}
 
     # -- the spans ------------------------------------------------------------------------------------------------------
@@ -83,6 +94,28 @@ class StepBudget:
         shallower = [b for b in self.ratios if b < bucket]
         return self.ratios[max(shallower)] if shallower else 1.0
 
+    def guard_ratio(self, position):
+        """What the watchdog guard takes a step at `position` to take over the form: the most the steps at its depth or
+        shallower took (the most at any depth where none ran that shallow, 1 where none ran); where two depths or more
+        ran and the deeper took relatively longer, the line through them carried on to this depth where that is more
+        (a deep step's cache misses grow with depth: a depth not run yet must not be judged by a shallower one)."""
+        if not self.seen:
+            return 1.0
+        bucket = int(position) // BUCKET
+        shallower = {b: r for b, r in self.seen.items() if b <= bucket}
+        if not shallower:
+            return max(self.seen.values())
+        found = max(shallower.values())
+        if len(self.seen) >= 2:
+            points = sorted(self.seen.items())
+            mean_b = sum(b for b, _ in points) / len(points)
+            mean_r = sum(r for _, r in points) / len(points)
+            spread = sum((b - mean_b) ** 2 for b, _ in points)
+            slope = sum((b - mean_b) * (r - mean_r) for b, r in points) / spread
+            if slope > 0:
+                found = max(found, mean_r + slope * (bucket - mean_b))
+        return found
+
     def rows(self, position):
         """The span at `position`: the prefill chunk without a fit; else the longest span (the chunk less a multiple
         of QUANTUM, QUANTUM at least) within the room whose predicted time is within the bound. Where none is, the
@@ -92,7 +125,23 @@ class StepBudget:
         key = position // QUANTUM
         found = self._rows.get(key)
         if found is None:
-            found = self._rows[key] = self._span(position)
+            found = self._rows[key] = self._guard(self._span(position), position)
+        return found
+
+    def _guard(self, span, position):
+        """`span`, or the longest shorter one (QUANTUM rows less at a time) predicted within `limit` at the guard's
+        ratio (guard_ratio, or the depth's own ratio where more); the shortest where none is."""
+        if self.limit is None or self.costs is None:
+            return span
+        ratio = max(self.guard_ratio(position), self.ratio(position))
+
+        def guarded(rows):
+            return self._form(rows, position) * ratio / self.units
+        if guarded(span) <= self.limit:
+            return span
+        shorter = list(range((span - 1) // QUANTUM * QUANTUM, QUANTUM - 1, -QUANTUM)) or [span]
+        found = next((rows for rows in shorter if guarded(rows) <= self.limit), shorter[-1])
+        self.guarded += 1
         return found
 
     def _span(self, position):
@@ -141,7 +190,7 @@ class StepBudget:
         self.slowest = max(self.slowest, float(seconds))
         if seconds > self.seconds:
             self.over_bound += 1
-        if self.costs is None or not self.adaptive:
+        if self.costs is None:
             return
         units = max(u for _, _, u in chunks)
         whole = float(seconds) * self.units / units   # the step's chunks through every unit
@@ -149,9 +198,14 @@ class StepBudget:
         form = c["c"] + sum(c["a"] * r + c["b"] * r * (p + r) for r, p, _ in chunks)
         if form <= 0:
             return
-        bucket = max(p for _, p, _ in chunks) // BUCKET
-        known = self.ratios.get(bucket)
         found = whole / form
+        bucket = max(p for _, p, _ in chunks) // BUCKET
+        if self.limit is not None and found > self.seen.get(bucket, 0.0):   # the guard learns in both modes
+            self.seen[bucket] = found
+            self._rows.clear()
+        if not self.adaptive:
+            return
+        known = self.ratios.get(bucket)
         # A step slower than its depth's ratio said sets the ratio: an average remembering the faster steps would size
         # the next chunk past the bound again. A faster one is averaged in, so one quick step does not grow them.
         self.ratios[bucket] = found if known is None or found > known else known + FOLLOW * (found - known)
@@ -169,7 +223,9 @@ class StepBudget:
                  "over_bound": self.over_bound, "slowest_seconds": round(self.slowest, 4),
                  **({"room_bytes": int(self.room)} if self.room is not None else {}),
                  **({"row_bytes": int(self.per_row)} if self.per_row else {}),
-                 **({} if self.units == 1 else {"units": self.units})}
+                 **({} if self.units == 1 else {"units": self.units}),
+                 **({} if self.limit is None else {"limit_seconds": self.limit, "guard_ratios": {b * BUCKET: round(r, 3) for b, r in sorted(self.seen.items())},
+                                                   "guarded": self.guarded})}
         steps = {position: (self.rows(position), self.predicted(self.rows(position), position))
                  for position in sorted({0, self.deepest})}
         found["steps"] = [{"position": p, "rows": r, "seconds": float(f"{s:.4g}"),
@@ -287,6 +343,11 @@ class Steps:
                            deepest=deepest, units=units, adaptive=adaptive)
 
     def budget(self, chunk, **options):
+        """A prompt-step budget of the engine (StepBudget), its `limit` this host's GPU watchdog's where the model
+        names none (crit_core.machine.step_time_limit)."""
+        if "limit" not in options:
+            from crit_core.machine import step_time_limit
+            options["limit"] = step_time_limit()
         made = StepBudget(chunk, **options)
         self.budgets.append(made)
         return made

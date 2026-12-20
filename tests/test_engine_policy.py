@@ -57,6 +57,24 @@ class PolicyTests(unittest.TestCase):
                                                                                 "prompt": "repeatable"}))
         self.assertEqual(policy.process().quality_mode, before)
 
+    def test_an_engines_plain_steps_are_recorded_in_its_own_policy_and_served_in_its_facts(self):
+        from crit_core.serving import engine_facts
+        engine = policy.Policy()
+        with engine.active():
+            policy.record_plain_steps("rounds", ["sampler-x in sampler does not provide rounds:sampler"])
+            self.assertEqual(policy.plain_steps(), {"rounds": ["sampler-x in sampler does not provide rounds:sampler"]})
+            with self.assertRaises(ValueError):
+                policy.record_plain_steps("decode", ["why"])
+            with self.assertRaises(ValueError):
+                policy.record_plain_steps("prompts", [])
+        self.assertEqual(policy.process().plain_steps, {})
+
+        class Engine:
+            facts = {"plain_steps": {"rounds": ["a reason"]}}
+        self.assertEqual(engine_facts(Engine())["plain_steps"], {"rounds": ["a reason"]})
+        Engine.facts = {"plain_steps": {"decode": ["a reason"]}}   # not a path: left out
+        self.assertNotIn("plain_steps", engine_facts(Engine()) or {})
+
     def test_each_engine_settles_its_own_decisions(self):
         first, second = policy.Policy(load=2), policy.Policy(load=3)
         with first.active():
@@ -102,7 +120,7 @@ class TwoEnginesTests(unittest.TestCase):
         first = self.package("first", {"exactness": "repeatable", "quality_mode": "speed",
                                         "prompt_activations": "fp8", "kernel_tuning": "tuning",
                                         "decisions": "decisions.json"}, tuning=True, recorded="recorded")
-        second = self.package("second", {"quality_mode": "preserve"})
+        second = self.package("second", {"quality_mode": "preserve", "exactness": "strict"})
         process = (kernels.quality_mode(), kernels.exactness(), policy.process().tuning)
         a = load(first, self.model, device="cpu")
         try:

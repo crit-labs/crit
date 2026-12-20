@@ -8,7 +8,14 @@ slot), each taken once, and never one whose expert was routed in this round. A m
 on the CPU tier and is copied in by a later round that misses it again. A profile's experts start in the slots in order
 and leave before any routed expert does, the profile's coldest first.
 
-    r = RecentResidency(keys=layers * experts, slots=slots, swaps=256)
+The victims are the slots routed longest ago by default (victims "recent"). With victims "expected" they are the slots
+whose expert is least likely to be routed again (ExpectedUses: the rate at which its layer routes an expert at its
+place in the layer's history order, measured), ties to the one routed longest ago, then to the lower slot; empty slots
+still first. That is Magnitude's expected uses within the tier's turnover (engine/executor/src/experts/reuse.rs)
+without its near term: replayed on recorded routing, the near term (the measured carry of the latest routes, by lead
+and route position) moved no hit, and the turnover scales every expert's long-run term alike.
+
+    r = RecentResidency(keys=layers * experts, slots=slots, swaps=256)   # victims="expected", experts=experts
     r.preload(profile_keys)                 # hottest first
     for plans in rounds:                    # one decode or verify round
         r.start_round()
@@ -21,12 +28,77 @@ import numpy as np
 
 EMPTY, COPYING = -1, -2
 NEVER = -(1 << 31)
+# ExpectedUses: the history orders a layer's calibration chooses among, by half-life in rounds (a geometric set
+# spanning a round to a few dozen, not a tuning: each layer takes the one that predicted its routes best), and the
+# places of a layer's history order pooled in one rate (buckets of its experts).
+HALF_LIVES = (1, 2, 4, 8, 16, 32, 64)
+BUCKETS = 32
+
+
+class ExpectedUses:
+    """How likely each expert is to be routed in a round, measured from the rounds so far (numpy; the device's twin is
+    expert_cache._Expected, value for value). For each half-life h, an expert's routed rounds decay by h (counts);
+    its place in its layer's history order (counts descending, ties to the lower expert) falls in one of `buckets`
+    equal parts of the layer's experts; each layer counts, per half-life and part, the rounds it routed an expert from
+    that part (used) of those it could (seen). An expert's rate is (used + 0.5) / (seen + 1) of its part, under the
+    half-life whose rates predicted the layer's routes best (squared error, forgotten at the longest half-life; ties to
+    the shorter half-life)."""
+
+    def __init__(self, keys, experts, half_lives=HALF_LIVES, buckets=BUCKETS):
+        if experts < 1 or keys % experts:
+            raise ValueError("expected uses: whole layers of experts")
+        self.keys, self.experts, self.layers = int(keys), int(experts), int(keys) // int(experts)
+        self.buckets = min(int(buckets), self.experts)
+        half = np.asarray(half_lives, dtype=np.float64)
+        self.decay = 0.5 ** (1.0 / half)
+        self.forget = 0.5 ** (1.0 / half.max())
+        self.H = half.size
+        self.layer = np.arange(self.keys) // self.experts
+        self.counts = np.zeros((self.H, self.keys))
+        self.seen = np.zeros(self.H * self.layers * self.buckets)
+        self.used = np.zeros(self.H * self.layers * self.buckets)
+        self.loss = np.zeros((self.H, self.layers))
+        self.place = self._places()
+
+    def _places(self):
+        """[H, keys]: each key's cell, (h * layers + layer) * buckets + its part of the layer's history order."""
+        c = self.counts.reshape(self.H * self.layers, self.experts)
+        order = np.argsort(-c, axis=1, kind="stable")
+        rank = np.empty_like(order)
+        np.put_along_axis(rank, order, np.broadcast_to(np.arange(self.experts), order.shape), axis=1)
+        part = (rank * self.buckets // self.experts).reshape(self.H, self.keys)
+        h = np.arange(self.H)[:, None]
+        return (h * self.layers + self.layer[None, :]) * self.buckets + part
+
+    def observe(self, routed):
+        """A round ended: routed, bool [keys], the experts it routed."""
+        u = np.asarray(routed, dtype=np.float64)
+        p = (self.used[self.place] + 0.5) / (self.seen[self.place] + 1.0)
+        err = ((u[None, :] - p) ** 2).reshape(self.H, self.layers, self.experts).sum(axis=2)
+        self.loss = self.loss * self.forget + err
+        cells = self.seen.size
+        self.seen += np.bincount(self.place.ravel(), minlength=cells)
+        self.used += np.bincount(self.place.ravel(), weights=np.broadcast_to(u, self.place.shape).ravel(),
+                                 minlength=cells)
+        self.counts = self.counts * self.decay[:, None] + u[None, :]
+        self.place = self._places()
+
+    def rate(self, keys):
+        """float64 [n]: each key's rate under its layer's best half-life."""
+        keys = np.asarray(keys, dtype=np.int64)
+        best = np.argmin(self.loss, axis=0)[self.layer[keys]]
+        cell = self.place[best, keys]
+        return (self.used[cell] + 0.5) / (self.seen[cell] + 1.0)
 
 
 class RecentResidency:
-    def __init__(self, keys, slots, swaps=256):
+    def __init__(self, keys, slots, swaps=256, victims="recent", experts=None):
         if keys < 1 or slots < 1 or swaps < 1:
             raise ValueError("recent residency: keys, slots and copies a round")
+        if victims not in ("recent", "expected") or (victims == "expected" and not experts):
+            raise ValueError("victims recent, or expected with the experts a layer has")
+        self.expected = ExpectedUses(keys, experts) if victims == "expected" else None
+        self.routed = np.zeros(int(keys), dtype=bool)                 # the keys the round under way routed
         self.keys, self.slots, self.swaps = int(keys), int(slots), int(swaps)
         self.slot_key = np.full(self.slots, EMPTY, dtype=np.int64)
         self.slot_last = np.full(self.slots, NEVER, dtype=np.int64)
@@ -78,13 +150,26 @@ class RecentResidency:
         self.round += 1
         self.rounds += 1
         usable = np.flatnonzero(self.open & (self.slot_key >= EMPTY))
-        order = usable[np.lexsort((usable, self.slot_last[usable]))]
+        if self.expected is None:
+            order = usable[np.lexsort((usable, self.slot_last[usable]))]
+        else:
+            self.expected.observe(self.routed)
+            self.routed[:] = False
+            held = self.slot_key[usable]
+            score = np.full(usable.size, -1.0)   # an empty slot first
+            score[held >= 0] = self.expected.rate(held[held >= 0])
+            order = usable[np.lexsort((usable, self.slot_last[usable], score))]
         self.victims, self.cursor = order[:self.swaps], 0
+
+    def note(self, keys):
+        """Keys routed in the round beside the plans (a pinned core's): the expected victims count them."""
+        self.routed[np.asarray(keys, dtype=np.int64)] = True
 
     def plan(self, keys):
         """One routed layer's distinct keys, in the order they are first routed: whether each is resident. Misses
         whose copy is not under way take the round's next victims."""
         keys = np.asarray(keys, dtype=np.int64)
+        self.routed[keys] = True
         where = self.key_slot[keys]
         hit = where >= 0
         self.slot_last[where[hit]] = self.round

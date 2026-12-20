@@ -36,11 +36,14 @@ context_reserve_gib = 3             # device memory kept out of the KV cache (de
 context_tokens = 200000             # the context wanted, prompt plus output (default 200,000)
 eval_packages = "/srv/crit/packages" # reference package source, a folder or https URL; unset: none
 gpu_lock = "/var/lock/gpu.lock"     # the machine's shared GPU lock, an flock file preflight's loads take; unset: none
+trust_remote_code = false           # Eval's reference may run the modeling code a checkpoint ships (default false)
 ```
 
 `crit eval run` and `crit eval context` read `vram_headroom_gib`, `context_reserve_gib` and
 `context_tokens` from it when their flags are omitted; `crit eval run`, `crit eval fetch` and
-`crit run eval` fetch reference packages from `eval_packages`. The reserve holds activations, workspaces, graphs
+`crit run eval` fetch reference packages from `eval_packages`; `crit run create`, `crit run eval` and `crit eval`
+let the reference score a model transformers has no modeling code for with the code its checkpoint ships when
+`trust_remote_code` is true (crit-eval's [reference](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#other-weight-formats-and-quantization-schemes)). The reserve holds activations, workspaces, graphs
 and speed techniques; a larger one trades context for that room. crit names its project to crit-eval in
 `CRIT_PROJECT` while a command runs Eval: `crit run` and `crit bench` their `--project`, `crit eval` crit's checkout
 or, for a crit installed without one, the folder it runs in (unless the environment already names a project), so
@@ -102,7 +105,7 @@ hashes; add them only where a field below requires one.
 | `targets` | Optional positive `decode_tps`, `prefill_tps`, `request_ms` thresholds |
 | `weights_policy` | Optional: what the engine may do to the stored target weights, the weights that compute every published token, a choice separate from the quality mode: `as_stored` (used as stored) or `transformable` (re-encoded or transformed, [below](#inputs-proposal-and-package)); omitted means `transformable` when `quality_mode` is `speed` (the default), else unspecified (no declaration required, no transform announced). Draft-only weights are outside it in every run |
 | `quality_budget` | Optional drift budget against Eval's reference: any of `ppl_ratio_max` (≥ 1), `kld_mean_max`, `kld_p99_max` (≥ 0); defaults Eval's for the run's quality mode: 1.4, 0.4, 4.0 in `speed`, 1.05, 0.05, 0.5 in `preserve`. Agents spend it on speed |
-| `exactness` | `strict` (the default) or `relaxed`: the run's [exactness setting](#exactness-setting), independent of the quality mode. `create` records it in every run; `reported` and `required`, the speculative check's values under this name through crit 0.27, are refused with a message naming `speculative_match` |
+| `exactness` | `relaxed` (the default) or `strict`: the run's [exactness setting](#exactness-setting), independent of the quality mode. `create` records it in every run; `reported` and `required`, the speculative check's values under this name through crit 0.27, are refused with a message naming `speculative_match` |
 | `speculative_match` | In a `relaxed` run, `reported` (default: speculative output may differ from plain greedy; the drift budget judges it) or `required` (any difference fails Eval's `speculative_match` gate). A `strict` run judges it `required` whatever it names: a strict engine's verify rows have the bits of the same tokens decoded, so its speculative greedy output is its plain greedy output ([exactness setting](#exactness-setting)) |
 | `quality_mode` | `speed` (the default) or `preserve`: how much output drift from the checkpoint the user selected the engine may trade for speed ([quality modes](#quality-modes)). The user's choice, from the request or `settings.toml`'s `quality_mode`; `create` records it in every run, and a run record that states none, or another mode, is refused. `crit run ... eval` judges in it |
 | `eval_sampling` | Optional, the user's only: `{settings, approved_by}`, settings `temperature` (> 0, required) and any of `top_p`, `top_k`, `min_p`, as an object or `"temperature=0.6,top_p=0.95"`. Eval's sampled suite then measures at these settings instead of the model's `generation_config.json`: `crit run ... eval` requires data prepared with `crit eval prepare --sampling` and the same settings (and refuses overridden data without it), recon applies them to the served default, and results label them as an override |
@@ -140,12 +143,13 @@ gave the levels, `exact` prompt rows in `preserve` and `row-exact` in `speed`, a
 
 A run's exactness setting says what the engine's rows promise, apart from how far its output may drift
 ([exactness](PLUGINS.md#exactness)). The user chooses it in the request (`exactness`) or at `create --exactness`; it is
-frozen there and changes only by a `resume --exactness ... --approved-by NAME` amendment.
+frozen there and changes only by a `resume --exactness ... --approved-by NAME` amendment. A request that names none
+is `relaxed`; a run recorded before the setting states none and reads as `strict`, the setting it was built in.
 
 | Setting | What it promises | What it costs |
 |---|---|---|
-| `strict` (the default) | Decode rows `row-exact` and prompt rows `exact`: each prompt row has the bits of the same token decoded, its operands as well as its order. crit smoke, `serve --check` and Eval hold decoding against prefilling, a prefix against its prompt, the prompt cache, the request history and batched replies without a tolerance, and Eval's honesty check to 1e-3 nats | Every prompt path that reorders or narrows the arithmetic: the chunked delta rule in prefill, FP8 prompt projections, decode without its per-row activation pass |
-| `relaxed` | Repeatable rows: the same request gives the same output, but a prompt row may round apart from its decode row and a decode row with its batch. A decode gap is priced by the drift budget once smoke shows it is rounding; Eval bounds its honesty check and passes output differences that part at near-ties | Bit-for-bit agreement of the served and the scored paths. A real fault (a stale state, a race, a wrong prefix) fails in either setting |
+| `strict` | Decode rows `row-exact` and prompt rows `exact`: each prompt row has the bits of the same token decoded, its operands as well as its order. crit smoke, `serve --check` and Eval hold decoding against prefilling, a prefix against its prompt, the prompt cache, the request history and batched replies without a tolerance, and Eval's honesty check to 1e-3 nats | Every prompt path that reorders or narrows the arithmetic: the chunked delta rule in prefill, FP8 prompt projections, decode without its per-row activation pass |
+| `relaxed` (the default) | Repeatable rows: the same request gives the same output, but a prompt row may round apart from its decode row and a decode row with its batch. A decode gap is priced by the drift budget once smoke shows it is rounding; Eval bounds its honesty check and passes output differences that part at near-ties | Bit-for-bit agreement of the served and the scored paths. A real fault (a stale state, a race, a wrong prefix) fails in either setting |
 
 crit completes every candidate's `configuration.exactness` to a level for the decode rows and one for the prompt
 rows, taking the configuration's own where it states one and the setting's otherwise. A strict run refuses a
@@ -407,6 +411,8 @@ There is one set of plan rules. Every run follows it, whatever crit release crea
 | `estimated_limits` | Optional: `{KPI: {limit, derivation}}`, an estimate of a limit neither the parent's Eval gives nor crit computes |
 | `prompt_activations` | `speed` runs: the formats the candidate's prompt GEMMs take per stored format, as the engine declares them to Eval; written into the candidate's configuration, where Core tells the plugins and refuses an engine that serves others |
 | `kv_bytes_per_token` | The device bytes one more token of context takes in the planned engine's KV pools, as its plugins resolve them before a load (`crit plugins resolve`; the engine facts' `kv_bytes_per_token` once loaded, which Core holds to the same answer: an auto precision follows the checkpoint, indexer keys and a draft layer's pool count). A plan that budgets the device states it; creating its candidate refuses a plan the candidate's engine does not match at the run's context, and `serve --check` fails `plan_kv` when the loaded engine's facts give another figure (more than 1% off either way). Eval's capacity price in recon.md is the protocol's, not an engine's |
+| `options` | Optional: the plugin options the planned candidate sets otherwise than its parent, `{plugin: {option: value}}`. crit projects the candidate's prompt step from the parent's records (`crit.run.projection`: its package's spans calibration, its serve --check report's slowest full-context prompt step and step memory, no new measurement): a `prefill_chunk` whose full-context step is projected past this host's GPU watchdog (1.5 s under Windows or WSL) where no budget can shorten it (`span_seconds` 0, or even a 16-row span too slow) is refused, and one projected past the watchdog, the 1 s cancel grace or the room the parent left above the VRAM headroom for its step arena is a warning naming the figure and the chunk that fits. Creating the candidate projects its configuration the same way and refuses the same steps. `inputs.step_projection` keeps the projection; other changed options are named in its `unprojected`, and a parent whose records lack the figures gives `unavailable` |
+| `fallbacks` | Optional: the fallbacks the planned candidate is built to take, each with why: `{"kernels": {KERNEL: why}, "plain_steps": {"rounds" or "prompts": why}}`. `serve --check` fails `fallbacks` when the engine's facts record one the plan does not name ([fallbacks](#fallbacks)) |
 | `round` | Optional: the parent's measured round per family, `{total_ms, idle_ms, terms: [{term, ms, floor_ms}], evidence}`, which a `limit` gap rests on |
 | `review` | The review of the parent's plan against its outcome, `{plan_id, kpis, levers, lesson}` (check 12) |
 | `weakest` | Critique rounds: the parent's two weakest terms, `[{kpi, term, evidence, levers}]` (check 11) |
@@ -507,7 +513,8 @@ fails refuses the plan with what to fix:
 18. `supersedes` names a plan of the same segment and parent, neither linked to a candidate nor superseded.
 
 A gate repair (a requirement lever that `serves` `gate:NAME` for a gate the parent's Eval failed, or `check:NAME`
-for a [check](#check) crit run requires that the parent failed; `check:resources` also repairs a parent whose
+for a [check](#check) crit run requires that a record of the parent failed, its newest or an earlier one, since
+`measure` keeps a failed check lasting whatever passed after it; `check:resources` also repairs a parent whose
 benchmark kept less free host or device memory than the run's headroom, which fails the resources gate by its own
 samples and cites the benchmark) is built for the repair whatever it forecasts:
 checks 5, 6, 7's improvement, 11 and the warnings below do not apply to it. The run's first plan skips the checks
@@ -531,6 +538,23 @@ plan's [outcome](#outcome) carry it (a forecast made after the measurement says 
 `crit run ... next` names the run's retroactive plans at hand-off, for `summary.md` to name them. The flag is refused
 where a plan must come first: on a stop plan (it plans no change), in a [replay](#replays), whose agent decides
 before any code, and as `replay --before PLAN`, since the run just before such a plan already holds its measurement.
+
+#### Fallbacks
+
+A fallback is a slower path the engine takes where its built path is not available: a crit kernel that did not build
+or load here, or does not cover a shape (its plugin's declared fallback; the engine facts' `kernels` with source
+`fallback` and the reason), and a decode round or prompt chunk that runs through the model's `step()` on a GPU
+instead of a captured graph (the engine facts' `plain_steps`: `rounds` or `prompts` with the round driver's reasons,
+a plugin without its `rounds:<slot>` or `prompts:<slot>` fact or a reason a plugin gives in `round_problems()`). It
+is correct and slower, so a candidate measured on one it did not plan is measured slow, and the fault that caused it
+hides behind a speed figure ([charter rule 7](CHARTER.md#shape-of-crit)).
+
+`serve --check` reads the facts of the engine it serves and fails `fallbacks` for every fallback the candidate's plan
+does not name, a candidate without a plan naming none. Fix the cause (`crit kernels build NAME` shows a kernel's
+build errors; a plugin that runs inside a captured round provides the fact) or, where the fallback is the
+candidate's design (a format no kernel covers yet, a configuration a plugin states it cannot capture), name it in
+the plan's `fallbacks` with why. A kernel built with its default knobs on request (`NAME:untuned`) is named by its
+id. An external engine's facts record none.
 
 #### Revisions
 

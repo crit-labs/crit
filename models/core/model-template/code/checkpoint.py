@@ -477,11 +477,7 @@ class Matrices:
                 return "mxfp8", {"weight": get(p.codes), "scale": get(p.scales)}
             # FP8 in blocks (a multiplier per b0 x b1 block): the projections slot loads it as stored (fp8-block-rows)
             return "fp8:block", {"weight": get(p.codes), "scale": get(p.scales).float(), "block": tuple(p.block)}
-        g = get(p.global_scale).float().reshape(())
-        if p.global_denominator is not None:   # weight = code * scale * amax / denominator: the slot's divisor
-            g = get(p.global_denominator).float().reshape(()) / g
-        elif not p.global_divides:
-            g = 1.0 / g
+        g = self._divisor(p, get)
         if p.scale_encoding == "csf":   # ModelOpt's compressed scales: E4M3 bytes again, as an uncompressed one stores
             from crit_core.model.schemes import CSF_EXCEPTIONS
             from crit_plugins.device import csf_decode
@@ -494,6 +490,24 @@ class Matrices:
             i = get(p.input_scale).float().reshape(())
             found["input_scale"] = i if p.input_divides else 1.0 / i
         return "nvfp4", found
+
+    def _divisor(self, p, get):
+        """An NVFP4 matrix's global scale as the projections slot takes it: the divisor of code * scale."""
+        g = get(p.global_scale).float().reshape(())
+        if p.global_denominator is not None:   # weight = code * scale * amax / denominator: the slot's divisor
+            g = get(p.global_denominator).float().reshape(()) / g
+        elif not p.global_divides:
+            g = 1.0 / g
+        return g
+
+    def nvfp4_table(self, base):
+        """(scale tensor name, global multiplier) of `base` stored NVFP4 with one E4M3 scale per 16 values of each row
+        as stored (a token embedding in ModelOpt's W4A16 group), as the embeddings slot reads such a table; None for
+        any other format, or scales it cannot read as stored (ModelOpt's compressed ones)."""
+        p = self.parts(self.ck.headers, base, self.quant)
+        if p is None or p.scheme != "nvfp4" or p.scale_encoding == "csf":
+            return None
+        return p.scales, 1.0 / float(self._divisor(p, lambda name: self.ck.get(name, "cpu")))
 
     def reformat(self, base, want):
         """(format, tensors) of matrix `base` in format `want`: as stored where it is stored so, else its exact

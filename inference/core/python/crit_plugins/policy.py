@@ -38,7 +38,8 @@ class Policy:
     activations: the prompt activations asked (crit_plugins.kernels.use_activations' form), or None; decisions: the
     file of the decisions record, or None; cache: the folder for files plugins can build again, or None. load: this
     engine's number among the process's loads (None: count the next one). The kernels the engine's plugins asked for
-    are recorded here too (kernels: kernel id -> record, crit_plugins.kernels.loaded)."""
+    are recorded here too (kernels: kernel id -> record, crit_plugins.kernels.loaded), and so are the paths its model
+    runs through step() instead of a captured graph (plain_steps: path -> the driver's reasons, record_plain_steps)."""
 
     def __init__(self, tuning=None, exactness=None, quality_mode=None, activations=None, decisions=None, cache=None,
                  load=None):
@@ -50,6 +51,7 @@ class Policy:
         self.cache = None if cache is None else Path(cache)
         self.decisions = Record(decisions, next(_LOADS) if load is None else int(load))
         self.kernels = {}
+        self.plain_steps = {}
         self.lock = threading.RLock()
 
     def tuning_folder(self):
@@ -116,4 +118,39 @@ def carried(function):
     return run
 
 
-__all__ = ["DECISIONS", "TUNING", "Policy", "active", "carried", "current", "process"]
+# The paths a round driver can take through the model's step() instead of a captured graph: decode rounds
+# (crit_plugins.rounds) and prompt chunks (crit_plugins.prompt_graphs).
+PLAIN_PATHS = ("rounds", "prompts")
+_told = set()   # the paths whose plain steps were reported on stderr
+
+
+def record_plain_steps(path, reasons):
+    """Record that the active engine's `path` (PLAIN_PATHS) runs through the model's step() on a GPU, where a captured
+    graph would run it, for `reasons` (the driver's problems: a plugin without its rounds:<slot> or prompts:<slot>
+    fact, a reason a plugin gives in round_problems()). It is correct and slower, so it is a fallback: the engine's
+    facts carry it (plain_steps), stderr says so once, and crit run's serve check refuses a candidate whose plan does
+    not name it."""
+    if path not in PLAIN_PATHS:
+        raise ValueError(f"a plain-step path is one of {', '.join(PLAIN_PATHS)}, not {path!r}")
+    reasons = [str(reason) for reason in reasons]
+    if not reasons:
+        raise ValueError("a plain-step fallback records the reasons the driver gave")
+    policy = current()
+    with policy.lock:
+        policy.plain_steps[path] = reasons
+    if path not in _told:
+        _told.add(path)
+        import sys
+        print(f"crit: the {path} run through the model's step(), not a captured graph (correct, slower): "
+              + "; ".join(reasons), file=sys.stderr)
+
+
+def plain_steps():
+    """The active engine's plain-step fallbacks (record_plain_steps): path -> its reasons."""
+    policy = current()
+    with policy.lock:
+        return {path: list(reasons) for path, reasons in policy.plain_steps.items()}
+
+
+__all__ = ["DECISIONS", "PLAIN_PATHS", "TUNING", "Policy", "active", "carried", "current", "plain_steps", "process",
+           "record_plain_steps"]

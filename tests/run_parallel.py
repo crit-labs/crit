@@ -31,7 +31,7 @@ PLATFORM = "windows" if os.name == "nt" else "linux"
 UNRECORDED = 20.0
 # The guards CI's lint job runs as scripts on every pull request (python -B tests/test_model_neutral.py): they are no
 # host tests, so a run takes them only when --only names them.
-LINT = ("test_model_neutral", "test_technique_reads")
+LINT = ("test_model_neutral", "test_technique_reads", "test_fail_fast")
 # A split module's classes recorded as no longer than SHORT seconds run together, GROUP recorded seconds a process.
 SHORT, GROUP = 15.0, 60.0
 

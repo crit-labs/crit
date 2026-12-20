@@ -339,7 +339,7 @@ class StreamingTests(StreamingFixture, unittest.TestCase):
             try:
                 engine.generate([{"role": "user", "content": "hold"}], 128,
                                 threading.Event(), on_text=consume)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - asserted by the test
                 outcome["first_error"] = exc
 
         def queued_request():
@@ -347,7 +347,7 @@ class StreamingTests(StreamingFixture, unittest.TestCase):
             try:
                 outcome["second"] = engine.generate([{"role": "user", "content": "hello"}],
                                                     128, threading.Event())
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - asserted by the test
                 outcome["second_error"] = exc
             finally:
                 finished.set()

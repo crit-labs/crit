@@ -82,7 +82,7 @@ class Kept:
         for name in list(self.entries):
             try:
                 self._close(name)
-            except Exception as error:   # the others are closed all the same
+            except Exception as error:  # noqa: BLE001 - every store is closed; the first failure is raised
                 failure = failure or error
         if failure is not None:
             raise failure

@@ -86,11 +86,12 @@ def card_mode(stated):
 
 def card_exactness(stated):
     """The exactness setting to measure in so the result compares with the card's: the setting the levels its result
-    states keep (crit_plugins.exactness.label), strict where it states none (a card from before the setting)."""
-    from crit_plugins.exactness import DEFAULT_EXACTNESS, label
+    states keep (crit_plugins.exactness.label), strict where it states none (a card from before the setting, measured
+    strict: UNRECORDED_EXACTNESS)."""
+    from crit_plugins.exactness import UNRECORDED_EXACTNESS, label
     from crit.run.records import row_exactness
     asked = (stated or {}).get("exactness")
-    return label(row_exactness(asked, "the card's result's exactness")) if asked else DEFAULT_EXACTNESS
+    return label(row_exactness(asked, "the card's result's exactness")) if asked else UNRECORDED_EXACTNESS
 
 
 def gpu_of(card, device):

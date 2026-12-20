@@ -200,7 +200,7 @@ class Supervisor:
                     else:
                         box.pieces.append(message)
                 box.ready.set()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - the reader's failure fails the channel with its cause
             self._fail(str(exc) or type(exc).__name__)
 
     def _limit(self):
@@ -215,5 +215,5 @@ class Supervisor:
                 if data is None or self.failure is not None:
                     return
                 self.connection.write(data)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - the writer's failure fails the channel with its cause
             self._fail(str(exc) or type(exc).__name__)

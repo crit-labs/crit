@@ -443,6 +443,9 @@ def call_grammar(format, tools, choice="required", parallel=True, *, reasoning=N
     if parallel:   # one or more, a newline between two allowed
         one, calls = calls, b.new()
         b.define(calls, [(one,), (calls, one), (calls, 0x0a, one)])
+    # a newline after the last call, as chat templates write one before the turn's end marker: without it a model
+    # that writes it is held to write another call
+    calls = b.rule([(calls,), (calls, 0x0a)])
     root = [(calls,)]
     if reasoning is not None:
         opening, closing = reasoning

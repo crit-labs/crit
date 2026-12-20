@@ -70,8 +70,9 @@ def silu(v):
 
 
 # a routed block's gate: silu(gate) * up (SwiGLU), GELU's tanh form, or SwiGLU whose linear gate factor and up are
-# capped by a tanh each (softcapped_silu: caps (gate, up), cap * tanh(v / cap); the sigmoid sees the raw gate)
-ACTIVATIONS = ("silu", "gelu_tanh", "softcapped_silu", "relu2")
+# capped by a tanh each (softcapped_silu: caps (gate, up), cap * tanh(v / cap); the sigmoid sees the raw gate), or
+# SwiGLU whose gate is clamped from above and its up into [-cap, cap] (clamped_silu: caps (gate, up))
+ACTIVATIONS = ("silu", "gelu_tanh", "softcapped_silu", "relu2", "clamped_silu")
 
 
 def gelu_tanh(v):
@@ -86,7 +87,8 @@ def moe_block(x, ids, weights, gate_up, down, inter, tokens=None, activation="si
     """[token][hidden] outputs of a routed gated block (SwiGLU by default). x [tokens][hidden]; ids, weights [tokens]
     [top_k]; gate_up(e) and down(e) return expert e's decoded [2 * inter][hidden] and [hidden][inter] matrices
     (decode_matrix), called once per expert used. tokens: the token rows to compute (all by default). activation: the
-    gate of the block's product, act(gate) * up (ACTIVATIONS); caps: softcapped_silu's (gate cap, up cap)."""
+    gate of the block's product, act(gate) * up (ACTIVATIONS); caps: softcapped_silu's and clamped_silu's (gate cap,
+    up cap)."""
     if activation not in ACTIVATIONS:
         raise ValueError(f"a routed block's activation is {' or '.join(ACTIVATIONS)}, not {activation!r}")
     if activation == "softcapped_silu":
@@ -99,6 +101,16 @@ def moe_block(x, ids, weights, gate_up, down, inter, tokens=None, activation="si
 
         def up(v):
             return _capped(v, up_cap)
+    elif activation == "clamped_silu":
+        if not caps or len(caps) != 2 or min(caps) <= 0:
+            raise ValueError("clamped_silu takes two positive caps: (gate, up)")
+        gate_cap, up_cap = caps
+
+        def silu(v):   # the gate clamped from above, then SiLU
+            return globals()["silu"](min(v, gate_cap))
+
+        def up(v):
+            return max(-up_cap, min(v, up_cap))
     else:
         silu = globals()["silu"] if activation == "silu" else gelu_tanh
 

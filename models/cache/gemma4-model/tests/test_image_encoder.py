@@ -49,7 +49,7 @@ class ProcessorTests(unittest.TestCase):
         # resize (torch's interpolation of the bytes), rescale and patches, bit for bit.
         try:
             processor = transformers.Gemma4ImageProcessor(max_soft_tokens=70, patch_size=4, pooling_kernel_size=2)
-        except Exception as error:   # the processor needs torchvision
+        except ImportError as error:   # the processor needs torchvision
             self.skipTest(f"transformers' image processor does not load here ({type(error).__name__})")
         import sys
         module = sys.modules[technique().prepared.__module__]

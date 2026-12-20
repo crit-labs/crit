@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 
 
-from .triton_any import BLOCK_K, GEMV_TILES, MUL_DOT, _HW, fma, hardware, tuned
+from .triton_any import BLOCK_K, GEMV_TILES, MUL_DOT, _HW, fma, hardware, tuned  # noqa: F401 - GEMV_TILES, _HW, hardware: re-exported (the package, its tests)
 
 MAX_ROWS = 8
 

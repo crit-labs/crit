@@ -14,7 +14,7 @@ from ..cli import checkout, installed
 from ..lease import exclusive_lease, lease, lease_owner, read_lease_owner, release_dead_lease  # noqa: F401
 from ..records import retry_denied, utc_now, verification_scope
 from .records import (
-    HEADROOM_REASONS, LIFECYCLES, LINEAGE, MAX_CANDIDATES, SAFETY_WINDOW_MINUTES, STOP_REASONS, WEIGHTS, amendment,
+    DEFAULT_EXACTNESS, HEADROOM_REASONS, LIFECYCLES, LINEAGE, MAX_CANDIDATES, SAFETY_WINDOW_MINUTES, STOP_REASONS, WEIGHTS, amendment,
     attempt_process_cap,
     candidate_projection, exactness_setting, quality_mode, quality_terms, user_quality_budget, digest, evidence, file_sha,
     header, headroom_record, ident,
@@ -96,10 +96,10 @@ def amendments(root, segment_id):
 def described(model_path):
     """Whether the model has description files (tokenizer, templates, config): a folder, or a weight file whose
     metadata derives them (a GGUF, crit_core.model.open_model)."""
+    from crit_core.model import ModelSourceError, open_model
     try:
-        from crit_core.model import open_model
         source = open_model(model_path)
-    except Exception:
+    except ModelSourceError:   # no such path, or a folder of two formats: a folder is one by its files
         return Path(model_path).is_dir()
     return source.folder is not None or bool(source.derived)
 
@@ -146,7 +146,7 @@ def _asked_rows(evidence):
     return f", decode rows {asked['decode']}, prompt rows {asked['prompt']} ({label(asked)})"
 
 
-def with_exactness(configuration, mode, exactness="strict"):
+def with_exactness(configuration, mode, exactness=DEFAULT_EXACTNESS):
     """A plugin package's configuration with the exactness of its rows stated in full, {"decode": level, "prompt":
     level} (crit_plugins.exactness): the levels the configuration asks (a setting, a level or a level per phase), and
     for a phase it leaves out the level of the run's exactness setting (strict: an exact prompt row, the bits of the
@@ -661,6 +661,13 @@ class RunStore:
             # refused here, not after a build and a load.
             plans.check_kv(plan, source, run["spec"]["model_path"], configuration,
                            run["spec"]["hardware_constraints"]["kv_tokens"], run_device_file(run))
+            # Its prompt step projected from the parent's records (crit.run.projection): a step no budget shortens
+            # past this host's GPU watchdog is refused here, not by a lost GPU in the serve check.
+            from crit_core.machine import step_time_limit
+            from . import projection
+            projection.check(root, proposal.get("parent_candidate_id"), configuration,
+                             run["spec"]["hardware_constraints"]["kv_tokens"],
+                             run["spec"]["hardware_constraints"]["vram_headroom_bytes"], step_time_limit())
             candidate_id = next_id(root / "candidates", "candidate")
             folder = root / "candidates" / candidate_id
             # Validate complete staged records and source before publishing the candidate ID.
@@ -834,7 +841,11 @@ class RunStore:
             # The package carries the candidate's configuration so exports and launches
             # can read it; a supplied copy must be exactly that configuration.
             supplied = source / "configuration.json"
-            if supplied.is_file() and read_json(supplied) != candidate["configuration"]:
+            # A source that carries the configuration as it was written, before crit completed it (the candidate's
+            # retained source, which crit run next packages where nothing is built): the package carries the
+            # completed one in its place, as crit run build's folder does.
+            own = supplied.is_file() and before_completion(read_json(supplied), candidate["configuration"])
+            if supplied.is_file() and not own and read_json(supplied) != candidate["configuration"]:
                 held = read_json(supplied)
                 differs = sorted(key for key in set(held) | set(candidate["configuration"])
                                  if held.get(key) != candidate["configuration"].get(key)) if isinstance(held, dict) else []
@@ -849,7 +860,8 @@ class RunStore:
             with staging(root, "package") as staged:
                 copy_package(source, staged, rows, folder / "source", read_json(folder / "source.manifest.json")["files"])
                 verify_inventory(staged, rows)
-                if not supplied.is_file():
+                if not supplied.is_file() or own:
+                    (staged / "configuration.json").unlink(missing_ok=True)   # a copy may share the source's bytes
                     (staged / "configuration.json").write_bytes(
                         configuration_text(candidate["configuration"]).encode("utf-8"))
                     rows = inventory(staged)
@@ -1203,11 +1215,15 @@ class RunStore:
                 "keep them as stored in this mode, as the KV pages, the MTP layer and the experts' arithmetic stay; "
                 "set one lower only with the drift measured inside the budget"
                 if mode == "preserve" else
-                "hold them in FP8 in this mode (half the bytes every decode step reads of them, W8A8 prompt rows), "
-                "and the KV pages (fp8:row without static scales), the MTP layer (NVFP4, fp8:row pages) and the "
+                ("hold the head in NVFP4 and the trunk in FP8 in this mode with exactness relaxed (the head's "
+                 "4-bit weights half the bytes FP8 reads every decode step, W8A8 prompt rows for the trunk)"
+                 if exactness == "relaxed" else
+                 "hold them in FP8 in this mode (half the bytes every decode step reads of them, W8A8 prompt rows)") +
+                ", and the KV pages (fp8:row without static scales), the MTP layer (NVFP4, fp8:row pages) and the "
                 "experts (stored activations on their own tensor cores) follow the mode too" + (
-                    "; set head and trunk to stored here, because FP8 re-encodes target weights and this run's "
-                    "weights policy is as_stored" if policy == "as_stored" else
+                    "; set head and trunk to stored here, because re-encoding them transforms target weights and "
+                    "this run's weights policy is as_stored" if policy == "as_stored" else
+                    "; a 4-bit trunk or KV are levers to measure" if exactness == "relaxed" else
                     "; 4-bit dense weights or KV are levers to measure")) +
             ". Count each matrix in the memory plan at the bytes it is held in (docs/PLUGINS.md#precision).",
             f"- Context: every candidate serves {capacity:,} tokens of prompt plus output, {context}. Pass --context "

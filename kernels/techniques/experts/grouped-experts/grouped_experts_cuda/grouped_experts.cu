@@ -537,6 +537,9 @@ __global__ void __launch_bounds__(WARPS * 32) expert_kernel(Pass p) {
                         : L.activation == 2
                         ? kc::softcapped_swiglu(__fmul_rn(acc[t][n][c], fg[t]), __fmul_rn(acc[t][n][2 + c], fu[t]),
                                                 L.gate_cap, L.up_cap)
+                        : L.activation == 4
+                        ? kc::clamped_swiglu(__fmul_rn(acc[t][n][c], fg[t]), __fmul_rn(acc[t][n][2 + c], fu[t]),
+                                             L.gate_cap, L.up_cap)
                         : L.activation == 3
                         ? kc::relu_mul(__fmul_rn(acc[t][n][c], fg[t]), __fmul_rn(acc[t][n][2 + c], fu[t]))
                         : kc::swiglu_declared(__fmul_rn(acc[t][n][c], fg[t]), __fmul_rn(acc[t][n][2 + c], fu[t]));
@@ -1011,7 +1014,7 @@ bool valid(const Layout& L) {
     return L.bytes > 0 && L.bytes % 16 == 0 && L.hidden >= 64 && L.inter >= 64 && L.hidden % 64 == 0 &&
            L.inter % 64 == 0 && L.gate_up >= 0 && L.down >= 0 &&
            (L.activation == 0 || L.activation == 1 || L.activation == 3 ||
-            (L.activation == 2 && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
+            ((L.activation == 2 || L.activation == 4) && L.gate_cap > 0.0f && L.up_cap > 0.0f)) &&
            (L.format != Format::int4_zp ||
             (L.group >= 16 && L.group % 16 == 0 && L.hidden % L.group == 0 && L.inter % L.group == 0 &&
              L.gate_up_scale >= 0 && L.gate_up_inverse >= 0 && L.down_scale >= 0 && L.down_inverse >= 0));

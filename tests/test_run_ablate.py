@@ -154,10 +154,14 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
     evaluated = False   # an ablation checks a packaged candidate
     def setUp(self):
         super().setUp()
-        # A candidate-budget run: its safety window outlasts the ablation's reservation.
+        self.new_run()
+
+    def new_run(self, **request):
+        """A candidate-budget run (its safety window outlasts the ablation's reservation), its request's other fields
+        `request`."""
         data = {key: value for key, value in self.data.items() if key != "budget_minutes"}
         data["workload"] = {"repetitions": 3, "output_tokens": 48}
-        self.run_id = self.store.create(data)["run"]["run_id"]
+        self.run_id = self.store.create({**data, **request})["run"]["run_id"]
         self.directory = self.store.directory(self.run_id)
 
     @staticmethod
@@ -249,7 +253,9 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
     def test_a_level_variant_serves_the_engine_asking_that_level_of_its_rows(self):
         # An in-process A/B of the engine's exactness: the attention plugin takes its slow, exact way where the engine
         # asks exact prompt rows and its fast one otherwise, as a plugin whose option is auto does, and says what its
-        # rows keep. The candidate as built asks exact prompt rows, as its run's exactness setting (strict) asks them.
+        # rows keep. The candidate as built asks exact prompt rows, as its run's exactness setting (strict, named: the
+        # default is relaxed) asks them.
+        self.new_run(exactness="strict")
         engine = ENGINE.replace("        self.parts = assemble(",
                                 "        from crit_plugins.kernels import use_exactness\n"
                                 "        use_exactness(context.configuration.get('exactness'))\n"

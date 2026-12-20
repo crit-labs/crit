@@ -165,7 +165,10 @@ reads a crit-hub checkout instead), then, stopping at the first step that fails,
 4. Fetches the card's drafter `downloads` the same way, each into `models/` at its pinned revision (and `path`,
    the folder of the repository it names) and checked against the files `card.lock.json`'s `downloads` lists for
    it, or against the SHA-256 of the one file the card pins. The engine receives their folders as
-   `context.drafters`, in card order ([model access](#model-access-and-allocation)).
+   `context.drafters`, in card order ([model access](#model-access-and-allocation)), and a plugin option
+   `draft_folder` (a model plugin's companion drafter) that names no folder on this machine, as a sealed run's names
+   the builder's, is the first of them when the engine loads (`crit.pull.store.given_drafters`); the configuration
+   on disk stays the one the run measured.
 5. Runs the card's `build` command in the source's `engine/` folder (a first argument `python` is crit's own
    Python; `--build-timeout`, default 1800 s), keeping its output in `logs/build.log`, and checks that the package is
    a plugin package Core's loader runs (`crit_core.engine.check_package`); what it serves is Core's to say. When one of the card's `artifact` downloads names a
@@ -407,7 +410,12 @@ no step finishes for 600 seconds; crit serve bounds it by the check attempt's de
 does not wait for a prefill that cannot finish: after 30 seconds of prompt steps it projects
 the rest of the prompt at the rate measured so far, logs that rate every minute, and fails
 with `prefill too slow, about N tok/s` as soon as the projection passes what the attempt
-has left. crit
+has left. On a host whose GPU watchdog resets a GPU after a long step (Windows' TDR, native
+or WSL: `crit_core.machine.step_time_limit()`, 1.5 s at Windows' default 2 s delay) it also
+projects the prompt's last step from its steps up to an eighth of the context (a line through
+their times by depth) and, where that passes the limit, cancels the request there:
+`full_context_prompt_step` fails naming `prefill_chunk` and the prompt spans, and no step near
+the full context runs. crit
 serve prints one line on stderr whenever it retires or closes an engine host, saying
 why (a cancel not settled within the grace, an engine error, shutdown).
 Streaming writes also honor the command's deadline and shutdown while a connected
@@ -777,7 +785,10 @@ cut before the closing marker is all reasoning. That is a valid completion with 
 assistant content, including when the output cap is reached; it keeps the resident
 engine available for the next request. Tool calls are parsed from the reply
 only. A package whose model writes other markers sets `ResidentChat.reasoning_format`
-to a `crit_core.text.ReasoningFormat`, and `False` leaves the reasoning in the reply.
+to a `crit_core.text.ReasoningFormat`, and `False` leaves the reasoning in the reply. A model whose reply is a run of
+headed messages (a header naming each message's recipient or channel, the reasoning one of them) names the literal
+headers and separators of its other messages as the format's `headers`: the reply text drops them, keeping the
+messages' bodies, and a tool call's message stays for the tool parser.
 
 With `--reasoning-alias` the message and each reasoning delta carry the same text as
 `reasoning` too, the field some clients read. It is off by default: a client that
@@ -852,7 +863,8 @@ before the engine reports its tokens. The `/api/chat` API returns the same entri
 ### Fixed-text scores
 
 `POST /v1/crit/score` with `{"model", "prompt_ids", "continuation_ids", "top_logprobs"}` and
-optionally `"prompt_rows": false`, `"format": "packed"` and `"decode_via_prompt": true` (token
+optionally `"prompt_rows": false`, `"format": "packed"`, `"decode_via_prompt": true` and
+`"prefill_continuation": true` (token
 ids as the model's tokenizer numbers them;
 `top_logprobs` 0 to 20) scores fixed text
 through the engine's own serving paths, for packages declaring `chat-score-v1`: `prompt`
@@ -878,6 +890,13 @@ computed as a one-token prompt chunk with the prompt rows' arithmetic, never in 
 prefilling disagree, rows that then match prefill say the gap is rounding between the two arithmetics and rows that
 still move say a fault the paths share (KV, positions, masking): crit smoke reads it so
 ([rounding or fault](../smoke/README.md#rounding-or-fault)).
+
+`"prefill_continuation": true` is a debug option too, for an engine whose `engine_facts` say `prefill_continuation`
+(its model plugin scores a text on the score path `"decode"`, as model-template does): the continuation rows then come
+from one prefill of prompt and continuation, chunked as a `decode_via_prompt` decode runs it (the prompt in its
+chunks, the last ending at the continuation, then every continuation token a one-token chunk), no decode step run. A
+request asks one of the two. crit smoke compares a `decode_via_prompt` decode with it where a long prefill's rows
+follow its chunking ([rounding or fault](../smoke/README.md#rounding-or-fault)).
 
 ### Raw-prompt completions
 
@@ -918,7 +937,10 @@ activation format and their reachable limit), `prompt_cache` (a boolean; `false`
 engine keeps no prompt cache, so crit-eval sends it no follow-up turns), `plugins` (an engine
 built from [plugins](PLUGINS.md): the plugin filling each slot) and `kernels` (crit's kernels
 its plugins asked for, each with how it was built, `tuned`, `built` or `fallback`, its tuning file and,
-for a fallback, why: [kernels and plugins](PLUGINS.md#kernels-and-plugins)), each only when the engine
+for a fallback, why: [kernels and plugins](PLUGINS.md#kernels-and-plugins)) and `plain_steps` (the paths,
+`rounds` and `prompts`, its model runs through `step()` on a GPU where a captured graph would, each with the round
+driver's reasons: a fallback, which `crit run`'s serve check refuses where the plan does not name it,
+[fallbacks](RUN_RECORDS.md#fallbacks)), each only when the engine
 reports it in a valid form; `null` when the candidate is not loaded or reports none. A speculative engine that declares
 `chat-plain-v1` decodes a request carrying `"crit": {"decode": "plain"}` one token per
 target pass without drafting, which is how Eval compares speculative output with plain
@@ -1295,7 +1317,7 @@ engine gets the same scheduling as a [step engine](../inference/core/src/runtime
 | `context.host("relative/model/file")` | Read-only memoryview of the model file, mapped in place after a size check (pageable). With `--verify-model`, of a hashed private copy (needs temporary disk) |
 | `context.model_file(name)` | Native-loader path of the model file when `chat-model-file-v1` is declared; no copy |
 | `context.limits` | Context and RAM/VRAM headroom; `kv_tokens` is the built context, `context` (when present) Eval's [basis](https://github.com/crit-labs/crit-eval/blob/main/docs/CONTEXT.md) |
-| `context.drafters` | Folders of an installed engine's drafter downloads, in card order ([crit pull](#installed-engines)); empty for a run's candidate, whose configuration names its drafter. An engine exported for crit-hub loads its drafter from here when it is given one |
+| `context.drafters` | Folders of an installed engine's drafter downloads, in card order ([crit pull](#installed-engines)); empty for a run's candidate, whose configuration names its drafter. An engine exported for crit-hub loads its drafter from here when it is given one: crit serve gives a `draft_folder` option that names no folder here the first of them |
 | `context.device(compatibility, nbytes, allocate, inputs=())` | Generation-bound lease; `lease.buffer` valid for the engine lifetime. `inputs` lists non-model files whose bytes enter the allocation |
 
 Model identity is the full frozen path/size/SHA-256 manifest; treat model files as
@@ -1635,7 +1657,8 @@ prefilled) and per continuation token (None for the rows when
 cancelled) and `timing` with `prefill_ms` and `decode_ms`; the host refuses to load the
 package otherwise. ResidentChat's `score(request, cancellation)` builds the response from
 it, passing `decode_via_prompt=True` as well when the request sets it on an engine whose
-`decode_via_prompt` attribute is True (it refuses the option on any other). Rows may also come
+`decode_via_prompt` attribute is True (it refuses the option on any other), and
+`prefill_continuation=True` likewise on an engine whose `prefill_continuation` attribute is True. Rows may also come
 as a `crit_core.serving.ScoreRows`, flat arrays of the log-probabilities
 and the alternatives row by row, which reads as the list it stands for. crit serve's score
 request offers `"format": "packed"`, and ResidentChat then answers with each part packed

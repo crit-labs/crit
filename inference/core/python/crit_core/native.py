@@ -214,7 +214,7 @@ class _Runtime(_Requests):
                 if on_tokens:
                     publish()
                 return 1 if cancelled and cancelled() else 0
-            except BaseException as error:  # never unwind through C; re-raised below
+            except BaseException as error:  # noqa: BLE001 - never unwind through C; re-raised below
                 failure.append(error)
                 return 1
 
@@ -247,7 +247,7 @@ class _Runtime(_Requests):
             while not done.is_set():
                 try:
                     stop = cancelled()
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - re-raised below; the request stops
                     failure.append(error)
                     stop = True
                 if stop:
@@ -610,7 +610,7 @@ def cap_concurrency(settings, max_concurrent_requests):
     pending = int(settings.get("max_pending", lanes))
     lanes = min(lanes, cap)
     return {**settings, "max_concurrency": lanes, "max_pending": min(pending, cap - lanes)}
-FINISHES = ("length", "stop", "cancelled", "failed")
+FINISHES = ("length", "stop", "cancelled", "failed", "preempted")
 
 
 class _StepRequest(ctypes.Structure):
@@ -654,12 +654,16 @@ _SCORE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, _I32, ctypes.c_uint32, 
                           ctypes.c_uint32, ctypes.c_uint32, _F32, _F32, _I32, _I32, _I32, _F32)
 _ERROR = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
 _FACTS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int)
+_PRESSURE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+                             ctypes.POINTER(ctypes.c_uint64))
+_OCCUPANCY = struct.Struct("=QII")   # crit/step_engine.h StepOccupancy: session, tokens, reserved
+_HELD = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))
 
 
 class _StepCallbacks(ctypes.Structure):
     _fields_ = [("user", ctypes.c_void_p), ("admission", _ADMISSION), ("open", _OPEN), ("step", _STEP),
                 ("commit", _COMMIT), ("retire", _RETIRE), ("release", _RELEASE), ("score", _SCORE), ("error", _ERROR),
-                ("facts", _FACTS)]
+                ("facts", _FACTS), ("pressure", _PRESSURE), ("held", _HELD)]
 
 
 _LAUNCH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)
@@ -898,10 +902,13 @@ class NativeRounds:
 # rows the model computes as one-token prompt chunks (its prompt arithmetic) and Core never runs in a native round, on a
 # model whose info says decode_via_prompt (crit smoke tells a decode gap's rounding from a fault by it); and prediction,
 # the tokens of the reply the request predicts (None: none), which a model hands its round driver for a drafter that
-# drafts from them (crit_plugins.rounds.Rounds.bind's prediction) or leaves unread.
+# drafts from them (crit_plugins.rounds.Rounds.bind's prediction) or leaves unread; and replayed, on a model whose info
+# says replay_exact, the prompt's last tokens that are the request's own accepted output, replayed after Core preempted
+# it (core/src/runtime/README.md "Preemption by replay"): its next token is output position `replayed` (where it
+# indexes replay and prediction, which hold the whole reply), and output_tokens is what remains of its limit.
 StepRequest = namedtuple("StepRequest",
                          "key prompt output_tokens sampling stop_tokens logprobs replay plain inputs prompt_cache "
-                         "decode_via_prompt prediction", defaults=(None, False, False, None))
+                         "decode_via_prompt prediction replayed", defaults=(None, False, False, None, 0))
 # One scheduled row of a step: the session open() returned, its WorkBudget (crit/core.h) and, for a constrained
 # request, the tokens its next token is taken from (crit_plugins.Allowed; None: any), which the model hands its sampler
 # as the row's params["allowed"].
@@ -1024,7 +1031,10 @@ class StepEngine(_Runtime):
         open(request)          a session for a StepRequest
         step(rows)             one StepResult per StepRow, computed together
         commit(decisions)      optional: Core's StepDecision per row of the last step
-        retire(session, finish) optional: "length", "stop", "cancelled" or "failed"
+        retire(session, finish) optional: "length", "stop", "cancelled", "failed" or "preempted"
+        pressure(open), held(session)  with "replay_exact" (preemption by replay, core/src/runtime/README.md): the
+                               bytes the model lacks for the next step of `open`, (session, tokens its sequence
+                               holds) per open session, and the bytes preempting a session releases
         admission(request)     optional: "ready", "deferred" or "infeasible"
         score(ids, first_target, path, queries, top_k)  with "scoring": Scores, as NativeEngine.score returns them
         close()
@@ -1134,7 +1144,8 @@ class StepEngine(_Runtime):
             None, optional("admission", _ADMISSION, self._admission), _OPEN(self._open), _STEP(self._step),
             _COMMIT(self._commit), _RETIRE(self._retire), _RELEASE(self._release),
             _SCORE(self._score) if settings.get("scoring") else _SCORE(), _ERROR(self._error_message),
-            _FACTS(self._facts) if self._request_facts is not None else _FACTS())
+            _FACTS(self._facts) if self._request_facts is not None else _FACTS(),
+            *((_PRESSURE(self._pressure), _HELD(self._held_bytes)) if settings.get("replay_exact") else ()))
         configuration = json.dumps({"engine": settings, "facts": facts}).encode("utf-8")
         # Held by every callback, and by the round captures that run after the engine opened (NativeRounds.later),
         # one at a time between them: a capture and a step never touch the model's buffers at once.
@@ -1182,7 +1193,7 @@ class StepEngine(_Runtime):
             with self._model_lock, self._scope():
                 result = run()
             return 0 if result is None else result
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - never unwind through C; Core fails with it
             self._failure = f"{type(error).__name__}: {error}"
             if isinstance(error, Exception):   # the host log keeps where it failed; the message alone does not say
                 import traceback
@@ -1211,7 +1222,7 @@ class StepEngine(_Runtime):
                            options.get("stop_tokens", []), options.get("logprobs"), options.get("replay"),
                            bool(options.get("plain")), None if holder is None else holder.inputs,
                            bool(holder is not None and holder.prompt_cache), bool(options.get("decode_via_prompt")),
-                           None if holder is None else holder.prediction)
+                           None if holder is None else holder.prediction, int(options.get("replayed", 0)))
 
     def _held(self, attachment):
         with self._attaching:
@@ -1603,6 +1614,18 @@ class StepEngine(_Runtime):
             if self._constrained and rounds is not None and rounds.stage is not None:
                 # The model's retire may move a constrained session to the retired one's slot: its mask follows.
                 self._stage([s for s in self._constrained if s != session])
+        return self._guard(run)
+
+    def _pressure(self, _user, rows, count, bytes_out):
+        def run():
+            data = ctypes.string_at(rows, count * _OCCUPANCY.size) if count else b""
+            open_ = [(self._sessions[session], tokens) for session, tokens, _ in _OCCUPANCY.iter_unpack(data)]
+            bytes_out[0] = max(0, int(self.model.pressure(open_)))
+        return self._guard(run)
+
+    def _held_bytes(self, _user, session, bytes_out):
+        def run():
+            bytes_out[0] = max(0, int(self.model.held(self._sessions[session])))
         return self._guard(run)
 
     def _release(self, _user, session):

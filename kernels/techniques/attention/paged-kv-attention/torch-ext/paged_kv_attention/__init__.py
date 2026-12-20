@@ -113,10 +113,10 @@ def _dependent(device):
         pdl = int(_PDL_DEVICES[index])
     return dict(PDL=pdl, launch_pdl=bool(pdl))
 
-__all__ = ["KINDS", "PIECE", "MAX_COLUMNS", "EPILOGUES", "Derive", "attend", "derive", "cuda_block", "cuda_chunk",
-           "cuda_parts", "cuda_ramp", "cuda_splits", "flash_block", "flash_chunk", "flash_parts", "flash_tile",
-           "low_prompt", "owner", "partitions", "piece_size", "prefill", "prefill_low", "prefill_rows", "release",
-           "sigmoid_gate", "tile_for", "workspace_floats", "write"]
+__all__ = ["KINDS", "PIECE", "MAX_COLUMNS", "MAX_WIDTH", "EPILOGUES", "Derive", "attend", "derive", "cuda_block",
+           "cuda_chunk", "cuda_parts", "cuda_ramp", "cuda_splits", "flash_block", "flash_chunk", "flash_parts",
+           "flash_tile", "head_chunk", "low_prompt", "owner", "partitions", "piece_size", "prefill", "prefill_low",
+           "prefill_rows", "release", "sigmoid_gate", "tile_for", "workspace_floats", "write"]
 
 KINDS = {"bf16": 0, "fp16": 0, "fp8": 1, "fp8:row": 2, "int8": 3, "nvfp4": 4, "nvfp4:decoded": 5}
 # "nvfp4:decoded" (5): nvfp4 rows decoded to the queries' 16-bit type (e2m1 x e4m3, exact) beside their FP32 scales per
@@ -353,13 +353,16 @@ def partitions(device, kv_heads, kind, head_dim=None, value_dim=None):
 def piece_size(head_dim, value_dim, kind="bf16", kv_heads=None):
     """Positions per piece for heads of these widths and a page kind: the tuning's (structure "split", knob PIECE, by
     the cache's KV heads when given), else 16,384 head values for 16-bit pages, 8,192 for codes converted in registers
-    (FP8, INT8), within 16..128 (measured best at 256- and 128-wide heads on an sm_120 GPU). A column's bits depend on
+    (FP8, INT8), half that past 256-wide heads (16 positions of 512: one stage within shared memory), within 16..128
+    (measured best at 512-, 256- and 128-wide heads on an sm_120 GPU). A column's bits depend on
     it; it follows the cache's geometry and page kind only."""
     key = _split_key(head_dim, value_dim, kv_heads, kind)
     tuned = _knobs("split", key, 1)["PIECE"] if key else 0
     if tuned:
         return int(tuned)
     values = 16384 if KINDS[kind] == 0 else 8192
+    if max(head_dim, value_dim) > 256:
+        values //= 2   # 16 positions of a 512-wide head: one stage of its keys and values within shared memory
     return max(16, min(128, values // max(head_dim, value_dim)))
 
 
@@ -433,6 +436,26 @@ def write(keys, values, slots, key_pages, value_pages, kind, key_scales=None, va
     _launch(_kernels._write_kernel, "write", {"D": d, "DV": dv, "HKV": hkv, "KIND": k_kind}, T, lambda tuned: (
         (T, heads), args, dict(HKV=hkv, D=d, DV=dv, BD=bd, KIND=k_kind,
                                num_warps=tuned["WARPS"] or (1 if bd <= 128 else 2), **_dependent(keys.device))))
+
+
+MAX_WIDTH = 512                  # the widest head the split, fused, sparse and Triton prompt launches take
+
+
+def head_chunk(head_dim, value_dim):
+    """The width of the chunks a split, fused or sparse launch takes a head in (each a chained dot and one of four
+    accumulators), 0 for widths those launches do not take: 64, or the narrower head's width below it, up to 256-wide
+    heads (their bits as before); past 256 a quarter of the wider head, so a 512-wide head takes four chunks of 128.
+    Both widths powers of two of 16 to MAX_WIDTH, the wider within four chunks, a chunk within the narrower."""
+    d, dv = int(head_dim), int(value_dim)
+    if not (_pow2(d) and _pow2(dv) and 16 <= min(d, dv) and max(d, dv) <= MAX_WIDTH):
+        return 0
+    chunk = min(64, d, dv) if max(d, dv) <= 256 else max(d, dv) // 4
+    return chunk if chunk <= min(d, dv) and max(d, dv) <= 4 * chunk else 0
+
+
+WIDE_WARPS, WIDE_VSPLIT = 4, 4   # a window launch over heads wider than 256: four warps, one stage, and a fused
+                                 # launch's value columns over four programs (one 128-wide chunk each); measured on an
+                                 # RTX 5090 at 64 query heads of 512 (README, Heads wider than 256)
 
 
 NARROW_ROWS = 32                 # rows of the tiles every GPU multiplies with mma.sync
@@ -617,8 +640,10 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
         raise ValueError("query heads a multiple of the KV heads, 1..64 columns a row, one row or more")
     if q.stride(-1) != 1:
         raise ValueError("q's last dimension is contiguous")
-    if max(d, dv) > 4 * min(64, d, dv):
-        raise ValueError("head dims are powers of two of 16 to 256 (keys and values within four 64-wide chunks)")
+    dc = head_chunk(d, dv)
+    if not dc:
+        raise ValueError(f"head dims are powers of two of 16 to {MAX_WIDTH}, the wider within four chunks of the "
+                         "narrower's width (at most 64 up to 256-wide heads)")
     if (offsets is None) != (tokens is None):
         raise ValueError("offsets come with the partial rows they take (tokens)")
     partial_rows = R * columns if offsets is None else int(tokens)
@@ -653,6 +678,8 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
     bm, warps, stages = tile_for(columns, g, capability, fused)
     if tile:
         bm = max(16, triton.next_power_of_2(max(int(tile), g)))
+    if max(d, dv) > 256:
+        warps, stages = max(warps, WIDE_WARPS), 1
     if blocks is None:
         tuned = _knobs("fused" if fused else "window", key, columns)
         warps, stages = _warps(tuned["WARPS"], warps, bm, capability), tuned["STAGES"] or stages
@@ -663,7 +690,7 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
         stages = 1   # a piece's bias rows beside its keys and values: one stage keeps every tile within shared memory
     common = dict(HQ=hq, HKV=hkv, G=g, D=d, DV=dv, PIECE=piece, PAGE=page, KIND=k_kind,
                   HW_FP8=_hardware_fp8(device), TREE=tree, COUNTS=counts is not None, OFFSETS=offsets is not None,
-                  DC=min(64, d, dv))
+                  DC=dc)
     if blocks is None:
         if fresh is not None:
             fk, fv, fshift, ffirst = fresh
@@ -678,10 +705,9 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
             fshift = ffirst = firsts
             fstride = 0
         cpt = bm // g
-        dc = min(64, d, dv)
         split = 1
         if fused:
-            split = int(vsplit or tuned["VSPLIT"] or (FUSED_VSPLIT if dv > 128 else 1))
+            split = int(vsplit or tuned["VSPLIT"] or (WIDE_VSPLIT if dv > 256 else FUSED_VSPLIT if dv > 128 else 1))
             while split > 1 and (dv // split) % dc:
                 split //= 2
         grid = (triton.cdiv(columns, cpt), split if fused else parts, R * hkv)
@@ -705,8 +731,9 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
         k = int(blocks.shape[-1])
         bm = max(16, triton.next_power_of_2(g))   # one token's query heads a program
         tuned = _knobs("sparse", key, R * columns)
-        warps = num_warps or _warps(tuned["WARPS"], WARPS, bm, capability)
-        stages = num_stages or tuned["STAGES"] or STAGES
+        rule = (WIDE_WARPS, 1) if max(d, dv) > 256 else (WARPS, STAGES)
+        warps = num_warps or _warps(tuned["WARPS"], rule[0], bm, capability)
+        stages = num_stages or tuned["STAGES"] or rule[1]
         grid = (parts, hkv, R * columns)
         _kernels._sparse_kernel[grid](q, kp, vp, ks, vs, tables, rows, starts, count_ptr, firsts, par, off_ptr,
                                       blocks, blocks.stride(0), k, int(block_size), po, pm, pl, q.stride(0),
@@ -1721,11 +1748,18 @@ def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scale
     key = {"D": d, "HQ": hq, "HKV": hkv, "PAGE": int(page), "KIND": k_kind, "INT8": int(bool(int8_qk))}
     _launch(_kernels._prefill_kernel, "prefill", key, T, lambda tuned: (
         (triton.cdiv(T, tuned["BLOCK_M"]), hq), args,
-        dict(fixed, BLOCK_M=tuned["BLOCK_M"], BLOCK_N=tuned["BLOCK_N"] or (64 if d <= 128 and derived is None else 32),
+        dict(fixed, BLOCK_M=tuned["BLOCK_M"], BLOCK_N=tuned["BLOCK_N"] or _prefill_block(d, derived is None),
              num_warps=tuned["WARPS"],
              # A derived chunk holds a block of rows, their partners and keys in FP32: one stage (speed only, the same bits)
              num_stages=1 if derived is not None else tuned["STAGES"] or (3 if int8_qk else 2))))
     return out
+
+
+def _prefill_block(d, plain=True):
+    """Positions a step of the Triton prompt chunk's online softmax where its BLOCK_N knob is 0: 64 up to 128-wide
+    heads (keys not derived), 32 up to 256, 16 past (a step's keys and values of a 512-wide head then take 32 KiB, two
+    stages within an SM's shared memory)."""
+    return 64 if d <= 128 and plain else 32 if d <= 256 else 16
 
 
 _ragged_plans = {}   # (owner, device, BLOCK_M, rows' tokens, positions and first tokens) -> (block map, metadata)
@@ -1800,7 +1834,7 @@ def prefill_rows(q, key_pages, value_pages, kind, tables, starts, counts, positi
                 fk.stride(0), fv.stride(0))
         return ((blocks.shape[0], hq), args,
                 dict(fixed, map_ptr=blocks, meta_ptr=meta, tab_stride=tables.stride(0), BLOCK_M=tuned["BLOCK_M"],
-                     BLOCK_N=tuned["BLOCK_N"] or (64 if d <= 128 else 32), num_warps=tuned["WARPS"],
+                     BLOCK_N=tuned["BLOCK_N"] or _prefill_block(d), num_warps=tuned["WARPS"],
                      num_stages=tuned["STAGES"] or (3 if int8_qk else 2)))
     _launch(_kernels._prefill_kernel, "prefill", key, T, call)
     return out

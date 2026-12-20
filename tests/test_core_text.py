@@ -371,7 +371,7 @@ class TemplateTests(unittest.TestCase):
                     rendered = template.render(messages, assistant_spans=spans)
                     assert [rendered[s:e] for s, e in spans] == ["a" * number + "<|eot_id|>"], spans
                 results[number] = True
-            except Exception as error:  # reported below
+            except Exception as error:  # noqa: BLE001 - reported below
                 errors.append(error)
         threads = [threading.Thread(target=work, args=(number,)) for number in range(1, 9)]
         for thread in threads:
@@ -405,6 +405,18 @@ class TemplateTests(unittest.TestCase):
                                 ("{{ 'x' * 100000000 }}", "sandbox"), ("{{ 7 ** 100000 }}", "sandbox")):
             with self.subTest(source=source), self.assertRaisesRegex(TemplateError, message):
                 ChatTemplate(source).render([{"role": "user", "content": "x"}])
+
+    def test_a_list_the_template_builds_may_grow_by_append_and_the_inputs_stay_immutable(self):
+        # GGUF chat templates written for llama.cpp's engine build lists with append (a tool's schema rows)
+        built = ChatTemplate("{% set rows = [] %}{% for m in messages %}{% set _ = rows.append(m.role) %}{% endfor %}"
+                             "{{ rows | join(',') }}{% set ns = namespace(r=[]) %}{% set _ = ns.r.append(1) %}{{ ns.r }}")
+        messages = [{"role": "user", "content": "x", "parts": []}, {"role": "assistant", "content": "y"}]
+        self.assertEqual(built.render(messages), "user,assistant[1]")
+        for source in ("{{ messages[0].parts.append(1) }}", "{% set t = tools %}{{ t.append(1) }}",
+                       "{{ messages.append(1) }}", "{% set r = [] %}{{ r.pop() }}", "{% set r = [] %}{{ r.extend([1]) }}"):
+            with self.subTest(source=source), self.assertRaisesRegex(TemplateError, "sandbox"):
+                ChatTemplate(source).render(messages, tools=[{"type": "function"}])
+        self.assertEqual(messages[0]["parts"], [])
 
     def test_the_render_limit_refuses_long_output_and_oversized_single_results(self):
         messages = [{"role": "user", "content": "x"}]

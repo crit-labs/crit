@@ -215,6 +215,27 @@ that implementation needs a rule that holds for every model it touches, recorded
 the reference's identity, with the evidence (for example, a value that `config.json`
 declares and the official code ignores).
 
+## Fail fast
+
+An error stops the step that met it and says its cause ([charter rule 7](CHARTER.md#shape-of-crit)). A slower or
+emptier path is a fault until it is declared and recorded.
+
+- **Catch narrowly.** An `except` names the faults it handles (`OSError` for a file that may be missing, `ImportError`
+  for an optional package, `json.JSONDecodeError` for a record that may be torn). A broad `except Exception` that
+  stays carries `# noqa: BLE001 - REASON` in its line, the reason being why no error there may stop the step: an
+  interpreter's teardown, a telemetry reading that must never stop a round, an optional prebuild the load does again
+  and reports, a check that records the error as its failed state.
+- **Never swallow.** No `except: pass`, `continue` or empty return that turns a fault into "nothing there". An
+  unreadable config, model or record raises with its cause; what was skipped on purpose is recorded where a reader
+  sees it (the engine's facts, the run's records, a result's `unmeasured` with its reason).
+- **Declared fallbacks only.** A plugin's fallback is declared (a kernel's `fallback` in its `plugin.json`, the reasons
+  a plugin's `round_problems()` gives) and recorded in the engine's facts when it is taken (`kernels` with source
+  `fallback` and its reason: `crit_plugins.kernels.load_kernel` and `record_fallback`; `plain_steps` for a round or
+  prompt chunk that runs through `step()`). `crit run`'s serve check refuses a candidate that took a fallback its plan
+  does not name ([fallbacks](RUN_RECORDS.md#fallbacks)).
+- **The lint holds it.** ruff's BLE001 (blind except), S110 (try-except-pass) and S112 (try-except-continue) run in
+  crit's and crit-eval's lint, `kernels/` included.
+
 ## Maintainability
 
 - One code path per concern. When a general mechanism replaces a specific one, delete
@@ -242,6 +263,8 @@ declares and the official code ignores).
 - Is the model-specific part, if there is one, behind a general interface, in its family's package
   (built and tested to the library's standard) or in the engine package?
 - Does the change add a second copy of something crit already has?
+- Does every error stop its step with its cause? Is each `except` as narrow as the fault it handles, each broad one
+  kept with its reason, and each fallback declared and recorded in the engine's facts ([fail fast](#fail-fast))?
 - Does it decide how an engine computes or schedules on the device (a level, a default, a budget, the order of
   requests)? Then it is Core's ([what Core decides](../inference/core/README.md#what-core-decides)), and every other place
   reads Core's answer.

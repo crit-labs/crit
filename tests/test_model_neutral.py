@@ -81,7 +81,7 @@ FAMILIES = ("baichuan", "cohere", "dbrx", "deepseek", "ernie", "exaone", "flash-
 # the word's start, matched in any case but a (?-i:...) part.
 SHAPED = {"falcon": r"falcon(?=[0-9_-]| [0-9]|(?-i:[A-Z]))", "phi": r"phi(?=[0-9-])", "yi": r"yi(?=[-_])"}
 # Words that begin with a family's name and name no model: a quantization format, English words.
-NOT_FAMILIES = ("coherence", "coherency", "coherent", "gptq")
+NOT_FAMILIES = ("coherence", "coherency", "coherent", "gptq", "museum", "museums")
 # Names no English word or common identifier holds: they count anywhere inside a word (codellama, tinyllama).
 ANYWHERE = ("baichuan", "deepseek", "exaone", "gemma", "hunyuan", "inkling", "internlm", "internvl", "llama",
             "minicpm", "mistral", "mixtral", "nanbeige", "nemotron", "qwen", "smollm", "stablelm", "starcoder")

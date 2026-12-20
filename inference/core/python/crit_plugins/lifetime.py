@@ -169,7 +169,7 @@ class Opened:
             try:
                 storage = tensor.untyped_storage()
                 at, nbytes = storage.data_ptr(), storage.nbytes()
-            except Exception:  # noqa: BLE001 - a tensor that cannot be read (freed, another kind) sets nothing aside
+            except Exception:  # noqa: BLE001, S112 - an unreadable tensor sets nothing aside
                 continue
             if not at or at in storages:
                 continue
@@ -254,7 +254,7 @@ class Opened:
         for tensor in self.memory.process_tensors.values():
             try:
                 kept.add(tensor.untyped_storage().data_ptr())
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110 - an unreadable tensor keeps nothing
                 pass
         found, seen = [], set()
         try:
@@ -266,7 +266,7 @@ class Opened:
                 seen.add(at)
                 found.append({"plugin": plugin, "name": name, "bytes": int(storage.nbytes()),
                               "shape": list(tensor.shape), "dtype": str(tensor.dtype).removeprefix("torch.")})
-        except Exception:  # noqa: BLE001 - the walk only names holders; the measurement stands without it
+        except Exception:  # noqa: BLE001, S110 - the walk only names holders
             pass
         return sorted(found, key=lambda row: -row["bytes"])[:TENSORS]
 
@@ -392,7 +392,7 @@ def _edges(holder, target, own):
         try:
             if getattr(holder, name, None) is target:
                 return [(f"{type(holder).__name__}.{name}", holder)]
-        except Exception:  # noqa: BLE001 - an attribute that cannot be read names nothing
+        except Exception:  # noqa: BLE001, S112 - an unreadable attribute names nothing
             continue
     return [(type(holder).__name__, holder)]
 

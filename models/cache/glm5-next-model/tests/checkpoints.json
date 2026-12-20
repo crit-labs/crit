@@ -1,0 +1,15 @@
+{
+  "schema": "crit-model-checkpoints-v1",
+  "layouts": {
+    "safetensors (the release's names)": [
+      "models/cache/glm5-next-model/tests/test_device.py::Glm5Tests",
+      "models/cache/glm5-next-model/tests/test_device.py::SparseGlm5Tests"
+    ],
+    "safetensors (a release's own tensor names, which names rules map back)": [
+      "models/cache/glm5-next-model/tests/test_device.py::RespelledGlm5Tests"
+    ],
+    "GGUF": [
+      "models/cache/glm5-next-model/tests/test_device.py::GgufGlm5Tests"
+    ]
+  }
+}

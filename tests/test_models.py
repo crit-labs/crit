@@ -184,12 +184,52 @@ class ConfigTests(unittest.TestCase):
         ngram = models.tiny_config({"model_type": "x", "ngram_vocab_size_base": 1 << 22, "ple_embed_dim": 4096,
                                     "ngram_size": 3})
         self.assertEqual((ngram["ngram_vocab_size_base"], ngram["ple_embed_dim"], ngram["ngram_size"]), (48, 64, 3))
+        # low-rank output and a sparse-attention indexer's sizes: a full-size indexer is most of a tiny layer
+        sparse = models.tiny_config({"model_type": "x", "o_lora_rank": 1024, "index_n_heads": 64,
+                                     "index_head_dim": 128, "index_topk": 512})
+        self.assertEqual([sparse[k] for k in ("o_lora_rank", "index_n_heads", "index_head_dim", "index_topk")],
+                         [32, 4, 16, 512])
         # a multimodal release's text config under llm_config, its layers counted by their kinds' list alone
         nested = models.tiny_config({"model_type": "x", "llm_config": {
             "hidden_size": 4096, "layers_block_type": ["mamba", "moe", "attention"] * 4}})
         self.assertEqual(nested["llm_config"]["layers_block_type"], ["mamba", "moe", "attention", "mamba"])
         self.assertEqual(nested["llm_config"]["hidden_size"], 64)
         self.assertNotIn("num_hidden_layers", nested["llm_config"])
+
+    def test_a_tiny_config_shrinks_a_vision_tower_drops_the_quantization_and_moves_special_ids_in(self):
+        config = {"model_type": "x", "image_token_id": 200092,
+                  "quantization_config": {"quant_method": "modelopt"},
+                  "text_config": {"hidden_size": 4096, "num_hidden_layers": 12, "vocab_size": 202048,
+                                  "layer_types": ["sliding_attention"] * 12, "bos_token_id": 200000,
+                                  "eos_token_id": 200001, "pad_token_id": 200018},
+                  "vision_config": {"hidden_size": 1536, "num_hidden_layers": 50, "num_attention_heads": 16,
+                                    "layer_types": ["window_attention"] * 50}}
+        generation = {"eos_token_id": [200001, 200008], "pad_token_id": 200018}
+        small = models.tiny_config(config, others=[generation])
+        self.assertNotIn("quantization_config", small)
+        vision = small["vision_config"]
+        self.assertEqual((vision["hidden_size"], vision["num_hidden_layers"], len(vision["layer_types"])), (64, 4, 4))
+        text = small["text_config"]
+        # every special id past the 256 rows moved to the top ones, in order, the same id to the same row
+        # (the generation config's ends among them)
+        self.assertEqual((text["bos_token_id"], text["eos_token_id"], text["pad_token_id"], small["image_token_id"]),
+                         (251, 252, 254, 255))
+        self.assertEqual(generation, {"eos_token_id": [252, 253], "pad_token_id": 254})
+
+    def test_the_plain_selection_fills_every_slot_the_model_plugin_requires(self):
+        # A plugin that runs a recurrence (a convolution in its compressor) without linear-attention layers, or routes
+        # without the config's expert keys, names the slots it requires; the selection fills them.
+        from types import SimpleNamespace
+        dense = SimpleNamespace(moe=None, layer_kinds=lambda: ["full_attention"])
+        with mock.patch.object(models, "_config", return_value=dense):
+            plain = models.selection_for("model", "mine")
+            self.assertNotIn("recurrence", plain)
+            use = models.selection_for("model", "mine", ["norms", "recurrence", "router"])
+            self.assertEqual((use["recurrence"], use["router"], use["experts"]),
+                             ("sequential-recurrence", "topk-router", "experts-reference"))
+            self.assertEqual({k: v for k, v in use.items() if k in plain}, plain)
+            with self.assertRaisesRegex(ValueError, "requires the drafter slot, which has no plain plugin"):
+                models.selection_for("model", "mine", ["drafter"])
 
     def test_a_tensor_pattern_numbers_layers_and_experts_alike(self):
         self.assertEqual(models.pattern("model.layers.12.mlp.experts.3.up_proj.weight"),
@@ -218,6 +258,19 @@ class FamilyReadsTests(unittest.TestCase):
 
 
 class TinyTests(unittest.TestCase):
+    @unittest.skipIf(transformers is None, "torch and transformers")
+    def test_a_lone_gguf_shrinks_from_the_files_its_metadata_derives(self):
+        from gguf_writer import gguf_bytes
+        from test_core_source import TENSORS, metadata
+        with tempfile.TemporaryDirectory() as folder:
+            gguf = Path(folder) / "model-Q8_0.gguf"
+            gguf.write_bytes(gguf_bytes(metadata("llama"), TENSORS))
+            tiny = models.tiny(gguf, Path(folder) / "tiny")
+            config = json.loads((tiny / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual((config["hidden_size"], config["num_hidden_layers"]), (64, 2))
+            for name in ("tokenizer.json", "tokenizer_config.json", "generation_config.json", "model.safetensors"):
+                self.assertTrue((tiny / name).is_file(), name)
+
     def test_a_tiny_checkpoint_inspects_and_its_composed_engine_scores_as_its_reference(self):
         if os.environ.get("CRIT_CORE_STEP_LIBRARY") is None and not (ROOT / "build").is_dir():
             from crit_plugins.testing import unchecked

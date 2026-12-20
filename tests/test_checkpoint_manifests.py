@@ -64,6 +64,14 @@ class LayerCutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "neither num_hidden_layers"):
             layer_cut.default_layers({"hidden_size": 8})
 
+    def test_a_cut_keeps_the_letters_of_its_layers_in_a_layer_type_pattern(self):
+        from crit.preflight import cut as layer_cut
+        config = {"model_type": "hybrid", "num_hidden_layers": 6, "hidden_size": 8, "n_routed_experts": 4,
+                  "num_experts_per_tok": 2, "hybrid_override_pattern": "MEMEM*"}
+        self.assertEqual(layer_cut.default_layers(config), [0, 1, 2, 3, 4, 5])
+        cut = layer_cut.Cut([0, 1, 5], 6).config(config)
+        self.assertEqual((cut["hybrid_override_pattern"], cut["num_hidden_layers"]), ("ME*", 3))
+
     def test_a_cut_keeps_its_layers_byte_for_byte_and_rewrites_every_layer_reference(self):
         import json
         import os

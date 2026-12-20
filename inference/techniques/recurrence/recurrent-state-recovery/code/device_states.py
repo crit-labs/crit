@@ -94,10 +94,16 @@ class StatePool:
     room kept, with none open the room past sequence 0), so a pool sized for every sequence an engine may serve at
     once takes device memory for those that are open; sequence 0, which a padding prompt chunk reads and writes
     back, and the spare sequence stay backed.
-    Where the driver has no virtual memory API the pool is one allocation as before."""
+    Where the driver has no virtual memory API the pool is one allocation as before.
+    decay_keys: each token's decay is a vector over the state's key rows ([tokens][heads][keys] log decays, a
+    channel-wise forget gate) instead of one value a head: the state's rows decay each by its own
+    factor before the delta rule reads them. Such a pool runs the torch formula (recurrent-scans' rows decay per head)
+    and its long prompt rows the chunked form in torch (chunked_kind "kda"); its stash keeps each token's decay
+    vector."""
 
     def __init__(self, layers, heads, keys, values, device, sequences=None, widest=0, conv=None, key_heads=None,
-                 rows=None, commit="deferred", kernels=None, elastic=False, owner="recurrent-state-recovery"):
+                 rows=None, commit="deferred", kernels=None, elastic=False, owner="recurrent-state-recovery",
+                 decay_keys=False):
         import torch
         if commit not in COMMITS:
             raise ValueError(f"commit is one of {', '.join(COMMITS)}, not {commit!r}")
@@ -114,7 +120,8 @@ class StatePool:
         self.device = torch.device(device)
         self.sequences = 64 if sequences is None else int(sequences)
         self.widest, self.capacity, self.commit = int(widest), int(widest) + 1, commit
-        self.kernels = kernels if self.device.type == "cuda" else None
+        self.decay_keys = bool(decay_keys)
+        self.kernels = kernels if self.device.type == "cuda" and not self.decay_keys else None
         self.round_rows = self.sequences if rows is None else int(rows)
         count, n = len(self.layers), self.sequences
         # The spare sequence (index n) where the round rows of unbound slots write: the counts' always (the commit
@@ -129,7 +136,7 @@ class StatePool:
             halves, conv_blocks = 2, self.kernels.pool_conv_blocks(int(conv[0])) if conv else 0
         else:                          # the torch formula's: one count, one half
             self.blocks = 1
-            self.half = self.capacity * (key_heads * keys + heads + heads * values)
+            self.half = self.capacity * (key_heads * keys + heads * (keys if self.decay_keys else 1) + heads * values)
             halves, conv_blocks = 1, 1
         slots, unit = n + max(spare, int(commit == "checkpoints")), heads * keys * values * 4
         self.channels = self.width = self.span = 0
@@ -647,6 +654,8 @@ def chunked_kind(pool, geometry, prompt):
     "tensor_cores", keys 64 or 128, values a multiple of 16), "two_pass" (its FP32 prefill, values a multiple of 64), or
     None (the scan: also every row with prompt "scan", the plugins' prompt_rows)."""
     from crit_plugins.primitives import rule
+    if getattr(pool, "decay_keys", False):   # a decay a key row: the chunked form in torch, on any device
+        return None if prompt == "scan" or rule(geometry) not in CHUNKED_RULES else "kda"
     if pool.device.type != "cuda" or prompt == "scan" or rule(geometry) not in CHUNKED_RULES:
         return None   # a rule with no chunked kernel here (the linear rule, Mamba-2): its prompt rows run the scan
     if prompt == "fla" and geometry["normalize_keys"] == geometry["normalize_queries"] and geometry["epsilon"] == 1e-6:
@@ -708,6 +717,7 @@ CHUNKED_ARITHMETIC = {
     "two_pass": "recurrent-scans' two-pass prefill (delta-prefill-rb): FP32 on CUDA cores",
     "tensor_cores": "recurrent-scans' chunked WY prefill on tensor cores (delta-prefill-tc): FP16 operands rounded once a "
                     "chunk, FP32 accumulation and state; values and states within FP16's range",
+    "kda": "the chunked delta rule with a decay a key row (the WY form, chunks of 64) in torch, FP32",
     "chunk_rows": "recurrent-scans' chunk-aligned exact form (delta-chunk-rows) for every row, decode and verify too: "
                   "delta-prefill-tc's arithmetic over each sequence's tokens since its last 64-aligned position, so "
                   "a prompt row has the bits of decoding its tokens",
@@ -901,6 +911,8 @@ def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, ex
         state = pool.states[li, i]
         if chunked == "fla":
             final = _fla(torch, q[span], k[span], v[span], g[span], b[span], state, geometry, chunk_fp32, out[span])
+        elif chunked == "kda":
+            final = _kda(torch, q[span], k[span], v[span], g[span], b[span], state, geometry, out[span], pool)
         else:
             final = _two_pass(pool, q[span], k[span], v[span], g[span], b[span], state, geometry, out[span],
                               chunked == "tensor_cores")
@@ -977,7 +989,7 @@ def _prompt_state(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, prompt, 
         return out
     # The torch formula steps through the bucket: a padding token's decay exp(0) = 1 and beta 0 leave the state's bits.
     valid = batch.valid_t[:, None]
-    g, b = torch.where(valid, g, 0.0), torch.where(valid, b, 0.0)
+    g, b = torch.where(valid.view(-1, *[1] * (g.dim() - 1)), g, 0.0), torch.where(valid, b, 0.0)
     final = torch.empty(1, pool.heads * pool.keys * pool.values, dtype=torch.float32, device=pool.device)
     _torch_state(pool, li, pool.prompt_index, FINAL, 0, batch.bucket, (q, k, v, g, b), args, out, final, 0)
     pool.states[li].index_copy_(0, pool.prompt_index, final.view(1, pool.heads, pool.keys, pool.values))
@@ -991,7 +1003,7 @@ def _prompt_chunked(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, chunke
     final state scattered back (padding alone writes back what it read)."""
     torch = pool.torch
     valid = batch.valid_t[:, None]
-    g, b = torch.where(valid, g, 0.0), torch.where(valid, b, 0.0)
+    g, b = torch.where(valid.view(-1, *[1] * (g.dim() - 1)), g, 0.0), torch.where(valid, b, 0.0)
     if pool.kernels is not None:
         pool.kernels.pool_delta(out, pool.states, pool.stash, pool.control, None, q, k, v, g, b, meta=pool.prompt_flush,
                                 rows=1, kind=STASH, layer=li, capacity=pool.capacity, epsilon=args[0], scale=args[1],
@@ -1002,6 +1014,8 @@ def _prompt_chunked(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, chunke
     state = pool.states[li].index_select(0, pool.prompt_index)[0]
     if chunked == "fla":
         final = _fla(torch, q, k, v, g, b, state, geometry, chunk_fp32, out)
+    elif chunked == "kda":
+        final = _kda(torch, q, k, v, g, b, state, geometry, out, pool)
     else:
         final = _two_pass(pool, q, k, v, g, b, state, geometry, out, chunked == "tensor_cores")
     final = torch.where(pool.prompt_real[:, None, None], final, state)
@@ -1018,6 +1032,62 @@ def _fla(torch, q, k, v, g, b, state, geometry, chunk_fp32, out):
                                       use_qk_l2norm_in_kernel=geometry["normalize_keys"])
     out.copy_(o[0])
     return final[0].float()
+
+
+KDA_CHUNK = 64        # the chunked form's chunk, in tokens
+KDA_GROUP = 64 << 20  # the most bytes the chunked form's pairwise decays hold at once
+
+
+def _kda(torch, q, k, v, g, b, state, geometry, out, pool):
+    """A prompt row of a pool that decays each key row (decay_keys) in the chunked form: the delta rule with a decay
+    vector a token over chunks of KDA_CHUNK tokens (the WY representation: within a chunk the pairwise decays
+    exp(G_i - G_j) of the cumulative log decays G, never their parts, so nothing overflows; across chunks the state),
+    all in FP32. q, k [tokens][key heads][keys], v [tokens][heads][values], g [tokens][heads][keys], b [tokens][heads];
+    state [heads][keys][values] is not written. Returns the state after the row; the outputs go to out."""
+    eps, ratio = geometry["epsilon"], pool.heads // pool.key_heads
+    q = _normal(torch, q.float(), eps, geometry["normalize_queries"]) * geometry["query_scale"]
+    k = _normal(torch, k.float(), eps, geometry["normalize_keys"])
+    if ratio > 1:
+        q, k = q.repeat_interleave(ratio, 1), k.repeat_interleave(ratio, 1)
+    tokens, c = v.shape[0], KDA_CHUNK
+    n = -(-tokens // c)
+    pad = n * c - tokens
+
+    def chunks(x):   # [tokens][heads][...] -> [heads][chunks][c][...]
+        x = x.float().transpose(0, 1)
+        if pad:
+            x = torch.nn.functional.pad(x, (0, 0) * (x.dim() - 2) + (0, pad))
+        return x.reshape(x.shape[0], n, c, *x.shape[2:])
+    q, k, v, b = chunks(q), chunks(k), chunks(v), chunks(b[..., None])[..., 0]
+    G = chunks(g).cumsum(dim=2)                                     # [heads][chunks][c][keys]
+    heads, keys = G.shape[0], G.shape[-1]
+    kb = k * b[..., None]
+    lower = torch.tril(torch.ones(c, c, dtype=torch.bool, device=v.device), diagonal=-1)
+    causal = torch.tril(torch.ones(c, c, dtype=torch.bool, device=v.device))
+    A = torch.empty(heads, n, c, c, dtype=torch.float32, device=v.device)   # k_beta_i . k_j decayed, j < i
+    Q = torch.empty_like(A)                                                  # q_i . k_j decayed, j <= i
+    step = max(1, KDA_GROUP // (heads * c * c * keys * 4))
+    for first in range(0, n, step):
+        part = slice(first, min(first + step, n))
+        Gp = G[:, part]
+        decay = (Gp[:, :, :, None, :] - Gp[:, :, None, :, :]).masked_fill(~causal[..., None], float("-inf")).exp()
+        kp = k[:, part][:, :, None, :, :] * decay
+        A[:, part] = (kb[:, part][:, :, :, None, :] * kp).sum(-1).masked_fill(~lower, 0.0)
+        Q[:, part] = (q[:, part][:, :, :, None, :] * kp).sum(-1).masked_fill(~causal, 0.0)
+    eye = torch.eye(c, dtype=torch.float32, device=v.device)
+    T = torch.linalg.solve_triangular(eye + A, eye.expand_as(A), upper=False, unitriangular=True)
+    u = T @ (v * b[..., None])                                      # the chunk's values against its own keys
+    w = T @ (kb * G.exp())                                          # and the keys that read the state before it
+    S = state.float().clone()
+    found = torch.empty(heads, n, c, v.shape[-1], dtype=torch.float32, device=v.device)
+    for i in range(n):
+        Gi = G[:, i]
+        fresh = u[:, i] - w[:, i] @ S
+        found[:, i] = (q[:, i] * Gi.exp()) @ S + Q[:, i] @ fresh
+        last = Gi[:, -1]                                            # [heads][keys]
+        S = S * last.exp()[:, :, None] + (k[:, i] * (last[:, None, :] - Gi).exp()).transpose(-1, -2) @ fresh
+    out.copy_(found.reshape(heads, n * c, -1)[:, :tokens].transpose(0, 1))
+    return S
 
 
 def _two_pass(pool, q, k, v, g, b, state, geometry, out, tensor_cores=False):
@@ -1136,10 +1206,13 @@ def _final_store(pool, li, count, dtype):
 
 # -- the torch formula (the fallback, and the CPU's) -------------------------------------------------------------------
 def _views(pool, half):
-    """key [capacity][key heads][keys], decay [capacity][heads], delta [capacity][heads][values] of a stash half."""
+    """key [capacity][key heads][keys], decay [capacity][heads] ([capacity][heads][keys] where the pool decays a key
+    row each: decay_keys), delta [capacity][heads][values] of a stash half."""
     c, kh, h = pool.capacity, pool.key_heads, pool.heads
-    a, b = c * kh * pool.keys, c * h
-    return (half[:a].view(c, kh, pool.keys), half[a:a + b].view(c, h), half[a + b:a + b + c * h * pool.values].view(c, h, pool.values))
+    rows = pool.keys if getattr(pool, "decay_keys", False) else 1
+    a, b = c * kh * pool.keys, c * h * rows
+    decay = half[a:a + b].view(c, h, rows) if rows > 1 else half[a:a + b].view(c, h)
+    return (half[:a].view(c, kh, pool.keys), decay, half[a + b:a + b + c * h * pool.values].view(c, h, pool.values))
 
 
 def _replay(pool, torch, S, key, decay, delta, n):
@@ -1148,8 +1221,11 @@ def _replay(pool, torch, S, key, decay, delta, n):
     ratio = pool.heads // pool.key_heads
     for c in range(pool.capacity):
         kc = key[..., c, :, :].repeat_interleave(ratio, dim=-2)
-        e, d = decay[..., c, :], delta[..., c, :, :]
-        step = S * e[..., :, None, None] + kc[..., :, :, None] * d[..., :, None, :]
+        d = delta[..., c, :, :]
+        if getattr(pool, "decay_keys", False):   # each key row its own factor
+            step = S * decay[..., c, :, :, None] + kc[..., :, :, None] * d[..., :, None, :]
+        else:
+            step = S * decay[..., c, :][..., :, None, None] + kc[..., :, :, None] * d[..., :, None, :]
         S = torch.where(n > c, step, S)
     return S
 
@@ -1183,7 +1259,18 @@ def _torch_state(pool, li, index, kind, first=0, count=0, inputs=None, args=None
         iq = (1.0 / torch.sqrt((qv * qv).sum(-1) + epsilon) if normalize_queries else torch.ones_like(qv[:, 0])) * scale
         kn = kv * ik[:, None]                                       # [key heads][keys]
         kh, qh = kn.repeat_interleave(ratio, 0), (qv * iq[:, None]).repeat_interleave(ratio, 0)
-        e = torch.exp(g[at].double()).float()                       # [heads]
+        e = torch.exp(g[at].double()).float()                       # [heads], or [heads][keys] (decay_keys)
+        if e.dim() == 2:   # a decay a key row: the rows decayed first, then the delta rule over them
+            S = S * e[:, :, None]
+            x = (kh[:, :, None] * S).sum(1)
+            d = b[at][:, None] * (v[at].float() if linear else v[at].float() - x)
+            out[at] = (qh[:, :, None] * S).sum(1) + (qh * kh).sum(-1)[:, None] * d
+            S = S + kh[:, :, None] * d[:, None, :]
+            if kind in (STASH, RECOMPUTE) and t < pool.capacity:
+                key[t], decay[t], delta[t] = kn, e, d
+            if kind == CHECKPOINTS and t < pool.capacity:
+                scratch[slot, t + 1] = S.reshape(-1)
+            continue
         x = (kh[:, :, None] * S).sum(1)                             # k . S, [heads][values]
         y = (qh[:, :, None] * S).sum(1)
         d = b[at][:, None] * (v[at].float() if linear else v[at].float() - e[:, None] * x)
