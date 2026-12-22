@@ -150,9 +150,9 @@ def _bytes_per_pass(room, model):
         return found, "headroom.bytes_per_pass"
     from crit_core.model import ModelSourceError
     try:
-        from crit_eval import EVAL_DIR
         from crit_eval.limits.context import pass_bytes
-        settings = json.loads((EVAL_DIR / "protocol.json").read_text(encoding="utf-8"))["context"]
+        from .records import eval_context
+        settings = eval_context()
         found = _positive(pass_bytes(Path(model), float(settings["kv_bytes_per_element"])))
     except (ImportError, ModelSourceError):  # no Eval installed, or no model at the run's path on this host: unknown
         found = None
@@ -538,12 +538,17 @@ def load(root, run, plan_id):
 
 
 def links(root):
-    """plan_id -> the candidate created from it."""
+    """plan_id -> the candidate created from it (the newest, where fixes made several)."""
+    return {plan_id: found[-1] for plan_id, found in built_from(root).items()}
+
+
+def built_from(root):
+    """plan_id -> every candidate created from it, oldest first."""
     linked = {}
     for path in sorted(safe_path(root, "candidates").glob("candidate-*/candidate.json")):
         plan_id = read_json(path).get("plan_id")
         if plan_id is not None:
-            linked[plan_id] = path.parent.name
+            linked.setdefault(plan_id, []).append(path.parent.name)
     return linked
 
 
@@ -551,10 +556,12 @@ def summaries(root, run):
     """The run's plans for state.json: superseded plans stay listed with what replaced them."""
     plans = [load(root, run, path.parent.name) for path in plan_paths(root)]
     replaced = {plan["supersedes"]: plan["plan_id"] for plan in plans if plan.get("supersedes")}
-    linked = links(root)
+    linked = built_from(root)
     return [{"plan_id": plan["plan_id"], "segment_id": plan["segment_id"], "parent_candidate_id": plan["parent_candidate_id"],
              "decision": plan["decision"], "supersedes": plan.get("supersedes"), "superseded_by": replaced.get(plan["plan_id"]),
-             "candidate_id": linked.get(plan["plan_id"]), "retroactive": plan.get("retroactive", False)} for plan in plans]
+             "candidate_id": (linked.get(plan["plan_id"]) or [None])[-1],
+             "candidate_ids": linked.get(plan["plan_id"], []), "retroactive": plan.get("retroactive", False)}
+            for plan in plans]
 
 
 def retroactive(root, run):
@@ -567,7 +574,7 @@ CRIT_FIELDS = {"plan_id", "segment_id", "created_at", "request_sha256", "inputs"
 
 
 OPTIONAL = {"supersedes", "estimated_limits", "forecast_justification", "weakest", "review", "prompt_activations",
-            "round", "engine", "kv_bytes_per_token", "retroactive", "options", "fallbacks"}
+            "round", "engine", "kv_bytes_per_token", "retroactive", "options", "fallbacks", "upgrade"}
 # A plan for an external engine (crit.run.external) says so: its candidate declares configuration.engine, and its rungs
 # name levers by technique or kernel taken into the engine's own code, not by plugin.
 EXTERNAL = "external"
@@ -729,6 +736,10 @@ def _fields(data):
         fallbacks_field(data["fallbacks"])
     if "forecast_justification" in data:
         text(data["forecast_justification"], "forecast_justification", 8000)
+    if "upgrade" in data:
+        # A route upgrade's candidate (crit engine upgrade) moves an engine's route only once it qualifies, which takes
+        # the certified Eval, so it takes the full Eval whatever its rung.
+        text(data["upgrade"], "upgrade (the engine route this candidate upgrades, MODEL or MODEL:NAME)", 200)
     if "review" in data:
         review = data["review"]
         keys(review, {"plan_id", "kpis", "levers", "lesson"})
@@ -1168,7 +1179,7 @@ def build(root, run, bounds, data, status_for=None):
     # This plan's candidate is the next one on the ladder (a revision plans the same one again); the segment's last
     # budgeted candidate gets the full Eval, and an origin engine's import a small one, so the run has a baseline.
     budget = bounds["limits"]["candidate_budget"]
-    last = sum(found == bounds["segment_id"] for found in counted.values()) + 1 >= budget
+    last = sum(found == bounds["segment_id"] for found in counted.values()) + 1 >= budget or "upgrade" in data
     inputs["objective"] = objective(len(counted) + 1, last, origin=first and "origin_engine" in run["spec"],
                                     external=external)
     plan = SimpleNamespace(

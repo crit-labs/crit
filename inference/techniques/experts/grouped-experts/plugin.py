@@ -10,6 +10,7 @@ token count captures in a CUDA graph (after one eager call at that count); every
 the plugin's life. In a captured prompt chunk (prompts:experts) the padding's routes, ids -1 as the model masks them,
 read no expert and add nothing. With activations nvfp4 each NVFP4 layer runs as its stored matrices declare: W4A4
 where they carry input_scale, W4A16 where they do not (the facts name each layer's)."""
+import inspect
 import json
 import threading
 from pathlib import Path
@@ -104,12 +105,14 @@ class GroupedExperts:
         if self.prompt_arithmetic == self.arithmetic and self.arithmetic != "auto":
             self.prompt_arithmetic = "same"
         self.speed = speed
-        # FP4 prompt calls' items: fp4-prompt's 32 routes, fp4-tile's 64 (the block tile), or auto: the faster of the
-        # two in the engine's sweep report on this device, fp4-tile where there is none (_prompt_items)
+        # FP4 prompt calls' items: fp4-prompt's 32 routes, fp4-tile's 64 (the block tile), fp4-wide's 128, or auto: the
+        # fastest in the engine's sweep report on this device, by the routes an expert where there is none (_prompt_items)
         self.prompt_items = options.get("prompt_items", "auto")
         if self.prompt_items not in PROMPT_ITEMS:
             raise ValueError(f"grouped-experts: prompt_items is one of {', '.join(PROMPT_ITEMS)}, not "
                              f"{self.prompt_items!r}")
+        # prompt calls' route rows until the combine: auto, in 16 bits where _half allows it; fp32
+        self.prompt_routes, self.half_routes = options.get("prompt_routes", "auto"), False
         self.items_chosen = {}   # (hidden, inter, tokens) -> the structure an FP4 prompt call's items run, and why
         self.activation, self.caps = "silu", None   # the blocks' gate (activate)
         self.workspace_bytes = int(options["workspace_mib"]) << 20
@@ -135,6 +138,7 @@ class GroupedExperts:
         if options["kernel"] and self._cuda():
             from crit_plugins.kernels import load_kernel
             self.kernel = load_kernel(KERNEL, folder=HERE)
+            self.half_routes = "half" in inspect.signature(self.kernel.Workspace.__init__).parameters
         if "auto" in (self.arithmetic, self.prompt_arithmetic) and speed and self.kernel is not None:
             # fp4-row and fp4-row2 run on the FP4 MMAs
             self.own_cores = frozenset(a for a in TENSOR_CORES if getattr(
@@ -844,13 +848,14 @@ class GroupedExperts:
             self.prompt_chosen[layer] = arithmetic
         step = self._step(top, hidden, inter, experts, a4, arithmetic, format)
         if tokens > step:   # a long prompt chunk in parts: every route keeps its bits whatever part it falls in
-            y = torch.empty(tokens * top, hidden, dtype=torch.float32, device=x.device)
+            y = torch.empty(tokens * top, hidden, device=x.device,
+                            dtype=torch.bfloat16 if self._half(arithmetic, prompt) else torch.float32)
             for t0 in range(0, tokens, step):
                 part = self.route_outputs(layer, x[t0:t0 + step], ids[t0:t0 + step], store, slots, format,
                                           prompt=prompt)
                 y[t0 * top:(t0 + step) * top] = part
             return y
-        ws = self._workspace(tokens, top, experts, hidden, inter, x.device, arithmetic)
+        ws = self._workspace(tokens, top, experts, hidden, inter, x.device, arithmetic, self._half(arithmetic, prompt))
         if self.kernel is not None and x.is_cuda:
             xb = x if x.dtype == torch.bfloat16 and x.is_contiguous() else x.to(torch.bfloat16).contiguous()
             return self.kernel.route_outputs(xb, ids if route is not None else ids.contiguous(), store, slots,
@@ -933,15 +938,19 @@ class GroupedExperts:
     def _prompt_items(self, tokens, top, experts, hidden, inter, arithmetic):
         """(width, tile) of a call's items: None, False (the kernel's width_for) but for an FP4 prompt-sized call
         (8 routes an expert or more, an FP4 tensor-core arithmetic), whose items prompt_items picks: fp4-prompt
-        (32), fp4-tile (64 through the block tile), or auto: the one the engine's sweep report on this device timed
-        faster at the call's tokens over both passes (crit_kernels.select.fastest), fp4-tile without a report (on
-        an RTX 5090 its untuned build took 0.73-0.99x fp4-prompt's time over a layer's two passes from 128 to 8,192
-        tokens, at 2,560 x 640 and 2,048 x 768)."""
+        (32), fp4-tile (64 through the block tile), fp4-wide (128, on the experts it takes: _wide; others run
+        fp4-tile), or auto: the one the engine's sweep report on this device timed fastest at the call's tokens over
+        both passes (crit_kernels.select.fastest). Without a report of them all: fp4-wide from WIDE_ROUTES routes an
+        expert (on an RTX 5090, 2,048 x 512, 0.96-1.01x fp4-tile's time at 16, 0.90-0.93x at 64, 0.72-0.76x at 128),
+        else fp4-tile (0.73-0.99x fp4-prompt's from 128 to 8,192 tokens at 2,560 x 640 and 2,048 x 768)."""
         if arithmetic not in FP4_MMA or tokens * top < 8 * experts:
             return None, False
         chosen, why = self.prompt_items, "the prompt_items option"
         if chosen == "auto":
-            chosen, why = "fp4-tile", "no sweep report of both structures on this device"
+            wide = self._wide(hidden, inter, arithmetic)
+            names = ["fp4-prompt", "fp4-tile"] + (["fp4-wide"] if wide else [])
+            chosen = "fp4-wide" if wide and tokens * top >= WIDE_ROUTES * experts else "fp4-tile"
+            why = "no sweep report of every structure on this device"
             report = _report(self.device)
             if report is not None:
                 from crit_kernels import select
@@ -950,14 +959,23 @@ class GroupedExperts:
                     passes = [select.times(report, structure, {"gate_up": g, "hidden": hidden, "inter": inter})
                               for g in (1, 0)]
                     return {r: passes[0][r] + passes[1][r] for r in set(passes[0]) & set(passes[1])}
-                found = select.fastest([("fp4-prompt", both("fp4-prompt")), ("fp4-tile", both("fp4-tile"))], tokens,
-                                       default=None)
+                found = select.fastest([(name, both(name)) for name in names], tokens, default=None)
                 if found is not None:
-                    chosen, why = found, "the sweep report's faster at these tokens"
+                    chosen, why = found, "the sweep report's fastest at these tokens"
+        elif chosen == "fp4-wide" and not self._wide(hidden, inter, arithmetic):
+            chosen, why = "fp4-tile", "fp4-wide does not take these experts"
         self.items_chosen[(hidden, inter, tokens)] = {"structure": chosen, "by": why}
-        return (64, True) if chosen == "fp4-tile" else (32, False)
+        return PROMPT_WIDTHS[chosen]
 
-    def _workspace(self, tokens, top, experts, hidden, inter, device, arithmetic=None):
+    def _wide(self, hidden, inter, arithmetic):
+        """Whether the kernel's fp4-wide items take a call: W4A4 at the experts' input scales, on bundles it reads
+        (grouped_experts.wide_fits, as wide_fits reads a kernel layout)."""
+        if arithmetic != "fp4" or not hasattr(self.kernel, "wide_fits") or hidden % 256 or inter % 256:
+            return False
+        parts = self.layout("nvfp4", hidden, inter)["components"]
+        return all(offset % 16 == 0 for offset, *_ in parts.values())
+
+    def _workspace(self, tokens, top, experts, hidden, inter, device, arithmetic=None, half=False):
         """The kept workspace of a call's shape, made at its first call, its items as _prompt_items gives the call's
         arithmetic. The key holds the items (width, tile) too: an FP4 prompt call's items (64-route tiles) and
         another arithmetic's of the same shape (a W4A16 MTP layer beside W4A4 trunk layers) are other buffers, and a
@@ -970,6 +988,7 @@ class GroupedExperts:
         past the step: Core's step arena)."""
         cuda = self.kernel is not None and str(device).startswith("cuda")
         items = self._prompt_items(tokens, top, experts, hidden, inter, arithmetic) if cuda else (None, False)
+        items = (*items, bool(half and cuda))
         key = (tokens, top, experts, hidden, inter, str(device), items)
         if key in self.captured and not capturing():
             found = self._within(tokens, key, arithmetic) if tokens * top > 1024 else None
@@ -997,8 +1016,9 @@ class GroupedExperts:
     def _made(self, tokens, top, experts, hidden, inter, device, items, cuda):
         """A new workspace of a call's shape and items."""
         if cuda:
-            width, tile = items
-            return self.kernel.Workspace(tokens, top, experts, hidden, inter, device, width=width, tile=tile)
+            width, tile, half = items
+            return self.kernel.Workspace(tokens, top, experts, hidden, inter, device, width=width, tile=tile,
+                                         **({"half": True} if half else {}))
         return _TorchWorkspace(tokens, top, hidden, device)
 
     def _within(self, tokens, key, arithmetic=None):
@@ -1041,6 +1061,23 @@ class GroupedExperts:
                             "path": "kernel" if self.kernel is not None else "torch",
                             "row_invariance": {"rows": True, "prompt_rows": True}}}
 
+    def _half(self, arithmetic, prompt):
+        """Whether a call keeps its routes' rows in BF16 until the combine (prompt_routes): a prompt chunk's on the fp4 and fp8
+        arithmetics, where the engine asks its prompt rows row-exact or less (a decoded token's rows stay FP32, so the two
+        phases' bits part) and the kernel has them. Decided by the phase, never the chunk's length: a token's bits stay
+        its own."""
+        from crit_plugins.kernels import asks
+        return bool(prompt and self.prompt_routes == "auto" and self.speed and arithmetic in ("fp4", "fp8")
+                    and asks("prompt") in ("row-exact", "repeatable") and self.half_routes)
+
+    def _halves(self):
+        """Whether a layer the plugin has runs its prompt rows' routes in BF16 (_half)."""
+        if self.arithmetic != "auto":
+            return self._half(self.arithmetic, True)
+        nvfp4 = any(self.declared.values()) or any(self.paths.values())
+        fp8 = any(entry["format"] in TENSOR_CORES["fp8"][0] for entry in self.layers.values())
+        return any(has and a in self.own_cores and self._half(a, True) for a, has in (("fp4", nvfp4), ("fp8", fp8)))
+
     def _prompts_may_split(self):
         """Whether auto may give prompt rows another arithmetic than decode rows': in quality mode speed where the
         engine asks its prompt rows no more than row-exact (the engine's policy, active around each call)."""
@@ -1066,7 +1103,7 @@ class GroupedExperts:
             return {"decode": None, "prompt": None}   # no rows computed yet
         if self.arithmetic == "declared":
             return {"decode": "declared", "prompt": "declared"}
-        if self._prompts_apart():   # a prompt row's bits its own, not the decoded route's
+        if self._prompts_apart() or self._halves():   # a prompt row's bits its own, not the decoded route's
             return {"decode": "row-exact", "prompt": "row-exact"}
         return {"decode": "row-exact", "prompt": "exact"}   # tensor and fp4: prompt structures with the decode's bits
 
@@ -1085,6 +1122,7 @@ class _KernelWithin:
         self.parent, self.tokens, self.top = parent, int(tokens), parent.top
         self.experts, self.routes = parent.experts, self.tokens * parent.top
         self.width, self.capacity, self.tile = parent.width, parent.capacity, getattr(parent, "tile", False)
+        self.half = getattr(parent, "half", False)
         self.item_slot, self.item_routes, self.item_count = parent.item_slot, parent.item_routes, parent.item_count
         self.h, self.y = parent.h[:self.routes], parent.y[:self.routes]
         self.ones = parent.ones[:self.routes] if parent.ones is not None else None
@@ -1129,8 +1167,10 @@ class _TorchWorkspace:
         return found
 
 
-PROMPT_ITEMS = ("auto", "fp4-prompt", "fp4-tile")
-FP4_MMA = ("fp4", "fp4-row", "fp4-row2")   # the arithmetics on the FP4 tensor cores (fp4-prompt or fp4-tile items)
+PROMPT_ITEMS = ("auto", "fp4-prompt", "fp4-tile", "fp4-wide")
+PROMPT_WIDTHS = {"fp4-prompt": (32, False), "fp4-tile": (64, True), "fp4-wide": (128, False)}   # (width, tile)
+WIDE_ROUTES = 16   # routes an expert from which an untimed prompt call takes fp4-wide
+FP4_MMA = ("fp4", "fp4-row", "fp4-row2")   # the arithmetics on the FP4 tensor cores (prompt_items' structures)
 _REPORTS = {}
 
 

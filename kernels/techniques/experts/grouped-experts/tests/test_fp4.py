@@ -67,7 +67,8 @@ def test_the_fp4_operands_are_the_declared_quantizers_codes():
 
 
 @pytest.mark.kernels_ci
-@pytest.mark.parametrize("H,I,T,top", [(256, 128, 300, 4), (2048, 1152, 40, 2), (640, 384, 90, 8)])
+@pytest.mark.parametrize("H,I,T,top", [(256, 128, 300, 4), (2048, 1152, 40, 2), (640, 384, 90, 8),
+                                       (2048, 512, 900, 4), (256, 768, 300, 3), (2304, 256, 64, 8)])
 def test_a_fp4_route_keeps_its_bits_in_decode_and_prompt_items(H, I, T, top):
     # Decode items (8 routes, operands straight from global memory) and prompt items (32 and 64, staged a chunk at a
     # time), the one-block plan and the sorted one: every route the same bits, long reductions included.
@@ -78,7 +79,9 @@ def test_a_fp4_route_keeps_its_bits_in_decode_and_prompt_items(H, I, T, top):
     full = fp4_rows(experts, x, ids)
     valid = (ids.reshape(-1) >= 0).cpu()
     assert bool(torch.isfinite(full[valid]).all())
-    for width, tile in ((8, False), (32, False), (64, False), (64, True)):   # tile: fp4-tile
+    for width, tile in ((8, False), (32, False), (64, False), (64, True), (128, False)):   # tile: fp4-tile
+        if width == 128 and not gx.wide_fits(experts.layout):
+            continue
         for first, count in ((0, 1), (17, 1), (3, 7), (T // 3, T - T // 3)):
             part = fp4_rows(experts, x[first:first + count].clone(), ids[first:first + count].clone(), width, tile=tile)
             sel = valid[first * top:(first + count) * top]

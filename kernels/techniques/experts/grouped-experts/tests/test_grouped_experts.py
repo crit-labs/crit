@@ -656,6 +656,44 @@ def test_one_expert_limit_for_both_plans():
             gx.Workspace(tokens, 1, gx.MAX_EXPERTS + 1, 64, 64, dev)
 
 
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("experts, tokens, top, width", [(256, 4096, 8, 128), (256, 700, 8, 32), (3, 513, 2, 8), (1024, 2000, 4, 8),
+                                                          (1, 1025, 1, 32), (60, 4096, 8, 64)])
+def test_the_counting_sort_plans_the_items_of_a_stable_sort(experts, tokens, top, width):
+    # Calls past the one-block plan over up to COUNT_EXPERTS experts: each expert's routes in route order, cut into items of
+    # `width`, experts in order; routes of no expert, of one past the last and of one without a slot left out; whatever the
+    # buffers held before.
+    g = torch.Generator().manual_seed(experts + tokens)
+    ids = (torch.randint(0, experts, (tokens, top), generator=g) * torch.rand(tokens, 1, generator=g)).long()   # skewed
+    ids[::7, 0], ids[3::11, 0] = -1, experts
+    slots = torch.randperm(experts, generator=g).int()
+    if experts > 2:
+        slots[1] = -1
+    for held in (None, slots):
+        for kind in (torch.int64, torch.int32):
+            ws = gx.Workspace(tokens, top, experts, 256, 256, dev, width=width)
+            ws.item_routes.fill_(7)
+            gx._plan(ids.to(dev, kind), None if held is None else held.to(dev), ws)
+            want, first, at = [], [], 0
+            flat = ids.flatten().tolist()
+            routes = {}
+            for r, e in enumerate(flat):
+                if 0 <= e < experts and (held is None or held[e] >= 0):
+                    routes.setdefault(e, []).append(r)
+            for e in sorted(routes):
+                for i in range(0, len(routes[e]), width):
+                    part = routes[e][i:i + width]
+                    want.append((e if held is None else int(held[e]), part + [-1] * (width - len(part))))
+                    first.append(at)
+                    at += len(part)
+            n = int(ws.item_count[0])
+            assert n == len(want)
+            assert ws.item_slot[:n].tolist() == [s for s, _ in want] and ws.item_routes[:n].tolist() == [p for _, p in want]
+            assert bool((ws.item_routes[n:] == -1).all())
+            if width == gx.WIDE:
+                assert ws.item_count[1:n + 2].tolist() == first + [at]
+
+
 OTHER = {"decode": {"WARPS": 8, "TILES": 4, "DEPTH": 2, "READ": 1}, "prompt": {"WARPS": 2, "TILES": 4, "DEPTH": 1, "CHUNK": 64},
          "prompt-wide": {"WARPS": 8, "TILES": 2, "DEPTH": 3, "CHUNK": 64}}
 

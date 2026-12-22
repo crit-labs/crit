@@ -387,8 +387,54 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
     if report is not None:
         result = {"attempt": result, "checks": _record_serve_checks(store, run_id, candidate_id, root, folder, attempt.id,
                                                                      manifest, report, result["logs"])}
+        _keep_measurements(store, run_id, candidate_id, root, run, manifest, attempt.id, report,
+                           smoke=smoke, data=data, plugin_tests=plugin_tests and not external)
+        # What the check taught about crit, as it comes (crit.runs.backlog): its failed items and fallbacks.
+        from crit.runs import backlog
+        from crit.runs.survey import RunView
+        view = RunView(root)
+        checked = f"candidates/{candidate_id}/logs/serve-check-{attempt.id}.json"
+        backlog.append(root, backlog.check_items(run_id, candidate_id, report, checked, view.architecture(),
+                                                 (view.device() or {}).get("device"))
+                       + [backlog.recorded_check(run_id, checked)])
     attempt.finish()
     return result
+
+
+def _keep_measurements(store, run_id, candidate_id, root, run, manifest, attempt_id, report, smoke, data, plugin_tests):
+    """Keep the serve --check report and each plugin's test outcome in the workspace's measurements/ by their keys
+    (crit.measurements): the check by the package's bytes, GPU, checkpoint, crit's version and the check's options; a
+    plugin test by the plugin's closure, so a later package that changes other plugins knows this one's still holds."""
+    from crit import __version__
+    from crit.engine.routes import gpu_of
+    from crit.measurements import FOLDER, MeasurementStore, measurement_key, plugin_closures
+    from pathlib import Path
+    from .records import digest, inputs
+    measurements = MeasurementStore(store.root / FOLDER)
+    basis = run["spec"]["hardware_constraints"].get("context") or {}
+    device = read_json(Path(basis["device_file"])) if basis.get("device_file") and Path(basis["device_file"]).is_file() else None
+    checkpoint = digest(inputs(root, run)["model_manifest"])
+    source = {"run_id": run_id, "candidate_id": candidate_id, "attempt": attempt_id}
+    protocol = {"crit": __version__}
+    path = f"{run_id}/candidates/{candidate_id}/logs/serve-check-{attempt_id}.json"
+    from .checks import verdict
+    status, _ = verdict(report)
+    key = measurement_key("serve-check", {"package_sha256": digest(manifest)}, gpu_of(device), checkpoint, protocol,
+                          {"kv_tokens": run["spec"]["hardware_constraints"]["kv_tokens"], "smoke": bool(smoke),
+                           "precheck": data is not None, "plugin_tests": bool(plugin_tests)})
+    measurements.record(key, result={"path": path, "sha256": file_sha(store.root / path)}, summary={"status": status},
+                        source=source)
+    if not plugin_tests:
+        return
+    closures = plugin_closures([{"path": row["path"], "sha256": row["sha256"]}
+                                for row in manifest.get("files") or [] if "sha256" in row])
+    for item in report:
+        name = item["name"][len("plugin_test_"):] if item["name"].startswith("plugin_test_") else None
+        part = f"plugins/{name}" if name else None
+        if part in closures:
+            measurements.record(measurement_key("plugin-test", {"plugin": part, "closure": closures[part]},
+                                                gpu_of(device), None, protocol),
+                                summary={"state": item["state"], "detail": item.get("detail", "")[:2000]}, source=source)
 
 
 def _close_check(served, engine, log):

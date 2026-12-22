@@ -9,11 +9,11 @@ budget counts (docs/RUN_RECORDS.md#the-candidate-ladder).
 | 5 on | as candidate 4 | full (--certify) |
 
 The segment's last budgeted candidate gets the full Eval whatever its number, so a run with a smaller budget still ends
-on a certified candidate. A candidate is on the ladder once an Eval attempt was reserved for it, or, on a rung below the
-full Eval, once it is sealed built or completed with a passed crit run ... serve --check; any other candidate is a
-draft, fixed as a new candidate from the same plan at no cost and with its number. A run started from a crit-hub engine
-(create --from-engine) gives its first candidate, the engine as imported, a small Eval, so the run has a measured
-baseline before any change.
+on a certified candidate: at the default budget of 3, candidate 3 is a crit round with the full Eval. A candidate is on
+the ladder once an Eval attempt was reserved for it, or, on a rung below the full Eval, once it is sealed built or
+completed with a passed crit run ... serve --check; any other candidate is a draft, fixed as a new candidate from the
+same plan at no cost and with its number. A run started from a crit-hub engine (create --from-engine) gives its first
+candidate, the engine as imported, a small Eval, so the run has a measured baseline before any change.
 
 A run whose Eval cannot measure its model (crit-eval's reference refuses it) records the rung unreachable
 (rung_unreachable.json, set by crit run ... eval from Eval's refusal): from then on a candidate on the full rung stands
@@ -22,7 +22,8 @@ candidate on the ladder, and no candidate is certified.
 """
 from .records import evaluated_candidates, ident, read_json, safe_path
 
-# The ladder's rungs: the default candidate budget of a ladder run.
+# The ladder's rungs by number: candidate RUNGS and later take the full Eval whatever the budget. A run's default
+# budget (crit.run.records.DEFAULT_CANDIDATE_BUDGET, 3) ends sooner, on its last budgeted candidate's full Eval.
 RUNGS = 5
 # Each rung's Eval: none, at most Eval's stage 1, at most stage 2, or the certified Eval.
 SCOPES = {
@@ -121,6 +122,14 @@ def unreachable(root):
     return read_json(path) if path.is_file() else None
 
 
+def unused_unreachable(root):
+    """Whether the run's rung-unreachable record stands no candidate on the ladder: none was sealed on the full rung
+    built while Eval could not measure the run's model (the ladder is the same as if it could). Such a record is
+    cleared once Eval can measure the model again (an environment fixed: the transformers version Eval's refusal
+    named installed), so the run certifies its candidates after all."""
+    return unreachable(root) is not None and counted(root) == counted(root, reach=True)
+
+
 def state_text(found):
     """The rung-unreachable state as crit prints it."""
     return f"rung unreachable: {found['reason']}"
@@ -136,12 +145,13 @@ def uncertified(root):
             f"{found['scope'] or 'requested'} Eval at {found['recorded_at']})")
 
 
-def counted(root):
+def counted(root, reach=None):
     """candidate_id -> the segment it counts in, for every candidate on the ladder: those an Eval attempt was reserved
     for (the segment of the first), and those below the full Eval sealed built or completed with a passed serve
-    check (the segment that created them); with the rung unreachable, those on the full rung too."""
+    check (the segment that created them); with the rung unreachable, those on the full rung too. reach: whether the
+    rung is reachable (None: as the run records it)."""
     found = dict(evaluated_candidates(root))
-    reach = unreachable(root) is None
+    reach = unreachable(root) is None if reach is None else reach
     for folder in sorted(safe_path(root, "candidates").glob("candidate-*")):
         name = folder.name
         if name in found or sealed_lifecycle(root, name) not in SEALED or not served_check(root, name):

@@ -45,6 +45,11 @@ class PartitionedAttention:
         (device_attention.DeviceAttention.fuses; option fusion)."""
         return self.device_form.fuses(hook, prompt)
 
+    def shares_prompt_blocks(self, pool, heads, dtype):
+        """Whether prompt rows with block lists read the blocks their neighbours list too once for all of them
+        (device_attention.DeviceAttention.shares_prompt_blocks)."""
+        return self.device_form.shares_prompt_blocks(pool, heads, dtype)
+
     def facts(self):
         """The device form's engine facts (device_attention.DeviceAttention.facts)."""
         return self.device_form.facts()

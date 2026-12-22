@@ -56,16 +56,23 @@ class Model:
         self.text = text_section(self.config)
 
     def matrices(self):
-        """Every linear weight as {name, N, K, format}: NVFP4 (packed E2M1 codes beside E4M3 block scales), FP8 (E4M3
-        codes), BF16 or FP16, by the tensors stored for it, and EXL3 (a trellis [K / 16][N / 16][16 bits], its "bits"
-        too). N is the output rows, K the inputs. Then the stacked matrices engines load (_stacked), which name their parts.
-        A GGUF checkpoint's matrices in a GGUF block format are {name, N, K, format: the GGUF type} (an expert stack
-        [E][N][K] with "experts" E), unstacked: GGUF names do not say which matrices an engine stacks
-        (--matrices gives the engine's own). Given the shapes an engine loaded, those alone."""
+        """The matrices an engine of the checkpoint loads: every linear weight stored() finds, then the stacked matrices
+        engines load (_stacked), which name their parts (a GGUF checkpoint's unstacked: GGUF names do not say which
+        matrices an engine stacks; --matrices gives the engine's own). Given the shapes an engine loaded, those alone:
+        they have no tensor names and leave out what an engine holds in no matrix (experts' bundles: stored())."""
         if self.loaded is not None:
             return [dict(m) for m in self.loaded]
+        found = self.stored()
+        return found if self.gguf else found + self._stacked(found)
+
+    def stored(self):
+        """Every linear weight the checkpoint stores as {name, N, K, format}, whatever shapes an engine loaded: NVFP4
+        (packed E2M1 codes beside E4M3 block scales), FP8 (E4M3 codes), BF16 or FP16, by the tensors stored for it, and
+        EXL3 (a trellis [K / 16][N / 16][16 bits], its "bits" too). N is the output rows, K the inputs. A GGUF
+        checkpoint's matrices in a GGUF block format are {name, N, K, format: the GGUF type} (an expert stack
+        [E][N][K] with "experts" E)."""
         found = []
-        if getattr(self, "gguf", False):
+        if self.gguf:
             from crit_core.model.gguf_blocks import TYPES
             for name, (dtype, shape) in self.tensors.items():
                 if dtype in TYPES and len(shape) in (2, 3):
@@ -87,7 +94,7 @@ class Model:
                 found.append({"name": name[:-7], "N": shape[0], "K": shape[1], "format": "fp8"})
             elif name.endswith(".weight") and dtype in ("BF16", "F16") and "norm" not in name and "embed" not in name:
                 found.append({"name": name[:-7], "N": shape[0], "K": shape[1], "format": dtype.lower()})
-        return found + self._stacked(found)
+        return found
 
     @staticmethod
     def _stacked(matrices):

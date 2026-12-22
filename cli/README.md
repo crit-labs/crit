@@ -14,6 +14,9 @@ installed release's guides, crit's repository at its tag, instead of a checkout.
 | `crit run` | Keeps a run's records: create, recon, plan, candidate, package, serve, measure, ablate, eval, seal, select, stop, cost | [Run records](../docs/RUN_RECORDS.md) |
 | `crit eval` | The common suite: probe the device, pin outputs, score quality references, run, compare, A/B, profile kernels | [Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md) |
 | `crit serve` | Serves a sealed candidate over the OpenAI, Anthropic, Responses and `/api/chat` APIs | [API](../api/README.md) |
+| `crit fit` | The ceiling of a checkpoint (a folder, or a Hugging Face repository's config and headers alone) on a device before any build: the placement scenario, the context that fits, and decode, prefill and TTFT bounds from crit Eval's limit model, beside its crit-hub cards | [The request](../docs/BUILDING_ENGINES.md#1-the-request) |
+| `crit runs` | Across runs: the backlog of what they learned about crit, counted by kind, slot, plugin, kernel, GPU and architecture, and whether starting from an engine pays | [Feedback](../docs/RUN_RECORDS.md#feedback), [Cost](../docs/RUN_RECORDS.md#cost) |
+| `crit engine` | Grows one engine per model: adds a run's sealed candidate or a package as a route, removes a route and the bytes only it pinned, shows and exports routes, says which routes lag a newer plugin and starts their upgrade | [An engine of routes](../docs/PLUGINS.md#an-engine-of-routes) |
 | `crit pull` | Installs a crit-hub engine (requirements, pinned source, build, checked checkpoint) for `crit serve --engine` | [Installed engines](../docs/SERVING.md#installed-engines) |
 | `crit bench` | Measures an installed crit-hub engine with crit Eval beside its card's numbers | [Benchmark your machine](../docs/SERVING.md#benchmark-your-machine) |
 | `crit hub` | Adds a `crit bench` result to its crit-hub card (`crit hub report`) for a pull request | [Benchmark your machine](../docs/SERVING.md#benchmark-your-machine) |
@@ -68,7 +71,10 @@ through `crit serve` ([evaluation.py](crit/run/evaluation.py), [measure.py](crit
 candidate built from plugins ([ablate.py](crit/run/ablate.py)) and build
 cost from the agent's transcripts ([cost.py](crit/run/cost.py)). [pull/](crit/pull/) installs crit-hub engines:
 the pipeline ([cli.py](crit/pull/cli.py)), the requirements check ([requirements.py](crit/pull/requirements.py))
-and the engine store `crit serve --engine` reads ([store.py](crit/pull/store.py)). [process/](crit/process/) owns the engine
+and the bench and report of an installed route ([bench.py](crit/pull/bench.py), [report.py](crit/pull/report.py)).
+[engine/](crit/engine/) keeps engines of routes: the format ([routes.py](crit/engine/routes.py)), the engine store
+every command opens an engine through ([store.py](crit/engine/store.py)), what a route is made from
+([sources.py](crit/engine/sources.py)) and `crit engine` ([cli.py](crit/engine/cli.py)). [process/](crit/process/) owns the engine
 processes it launches: a per-user ownership record, a guardian that stops children when their parent dies,
 and process trees that Windows owns before they run,
 so a crashed run's engine processes are retired, not left holding the GPU.

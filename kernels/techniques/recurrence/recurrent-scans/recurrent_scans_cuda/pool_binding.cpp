@@ -1,11 +1,13 @@
 // Torch entry points over the pool kernels (recurrent_rows.h): shape checks, strides from the tensors, the current
-// stream. Nothing here allocates or synchronizes, so every op runs inside a captured CUDA graph.
+// stream. Nothing here synchronizes, so every op runs inside a captured CUDA graph (pool_delta_prompt's scratch comes from
+// torch's allocator: the graph's own memory there).
 #include <optional>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "crit_kcore/torch.cuh"
 
+#include "recurrent_kernels.h"
 #include "recurrent_rows.h"
 
 namespace rk = crit::recurrent_kernels;
@@ -178,6 +180,58 @@ void pool_delta(torch::Tensor& out, torch::Tensor& states, torch::Tensor& stash,
     const rk::RowSource s = source_of(meta, starts, slots, table, rows, kind);
     TORCH_CHECK(s.meta || s.starts, "a round's rows need starts");
     check_ok(rk::enqueue_pool_delta(d, in, p, s, at::cuda::getCurrentCUDAStream(), pipelined), "pool_delta");
+}
+
+void pool_delta_prompt(torch::Tensor& out, const torch::Tensor& states_in, torch::Tensor& states_out, const torch::Tensor& q,
+                       const torch::Tensor& k, const torch::Tensor& v, const torch::Tensor& log_decay,
+                       const torch::Tensor& beta, const std::optional<torch::Tensor>& meta, double epsilon, double scale,
+                       bool normalize_keys, bool normalize_queries) {
+    const c10::cuda::CUDAGuard guard(q.device());
+    check_on(q, "q", torch::kBFloat16, 3);
+    check_on(k, "k", torch::kBFloat16, 3);
+    check_on(v, "v", torch::kBFloat16, 3);
+    check_on(log_decay, "log_decay", torch::kFloat32, 2);
+    check_on(beta, "beta", torch::kFloat32, 2);
+    check_on(out, "out", torch::kFloat32, 3);
+    rk::DeltaShape d;
+    d.k_heads = static_cast<int>(q.size(1)); d.dk = static_cast<int>(q.size(2));
+    d.v_heads = static_cast<int>(v.size(1)); d.dv = static_cast<int>(v.size(2));
+    const int64_t rows = q.size(0);
+    TORCH_CHECK(rk::delta_pairs_supported(d), "prompt rows in pairs take dk 64 or 128, dv a multiple of 8, value heads a "
+                "multiple of key heads");
+    TORCH_CHECK(k.sizes() == q.sizes() && v.size(0) == rows && q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1,
+                "q, k [T][key heads][dk] and v [T][value heads][dv], rows contiguous");
+    TORCH_CHECK(log_decay.size(0) == rows && beta.size(0) == rows && log_decay.size(1) == d.v_heads &&
+                beta.size(1) == d.v_heads && log_decay.stride(1) == 1 && beta.stride(1) == 1,
+                "log_decay and beta must be [T][value heads]");
+    TORCH_CHECK(out.size(0) == rows && out.size(1) == d.v_heads && out.size(2) == d.dv && out.stride(2) == 1 &&
+                out.stride(1) == d.dv, "out must be [T][value heads][dv], heads contiguous within a row");
+    for(const torch::Tensor* s : {&states_in, static_cast<const torch::Tensor*>(&states_out)}) {
+        check_on(*s, "states", torch::kFloat32, 4);
+        TORCH_CHECK(s->size(1) == d.v_heads && s->size(2) == d.dk && s->size(3) == d.dv && s->is_contiguous(),
+                    "states must be contiguous [sequences][value heads][dk][dv]");
+    }
+    if(meta)
+        TORCH_CHECK(meta->is_cuda() && meta->scalar_type() == torch::kInt32 && meta->is_contiguous() && meta->numel() >= 5,
+                    "meta must be a contiguous int32 row [5] on the device");
+    if(!rows) return;
+    rk::DeltaPrompt in;
+    in.q = q.data_ptr(); in.k = k.data_ptr(); in.v = v.data_ptr();
+    in.q_row = q.stride(0); in.q_head = q.stride(1);
+    in.k_row = k.stride(0); in.k_head = k.stride(1);
+    in.v_row = v.stride(0); in.v_head = v.stride(1);
+    in.log_decay = log_decay.data_ptr<float>(); in.beta = beta.data_ptr<float>();
+    in.gate_row = log_decay.stride(0); in.beta_row = beta.stride(0);
+    in.epsilon = static_cast<float>(epsilon); in.scale = static_cast<float>(scale);
+    in.normalize_keys = normalize_keys; in.normalize_queries = normalize_queries;
+    in.state_in = states_in.data_ptr<float>(); in.state_out = states_out.data_ptr<float>();
+    in.state_sequence = static_cast<std::size_t>(d.v_heads) * d.dk * d.dv;
+    in.out = out.data_ptr<float>(); in.out_row = out.stride(0);
+    in.rows = static_cast<int>(rows);
+    in.meta = meta ? meta->data_ptr<std::int32_t>() : nullptr;
+    auto scratch = torch::empty({static_cast<int64_t>(rk::delta_pairs_scratch_bytes(d, in.rows))},
+                                q.options().dtype(torch::kUInt8));
+    check_ok(rk::enqueue_delta_prompt_pairs(d, in, scratch.data_ptr(), at::cuda::getCurrentCUDAStream()), "pool_delta_prompt");
 }
 
 void pool_delta_replay(torch::Tensor& states, torch::Tensor& stash, torch::Tensor& control,

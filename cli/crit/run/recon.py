@@ -278,13 +278,11 @@ def placement(run):
         return {"scenario": None, "reason": "the run names no device file: create it with the request's device "
                                             "(a crit eval probe result) to record the placement scenario"}
     try:
-        from crit_eval import EVAL_DIR
-        from crit_eval.limits.context import GIB, placement as where
-        settings = read_json(EVAL_DIR / "protocol.json")["context"]
-    except (ImportError, OSError, KeyError):
+        from crit_eval.limits.context import placement as where
+        from .records import eval_context
+        settings = eval_context(basis.get("reserve_bytes"))
+    except (ImportError, OSError, KeyError, ValueError):
         return {"scenario": None, "reason": "crit Eval is not installed beside crit"}
-    if basis.get("reserve_bytes") is not None:
-        settings = {**settings, "reserve_gib": basis["reserve_bytes"] / GIB}
     drafters = [row["path"] for row in basis.get("companion_drafters") or []]
     from crit.spec import library_spec   # the engine a build starts from, sized as Core resolves it
     spec = library_spec(run["spec"]["model_path"], quality_mode=run["spec"]["correctness"].get("quality_mode"))

@@ -42,7 +42,7 @@ if NAME:
     _PATCHES["crit_core.engine"] = ("resident", _scripted)
 if OFFERED:
     _PATCHES["crit_api.engine"] = ("package_capabilities", _offered)
-    _PATCHES["crit_api.installed"] = ("package_capabilities", _offered)
+    _PATCHES["crit_api.routed"] = ("package_capabilities", _offered)
 
 if _PATCHES:
     import importlib.abc

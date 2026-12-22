@@ -200,6 +200,25 @@ class ConversationTests(unittest.TestCase):
                              (400, param, code))
             self.assertIn(words, str(caught.exception))
 
+    def test_a_chat_template_is_the_request_s_else_crit_serve_s_on_a_package_that_takes_one(self):
+        declared = ["chat-request-template-v1"]
+        self.assertIsNone(completion_request(declared)["chat_template"])
+        self.assertEqual(completion_request(declared, chat_template="T")["chat_template"], "T")
+        engine = mock.Mock(default="a")
+        engine.model_id.return_value = "run/a"
+        engine.spec.return_value = {"capabilities": declared, "limits": {"kv_tokens": 8192}}
+        served = Api(engine, chat_template="D")
+        body = {"messages": [{"role": "user", "content": "x"}]}
+        self.assertEqual(served.completion_request(body)["chat_template"], "D")
+        self.assertEqual(served.completion_request(dict(body, chat_template="T"))["chat_template"], "T")
+        engine.spec.return_value = {"capabilities": [], "limits": {"kv_tokens": 8192}}
+        with self.assertRaisesRegex(RequestError, "--chat-template"):
+            served.completion_request(body)
+        for capabilities, value in (([], "T"), (declared, ""), (declared, ["T"])):
+            with self.subTest(value=value), self.assertRaises(RequestError) as caught:
+                completion_request(capabilities, chat_template=value)
+            self.assertEqual(caught.exception.param, "chat_template")
+
     def test_a_grammar_needs_its_capability_and_no_other_constraint_callable_tools_or_continuation(self):
         regex = {"structured_outputs": {"regex": "[0-9]+"}}
         constraints, grammars = ["chat-constraints-v1"], ["chat-constraints-v1", "chat-constraints-grammar-v1"]
@@ -801,6 +820,23 @@ class ApiKeyTests(ApiTests):
                 self.assertEqual(response.status, status)
                 response, _ = super().call("GET", "/api/tags", headers={"x-api-key": key})
                 self.assertEqual(response.status, status)
+
+
+class ChatTemplateFileTests(unittest.TestCase):
+    def test_crit_serve_s_chat_template_is_read_and_compiled_before_the_engine_loads(self):
+        from crit_api.cli import chat_template, main
+        with tempfile.TemporaryDirectory() as temp:
+            good, bad = Path(temp) / "good.jinja", Path(temp) / "bad.jinja"
+            good.write_text("{% for m in messages %}{{ m.content }}{% endfor %}", encoding="utf-8")
+            bad.write_text("{% if %}", encoding="utf-8")
+            self.assertIsNone(chat_template(None))
+            self.assertEqual(chat_template(good), good.read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(ValueError, "--chat-template .*syntax error"):
+                chat_template(bad)
+            for path in (bad, Path(temp) / "missing.jinja"):
+                with self.subTest(path=path.name), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(main(["--workspace", temp, "--chat-template", str(path)]), 2)
+                self.assertIn("error:", err.getvalue())
 
 
 class KeySourceTests(unittest.TestCase):

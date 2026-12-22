@@ -496,6 +496,21 @@ def quality_mode():
     return current().quality_mode
 
 
+KV_PAGE_BITS = 8   # the widest a key or value is stored in quality mode speed with exactness relaxed
+
+
+def kv_pages_refused(bits, what="KV pages"):
+    """Why KV pages of `bits` bits a stored key or value break the engine's rule, or None: in quality mode speed with
+    exactness relaxed (an engine built for the most tokens a second) keys and values are kept in KV_PAGE_BITS bits at
+    most, never 16 (docs/PLUGINS.md#precision). Every attention read moves them, so 16-bit pages give up the mode's
+    largest lever and twice the KV memory. Preserve, strict and an engine that states no mode are not bound."""
+    if quality_mode() == "speed" and exactness_setting() == "relaxed" and int(bits) > KV_PAGE_BITS:
+        return (f"{what} in {int(bits)} bits: KV pages are {KV_PAGE_BITS} bits at most in quality mode speed with "
+                "exactness relaxed (docs/PLUGINS.md#precision); choose 8-bit or 4-bit pages (fp8:row where the "
+                "checkpoint stores no KV scales), or state exactness strict or quality preserve")
+    return None
+
+
 def asks(phase):
     """The level the engine asks for a phase ("decode": decode and verify rows; "prompt": prompt rows), or None when
     it asks none: the plugin's own options then decide."""
@@ -1077,4 +1092,5 @@ __all__ = ["CARRIED", "QUALITY_MODES", "SOURCES", "UNTUNED", "activation", "acti
            "carry", "compile_ahead", "declared", "exactness", "exactness_setting", "fallbacks", "forget",
            "load_kernel", "loaded", "plugin_folder", "prebuild", "quality_mode", "record_fallback", "record_kernels",
            "record_shapes", "tuning_file", "use_activations", "use_exactness", "use_model", "use_quality_mode",
+           "KV_PAGE_BITS", "kv_pages_refused",
            "use_tuning"]

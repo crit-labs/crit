@@ -23,9 +23,9 @@ from pathlib import Path
 import time
 import traceback
 
-from . import candidate, plan, records, scenarios
+from crit.records import GIB
 
-GIB = 1 << 30
+from . import candidate, plan, records, scenarios
 
 
 class StopPreflight(Exception):
@@ -97,16 +97,13 @@ def cut_basis(model, run):
     device = run_device_file(run)
     if not device or not Path(device).is_file():
         return None
-    try:
-        from crit_eval import EVAL_DIR
-        from crit_eval.limits.context import GIB as EVAL_GIB, max_context
-        settings = read_json(EVAL_DIR / "protocol.json")["context"]
-    except (ImportError, OSError, KeyError):
-        return None
+    from ..run.records import eval_context
     hardware = run["spec"]["hardware_constraints"]
-    reserve = (hardware.get("context") or {}).get("reserve_bytes")
-    if reserve is not None:
-        settings = {**settings, "reserve_gib": reserve / EVAL_GIB}
+    try:
+        from crit_eval.limits.context import max_context
+        settings = eval_context((hardware.get("context") or {}).get("reserve_bytes"))
+    except (ImportError, OSError, KeyError, ValueError):
+        return None
     value = max_context(model, read_json(Path(device)), hardware["vram_headroom_bytes"], settings,
                         hardware["kv_tokens"])
     return (value["basis"], value.get("kv_bytes_per_token")) if value.get("basis") else None

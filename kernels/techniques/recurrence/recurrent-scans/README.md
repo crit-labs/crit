@@ -3,7 +3,8 @@ CUDA kernels for the recurrent layers of hybrid language models, crit's kernel `
 
 - **Gated delta** (Qwen3-Next / Qwen3.5 gated DeltaNet): `gated_delta_prefill`, a chunked two-pass prefill (64-token
   chunks) in FP32 on CUDA cores (register-blocked for 128-dim keys) or, with `tensor_cores=True`, the chunked WY form on
-  tensor cores (FP16 operands, FP32 accumulation and state), and `gated_delta_scan`, a token-by-token scan for decode
+  tensor cores (FP16 operands, FP32 accumulation and state); `pool_delta_prompt`, the same form at FP32's accuracy for a
+  model's BF16 rows (every FP32 operand in two BF16 parts); and `gated_delta_scan`, a token-by-token scan for decode
   and speculative verify.
 - **Mamba-2** state-space recurrence: `ssd_prefill` and `ssd_scan`.
 - **Short causal depthwise convolution** with its carried window: `causal_conv1d`.
@@ -88,6 +89,36 @@ and the final state within 8.5e-4 of the FP64 recurrence (1e-3 + 1e-3|x| allowed
 than `delta-prefill-rb`, and `exactness` repeatable like the FP32 prefill's: a prompt row's bits follow the prompt's
 length. dk 64 or 128, dv a multiple of 16; scratch `delta_tc_scratch_bytes` (FP16 K, Q, Tb, P and FP32 G per chunk).
 
+## A prompt at FP32's accuracy on tensor cores (`delta-prompt-pairs`)
+
+`pool_delta_prompt` is the same chunked WY form over 32-token chunks for a model's BF16 rows, one sequence's prompt from
+its pool state, with no operand rounded away:
+
+- keys, queries and values arrive in BF16 and are multiplied as they are; their L2 normalization is a factor on the
+  FP32 sums;
+- every operand that is FP32 (the state, `T diag(beta)`, `P`, the deltas) is the sum of two BF16 numbers, `hi` the value
+  rounded and `lo` the rest rounded, 16 bits of significand between them, so a product with it is two MMAs into one
+  FP32 accumulator.
+
+A single 16-bit operand anywhere put the outputs 1e-4 to 1e-3 off, relative (a simulation in the FP64 recurrence's
+terms), where pairs stay within a few 1e-6 to 3e-5: FP32's own error over a long prompt. Pass 1 is a block per key head
+and chunk; pass 2 a block per value head and `WARPS` x 8 value columns, whose warps keep their state slice in MMA
+accumulators, transpose a product's accumulators between their lanes (movmatrix) into the next one's operand, and take
+the chunks through `STAGES` cp.async stages. A captured prompt chunk reads its sequence and real length on the device,
+padding taking no step. A token's bits follow the tokens before it and its 32-token chunk, so a prompt cut at multiples
+of 32 has one prompt's bits. `exactness` repeatable; dk 64 or 128, dv a multiple of 8.
+
+RTX 5090, 16 key and 32 value heads of 128, us a layer, against the two other chunked prefills on the same prompts:
+
+| Tokens | `delta-prefill-rb` (FP32) | `delta-prefill-tc` (FP16) | `delta-prompt-pairs` |
+| --- | --- | --- | --- |
+| 512 | 261 | 65 | 55 |
+| 1,024 | 502 | 114 | 86 |
+| 2,048 | 1,170 | 230 | 152 |
+| 4,096 | 2,274 | 449 | 296 |
+| 8,192 | 4,483 | 883 | 586 |
+| largest error against FP64 | 1.7e-6 | 2.8e-3 | 3.2e-5 |
+
 ## The chunk-aligned exact form (`delta-chunk-rows`)
 
 `delta-prefill-tc`'s bits for a token depend on the prompt only through the token's 64-token chunk (counted from the
@@ -120,6 +151,7 @@ its fastest untuned configuration.
 | --- | --- | --- |
 | `delta-prefill-rb` (`gated_delta_prefill`, dk 128) | `COLS` 16 / 32 / 64 (64), `THREADS` 128 to 1024 (512), `MINB` 0 / 2 (0) | pass 2's block: the value columns it owns (so the grid, value heads x dv / COLS), its threads and so each thread's tile rows, the minimum blocks a multiprocessor in `__launch_bounds__`. The tuning is looked up by the prompt's tokens |
 | `delta-prefill-tc` (`gated_delta_prefill(tensor_cores=True)`, dk 64 / 128) | `WARPS` 1 / 2 / 4 / 8 (4), `STAGES` 1 / 2 (2), `OVERLAP` 0 / 1 (0) | pass 2's block: its warps (16 value columns each, so the grid, value heads x dv / (16 WARPS)), its shared-memory stages (2: the next chunk's tiles load during the current one), and whether both passes share one launch. Looked up by the prompt's tokens |
+| `delta-prompt-pairs` (`pool_delta_prompt`, dk 64 / 128) | `WARPS` 2 / 4 / 8 (4), `STAGES` 2 / 3 (2) | pass 2's block: its warps (8 value columns each, so the grid, value heads x dv / (8 WARPS)) and the shared-memory stages its chunks load through |
 | `pool-delta` (`pool_delta`) | `SLOTS` 1 / 2 / 4 (1), `PREFETCH` 0 / 1 (1), `MINB` 0 to 6 (0), `LANE_COLS` 4 / 8 / 16 (4) | the 32-column slots a block covers, whether the next token's inputs load while the current one updates the state, the minimum blocks a multiprocessor, the value columns a lane holds (a slot then takes 32 / LANE_COLS warps, a lane reading 16 to 64 contiguous bytes a key row). The tuning is looked up by the launch's rows (sequences) |
 | `pool-delta-pipe` (`pool_delta(pipelined=True)`) | `LANE_COLS` 4 / 8 / 16 (8), `ITEMS` 1 / 2 / 4 / 8 (1), `STAGES` 1 / 2 (1), `MINB` 0 / 2 / 4 / 6 (0) | the value columns a lane holds (a block then has 32 / LANE_COLS warps), the slots a block runs one after another, the slots' state tiles in flight ahead of the one running, the minimum blocks a multiprocessor. Looked up by the launch's rows |
 

@@ -103,13 +103,22 @@ experts:phases) another arithmetic than decode rows': `prompt_arithmetic: fp4-ro
 `arithmetic`; a prompt row's bits are then its own (row-exact), not the decoded route's. Layers of other formats (an
 MXFP8 layer beside NVFP4 ones) run the tensor arithmetic.
 
+**Prompt route rows** (`prompt_routes`): a prompt chunk's routes each write a whole row, which the combine reads back: at
+4,096 tokens of 8 routes and 2,048 values, 268 MB in FP32 each way, a layer. `auto` keeps them in BF16 on the fp4 and fp8
+arithmetics in quality mode speed, where the engine asks its prompt rows `row-exact` or less: each value is rounded
+once before the weighted sum, as a BF16 checkpoint's reference rounds every expert's output, and both the traffic and the
+buffer halve. Whether a call does it follows from its being a prompt's, never from its length, so a prompt row's bits are its own
+(`row-exact`), no longer the decoded row's. `fp32` keeps the FP32 rows.
+
 **FP4 prompt items** (`prompt_items`): an FP4 prompt call's routes (fp4, fp4-row, fp4-row2, at 8 routes an expert or
-more) run in the kernel's `fp4-prompt` items of 32 routes or its `fp4-tile` block tile's items of 64. `auto` (the
-default) takes the one the engine's sweep report of grouped-experts timed faster on this device at the call's tokens,
-both passes added (`crit_kernels.select`, the report beside the engine's tuning and swept on this GPU's model), and
-`fp4-tile` where no report times both (on an RTX 5090, untuned, 1.01-1.37x fp4-prompt's speed over both passes from
-128 to 8,192 tokens at 2,560 x 640 and 2,048 x 768); `fp4-prompt` and `fp4-tile` choose one. Every route has the same bits in
-either; the facts name each shape's choice and why (`prompt_items`).
+more) run in the kernel's `fp4-prompt` items of 32 routes, its `fp4-tile` block tile's items of 64, or its `fp4-wide`
+items of 128 (the fp4 arithmetic, experts of hidden and inter multiples of 256). `auto` (the default) takes the one the
+engine's sweep report of grouped-experts timed fastest on this device at the call's tokens, both passes added
+(`crit_kernels.select`, the report beside the engine's tuning and swept on this GPU's model). Where no report times them
+all, `fp4-wide` runs from 16 routes an expert (on an RTX 5090 at 2,048 x 512, 1.0x `fp4-tile`'s speed at 16 routes an
+expert, 1.1x at 64, 1.3-1.4x at 128) and `fp4-tile` the rest (1.01-1.37x fp4-prompt's from 128 to 8,192 tokens at 2,560 x
+640 and 2,048 x 768); the option's other choices name one. Every route has the same bits in each; the facts name each
+shape's choice and why (`prompt_items`).
 
 A long prompt chunk runs in parts of the tokens `workspace_mib` holds (the route rows of a call, at most 65,535 kernel
 items a part), which changes no route's bits; `forward_bundles` combines each part's routes into its tokens' rows as

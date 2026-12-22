@@ -77,8 +77,9 @@ def metric_minimum(key):
 
 # A candidate-budget segment has no working time budget; its deadline is only a safety window.
 SAFETY_WINDOW_MINUTES = 43200
-# The candidate ladder's five rungs (crit.run.ladder.RUNGS).
-DEFAULT_CANDIDATE_BUDGET = 5
+# A new run's candidates on the ladder (crit.run.ladder): proof of concept, plugin round, and a crit round that, as the
+# segment's last budgeted candidate, takes the full Eval. A larger budget climbs the ladder's rungs (RUNGS) in between.
+DEFAULT_CANDIDATE_BUDGET = 3
 HEADROOM_REASONS = {"search_exhausted", "budget_exhausted"}
 STOP_KPIS = ("decode", "prefill", "ttft")  # a stop's headroom accounts for each
 CONTEXT_KPIS = ("context_decode", "context_ttft")  # and for these when Eval measured the required context
@@ -87,6 +88,9 @@ KV_TOKENS_MAX = 2_000_000
 # and its first candidate declares this lineage to say it is the imported source re-measured.
 ORIGIN_DIR = "captured/origin"
 LINEAGE = "origin-engine"
+# A run built onto an engine of routes (crit run create --onto) keeps the engine's newest route here, a plain package its
+# first candidate starts from (crit.run.onto).
+ONTO_DIR = "captured/onto"
 COMMIT = r"[0-9a-f]{40}"
 HTTPS_REPOSITORY = r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.~-]+)+/?"
 
@@ -315,6 +319,18 @@ def header(value, kind, run_id, required, optional=()):
     return value
 
 
+def eval_context(reserve_bytes=None):
+    """crit Eval's context settings (its protocol.json's "context"), with reserve_bytes, where given, replacing the
+    protocol's reserve (device memory kept out of the KV cache for workspaces and speed techniques). ImportError
+    without crit Eval; ValueError for a crit Eval without its protocol (one not from a crit checkout)."""
+    from crit_eval import EVAL_DIR
+    protocol = EVAL_DIR / "protocol.json"
+    if not protocol.is_file():
+        raise ValueError("Deriving kv_tokens from a device needs Eval from a crit checkout; set kv_tokens explicitly")
+    settings = json.loads(protocol.read_text(encoding="utf-8"))["context"]
+    return settings if reserve_bytes is None else {**settings, "reserve_gib": reserve_bytes / GIB}
+
+
 def eval_max_context(model, device, vram_headroom_bytes, reserve_bytes=None, requested=None, drafters=(),
                      quality_mode=None):
     """Eval's max context (crit_eval/limits/context.py) for MODEL on DEVICE, a `crit eval probe` result, capped at the
@@ -323,14 +339,8 @@ def eval_max_context(model, device, vram_headroom_bytes, reserve_bytes=None, req
     where the checkpoint has no finished model plugin). reserve_bytes replaces the protocol's reserve (device memory
     kept out of the KV cache for workspaces and speed techniques); drafters: companion drafter folders whose stored
     weights are kept out too."""
-    from crit_eval import EVAL_DIR
     from crit_eval.limits.context import max_context
-    protocol = EVAL_DIR / "protocol.json"
-    if not protocol.is_file():
-        raise ValueError("Deriving kv_tokens from a device needs Eval from a crit checkout; set kv_tokens explicitly")
-    settings = json.loads(protocol.read_text(encoding="utf-8"))["context"]
-    if reserve_bytes is not None:
-        settings = {**settings, "reserve_gib": reserve_bytes / GIB}
+    settings = eval_context(reserve_bytes)
     from crit.spec import library_spec
     return max_context(model, device, vram_headroom_bytes, settings, requested, drafters=drafters,
                        spec=library_spec(model, quality_mode=quality_mode))
@@ -410,7 +420,9 @@ def request_spec(data):
          "context_reserve_gib", "context_tokens", "drafters",
          "budget_minutes", "workload", "cases", "benchmark_protocol", "targets", "verification_level", "attempt_limit",
          "weights_policy", "candidate_budget", "quality_budget", "exactness", "speculative_match", "quality_mode",
-         "eval_sampling", "origin_engine"})
+         "eval_sampling", "origin_engine", "onto_engine"})
+    if "origin_engine" in data and "onto_engine" in data:
+        raise ValueError("A run starts from a crit-hub engine (--from-engine) or builds onto an engine (--onto), not both")
     path = Path(text(data["model_path"], "Model path")).expanduser().resolve()
     if not path.exists():
         raise ValueError("Model path does not exist on this computer")
@@ -461,7 +473,8 @@ def request_spec(data):
             "objectives": {"targets": targets, "verification_level": level},
             "resource_limits": resource_limits(data),
             **({"eval_sampling": eval_sampling(data["eval_sampling"])} if "eval_sampling" in data else {}),
-            **({"origin_engine": validate_origin(data["origin_engine"])} if "origin_engine" in data else {})}
+            **({"origin_engine": validate_origin(data["origin_engine"])} if "origin_engine" in data else {}),
+            **({"onto_engine": validate_onto(data["onto_engine"])} if "onto_engine" in data else {})}
     validate_spec(spec)
     return spec
 
@@ -515,6 +528,42 @@ def validate_targets(value):
     return value
 
 
+def validate_onto(value, stored=None):
+    """A run's onto_engine (crit.run.onto): the engine of routes it builds onto, its routes and their digests, the route
+    it starts from (`base`) and, once the run exists, that route exported as a package under captured/onto/ (`stored`
+    True or False requires one form, None accepts either)."""
+    keys(value, {"engine", "name", "folder", "gpu", "routes", "base"}, {"package", "routes_sha256", "port", "own"})
+    if "own" in value and (value["own"] is not True or "port" in value):
+        raise ValueError("onto_engine.own is true where the base is the run's model's own route on this GPU")
+    text(value["engine"], "onto_engine.engine", 4096)
+    text(value["name"], "onto_engine.name", 200)
+    if not Path(text(value["folder"], "onto_engine.folder", 4096)).is_absolute():
+        raise ValueError("onto_engine.folder is the engine's absolute folder")
+    if value["gpu"] is not None and not isinstance(value["gpu"], dict):
+        raise ValueError("onto_engine.gpu is the engine's GPU, or null")
+    if not isinstance(value["routes"], dict) or not value["routes"]:
+        raise ValueError("onto_engine.routes maps each of the engine's routes (MODEL or MODEL:NAME) to its digest")
+    for route, found in value["routes"].items():
+        text(route, "onto_engine route", 200)
+        sha(found, f"onto_engine.routes.{route}")
+    base = value["base"]
+    keys(base, {"route", "model", "digest", "configuration_sha256"}, {"label"})
+    if value["routes"].get(base["route"]) != base["digest"]:
+        raise ValueError("onto_engine.base is one of the engine's routes, at its digest")
+    sha(base["configuration_sha256"], "onto_engine.base.configuration_sha256")
+    if "port" in value:
+        port = value["port"]
+        keys(port, {"from_gpu", "gpu"}, {"dropped", "becomes", "package_digest"})
+        if not isinstance(port["gpu"], dict) or not port["gpu"].get("device") and not port["gpu"].get("compute_capability"):
+            raise ValueError("onto_engine.port.gpu is the GPU the run ports the route to")
+    has = "package" in value
+    if stored is not None and has != stored:
+        raise ValueError("onto_engine's base route is " + ("not yet " if has else "already ") + "stored in the run")
+    if has and (value["package"] != ONTO_DIR + "/package" or value.get("routes_sha256") != digest(value["routes"])):
+        raise ValueError(f"onto_engine's base route is kept at {ONTO_DIR}/package, with routes_sha256 its routes' digest")
+    return value
+
+
 def validate_level(value):
     if value not in VERIFICATION_LEVELS:
         raise ValueError("Verification level requires reported or artifact_verified")
@@ -523,11 +572,13 @@ def validate_level(value):
 
 def validate_spec(value):
     keys(value, {"model_path", "hardware_constraints", "cases", "benchmark_protocol", "correctness", "objectives", "resource_limits"},
-         {"eval_sampling", "origin_engine"} | LEGACY_SPEC_KEYS)
+         {"eval_sampling", "origin_engine", "onto_engine"} | LEGACY_SPEC_KEYS)
     if "eval_sampling" in value and eval_sampling(value["eval_sampling"]) != value["eval_sampling"]:
         raise ValueError("eval_sampling is not in its validated form")
     if "origin_engine" in value:
         validate_origin(value["origin_engine"])
+    if "onto_engine" in value:
+        validate_onto(value["onto_engine"])
     if not Path(text(value["model_path"], "model locator")).is_absolute():
         raise ValueError("Model locator requires an absolute local path")
     hardware = value["hardware_constraints"]

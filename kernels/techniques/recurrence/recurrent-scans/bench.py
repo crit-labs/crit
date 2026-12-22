@@ -136,6 +136,62 @@ class DeltaPrefillTc(DeltaPrefillRb):
         return s["out"], s["state"]
 
 
+class DeltaPromptPairs(DeltaPrefillRb):
+    """pool_delta_prompt: one sequence's prompt rows from BF16 keys, queries and values, normalized in the kernel, at dk
+    64 or 128 and dv a multiple of 8; the reference the FP64 recurrence over those BF16 rows, delta-prefill-rb's
+    tolerance, FlashInfer's chunked rule on the same rows with its own normalization."""
+    structure = "delta-prompt-pairs"
+    nan_block = 32
+    EPSILON = 1e-6
+
+    def shapes(self, model):
+        return [s for s in delta_shapes(model) if s["dk"] in (64, 128) and s["dv"] % 8 == 0]
+
+    def valid(self, knobs):
+        return True
+
+    def inputs(self, shape, rows, device):
+        s = super().inputs(shape, rows, device)
+        key = ("bf16", s["key"])
+        if key not in self._tokens:   # rows of another norm each, as a projection gives them
+            size = 2.0 ** (torch.arange(rows, device=device) % 5 - 2)[:, None, None]
+            self._tokens[key] = tuple((x * size * 8).bfloat16().contiguous() for x in (s["q"], s["k"])) + (
+                s["v"].bfloat16().contiguous(),)
+        s["q"], s["k"], s["v"] = self._tokens[key]
+        s["key"] = key
+        return s
+
+    def run(self, module, s):
+        s["state"].copy_(s["state0"])
+        module.pool_delta_prompt(s["out"], s["state"][None], s["state"][None], s["q"], s["k"], s["v"], s["g"], s["b"],
+                                 epsilon=self.EPSILON, scale=s["scale"])
+        return s["out"], s["state"]
+
+    def reference(self, s):
+        if s["key"] not in self._references:
+            self._references[s["key"]] = recurrence(s["q"], s["k"], s["v"], s["g"], s["b"], s["state0"], s["scale"],
+                                                    self.EPSILON)
+        return self._references[s["key"]]
+
+    def yardstick(self, s):
+        try:
+            import flashinfer
+        except ImportError:
+            return None
+        rows = s["q"].shape[0]
+        start = s["state0"].transpose(-1, -2).contiguous()[None]
+        final, out = torch.empty_like(start), torch.empty_like(s["v"])
+        cu = torch.tensor([0, rows], dtype=torch.int32, device=s["q"].device)
+        g, b = s["g"].contiguous(), s["b"].contiguous()
+        return lambda: flashinfer.chunk_gated_delta_rule(
+            s["q"], s["k"], s["v"], g, b, scale=s["scale"], initial_state=start, output_final_state=True, cu_seqlens=cu,
+            output=out, output_state=final, gate_domain="log", use_qk_l2norm_in_kernel=True)
+
+    def bytes(self, shape, rows):
+        kh, vh, dk, dv = _key(shape)
+        return rows * (2 * (2 * kh * dk + vh * dv) + 4 * (vh * dv + 2 * vh)) + 8 * vh * dk * dv
+
+
 class PoolDelta:
     """pool_delta's deferred-commit (STASH) rows, one per sequence, each `tokens` tokens of BF16 q, k, v (default 1:
     decode; a verify window when the shape says so) from its own FP32 state in a pool; nothing pending, so the live

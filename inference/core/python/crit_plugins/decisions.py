@@ -36,6 +36,20 @@ timed 2.45 s per 512 tokens where a warm load times 0.9. So every decision says 
 the process's load it was measured in, and whether that was the first), a record whose decision was measured on a
 first load does not answer (the decision is measured again and the report says the record was cold), and `crit
 plugins decisions` loads the engine twice and records the second, warm load.
+
+A measurement is also only the engine's it was taken on: a prompt-span calibration timed with one set of kernel tables
+or KV pages is another engine's after either changes, though its key (the device, the shapes, the context) is the same.
+So a record names the engine it was measured on (`engine`: engine_identity, the digest of the package's configuration,
+tuning tables and plugins, without the record and the compiled kernels), and a record made for another engine does not
+answer: its decisions are measured again and the report says why. A record that names no engine (written before it
+did) answers as before.
+
+A decision an engine measured on a warm load (not the process's first) is kept for the process: a later load of the
+same engine (its engine_identity) in that process settles from it, its source "kept", where no record answers. crit
+serve opens an engine again at every switch back to its model, and measured it again each time (a prompt-span
+calibration: seconds of every switch), choosing anew between near-ties; it now chooses as its first warm load did. A
+measurement from a first load is never kept, so `crit plugins decisions`' second load still measures warm, and an
+engine without an identity keeps nothing.
 """
 import hashlib
 import json
@@ -44,7 +58,12 @@ import threading
 from pathlib import Path
 
 VERSION = 1
-SOURCES = ("recorded", "measured")
+SOURCES = ("recorded", "kept", "measured")
+
+# The decisions engines measured on warm loads in this process: (engine identity, plugin, name, key) -> the measured
+# row (module docstring), which a later load of that engine settles from.
+_KEPT = {}
+_KEPT_GUARD = threading.Lock()
 
 
 class DecisionError(ValueError):
@@ -64,9 +83,11 @@ class Record:
     package's file, else CRIT_DECISIONS) and what it settled. load: the engine's number among the process's loads (a
     decision measured in the first load says so)."""
 
-    def __init__(self, path=None, load=1):
+    def __init__(self, path=None, load=1, identity=None):
         self.path = None if path is None else Path(path)
         self.load = int(load)
+        self.identity = identity   # the engine settling from it (engine_identity), or None where Core gave none
+        self._foreign = None       # why the record answers nothing here: it was made for another engine
         self._lock = threading.Lock()
         self._recorded = {}   # (plugin, name) -> [{"key", "choice", "measurement", "conditions"}, ...] read from the
         #                       record: one a key (a decision keyed by the context, recorded at each one it serves)
@@ -85,8 +106,14 @@ class Record:
         if path == self._read:
             return
         self._recorded.clear()
+        self._foreign = None
         if path is not None and path.is_file():
             self._recorded.update(read(path))
+            made = recorded_engine(path)
+            if made is not None and self.identity is not None and made != self.identity:
+                self._foreign = (f"the record was made for another engine ({made[:12]}, not {self.identity[:12]}: its "
+                                 "configuration, tuning tables or plugins changed since): crit plugins decisions "
+                                 "records it again")
         self._read = path
 
     def settle(self, plugin, name, *, key, measure, decide):
@@ -100,11 +127,21 @@ class Record:
             if known is not None and known["key"] == key:
                 return known["choice"]
             rows = self._recorded.get((plugin, name)) or []
+            foreign = self._foreign
         recorded = next((row for row in rows if row["key"] == key), rows[0] if rows else None)
-        cold = None if recorded is None else _cold(recorded.get("conditions") or {})
+        cold = None if recorded is None else foreign or _cold(recorded.get("conditions") or {})
+        kept = None
+        if self.identity is not None:
+            mark = (self.identity, plugin, name, json.dumps(key, sort_keys=True))
+            with _KEPT_GUARD:
+                kept = _KEPT.get(mark)
         if recorded is not None and recorded["key"] == key and cold is None:
             row = {"plugin": plugin, "name": name, "key": key, "choice": recorded["choice"], "source": "recorded",
                    "measurement": recorded["measurement"], "conditions": recorded.get("conditions") or {}}
+        elif kept is not None:
+            row = {**kept, "source": "kept"}
+            if recorded is not None:
+                row["stale"] = cold or "the record holds this decision for another key"
         else:
             measurement = _plain(measure(), f"{plugin}.{name}'s measurement")
             row = {"plugin": plugin, "name": name, "key": key,
@@ -112,6 +149,9 @@ class Record:
                    "measurement": measurement, "conditions": {"load": self.load, "first_load": self.load <= 1}}
             if recorded is not None:
                 row["stale"] = cold or "the record holds this decision for another key"
+            if self.identity is not None and self.load > 1:
+                with _KEPT_GUARD:
+                    _KEPT[mark] = {k: v for k, v in row.items() if k != "stale"}
         with self._lock:
             self._settled[(plugin, name)] = row
         return row["choice"]
@@ -136,13 +176,14 @@ def _record():
     return current().decisions
 
 
-def use_record(path):
+def use_record(path, identity=None):
     """Settle decisions from the record at path (a package's decisions file). None: CRIT_DECISIONS, else no record.
     Forgets what was settled before, as a new engine's load starts, and counts a load (a decision measured in the
     process's first load says so). Inside an engine (crit_plugins.policy) it sets that engine's record, outside any
-    the process's own; Core's loader gives each engine its record in its policy instead."""
+    the process's own; Core's loader gives each engine its record in its policy instead. identity: the engine's
+    (engine_identity), which a record made for another engine does not answer."""
     from .policy import _LOADS, current
-    current().decisions = Record(path, next(_LOADS))
+    current().decisions = Record(path, next(_LOADS), identity)
 
 
 def record_file():
@@ -173,6 +214,41 @@ def read(path):
         kept.append({"key": key, "choice": row["choice"], "measurement": row.get("measurement"),
                      "conditions": row.get("conditions") or {}})
     return found
+
+
+def recorded_engine(path):
+    """The engine a record was made for (its `engine`, engine_identity), or None where it names none."""
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    found = value.get("engine") if isinstance(value, dict) else None
+    return found if isinstance(found, str) else None
+
+
+# What a package holds that its decisions' measurements do not depend on: the record and the kernels' record
+# themselves, compiled kernels (carried builds, built objects) and caches.
+_NOT_ENGINE_FOLDERS = ("compiled", "__pycache__")
+_NOT_ENGINE_FILES = ("manifest.json", "kernel-record.json")
+_BUILT = (".so", ".cubin", ".ptx", ".o", ".a", ".pyc", ".fatbin")
+
+
+def engine_identity(package, configuration):
+    """The engine a package's decisions are measured on, as one digest: its configuration (without "decisions", the
+    record's own name) and every file of it but the decisions record, the kernels' record, compiled kernels and
+    caches: the plugins, their sources and options, the tuning tables. Two packages with the same identity time
+    their decisions on the same engine."""
+    package = Path(package)
+    named = configuration.get("decisions")
+    record = (package / named).resolve() if isinstance(named, str) else (package / "decisions.json").resolve()
+    rows = []
+    for path in sorted(package.rglob("*")):
+        relative = path.relative_to(package)
+        if (not path.is_file() or path.resolve() == record or relative.as_posix() == "configuration.json"
+                or relative.as_posix() in _NOT_ENGINE_FILES or path.suffix in _BUILT
+                or any(part in _NOT_ENGINE_FOLDERS for part in relative.parts)):
+            continue
+        rows.append([relative.as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()])
+    kept = {key: value for key, value in configuration.items() if key != "decisions"}
+    text = json.dumps({"configuration": kept, "files": rows}, sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def merge(*reports):
@@ -230,11 +306,13 @@ def report():
     return _record().report()
 
 
-def write(path, rows=None):
-    """Write the settled decisions (or rows) as a record at path, and return how many it holds."""
+def write(path, rows=None, identity=None):
+    """Write the settled decisions (or rows) as a record at path, made for the engine `identity` names
+    (engine_identity), and return how many it holds."""
     rows = report()["decisions"] if rows is None else rows
     kept = [{k: row[k] for k in ("plugin", "name", "key", "choice", "measurement", "conditions") if k in row}
             for row in rows]
-    text = json.dumps({"version": VERSION, "decisions": kept}, indent=2, sort_keys=True) + "\n"
+    text = json.dumps({"version": VERSION, "decisions": kept, **({"engine": identity} if identity else {})},
+                      indent=2, sort_keys=True) + "\n"
     Path(path).write_text(text, encoding="utf-8", newline="\n")
     return len(kept)

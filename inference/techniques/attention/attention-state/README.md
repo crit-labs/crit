@@ -193,8 +193,10 @@ crit's paged-kv-attention kernels, built for the engine's device with tuned or d
 (a split-KV reader of decode and verify windows over every page type, whose partitions walk each row's own length read on the
 device, with tree masks and block-sparse lists, tiles every GPU multiplies
 with mma.sync and one partition count per pool, so a column's bits are the same
-alone, in a window, in a step and in a round; and a prompt reader over every
-page type, eager prompt rows one row a launch), then
+alone, in a window, in a step and in a round; a prompt reader over every
+page type, eager prompt rows one row a launch; and for a prompt chunk with block-sparse lists
+`prefill_blocks`, whose tiles read the blocks their tokens list once for all of them, where the engine asks its
+prompt rows no more than `repeatable` (`shares_prompt_blocks`), at every chunk length; then
 torch: rows gathered and multiplied by SDPA, or a masked FP32 softmax over the
 page tables that captures in a CUDA graph (in a capture it reads every position
 the tables hold, so its cost follows the pool's capacity; in an eager step only

@@ -306,8 +306,12 @@ def _plan_step(step, root, run, bounds):
     if summaries and summaries[-1]["decision"] == "stop":
         return step("stop", "stop --record stop.json", f"The newest plan is a stop plan: {select}, then stop with "
                     "search_exhausted")
-    ready = [s for s in summaries if s["decision"] == "build" and (s["candidate_id"] is None
-                                                                   or s["candidate_id"] not in counted)]
+    # A plan builds until a candidate of it is on the ladder. One recorded before the newest plan that put a candidate
+    # there is behind the run: the run changed course past it (a new plan from the same parent after its candidates
+    # failed their checks), so it is no longer the next step.
+    placed = [s["plan_id"] for s in summaries if any(cid in counted for cid in s.get("candidate_ids") or [])]
+    ready = [s for s in summaries if s["decision"] == "build" and s["plan_id"] not in placed
+             and (not placed or s["plan_id"] > placed[-1])]
     if ready:
         plan_id = ready[-1]["plan_id"]
         return step("candidate", "candidate --source SOURCE_DIR --record proposal.json",

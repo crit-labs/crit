@@ -36,9 +36,10 @@ reply = client.chat.completions.create(model="default", messages=[{"role": "user
 | `--ssl-certfile PATH`, `--ssl-keyfile PATH` | Serve HTTPS with this PEM certificate chain and its private key (default: the key in the certificate file); the printed URL starts with `https://` |
 | `--cors-origin ORIGIN` | Allow browser requests from this origin, or `*`; without it a request a browser marks with an `Origin` is a 403, so a web page cannot drive the server ([browsers](#browsers-and-other-machines)) |
 | `--model-name NAME` | Model ID reported for the default candidate |
+| `--chat-template FILE` | Render chat requests with this Jinja [chat template](#chat-templates) in place of the model's own; a request's own `chat_template` still wins |
 | `--reasoning-alias` | Return [reasoning](#reasoning) as `reasoning` as well as `reasoning_content`, for clients that read the field `reasoning` |
 | `--models PATH` | JSON catalog of named models from several runs; replaces `--workspace`, `--run`, `--candidate` and `--model-name` |
-| `--engine OWNER/NAME`, `--store PATH` | Serve an engine `crit pull` [installed](#installed-engines) (store default: `PROJECT/engines`); replaces `--workspace`, `--models`, `--run` and `--candidate` |
+| `--engine ENGINE`, `--store PATH` | Serve an engine without a run: `OWNER/NAME` in the engine store, which `crit pull` [installed](#installed-engines) or `crit engine add` grew (store default: `PROJECT/engines`), or an engine's folder; the request's model picks its [route](#an-engine-of-routes); replaces `--workspace`, `--models`, `--run` and `--candidate` |
 | `--lenient` | Ignore, list and log the request parameters crit does not apply instead of answering 400 ([lenient requests](#lenient-requests)); never used by Eval |
 | `--loop-guard ACTION`, `--loop-repeats N` | What a chat request whose messages show an agent loop gets: `stop`, `hint` or `context-error` ([session loop guard](#session-loop-guard)); default `off`, repeats 3 |
 | `--timeout SECONDS` | Limit per request, from when the engine takes it; default 600. A request's `crit.timeout` can only lower it |
@@ -131,7 +132,9 @@ later one is.
 
 crit serve's engines capture the CUDA graphs of their native decode rounds after they are ready
 (`CRIT_CAPTURES=background`, its default; `load` captures them first, as Eval's own engines do): one capture at a time
-between requests' steps, and until all are captured every decode step runs through the model's own step(), slower.
+between requests' steps, a step that waits going ahead of the next capture (so a request that arrives meanwhile, the
+first after a model switch, runs at once instead of waiting for every capture), and until all are captured every
+decode step runs through the model's own step(), slower.
 `GET /health` shows `engine.core.rounds_held` true until then, and the host log says when they are ready. The model's
 prompt-chunk graphs are captured on the same thread, before the rounds are released (chunks run eager until then),
 and the load's warm requests that size nothing (sampled, log-probabilities, replay, short prompts, two at once) run
@@ -140,8 +143,9 @@ sized from. The compile watch (`core.compiles_after_load`) starts once those req
 
 ### Installed engines
 
-`crit pull OWNER/NAME` installs a [crit-hub](https://github.com/crit-labs/crit-hub) engine, and
-`crit serve --engine OWNER/NAME` serves it without a run:
+`crit pull OWNER/NAME` installs a [crit-hub](https://github.com/crit-labs/crit-hub) engine's route for one
+checkpoint into an [engine of routes](#an-engine-of-routes) in the store, and `crit serve --engine OWNER/NAME` serves
+it without a run:
 
 ```sh
 crit pull OWNER/NAME
@@ -157,40 +161,73 @@ reads a crit-hub checkout instead), then, stopping at the first step that fails,
    runtime). `--ignore-requirements` installs anyway and records what was not met.
 2. Fetches the source at the commit the card pins, that commit only, into a cache in the store
    (`--engines PATH` takes it from a crit-engines checkout that holds the commit), and checks its
-   `configuration.json` against the configuration the sealed run measured (`card.lock.json`'s provenance).
+   route's `configuration.json` against the configuration the sealed run measured. The route is the package folder
+   `card.lock.json`'s `routes.<model>.path` names in the source, checked against its `source_digest` (the route
+   digest of the folder as exported) and its provenance; a lock from before routes publishes one package,
+   `engine/`, and one provenance.
 3. Fetches the checkpoint at its pinned Hugging Face revision (with `huggingface_hub`) into `models/` of the
    store, shared by the engines that run it, or takes a local copy with `--model PATH`, hard-linked into the store
    (copied where links fail). Every file `card.lock.json` lists is checked by size and SHA-256; a checked folder is
-   stamped and not hashed again. `--checkpoint MODEL` picks one when the card measured several.
+   stamped and not hashed again. `--checkpoint MODEL` picks one when the card measured several (`--route NAME` one of
+   several routes the card publishes for it, keyed `MODEL:NAME` in card.lock.json); a pull of another
+   checkpoint adds its route to the same engine.
 4. Fetches the card's drafter `downloads` the same way, each into `models/` at its pinned revision (and `path`,
    the folder of the repository it names) and checked against the files `card.lock.json`'s `downloads` lists for
    it, or against the SHA-256 of the one file the card pins. The engine receives their folders as
    `context.drafters`, in card order ([model access](#model-access-and-allocation)), and a plugin option
-   `draft_folder` (a model plugin's companion drafter) that names no folder on this machine, as a sealed run's names
-   the builder's, is the first of them when the engine loads (`crit.pull.store.given_drafters`); the configuration
-   on disk stays the one the run measured.
-5. Runs the card's `build` command in the source's `engine/` folder (a first argument `python` is crit's own
-   Python; `--build-timeout`, default 1800 s), keeping its output in `logs/build.log`, and checks that the package is
+   `draft_folder` (a model plugin's companion drafter), which in a sealed run's configuration names the builder's
+   folder, is the first of them when the engine loads (`crit.engine.routes.given_drafters`), even where that folder
+   exists on this machine; the configuration on disk stays the one the run measured.
+5. Runs the card's `build` command in the route's folder (a first argument `python` is crit's own
+   Python; `--build-timeout`, default 1800 s), keeping its output in `routes/<model>/logs/build.log`, and checks that the package is
    a plugin package Core's loader runs (`crit_core.engine.check_package`); what it serves is Core's to say. When one of the card's `artifact` downloads names a
    `toolchain` this machine matches (its platform, GPU architecture, a driver that runs its CUDA version or a newer
    one, and its Python version; for `backend: hip` the ROCm version), it fetches that archive instead, checks its
    SHA-256 and unpacks it into `engine/` without building; an archive member that would replace a file of the
    pinned source is refused. `--build-from-source` builds anyway.
-6. Installs the package in the store with `install.json`, the card and its lock. The engine serves at the context
+6. Adds the built package to the engine as the checkpoint's route (`crit engine add`'s growth rule: every other
+   route keeps its digest; the engine is made by the first pull), its install record (the card, source, route,
+   requirements and build) the route's origin, beside the card and its lock. The route serves at the context
    its card measured (on this GPU when the card measured on it; `--context` sets another) with the headroom in
    `settings.toml`.
 
 `--download REPOSITORY=PATH` (repeatable) takes a local copy of one of the card's downloads, a drafter's folder or
 an artifact's file, checked as a download is.
 
-The store (`--store`, default `PROJECT/engines`) holds `<owner>/<name>/` per engine and `models/` for the
-checkpoints. No record in it names an absolute path, so a store moved to another folder still serves. Runs stay
-the builder's record; installs are the user's. `crit pull` of an installed engine that still checks out does
-nothing (`--force` installs it again; a damaged install is installed again), and `crit pull --list` lists the
-installed engines.
+The store (`--store`, default `PROJECT/engines`) holds `<owner>/<name>/` per engine (engine.json, its pool and
+routes) and `models/` for the checkpoints. No record in it names an absolute path, so a store moved to another folder
+still serves. Runs stay the builder's record; installs are the user's. `crit pull` of a route that still checks out
+does nothing (`--force` installs it again; a damaged route is installed again, which repairs its pool files), and
+`crit pull --list` lists the engines and their routes. A folder an older crit installed (one package beside
+`install.json`) does not serve until it is converted: `crit engine migrate OWNER/NAME` makes it a one-route engine in
+place, downloading nothing (the package becomes the route, the checkpoint and drafters already in the store's
+`models/` are its folders, the checkpoint's file list comes from the card.lock.json it installed, install.json becomes
+the route's origin), checks it without the GPU (its digest, its materialised package, Core's `check_package` against
+settings.toml's device or the store's `device.json`), and only then moves the old folder whole to
+`STORE/.legacy-installs/<date>/OWNER/NAME`; moving it back undoes it. `crit pull` of such an engine converts it first.
 
-`crit serve --engine` verifies the installed package byte for byte and its configuration before it loads, as for
-a sealed candidate, and reports the engine as `OWNER/NAME`; any model name a client sends reaches it.
+`crit serve --engine` verifies the route byte for byte and its configuration before it loads, as for a sealed
+candidate, and reports an engine of one route as `OWNER/NAME`; any model name a client sends reaches it.
+
+#### An engine of routes
+
+An engine that `crit engine add` grew ([an engine of routes](PLUGINS.md#an-engine-of-routes)) holds one route per
+model, and `crit serve --engine ENGINE` makes its model catalog from its route table instead of a hand-written
+catalog: `/v1/models` lists the routes, by their model ids, and the request's `model` names one. No model, or the
+engine's own name, is its default route; `MODEL:NAME` names one of several routes of a model (`fast`, `exact`, a
+long-context one), and `MODEL` its unnamed route, else its only one (a model whose routes are all named and several is
+a 404 that lists them; a catalog alias can name any route). A model with no route is refused with a 404 that names the routes and how to
+build one (`crit run create --onto ENGINE`, then `crit engine add`): it is never served by another route, nor by the
+library's plugins at their defaults, which would put an unmeasured engine behind the same endpoint as measured ones
+(`crit run preflight` tries a checkpoint with default plugins). An engine of one route serves it under any name, as an
+installed engine does. Before a route loads, crit serve materialises it as a plain plugin package, checks every file
+against the route's digest and checks its checkpoint where the route names it (a folder on this machine, or one of
+the store's `models/`); a route whose checkpoint is gone fails when it is asked for and keeps the others serving.
+Each route is served in its version for this machine's GPU (settings.toml's `device`): the route itself where it
+was measured on this GPU, else its port `MODEL[:NAME]#GPU`; a route with no version for this GPU is a 404 that names
+`crit engine port` ([porting](PLUGINS.md#an-engine-of-routes)), and without a device the original serves.
+One route is resident at a time, as for a [catalog](#several-models-on-one-server): a request for another route drains,
+unloads and loads.
 
 #### Benchmark your machine
 
@@ -205,11 +242,14 @@ reference package for the checkpoint, else `crit eval prepare`, at the sampling 
 as `crit serve --engine` does and runs Eval over its chat API at the context it was installed at: the speed suite,
 and quality where the data holds the reference's scores (`--reference` scores them first, reading the whole
 checkpoint) and the package scores fixed text. `--stage`, `--budget-minutes` and `--parts` choose how far Eval goes,
-as for `crit eval run`; the result goes to `--out`, by default the engine's `bench/` folder in the store, labelled
-with the engine and its source commit.
+as for `crit eval run`; `--route ROUTE` (`MODEL` or `MODEL:NAME`) picks the route of an engine of several, as does
+`crit hub report --route`. The result goes to `--out`,
+by default the engine's `bench/` folder in the store, labelled with the engine, the route's model and digest (its
+first 16 hex digits) and its source commit, and its identity's `package_sha256` is the route digest.
 
 `crit hub report` adds that result to the engine's card in a crit-hub checkout (a fork, for a pull request) with
-crit-hub's own `tools/add_result.py`, after checking it measured this engine as installed at the commit the card pins:
+crit-hub's own `tools/add_result.py`, after checking it measured this engine's route as installed at the commit the
+card pins:
 the file goes into the engine's `evidence/` unchanged, as a reproduction of the GPU and model the card measured or as
 a new result, which leaves the card's `supports`.
 
@@ -262,6 +302,26 @@ Switching back reloads those weights. Candidates using the same model identity
 still reuse compatible allocations. This supports one-model memory budgets;
 alternating model requests pay loading latency. It does not run different models
 simultaneously.
+
+### Switching models
+
+A request for a model that is not loaded loads it: nothing to configure, in an engine of routes (`--engine`), a
+catalog (`--models`) or a run's candidates alike. The request waits in the queue while the engine drains the
+requests it runs, then the switch closes the engine, frees its model and loads the requested one; requests for the
+model already loaded that arrived before the switch run first, and none that arrives after it overtakes it
+(`priority`, [endpoints](#endpoints)). `POST /v1/crit/load` loads a model ahead of its first request, and `--idle-unload`
+frees the GPU when no request comes ([unloading the engine](#unloading-the-engine)).
+
+Each switch prints where its seconds went, on stderr:
+
+    crit serve: switched to qwen4-35b-a3b@NVFP4 in 10.9 s: closed the last engine 1.0 s, freed its model 0.0 s, model files 0.0 s, engine 9.3 s, warm; plugins 8.7 s, settle 0.2 s, resolve 0.1 s, checks 0.1 s; plugins: qwen4-exp-model 8.7 s, grouped-experts 0.0 s, softmax-attention 0.0 s
+
+and `GET /health` carries the last one as `last_switch` (`model`, `from`, `seconds`, `close_seconds`,
+`free_seconds`, `model_files_seconds`, `engine_seconds`); `/metrics` has `crit_serve_model_switch_seconds_total` and
+`crit_serve_last_switch_seconds`. What keeps a switch short: a warm start (every kernel and plugin store kept,
+[the start](#the-start)), a package whose decisions record answers its decisions (a decision a later load of the
+same engine measured again is kept for the process from its first warm load, so a switch back measures nothing
+again), and the round captures, which run after the engine is ready while the first request runs between them.
 
 ### Unloading the engine
 
@@ -356,6 +416,7 @@ refuses them ([a busy engine](#a-busy-engine): `--max-queue`, `--queue-timeout`)
 | `logprobs`, `top_logprobs` | [Token log-probabilities](#token-log-probabilities) for packages declaring `chat-logprobs-v1`: every token's own and up to 20 alternatives. Not with `stop` |
 | `prediction` | OpenAI's predicted output, `{"type": "content", "content": TEXT}` (or a list of text parts): the reply the client expects, such as the file it asks the model to rewrite. A hint that never changes what the request asks for: a package declaring `chat-prediction-v1` whose engine's drafter drafts from a prediction ([predicted output](#predicted-output)) proposes its tokens as drafts and the model's own pass verifies each one; any other engine leaves it unread. `usage.completion_tokens_details` then counts `accepted_prediction_tokens` and `rejected_prediction_tokens` (both 0 where nothing was drafted from it). Any other shape is a 400; null is no prediction |
 | `chat_template_kwargs`, `reasoning_effort` | [Thinking controls](#thinking-controls) for packages declaring `chat-template-kwargs-v1`: the chat-template variables the package declares (`enable_thinking`, `thinking`, `reasoning_effort`), and `reasoning_effort` `none`, `minimal`, `low`, `medium`, `high` or `xhigh` mapped onto them; otherwise 400 `unsupported_parameter` (ignored with `--lenient`) |
+| `chat_template` | An extension other servers (vLLM) share: a Jinja [chat template](#chat-templates) this request renders with in place of the model's own (and of `--chat-template`'s), for packages declaring `chat-request-template-v1`; otherwise 400 `unsupported_parameter`, also with `--lenient`. A string of at most 1 MiB that compiles |
 | `crit` | crit's own extension: `{"decode": "plain"}` decodes the reply one token per target pass, without drafting, for packages declaring `chat-plain-v1` ([plain decoding](#engine-facts-and-plain-decoding)); `{"timeout": SECONDS}`, a positive number, limits this request's turn as `--timeout` does, at most `--timeout` (a larger value keeps it): a turn that runs out is a 504 and a cooperative engine stays loaded; `{"prompt_cache": false}` has the engine prefill every prompt token, whatever its [prompt cache](PLUGINS.md#the-prompt-cache) holds, for packages declaring `chat-prompt-cache-v1` (a measured request: without it a prompt that begins as an earlier request did is served from the cache, and `usage.prompt_tokens_details.cached_tokens` counts the tokens it did not compute) |
 | `priority` | An extension to the OpenAI API: an integer, default 0 (also when null). Requests waiting for the engine go lower values first, then in arrival order (Core's rule, [request priority](../inference/core/src/runtime/README.md#request-priority): the request carries it to Core's scheduler, which orders the requests the engine holds, and crit serve's queue hands over the ones waiting for room in the same order), and are reordered only among requests for the same model: a request never moves ahead of a queued model switch, nor a switch ahead of requests queued before it, so priority adds no model loads. A running request is never preempted, and a higher value waits while lower ones keep arriving. Anthropic and `/api/chat` requests, whose APIs have no such field, and fixed-text scores wait at 0 |
 
@@ -721,8 +782,9 @@ ResidentChat does not declare: under `auto` the reply is free text, which no gra
 
 The call syntax is the one the template teaches when crit registers it
 (`crit_core.text.templates_tool_format`; crit registers only syntaxes several model
-families share, such as Qwen3-Coder style `<function=...>` blocks and Hermes-style JSON
-in `<tool_call>`). When a model writes another one, the engine package carries the
+families share, such as Qwen3-Coder style `<function=...>` blocks, Hermes-style JSON
+in `<tool_call>`, and the Mistral tokenizer family's `[TOOL_CALLS]NAME[ARGS]{...}`, whose calls end at the next
+`[TOOL_CALLS]` or the reply's end). When a model writes another one, the engine package carries the
 parser, never crit: set `ResidentChat.tool_format` to a `crit_core.text.ToolFormat`
 (the parse function and markers) and declare `capabilities(text, sampling,
 tool_format=...)`. Give it a `stream` function too, which reads the function name and the
@@ -778,7 +840,8 @@ returns it apart from the reply, as OpenAI-compatible clients expect: the messag
 `reasoning_content` in JSON replies, and `delta.reasoning_content` chunks, before the
 content, when streaming. Adapters built on `crit_core.serving.ResidentChat` split it in
 the markers the model's chat template uses (`crit_core.text.reasoning`; crit registers
-the `<think>...</think>` syntax several model families share). Reasoning starts where the
+the `<think>...</think>` syntax several model families share, and the Mistral tokenizer family's
+`[THINK]...[/THINK]`). Reasoning starts where the
 reply starts, either because the generation prompt ends with the opening marker or
 because the reply opens with it; a marker later in the reply is reply text, and a reply
 cut before the closing marker is all reasoning. That is a valid completion with empty
@@ -829,6 +892,27 @@ package does not declare (once its value is checked) and a control the template 
 turning off one that always thinks; a value no table above takes, and the two fields disagreeing, stay a
 400. A request without controls sets no variable, so Eval's requests render as they did.
 `/api/show` lists `thinking` among the capabilities of a package that declares a variable.
+
+### Chat templates
+
+An engine renders a conversation with the model's chat template (for a family whose checkpoints carry none, the one
+crit ships), and crit serve takes any other: `--chat-template FILE` renders every chat request with that Jinja
+template instead, and a request's own `chat_template` (a template's source, as vLLM takes it) renders that request
+with its template, whatever the server's. Either way the template does all a model's template does: its prompt, the
+[tool calls](#tool-calls-from-the-chat-template) and [reasoning](#reasoning) the reply is parsed in (the formats that
+template teaches, or the package's own syntax), and what `/tokenize` and `/apply-template` render. Template
+variables and the capabilities on `/v1/models` stay the model's own templates': a variable only another template
+reads cannot be set, and a template that teaches calls on a model whose own does not offers no tools. The template
+is compiled once (a file that does not compile stops crit serve's start; a request's, a 400) and kept for the next
+requests with it. Packages declare `chat-request-template-v1` for it ([Core's
+adapter](#a-requests-chat-template-in-cores-adapter) does), and without it a request that carries one, or any chat
+request under `--chat-template`, is a 400.
+
+Eval's measurements never depend on the template crit serve renders with by default: to a server whose model declares
+`chat-request-template-v1`, crit Eval sends every chat request with the template its data was prepared with (its
+prepared data's `chat_template`: the model's own, crit's, or the `--chat-template` file it was prepared with), so an
+engine served under another template measures as it would under that one. Another server still has to render that
+template itself.
 
 ### Thinking budget
 
@@ -1163,7 +1247,9 @@ Chat and score requests in flight are `crit_serve_requests_running`, whose comma
 plus `crit_serve_requests_waiting`, queued for admission or for the engine load they need.
 `crit_serve_engine_loads_total` counts completed engine loads (the first, one after a retired host,
 one per switch) and `crit_serve_model_switches_total` the loads that replaced another candidate's
-engine. Fixed-bucket histograms give percentiles:
+engine, `crit_serve_model_switch_seconds_total` the seconds they took (closing the replaced engine and freeing its
+model included) and `crit_serve_last_switch_seconds` the last one's, labelled with the `model` it loaded and the
+one it replaced (`from`). Fixed-bucket histograms give percentiles:
 
 | Histogram | Each observation | Buckets |
 | --- | --- | --- |
@@ -1317,7 +1403,7 @@ engine gets the same scheduling as a [step engine](../inference/core/src/runtime
 | `context.host("relative/model/file")` | Read-only memoryview of the model file, mapped in place after a size check (pageable). With `--verify-model`, of a hashed private copy (needs temporary disk) |
 | `context.model_file(name)` | Native-loader path of the model file when `chat-model-file-v1` is declared; no copy |
 | `context.limits` | Context and RAM/VRAM headroom; `kv_tokens` is the built context, `context` (when present) Eval's [basis](https://github.com/crit-labs/crit-eval/blob/main/docs/CONTEXT.md) |
-| `context.drafters` | Folders of an installed engine's drafter downloads, in card order ([crit pull](#installed-engines)); empty for a run's candidate, whose configuration names its drafter. An engine exported for crit-hub loads its drafter from here when it is given one: crit serve gives a `draft_folder` option that names no folder here the first of them |
+| `context.drafters` | Folders of an installed engine's drafter downloads, in card order ([crit pull](#installed-engines)); empty for a run's candidate, whose configuration names its drafter. An engine exported for crit-hub loads its drafter from here when it is given one: crit serve gives every `draft_folder` option the first of them |
 | `context.device(compatibility, nbytes, allocate, inputs=())` | Generation-bound lease; `lease.buffer` valid for the engine lifetime. `inputs` lists non-model files whose bytes enter the allocation |
 
 Model identity is the full frozen path/size/SHA-256 manifest; treat model files as
@@ -1352,7 +1438,8 @@ locator and frozen manifest, package path, configuration, `limits`, and
 user/assistant ending with user, or with assistant when the request carries
 `"continue_final_message": true`, [chat-continue-v1](#continuing-the-final-message-in-cores-adapter)). With
 `chat-template-kwargs-v1` it may carry `template_kwargs`
-([chat-template variables](#chat-template-variables-in-cores-adapter)). A
+([chat-template variables](#chat-template-variables-in-cores-adapter)). With `chat-request-template-v1` it may
+carry `chat_template` ([its own chat template](#a-requests-chat-template-in-cores-adapter)). A
 [raw prompt](#raw-prompts-in-cores-adapter) carries `prompt` in place of `messages`.
 
 With `chat-tools-v1`, messages also preserve assistant `tool_calls`, tool messages
@@ -1616,6 +1703,18 @@ only. ResidentChat does: `capabilities(text, sampling)` declares the variables i
 `chat_template_kwargs` (without it, the `template_variables` the run's recon froze into
 configuration `recon`) and refuses any other with `RequestRejected`. An adapter that overrides
 `prepare_prompt` keeps this by rendering through `self.prompt_ids(request)`.
+
+### A request's chat template in Core's adapter
+
+Declare **`chat-request-template-v1`** when the adapter renders a request's own `chat_template`, a Jinja source, in
+place of the model's templates, for its prompt and for `render()`, and parses its reply in the formats that template
+teaches. ResidentChat does, and `capabilities(text, sampling)` declares it unless given `request_template=False` (an
+adapter whose `prompt_ids` override renders its own prompt): the request's template becomes the only one
+(`default`) of a copy of the model's text (`ResidentChat._view`), compiled on its first request and kept for the
+next ones (the last 8), with the tool-call format, reasoning format and template variables it teaches found once.
+The package's own `tool_format` and `reasoning_format` still win. A template that is no string, empty, over 1 MiB
+(`crit_core.serving.MAX_TEMPLATE_BYTES`) or does not compile is refused with `RequestRejected`. An adapter that
+overrides `prepare_prompt` keeps this by rendering through `self.prompt_ids(request)`.
 
 ### Token log-probabilities in Core's adapter
 

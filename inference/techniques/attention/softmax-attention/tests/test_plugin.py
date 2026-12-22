@@ -94,6 +94,13 @@ class SoftmaxAttentionTests(PluginTestCase):
                                                 "configuration's exactness asks\\).*int8_qk"):
             made("exact", int8_qk=True)
 
+    def test_sparse_partitions_reach_the_device_form(self):
+        """A decode row's block-sparse partitions (sparse_partitions, partitioned-attention's option too): 0 keeps
+        attention-state's PIECE_PARTITIONS; another count reads decode rows apart from prompt rows."""
+        made = lambda **options: self.assemble(USE, options=options)["attention"].device_form
+        self.assertEqual(made().sparse_partitions, made(sparse_partitions=4).sparse_partitions)
+        self.assertEqual(made(sparse_partitions=64).sparse_partitions, 64)
+
     def test_prompt_precision_is_quality_mode_speeds_and_off_by_default(self):
         from crit_plugins import kernels
         self.addCleanup(kernels.use_quality_mode, None)

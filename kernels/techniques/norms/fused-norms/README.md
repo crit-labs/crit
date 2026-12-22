@@ -131,13 +131,23 @@ graph).
 The request is advisory, and the kernel declines where it would cost more than it saves. A row's maximum needs the
 whole row in one program, so a quantizing `act-mul` or `stream-sum` call runs one program a row (`QUANT_WARPS`
 warps, no bits), and a norm's token goes through `token_rows_kernel`: `rows_kernel`'s body on the same `rows` knobs
-(the same bits), then the token's stored rows through the quantizer. That is only done where one program of
-`rows_kernel` already holds the token's rows (`_one_tile`: 16 heads of 256, 2 streams of 2,048); 4 streams of
-2,048 take two programs, which the token's program would run one after the other, and carry nothing. BF16 rows of
+(the same bits), then the token's stored rows through the quantizer. That is done where one program of
+`rows_kernel` already holds the token's rows (`_one_launch`: 16 heads of 256, 2 streams of 2,048), and at 1,024
+tokens or more (`MANY_TOKENS`) at any count: 4 streams of 2,048 take two programs, which the token's program runs one
+after the other, so a call of few tokens carries nothing. `fp8_codes` is the same row with its values as E4M3 bytes,
+which an FP8 tensor-core GEMM reads. BF16 rows of
 a multiple of 16 values up to 16,384, contiguous; anything else carries nothing. Measured on an RTX 5090, a
 producer and its FP8 product at 9 tokens in a CUDA graph, microseconds a pair (pre-pass to carried): gated
 product into 2,048 x 512, 5.7 to 4.8; stream sum into 1,024 x 2,048, 10.1 to 9.8; 4 streams' norm into
 272 x 8,192 quantized in the token's program, 12.8 to 13.7, which is why it is declined.
+
+**Rows nobody reads.** Where a mix's down product reads the codes and only its gated sum reads the normed streams,
+writing those streams is a third of the memory a prompt chunk's norm moves. `stream_add_norm(..., rows=False)` leaves
+them out (`token_codes_kernel`): it writes the streams, the codes, the row scale and each stream's factor (one over its
+root mean square), and returns NaN rows that hold no memory, so a read that breaks the promise shows. `stream_sum`
+of those rows norms the streams again from the factors, bit for bit. 4,096 tokens of 4 streams of 2,048 on an RTX 5090:
+the norm 279 to about 130 us, the sum unchanged at 92. The sums keep the order of `rows_kernel`'s, which follows the
+layout Triton gives their loads; the second pass, whose byte stores want another, walks the streams in one dimension.
 
 ## Build, test, tune
 

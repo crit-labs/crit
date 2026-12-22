@@ -1,6 +1,7 @@
 """indexed-attention: its code mounts beside model-template's and registers what entry.json says it provides."""
 import json
 from pathlib import Path
+import types
 import unittest
 
 HERE = Path(__file__).resolve().parents[1]
@@ -48,6 +49,11 @@ class ExactnessTests(unittest.TestCase):
         from crit.models import mounted
         module = mounted("indexed_attention")
         block = module.IndexedAttention.__new__(module.IndexedAttention)
+        shares = []   # what the attention plugin answers for the block's pool
+        block.m = types.SimpleNamespace(
+            attention=types.SimpleNamespace(shares_prompt_blocks=lambda pool, heads, dtype: bool(shares)),
+            pools={"kv": object()}, torch=types.SimpleNamespace(bfloat16=None))
+        block.pool, block.heads = "kv", 8
         block.sparse, block.kernel, block.full_scores = False, None, False
         self.assertEqual(block.exactness(), {"decode": None, "prompt": None})
         block.sparse = True
@@ -56,6 +62,8 @@ class ExactnessTests(unittest.TestCase):
         self.assertEqual(block.exactness(), {"decode": "row-exact", "prompt": "exact"})
         block.full_scores, block.kernel = False, object()
         self.assertEqual(block.exactness(), {"decode": "row-exact", "prompt": "exact"})
+        shares.append(True)   # neighbouring prompt tokens' blocks read once for all of them: sums over their lists
+        self.assertEqual(block.exactness(), {"decode": "row-exact", "prompt": "repeatable"})
 
 
 if __name__ == "__main__":

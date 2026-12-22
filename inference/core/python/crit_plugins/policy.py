@@ -42,14 +42,14 @@ class Policy:
     runs through step() instead of a captured graph (plain_steps: path -> the driver's reasons, record_plain_steps)."""
 
     def __init__(self, tuning=None, exactness=None, quality_mode=None, activations=None, decisions=None, cache=None,
-                 load=None):
+                 load=None, identity=None):
         from .decisions import Record
         self.tuning = None if tuning is None else Path(tuning)
         self.exactness = None if exactness is None else dict(exactness)
         self.quality_mode = quality_mode
         self.activations = activations if activations is None or isinstance(activations, str) else dict(activations)
         self.cache = None if cache is None else Path(cache)
-        self.decisions = Record(decisions, next(_LOADS) if load is None else int(load))
+        self.decisions = Record(decisions, next(_LOADS) if load is None else int(load), identity)
         self.kernels = {}
         self.plain_steps = {}
         self.lock = threading.RLock()

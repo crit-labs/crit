@@ -42,7 +42,8 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
   the device), and the partials fold in partition order (a running maximum, the sum and output rescaled to it). The
   work follows each row's length, not the cache's capacity, and one CUDA graph replays at every length. Tree masks
   (`parents`: a draft tree's columns see their ancestors and themselves), block-sparse lists (`blocks`, `block_size`:
-  a token sees only its listed KV blocks), log-sum-exp outputs (`lse`), and partials packed by the rows' tokens
+  a token sees only its listed KV blocks, -1 for none; the launch stops after a list's last listed block, so a short
+  sequence's list of mostly -1 costs its listed blocks only), log-sum-exp outputs (`lse`), and partials packed by the rows' tokens
   (`offsets`), so a launch's workspace follows its tokens. `fused`: each program reads every partition of its columns
   in turn and folds them as the merge does, writing the output itself: the same bits as the split launch, no
   workspace, so a prompt chunk read as windows of 64 columns has the bits of its tokens decoded one by one (its value
@@ -204,6 +205,24 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
   read once a row instead of once a column. Split and fused; block lists, trees, `fresh` rows, sliding windows,
   derived keys and bias refuse it. Its test holds each column to an FP64 reference and to the column read alone at
   the row's last position, on BF16, FP8 and INT8 pages.
+- **Prompt chunks over block lists** (`prefill_blocks`, the CUDA tile only): a block-sparse attention's chunk whose
+  neighbouring tokens list mostly the same blocks. A tile of them (its 64 query rows: 8 tokens of 8 query heads a KV
+  head) walks the union of their lists once, each block's keys and values loaded and staged for all of them, and masks
+  every token's scores to its own blocks and positions. A first launch merges the lists of each tile (`crit_cw_union`:
+  the ascending ids and, per id, the tokens that list it), in a caller's workspace (`prefill_blocks_bytes`), so a
+  captured graph replays both at any position and length. A token's sums run over its tile's union, so its bits follow
+  the lists of the tokens in its tile: the same chunk gives the same bits (repeatable), another reduction than
+  `attend(blocks=)`'s, which stays the way to keep a prompt row's bits a decode row's. `shares_blocks` says which pages
+  and heads it takes, whatever the chunk's length: a chunk of few tiles waits for one program's walk of the union and
+  is slower (64 tokens below), but a rule by length would give a prompt's first tokens other bits as it grows. The idea is NInfer's (Apache-2.0), whose tiles share a hashed union with a fixed capacity; this one is
+  written here, ordered and without a capacity. 16 query and 2 KV heads of 256, lists of 513 blocks of 4 positions,
+  fp8:row pages, position 12,288, RTX 5090 (`attend(blocks=)` with 4 partitions beside it):
+
+  | Tokens | Union of a tile's lists | `prefill_blocks` | `attend(blocks=)` |
+  | --- | --- | --- | --- |
+  | 64 | 528 blocks | 291 us | 239 us |
+  | 1,024 | 528 / 923 / 1,460 blocks | 506 / 802 / 1,193 us | 1,566 us |
+  | 4,096 | 527 / 955 / 1,507 blocks | 1,509 / 2,656 / 4,055 us | 6,019 us |
 
 ## Numerics
 
@@ -238,7 +257,7 @@ its row counts can read, so a prompt chunk of another length compiles nothing.
 | `window` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (0: two, four over a 64-row tile and past 256-wide heads), `STAGES` (0: three, four; one past 256-wide heads) |
 | `merge` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (4), `CHUNK` (16 partitions a turn) |
 | `fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS` (4), `STAGES` (0: three, one past 256-wide heads), `VSPLIT` (0: two past 128 value columns, four past 256) |
-| `sparse` | D, DV, HQ, HKV, PAGE, KIND | tokens | `WARPS` (0: two, four past 256-wide heads), `STAGES` (0: three, one past 256-wide heads) |
+| `sparse` | D, DV, HQ, HKV, PAGE, KIND | tokens (tuned at 1, 8 and 64 for decode and verify rounds, 512 and 2,048 for a long prompt's chunks) | `WARPS` (0: two, four past 256-wide heads), `STAGES` (0: three, one past 256-wide heads), `REGS` (FP8 pages: 1 a piece's values converted in registers as loaded, 0 where the dot reads them) |
 | `prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_M` (64), `BLOCK_N` (0: 64 up to 128-wide heads, 32 up to 256, 16 past), `WARPS` (4): order knobs; `STAGES` (0: three with int8_qk, two) |
 | `flash-window` | D, DV, HQ, HKV, PAGE, KIND | columns | `CHUNK` (0: 1,024), `BLOCK_N` (0: 32), `ROWS` (0: 32), `WARPS` (0: four): order knobs; `STAGES` (0: one past 128-wide heads, two up to them) |
 | `flash-fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `STAGES` as `flash-window`'s, `VSPLIT` (0: two from 128 value columns, else one); the tile, block and chunk `flash-window`'s |
@@ -257,7 +276,14 @@ QK 8 (INT8) or 4 (MXFP4), PV 8 (FP8) or 16, GROUP the positions a group of `pref
   every launch over it (decode, verify windows, fused prompt rows, block lists), so a tuned engine's columns still
   agree in a step, in a round, alone and in a window. A caller's own `partitions` or `piece` wins.
 - `window`, `merge`, `fused` and `sparse` change speed only: warps and stages of mma.sync tiles, the merge's warps and
-  partials loaded a turn (folded one by one in partition order), the fused launch's value split. A warps knob never
+  partials loaded a turn (folded one by one in partition order), the fused launch's value split, where the block-sparse
+  launch converts FP8 values (`REGS`: in registers as loaded, so they reach the dot through shared memory as 16-bit
+  values with ldmatrix, where Triton's own placement read the codes from shared memory a byte at a time; on Qwen4's
+  decode read of 513 blocks of 4 positions at 4 partitions on an RTX 5090 the launch issued 2.4 times the 16-bit
+  pages' instructions, and its best configuration went from 67.6 to 61.4 us at a piece of 32, 16-bit pages 49.1).
+  The keys keep Triton's placement: converted in registers, their dot summed in another order. `REGS` keeps a decode or
+  verify row's bits (up to 16 columns a row), but a prompt tile's dot (64 columns a row) sums in another order with
+  it, so a Qwen4 engine's tokens differed: it is an order knob (one value a shape, as `PIECE`). A warps knob never
   makes a tile of 64 rows or more four warps or more on a GPU whose tensor cores take that as warpgroup MMA (sm_90,
   sm_100, sm_110): there the rule's warps stay, so every tile a tuning picks is mma.sync too (the tests compile the
   knobs' choices for sm_80, sm_90, sm_100 and sm_120 and check).

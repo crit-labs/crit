@@ -47,6 +47,11 @@ class SoftmaxAttention:
         (device_attention.DeviceAttention.fuses; option fusion)."""
         return self.device_form.fuses(hook, prompt)
 
+    def shares_prompt_blocks(self, pool, heads, dtype):
+        """Whether prompt rows with block lists read the blocks their neighbours list too once for all of them
+        (device_attention.DeviceAttention.shares_prompt_blocks)."""
+        return self.device_form.shares_prompt_blocks(pool, heads, dtype)
+
     def forward_latent_layers(self, layers, queries, pool, batch, rank, scale=None):
         """attention:latent over several of the pool's layers in one call (device_attention.DeviceAttention.
         forward_latent_layers)."""
@@ -100,7 +105,8 @@ def create(context, options, parts):
                                             _prompt_reader(options, kernels is not None), options["reader"],
                                             _latent(options), scratch=getattr(context, "scratch", None),
                                             fusion=options.get("fusion", "auto"),
-                                            prompt_precision=options["prompt_precision"])
+                                            prompt_precision=options["prompt_precision"],
+                                            sparse_partitions=options["sparse_partitions"])
     return SoftmaxAttention(parts["kv_cache"], form)
 
 

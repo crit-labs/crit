@@ -24,6 +24,9 @@ decoding to it makes the model call: tool_choice "required" or a named function.
   verbatim.
 - "json-object": <tool_call>\\n{"name": NAME, "arguments": {...}}\\n</tool_call>. A call
   that repeats a key is no call. It streams when written name first with an arguments object.
+- "name-args": [TOOL_CALLS]NAME[ARGS]{...}, one call after another, with no closing marker: a call runs to the next
+  [TOOL_CALLS] or the end of the reply (bracketed tool-call markers, usually special tokens). Its
+  arguments are one JSON object, a call that repeats a key is no call, and it streams from its name on.
 """
 import json
 import re
@@ -42,6 +45,8 @@ _PARAMETER_START = re.compile(r"<parameter=([^>\n]+)>\n?")
 _PARAMETER_END = "\n</parameter>"
 _NAME = re.compile(r'\A\s*\{\s*"name"\s*:\s*"([A-Za-z0-9_-]{1,64})"')
 _ARGUMENTS = re.compile(r'\s*,\s*"arguments"\s*:\s*\{')
+CALLS, ARGS = "[TOOL_CALLS]", "[ARGS]"
+_NAMED = re.compile(r"\A\s*([A-Za-z0-9_.-]{1,64})" + re.escape(ARGS))
 
 
 def _json(text):
@@ -144,7 +149,13 @@ def _json_object_stream(body, tools):
     opening = _ARGUMENTS.match(body, match.end())
     if opening is None:
         return match.group(1), "{"  # arguments not yet begun, or a JSON string decoded once the block closes
-    text, position, parts, keys = body, opening.end(), [], set()
+    return match.group(1), _partial_object(body, opening.end())
+
+
+def _partial_object(text, position):
+    """The certain start, as json.dumps writes it, of a JSON object whose members begin at `position` (after its
+    "{"): every finished member, then the key of the member being written and, for a string, its text so far."""
+    parts, keys = [], set()
     while True:
         position = _space(text, position + (1 if parts and text.startswith(",", position) else 0))
         try:
@@ -172,7 +183,30 @@ def _json_object_stream(body, tools):
         if following == len(text) or text[following] == "}":
             break
         position = following
-    return match.group(1), "{" + ", ".join(parts)
+    return "{" + ", ".join(parts)
+
+
+def _name_args(body, tools):
+    """NAME[ARGS]{...}: a call to one of `tools` with a JSON object of arguments."""
+    match = _NAMED.match(body)
+    if not match or match.group(1) not in tools:
+        return None
+    try:
+        arguments = json.loads(body[match.end():], parse_constant=_reject_constant, object_pairs_hook=_unique)
+    except ValueError:
+        return None
+    return (match.group(1), arguments) if isinstance(arguments, dict) else None
+
+
+def _name_args_stream(body, tools):
+    """The name and the start of the arguments of an unfinished name-args call."""
+    match = _NAMED.match(body)
+    if not match or match.group(1) not in tools:
+        return None
+    position = _space(body, match.end())
+    if not body.startswith("{", position):
+        return match.group(1), "{"
+    return match.group(1), _partial_object(body, position + 1)
 
 
 def _partial_string(text, start):
@@ -348,20 +382,32 @@ def _json_object_call(grammar, function):
             *("}\n" + CLOSE).encode("utf-8"))
 
 
+def _name_args_call(grammar, function):
+    """One name-args call to `function`, its arguments shaped by its parameters schema."""
+    parameters = function.get("parameters")
+    arguments = grammar.properties(parameters, 1) if isinstance(parameters, dict) else grammar.object
+    return (*(CALLS + function["name"] + ARGS).encode("utf-8"), arguments)
+
+
 # name: (detect(template source), parse(block body, {function name: function spec}) -> (name, arguments) | None,
 #        opening marker, closing marker, stream(unfinished block body, functions) -> (name, arguments start) | None,
-#        (call(_Grammar, function spec) -> one call block's production, the strings no text or string in it holds))
+#        (call(_Grammar, function spec) -> one call block's production, the strings no text or string in it holds),
+#        the other literal markers the syntax writes inside calls)
+# A closing marker of None: a block runs to the next opening marker or the end of the reply.
 FORMATS = {
     "xml-function": (lambda source: OPEN in source and "<function=" in source and "<parameter=" in source,
-                     _xml_function, OPEN, CLOSE, _xml_function_stream, (_xml_function_call, ("</parameter>", CLOSE))),
+                     _xml_function, OPEN, CLOSE, _xml_function_stream, (_xml_function_call, ("</parameter>", CLOSE)), ()),
     "json-object": (lambda source: OPEN in source and CLOSE in source and "<function=" not in source,
-                    _json_object, OPEN, CLOSE, _json_object_stream, (_json_object_call, (CLOSE,))),
+                    _json_object, OPEN, CLOSE, _json_object_stream, (_json_object_call, (CLOSE,)), ()),
+    "name-args": (lambda source: CALLS in source and ARGS in source,
+                  _name_args, CALLS, None, _name_args_stream, (_name_args_call, (CALLS,)), (ARGS,)),
 }
 
 
 class ToolFormat(NamedTuple):
     """A tool-call syntax: `parse(block body, {function name: function spec}) -> (name, arguments) | None` for the
-    text between `opening` and `closing`, and `markers`, every other literal marker the syntax writes inside calls.
+    text between `opening` and `closing` (None: a block runs to the next `opening` or the end of the reply), and
+    `markers`, every other literal marker the syntax writes inside calls.
     A tokenizer may hold markers as special tokens, which the reply text then has to keep (ResidentChat does).
     `delimiters="auto"` uses token identity for single special opening/closing tokens when a tokenizer is supplied;
     `delimiters="text"` always matches their spelling. The body parser still receives text.
@@ -390,14 +436,14 @@ def _format(format):
         return format
     if format not in FORMATS:
         raise TextError(f"unknown tool-call format {format!r}; registered: {', '.join(FORMATS)}")
-    _, parse, opening, closing, stream, _ = FORMATS[format]
-    return ToolFormat(parse, opening, closing, stream=stream)
+    _, parse, opening, closing, stream, _, markers = FORMATS[format]
+    return ToolFormat(parse, opening, closing, markers, stream=stream)
 
 
 def format_markers(format):
     """Every literal marker a format (a registered name or a ToolFormat) writes around and inside calls."""
     f = _format(format)
-    return (f.opening, f.closing, *f.markers)
+    return tuple(marker for marker in (f.opening, f.closing, *f.markers) if marker is not None)
 
 
 def tool_call_format(source):
@@ -466,7 +512,7 @@ class ToolCallParser:
 
     def __init__(self, format, tools, *, parallel=True, tokenizer=None):
         f = _format(format)
-        self.token_ids = marker_ids(tokenizer, (f.opening, f.closing), f.delimiters)
+        self.token_ids = marker_ids(tokenizer, tuple(m for m in (f.opening, f.closing) if m is not None), f.delimiters)
         self._parse, self._open, self._close = f.parse, f.opening, f.closing
         self._lead_at_end = re.compile(f"(?:{f.lead})\\Z") if f.lead else None
         self._led = ""   # the lead of the open block, as written
@@ -482,10 +528,10 @@ class ToolCallParser:
             events.append(("text", text))
             self._after_call = False
 
-    def _block(self, body, events):
+    def _block(self, body, events, close=None):
         call = self._parse(body, self.tools) if (self.parallel or not self.calls) else None
         if call is None:
-            self._text(self._gap + self._led + self._open + body + self._close, events)
+            self._text(self._gap + self._led + self._open + body + (self._close if close is None else close), events)
             self._led = ""
             return
         self._led = ""
@@ -500,6 +546,14 @@ class ToolCallParser:
         events = []
         while True:
             if self._inside:
+                if self._close is None:   # the block runs to the next call
+                    end = self._buffer.find(self._open, self.token_ids)
+                    if end < 0:
+                        return events
+                    body = self._buffer.text[:end]
+                    self._buffer, self._inside = self._buffer.slice(end), False
+                    self._block(body.rstrip(), events, "")
+                    continue
                 end = self._buffer.find(self._close, self.token_ids)
                 if end < 0:
                     return events
@@ -534,13 +588,21 @@ class ToolCallParser:
         if not self._inside or not (self.parallel or not self.calls):
             return None
         text = self._buffer.text
-        return text[:len(text) - self._buffer.held(self._close, self.token_ids)]
+        end = self._close if self._close is not None else self._open
+        return text[:len(text) - self._buffer.held(end, self.token_ids)]
 
     def finish(self, unclosed=True):
         """Flush held text. An unclosed call (a reply cut by its output limit) stays text, or with `unclosed` False is
         dropped (ToolReply keeps a call it has streamed)."""
         events = self.push("")
         self._finished = True
+        if self._inside and self._close is None:   # the reply's end closes the last call
+            body, self._inside = self._buffer.text, False
+            self._buffer = MarkerBuffer()
+            if (self.parallel or not self.calls) and self._parse(body.rstrip(), self.tools) is not None or unclosed:
+                self._block(body.rstrip(), events, "")
+            self._led = ""
+            return events
         rest = ((self._gap + self._led + self._open + self._buffer.text if unclosed else "") if self._inside
                 else self._buffer.text)
         self._led = ""

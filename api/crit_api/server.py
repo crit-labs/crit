@@ -34,7 +34,7 @@ from .logprobs import completion_logprobs, logprob_options
 from .loop_guard import LoopGuard
 from .metrics import Metrics
 from .options import (EXTRA_SAMPLING, MAX_TOOLS, RequestError, SAMPLING, TEMPLATE_KWARGS_CAPABILITY, TOOLS_CAPABILITY,
-                      TOOL_STREAM_CAPABILITY, complete_arguments, crit_options, require, sampling_capability,
+                      TOOL_STREAM_CAPABILITY, chat_template_option, complete_arguments, crit_options, require, sampling_capability,
                       sampling_options, template_options, thinking_kwargs, tool_calls, tool_options, unknown_parameters,
                       validate_tool_reply)
 
@@ -70,7 +70,8 @@ STRUCTURED_OUTPUTS = ("regex", "choice", "grammar", "json")
 GUIDED = {"guided_regex": "regex", "guided_choice": "choice", "guided_grammar": "grammar", "guided_json": "json"}
 KNOWN = {"model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens", "stop", "n",
          "include_stop_str_in_output", "response_format", "structured_outputs", "tools", "tool_choice",
-         "parallel_tool_calls", "logprobs", "top_logprobs", "crit", "chat_template_kwargs", "reasoning_effort",
+         "parallel_tool_calls", "logprobs", "top_logprobs", "crit", "chat_template", "chat_template_kwargs",
+         "reasoning_effort",
          "priority", "continue_final_message", "add_generation_prompt", "prediction",
          "thinking_budget_tokens"} | set(GUIDED) | SAMPLING | set(EXTRA_SAMPLING)
 # POST /v1/completions (completion-v1); suffix is refused until fill-in-the-middle exists.
@@ -80,7 +81,7 @@ SCORE_FORMATS = ("json", "packed")
 # Marks a system or developer message after the first turn, which reaches the engine as user text.
 SYSTEM_MARK = "System: "
 # A chat request's fields its prompt comes from, which /tokenize and /apply-template render (chat-tokenize-v1).
-RENDERED = {"model", "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs",
+RENDERED = {"model", "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template", "chat_template_kwargs",
             "reasoning_effort", "continue_final_message", "add_generation_prompt"}
 
 
@@ -465,8 +466,11 @@ class Api:
     crit does not apply are ignored and reported instead of refused. loop_guard: crit serve's session loop guard
     (--loop-guard, loop_guard.LoopGuard; off by default)."""
     def __init__(self, engine, model_name=None, api_keys=(), cors_origin=None, log=None, reasoning_alias=False,
-                 lenient=False, ping_interval=0, loop_guard=None):
+                 lenient=False, ping_interval=0, loop_guard=None, chat_template=None):
         self.engine = engine
+        # The chat template a chat request without its own chat_template renders with (crit serve --chat-template, a
+        # Jinja source; chat-request-template-v1); None: the model's own.
+        self.chat_template = chat_template
         self.model = model_name or engine.model_id()
         self.key_digests = [key_digest(key) for key in ([api_keys] if isinstance(api_keys, str) else api_keys)]
         self.cors_origin = cors_origin
@@ -579,7 +583,7 @@ class Api:
     def tokenize_request(self, body, path):
         """(candidate, operation, fields, ignored) of a tokenize request (chat-tokenize-v1, a TOKENIZE_PATHS path):
         /tokenize takes "prompt" and "add_special_tokens" (default true), or "messages" with the other fields a chat
-        request's prompt comes from (RENDERED: the tool options, chat_template_kwargs, reasoning_effort, and
+        request's prompt comes from (RENDERED: the tool options, chat_template, chat_template_kwargs, reasoning_effort, and
         continue_final_message with add_generation_prompt); /detokenize "tokens"; /apply-template "messages" and
         those fields; /v1/messages/count_tokens a Messages request's model, system, messages, tools, tool_choice and
         thinking, a final assistant message continued as prefill. Messages, tools, continuation and template
@@ -627,6 +631,9 @@ class Api:
         template, unapplied = thinking_template(thinking, capabilities, template, lenient)
         if template:
             fields["template_kwargs"] = template
+        chat_template = chat_template_option(body, capabilities, self.chat_template)
+        if chat_template is not None:
+            fields["chat_template"] = chat_template
         if continuing:
             fields["continue_final_message"] = True
         return candidate, "render", fields, sorted(set(ignored) | unapplied | set(lenient or ()))
@@ -665,6 +672,7 @@ class Api:
             raise RequestError("Stop strings cannot be combined with logprobs", param="stop")
         tools = tool_options(body, capabilities)
         template = template_options(body, capabilities, lenient)
+        chat_template = chat_template_option(body, capabilities, self.chat_template)
         extension = crit_options(body.get("crit"), capabilities)
         constraint, param = response_format(body.get("response_format")), "response_format"
         structured, field = structured_outputs(body)
@@ -713,7 +721,8 @@ class Api:
                 "include_stop": body.get("include_stop_str_in_output", False), "response_format": constraint,
                 "sampling": sampling, "tool_options": tools, "logprobs": logprobs, "decode": extension["decode"],
                 "prompt_cache": extension["prompt_cache"], "prediction": prediction,
-                "timeout": extension["timeout"], "template_kwargs": template, "priority": body.get("priority") or 0,
+                "timeout": extension["timeout"], "template_kwargs": template, "chat_template": chat_template,
+                "priority": body.get("priority") or 0,
                 "continue_final_message": continuing, "thinking_tokens": budget, "ignored": ignored, "loop": loop}
 
     def looped(self, messages):
@@ -990,6 +999,7 @@ class Api:
                                                                prompt_cache=request.get("prompt_cache"),
                                                                prediction=request.get("prediction"),
                                                                template_kwargs=request.get("template_kwargs"),
+                                                               chat_template=request.get("chat_template"),
                                                                fit_output=request.get("fit_output", False),
                                                                on_admitted=on_admitted,
                                                                priority=request.get("priority", 0),
@@ -1436,6 +1446,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(code, {"status": "ok" if ok else "unavailable", "ready": ready})
             return self.send_json(code, {"status": "ok" if ok else "unavailable", "ready": ready,
                                    "loaded": bool(status.get("engine")), "engine": status,
+                                   "last_switch": getattr(self.api.engine, "last_switch", None),
                                    "max_concurrent_requests": self.api.capacity(),
                                    # Asked of the loaded engine now, beside any generation
                                    # (docs/PLUGINS.md, Facts and telemetry).

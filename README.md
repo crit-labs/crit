@@ -105,6 +105,7 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | **Against llama.cpp** | The same Qwen4-35B-A3B NVFP4 checkpoint on the same GPU, measured by the same crit Eval run: crit decodes 1.89x faster sampled and 1.77x greedy than llama.cpp at its best setting (MTP drafts of 2), reaches a chat prompt's first token in 51 ms against 213, and uses 45% less energy a token; llama.cpp, with Q8_0 where crit runs FP8, stays closer to BF16 (58% of the drift budget against 79%, both pass) |
 | **A second holdout** | NemoChonk-Nano-95B-A7B-Preview, with no transformers class (wide residual streams, DeltaProduct mixers, 512 latent experts): the agent ported it and wrote its model plugin: 85.5 tok/s sampled decode at 200,000 tokens, its experts in host memory, in 4h 23m; sealed built, measured in process, since Eval has no path for it yet |
 | **A companion drafter** | Muse Glimmer 1.5 30B NVFP4 with Meta's DFlash 2 drafter: 376.1 tok/s sampled decode, 8,113 tok/s prefill and a 207 ms first token at 200,000 tokens, certified; amending the same run from strict to relaxed exactness added 34% to decode and 45% to prefill over its strict engine |
+| **An engine of routes** | Qwen4-35B-A3B built onto the Muse Glimmer engine as its second route, starting from Glimmer's plugins, tables and decisions: 466.4 tok/s sampled decode, 12,426 tok/s prefill and a 133.4 ms first token at 200,000 tokens with 8-bit KV pages, first certified in 4h 57m; +6% decode, +28% prefill and +58% held-out decode over the Qwen4 engine built from crit alone, its first qualifying candidate in about half the hours |
 | **Next** | Gemma 4 31B (dense) |
 
 > [!CAUTION]
@@ -1038,6 +1039,133 @@ settings (temperature 1.0, top_p 0.95, top_k 64), the geometric mean over Eval's
 - **What is left:** a model pass takes 16.25 ms against a 10.74 ms floor, prefill runs at 22% of its compute ceiling
   (the prompt matmul about 103 us a token), a 200,000-token prompt's first token at 24% of its floor, and drafted
   rounds serve one request at a time
+
+</details>
+
+---
+
+<details>
+<summary><strong>📋 [Engine of routes] Qwen4 built onto the Muse Glimmer engine</strong></summary>
+
+<br />
+
+**Goal:** Grow an existing engine by a second model instead of building one from crit alone, and see whether starting
+from a measured engine pays.
+**Limit:** A candidate budget of five; quality mode `speed` with exactness `relaxed`; the same RTX 5090.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="20%">
+      <strong>
+
+4h 57m</strong>
+
+Run time
+    </td>
+    <td align="center" width="20%">
+      <strong>
+
+466.4 tok/s</strong>
+
+Sampled decode
+    </td>
+    <td align="center" width="20%">
+      <strong>
+
+12,426 tok/s</strong>
+
+Prefill
+    </td>
+    <td align="center" width="20%">
+      <strong>
+
+133.4 ms</strong>
+
+TTFT
+    </td>
+    <td align="center" width="20%">
+      <strong>
+
+328.7 tok/s</strong>
+
+Held-out decode
+    </td>
+  </tr>
+</table>
+</div>
+
+<br />
+
+An [engine of routes](docs/PLUGINS.md#an-engine-of-routes) is one engine folder that serves several models: each
+route pins its own plugin versions, kernel tables and decisions over a shared pool of plugin files, and requests go
+to the route of the model they name. The agent started from `crit-labs/dflash2-relaxed-prompt-rows`, the Muse Glimmer
+engine of the case study above, and built RadixArk's Qwen4-35B-A3B NVFP4 onto it with `crit run create --onto`: the
+run's first candidate was Glimmer's route (its plugins, options, tables and decisions) with the model plugin swapped
+for Qwen4's. Twelve candidates later the first qualifying one joined the engine as its second route (`crit engine add
+--run`), 266 files, while Glimmer's route kept its bytes and its measurements; candidate 14, the same engine with 8-bit
+KV pages (below), replaced it in the release check. The run used crit 0.33.0 before its release and `crit-eval-v0.10.3`.
+
+| | `mtp-rate-captured-2k-chunks`, built from crit alone (crit 0.29) | Qwen4 route onto the Glimmer engine (crit 0.33) | Change |
+| --- | ---: | ---: | ---: |
+| Sampled decode | 439.8 tok/s | 466.4 tok/s | +6.0% |
+| Prefill | 9,680 tok/s | 12,426 tok/s | +28.4% |
+| TTFT | 161 ms | 133.4 ms | -17.1% |
+| Held-out decode | 208.6 tok/s | 328.7 tok/s | +57.6% |
+| Drift budget used | 79.5% | 63% | |
+| KV pages | FP8 | FP8 (`fp8:row`) | |
+
+The left column is that engine's crit-hub card (its run's own certified Eval measured 442.1 / 9,824 / 161 ms); the
+right is candidate 14's certified Eval. Both ran 200,000 tokens of context. Every gate of the new route's Eval passed,
+generality against candidate 12 among them.
+
+- **What carried it from Glimmer:** the split-KV attention reader, FP8 prompt rows, fused norms, the race draw in
+  sampling and the device placement came with the route and stayed. The run added what Qwen4 needs: its experts,
+  router, recurrence and MTP drafter (drafting alone +75% decode), kernel tables swept on Qwen4's shapes, draft widths
+  chosen by rate over 2 to 5 (3.89 tokens a round) and INT8 prompt attention.
+- **What it cost** (`crit runs starts`, one run on each side, so one data point): 4.96 hours, $20.64 at API list
+  prices and 12 candidates, the first qualifying one (candidate 12) after 4.88 hours and $19.33. The Qwen4 run of the
+  case study above, from crit alone, reached its first qualifying candidate after 9.37 hours and $25.11 (10
+  candidates) and ran 27.4 hours and $81.96 in all.
+- **KV pages:** the run's first qualifying candidate (12) served 16-bit KV pages (24,336 bytes a token, 4.5 GiB at
+  200,000 tokens), after fp8:row pages failed crit smoke's decode-matches-prefill check. The cause was not the pages:
+  Glimmer's route pinned 1,024-token prompt chunks, and the recurrence split prompts at a fixed 512 rows, so a long
+  prompt ran one summation order and its prefix another; fp8 rounding then pushed that difference past the check's
+  limit. crit now runs every prompt span through one path, and a relaxed speed engine keeps its KV in 8 bits. The
+  release check built candidate 14 from candidate 12 with fp8:row pages, the recurrence at its default and 64 sparse
+  partitions: crit smoke passed 12 of 12, and its certified Eval measured sampled decode 6.3% below candidate 12's
+  498.0 tok/s (greedy decode 7.4% above it), prefill +0.9%, TTFT and long-context decode within the noise and held-out
+  decode +4.0%, with 63% of the drift budget used against 79%. It took about 40 minutes of GPU time, outside the run's
+  hours above.
+
+**What the build fixed in crit.** The run logged its toolkit problems as it went (`crit run feedback`); twelve are
+fixed, each with a test that failed first ([CHANGELOG](CHANGELOG.md)): `crit run eval --baseline` raised a TypeError; `crit run next`
+kept naming a plan the run had moved past; `crit engine add` wrote absolute paths into routes and left the run's
+compiled kernels out; the reference's refusal did not name the transformers version Qwen4 needs; the preflight's
+automatic head precision disagreed with stored prompt activations; a decisions record measured on another engine was
+reused; a route's drafter pointed into an old session folder; a kernel sweep configuration that broke the device
+ended the whole sweep; paged-kv-attention's sweep timed every runtime value with every compiled configuration (7,070
+configurations in 300 builds, now 718 in 38 first), and its sparse structure was never tuned at prompt-chunk row
+counts; and the recurrence split described above. Two need the GPU before they can be fixed at their cause: a tile
+configuration of fp8-block-rows' staged GEMM that faults the device, and draft widths chosen by rate over 1 to 3
+faulting at load on the candidate with those tables.
+
+**Feeding improvements back.** A later route often improves a plugin an older route shares, so each model an engine
+gains can make its other routes better ([feeding an improvement back](docs/PLUGINS.md#feeding-an-improvement-back)).
+On a copy of the grown engine, `crit engine status --fit` offers Glimmer's route two plugins from the Qwen4 route,
+`speculation` and `_sources/experts`, both measured (by candidate 12's certified Eval) and both fitting Glimmer's
+checkpoint and the GPU. `crit engine upgrade --from qwen4-35b-a3b@NVFP4 --plugin plugins/speculation` writes Glimmer's
+upgraded package and says what it costs to measure again: the route's Evals and serving check and the swapped
+plugin's tests; the other eleven plugins' tests still hold. That test found the last gap: a route pulled from crit-hub
+has no run of its own, and `crit run create --onto` started such a model's run from the engine's newest route. It now
+starts from the model's own route, so the upgrade becomes a candidate there. The release check measured it: the
+candidate qualified with every gate passed, at 367.1 tok/s sampled decode, 7,949 tok/s prefill and a 213 ms first
+token against the route's own 376.1, 8,113 and 207 ms. Qwen4's speculation plugin, with its rate width policy, does not
+pay on Glimmer's DFlash drafter, so Glimmer's route keeps its original pins. `crit engine upgrade --finish` moved a
+copy of the engine onto the candidate once it was selected, to check the path end to end. The check also fixed three
+gaps on that path: the upgrade's candidate now takes the certified Eval whatever its rung (as a pulled route's first
+candidate it could take none), `--finish` finds a candidate whose plan was recorded by hand, and `crit engine add
+--replace` finds a route that was added under `--as`.
 
 </details>
 

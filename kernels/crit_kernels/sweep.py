@@ -20,7 +20,8 @@ with:
     def valid_for(self, knobs, shape): optional, False where a configuration cannot run this shape (a split that does
         not divide K): the shape is not timed with it, and a configuration that runs none of the shapes is not built
     runtime: optional, the knobs the kernel reads at run time only (a split's size, not a template argument):
-        configurations that differ only in them compile to the same code, so the sweep builds them together
+        configurations that differ only in them compile to the same code, so the sweep builds them together and
+        times them in a second stage (below)
     def variants(self, shape): optional, for a kernel with CUDA sources beside its Triton modules (kernel.json "cuda"):
         the CUDA variants (dicts of its "variant" fields) a call on this shape uses, compiled before the GPU is held
     default: set by the sweep before timing, the kernel's untuned build (its default knobs), for benches that compare
@@ -37,7 +38,18 @@ computed alone (for a structure whose kernel.json "exactness" is row-exact or hi
 dropped. A configuration the bench says runs none of the model's shapes (valid_for) is not built at all (the defaults
 always are), a kernel with CUDA sources beside its Triton modules groups a structure's configurations into builds by
 the CUDA variants they run, each build compiling only those, and configurations that differ only in the bench's runtime
-knobs are built together.
+knobs are built together. A Triton structure's configurations compile in the same pool, their calls run with
+Triton's launches turned into compiles (_precompile), so the timing process finds them compiled.
+
+A structure whose bench names runtime knobs is timed in two stages: first every compiled configuration with its
+runtime knobs at their defaults, then every runtime value over the RUNTIME_TOP compiled configurations of the lowest
+summed relative time over the shapes, lengths and row counts (the rule above it), and the defaults', each stage in
+builds of its own (a build
+compiles once whatever runtime values it holds, so the first builds one configuration a compiled configuration and
+the second only the picked ones'). Each knob keeps every value and each structure every configuration it can build;
+the second stage only leaves out the runtime values of compiled configurations this GPU timed slow everywhere (a full
+product of a split's positions and ramp with every tile, 8,448 configurations of paged-kv-attention's cuda-window in
+hundreds of builds, took hours).
 
 A structure may declare "lengths": {"field": "N", "values": [...]} (a shape field the bench reads: the positions a
 row holds, for attention): every shape is swept at each of those lengths (a shape that gives the field keeps its own),
@@ -63,6 +75,71 @@ from pathlib import Path
 
 from . import build as kbuild
 from . import exactness
+
+
+# The second stage's rule: a runtime knob moves the work of one compiled code (a split's size), so its best value is
+# taken to lift compiled configurations that time alike at its defaults alike, and to pay where they are fastest. The
+# second stage times the runtime values of at most RUNTIME_TOP compiled configurations a structure, and the defaults':
+# those of the lowest sum, over every shape, length and row count, of their time relative to the fastest there (the
+# measure choose() keeps one order value a shape by). It follows from the timing, not from one GPU's results: the
+# three fastest at each point (alone, or with their ties within 3%) were 31 to 33 of paged-kv-attention's cuda-window
+# compiled configurations over a 35B MoE model's points, 1,247 configurations and hours to time in the second stage.
+RUNTIME_TOP = 3
+
+
+def _runtime_knobs(bench):
+    return tuple(getattr(bench, "runtime", ()) or ())
+
+
+def _compiled_part(config, runtime):
+    return json.dumps({k: v for k, v in config.items() if k not in runtime}, sort_keys=True)
+
+
+def deferred(manifest, structure, config, bench):
+    """Whether the first stage leaves the configuration to the second: its runtime knobs not all at their
+    defaults."""
+    runtime = _runtime_knobs(bench)
+    if not runtime:
+        return False
+    base = kbuild.defaults(manifest, structure)
+    return any(config.get(k) != base.get(k) for k in runtime)
+
+
+def runtime_picks(manifest, swept, shape_sets, results, benches, top=RUNTIME_TOP):
+    """{structure: the compiled parts (json) whose runtime values the second stage times}: the `top` first-stage
+    configurations of the lowest sum over the structure's shapes (and lengths) and row counts of their time relative
+    to the fastest there, among those timed at every one (the rule above RUNTIME_TOP), and the defaults'."""
+    picks = {}
+    for s in swept:
+        runtime = _runtime_knobs(benches.get(s))
+        if not runtime:
+            continue
+        spec = manifest["structures"][s]
+        fields = _fields(spec)
+        points = [(_key(shape, fields), rows) for shape in shape_sets[s] for rows in spec.get("tune_rows", [1])]
+        timed = {}   # config json -> {point: us}
+        for (s2, k, rows, cj), us in results.items():
+            if s2 == s and (k, rows) in points:
+                timed.setdefault(cj, {})[(k, rows)] = us
+        complete = {cj: t for cj, t in timed.items() if len(t) == len(points)}
+        best = {point: min(t[point] for t in complete.values()) for point in points} if complete else {}
+        score = sorted((sum(t[point] / best[point] for point in points), cj) for cj, t in complete.items())
+        picks[s] = {_compiled_part(kbuild.defaults(manifest, s), runtime)} | {
+            _compiled_part(json.loads(cj), runtime) for _, cj in score[:top]}
+    return picks
+
+
+def second_stage(manifest, later, picks, benches, chunk, group_ofs=None):
+    """The second stage's plan items: of each structure's deferred configurations (later: structure -> them) those
+    whose compiled part runtime_picks() named, in builds of `chunk` (group_ofs: structure -> _chunks' group_of)."""
+    items = []
+    for s, configs in later.items():
+        runtime = _runtime_knobs(benches[s])
+        wanted = [c for c in configs if _compiled_part(c, runtime) in picks.get(s, ())]
+        for group, indices in _chunks(manifest, s, wanted, chunk, (group_ofs or {}).get(s)):
+            if indices:
+                items.append((s, group, indices))
+    return items
 
 
 def _bench_class(folder, ref):
@@ -103,6 +180,55 @@ def _build_one(args):
         return configs, None
     except Exception as error:  # noqa: BLE001 - a configuration that does not build is dropped with its reason
         return configs, f"{type(error).__name__}: {str(error).strip().splitlines()[-1][:300] if str(error).strip() else ''}"
+
+
+PRECOMPILE_SHARE = 0.5   # of the GPU's memory, split among the pool's workers, that their compile-only calls may take
+
+
+def _precompile(args):
+    """Triton's compiles of one build's configurations, in a pool worker instead of the timing process (whose GPU sat
+    idle while each first launch compiled: a cold paged-kv-attention sweep timed 10 of 38 builds in 55 minutes, 24
+    low-prefill configurations taking 22 of them). Every configuration runs the bench's calls on each shape it runs
+    and tuned row count with Triton's launches turned into compiles (JITFunction.run's warmup: the kernel compiled into
+    Triton's cache, not launched), so the timing process's first launch finds the compiled kernel. The calls' own
+    inputs (bench.inputs) are made on the GPU, a few milliseconds of it a configuration beside the timing, and their
+    memory is capped at `share` of the GPU (torch's per-process fraction), so a worker that runs out of it, not the
+    timing process, fails. A call that fails (an output read before it was computed, memory) is left to the timing
+    process, which compiles what this did not reach: nothing is dropped here. Returns (the build's configurations,
+    None) as _build_one does."""
+    kernel_id, root, manifest, (s, group, indices), shapes, share = args
+    os.environ.setdefault("MAX_JOBS", "1")
+    import torch
+    from triton.runtime.jit import JITFunction
+    try:
+        torch.cuda.set_per_process_memory_fraction(share)
+        folder, _ = kbuild.find(kernel_id, root)
+        bench = _bench_class(folder, manifest["structures"][s]["bench"])
+        module = kbuild.load(kernel_id, configs={s: group}, sweep=True, root=root)
+    except Exception:  # noqa: BLE001 - a build that does not load is the timing process's to drop, with its reason
+        return group, None
+    launch = JITFunction.run
+
+    def compile_only(self, *call, grid, warmup, **kwargs):
+        return launch(self, *call, grid=grid, warmup=True, **kwargs)
+    JITFunction.run = compile_only
+    try:
+        for index, config in indices:
+            kbuild.select(module, s, index)
+            for shape in shapes:
+                if not _runs(bench, config, shape):
+                    continue
+                for rows in manifest["structures"][s].get("tune_rows", [1]):
+                    try:
+                        bench.run(module, bench.inputs(shape, rows, "cuda"))
+                    except Exception:  # noqa: BLE001, S110 - the timing process compiles (and judges) what this misses
+                        pass
+    finally:
+        JITFunction.run = launch
+        kbuild.select(module, s, -1)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    return group, None
 
 
 class Timer:
@@ -297,11 +423,13 @@ def _worker_signals():
 
 
 def sweep(kernel_id, *, model=None, shapes=None, structures=None, out=None, jobs=None, root=None, lock=None,
-          warmup=3, repeat=25, chunk=24, matrices=None, log=print, shipped=True):
+          warmup=3, repeat=25, chunk=24, matrices=None, log=print, shipped=True, precompile=True):
     """Tune kernel_id. model: a checkpoint folder (its shapes come from each bench's shapes()); shapes: {structure:
     [shape dicts]} instead. shipped: leave out the shapes the table the kernel carries for this GPU's compute
     capability covers (crit_kernels.shipped), their entries and report rows taken from it (False: sweep every shape).
-    Returns the tuning dict (also written to out/<kernel_id>.json with a report beside it)."""
+    precompile: compile a Triton structure's configurations in the build pool (_precompile) before they are timed
+    (False: at their first launch, in the timing process). Returns the tuning dict (also written to
+    out/<kernel_id>.json with a report beside it)."""
     import torch
     from .model import Model
     folder, manifest = kbuild.find(kernel_id, root)
@@ -347,6 +475,8 @@ def sweep(kernel_id, *, model=None, shapes=None, structures=None, out=None, jobs
     mixed_cuda = set(manifest["cuda"].get("structures", [])) if kbuild._mixed(manifest) else set()
     variants = {s: _variants(benches[s], shape_sets[s]) for s in chosen if s in mixed_cuda}
     needs = {}     # (structure, config json) -> the indices of its structure's variants it is timed on
+    later = {}     # structure -> its configurations with runtime knobs off their defaults: the second stage's
+    group_ofs = {}
     for s in chosen:
         if not shape_sets[s]:
             log(f"{kernel_id}/{s}: no shapes, not swept")
@@ -354,13 +484,21 @@ def sweep(kernel_id, *, model=None, shapes=None, structures=None, out=None, jobs
         found, left = runnable(manifest, s, configurations(manifest, s, benches[s]), benches[s], shape_sets[s])
         if left:
             log(f"{kernel_id}/{s}: {left} configurations run none of its shapes (valid_for): not built")
-        total += len(found)
         group_of = None
         if variants.get(s):
             for c in found:
                 needs[(s, json.dumps(c, sort_keys=True))] = _needs(benches[s], c, shape_sets[s], variants[s])
             group_of = lambda c, s=s: needs[(s, json.dumps(c, sort_keys=True))]
-        for group, indices in _chunks(manifest, s, found, chunk, group_of):
+        group_ofs[s] = group_of
+        # Runtime knobs (the same compiled code) are timed in a second stage over the fastest compiled configurations
+        # (module docstring): the first builds hold every compiled configuration at the runtime defaults only.
+        first = [c for c in found if not deferred(manifest, s, c, benches[s])]
+        if len(first) < len(found):
+            later[s] = [c for c in found if deferred(manifest, s, c, benches[s])]
+            log(f"{kernel_id}/{s}: {len(first)} compiled configurations first, the runtime values of the fastest "
+                f"later (of {len(later[s])})")
+        total += len(first)
+        for group, indices in _chunks(manifest, s, first, chunk, group_of):
             plan.append((s, group, indices))
 
     def build_variants(item):
@@ -392,32 +530,70 @@ def sweep(kernel_id, *, model=None, shapes=None, structures=None, out=None, jobs
     import multiprocessing
     with ProcessPoolExecutor(max_workers=jobs, initializer=_worker_signals,
                              mp_context=multiprocessing.get_context("spawn")) as pool:
-        futures, untuned = {}, None   # future -> index of its plan item (None: the untuned build)
-        if manifest["language"] == "cuda":
-            futures = {pool.submit(_build_one, (kernel_id, {s: group}, root)): i
-                       for i, (s, group, _) in enumerate(plan)}
-        elif kbuild._mixed(manifest):
-            # A Triton kernel with CUDA sources: the builds of its CUDA structures compile the variants their benches
-            # call (bench.variants(shape)), and the untuned build all of them; the Triton structures' builds need no
-            # compile step, so they are timed first.
-            # A build compiles only the variants its configurations are timed on (build_variants): its configurations
-            # share the variants they run (_chunks' group_of).
-            every = [v for s in sorted(variants) for v in variants[s]]
-            futures = {pool.submit(_build_one, (kernel_id, {s: group}, root, build_variants(plan[i]))): i
-                       for i, (s, group, _) in enumerate(plan) if s in mixed_cuda and variants[s]}
-            if every:
+
+        def submit(items, untuned_too):
+            """The builds of `items` in the pool: ({future: index in items, None for the untuned build}, the untuned
+            build's future or None)."""
+            futures, untuned = {}, None
+            mixed = kbuild._mixed(manifest)
+            every = [v for s in sorted(variants) for v in variants[s]] if mixed else []
+            if every and untuned_too:
+                # the untuned build first: the timing starts once it is in (the benches compare bits with it)
                 untuned = pool.submit(_build_one, (kernel_id, None, root, every))
                 futures[untuned] = None
+            if manifest["language"] == "cuda":
+                futures = {pool.submit(_build_one, (kernel_id, {s: group}, root)): i
+                           for i, (s, group, _) in enumerate(items)}
+            elif mixed:
+                # A Triton kernel with CUDA sources: the builds of its CUDA structures compile the variants their
+                # benches call (bench.variants(shape)), and the untuned build all of them. A build compiles only the
+                # variants its configurations are timed on (build_variants): its configurations share the variants
+                # they run (_chunks' group_of).
+                futures.update({pool.submit(_build_one, (kernel_id, {s: group}, root, build_variants(items[i]))): i
+                                for i, (s, group, _) in enumerate(items) if s in mixed_cuda and variants[s]})
+            if precompile and manifest["language"] == "triton":
+                # A Triton structure's configurations compile in the pool too (_precompile), their timing waiting for
+                # it as a CUDA structure's waits for its build (without: at their first launch, in the timing
+                # process, the GPU idle meanwhile).
+                share = PRECOMPILE_SHARE / jobs
+                futures.update({pool.submit(_precompile, (kernel_id, root, manifest, items[i], shape_sets[s], share)): i
+                                for i, (s, _, _) in enumerate(items) if s not in mixed_cuda})
+            return futures, untuned
 
-        def built(future, result):
-            error, i = result[1], futures[future]
-            if error and i is None:
-                log(f"{kernel_id}: the untuned build's CUDA variants did not compile: {error}")
-            for _, c in plan[i][2] if error and i is not None else ():
-                failed[(plan[i][0], json.dumps(c, sort_keys=True))] = error
-                dropped[(plan[i][0], json.dumps(c, sort_keys=True))] = error
-        builds, done = _measure_all(kernel_id, root, lock, torch, warmup, repeat, manifest, plan, swept, shape_sets,
-                                    benches, results, dropped, library, stopped, log, pool, futures, untuned, built)
+        def built_of(items, futures):
+            def built(future, result):
+                error, i = result[1], futures[future]
+                if error and i is None:
+                    log(f"{kernel_id}: the untuned build's CUDA variants did not compile: {error}")
+                for _, c in items[i][2] if error and i is not None else ():
+                    failed[(items[i][0], json.dumps(c, sort_keys=True))] = error
+                    dropped[(items[i][0], json.dumps(c, sort_keys=True))] = error
+            return built
+        # The GPU side in a process of its own, replaced where a configuration leaves the device unusable
+        # (_DeviceProcess): a sticky fault then costs that configuration, not the sweep.
+        device = _DeviceProcess({"kernel_id": kernel_id, "root": root, "warmup": warmup, "repeat": repeat,
+                                 "manifest": manifest, "swept": swept, "shape_sets": shape_sets, "chosen": chosen},
+                                log)
+        try:
+            futures, untuned = submit(plan, True)
+            builds, done = _measure_all(kernel_id, root, lock, torch, warmup, repeat, manifest, plan, swept,
+                                        shape_sets, benches, results, dropped, library, stopped, log, pool, futures,
+                                        untuned, built_of(plan, futures), device, finish=not later)
+            if later and not stopped.now:
+                # The second stage: the runtime values of the compiled configurations among the fastest, in builds
+                # of their own (the first built none of them).
+                picks = runtime_picks(manifest, swept, shape_sets, results, benches)
+                second = second_stage(manifest, later, picks, benches, chunk, group_ofs)
+                for s in later:
+                    log(f"{kernel_id}/{s}: the runtime values of {len(picks.get(s, ()))} compiled configurations: "
+                        f"{sum(len(item[2]) for item in second if item[0] == s)} more configurations")
+                futures, _ = submit(second, False)
+                more, more_done = _measure_all(kernel_id, root, lock, torch, warmup, repeat, manifest, second, swept,
+                                               shape_sets, benches, results, dropped, library, stopped, log, pool,
+                                               futures, None, built_of(second, futures), device)
+                builds, done = builds + more, done + more_done
+        finally:
+            device.close()
     log(f"{kernel_id}: {done} of {builds} builds done, each timed as it finished, in {time.time() - t0:.0f} s; "
         f"{len(failed)} configurations failed to build")
     tuning, report = choose(manifest, swept, shape_sets, results, dropped, benches)
@@ -488,21 +664,249 @@ def _cancel(pool, pending):
     pool.shutdown(wait=False, cancel_futures=True)
 
 
+class DeviceFault(RuntimeError):
+    """A configuration left the device unusable (an illegal memory access is sticky: every later CUDA call of the
+    process fails): (structure, config json, where, reason)."""
+
+    def __init__(self, structure, config, where, reason):
+        super().__init__(reason)
+        self.structure, self.config, self.where, self.reason = structure, config, where, reason
+
+
+def _device_lost(torch):
+    """Why the process's CUDA context is no longer usable, or None (a fault in one call is then that call's)."""
+    try:
+        torch.cuda.synchronize()
+        torch.ones(1, device="cuda").add_(1).item()
+    except Exception as error:  # noqa: BLE001 - any failure here is the context's, which is the answer
+        return f"{type(error).__name__}: {str(error).splitlines()[0][:300] if str(error) else ''}"
+    return None
+
+
+class _Device:
+    """The GPU side of a sweep in this process: the untuned build the benches compare with, the timer, each build's
+    configurations measured (_measure_build) and, at the end, the picks confirmed and the yardsticks timed. A
+    configuration that leaves the device unusable raises DeviceFault (this process can time nothing more)."""
+
+    def __init__(self, kernel_id, root, torch, warmup, repeat, manifest, swept, shape_sets, benches):
+        self.kernel_id, self.root, self.torch, self.manifest = kernel_id, root, torch, manifest
+        self.swept, self.shape_sets, self.benches = swept, shape_sets, benches
+        self.warmup, self.repeat = warmup, repeat
+        self.timer, self.where = None, {}
+
+    def start(self):
+        default_module = kbuild.load(self.kernel_id, root=self.root, shipped=False)
+        for bench in self.benches.values():
+            bench.default = default_module
+
+    def measure(self, item, results, dropped, measured=None):
+        """A plan item's configurations (structure, build, [(index, configuration)]) measured into results and
+        dropped (measured: _measure_build's)."""
+        if self.timer is None:
+            self.timer = Timer(self.torch, self.warmup, self.repeat)
+        _measure_build(self.kernel_id, self.root, self.manifest, item, self.benches, self.shape_sets, results,
+                       dropped, self.where, self.timer, self.torch, measured)
+
+    def finish(self, results, dropped, library):
+        """The picks re-timed (each pick this process holds the build of), then the yardsticks."""
+        if self.timer is None:   # a process that replaced one and measured nothing itself
+            self.timer = Timer(self.torch, self.warmup, self.repeat)
+        tuning, report = choose(self.manifest, self.swept, self.shape_sets, results, dropped, self.benches)
+        _confirm(tuning, self.manifest, self.swept, self.shape_sets, results, dropped, self.where, self.benches,
+                 self.timer)
+        tuning, report = choose(self.manifest, self.swept, self.shape_sets, results, dropped, self.benches)
+        library.update(_yardsticks(self.manifest, self.swept, self.shape_sets, self.benches, self.timer, report,
+                                   self.where, results))
+
+    def close(self):
+        pass
+
+
+def _device_main(conn, spec):
+    """The measuring process of _DeviceProcess: a _Device over spec, driven by the parent's messages
+    ("measure", i, dropped) and ("finish", results, dropped); it answers each configuration measured
+    ("measured", structure, config, results, dropped), each item ("done",), a lost device ("fault", ...) and the
+    finish ("finished", results, library)."""
+    import signal
+    import torch
+    for sig in (signal.SIGINT, signal.SIGTERM):   # a stop is the parent's: it ends this process after the build in
+        signal.signal(sig, signal.SIG_IGN)        # hand (a death mid-build would read as the configuration's fault)
+    folder, _ = kbuild.find(spec["kernel_id"], spec["root"])
+    benches = {s: _bench_class(folder, spec["manifest"]["structures"][s]["bench"]) for s in spec["chosen"]}
+    device = _Device(spec["kernel_id"], spec["root"], torch, spec["warmup"], spec["repeat"], spec["manifest"],
+                     spec["swept"], spec["shape_sets"], benches)
+    device.start()
+    conn.send(("ready",))
+    while True:
+        message = conn.recv()
+        if message[0] == "measure":
+            _, item, dropped = message
+            results = {}
+            seen = dict(dropped)
+
+            def measured(s, cj):
+                conn.send(("measured", s, cj, {k: v for k, v in results.items() if k[0] == s and k[3] == cj},
+                           {k: v for k, v in dropped.items() if k not in seen}))
+                seen.update(dropped)
+
+            def starting(s, cj):
+                conn.send(("starting", s, cj))
+            try:
+                device.measure(item, results, dropped, measured=(starting, measured))
+            except DeviceFault as fault:
+                conn.send(("fault", fault.structure, fault.config, fault.where, fault.reason))
+                return
+            conn.send(("done",))
+        elif message[0] == "finish":
+            _, results, dropped = message
+            library = {}
+            device.finish(results, dropped, library)
+            conn.send(("finished", results, library))
+        else:
+            return
+
+
+class _DeviceProcess:
+    """_Device in a spawned process of its own, replaced when a configuration breaks it: an illegal memory access is
+    sticky (every later CUDA call of the process fails), so in the sweep's own process one faulting configuration
+    ended the whole sweep (and dropped every configuration timed after it with the fault's error). Here the faulting
+    configuration is dropped with the fault (from its message, or the configuration in hand when the process died
+    without one) and the next process measures the rest. target: the process's main (_device_main)."""
+
+    def __init__(self, spec, log, target=None):
+        self.spec, self.log, self.target = spec, log, target or _device_main
+        self.process, self.conn, self.started = None, None, 0
+        self.picks_elsewhere = False   # a replaced process held builds whose picks the finish then cannot re-time
+
+    def start(self):
+        import multiprocessing
+        context = multiprocessing.get_context("spawn")
+        self.conn, child = context.Pipe()
+        self.process = context.Process(target=self.target, args=(child, self.spec), daemon=True)
+        self.process.start()
+        child.close()
+        self.started += 1
+        self._expect("ready")
+
+    def _receive(self):
+        """The process's next message, or None where it ended without one."""
+        while True:
+            if self.conn.poll(0.5):
+                try:
+                    return self.conn.recv()
+                except (EOFError, OSError):
+                    return None
+            if not self.process.is_alive():
+                if self.conn.poll(0):
+                    continue
+                return None
+
+    def _expect(self, kind):
+        message = self._receive()
+        if message is None or message[0] != kind:
+            raise RuntimeError(f"the sweep's measuring process ended before it was {kind} "
+                               f"(exit code {self.process.exitcode})")
+        return message
+
+    def _replace(self):
+        if self.process is not None:
+            self.process.join(5)
+            if self.process.is_alive():
+                self.process.kill()
+                self.process.join()
+        self.picks_elsewhere = True
+        self.start()
+
+    def measure(self, item, results, dropped, measured=None):
+        self._run(lambda done: ("measure", item, {**dropped, **done}), results, dropped,
+                  [(item[0], c) for _, c in item[2]])
+
+    def _run(self, message_of, results, dropped, loading):
+        """Send message_of(configurations measured so far) and take the process's answers until it is done; a fault
+        drops the configuration in hand (`loading`'s configurations where the process died outside one: a build's
+        load), replaces the process and sends the message again."""
+        done = {}   # configurations measured before a replacement: not measured again
+        while True:
+            self.conn.send(message_of(done))
+            in_hand = None
+            while True:
+                message = self._receive()
+                if message is None:
+                    why = (f"device fault: the measuring process died (exit code {self.process.exitcode}) while "
+                           f"this configuration ran; the sweep went on in a new process")
+                    if in_hand is None:   # died between configurations: the build's load
+                        for s, c in loading:
+                            dropped.setdefault((s, json.dumps(c, sort_keys=True)), why)
+                        self._replace()
+                        return
+                    dropped[in_hand] = why
+                    self.log(f"{self.spec['kernel_id']}/{in_hand[0]}: {in_hand[1]}: {why}")
+                    break
+                if message[0] == "starting":
+                    in_hand = (message[1], message[2])
+                elif message[0] == "measured":
+                    _, ms, cj, found, lost = message
+                    results.update(found)
+                    dropped.update(lost)
+                    done[(ms, cj)] = "measured before the measuring process was replaced"
+                    in_hand = None
+                elif message[0] == "fault":
+                    _, fs, cj, where, reason = message
+                    dropped[(fs, cj)] = (f"device fault at {where}: {reason} (the device was unusable after it; the "
+                                         "sweep went on in a new process)")
+                    self.log(f"{self.spec['kernel_id']}/{fs}: {cj}: {dropped[(fs, cj)]}")
+                    break
+                elif message[0] == "done":
+                    return
+            self._replace()   # then the item again: what was measured stays measured, the fault stays dropped
+
+    def finish(self, results, dropped, library):
+        self.conn.send(("finish", results, dropped))
+        message = self._receive()
+        if message is None or message[0] != "finished":
+            self.log(f"{self.spec['kernel_id']}: the measuring process ended while the picks were confirmed: the "
+                     "table keeps the sweep's times and has no yardsticks")
+            return
+        results.update(message[1])
+        library.update(message[2])
+        if self.picks_elsewhere:
+            self.log(f"{self.spec['kernel_id']}: picks measured before a device fault were not re-timed (their "
+                     "builds were in the replaced process)")
+
+    def close(self):
+        if self.process is None:
+            return
+        try:
+            self.conn.send(("exit",))
+        except (BrokenPipeError, OSError):
+            pass
+        self.process.join(10)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join()
+
+
 def _measure_all(kernel_id, root, lock, torch, warmup, repeat, manifest, plan, swept, shape_sets, benches,
-                 results, dropped, library, stopped, log, pool=None, futures=None, untuned=None, built=None):
+                 results, dropped, library, stopped, log, pool=None, futures=None, untuned=None, built=None,
+                 device=None, finish=True):
     """Every build's configurations timed on the GPU as its build finishes, then the picks confirmed and the
     yardsticks timed. futures: {future of a build in `pool`: the index of its plan item (None: the untuned build)};
     a plan item without one needs no build. Each finished build's result goes to built(future, result). The GPU lock
     is held while a finished build is timed and given back while the next is still building. A stop ends the builds
-    and the timing after the build in hand (results and dropped say what was measured). Returns (builds, finished)."""
+    and the timing after the build in hand (results and dropped say what was measured). device: what measures (a
+    _Device or _DeviceProcess, the caller's to close, started here unless it was; None: a _Device in this process).
+    finish: confirm the picks and time the yardsticks once the plan is timed (False: a first stage, more to time).
+    Returns (builds, finished)."""
     import heapq
     futures = futures or {}
+    own = device is None
+    if own:
+        device = _Device(kernel_id, root, torch, warmup, repeat, manifest, swept, shape_sets, benches)
     waiting = {i for i in futures.values() if i is not None}
     ready = [i for i in range(len(plan)) if i not in waiting]   # plan items to time, the earliest first
     heapq.heapify(ready)
     pending, finished = set(futures), 0
-    default_module, handle, timer = None, None, None
-    where = {}     # (structure, config json) -> (module, index in its build)
+    started, handle = getattr(device, "running", False), None
     timed = set()  # the plan items timed
     t0 = time.time()
 
@@ -527,19 +931,15 @@ def _measure_all(kernel_id, root, lock, torch, warmup, repeat, manifest, plan, s
                 take(done)
                 if stopped.now:
                     break
-            if default_module is None and (untuned is None or untuned.done()):
+            if not started and (untuned is None or untuned.done()):
                 # The untuned build: benches may compare bits with it or plan calls with it.
-                default_module = kbuild.load(kernel_id, root=root, shipped=False)
-                for bench in benches.values():
-                    bench.default = default_module
-            if ready and default_module is not None:
+                device.start()
+                device.running = started = True
+            if ready and started:
                 if handle is None:
                     handle = _lock(lock)
-                if timer is None:
-                    timer = Timer(torch, warmup, repeat)
                 i = heapq.heappop(ready)
-                _measure_build(kernel_id, root, manifest, plan[i], benches, shape_sets, results, dropped, where, timer,
-                               torch)
+                device.measure(plan[i], results, dropped)
                 timed.add(i)
                 log(f"{kernel_id}: build {len(timed)} of {len(plan)} timed ({plan[i][0]}, {len(plan[i][2])} "
                     f"configurations) at {time.time() - t0:.0f} s, {finished} of {len(futures)} builds done")
@@ -554,7 +954,8 @@ def _measure_all(kernel_id, root, lock, torch, warmup, repeat, manifest, plan, s
             pending = {f for f in pending if not f.done()}
             if pool is not None:
                 _cancel(pool, pending)
-        stopped.restore()
+        if finish or stopped.now:   # a first stage keeps the stop's handlers for the next
+            stopped.restore()
         if stopped.now:
             for s, _, indices in (item for i, item in enumerate(plan) if i not in timed):
                 for _, c in indices:
@@ -565,36 +966,43 @@ def _measure_all(kernel_id, root, lock, torch, warmup, repeat, manifest, plan, s
             + ("; stopped part way: the table is chosen from what was measured" if stopped.now else ""))
         # A median can still catch other work on the GPU: re-time the defaults and every pick once more and keep the
         # lower of the two medians, then choose again with them (a stopped sweep writes its table without them).
-        if not stopped.now and timer is not None:
+        if finish and not stopped.now and (timed or started):
             if handle is None:
                 handle = _lock(lock)
-            tuning, report = choose(manifest, swept, shape_sets, results, dropped, benches)
-            _confirm(tuning, manifest, swept, shape_sets, results, dropped, where, benches, timer)
-            tuning, report = choose(manifest, swept, shape_sets, results, dropped, benches)
-            library.update(_yardsticks(manifest, swept, shape_sets, benches, timer, report, where, results))
+            device.finish(results, dropped, library)
     finally:
+        if own:
+            device.close()
         if handle:
             handle.close()
     return len(futures), finished
 
 
-def _measure_build(kernel_id, root, manifest, item, benches, shape_sets, results, dropped, where, timer, torch):
-    """One build's configurations, each checked and timed on every shape (the GPU lock held)."""
+def _measure_build(kernel_id, root, manifest, item, benches, shape_sets, results, dropped, where, timer, torch,
+                   measured=None):
+    """One build's configurations, each checked and timed on every shape (the GPU lock held). measured: (starting,
+    measured), each called with (structure, config json) before and after a configuration. DeviceFault where one
+    leaves the device unusable."""
     s, group, indices = item
     if indices and all((s, json.dumps(c, sort_keys=True)) in dropped for _, c in indices):
         return   # its build failed: nothing to time
+    todo = indices
     try:
         module = kbuild.load(kernel_id, configs={s: group}, sweep=True, root=root)
     except Exception as error:  # noqa: BLE001 - a configuration that does not load is dropped with the error
         for _, c in indices:
             dropped.setdefault((s, json.dumps(c, sort_keys=True)), f"load: {error}")
         return
-    for index, config in indices:
+    for index, config in todo:
         cj = json.dumps(config, sort_keys=True)
         if (s, cj) not in dropped:
+            if measured:
+                measured[0](s, cj)
             kbuild.select(module, s, index)
             _measure(s, cj, module, manifest, benches, shape_sets, results, dropped, timer, torch)
             where[(s, cj)] = (module, index)
+            if measured:
+                measured[1](s, cj)
     kbuild.select(module, s, -1)
 
 
@@ -728,7 +1136,11 @@ def _measure(s, cj, module, manifest, benches, shape_sets, results, dropped, tim
                         break
                 results[(s, _key(shape, fields), rows, cj)] = timer(lambda: bench.run(module, state))
             except Exception as error:  # noqa: BLE001 - one configuration's failure on one shape, not the sweep's
-                dropped[where] = f"{shape} rows {rows}: {type(error).__name__}: {str(error).splitlines()[0][:300] if str(error) else ''}"
+                reason = f"{type(error).__name__}: {str(error).splitlines()[0][:300] if str(error) else ''}"
+                lost = _device_lost(torch) if torch is not None else None
+                if lost:   # the device itself is gone: no later call of this process can run
+                    raise DeviceFault(s, cj, f"{where[1]} rows {rows}", reason) from None
+                dropped[where] = f"{shape} rows {rows}: {reason}"
                 break
 
 

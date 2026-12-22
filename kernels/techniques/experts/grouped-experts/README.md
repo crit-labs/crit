@@ -4,8 +4,10 @@ loads it, built for the engine's device with the engine's tuning or the default 
 down matrices row major as stored, their scales and per-row factors); a call names each expert's bundle through a slot
 table, so an expert can sit in the plugin's own store, a residency cache's slots or a staging ring.
 
-A call groups its routes by expert on the device (a one-block stable sort for up to 1,024 routes, a stable device
-sort beyond, on keys of the narrowest type that holds an expert's index: a radix sort makes a pass a byte), runs every routed expert's gate/up rows, SwiGLU and down rows once for all of its routes on BF16 tensor
+A call groups its routes by expert on the device (a one-block stable sort for up to 1,024 routes, a stable
+counting sort beyond: blocks of 512 routes count theirs by expert, one block turns the counts into positions and items, the
+first blocks place their routes; past 1,024 experts torch's radix sort, a pass a byte of the narrowest type that holds an
+expert's index), runs every routed expert's gate/up rows, SwiGLU and down rows once for all of its routes on BF16 tensor
 cores, and sums each token's routes in route order. No host synchronization: every grid is launched at its largest
 size and exits on the device's item count, so a call at a fixed token count is captured in a CUDA graph. The fp4 and
 fp8 arithmetics' calls of up to 1,024 routes plan and quantize their inputs in one launch (`plan.cuh`'s one-block
@@ -118,6 +120,9 @@ out = gx.combine(y, ids, weights, slots, experts, add=(rows, gate, "sigmoid"))  
 values, scales = gx.quantize_e2m1x2(x, global_scale)               # crit's declared NVFP4 quantizer
 ```
 
+`Workspace(half=True)` keeps the routes' rows y in BF16, each value rounded once, for arithmetics `fp4` and `fp8`: half the
+bytes the down pass writes and `combine` reads.
+
 `layout` is `[format, bundle bytes, gate_up, gate_up_scale, gate_up_inverse, down, down_scale, down_inverse, input,
 hidden, inter]` (byte offsets, -1 absent; formats 0 bf16, 1 fp8 channel, 2 fp8 block, 3 nvfp4, 4 int4, 5 mxfp4, 6
 int4_zp with its group as a 12th integer), as
@@ -142,10 +147,31 @@ the call's token count:
 | `fp4-decode` | 8 routes, FP4 MMA, operands from global memory | 1, 2, 4, 8, 32 | 2, 4, 8 (4) | 1, 2, 4 (1; gate/up 2) | 1-4, 6 (3) | | FETCH 0, 1 (1 at one token, else 0) |
 | `fp4-prompt` | 32 or 64 routes, FP4 MMA, staged by cp.async | 256, 1,024, 4,096 | 2, 4, 8 (4) | 1, 2, 4 (2) | 1-4 (2) | 128, 256, 512 (256) | |
 | `fp4-tile` | 64 routes a call asks it for (tile), FP4 MMA, weights and routes staged a step at a time, by a block ring or a producer warp (WM, WN, STAGES, PRODUCER below) | 2,048, 4,096, 8,192 | | 2, 4 (2) | | | |
+| `fp4-wide` | 128 routes a call asks it for (`Workspace(width=128)`), FP4 MMA, W4A4 at the experts' input scales, operands packed by item and loaded by the TMA (WM, WN, STAGES, BLOCKS below) | 1,024, 2,048, 4,096 | | 2, 4 (2) | | | |
 | `fp8-decode` | 8 routes, E4M3 MMA, operands from global memory | 1, 2, 4, 8, 32 | 2, 4, 8 (4) | 1, 2, 4 (1) | 1-4, 6 (4) | | FETCH 0, 1 (1 at one token, else 0) |
 | `fp8-prompt` | 32 or 64 routes, E4M3 MMA, staged by cp.async | 256, 1,024, 4,096 | 2, 4, 8 (8) | 1, 2, 4 (4) | 1-4 (1) | 128, 256, 512 (128) | |
 | `declared` | the integer block order | | | | | | |
 | `plan-combine` | grouping and the route-order sum | | | | | | |
+
+fp4-wide: a block takes items one after another. The planner packs each item's operand rows one behind the other
+(`Items.first`), so tensor maps address weights, scales and routes alike and one thread's copies stage a whole 256-k
+step, up to STAGES (2) steps ahead; the warps beside that thread give their registers to the computing ones
+(`setmaxnreg`), without which these spill. WM (4) warps along the matrix rows, WN (4) along the
+routes, BLOCKS (1) blocks a multiprocessor. It takes hidden and inter multiples of 256 and bundles whose scales lie on 16
+bytes (`wide_fits`), and gives every route `fp4-tile`'s bits. 2,048 x 512, 256 experts, top 8, us a layer over both
+passes (RTX 5090, 2026-12-22, routes spread evenly):
+
+| Tokens | `fp4-tile` (tuned) | `fp4-wide` |
+| --- | --- | --- |
+| 512 | 384 | 426 |
+| 2,048 | 579 | 522 |
+| 4,096 | 915 | 662 |
+
+The 512-token row varies: with routes skewed to some experts both take 370.
+
+Persistent blocks fed by one copying thread, wide items and the register hand-over are techniques of NInfer's NVFP4
+expert kernels (Apache-2.0) and CUTLASS's warp-specialized GEMMs; the code is written here, and unlike NInfer's its sums keep one
+order, so a route's bits are its own.
 
 fp4-tile: PRODUCER (0, 1, 2; 0) its mainloop, 1 the block's cp.async ring, 2 warp-specialized (below), 0 2 for gate/up and 1
 for down; WM (1, 2, 4; 4) warps along the block's matrix rows, WN (1, 2, 4; 2) along the item's routes, STAGES

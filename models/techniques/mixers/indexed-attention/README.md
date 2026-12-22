@@ -32,7 +32,9 @@ gigabytes at once), which changes no choice: each token's is its own. A captured
 graphs) plans its blocks on the device at the bucket's shapes, from the page table its pool staged, and scores
 every block the pool can hold with the kernel (a token's blocks are the ones before it, as in a step), so its
 launches are the same whatever the chunk's place in its sequence; without the kernel the model runs its chunks
-eager (`captures_prompts`). Where no sequence the engine serves can pass the budget (its KV pool holds no more blocks) the block is
+eager (`captures_prompts`). The attention plugin may read the blocks neighbouring prompt tokens list once for all
+of them (`shares_prompt_blocks`: attention-state's device form, where the engine asks its prompt rows no more than
+`repeatable`); a prompt row's sums then follow the lists beside it, and `exactness()` says `repeatable`. Where no sequence the engine serves can pass the budget (its KV pool holds no more blocks) the block is
 its base: no index keys, no block lists. Otherwise every token's attention reads a block list, below the budget
 too, so a row's arithmetic is one whatever shares its step. Config keys (the spec's `config` renames them):
 indexer_n_heads, indexer_kv_heads (1), indexer_head_dim, indexer_budget, indexer_compress_ratio; the spec's

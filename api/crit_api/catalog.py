@@ -1,13 +1,12 @@
-"""Named sealed engines from several runs, and engines crit pull installed, sharing one resident runtime."""
+"""Named sealed engines from several runs, and routes of engines in the engine store, sharing one resident runtime."""
 from fnmatch import fnmatchcase
 from pathlib import Path
 import re
 
-from crit.pull.store import InstallStore, engine_id
 from crit.records import keys, read_json, text
 from crit.run.store import ROOT, RunStore
 from .engine import EngineError, ServedEngine
-from .installed import installed_spec
+from .routed import route_spec
 
 # Names clients send: /api tags (name:tag), gateway paths (vendor/name), Vertex versions (name@date); * is a wildcard.
 ALIAS = r"[A-Za-z0-9*][A-Za-z0-9._:/@*-]{0,127}"
@@ -23,7 +22,7 @@ class ModelCatalog(ServedEngine):
         self.bindings, self.aliases, self.display_names = {}, {}, {}
         for row in value["models"]:
             if isinstance(row, dict) and "engine" in row:
-                keys(row, {"name", "engine"}, {"store", "aliases", "display_name"})
+                keys(row, {"name", "engine"}, {"store", "route", "aliases", "display_name"})
             else:
                 keys(row, {"name", "workspace", "run"}, {"candidate", "aliases", "display_name"})
             name = row["name"]
@@ -42,12 +41,20 @@ class ModelCatalog(ServedEngine):
             if "display_name" in row:
                 self.display_names[name] = text(row["display_name"], "Model display_name", 160)
             if "engine" in row:
-                # An installed engine (crit pull): from the row's store, relative to the catalog, else PROJECT/engines.
+                # A route of an engine in the store (crit pull, crit engine add): the row's store, relative to the
+                # catalog, else PROJECT/engines; its route, else the engine's default.
                 if "store" in row and (not isinstance(row["store"], str) or not row["store"]):
                     raise ValueError("Model store must be a path")
-                installs = InstallStore(path.parent / row["store"] if "store" in row else Path(project) / "engines")
-                installs.get(engine_id(row["engine"]))  # an engine that is not installed fails before the runtime starts
-                self.bindings[name] = (installs, None, row["engine"])
+                from crit.engine.store import EngineStore
+                found = EngineStore(path.parent / row["store"] if "store" in row
+                                    else Path(project) / "engines").open(row["engine"])
+                # The route in its version for this machine's GPU; one that is not there fails before the runtime
+                # starts.
+                from crit.engine.routes import base_key
+                from .routed import machine_gpu
+                route = found.resolve(row.get("route") or base_key(found.record["default"]), machine_gpu(project))
+                found.route(route)
+                self.bindings[name] = (found, None, route)
                 continue
             if not isinstance(row["workspace"], str) or not row["workspace"]:
                 raise ValueError("Model workspace must be a path")
@@ -77,7 +84,7 @@ class ModelCatalog(ServedEngine):
             raise EngineError("Unknown model: " + str(selector), 404)
         store, run_id, candidate = self.bindings[selector]
         if run_id is None:
-            return installed_spec(store, candidate, self.verify_model) | {"selector": selector}
+            return route_spec(store, candidate, self.verify_model) | {"selector": selector}
         return super()._verify(candidate, store=store, run_id=run_id) | {"selector": selector}
 
     def candidates(self, refresh=False):

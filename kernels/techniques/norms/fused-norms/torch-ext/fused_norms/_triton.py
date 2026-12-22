@@ -41,6 +41,15 @@ def _fp8_row(y):
 
 
 @triton.jit
+def _store_fp8(q_ptr, at, v, mask):
+    """_fp8_row's values at q[at]: as E4M3 codes where q holds bytes (fp8_codes), else in q's own type (fp8_rows)."""
+    if q_ptr.dtype.element_ty == tl.uint8:
+        tl.store(q_ptr + at, v.to(tl.float8e4nv).to(tl.uint8, bitcast=True), mask=mask)
+    else:
+        tl.store(q_ptr + at, v.to(q_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
 def _rows_at(pid, n_rows, B, n_blocks, D, groups, swg, GROUPED: tl.constexpr, ROPE: tl.constexpr, HB: tl.constexpr,
              BD: tl.constexpr, first_row):
     """A program's HB rows (_rows_body's layout): (a_rows, b, row mask, the weight rows (GROUPED), d, d mask, mask)."""
@@ -194,7 +203,7 @@ def _routed(a_rows, rm, d, dm, m, y_ptr, ids_ptr, rw_ptr, sl_ptr, experts, rows_
         if HAS_SLOTS:
             use = use & (tl.load(sl_ptr + e, mask=use, other=-1) >= 0)
         w = tl.load(rw_ptr + at, mask=use, other=0.0).to(tl.float32)
-        v = tl.load(y_ptr + at[:, None] * D + d[None, :], mask=use[:, None] & dm[None, :], other=0.0)
+        v = tl.load(y_ptr + at[:, None] * D + d[None, :], mask=use[:, None] & dm[None, :], other=0.0).to(tl.float32)
         acc = tl.where(use[:, None], tl.fma(w[:, None], v, acc), acc)
     if HAS_ROWS:
         rows = tl.load(rows_ptr + a_rows[:, None] * srows + d[None, :], mask=m, other=0.0).to(tl.float32)
@@ -241,7 +250,7 @@ def token_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, 
     heads or streams, one row of G * D to the projection) a program: the token's rows through the programs
     rows_kernel runs them in (_rows_body on the same HB rows of BD, each row at its place, the other tokens' rows
     masked: the same bits), then the token's rows as stored (y BF16, a token's rows contiguous) through the FP8 row
-    quantizer: values q[t * sq + i] (each E4M3 value in BF16) and the scale s[t]. PDL: a programmatic dependent
+    quantizer: values q[t * sq + i] (_store_fp8) and the scale s[t]. PDL: a programmatic dependent
     (_dependent)."""
     _dependent(PDL)
     t = tl.program_id(0)
@@ -257,8 +266,63 @@ def token_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, 
     at = y_ptr + (low // B).to(tl.int64) * sya + (low % B).to(tl.int64) * syb
     y = tl.load(at + i, mask=m, other=0.0).to(tl.float32)
     v, sc = _fp8_row(y)
-    tl.store(q_ptr + t.to(tl.int64) * sq + i, v.to(tl.bfloat16), mask=m)
+    _store_fp8(q_ptr, t.to(tl.int64) * sq + i, v, m)
     tl.store(s_ptr + t, sc)
+
+
+@triton.jit(do_not_specialize=[])
+def token_codes_kernel(x_ptr, sxa, r_ptr, sra, srb, w_ptr, swg, D, eps, offset, xw_ptr, sxwa, sxwb, q_ptr, sq, s_ptr,
+                       f_ptr, HAS_W: tl.constexpr, HAS_XW: tl.constexpr, G: tl.constexpr,
+                       HB: tl.constexpr, BD: tl.constexpr, PDL: tl.constexpr = 0):
+    """token_rows_kernel for a row x[t] added into each of a token's G streams, the streams' normed rows not written:
+    the streams as stored, the token's normed rows as E4M3 codes q[t * sq + i] by the scale s[t], and each stream's
+    factor f[t * G + g] (one over its root mean square), from which stream_sum_kernel makes the normed values again
+    (NORMED). The sums run over the same HB rows of BD values, the values round as stored rows do: the same bits. The
+    streams are read twice, the second time just stored. PDL: a programmatic dependent (_dependent)."""
+    _dependent(PDL)
+    t = tl.program_id(0)
+    low = t * G
+    high = low + G
+    amax = 0.0
+    nan = 0
+    # the rows, their loads and their sums as _rows_body has them (_rows_at): a sum's order follows its layout
+    for tile in range(low // HB, high // HB):
+        a_rows, b, rm, w_rows, d, dm, m = _rows_at(tile, high, G, 1, D, G, swg, True, 0, HB, BD, low)
+        x = tl.load(x_ptr + (a_rows * sxa + b * 0)[:, None] + d[None, :], mask=m, other=0.0).to(tl.float32)
+        if HAS_XW:
+            x = x * tl.load(xw_ptr + a_rows * sxwa + b * sxwb, mask=rm, other=0.0).to(tl.float32)[:, None]
+        at = (a_rows * sra + b * srb)[:, None] + d[None, :]
+        s = (tl.load(r_ptr + at, mask=m, other=0.0).to(tl.float32) + x)
+        s = s.to(r_ptr.dtype.element_ty)
+        tl.store(r_ptr + at, s, mask=m)
+        x = s.to(tl.float32)
+        inv = tl.math.rsqrt(tl.sum(x * x, axis=1) / D + eps)
+        tl.store(f_ptr + a_rows * G + b, inv, mask=rm)
+        y = _normed(x * inv[:, None], w_ptr + w_rows[:, None] + d[None, :], offset, m, HAS_W)
+        nan = tl.maximum(nan, tl.max(tl.max(tl.where(y != y, 1, 0), axis=1), axis=0))
+        amax = tl.maximum(amax, tl.max(tl.max(tl.abs(y), axis=1), axis=0))
+    sc = tl.where(nan > 0, float("nan"), amax) * (1.0 / 448.0)
+    sc = tl.where(sc < 1e-12, 1e-12, sc)
+    tl.store(s_ptr + t, sc)
+    tl.debug_barrier()   # every thread's streams and factors are stored before any reads them back
+    # A stream at a time in one dimension: the byte stores ask for other loads (16 values a thread) than the sums have,
+    # and tensors shaped as those above would take the sums into that layout, another order
+    i = tl.arange(0, BD)
+    im = i < D
+    for g in range(0, G):
+        x = tl.load(r_ptr + t.to(tl.int64) * sra + g * srb + i, mask=im, other=0.0).to(tl.float32)
+        y = _normed(x * tl.load(f_ptr + t.to(tl.int64) * G + g), w_ptr + g * swg + i, offset, im, HAS_W)
+        v = tl.math.div_rn(y, sc)
+        v = tl.where(v > 448.0, 448.0, tl.where(v < -448.0, -448.0, v))
+        _store_fp8(q_ptr, t.to(tl.int64) * sq + g * D + i, v, im)
+
+
+@triton.jit
+def _normed(y, w_at, offset, m, HAS_W: tl.constexpr):
+    """Values already over their row's root mean square, times their weight, as a BF16 store of them rounds them."""
+    if HAS_W:
+        y = y * (tl.load(w_at, mask=m, other=0.0).to(tl.float32) + offset)
+    return y.to(tl.bfloat16).to(tl.float32)
 
 
 @triton.jit(do_not_specialize=["tokens"])
@@ -420,7 +484,7 @@ def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B,
     tl.store(y_ptr + a * sya + b * syb + i, y.to(y_ptr.dtype.element_ty), mask=m)
     if QUANT:
         v, sc = _fp8_row(tl.where(m, y.to(tl.bfloat16).to(tl.float32), 0.0))
-        tl.store(q_ptr + row.to(tl.int64) * sq + i, v.to(tl.bfloat16), mask=m)
+        _store_fp8(q_ptr, row.to(tl.int64) * sq + i, v, m)
         tl.store(s_ptr + row, sc)
     if PDL == 2:
         gdc_launch_dependents()
@@ -450,7 +514,7 @@ def silu_gates_kernel(x_ptr, sx, y_ptr, sy, w_ptr, sw, N, R, inverse, scale, q_p
         tl.store(w_ptr + row * sw + (i - R), gate * scale, mask=m & (i >= R))
     if QUANT:
         v, sc = _fp8_row(tl.where(low, y.to(tl.bfloat16).to(tl.float32), 0.0))
-        tl.store(q_ptr + row * sq + i, v.to(tl.bfloat16), mask=low)
+        _store_fp8(q_ptr, row * sq + i, v, low)
         tl.store(s_ptr + row, sc)
     if PDL == 2:
         gdc_launch_dependents()
@@ -458,12 +522,15 @@ def silu_gates_kernel(x_ptr, sx, y_ptr, sy, w_ptr, sw, N, R, inverse, scale, q_p
 
 @triton.jit(do_not_specialize=[])
 def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n_blocks, scale, q_ptr, sq, s_ptr,
+                      f_ptr, w_ptr, swg, offset,
                       HAS_GATE: tl.constexpr, ACT: tl.constexpr, BLOCK: tl.constexpr, QUANT: tl.constexpr = False,
-                      PDL: tl.constexpr = 0):
+                      NORMED: tl.constexpr = 0, PDL: tl.constexpr = 0):
     """y[t][d] = scale * the sum over s = 0 .. S - 1, in that order, of act(g[t][s][d]) * x[t][s][d] (g one value per
     stream when sgd is 0; without a gate the plain sum), BLOCK values of one token a program. QUANT (a token one
     program, y BF16): the row also as the projections' FP8 row quantizer gives it, values q[t * sq + d] (each E4M3
-    value in BF16) and the scale s[t]. PDL: a programmatic dependent (_dependent)."""
+    value in BF16) and the scale s[t]. NORMED: x holds the streams before their norm, normed here from
+    token_codes_kernel's factors f[t * S + s] (2: times offset + weight w[s * swg + d]), the rows it leaves unwritten.
+    PDL: a programmatic dependent (_dependent)."""
     _dependent(PDL)
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
@@ -472,6 +539,8 @@ def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n
     acc = tl.zeros([BLOCK], dtype=tl.float32)
     for s in range(0, S):
         x = tl.load(x_ptr + t * sxt + s * sxs + d, mask=m, other=0.0).to(tl.float32)
+        if NORMED != 0:
+            x = _normed(x * tl.load(f_ptr + t * S + s), w_ptr + s * swg + d, offset, m, NORMED == 2)
         if HAS_GATE:
             g = tl.load(g_ptr + t * sgt + s * sgs + d * sgd, mask=m, other=0.0).to(tl.float32)
             x = epilogue.act(g, ACT) * x
@@ -480,7 +549,7 @@ def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n
     tl.store(y_ptr + t * syt + d, y.to(y_ptr.dtype.element_ty), mask=m)
     if QUANT:
         v, sc = _fp8_row(tl.where(m, y.to(tl.bfloat16).to(tl.float32), 0.0))
-        tl.store(q_ptr + t * sq + d, v.to(tl.bfloat16), mask=m)
+        _store_fp8(q_ptr, t * sq + d, v, m)
         tl.store(s_ptr + t, sc)
 
 

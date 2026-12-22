@@ -6,7 +6,7 @@ import signal
 import sys
 
 from crit.cli import default_project, named_project
-from crit.settings import SETTINGS, load as load_settings  # noqa: F401 - the machine's settings, read in crit.settings
+from crit.settings import SETTINGS, device_path, load as load_settings  # noqa: F401 - the machine's settings, read in crit.settings
 
 from .ladder import eval_refusal
 from .records import EXACTNESS_SETTINGS, SPECULATIVE_MATCH, exploratory_reason, ineligibility, read_json, safe_path
@@ -89,6 +89,10 @@ def parser():
     subs.choices["create"].add_argument("--from-engine", type=Path, metavar="ENGINE_DIR",
                                         help="Start from a crit-hub engine: its engines/<owner>/<name>/ folder (card.yaml, "
                                              "card.lock.json, evidence/) is recorded as the run's origin_engine")
+    subs.choices["create"].add_argument("--onto", metavar="ENGINE",
+                                        help="Build onto an engine of routes (crit engine): its folder, or OWNER/NAME in "
+                                             "PROJECT/engines. The run stays one model; its first candidate starts from "
+                                             "the engine's newest route, and its route is recorded as derived")
     sub = subs.add_parser("candidate", help="Allocate a candidate ID and retain its source and proposal")
     sub.add_argument("--source", type=Path, required=True)
     sub.add_argument("--record", type=Path, required=True, help="label, rationale, strategy, configuration, store_decisions, parent/origin IDs")
@@ -164,6 +168,11 @@ def parser():
                           "at the candidate's measured rates; 1, 2 or 3 at most that far; full every part as before "
                           "stages. On the candidate ladder the candidate's rung sets it: stage 1 on candidate 2, up "
                           "to stage 2 on candidates 3 and 4, a lower stage only below that")
+    sub.add_argument("--reuse", action="store_true",
+                     help="Take the Eval kept in the workspace's measurements/ under this Eval's exact key (the "
+                          "package's bytes, the GPU, the checkpoint, crit Eval's protocol and version, the parts, "
+                          "stage, context and quality terms) instead of measuring: the result is labelled reused, "
+                          "with where it was measured; refused, naming what differs, where any of the key changed")
     sub.add_argument("--certify", action="store_true",
                      help="The candidate that will ship: stage 3 whatever the budget, then one request at the run's "
                           "kv_tokens, which the resources check needs. On the candidate ladder the full Eval of "
@@ -275,6 +284,14 @@ def parser():
                      help="Amend whether a speculative engine's greedy output must equal plain greedy decoding")
     sub.add_argument("--approved-by", help="Who approved the amendment (required with --quality-budget, --exactness or "
                                            "--speculative-match)")
+    sub = subs.add_parser("feedback", help="Add an item about crit itself to the run's feedback (feedback.jsonl, kind "
+                                           "toolkit): what was missing, wrong or slow in crit for this build; crit "
+                                           "runs backlog counts it across runs")
+    sub.add_argument("--summary", required=True, help="What crit lacked or got wrong, in a sentence or two")
+    sub.add_argument("--slot", help="The slot it concerns")
+    sub.add_argument("--plugin", help="The plugin it concerns")
+    sub.add_argument("--kernel", help="The kernel it concerns")
+    sub.add_argument("--check", help="The check it concerns")
     sub = subs.add_parser("cost", help="Account the run's build cost from the agent's transcripts: wall time, tokens and "
                                        "API price per candidate, written to cost.json")
     sub.add_argument("--transcript", type=Path, action="append", required=True, metavar="PATH",
@@ -345,14 +362,20 @@ def act(command, args):
                 # Request values win; the run records the headroom it actually used.
                 filled = {key: settings[key] for key in ("ram_headroom_gib", "vram_headroom_gib", "context_reserve_gib",
                                                          "context_tokens", "quality_mode") if key in settings}
-                if "device" in settings:
+                device = device_path(args.project, settings)
+                if device is not None:
                     # This machine's probe result: the run is built for Eval's max context on it.
-                    device = Path(settings["device"]).expanduser()
-                    filled["device"] = str(device if device.is_absolute() else args.project / device)
+                    filled["device"] = str(device)
                 payload = {**filled, **payload}
             if args.exactness is not None:
                 payload = {**(payload if isinstance(payload, dict) else {}), "exactness": args.exactness}
-            result = store.create(payload, args.from_engine)
+            if args.onto and args.from_engine:
+                command.error("--from-engine and --onto are two starts; give one")
+            onto = None
+            if args.onto:
+                from crit.engine.store import EngineStore
+                onto = (args.onto, EngineStore(args.project / "engines").locate(args.onto))
+            result = store.create(payload, args.from_engine, onto)
             refusal = eval_refusal(result["run"]["spec"]["model_path"])
             if refusal:
                 print(f"crit run create: Eval cannot score this model: {refusal}. Its candidates cannot be measured, "
@@ -439,7 +462,7 @@ def act(command, args):
                               stage=args.stage if args.stage in (None, "full") else int(args.stage),
                               certify=args.certify,
                               budget_seconds=args.budget_minutes * 60 if args.budget_minutes else None,
-                              resume=args.resume)
+                              resume=args.resume, reuse=args.reuse)
             for line in summary(store, args.id, result):
                 print(line, file=sys.stderr)
         elif args.action == "serve":
@@ -482,6 +505,8 @@ def act(command, args):
                                   amend or None)
         elif args.action == "stop":
             result = store.stop(args.id, **payload)
+        elif args.action == "feedback":
+            result = store.feedback(args.id, args.summary, args.slot, args.plugin, args.kernel, args.check)
         elif args.action == "cost":
             result = store.cost(args.id, args.transcript, args.agent, args.prices, args.until, args.idle)
         elif args.action == "recover":

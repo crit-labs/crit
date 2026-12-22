@@ -91,6 +91,42 @@ def e4m3_to(x, OUT: tl.constexpr, HW_FP8: tl.constexpr):
 
 
 @triton.jit
+def e4m3_in_registers(x, OUT: tl.constexpr):
+    """E4M3 codes (uint8, four a thread's register) as OUT values (bfloat16 or float16), exactly, by the hardware
+    conversion (compute capability 8.9 on: cvt e4m3x2 to f16x2, then each f16 to bf16, which holds every E4M3 value)
+    in registers where the codes were loaded. Not marked pure, so Triton keeps the conversion here instead of moving
+    the codes to the layout of the dot that reads them first: a dot operand then moves through shared memory as
+    16-bit values (ldmatrix, transposed where it is read along its rows) instead of codes read a byte at a time,
+    which a piece's values (read along the positions, across the rows) took."""
+    if OUT == tl.float16:
+        y = tl.inline_asm_elementwise(
+            """{
+            .reg .b16 lo, hi;
+            mov.b32 {lo, hi}, $2;
+            cvt.rn.f16x2.e4m3x2 $0, lo;
+            cvt.rn.f16x2.e4m3x2 $1, hi;
+            }""", "=r,=r,r", [x], dtype=tl.float16, is_pure=False, pack=4)
+    else:
+        y = tl.inline_asm_elementwise(
+            """{
+            .reg .b16 lo, hi, a0, a1, b0, b1, c0, c1, d0, d1;
+            .reg .b32 a, b;
+            mov.b32 {lo, hi}, $2;
+            cvt.rn.f16x2.e4m3x2 a, lo;
+            cvt.rn.f16x2.e4m3x2 b, hi;
+            mov.b32 {a0, a1}, a;
+            mov.b32 {b0, b1}, b;
+            cvt.bf16.f16 c0, a0;
+            cvt.bf16.f16 c1, a1;
+            cvt.bf16.f16 d0, b0;
+            cvt.bf16.f16 d1, b1;
+            mov.b32 $0, {c0, c1};
+            mov.b32 $1, {d0, d1};
+            }""", "=r,=r,r", [x], dtype=tl.bfloat16, is_pure=False, pack=4)
+    return y
+
+
+@triton.jit
 def e4m3_nearest_f64(x):
     """FP64 values within [0, 448] to the nearest E4M3 value, as FP64, ties to the even code (NVFP4's block-scale
     rounding as crit_plugins.encodings.nvfp4_blocks does it in FP64, exactly): x over its binade's quantum (2^(e - 3),

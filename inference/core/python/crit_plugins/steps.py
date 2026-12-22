@@ -49,11 +49,22 @@ CORE = -1              # a model option's value that leaves the setting to Core 
 LANES = 4              # the requests stepped at once where the model plugin bounds them no lower
 PENDING = 2            # the requests that wait for a lane beside them, where the model bounds them no lower
 ACTIVATIONS = 768 << 20   # the device bytes planned for a step's activations before Core measures its step arena
-QUANTUM = 16           # spans are multiples of this many rows: few distinct shapes, the attention reader's tiles
+QUANTUM = 32           # spans are multiples of this many rows: few distinct shapes, the attention reader's tiles, the
+                       # recurrence kernels' chunks (a prompt cut there keeps its rows' bits)
 GRACE = 1.0            # the cancel grace in seconds, which crit serve's cancellation uses: a prompt step ends inside it
+CHUNK = 512            # the prefill chunk where a longer one is not for Core to choose (Steps.chunk's `least`)
+CHUNKS = (512, 1024, 2048, 4096)   # the prefill chunks Core chooses among (chosen_chunk)
+CHUNK_HELD = 256 << 20   # the most device bytes the rows of a chunk past CHUNK take in pools that hold a chunk for every
+                       # sequence (sliding windows' rings), whether or not a prompt runs
+CHUNK_TIMED = 2048     # the most rows the calibration runs to choose one: the form carries its costs further
+STALL = 0.3 * GRACE    # the most seconds the calibration may give a chosen chunk's step at position 0: what a cancel, or
+                       # a reply decoding beside a long prompt, waits for
+CHUNK_SHARE = 1 / 24   # the most of the device's memory a chosen chunk's step takes, and
+CHUNK_ROOM = 1 / 4     # of what is free once the model and its pools are made (captured chunks hold as much again)
 SECONDS = 0.75 * GRACE   # the default bound of a prompt step: a quarter of the grace for what the fit does not see
 BUCKET = 8192          # the depth a ratio holds for: positions [k * BUCKET, (k + 1) * BUCKET)
 FOLLOW = 0.5           # a faster step's share of its depth's ratio: half the latest step, half what was learned
+
 
 class StepBudget:
     """The rows of a prompt chunk by the position it starts at (the module's description)."""
@@ -252,6 +263,31 @@ def fit(timings, peaks):
     return {k: float(f"{v:.4g}") for k, v in {"c": c, "a": a, "b": b, "m": m}.items()}
 
 
+def repeated(run, most=8, within=0.1):
+    """The fastest of run()'s seconds, run until a second one comes within `within` of it (`most` runs at the most).
+    What else the machine does only ever adds to a step's time, and one step of a calibration that stalled would settle
+    the engine's prefill chunk and spans for as long as it serves."""
+    times = []
+    while len(times) < most:
+        times.append(run())
+        times.sort()
+        if len(times) > 1 and times[1] <= times[0] * (1 + within):
+            break
+    return times[0]
+
+
+def chosen_chunk(costs, most, memory=None, room=None):
+    """The prefill chunk Core chooses from a calibration's costs (fit): the longest of CHUNKS up to `most` whose step
+    at position 0 is predicted within STALL and whose temporaries take at most CHUNK_SHARE of the device's `memory`
+    bytes and CHUNK_ROOM of its free `room`; the shortest where none is. A step's fixed part (its launches, the host's
+    work between them) is paid once a chunk, so the longest chunk that fits prefills fastest."""
+    chunks = [c for c in CHUNKS if c <= most] or [int(most)]
+    fits = [c for c in chunks if costs["c"] + costs["a"] * c + costs["b"] * c * c <= STALL
+            and (memory is None or costs["m"] * c <= CHUNK_SHARE * memory)
+            and (room is None or costs["m"] * c <= CHUNK_ROOM * room)]
+    return max(fits, default=chunks[0])
+
+
 class Steps:
     """An engine's step plan (LoadContext.steps): what Core decides of the engine's steps, which its model plugin
     follows (CONTRACT; docs/PLUGINS.md#step-settings), and its prompt-step budgets, which the model's factory makes and
@@ -299,6 +335,17 @@ class Steps:
             pending = min(pending, max(0, self.cap - (self.lanes() if lanes is None else int(lanes))))
         return pending
 
+    def chunk(self, bound=None, least=False, held=0):
+        """The longest prefill chunk the model sizes its pools for: the configuration's bound where it names one, else
+        (None or CORE) the longest Core may choose, which calibrated(chosen=True) then settles for the device and model.
+        least: a longer chunk is not worth its memory here (experts kept off the device: the step arena is taken from
+        their cache), so CHUNK. held: the bytes the model's pools hold for each row of a chunk whether or not a prompt runs
+        (a sliding window's ring holds a chunk for every sequence): the longest whose rows past CHUNK hold at most
+        CHUNK_HELD."""
+        if bound is not None and int(bound) != CORE:
+            return int(bound)
+        return CHUNK if least else max(c for c in CHUNKS if c == CHUNK or held * (c - CHUNK) <= CHUNK_HELD)
+
     def seconds(self, bound=None):
         """The bound a prompt step ends inside: SECONDS (a share of the cancel grace), the model's bound where it is
         tighter; 0, None or CORE: SECONDS."""
@@ -329,16 +376,25 @@ class Steps:
         return None
 
     def calibrated(self, plugin, chunk, *, key, measure, seconds=None, room=None, deepest=0, units=1,
-                   adaptive=True):
+                   adaptive=True, chosen=False, memory=None):
         """The prompt-step budget of a model plugin's chunks, calibrated by Core: measure() runs its three timed
         prompt steps ({"timings": [[rows, position, seconds], ...], "peaks": [[rows, bytes], ...]}, a short and a full
         chunk at position 0 and a full chunk at `deepest`), settled as the plugin's decision "spans" (recorded like
         any other, crit_plugins.decisions: key names what the steps depend on), fitted (fit) and the budget's prior,
-        its bound seconds(seconds), its rows a row's measured bytes within `room`."""
+        its bound seconds(seconds), its rows a row's measured bytes within `room`. chosen: `chunk` is the most the
+        model takes and Core chooses the prefill chunk from the costs (chosen_chunk, the device's `memory` bytes), in
+        the same decision: the choice's "chunk", so a recorded one is replayed whatever is free then. The model
+        follows the budget's chunk."""
         from . import decisions
-        costs = decisions.settle(plugin, "spans", key=key, measure=measure,
-                                 decide=lambda found: fit({(r, p): s for r, p, s in found["timings"]},
-                                                          {r: b for r, b in found["peaks"]}))
+
+        def decide(found):
+            costs = fit({(r, p): s for r, p, s in found["timings"]}, {r: b for r, b in found["peaks"]})
+            return {**costs, "chunk": chosen_chunk(costs, chunk, memory, room)} if chosen else costs
+        if chosen:   # a pinned chunk's record holds no choice of one
+            key = {**key, "chosen": True}
+        costs = decisions.settle(plugin, "spans", key=key, measure=measure, decide=decide)
+        if chosen:
+            chunk = int(costs["chunk"])
         return self.budget(chunk, prior=costs, seconds=self.seconds(seconds), room=room, per_row=costs["m"],
                            deepest=deepest, units=units, adaptive=adaptive)
 

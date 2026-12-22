@@ -85,6 +85,12 @@ class KVStateCache:
         sliding (kv:sliding): the layers' sliding window, each sequence a ring of pages (pages.KVPool), span the most
         positions a row writes in one step, positions the most a sequence reaches; the attention reads such a pool with
         its window."""
+        if value_dim != 0:   # keys and values (a pool of keys only, a block's index, holds no KV pages)
+            from crit_plugins.kernels import kv_pages_refused
+            refused = kv_pages_refused(8 * pages.ELEMENT[dtype], f"a pool of {dtype} KV pages") \
+                if dtype in pages.ELEMENT else None
+            if refused:
+                raise ValueError(f"attention-state: {refused}")
         rows = self.step_rows if str(device).startswith("cuda") else 0
         made = pages.KVPool(layers, kv_heads, head_dim, tokens, device, dtype, page=page or self.page,
                             value_dim=value_dim, step_rows=rows, step_tokens=self.step_tokens if rows else 0,

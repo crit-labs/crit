@@ -71,7 +71,9 @@ def caps_layout(caps):
     """The layout integers of softcapped_silu's or clamped_silu's (gate cap, up cap): each an FP32's bits."""
     import struct
     return [struct.unpack("<i", struct.pack("<f", float(cap)))[0] for cap in caps]
-SMALL_PLAN = 1024   # routes the one-block plan takes; larger calls group their routes from a stable sort
+SMALL_PLAN = 1024   # routes the one-block plan takes; larger calls group theirs by a counting sort of three launches,
+COUNT_ROUTES, COUNT_EXPERTS = 512, 1024   # a block of so many routes each, over up to so many experts (torch's sort past them)
+WIDE = 128   # routes an item of fp4-wide's, their FP4 operands packed in item order
 MAX_ITEMS = 65535   # a call's items (the launches' second grid dimension)
 MAX_EXPERTS = 65535   # the experts a call may name, in either plan
 LAYER_ROUTES = 32   # routes an "fp4" call of decode items runs in one launch (fp4_layer)
@@ -85,34 +87,46 @@ def width_for(routes, experts):
     return 32 if routes >= 8 * experts else 8
 
 
+def wide_fits(layout):
+    """Whether fp4-wide (items of 128 routes, arithmetic "fp4") takes a layout: nvfp4 bundles with input scales, hidden and
+    inter multiples of 256 (its step) and the scales at multiples of 16 bytes (the copy engine's)."""
+    _, _, gate_up_scale, _, _, down_scale, _, input_scale, hidden, inter = (int(v) for v in layout[1:11])
+    return (int(layout[0]) == FORMATS["nvfp4"] and input_scale >= 0 and hidden % 256 == 0 and inter % 256 == 0 and
+            gate_up_scale % 16 == 0 and down_scale % 16 == 0)
+
+
 class Workspace:
     """The buffers of calls of `tokens` tokens with `top` routes each over `experts` experts of a [hidden][inter]
     shape: the items, the intermediate h and the unweighted route rows y. Allocated once; reuse it for every call of
     the shape (and capture after one call). rows: where its row buffers come from, rows(name, count, width, dtype)
     -> [count][width] of dtype on the device (any contents), for a caller whose workspaces of every shape share
     their rows (calls of one stream run one after another); by default each workspace has its own. tile: FP4 items
-    of 64 routes run the block tile (structure fp4-tile) in place of fp4-prompt's 64-route form, the same bits."""
+    of 64 routes run the block tile (structure fp4-tile) in place of fp4-prompt's 64-route form, the same bits. half: y in
+    BF16 instead of FP32, each value rounded once before the combine (arithmetics fp4 and fp8): half the bytes a prompt's
+    down pass writes and its combine reads."""
 
-    def __init__(self, tokens, top, experts, hidden, inter, device, width=None, rows=None, tile=False):
+    def __init__(self, tokens, top, experts, hidden, inter, device, width=None, rows=None, tile=False, half=False):
         routes = tokens * top
         if not 1 <= experts <= MAX_EXPERTS:
             raise ValueError(f"a call names 1 to {MAX_EXPERTS} experts, not {experts}")
         self.tokens, self.top, self.experts, self.routes = tokens, top, experts, routes
         self.width = width or width_for(routes, experts)
         self.tile = bool(tile) and self.width == 64
-        if self.width not in (8, 32, 64):
-            raise ValueError("items hold 8, 32 or 64 routes")
+        if self.width not in (8, 32, 64, WIDE):
+            raise ValueError("items hold 8, 32, 64 or (the fp4 arithmetic) 128 routes")
         self.capacity = math.ceil(routes / self.width) + min(experts, routes)
         if self.capacity > MAX_ITEMS:
             raise ValueError(f"{routes} routes make more than {MAX_ITEMS} items: split the call")
         ints = dict(dtype=torch.int32, device=device)
         self.item_slot = torch.zeros(self.capacity, **ints)
         self.item_routes = torch.full((self.capacity, self.width), -1, **ints)
-        self.item_count = torch.zeros(1, **ints)
+        # items of 128: the count, then each item's first packed operand row and the rows' end
+        self.item_count = torch.zeros(self.capacity + 2 if self.width == WIDE else 1, **ints)
         self._rows = rows or (lambda name, count, width, dtype: torch.zeros(count, width, dtype=dtype, device=device))
         self.h = self._rows("h", routes, inter, torch.bfloat16)
-        self.y = self._rows("y", routes, hidden, torch.float32)
-        self.ones = torch.ones(routes, **ints) if routes > SMALL_PLAN else None
+        self.half = bool(half)
+        self.y = self._rows("y", routes, hidden, torch.bfloat16 if half else torch.float32)
+        self.ones = torch.ones(routes, **ints) if routes > SMALL_PLAN and experts > COUNT_EXPERTS else None
         self.hidden, self.inter, self.device, self._declared, self.xa = hidden, inter, device, None, None
         self._fp4 = self._fp8 = self._sync = None
         self._fp4_rows = {}
@@ -176,6 +190,7 @@ def runs_layer(ws):
     workspace with the launch's ints (layer_sync; a caller's view of a workspace without them runs the three launches)
     and CRIT_PERSISTENT not "0" (read at each call)."""
     return (hasattr(ws, "layer_sync") and ws.width == 8 and not getattr(ws, "tile", False) and
+            not getattr(ws, "half", False) and
             ws.routes <= LAYER_ROUTES and os.environ.get("CRIT_PERSISTENT", "1") != "0")
 
 
@@ -198,7 +213,7 @@ def _plan_inputs(x, ids, store, slots, layout, ws, arithmetic):
     unless CRIT_MERGE is "0" (the kernel core's ablation switch for merged launches, read at each call)."""
     items = (ws.item_slot, ws.item_routes, ws.item_count)
     f = ws.fp4() if arithmetic == "fp4" else ws.fp8()
-    if ws.routes <= SMALL_PLAN and os.environ.get("CRIT_MERGE", "1") != "0":
+    if ws.routes <= SMALL_PLAN and ws.width != WIDE and os.environ.get("CRIT_MERGE", "1") != "0":
         flat = _flat(ids, ws)
         if arithmetic == "fp4":
             ops.plan_fp4_inputs(flat, slots, ws.experts, x, ws.top, store, list(layout), *items, f["x"], f["xs"])
@@ -218,6 +233,10 @@ def _plan(ids, slots, ws):
         ops.plan(flat, slots, ws.experts, ws.item_slot, ws.item_routes, ws.item_count)
         return
     experts = ws.experts
+    if experts <= COUNT_EXPERTS:
+        counts = torch.empty((math.ceil(ws.routes / COUNT_ROUTES) + 1) * experts, dtype=torch.int32, device=flat.device)
+        ops.sorted_plan(flat, slots, experts, counts, ws.item_slot, ws.item_routes, ws.item_count)
+        return
     valid = (flat >= 0) & (flat < experts)
     if slots is not None:
         valid &= slots[flat.clamp(0, experts - 1)] >= 0
@@ -280,8 +299,12 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
     if arithmetic == "fp8" and (layout[0] not in (FORMATS["fp8:channel"], FORMATS["fp8:block"]) or ws.hidden % 128 or
                                 ws.inter % 128):
         raise ValueError("the fp8 arithmetic takes fp8:channel and fp8:block bundles, hidden and inter multiples of 128")
+    if getattr(ws, "half", False) and arithmetic not in ("fp4", "fp8"):
+        raise ValueError(f"16-bit route rows (Workspace(half=True)) are the fp4 and fp8 arithmetics', not {arithmetic}'s")
     if arithmetic == "fp8" and not fp8_available(x.device):
         raise ValueError("the fp8 arithmetic runs on the E4M3 tensor cores (8.9 on): this device's code has none")
+    if ws.width == WIDE and not (arithmetic == "fp4" and wide_fits(layout)):
+        raise ValueError("items of 128 routes run the fp4 arithmetic on bundles wide_fits takes")
     run = ops_for(_FORMAT_NAMES.get(int(layout[0]), str(layout[0])))   # a build that compiled the format
     if route is not None:
         if not routes_in_layer(ws, arithmetic):

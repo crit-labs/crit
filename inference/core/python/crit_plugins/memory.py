@@ -940,6 +940,7 @@ class DeviceMemory:
         self._step_pools = []  # the step pools named core/steps in `pools`, oldest first (_name_step_pool)
         self._step = None      # the step in flight: [kind, the current pool's bytes at its start, its most]
         self.most = {}         # {"prompt", "score", "decode": the most bytes one step of that kind took}
+        self._running = {}     # the same of the steps since a prompt was last in flight with none before it
         self.counts = {"steps": 0, "refused": 0, "overflows": 0, "breaches": 0, "least_free": None}
         # each segment made while serving: (the free bytes it left, the memory outside the engine then: other()), and
         # that outside memory as the engine began serving; a check judges the engine's own use by them
@@ -1361,7 +1362,7 @@ class DeviceMemory:
         self._drain()
         self.serving, self.held = False, None
         self.served.clear()
-        self.arena, self.most, self.loaded = 0, {}, None
+        self.arena, self.most, self._running, self.loaded = 0, {}, {}, None
         self.counts = {"steps": 0, "refused": 0, "overflows": 0, "breaches": 0, "least_free": None}
         self.segment_memory, self.segment_memory_cut, self.outside_at_serve = [], False, None
 
@@ -1580,8 +1581,9 @@ class DeviceMemory:
     def end_step(self, prompts_open=False):
         """Core's step frame (after every plugin's): the step returned (prompts_open: a row is still prefilling).
         What it took is kept by its kind (most). After a prompt or score step the step pool retires (its segments go
-        back to the driver) once no prompt is in flight, and also while one is when another step of the kind could
-        not take its most from the pool within the arena: torch reuses the pool's cached blocks for a like step (a
+        back to the driver) once no prompt is in flight, and also while one is when another step like those of the
+        prompts in flight (the most one of the kind took since they began: the load's timing of the deepest chunk, run
+        eager, says nothing of a captured one) could not take as much anew within the arena: torch reuses the pool's cached blocks for a like step (a
         long prompt's next chunk), but a deeper chunk needs larger blocks than the pool caches and adds segments of
         its own, so a pool kept through a whole long prompt grew past the arena (an engine offloading experts, its
         200,000-token prompt: 1.17 GB of segments against an arena of 0.79 GB), and one retired after every chunk
@@ -1594,8 +1596,11 @@ class DeviceMemory:
             self.most[kind] = max(self.most.get(kind, 0), step[2])
             if kind != "decode":
                 self._unsettled = True
-                if not prompts_open or self._pool_bytes + self.most[kind] > self.arena:
+                like = self._running[kind] = max(self._running.get(kind, 0), step[2])
+                if not prompts_open or self._pool_bytes + like > self.arena:
                     self.retire_pool()
+        if not prompts_open:
+            self._running = {}
         if not prompts_open and self._unsettled:
             self._unsettled = False
             if self.serving and self.givers:

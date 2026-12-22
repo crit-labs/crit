@@ -78,7 +78,18 @@ from quantized-projections' `matrices` fact), and writes
 the summation order keeps one value a shape for every row count. A sweep stopped part way (SIGTERM or Ctrl+C)
 writes its table from what it measured, every structure's defaults first, and its report names what it did not measure
 and how many builds were done; the builds still running are ended. The GPU lock is held while a finished build is timed
-and given back while the sweep waits on the next build. A library plugin loads a kernel by id
+and given back while the sweep waits on the next build. A structure whose bench names knobs read at run time only
+(`runtime`: a split's positions, not a template argument) is timed in two stages: every compiled configuration with
+those knobs at their defaults, then every runtime value over the three compiled configurations of the lowest sum,
+over the shapes, lengths and row counts, of their time relative to the fastest there (`crit_kernels.sweep.RUNTIME_TOP`,
+and the defaults'), each stage in builds of its own, so the first
+compiles each compiled configuration once and the second only the picked ones'; paged-kv-attention's cuda-window,
+8,448 configurations as a full product in hundreds of builds, took hours that way. A Triton structure's configurations compile in the build pool before they are timed: their
+bench calls run there with Triton's launches turned into compiles, so the timing process finds them compiled where a
+cold sweep's timing used to wait on each first launch's compile with the GPU idle. The timing runs in a process of its own: a configuration
+that leaves the device unusable (an illegal memory access is sticky: every later CUDA call of its process fails) is
+dropped with the fault, its process is replaced and the sweep measures the rest, where it used to fail every later
+configuration and end the sweep. A library plugin loads a kernel by id
 (`crit_plugins.kernels.load_kernel`), built with the engine's tuning or with the default knobs, which reproduce the
 kernel as it was hand-tuned, and falls back to its torch path when the kernel cannot be built here (no CUDA toolkit,
 an architecture it does not cover). Builds need torch with CUDA, the CUDA toolkit (nvcc) and ninja; they are cached
