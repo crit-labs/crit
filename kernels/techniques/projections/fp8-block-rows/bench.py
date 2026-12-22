@@ -2,13 +2,31 @@
 per 32 inputs, the scale layout every one of the kernel's layouts shares the arithmetic of), E4M3 activation codes with
 power-of-two FP32 group scales whose row i is seeded by i alone (one set a K, sliced for every token count), and an
 FP64 reference of the stored values for the first tokens."""
+import json
 import math
+from pathlib import Path
 
 import torch
 
 from crit_kernels.gates import shared_memory_optin
 
-MAX_TOKENS = 4096   # the most tokens the structures' tune_rows ask for
+
+
+def _most_tokens(*structures):
+    """The most tokens the structures' tune_rows (kernel.json) ask for: the activation rows a bench holds."""
+    found = json.loads(Path(__file__).with_name("kernel.json").read_text())["structures"]
+    return max(rows for name in structures for rows in found[name]["tune_rows"])
+
+
+def _tokens(x, xs, rows):
+    """The first `rows` activation rows; refused past the rows held (a slice would be shorter than the call's token
+    count, and the kernel would read past it)."""
+    if rows > x.shape[0]:
+        raise ValueError(f"{rows} tokens: the bench holds {x.shape[0]} activation rows (raise its most tokens)")
+    return x[:rows], xs[:rows]
+
+
+MAX_TOKENS = _most_tokens("rows", "gemm", "gemm-staged", "gemm-native")
 CHECKED = 64        # tokens of each call checked against the FP64 reference
 GROUP = 32
 
@@ -38,8 +56,8 @@ class _Fp8Block:
                 codes.append(c | (torch.randint(0, 2, (k,), generator=g) * 0x80).to(torch.uint8))
                 scales.append(torch.pow(2.0, torch.randint(-12, -4, (k // GROUP,), generator=g).float()))
             self._activations[k] = (torch.stack(codes).to(device), torch.stack(scales).to(device))
-        x, xs = self._activations[k]
-        return {"key": (n, k), "rows": int(rows), "x": x[:rows], "xs": xs[:rows], "device": device}
+        x, xs = _tokens(*self._activations[k], int(rows))
+        return {"key": (n, k), "rows": int(rows), "x": x, "xs": xs, "device": device}
 
     def _table(self, module, s):
         if s["key"] not in self._tables:   # holds the matrix's pointers; the matrix stays in self._matrices
@@ -222,7 +240,7 @@ class GemmNative(Gemm):
 # The projections an engine stacks into one prompt GEMM (rows summed, K shared): a checkpoint's separate q, k, v (and
 # a gated-delta layer's q|k|v and z, an MLP's gate and up) are one matrix of the summed rows in the engine.
 _STACKS = (("q_proj", "k_proj", "v_proj"), ("in_proj_qkv", "in_proj_z"), ("gate_proj", "up_proj"))
-CHANNEL_MAX_TOKENS = 8192   # the most tokens gemm-native-channel's tune_rows ask for
+CHANNEL_MAX_TOKENS = _most_tokens("gemm-native-channel", "gemm-native-blocks")
 
 
 class GemmNativeChannel:
@@ -267,8 +285,8 @@ class GemmNativeChannel:
             codes |= (torch.randint(0, 2, (CHANNEL_MAX_TOKENS, k), generator=g) * 0x80).to(torch.uint8)
             scales = (torch.rand(CHANNEL_MAX_TOKENS, 1, generator=g) * 0.05 + 0.002).float()
             self._activations[k] = (codes.to(device), scales.to(device))
-        x, xs = self._activations[k]
-        return {"key": (n, k), "rows": int(rows), "x": x[:rows], "xs": xs[:rows], "device": device}
+        x, xs = _tokens(*self._activations[k], int(rows))
+        return {"key": (n, k), "rows": int(rows), "x": x, "xs": xs, "device": device}
 
     def _table(self, module, s):
         if s["key"] not in self._tables:
@@ -376,8 +394,8 @@ class GemmNativeBlocks(GemmNativeChannel):
             codes |= (torch.randint(0, 2, (CHANNEL_MAX_TOKENS, k), generator=g) * 0x80).to(torch.uint8)
             scales = (torch.rand(CHANNEL_MAX_TOKENS, k // self.BLOCK, generator=g) * 0.05 + 0.002).float()
             self._activations[k] = (codes.to(device), scales.to(device))
-        x, xs = self._activations[k]
-        return {"key": (n, k), "rows": int(rows), "x": x[:rows], "xs": xs[:rows], "device": device}
+        x, xs = _tokens(*self._activations[k], int(rows))
+        return {"key": (n, k), "rows": int(rows), "x": x, "xs": xs, "device": device}
 
     def _table(self, module, s):
         if s["key"] not in self._tables:

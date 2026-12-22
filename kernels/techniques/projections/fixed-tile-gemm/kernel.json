@@ -205,7 +205,7 @@
             4
           ],
           "default": 0,
-          "what": "programs K is split over (0: as many, up to 4 and at least 1,024 values of K each, as bring the tiles to the device's multiprocessors)"
+          "what": "programs K is split over (0: as many, up to 4 and at least 1,024 values of K each, as bring the 128 x 128 tiles of 1,024 rows to 170 multiprocessors, and at least one for each 8,192 values of K, the same split at every row count)"
         }
       },
       "default_rows": [
@@ -466,7 +466,7 @@
             4
           ],
           "default": 0,
-          "what": "CTAs K is split over a tile (0: as many, up to 4 and at least 1,024 values of K each, as bring the tiles to the device's multiprocessors)"
+          "what": "CTAs K is split over a tile (0: as many, up to 4 and at least 1,024 values of K each, as bring the 128 x 128 tiles of 1,024 rows to 170 multiprocessors, and at least one for each 8,192 values of K, the same split at every row count)"
         }
       },
       "default_rows": [

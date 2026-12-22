@@ -1018,6 +1018,51 @@ def _frame(method):
     return lambda _argument, score=False: method()
 
 
+class ModelTurns:
+    """The model lock a step engine's callbacks take, and the round captures that run after the engine opened
+    (NativeRounds.later): one of them at a time on the model's buffers, and a step first. A capture waits while a
+    callback waits for the lock, so a request served while the captures run takes its steps between captures, one
+    capture at most ahead of each, where a plain lock let the capture thread take it again at once and the first
+    request after a load waited for every capture (seconds: 32 graphs of a 35B MoE engine took 9 to 11 s)."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self._turns = threading.Condition()
+        self._waiting = 0   # callbacks waiting for the lock
+
+    @contextmanager
+    def step(self):
+        """A callback's turn: it goes ahead of every capture that has not taken the lock yet."""
+        with self._turns:
+            self._waiting += 1
+        try:
+            self.lock.acquire()
+        finally:
+            with self._turns:
+                self._waiting -= 1
+                self._turns.notify_all()
+        try:
+            yield
+        finally:
+            self.lock.release()
+            with self._turns:
+                self._turns.notify_all()
+
+    @contextmanager
+    def capture(self):
+        """A capture's turn: the lock once it is free and no callback waits for it. The capture never queues on the
+        lock itself, where a step that came later would wait behind it."""
+        with self._turns:
+            while not (self._waiting == 0 and self.lock.acquire(blocking=False)):
+                self._turns.wait(.005)
+        try:
+            yield
+        finally:
+            self.lock.release()
+            with self._turns:
+                self._turns.notify_all()
+
+
 class StepEngine(_Runtime):
     """A Python step model served by Core's concurrent runtime (crit/step_engine.h, core/src/runtime/README.md "Python
     engines"): Core schedules its requests in mixed prefill/decode steps, admits, applies stop tokens and output
@@ -1148,8 +1193,9 @@ class StepEngine(_Runtime):
             *((_PRESSURE(self._pressure), _HELD(self._held_bytes)) if settings.get("replay_exact") else ()))
         configuration = json.dumps({"engine": settings, "facts": facts}).encode("utf-8")
         # Held by every callback, and by the round captures that run after the engine opened (NativeRounds.later),
-        # one at a time between them: a capture and a step never touch the model's buffers at once.
-        self._model_lock = threading.RLock()
+        # one at a time between them, a waiting step first: a capture and a step never touch the model's buffers at
+        # once (ModelTurns).
+        self._turns = ModelTurns()
         make = getattr(model, "native_rounds", None)
         self.rounds = make(self.library) if callable(make) else None
         if self.rounds is not None:
@@ -1168,18 +1214,19 @@ class StepEngine(_Runtime):
     def start_later(self, after=None):
         """Starts the round captures the rounds left for after the engine opened (NativeRounds.later), once: Core's
         loader calls it when its load is over (the warm requests ran, the givers settled), so they take no seconds of
-        the load. Each capture holds the model lock the engine's callbacks take, so a step never runs beside one.
+        the load. Each capture holds the model lock the engine's callbacks take, so a step never runs beside one, and waits
+        while a callback waits for it (ModelTurns).
         after: run on that thread once they are done (or failed): the loader's work left for then (warm requests that
         size nothing), as requests of the engine's like any other."""
         later = getattr(self.rounds, "later", None)
         if later is None or getattr(self, "_later_started", False):
             return False
         self._later_started = True
-        scope, lock = self._scope, self._model_lock
+        scope, turns = self._scope, self._turns
 
         @contextmanager
         def guard():
-            with lock, scope():
+            with turns.capture(), scope():
                 yield
         later(guard, after)
         return True
@@ -1190,7 +1237,7 @@ class StepEngine(_Runtime):
         if ident not in self._threads:
             _keep_thread_state(ident, self._threads)
         try:
-            with self._model_lock, self._scope():
+            with self._turns.step(), self._scope():
                 result = run()
             return 0 if result is None else result
         except BaseException as error:  # noqa: BLE001 - never unwind through C; Core fails with it

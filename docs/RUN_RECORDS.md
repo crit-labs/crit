@@ -97,7 +97,7 @@ hashes; add them only where a field below requires one.
 | `context_reserve_gib` | Device memory kept out of the KV cache when deriving `kv_tokens` from `device`; default the protocol's 3 |
 | `drafters` | Up to 8 companion drafter folders (EAGLE-3, DFlash, DSpark, a SoloSpec adapter) a candidate may load beside the model. With `device`, their stored weights are kept out of the KV cache too, so a speculating candidate still fits `kv_tokens`; `hardware_constraints.context` records `companion_drafter_bytes` and each drafter. Name the same folders to `recon --drafter` |
 | (devices) | A `device` file of several GPUs (`crit eval probe --devices`) sizes `kv_tokens` from their memory together, and `hardware_constraints.context.devices` names them (`index`, `device`); `crit run measure` samples device memory on every one of them |
-| `candidate_budget`, `attempt_limit` | Segment bounds: candidates on the [candidate ladder](#the-candidate-ladder) (default 5, 1–64; [budget counts](#budget-counts)) and attempts (default 64, 1–1000). `budget_minutes` is a safety window, default and maximum 43200 (30 days) |
+| `candidate_budget`, `attempt_limit` | Segment bounds: candidates on the [candidate ladder](#the-candidate-ladder) (default 3, 1–64; [budget counts](#budget-counts)) and attempts (default 64, 1–1000). `budget_minutes` is a safety window, default and maximum 43200 (30 days) |
 | `workload` | Defaults: prompt 512, output 128, concurrency 1, repetitions 3, warmups 1, mode `resident` |
 | `cases` | Optional 1–32 distinct `{case_id, workload}` objects with complete workloads |
 | `benchmark_protocol` | Fixed protocol identity; default `crit-matched-v1` |
@@ -131,7 +131,8 @@ activations ([Eval's quality](https://github.com/crit-labs/crit-eval/blob/main/d
   alike. The stored format's activations on quantized matrices, each format on its own tensor cores, FP8 KV, and,
   where `weights_policy` allows, every 16-bit target matrix in FP8 (the head in NVFP4 with exactness `relaxed`), are its starting arithmetic, judged together by the candidate's Eval. `speed` with `relaxed` is a build
   for the most tokens a second the model makes on the GPU, held only by this budget: 4-bit is its default precision,
-  and anything kept wider is a choice a measurement justifies.
+  and anything kept wider is a choice a measurement justifies, except the KV pages, which are 8 bits at most there:
+  crit refuses 16-bit KV pages in `speed` with `relaxed` ([precision](PLUGINS.md#precision)).
 - `preserve`: a budget that keeps the output close to the checkpoint's (1.05, 0.05, 0.5), every precision change
   measured against it, and prefill's limits priced at 16-bit prompt activations.
 
@@ -203,9 +204,12 @@ small or medium one). `crit run ... next` names the step each rung takes next.
 
 The segment's last budgeted candidate (the segment's candidates on the ladder plus one reach its
 `candidate_budget` when the plan is recorded) gets the `full` Eval whatever its number, so a run with a
-smaller budget still ends on a certified candidate: with `candidate_budget` 1 candidate 1 is certified, with 2
-candidate 1 builds and passes `serve --check` without an Eval and candidate 2 is certified, and with 3 or 4 the
-middle rungs' Evals are optional. A configuration that needs a certified number now takes a run of budget 1. `crit run ... eval` refuses `--certify`, `--stage
+smaller budget still ends on a certified candidate (so does a plan that records `upgrade`, the engine route a
+`crit engine upgrade` candidate moves once it qualifies): with `candidate_budget` 1 candidate 1 is certified, with 2
+candidate 1 builds and passes `serve --check` without an Eval and candidate 2 is certified, and at the default of 3
+candidate 3, a crit round, is certified after the proof of concept and the plugin round; with 4 candidate 4 is, and
+the middle rungs' Evals are optional. A budget of 5 or more climbs every rung, and its candidates from 6 on are
+critique rounds. A configuration that needs a certified number now takes a run of budget 1. `crit run ... eval` refuses `--certify`, `--stage
 full` and a stage above the rung's on a small or medium rung, and `--stage` on the full one; it certifies
 the full rung without `--certify`. A candidate that skips its small or medium Eval is sealed `built`
 once `serve --check` passed, which puts it on the ladder. A plan starts from a parent on the ladder: after
@@ -220,7 +224,10 @@ When Eval refuses the run's model (crit-eval's reference cannot score it: no lay
 modeling code in the installed transformers, the reasons `create` already prints), `crit run ... eval` records the
 run's state **rung unreachable: REASON** in `rung_unreachable.json` (`candidate_id`, its rung's `scope`,
 `segment_id`, Eval's `reason`, `recorded_at`; an event `rung_unreachable` beside it), reserves no attempt and refuses.
-The first refusal stands. From then on no rung's Eval is reached, and the ladder follows the builds:
+The first refusal stands while it stands a candidate on the ladder. A refusal the environment fixes (the transformers
+version it names installed) is cleared by the next `crit run ... eval` that Eval no longer refuses, as long as no
+candidate was sealed on the full rung because of it (an event `rung_reachable` keeps the cleared reason); the run then
+certifies as any other. Until then no rung's Eval is reached, and the ladder follows the builds:
 
 - a candidate on any rung, the full one included, stands on the ladder once sealed `built` with a passed `serve
   --check`, and counts on the budget; `crit run ... next` names that seal for a `serve_checked` candidate;
@@ -413,6 +420,7 @@ There is one set of plan rules. Every run follows it, whatever crit release crea
 | `kv_bytes_per_token` | The device bytes one more token of context takes in the planned engine's KV pools, as its plugins resolve them before a load (`crit plugins resolve`; the engine facts' `kv_bytes_per_token` once loaded, which Core holds to the same answer: an auto precision follows the checkpoint, indexer keys and a draft layer's pool count). A plan that budgets the device states it; creating its candidate refuses a plan the candidate's engine does not match at the run's context, and `serve --check` fails `plan_kv` when the loaded engine's facts give another figure (more than 1% off either way). Eval's capacity price in recon.md is the protocol's, not an engine's |
 | `options` | Optional: the plugin options the planned candidate sets otherwise than its parent, `{plugin: {option: value}}`. crit projects the candidate's prompt step from the parent's records (`crit.run.projection`: its package's spans calibration, its serve --check report's slowest full-context prompt step and step memory, no new measurement): a `prefill_chunk` whose full-context step is projected past this host's GPU watchdog (1.5 s under Windows or WSL) where no budget can shorten it (`span_seconds` 0, or even a 16-row span too slow) is refused, and one projected past the watchdog, the 1 s cancel grace or the room the parent left above the VRAM headroom for its step arena is a warning naming the figure and the chunk that fits. Creating the candidate projects its configuration the same way and refuses the same steps. `inputs.step_projection` keeps the projection; other changed options are named in its `unprojected`, and a parent whose records lack the figures gives `unavailable` |
 | `fallbacks` | Optional: the fallbacks the planned candidate is built to take, each with why: `{"kernels": {KERNEL: why}, "plain_steps": {"rounds" or "prompts": why}}`. `serve --check` fails `fallbacks` when the engine's facts record one the plan does not name ([fallbacks](#fallbacks)) |
+| `upgrade` | Optional: the engine route (MODEL or MODEL:NAME) a `crit engine upgrade` candidate moves once it qualifies, which `crit engine upgrade` writes into its plan; the candidate takes the full Eval whatever its rung ([the candidate ladder](#the-candidate-ladder)) |
 | `round` | Optional: the parent's measured round per family, `{total_ms, idle_ms, terms: [{term, ms, floor_ms}], evidence}`, which a `limit` gap rests on |
 | `review` | The review of the parent's plan against its outcome, `{plan_id, kpis, levers, lesson}` (check 12) |
 | `weakest` | Critique rounds: the parent's two weakest terms, `[{kpi, term, evidence, levers}]` (check 11) |
@@ -627,7 +635,8 @@ each alone). Each variant must report its plugins in crit serve's `engine_facts`
 resident cases (warmed until steady, then `--repetitions` 3) and runs crit smoke. The report,
 `candidates/ID/logs/ablation-ATTEMPT.json`, is the attempt's evidence: each variant's per-case medians
 and smoke items, and per plugin its change in the engine and alone, the smoke tests it breaks and a
-verdict. Where both variants of a pair draft, a plugin outside the drafter and verifier slots is judged by the time
+verdict. With `--data`, prefill is scored over the long prompts Eval scores it on (each variant's `prefill_cases`).
+Where both variants of a pair draft, a plugin outside the drafter and verifier slots is judged by the time
 per decode round in place of decode, since a short bench's tokens per round move with what it samples; the row's
 `judged` names the KPIs its verdict read. `--rounds N` serves every variant N times in alternating order and
 compares variants round by round, a KPI counting as changed only where every round's paired change is on the same side
@@ -790,6 +799,23 @@ whose process ended without settling (killed, its session or the machine stopped
 `--resume` once the machine's engine lock, which Eval holds while it measures, is free and its journal has been
 untouched for a minute; with the lock off, settle it first.
 
+### Reusable measurements
+
+A workspace keeps its runs' measurements by what they measured, in `measurements/<kind>/<key sha256>.json`
+(`crit.measurements`): every completed Eval (`eval`), every `serve --check` report (`serve-check`) and each plugin's
+test outcome from it (`plugin-test`). A measurement's key is its kind; its subject (the package's manifest digest, or
+for a plugin test the plugin's closure: the SHA-256 of every file of `plugins/<id>`); the GPU (name and compute
+capability of the run's device file); the checkpoint (Eval's model identity, or the digest of the run's model
+manifest); the protocol (crit Eval's protocol and version, or crit's version); and every option that changes what is
+measured (an Eval's parts, stage, certify, budget, context and its basis, quality budget, exactness, speculative
+match, quality mode, VRAM headroom, context reserve, baseline and prepared data; a check's context, smoke, pre-check
+and plugin tests). The label is a name and stays out. `eval --reuse` takes the Eval kept under the exact key instead
+of measuring: an attempt that copies the kept result whole, with `reused` added (the key's digest, the run, candidate
+and attempt that measured it, and why it applies), so the ladder and `check --from-eval` read it as any completed
+Eval. Any changed field refuses it, naming the fields in which the nearest kept Eval of the package differs. An Eval
+is reused whole, never part by part: its parts feed each other (speed into headroom and the speculative match), and
+splicing them would change what the suite measures. Without `--reuse`, an Eval whose key is kept says so in its log.
+
 ### Stop
 
 Supply `reason`, `critique` (the engine and remaining opportunities), `opportunities`
@@ -837,6 +863,28 @@ stores with other bytes, and `matched`, the checkpoint the model is, or null; a 
 recorded, never refused, and `recon --compare` shows what it changes. crit-hub's exporter writes the
 origin into the new engine's card as `derived_from`.
 
+### Onto engine
+
+`crit run create --record request.json --onto ENGINE` builds onto an [engine of routes](PLUGINS.md#an-engine-of-routes):
+`ENGINE` is its folder, or `OWNER/NAME` in `PROJECT/engines`. It generalises `--from-engine` to the user's own engine
+and to another architecture, and the two do not combine. The run is still one model, with its own recon, plans,
+candidates, Evals and stop record; nothing in its records changes shape. The request's `onto_engine` records the
+engine (as the user named it, its name, folder and GPU), every route's digest (`routes`, and `routes_sha256` their
+digest) and the route the run starts from (`base`: the run's model's own route where the engine has one on this GPU,
+as for a pulled route's upgrade candidate, with `own` true, whose candidate replaces the route through `crit engine
+add --replace`; else the newest route; its model, digest and configuration hash), and
+`create` exports that route as a plain package to `captured/onto/package/`, checked against its digest. The agent
+request tells the agent to start the first candidate from it, keeping the plugin versions, tuning and decisions it
+pins where they apply, with the model plugin for this run's architecture, and that a change to a plugin the engine's
+routes pin is a new plugin extending it, so the engine can take the run's route without changing another's bytes. The
+first candidate is a proof of concept like any other (no lineage). Once a candidate is selected, `crit engine add
+ENGINE --workspace RUNS --run RUN` merges it as a route, whose origin records the engine it derives from
+(`derived_from`). A run on another GPU than the engine's is told to sweep and compile its own kernels and record its
+own decisions. A run of a checkpoint the engine has a route for, on another GPU than that route's, is a port
+(`onto_engine.port`: the two GPUs, the per-GPU files it left out and the key its route becomes, `MODEL[:NAME]#GPU`):
+it starts from the route's portable part (`crit engine port`), keeps the plugins as they are, and its selected
+candidate joins the engine as that GPU's version of the route.
+
 ### Cost
 
 `crit run ... cost` writes `cost.json`, the run's build cost: wall time, the agent's model requests and
@@ -852,7 +900,32 @@ event; requests after the last seal are `selection`, requests before the run `be
 `--prices` adds a model or changes a rate. A request whose model has no price keeps its tokens and makes
 the bucket's `usd` null, with the priced part in `usd_priced`. `--agent` names who built the run. The
 record is derived data, written again on each call; crit-hub's exporter copies its summary into the
-engine's card as `built`.
+engine's card as `built`. It states what the run started from (`start`: `scratch`, `from-engine`, `onto` or `port`,
+from the request's `origin_engine` and `onto_engine`).
+
+`crit runs starts [PATH ...]` compares the runs under the paths (a run, a workspace or any folder above them, four
+levels down) by start: per run, its candidates, the first qualifying one (the first sealed `completed`), how many
+candidates that took, the attempts' hours by operation, and from `cost.json` its active hours (wall hours without
+idle stretches), agent tokens and USD for the run and up to that candidate; per start, their medians, and each engine
+start's medians against those from scratch. A run without `cost.json` counts for candidates and attempt hours, and
+is named; with no run that started from an engine, it says so. Facts, never a target.
+
+### Feedback
+
+What a run learned about crit is kept in `feedback.jsonl` at its root, one `feedback_item` per line: `kind`, `source`,
+`summary`, and where it applies (`check`, `scenario`, `slot`, `plugin`, `kernel`, `gpu`, `architecture`,
+`candidate_id`, `evidence`). The kinds: `preflight_failed` (a preflight scenario that failed on the library's
+defaults), `check_failed` and `fallback` (a `serve --check` item that failed, or a fallback that did not pass),
+`candidate_failed` (a candidate sealed failed or check_failed, with its cause), `own_plugin` (a plugin the engine
+wrote, with the slot it fills: no library plugin fit), `changed_plugin` (a library plugin the engine changed),
+`own_kernel` (a plan lever that is the engine's own code beside its yardstick), `opportunity` (one the stop record
+ranked) and `toolkit` (the agent's, from `crit run ... feedback --summary TEXT [--slot S] [--plugin P] [--kernel K]
+[--check C]`). `serve --check` appends its items as it records them, with a `feedback_settled` line naming its
+report; `stop` derives the rest from the run's records and writes them with a `feedback_settled` line naming the
+kinds. `crit runs backlog [PATH ...]` adds them up across runs: counts by kind, slot, plugin, kernel, check,
+scenario, GPU and architecture, most frequent first, each with its runs (`--json`: every item with its run). A run
+from before feedback records, or one not stopped yet, has the kinds its file does not settle derived from its
+records by the same code, and every record it could not read is listed.
 
 ## Files and identities
 
@@ -866,6 +939,7 @@ run-ID/
   events/event-NNNNNNNN.json     ordered events
   captured/                     retained workload files
   captured/origin/              the origin engine's published Eval results (create --from-engine)
+  captured/onto/package/        the onto engine's base route as a plain package (create --onto)
   work/                         mutable build scratch
   work/recon.json, recon.md     model recon: gathered facts with sources, frozen block, notes
   plans/plan-NNNN/plan.json     fixed candidate plan and its frozen inputs

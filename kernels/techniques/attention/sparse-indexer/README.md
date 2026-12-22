@@ -71,6 +71,11 @@ tokens a program than it has. A token's scores differ from the earlier kernel's 
 the same FP32 terms). RTX 5090, 64 heads of 128 over 50,000 keys, one call in a captured graph: one token 13.4 us
 before and 10.2 now; 2,048 tokens 9.7 ms with the default tile either way (9.2 with TM 1 and BN 128).
 
+**Launch size.** A captured chunk scores the whole key store, most of it past the prompt's end, and a program is started
+for every tile of it, 131,000 for 4,096 tokens over 52,000 keys of which few find a live key. `scores` starts at most
+8,192 programs, each taking every n-th block of keys: 321 tokens over 3,584 live keys of 52,000 went from 311 to 89 us
+and none live from 246 to 33 (RTX 5090), with the same bits.
+
 **Few tokens.** A decode call's selection is a handful of programs, and the Triton program reads its scores from
 global memory in each of the five passes: one token's 50,000 scores took 26.5 us, twice their scoring. Calls of fewer
 tokens than half the device's multiprocessors select in a CUDA kernel instead (`cuda_select.cu`, knob `CUDA`), with

@@ -160,6 +160,38 @@ class PromptGraphTests(PluginTestCase):
                 self.assertSame(step, graph, [0], exact=False)
                 self.assertSame(step, graph, [early])
 
+    def test_by_default_a_prompts_bits_follow_neither_its_buckets_nor_its_spans(self):
+        # exact_rows and prefill at their defaults: every prompt row through the pairs' kernel (BF16 rows on tensor
+        # cores), a captured chunk with the step path's bits, and a prompt cut at multiples of 32 tokens with the bits
+        # of the prompt in one step; a pending decode row is applied before the chunk.
+        if self.device() != "cuda":
+            self.skipTest("captured graphs are CUDA's")
+        from crit_plugins.prompt_graphs import PromptGraphs
+        torch = self.torch
+        tokens = [(7 * i) % VOCAB for i in range(300)]
+        for shape in SHAPES:
+            with self.subTest(shape=shape):
+                step, graph = self.models(shape)
+                facts = step.plugin.facts()["recurrence_prompts"]["pools"][-1]
+                self.assertEqual((facts["chunked"], facts["scan_rows"], facts["scan_rows_captured"]),
+                                 ("tensor_pairs", 0, 0))
+                early = len(CHUNKS)
+                for model in (step, graph):
+                    model.eager(early, 0, [4, 1, 4, 1, 5, 9, 2, 6, 5, 3])
+                    batch = StepBatch.build([(0, 0, 2, DECODE)], self.device())
+                    batch.tokens_t = torch.tensor([3, 5], dtype=torch.int64, device=self.device())
+                    model.forward(batch)
+                    model.pool.accept(0, 2)
+                prompts = PromptGraphs(graph.forward, device="cuda", buckets=(64, 256), pools=[graph.pool])
+                self.assertEqual(prompts.prepare(), [64, 256])
+                self.assertSame(step, graph, [early])
+                expected, at = step.eager(0, 2, tokens), 0
+                for count in (32, 224, 44):
+                    found = prompts.run(0, 2 + at, tokens[at:at + count])
+                    at += count
+                self.assertTrue(torch.equal(found, expected))
+                self.assertSame(step, graph, [0, early])
+
     def test_a_padded_chunk_run_eagerly_gives_the_step_paths_values(self):
         # On any device: the padded PromptBatch run eagerly (what a captured chunk replays) against the step path.
         from crit_plugins.prompt_graphs import PromptGraphs

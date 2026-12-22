@@ -248,3 +248,23 @@ def test_a_model_without_a_checkpoint_there_takes_the_whole_table():
     if table is None:
         pytest.skip("mma-rows carries no table for 12.0")
     assert shipped.model_keys(KERNEL, _manifest(), table, "/no/such/checkpoint", "/no/such/record.json") is None
+
+
+def test_an_engines_experts_take_their_format_from_the_checkpoint(tmp_path):
+    # An engine's recorded matrices have no names and leave its experts' bundles out: the experts' shapes still meet
+    # the entries of the format the checkpoint stores them in, not those of a guessed bf16.
+    import struct
+    config = {"hidden_size": 256, "moe_intermediate_size": 128, "num_experts": 4, "num_experts_per_tok": 2}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    header = {}
+    for leaf, dtype, shape in (("weight", "U8", [128, 128]), ("weight_scale", "F8_E4M3", [128, 16]),
+                               ("input_scale", "F32", [1])):
+        header[f"model.layers.0.mlp.experts.0.up_proj.{leaf}"] = {"dtype": dtype, "shape": shape, "data_offsets": [0, 0]}
+    text = json.dumps(header).encode()
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text)
+    record = tmp_path / "record.json"
+    record.write_text(json.dumps([{"N": 256, "K": 256, "format": "fp8"}]), encoding="utf-8")
+    manifest = kbuild.find("grouped-experts")[1]
+    found = shipped.model_keys("grouped-experts", manifest, {"structures": {}}, tmp_path, record)
+    assert found is not None and {json.loads(k)["gate_up"] for k in found["fp4-tile"]} == {0, 1}
+    assert not found["fp8-prompt"]

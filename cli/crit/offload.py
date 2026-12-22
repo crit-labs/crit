@@ -15,7 +15,8 @@ from pathlib import Path
 
 from crit_plugins.exactness import DEFAULT_QUALITY_MODE
 
-GIB = 1 << 30
+from crit.records import GIB
+
 INFERENCE = Path(__file__).resolve().parents[2] / "inference" / "techniques"
 # The formats whose misses the CPU expert tier computes in the device's bits: its own bundles', and a GGUF's experts as
 # stored (expert-offload's MISS_FORMATS)
@@ -211,9 +212,9 @@ def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom
         from crit_eval import machine_settings
         ram_headroom_bytes = host_headroom_of(machine_settings())
     if settings is None:
-        from crit_eval import EVAL_DIR
-        settings = json.loads((Path(EVAL_DIR) / "protocol.json").read_text(encoding="utf-8"))["context"]
-    if reserve_bytes is not None:
+        from crit.run.records import eval_context
+        settings = eval_context(reserve_bytes)
+    elif reserve_bytes is not None:
         settings = {**settings, "reserve_gib": reserve_bytes / GIB}
     from crit_eval.limits.context import placement
     from crit.spec import library_spec   # the engine a build starts from, sized as Core resolves it

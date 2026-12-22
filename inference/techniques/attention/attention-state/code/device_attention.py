@@ -828,6 +828,11 @@ class DeviceAttention:
             self._chunk(layer, q, pool, table[0], batch.frontier_t, scale, out, found, fresh,
                         bias=self._bias if biased else None)
             return (out, found) if lse else out
+        if blocks is not None and paged and fresh is None and \
+                self.shares_prompt_blocks(pool, q.shape[1], q.dtype):
+            self._shared_blocks(layer, q, pool, table[0], batch.frontier_t, scale, blocks, block_size, out, found,
+                                live=batch.count_t)
+            return (out, found) if lse else out
         meta = self._prompt_windows(table, batch, q.device)
         extent = None if capturing() else batch.frontier + batch.bucket
         split = paged and self._split_reads(pool, q) and fresh is None
@@ -967,6 +972,14 @@ class DeviceAttention:
         # without log-sum-exps.
         prefill = self._split_reads(pool, q) and q.shape[-1] == pool.value_dim
         if blocks is not None or parents is not None or (found is not None and not prefill):
+            planned = [batch.row(r) for r in rows]
+            if blocks is not None and parents is None and self.shares_prompt_blocks(
+                    pool, q.shape[1], q.dtype):
+                for table, (_, first, count, position) in zip(self._prompt_tables(pool, planned, q.device), planned):
+                    span = slice(first, first + count)
+                    self._shared_blocks(layer, q[span], pool, table, position, scale, blocks[span], block_size, out[span],
+                                        None if found is None else found[span])
+                return
             if blocks is not None and self._split_reads(pool, q) and parents is None:
                 self._sparse_pieces(layer, q, pool, batch, rows, scale, blocks, block_size, out, found)
                 return
@@ -1278,6 +1291,36 @@ class DeviceAttention:
         found = _windows_of(pool, rows, device).tables
         self._steps["prompt_tables"] = (key, found)
         return found
+
+    def shares_prompt_blocks(self, pool, heads, dtype):
+        """Whether prompt rows with block lists read the blocks neighbouring tokens list once for all of them
+        (paged-kv-attention's prefill_blocks): where the kernel takes the pool's pages and the engine asks its prompt
+        rows no more than repeatable, through a prompt reader (a row's sums follow the lists of the tokens beside it);
+        else each token's list is read apart, in the decode's reduction."""
+        from crit_plugins.kernels import asks
+        shares = getattr(self.kernels, "shares_blocks", None)
+        if shares is None or self.mode == "torch" or self.prompt_reader == "decode" or self._sliding \
+                or asks("prompt") not in (None, "repeatable") or not str(self.device).startswith("cuda"):
+            return False
+        key = ("shares", pool_identity(pool), heads, dtype)
+        found = self._widths.get(key)
+        if found is None:
+            found = self._widths[key] = shares(pool.dtype, pool.head_dim, pool.value_dim, heads, pool.kv_heads,
+                                               pool.page, dtype, _torch().device(self.device))
+        return found
+
+    def _shared_blocks(self, layer, q, pool, table, position, scale, blocks, block_size, out, found, live=None):
+        """One prompt chunk with block lists through prefill_blocks, its merged lists in the engine's scratch."""
+        pages = pool.layer_pages(layer)
+        scaled = len(pages) == 4
+        need = self.kernels.prefill_blocks_bytes(q.shape[0], int(blocks.shape[1]), q.shape[1], pool.kv_heads, pool.dtype,
+                                                 pool.head_dim, pool.page, q.dtype, q.device,
+                                                 table.shape[0] * pool.page, block_size)
+        self.kernels.prefill_blocks(
+            q, pages[0], pages[1], pool.dtype, table, position, pool.page, blocks, block_size,
+            key_scales=pages[2] if scaled else None, value_scales=pages[3] if scaled else None,
+            multipliers=pool.scale_values[pool.layers[layer]] if pool.dtype == "fp8" else (1.0, 1.0), scale=scale,
+            out=out, lse=found, sinks=self._sinks, live=live, workspace=self.scratch.take(need))
 
     def _sparse_pieces(self, layer, q, pool, batch, rows, scale, blocks, block_size, out, found):
         """Prompt rows with block lists through the sparse reader: pieces of up to PIECE_TOKENS tokens, PIECE_ROWS

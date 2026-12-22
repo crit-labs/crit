@@ -7,7 +7,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "inference" / "core" / "python"))
 
-from crit_plugins.steps import GRACE, QUANTUM, SECONDS, StepBudget, Steps  # noqa: E402
+from crit_plugins.steps import (CHUNK, CHUNKS, CORE, GRACE, QUANTUM, SECONDS, STALL, StepBudget, Steps,  # noqa: E402
+                                chosen_chunk)  # noqa: E402
 
 
 def fit(timings):
@@ -59,7 +60,7 @@ class SpanTests(unittest.TestCase):
         staged = {"c": 0.45, "a": 4.8e-4, "b": 0.0}
         self.assertEqual(SECONDS, 0.75 * GRACE)
         self.assertEqual((StepBudget(1024, prior=staged, seconds=SECONDS).rows(0),
-                          StepBudget(1024, prior=staged, seconds=0.5).rows(0)), (624, 96))
+                          StepBudget(1024, prior=staged, seconds=0.5).rows(0)), (608, 96))
 
 
 class LoopTests(unittest.TestCase):
@@ -180,6 +181,52 @@ class StepPlanTests(unittest.TestCase):
         self.assertEqual(Steps().seconds(0.25), 0.25)
         from crit_plugins.steps import ACTIVATIONS
         self.assertEqual((Steps().activations(), Steps().activations(1 << 20)), (ACTIVATIONS, 1 << 20))
+
+    def test_core_chooses_the_longest_chunk_that_fits_the_stall_and_the_memory(self):
+        costs = {"c": 0.045, "a": 3.7e-5, "b": 0.0, "m": 100_000.0}
+        self.assertEqual(chosen_chunk(costs, 4096), 4096)
+        self.assertEqual(chosen_chunk(costs, 2048), 2048)                      # no longer than the model takes
+        self.assertEqual(chosen_chunk({**costs, "a": 2e-4}, 4096), 1024)       # 0.25 s; 2,048 would take 0.45 s
+        self.assertEqual(chosen_chunk({**costs, "a": 1.0}, 4096), CHUNK)       # none fits: the shortest
+        self.assertEqual(chosen_chunk(costs, 4096, memory=8 << 30), 2048)      # 409 MB of an 8 GiB device is too much
+        self.assertEqual(chosen_chunk(costs, 4096, memory=32 << 30, room=1 << 30), 2048)
+        self.assertEqual(chosen_chunk(costs, 300), 300)
+        self.assertLess(STALL, SECONDS)
+
+    def test_a_chunk_is_the_configurations_or_cores(self):
+        self.assertEqual([Steps().chunk(b) for b in (768, CORE, None)], [768, CHUNKS[-1], CHUNKS[-1]])
+        self.assertEqual((Steps().chunk(CORE, least=True), Steps().chunk(2048, least=True)), (CHUNK, 2048))
+        # pools that hold every row of a chunk for each sequence: the longest whose rows past CHUNK they hold cheaply
+        self.assertEqual([Steps().chunk(CORE, held=h) for h in (0, 50_000, 100_000, 400_000, 10_000_000)],
+                         [4096, 4096, 2048, 1024, CHUNK])
+        self.assertEqual(Steps().chunk(2048, held=10_000_000), 2048)
+
+    def test_a_calibration_step_that_stalls_is_run_again(self):
+        from crit_plugins.steps import chosen_chunk, fit, repeated
+        def timed(*seconds):
+            left = list(seconds)
+            return repeated(lambda: left.pop(0)), len(left)
+        self.assertEqual(timed(0.402, 0.033, 0.032, 9), (0.032, 1))
+        self.assertEqual(timed(0.032, 0.033, 9), (0.032, 1))
+        self.assertEqual(timed(8, 7, 6, 5, 4, 3, 2, 1, 9), (1, 1))   # never the same twice: bounded
+        # one stalled short step had settled the shortest chunk
+        costs = lambda short: fit({(512, 0): short, (2048, 0): 0.119, (2048, 206112): 0.127}, {512: 151e6, 2048: 434e6})
+        self.assertEqual([chosen_chunk(costs(s), 4096) for s in (0.402, 0.033)], [512, 4096])
+
+    def test_the_chosen_chunk_is_recorded_with_the_spans_and_a_pinned_ones_record_stays_apart(self):
+        from crit_plugins import policy
+        rooms = []
+
+        def measure():
+            rooms.append(1)
+            return {"timings": [[512, 0, 0.06], [2048, 0, 0.12], [2048, 8192, 0.13]], "peaks": [[2048, 2048 * 50_000]]}
+        with policy.Policy(load=2).active():
+            steps = Steps()
+            pinned = steps.calibrated("a-model", 4096, key={"shape": 1}, measure=measure)
+            first = steps.calibrated("a-model", 4096, key={"shape": 1}, measure=measure, chosen=True, room=8 << 30)
+            again = steps.calibrated("a-model", 4096, key={"shape": 1}, measure=measure, chosen=True, room=1 << 20)
+        self.assertEqual((pinned.chunk, first.chunk, again.chunk), (4096, 4096, 4096))   # replayed whatever is free
+        self.assertEqual(len(rooms), 2)
 
     def test_core_calibrates_the_spans_as_the_plugins_recorded_decision(self):
         from crit_plugins import decisions, policy

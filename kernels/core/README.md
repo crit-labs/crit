@@ -77,7 +77,8 @@ Moves bytes, changes no value: `smem_u32`; `ldg16` (zeros when invalid), `ld_str
 `slot`, `commit`, `wait`); `ldmatrix_x1/x2/x4` and `_trans`; the shared-memory swizzles (`swizzle<B, M, S>`,
 `swizzle_128b/64b/32b`, the TMA's modes); mbarriers (`mbarrier_init`, `fence_barrier_init`, `mbarrier_arrive`,
 `mbarrier_arrive_expect_tx`, `mbarrier_wait`, and `cp_async_mbarrier_arrive`: a thread's cp.async copies completing an
-mbarrier as TMA copies do), the TMA (`tma_load_1d`, `tma_load_2d`, `tma_load_3d`, `tma_store_2d` with
+mbarrier as TMA copies do), a block's registers shared out unevenly (`registers_dec<N>` / `registers_inc<N>`,
+setmaxnreg, sm_90a and sm_120a: copying warps lend theirs to computing ones), the TMA (`tma_load_1d`, `tma_load_2d`, `tma_load_3d`, `tma_store_2d` with
 `fence_proxy_async`, `tma_store_commit` / `tma_store_wait`, `tma_prefetch_map`) and the host's `make_tensor_map_2d`
 and `make_tensor_map_3d` (a slot store's matrices, one a bundle; cuTensorMapEncodeTiled through the runtime's entry point); programmatic dependent launch (`griddep_wait`,
 `griddep_launch_dependents`, `griddep_start`: the two at a kernel's top, always safe; host `launch_programmatic`; a

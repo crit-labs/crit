@@ -189,6 +189,28 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         self.assertIn(measured["result"]["path"].split("/", 2)[2],
                       {row["path"] for row in read_json(self.folder / "seal.json")["files"]})
 
+    def test_a_completed_eval_is_kept_by_its_key_and_reused_only_where_the_key_is_unchanged(self):
+        from crit.measurements import FOLDER, MeasurementStore
+        first = self.evaluate(parts=("speed",))
+        kept = list(MeasurementStore(self.store.root / FOLDER).entries("eval"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["result"]["path"], f"{self.run_id}/{first['result']['path']}")
+        self.assertEqual(kept[0]["key"]["options"]["parts"], ["speed"])
+        with self.assertRaisesRegex(ValueError, "--reuse: refused.*differs in options.parts"):
+            evaluation.evaluate(self.store, self.run_id, self.candidate_id, self.eval_data, ("speed", "history"),
+                                reuse=True)
+        with patch.object(evaluation, "_measure", side_effect=AssertionError("a reused Eval measures nothing")):
+            again = evaluation.evaluate(self.store, self.run_id, self.candidate_id, self.eval_data, ("speed",),
+                                        reuse=True)
+        result = read_json(self.directory / again["result"]["path"])
+        self.assertEqual(result["reused"]["key_sha256"], kept[0]["key_sha256"])
+        self.assertEqual(result["reused"]["source"]["attempt"], Path(first["result"]["path"]).stem)
+        self.assertEqual(result["reused"]["parts"], ["speed"])
+        original = read_json(self.directory / first["result"]["path"])
+        self.assertEqual(result["status"], original["status"], "a reused Eval is the kept result, whole")
+        self.assertEqual(len(list(MeasurementStore(self.store.root / FOLDER).entries("eval"))), 1,
+                         "a reuse keeps nothing new")
+
     def test_eval_fetches_no_package_beside_the_scores_its_data_holds(self):
         # Both quality modes judge against the same scores, and no run reads the allowance a package may carry: a
         # speed run (the default) whose data holds the scores fetches nothing, though no allowance lies there.
@@ -407,6 +429,20 @@ class BaselineTests(RunFixture, unittest.TestCase):
         self.assertEqual(found(self.store, self.run_id, relative), {"attempt": "attempt-0003"})
         with self.assertRaisesRegex(ValueError, "no Eval result there"):
             found(self.store, self.run_id, "candidates/nope/eval/attempt-0001.json")
+
+    def test_an_evals_key_takes_the_baseline_result_it_is_given(self):
+        # crit run eval --baseline CANDIDATE passes the loaded result (baseline_result), which the key hashed as a path.
+        from crit_eval.quality.prepare import PREPARED
+        data = self.root / "keyed-data"
+        data.mkdir()
+        (data / PREPARED).write_text("{}", encoding="utf-8")
+        prepared = {"model": {"sha256": "m" * 64}}
+        one, other = ({"attempt": "attempt-0002", "decode": value} for value in (400.0, 410.0))
+        keys = [evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": baseline}, ["speed"])
+                for baseline in (one, dict(one), other, None)]
+        self.assertEqual(keys[0], keys[1], "the same result, the same key")
+        self.assertNotEqual(keys[0], keys[2], "another baseline, another Eval")
+        self.assertNotEqual(keys[0], keys[3])
 
 
 if __name__ == "__main__":

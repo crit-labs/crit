@@ -14,6 +14,7 @@ for _folder in ("inference/core/python", "api", "../crit-eval", "kernels", "cli"
 from support.serve import ServeFixture
 from crit_api.host import Cancellation, Host, Unloaded
 from crit_api.server import Api, Server
+from crit_core.serving import MAX_TEMPLATE_BYTES
 
 # A token is a character's code point and the special token is 1; a rendered prompt is the request's tools as JSON,
 # then role:content; per message. "huge" tokenizes past the response bound, "fail" fails, "slow" takes half a second
@@ -51,7 +52,8 @@ Engine.close, Engine.tokenize, Engine.render, Engine.detokenize = _closing, _tok
 # Also the template variables and continuation a render receives, after the messages, so a test sees what reached it.
 TEMPLATE_ADAPTER = TOKENIZE_ADAPTER + r'''
 def _render_options(self, request):
-    options = {key: request[key] for key in ('template_kwargs', 'continue_final_message') if key in request}
+    options = {key: request[key] for key in ('template_kwargs', 'continue_final_message', 'chat_template')
+               if key in request}
     text = _render(self, request)[0] + json.dumps(options, sort_keys=True)
     return text, self.tokenize(text, False)
 
@@ -252,6 +254,31 @@ class TokenizeApiTests(TokenizeFixture, unittest.TestCase):
             host.tokenize(spec, request)
 
 
+class TokenizeRequestTemplateTests(TokenizeFixture, unittest.TestCase):
+    """A package declaring chat-request-template-v1: a render takes the request's own chat template, else crit serve's
+    --chat-template, as a reply to the same request does."""
+    extra_capabilities = ("chat-tokenize-v1", "chat-request-template-v1")
+    adapter_suffix = TEMPLATE_ADAPTER
+
+    def test_a_request_s_template_wins_over_crit_serve_s(self):
+        for default, body, options in ((None, {}, {}), (None, {"chat_template": "T"}, {"chat_template": "T"}),
+                                       ("D", {}, {"chat_template": "D"}),
+                                       ("D", {"chat_template": "T"}, {"chat_template": "T"})):
+            with self.subTest(default=default, body=body):
+                self.server.api.chat_template = default
+                expected = rendered(MESSAGES) + json.dumps(options, sort_keys=True)
+                response, value = self.call("/apply-template", {"messages": MESSAGES, **body})
+                self.assertEqual((response.status, value), (200, {"prompt": expected}))
+        self.server.api.chat_template = None
+        for bad in ("", " ", 7, "x" * (MAX_TEMPLATE_BYTES + 1)):
+            with self.subTest(bad=str(bad)[:8]):
+                response, value = self.call("/apply-template", {"messages": MESSAGES, "chat_template": bad})
+                self.assertEqual((response.status, value["error"]["param"]), (400, "chat_template"))
+        # A prompt is tokenized as it is: a template has nothing to render.
+        response, value = self.call("/tokenize", {"prompt": "hi", "chat_template": "T"})
+        self.assertEqual(response.status, 400)
+
+
 class TokenizeTemplateTests(TokenizeFixture, unittest.TestCase):
     """A package declaring chat-continue-v1 and a thinking switch: a render takes the template variables and the
     continued final message that a reply to the same request takes."""
@@ -290,6 +317,11 @@ class TokenizeTemplateTests(TokenizeFixture, unittest.TestCase):
             with self.subTest(extra=extra):
                 response, value = self.call("/v1/messages/count_tokens", dict(body, **extra))
                 self.assertEqual((response.status, value["error"]["type"]), (400, "invalid_request_error"))
+
+    def test_a_chat_template_needs_its_capability(self):
+        response, value = self.call("/apply-template", {"messages": MESSAGES, "chat_template": "{{ x }}"})
+        self.assertEqual((response.status, value["error"]["param"]), (400, "chat_template"))
+        self.assertIn("chat-request-template-v1", value["error"]["message"])
 
     def test_a_render_refuses_what_a_chat_request_refuses(self):
         prefill = MESSAGES + [{"role": "assistant", "content": "Once"}]

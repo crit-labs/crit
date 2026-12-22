@@ -7,7 +7,8 @@ from functools import lru_cache
 from crit_core.constraints import ByteGrammar, GrammarState, UnsupportedConstraint, compile_language, matches
 from crit_core.jsonfile import reject_constant as _reject_constant
 from crit_core.serving import SAMPLING as SAMPLING_FIELDS
-from crit_core.serving import (PLAIN_CAPABILITY, PROMPT_CACHE_CAPABILITY, STREAM_CAPABILITY, STRICT_TOOLS_CAPABILITY, TEMPLATE_KWARGS,
+from crit_core.serving import (MAX_TEMPLATE_BYTES, PLAIN_CAPABILITY, PROMPT_CACHE_CAPABILITY, REQUEST_TEMPLATE_CAPABILITY,
+                               STREAM_CAPABILITY, STRICT_TOOLS_CAPABILITY, TEMPLATE_KWARGS,
                                TEMPLATE_KWARGS_CAPABILITY, TOOL_CHOICE_CAPABILITY, TOOL_STREAM_CAPABILITY,
                                TOOL_TEMPLATE_CAPABILITY, TOOLS_CAPABILITY, sampling_capability,
                                template_kwarg_capability, template_value)
@@ -218,6 +219,24 @@ def template_options(body, capabilities, ignored=None):
                                param="reasoning_effort")
         result = {**mapped, **result}
     return result
+
+
+def chat_template_option(body, capabilities, default=None):
+    """The chat template a chat request renders with (chat-request-template-v1): its own "chat_template", a Jinja
+    source, else crit serve's --chat-template (`default`); None renders with the model's own. A template the package
+    cannot take is refused, never ignored (not even with --lenient): the prompt would be another one."""
+    value = body.get("chat_template")
+    if value is None:
+        if default is not None and REQUEST_TEMPLATE_CAPABILITY not in capabilities:
+            raise RequestError("crit serve --chat-template renders with a template this engine package cannot take: "
+                               f"it does not declare {REQUEST_TEMPLATE_CAPABILITY}", code="unsupported_parameter")
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise RequestError("chat_template must be a chat template's Jinja source", param="chat_template")
+    if len(value.encode("utf-8", "surrogatepass")) > MAX_TEMPLATE_BYTES:
+        raise RequestError(f"chat_template exceeds {MAX_TEMPLATE_BYTES:,} bytes", param="chat_template")
+    require(capabilities, REQUEST_TEMPLATE_CAPABILITY, "chat_template")
+    return value
 
 
 def function_name(value):

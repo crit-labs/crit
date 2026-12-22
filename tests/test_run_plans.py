@@ -180,7 +180,7 @@ class PlanRecordTests(PlanFixture, unittest.TestCase):
         self.assertEqual(view["errors"], [])
         self.assertEqual(view["state"]["plans"], [{"plan_id": "plan-0001", "segment_id": "segment-0001",
                          "parent_candidate_id": None, "decision": "build", "supersedes": None, "superseded_by": None,
-                         "candidate_id": "candidate-0001", "retroactive": False}])
+                         "candidate_id": "candidate-0001", "candidate_ids": ["candidate-0001"], "retroactive": False}])
         events = [read_json(path) for path in sorted((self.directory / "events").glob("event-*.json"))]
         recorded_event = next(e for e in events if e["event_type"] == "plan_recorded")
         self.assertEqual(recorded_event["reference"]["path"], "plans/plan-0001/plan.json")
@@ -1321,8 +1321,8 @@ class CandidateLadderTests(PlanFixture, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        # A run at the default budget: the ladder's five rungs.
-        self.create()
+        # A run of five candidates: every rung of the ladder, up to the full Eval by number.
+        self.create(candidate_budget=5)
 
     def create(self, **updates):
         data = {key: value for key, value in self.data.items() if key != "candidate_budget"} | updates
@@ -1368,14 +1368,35 @@ class CandidateLadderTests(PlanFixture, unittest.TestCase):
         goal = recorded["inputs"]["objective"]
         return goal["candidate"], goal["name"], goal["eval"]["scope"]
 
-    def test_new_runs_climb_the_ladder_at_five_candidates(self):
+    def test_new_runs_climb_the_ladder_at_three_candidates(self):
         from crit.run import records
-        self.assertEqual(records.DEFAULT_CANDIDATE_BUDGET, 5)
+        self.assertEqual(records.DEFAULT_CANDIDATE_BUDGET, 3)
+        self.create()
         self.assertNotIn("budget_counts", self.run["spec"])
-        self.assertEqual(self.store.get(self.run_id)["segment"]["limits"]["candidate_budget"], 5)
+        self.assertEqual(self.store.get(self.run_id)["segment"]["limits"]["candidate_budget"], 3)
         prompt = (self.directory / "agent_request.md").read_text(encoding="utf-8")
-        self.assertIn("candidate budget: 5 candidates on the candidate ladder", prompt)
+        self.assertIn("candidate budget: 3 candidates on the candidate ladder", prompt)
         self.assertIn(" next\n", prompt)
+        # The default path: proof of concept with no Eval, the plugin round's small Eval, then the segment's last
+        # budgeted candidate, a crit round that takes the full Eval.
+        first = self.store.plan(self.run_id, plan(levers=[], forecast=None))
+        self.assertEqual(self.rung(first), (1, "proof_of_concept", "none"))
+        c1 = self.built(first["plan_id"])
+        second = self.store.plan(self.run_id, plan(c1))
+        self.assertEqual(self.rung(second), (2, "plugin_round", "small"))
+        c2 = self.candidate(plan_id=second["plan_id"], parent_candidate_id=c1)["candidate_id"]
+        self.evaluated(c2, status())
+        third = self.store.plan(self.run_id, plan(c2))
+        self.assertEqual(self.rung(third), (3, "crit_round", "full"))
+
+    def test_a_route_upgrades_candidate_takes_the_full_eval_whatever_its_rung(self):
+        # crit engine upgrade's candidate moves the engine's route only once selected, which takes the certified Eval:
+        # as a pulled route's run's first candidate it is certified, not a proof of concept sealed without an Eval.
+        first = self.store.plan(self.run_id, plan(levers=[], forecast=None, upgrade="one@BF16"))
+        self.assertEqual(self.rung(first), (1, "proof_of_concept", "full"))
+        self.assertEqual(first["upgrade"], "one@BF16")
+        with self.assertRaisesRegex(ValueError, "upgrade .the engine route"):
+            self.store.plan(self.run_id, plan(levers=[], forecast=None, upgrade=""), check=True)
 
     def test_each_candidate_goes_as_far_as_its_rung(self):
         first = self.store.plan(self.run_id, plan(levers=[], forecast=None))
@@ -1532,6 +1553,44 @@ class CandidateLadderTests(PlanFixture, unittest.TestCase):
         self.assertIn(f"No candidate is certified: rung unreachable: {refusal} (Eval refused {c2}'s small Eval",
                       step["why"])
         self.assertEqual(self.store.get(self.run_id)["errors"], [])
+
+
+    def test_a_refusal_the_environment_fixed_is_cleared_while_it_stands_no_candidate_on_the_ladder(self):
+        from unittest import mock
+        from crit.run import evaluation, ladder
+        first = self.store.plan(self.run_id, plan(levers=[], forecast=None))
+        c1 = self.built(first["plan_id"])
+        c2 = self.candidate(plan_id=self.store.plan(self.run_id, plan(c1))["plan_id"], parent_candidate_id=c1)[
+            "candidate_id"]
+        self.served(c2)
+        refusal = "transformers 5.0 has no modeling code for model type 'fixture'"
+        with mock.patch("crit.run.ladder.eval_refusal", return_value=refusal), \
+                self.assertRaisesRegex(ValueError, "records rung unreachable"):
+            evaluation.evaluate(self.store, self.run_id, c2, self.root / "no-data")
+        self.assertTrue(ladder.unused_unreachable(self.directory))
+        # The environment fixed (transformers installed): the next Eval clears the record before it measures.
+        with mock.patch("crit.run.ladder.eval_refusal", return_value=None), \
+                self.assertRaisesRegex(ValueError, "holds no"):
+            evaluation.evaluate(self.store, self.run_id, c2, self.root / "no-data")
+        self.assertEqual(self.store.get(self.run_id)["ladder"], {"rung_unreachable": None, "certified": None})
+        events = [read_json(p) for p in sorted((self.directory / "events").glob("event-*.json"))]
+        self.assertEqual([e["detail"]["reason"] for e in events if e["event_type"] == "rung_reachable"],
+                         [refusal])
+
+    def test_a_refusal_a_candidate_stands_on_the_ladder_by_stays(self):
+        from crit.run import ladder
+        path = self.directory / ladder.UNREACHABLE
+        write_json(path, {"reason": "r", "recorded_at": "t"})
+        with mock_counted({"candidate-0001": "segment-0001"}, {}):
+            self.assertFalse(ladder.unused_unreachable(self.directory))
+            self.assertIsNone(self.store.rung_reachable(self.run_id, "candidate-0001"))
+        self.assertTrue(path.is_file())
+
+
+def mock_counted(recorded, reachable):
+    """ladder.counted as the run records it (`recorded`) and as if the rung were reachable (`reachable`)."""
+    from unittest import mock
+    return mock.patch("crit.run.ladder.counted", side_effect=lambda root, reach=None: reachable if reach else recorded)
 
 
 class ReachTests(PlanFixture, unittest.TestCase):

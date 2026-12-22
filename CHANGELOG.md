@@ -9,6 +9,369 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-22
+
+### Overview
+
+crit 0.33.0 grows one engine per model. An engine is now a pool of content-addressed plugin files and one route per
+model: `crit run create --onto ENGINE` builds a new model onto an engine you already have, `crit engine
+add/remove/show/export` manage its routes (several per model as `MODEL:NAME`, a per-GPU layer as `MODEL#GPU` with
+`crit engine port`), `crit engine status/upgrade` bring lagging plugins up to date and feed one route's improvement
+into another, `crit engine migrate` turns older pulled installs into routes, `crit pull` installs into an engine of
+routes, and `crit serve --engine` serves every route from one process, with warm switches 3 to 6 s faster. The
+README's new case study builds Qwen4-35B-A3B onto the Muse Glimmer engine (466 tok/s sampled decode, certified with
+8-bit KV pages). Prompts run much faster, all in generic code: Core picks the prefill chunk per model and GPU (4,096
+tokens on Qwen4 instead of 512) and keeps its step memory, a captured chunk no longer waits on the host (181 to 17 ms
+of GPU idle time on a 14,336-token prompt), norms write FP8 codes directly, NVFP4 experts run in wide copy-engine
+items with a shipped tuning that now reaches engines, the gated delta recurrence runs on the tensor cores, and
+block-sparse attention reads shared KV blocks once. A 14,336-token Qwen4-35B-A3B prompt on an RTX 5090 takes 493 ms
+instead of 1,184 (2.4x), and Glimmer's 1,528 instead of 1,793; decode without the drafter is unchanged. `crit run
+ablate` now scores prefill on the long prompts Eval does, so builds no longer average such gains away. New commands:
+`crit fit` (what a checkpoint can reach on a GPU before any build), `crit runs backlog` and `crit runs starts`, and
+`crit run eval --reuse`. crit serve renders any Jinja chat template (`--chat-template`, or a request's own), serves
+Mistral-syntax tool calls and reasoning, and takes more `reasoning_effort` names. `crit kernels sweep` takes minutes
+instead of hours and survives a configuration that faults the device, 8-bit KV with relaxed exactness runs at 16-bit
+speed on block-sparse attention, and a new run's default candidate budget is 3. crit 0.33.0 ships with crit-eval
+0.10.4, which keeps protocol crit-eval-v0.10.3, sends crit serve its own chat template, and counts a mixture-of-experts
+model's prefill limit by the experts a token uses.
+
+### Added
+
+- softmax-attention: option `sparse_partitions`, as partitioned-attention has it: the KV partitions of a block-sparse
+  launch's decode and verify rows (0 keeps attention-state's 4, a decoded row then keeping its prompt row's bits).
+  A decode row over 4 partitions and 2 KV heads is 8 programs, latency bound: at 64 candidate 12 of Qwen4 onto
+  Glimmer (RTX 5090) went from 4,804 to 4,478 us a drafter-off step with 16-bit KV pages and from 4,878 to 4,486
+  with fp8:row, whose conversion cost no longer shows: with the block-sparse launch's stop at the list's end,
+  fp8:row took 4,471 us against 16-bit pages' 4,472 over 60 to 14K tokens (+0.1, +0.8, -1.1 and +0.1% at 60, 2K,
+  4K and 14K, within the runs' spread), where at 4 partitions it stays 1.5 to 2.5% slower at 4K and 14K. Prompt
+  rows are then row-exact rather than exact, which relaxed exactness allows.
+- Switching models in crit serve says where its seconds went: each switch prints a line (closing the last engine,
+  freeing its model, model files and Core's load), `GET /health` carries the last one as `last_switch`, and `/metrics`
+  has `crit_serve_model_switch_seconds_total` and `crit_serve_last_switch_seconds`. docs/SERVING.md has a section on
+  switching models.
+- Feeding an improvement back to another route: `crit engine status` lists, per route, the plugins another route holds
+  in other versions with that route's evidence (its kept Eval and A/B, the plugin tests of that version, its run's
+  ablation rows), as measured, unmeasured or declined, and with `--fit` whether the swap passes Core's check on the
+  device. `crit engine upgrade ROUTE --from SOURCE --run WORKSPACE` makes it a candidate of the route's run with a
+  plan citing SOURCE's measurements, under the run's plan checks and budget (`--approved-by` for one more candidate),
+  and `--finish` moves the route once the candidate is selected, recording where the improvement came from, or
+  records that it did not qualify so it is not offered again without new evidence.
+
+- A request's `chat_template_kwargs.reasoning_effort` takes the effort names chat templates declare beyond low,
+  medium and high (minimal, xhigh, max), which crit serve refused with 400: Qwen3.8's and Muse Glimmer's templates
+  take xhigh, NemoChonk-Nano's max.
+- Tool calls and reasoning in the Mistral tokenizer family's syntax: `name-args` (`[TOOL_CALLS]NAME[ARGS]{...}`,
+  calls without a closing marker, each ending at the next `[TOOL_CALLS]` or the end of the reply; parsed, streamed
+  from the name on, and written as a call grammar) and `think-brackets` (`[THINK]...[/THINK]`). A model whose chat
+  template writes them, such as NemoChonk-Nano, now serves tool calls (before: 400) without its package changing.
+- One engine that grows per model: `crit engine` keeps an engine as a pool of content-addressed plugin files and a
+  table of routes, one route per model, each the sealed package its run measured (its plugins, sources, tuning,
+  decisions and configuration) with its checkpoint and limits, pinned by a route digest of its configuration and every
+  file. `crit engine add ENGINE --run RUN` (a sealed candidate) or `--package DIR --model PATH` adds a route; the
+  growth rule refuses a merge that would change a byte another route pins, and a model that has a route is replaced
+  only with `--replace`, which records the digest it replaces. `crit engine remove` drops a route and deletes the files
+  no other route pins, `show`, `export` and `list` read it. A one-route engine is exactly a package (same digest), and the charter now says "one machine, one route per LLM", rule 2 "one plugin per slot in every
+  route" ([an engine of routes](docs/PLUGINS.md#an-engine-of-routes)).
+- `crit serve --engine ENGINE` serves an engine of routes by its route table: `/v1/models` lists the routes, the
+  request's model names one (no model, or the engine's name, is the default route), and a model without a route is a
+  404 that names `crit run create --onto ENGINE`, never another route or library defaults; a one-route engine still
+  answers any name. Each route is materialised and checked byte for byte before it loads, and `--engine` also takes
+  an engine's folder ([an engine of routes](docs/SERVING.md#an-engine-of-routes)).
+- `crit run create --onto ENGINE` builds onto an engine of routes, generalising `--from-engine` to the user's own engine
+  and another architecture: the run stays one model, records the engine and its routes' digests as `onto_engine`,
+  keeps the newest route as a plain package under `captured/onto/package/` for candidate 1 to start from, and the route
+  `crit engine add --run` makes of it records the engine it derives from
+  ([onto engine](docs/RUN_RECORDS.md#onto-engine)).
+- `crit engine status ENGINE` says which routes pin an older version of a plugin than the pool's newest, what an
+  upgrade would touch and which routes share each version (`--library`: how each route's plugins stand to crit's
+  library), and `crit engine upgrade ENGINE MODEL OUT` writes the route's package with its lagging plugins brought up
+  to date, to become a new candidate in the route's run; the route keeps serving its pins until `crit engine add
+  --replace` moves it ([an engine of routes](docs/PLUGINS.md#an-engine-of-routes)).
+- `crit fit MODEL [--device PROBE]`: the ceiling before any build. crit Eval's limit model on the library engine's
+  sizing says the placement scenario, the context that fits, the decode ceiling in each expert source and the prefill
+  and TTFT floors, each labelled a bound; MODEL is a checkpoint folder or a Hugging Face repository, of which only the
+  config and safetensors headers are read; the crit-hub cards of that checkpoint are listed beside it
+  ([the request](docs/BUILDING_ENGINES.md#1-the-request)).
+- `crit runs backlog [PATH ...]`: what runs learned about crit, added up across runs and workspaces, counted by kind,
+  slot, plugin, kernel, check, scenario, GPU and architecture, most frequent first, each with its runs, as text or
+  JSON. Runs keep it in `feedback.jsonl`: `serve --check` appends its failed items and fallbacks, `crit run ...
+  feedback --summary` the agent's own items about crit, and `stop` the failed preflight scenarios, failed candidates
+  and their causes, the plugins the engine wrote or changed, its own-code levers and the stop's opportunities. An older
+  run answers from its records by the same code and lists what it could not read
+  ([feedback](docs/RUN_RECORDS.md#feedback)).
+- `crit runs starts [PATH ...]`: whether starting from an engine pays. Runs by start (scratch, from-engine, onto,
+  port): active hours, agent tokens and USD, for the run and up to its first qualifying candidate, the candidates that
+  took and the attempts' hours by operation, with each engine start's medians against those from scratch; it says so
+  when no run started from an engine. `cost.json` now states the run's start.
+- Reusable measurements: a workspace keeps every completed Eval, `serve --check` report and plugin test outcome in
+  `measurements/` by a key of what it measured (the package's bytes or the plugin's closure, the GPU, the checkpoint,
+  the protocol and version, and every option that changes the measurement). `crit run ... eval --reuse` takes the Eval
+  kept under the exact key, whole, labelled `reused` with where it was measured and why, and refuses on any changed
+  field, naming it. `crit engine add --run` keeps the run's measurements of the route in the engine; `crit engine
+  status` counts those that hold per route, and `crit engine upgrade` says what it invalidates (the route's Eval,
+  check and A/B, the tests of the plugins it changes) and what it keeps. `crit engine upgrade ENGINE ROUTE --run
+  WORKSPACE` writes the upgrade package and its candidate's proposal into the route's own run
+  ([reusable measurements](docs/RUN_RECORDS.md#reusable-measurements)).
+- Porting a route to a sibling GPU: a route's per-GPU layer (its kernel tuning, decisions record and compiled
+  kernels) belongs to one GPU, and the rest is portable. A route measured on another GPU joins the engine as that GPU's
+  version of it, `MODEL[:NAME]#GPU`, instead of being refused; crit serve serves each route in its version for the
+  machine's GPU (settings.toml's device) and refuses one with none, naming `crit engine port ENGINE ROUTE OUT`, which
+  writes the route's portable part. `crit run create --onto ENGINE` on another GPU, for a checkpoint the engine has a
+  route for, is a port run that starts from that part (`onto_engine.port`). The charter's "an engine is one GPU" is
+  now "a route's per-GPU layer is one GPU" ([an engine of routes](docs/PLUGINS.md#an-engine-of-routes)).
+- Several routes for one model: `crit engine add --route NAME` adds a named route, keyed `MODEL:NAME`, beside the
+  model's others (a `fast`, an `exact` and a long-context route, each its own run and certification, sharing the
+  pool's bytes); crit serve takes `MODEL:NAME` as a request's model, `crit pull --route NAME`, `crit bench --route`
+  and `crit hub report --route` pick one, and crit-hub's card.lock.json routes may be keyed `MODEL:NAME`
+  ([an engine of routes](docs/PLUGINS.md#an-engine-of-routes)).
+- A second pull of the same crit-hub engine for another checkpoint (`crit pull OWNER/NAME --checkpoint MODEL`) adds its
+  route to the installed engine, under the growth rule. A card's `card.lock.json` may publish a route per checkpoint
+  (`routes.<model>`: its folder in the source, its `source_digest` and provenance), which `crit pull` checks.
+  `crit bench --route ROUTE` measures one route, and its result's label names the route's model and digest, which
+  `crit hub report` checks ([installed engines](docs/SERVING.md#installed-engines)).
+- Any chat template in crit serve: `crit serve --chat-template FILE` renders chat requests with that Jinja template in
+  place of the model's own, and a request's own `chat_template` (as vLLM takes it) renders that request with its
+  template over the server's; the reply's tool calls and reasoning are parsed in the formats the template teaches,
+  and `/tokenize` and `/apply-template` render with it too. crit serve rendered only the checkpoint's own template.
+  Core's ResidentChat takes the template and declares `chat-request-template-v1` (compiled once per template, the
+  last 8 kept); a file that does not compile stops the start, a request's is a 400. crit Eval sends every request
+  with the template its data was prepared with, so what it measures no longer depends on the template a server
+  renders by default ([chat templates](docs/SERVING.md#chat-templates)).
+
+### Changed
+
+- Prompts of a weight-only NVFP4 model in FP8 (`prompt` fp8) quantize their activation rows in mma-rows' one launch
+  instead of six torch operations, and a sandwich residual adds each block in one launch (the norms' `gated_add`)
+  instead of four, decode rows too: the same bits. A 14,336-token prompt of a dense 30B sandwich model (RTX 5090) went
+  from 1,700 to 1,482 ms.
+- Core's prefill chunk for layers that read a sliding window: no longer 512 always, but the longest whose rows past 512
+  add at most 256 MiB to the windows' rings (`Steps.chunk`'s `held`). The same model takes 2,048 (1,974 to 1,700 ms; at
+  its hand-set 1,024 it took 1,759).
+- grouped-experts keeps a prompt's route rows in BF16 until the combine on the fp4 and fp8 arithmetics (`prompt_routes`,
+  `auto`) where the engine asks its prompt rows row-exact or less: half the bytes the down pass writes and the combine
+  reads. Decode rows keep FP32, so a prompt row's bits are its own (`row-exact`), no longer the decoded row's.
+- fused-norms writes FP8 rows also as E4M3 codes (`quantize="fp8_codes"`), which the native FP8 prompt GEMM reads, and
+  quantizes wide rows (4 residual streams of 2,048) in the norm's launch from 1,024 tokens on: a prompt's W8A8
+  projections launch no quantizing pre-pass.
+- A prompt chunk's normed residual streams are no longer written where only the mix's codes and gated sum read them
+  (fused-norms' `stream_add_norm(rows=False)`, streams): the same bits, the norm's launch about twice as fast at 4,096
+  tokens, a 14,336-token prompt of Qwen4-35B-A3B from 552 to 515 ms (RTX 5090).
+- An NVFP4 prompt's experts run in items of 128 routes from 16 routes an expert on (`fp4-wide`, `prompt_items` auto),
+  loaded by the copy engine while the other warps compute: a layer's two passes take 0.72 to 0.76x `fp4-tile`'s time at
+  4,096 tokens (2,048 x 512), a 14,336-token prompt of Qwen4-35B-A3B went from 552 to 493 ms (RTX 5090), every route's
+  bits the same.
+- grouped-experts groups more than 1,024 routes by expert with a counting sort of its own in three launches, up to 1,024
+  experts, in place of torch's radix sort and the launches around it: the same items. A
+  14,336-token prompt of Qwen4-35B-A3B went from 497 to 491 ms (RTX 5090, the median of four pairs of runs).
+- grouped-experts ships a tuning of its FP4 prompt tile (hidden 2,048, inner 512, compute capability 12.0), 1.05 to 1.10
+  times the default knobs on the gate and up pass at 2,048 to 8,192 tokens.
+- Core chooses the prefill chunk. model-template's `prefill_chunk` defaults to -1: Core takes the longest of 512, 1,024,
+  2,048 and 4,096 tokens whose step the load's three timed steps predict within 0.3 s (what a cancel, or a reply decoding
+  beside a long prompt, waits for) and whose temporaries fit a share of the device's memory, and records it with the
+  spans decision. `prompt_buckets` defaults to `auto`: Core's sizes up to that chunk, captured, where prompt rows may be
+  no more than repeatable. A chunk's fixed part is paid once a chunk: 4,096 on Qwen4-35B-A3B NVFP4 on an RTX 5090. An
+  engine that names a chunk or buckets keeps them.
+- A captured prompt chunk writes the MTP layer's keys and values too (`PromptGraphs(next_pools=)`), and stages its pages
+  without waiting for the device: a 14,336-token prompt's idle time on the GPU went from 181 to 17 ms.
+- Prompt chunks of a block-sparse attention read the blocks their tokens share once (paged-kv-attention's
+  `prefill_blocks`): 4,096 tokens listing 513 blocks of 4 positions take 1.5 to 4.1 ms by how far their lists agree,
+  instead of 6.0. It takes engines whose prompt rows may be no more than repeatable, at every chunk length; a 64-token
+  chunk takes 291 us instead of 239.
+- The gated delta recurrence of a prompt runs on the tensor cores by default (recurrent-scans' `delta_pairs`: `prefill:
+  tensor_pairs` of sequential-recurrence and recurrent-state-recovery, `exact_rows` -1): pairs of Householder steps
+  joined into blocks of 32 tokens with FP32 accumulation. 4,096 tokens of 32 heads of 128 take 296 us against 2,274 for the
+  FP32 column scan and 449 for the FP16 chunked kernel, whose error it cuts from 2.8e-3 to 3.2e-5 (FP32: 1.7e-6). A
+  token's bits follow the tokens before it alone, so a prompt keeps them whatever its length and chunks.
+- fixed-tile-gemm's untuned split of K is the matrix's own at every row count and on every GPU (it followed the call's
+  rows, so a prompt's first tokens changed bits as it grew into another bucket). A matrix of more than 2,048 outputs is
+  split only by its length, one part for each 8,192 values of K: at 64 to 128 rows of a 16-bit matrix that wide slower
+  than before unless it is tuned (5,120 x 6,144 at 64 rows: 98 us against 70), and one of 17,408 values takes up to 240 MiB
+  more at 4,096 rows, where its error falls from 2.2e-5 to 6.5e-6.
+- lookup-table-rows gathers a table in host memory from 16-byte addresses wherever its file's rows start: 4,096 rows of
+  4 KiB take 0.66 ms instead of 2.5.
+- sparse-indexer's `scores` starts at most 8,192 programs a launch, each taking every n-th block of keys: a captured
+  chunk over a whole key store started 131,000, nearly all past the prompt's end. 321 tokens over 3,584 live keys of
+  52,000: 311 to 89 us, the same bits.
+- Faster model switches in crit serve. On the engine of routes of the README's case study (Muse Glimmer and Qwen4 on
+  one RTX 5090), a warm switch measured from the client went from 16.9 to 14.0 s to Glimmer and from 21.5 to 15.3 s
+  to Qwen4. Two changes did it:
+  - A request that arrives while an engine captures its round graphs in the background (the first after every switch
+    or start) now takes its steps between the captures. The capture thread took the model lock straight back after
+    each capture, so that request waited for all of them: 4 s on Glimmer, 9 to 11 s on Qwen4.
+  - A decision an engine measured on a warm load is kept for the engine's later loads in the process (source
+    `kept`). A route whose decisions record does not answer its prompt-span calibration measured it again at every
+    switch back, about 2 s of Glimmer's load. A first load's measurement is never kept, so `crit plugins decisions`
+    still records a warm one.
+- A new run's default candidate budget is 3, not 5: proof of concept, plugin round, and a crit round that, as the
+  segment's last budgeted candidate, takes the full certified Eval. The ladder is unchanged; a request's
+  `candidate_budget` of 4 or more climbs its rungs as before ([the candidate ladder](docs/RUN_RECORDS.md#the-candidate-ladder)).
+- One engine store: `crit.engine.store.EngineStore` is where every command finds an engine (crit engine, crit pull,
+  crit bench, crit hub report, crit run create --onto, crit serve --engine and models.json engine rows), and
+  `Engine.serving` what a route loads; crit pull's store module and crit serve's installed-engine module are gone,
+  and `crit_api.routed` keeps only what the server adds.
+- `crit pull` installs a route into an engine of routes in the store (engine.json, its pool and routes) instead of one
+  package beside `install.json`; `crit pull --list` lists the engines and their routes. A folder an older crit
+  installed (one package beside install.json) is converted in place by `crit engine migrate OWNER/NAME`, downloading
+  nothing and checked without the GPU, its old folder kept whole under the store's `.legacy-installs/<date>/`;
+  `crit pull` of it converts it first. A damaged route is installed again, which repairs its
+  pool files.
+
+### Fixed
+
+- `crit pull` on Windows refused every engine published as routes ("its route digest differs from
+  card.lock.json's"): the engine's source is unpacked with `git archive`, which converts line endings as a checkout
+  does, and Git for Windows sets `core.autocrlf`, so its text files came out with CRLF. The archive now holds the
+  committed bytes.
+- The load's prompt-step calibration runs each of its three steps until the fastest time repeats (8 runs at most)
+  instead of timing one run: a step that stalled once (402 ms for 512 tokens instead of 33, on a machine just started)
+  had settled a 512-token prefill chunk where 4,096 fits, and a 14,336-token prompt took 959 ms instead of 493 for as
+  long as that engine served.
+- `crit engine upgrade --finish` could not finish an upgrade whose plan crit run had refused (a pulled route's run,
+  whose first plan needs completing): the plan and candidate recorded afterwards by hand were never written into the
+  engine's upgrade log, which `--finish` read alone. It now takes the run's newest candidate whose plan records the
+  upgrade (`upgrade`, the route).
+- An engine takes the shipped tuning of its experts' kernel. A build picks a shipped table's entries by the matrices
+  the engine loaded, which leave the experts' bundles out, so the experts' bench read a 16-bit format and every FP4 and
+  FP8 entry was dropped: the engine ran the default knobs. The bench now reads the experts' format from the checkpoint
+  (`crit_kernels.model.Model.stored`).
+- An engine whose load timed its prompt spans prefilled 7 to 11% slower than the same engine replaying a recorded
+  timing, so every option variant a run measured (which times anew) read slower than its parent. The load times an
+  uncaptured chunk at the deepest position, whose temporaries fill nearly the whole step arena, and Core then judged
+  every served chunk by it: each gave its step memory back to the driver and the next allocated it anew (140 driver
+  allocations a 14,336-token prompt instead of 10). Core now judges by the steps of the prompts in flight. On
+  Qwen4-35B-A3B NVFP4 (RTX 5090) a 14,336-token prompt after such a load took 1,315 ms against 1,182 after a replayed
+  timing; now the two are within 2%.
+- `crit run ablate --data` scores prefill as Eval does, on the long prompts of its protocol alone. It took the mean over
+  every case, most of them short prompts whose prefill is a step's fixed cost: a change that prefilled both long prompts
+  10% faster read +1.2%, within the noise, and was dropped. Each variant names the cases its prefill was scored on
+  (`prefill_cases`), and each row and its line give the change on each of them. Short prompts still count in the time to
+  first token.
+- `crit engine add --run RUN --replace` refused a route upgrade whose route was added under `--as` (a model id such as
+  `qwen4-35b-a3b@NVFP4`, not the checkpoint folder's name): it looked for a route named after the folder. Without
+  `--as` the route's model is now the engine's route of that checkpoint where it has one, so `--replace` finds it and an
+  add of it without `--replace` is refused rather than added as a second route.
+- `crit engine upgrade`'s candidate could never move its route: in a pulled route's run (`crit run create --onto`) it
+  was candidate 1, the proof of concept, whose Eval is refused, and in the middle of a run's budget it took a small or
+  medium Eval, while `--finish` needs it selected, which takes the certified Eval. The upgrade's plan now records
+  `upgrade` (the route), and its candidate takes the full Eval whatever its rung.
+- A run whose Eval was refused only for its environment (the transformers version a model type needs, missing) kept
+  `rung_unreachable.json` once the version was installed, so it never certified a candidate again. The next
+  `crit run ... eval` Eval no longer refuses now clears the record while it stands no candidate on the ladder (none
+  sealed on the full rung because of it), with a `rung_reachable` event keeping the reason.
+- `fp8-block-rows`' sweep bench held 4,096 activation rows while gemm-staged's tune_rows ask for 8,192, so its
+  8,192-token calls were told twice the rows they had: the kernel read past them, the sweep took that for the
+  configuration's illegal memory access or wrong bits and dropped every configuration after it (3,069 on Qwen4's
+  matrices). The bench now holds the most rows its structures' tune_rows name (read from kernel.json) and refuses a
+  token count past them; the kernel was right.
+- Every cuda-fused configuration of a `paged-kv-attention` sweep failed its first row count, so the sweep dropped them
+  all: a sweep build instantiated only the structure it swept, but a fused call whose partials fit runs as the window
+  launch and its merge (every decode row). A cuda-fused sweep build now holds the window launch too; on Qwen4's
+  shapes all 232 cuda-fused configurations are timed, none dropped.
+- `crit engine upgrade ROUTE --run WORKSPACE` refused every route a package made (a pulled one, such as an installed
+  crit-hub engine's): it took only a route's own run. Such a route's run is now the newest run in WORKSPACE that
+  `crit run create --onto ENGINE` started from it at its digest, with no parent candidate.
+- `crit engine upgrade --from SOURCE --run WORKSPACE` looked for SOURCE's ablations in WORKSPACE, the target route's,
+  so an ablation in the source route's own run was never cited and the plan's lever fell back to an estimate. The
+  source's run is now read from the workspace its kept measurements record, then from WORKSPACE.
+- `crit run eval --baseline CANDIDATE` raised a TypeError: the Eval's measurement key hashed the baseline as a file,
+  though `--baseline` hands it the result it resolved. The key now takes the digest of the baseline result itself,
+  wherever it was read from.
+- `crit run next` kept naming a build plan whose candidates never reached the candidate ladder after a later plan from
+  the same parent did (a run that changed course after failed checks), through select and past the budget. A plan
+  recorded before the newest plan with a candidate on the ladder is no longer the next step; each plan's state lists
+  every candidate made from it (`candidate_ids`), so a plan counts as placed when any of them is on the ladder.
+- `crit engine add` wrote absolute paths into route.json (the checkpoint's `path`, `origin.derived_from.onto_engine`),
+  against the rule that no record of a store names one. A checkpoint or drafter in the store's `models/` is now
+  recorded by its store folder and the store's engine a run built onto by OWNER/NAME, so a moved store still serves;
+  what lies outside the store keeps its path.
+- `crit engine add --run` left out the compiled kernels the run kept beside its sealed package (`crit plugins compile
+  --out RUN_ROOT/compiled`), so the route compiled them again at its first start on a fresh machine. The route now
+  carries them as its `compiled/` (staged with hard links, the sealed package unchanged), and its origin records how
+  many files and bytes it carried; `crit engine upgrade --finish` moves a route the same way.
+- `crit run preflight` refused its own library-defaults candidate in speed with exactness relaxed: its plan asks
+  `stored` prompt activations, and quantized-projections' head auto re-encoded the 16-bit head to weight-only NVFP4,
+  whose prompt rows multiply 16-bit activations, so Core refused the engine at load (`{"fp8": "stored", "nvfp4":
+  "bf16"}`). head auto now keeps the head in FP8 where stored activations are asked of NVFP4, and the option `prompt`
+  (weight-only NVFP4 prompt arithmetic) is `auto` by default, taking the arithmetic the configuration asks of NVFP4
+  (fp8, fp16_acc, bf16), so an option left to choose serves what the plan declared.
+- A decisions record made for one engine was replayed by another: a candidate whose kernel tables or KV options
+  changed kept its parent's decisions.json, whose keys (device, shapes, context) still matched, so it replayed timings
+  of another engine and its serve --check failed decisions_alike and step_memory. A record now names the engine it was
+  measured on (`engine`: the digest of the package's configuration, tuning tables and plugins, without the record and
+  compiled kernels), and one made for another engine does not answer: its decisions are measured again and `stale`
+  says why. Records written before answer as they did. The configuration counts as its engine loads it (Core's
+  exactness, prompt activations, quality mode and VRAM headroom, stated or left to the default alike, without the
+  recon and provenance crit run records in it), so a record made in a candidate's source, as AGENTS.md says, answers
+  in the package crit run completes from it.
+- A route with a drafter download loaded the drafter its sealed configuration named on the builder's machine wherever
+  that folder still existed (the Glimmer route read a 2026-12-19 session folder), not the drafter the route records
+  and verifies. Every `draft_folder` option of a route with drafters is now its first drafter download; the
+  configuration on disk is unchanged.
+- `crit kernels sweep`: one configuration that faulted on the device (fp8-block-rows' gemm-staged BM 128 / BN 64 / WM
+  4 / WN 4 at 32 rows: an illegal memory access) ended the whole sweep. The fault is sticky, so in the sweep's own
+  process every later configuration failed with its error and the next CUDA call ended the run. The timing now runs in
+  a process of its own (`crit_kernels.sweep._DeviceProcess`): the faulting configuration is dropped with the fault
+  (the configuration in hand where the process died without a message), the process is replaced, and the rest are
+  measured, none twice.
+- `crit kernels sweep` took hours on paged-kv-attention (7,070 configurations in 300 builds on Qwen4's shapes): it
+  timed the full product of each structure's runtime knobs (cuda-window's CHUNK and RAMP, 44 values) with every
+  compiled configuration. A structure whose bench names runtime knobs is now timed in two stages: every compiled
+  configuration at the runtime defaults, then every runtime value over the three compiled configurations of the
+  lowest sum, over the shapes, lengths and row counts, of their time relative to the fastest there (`RUNTIME_TOP`,
+  and the defaults'), each stage in builds of its own (the first compiles each compiled configuration once, the
+  second only the picked ones'). The three fastest at each point, alone or with their ties within 3%, picked 31 to
+  33 of cuda-window's compiled configurations: 1,247 configurations, hours to time in the second stage. Every knob
+  value and every structure stays in the search, every compiled configuration timed at the runtime defaults.
+- `crit kernels sweep` compiled a Triton structure's configurations in the timing process, at each one's first
+  launch, with the GPU idle meanwhile: a cold paged-kv-attention sweep timed 10 of its 38 builds in 55 minutes, 24
+  low-prefill configurations taking 22 of them. They now compile in the build pool beside the CUDA builds
+  (`crit_kernels.sweep._precompile`): each configuration's bench calls run there with Triton's launches turned into
+  compiles (no kernel launched), so the timing process finds Triton's cache warm. A worker's inputs are capped at
+  its share of half the GPU's memory, and a call that fails there is compiled by the timing process as before.
+- paged-kv-attention: the block-sparse launch walked every entry of a token's block list, the -1 ones too, so a
+  sparse indexer's 513-entry list cost a decode row the same at 60 positions (15 blocks listed) as at 14K (all
+  513): 47 us a layer at 4 partitions with 16-bit pages on an RTX 5090, 61 with FP8. It now stops after the list's
+  last listed block (the tiles past it see nothing, so the partials are the same): 8.2 us for both page kinds at 15
+  listed blocks, the full list's time unchanged.
+- paged-kv-attention: the block-sparse launch over FP8 pages (Qwen4's decode attention) read a piece's value codes
+  from shared memory a byte at a time: Triton converted them where the dot reads them, after the codes had moved to
+  the dot's layout, so the launch issued 2.4 times the instructions of 16-bit pages, and at the 8 programs of a
+  decode row (4 partitions, 2 KV heads) it is latency bound: fp8:row decode was 1.6% slower a step than 16-bit pages
+  on candidate 12 though it reads half the bytes. A new `sparse` knob `REGS` converts the values in registers as
+  loaded (`crit_kcore.formats.e4m3_in_registers`), so they reach the dot as 16-bit values through ldmatrix: the same
+  values and a decode or verify row's bits (up to 16 columns a row), but a prompt tile's dot (64 columns a row)
+  sums in another order with it, which changed candidate 12's tokens, so it is an order knob, one value a shape (the keys keep Triton's placement: converted in registers their dot summed in
+  another order). On an RTX 5090
+  at Qwen4's read (513 blocks of 4 positions, 14K) the launch's best configuration at a piece of 32 went from 67.6
+  to 61.4 us (16-bit pages 49.1), and candidate 12's drafter-off step from 1.5% to 0.7% over 16-bit pages at 14K
+  (-0.1% at 4K; 60 and 2K stay 1.6% over). The sweep picks it per shape; its default keeps the old placement.
+- paged-kv-attention: the `sparse` structure was swept only at 1, 8 and 64 rows, though prompt chunks at long context
+  (hundreds to thousands of rows) are its heaviest use; it is now also tuned at 512 and 2,048 rows (its bench's row
+  positions wrap within the sequence so every row keeps 16 blocks below it). `cuda-fused's SERIAL, a share read at run
+  time, is declared a runtime knob, so the sweep times it in the second stage.
+- In quality mode speed with exactness relaxed an engine could serve 16-bit KV pages (the Qwen4-onto-Glimmer route
+  did, 24,336 bytes a token), though that setting is a build for the most tokens a second and every attention read
+  moves the pages. KV pages are now 8 bits at most there: `crit_plugins.kernels.kv_pages_refused` states the rule,
+  attention-state refuses a pool of 16- or 32-bit keys and values at load naming the rule and the setting, and
+  model-template refuses `kv` or `mtp_kv` bf16 (auto never takes it), so no candidate, ablation variant or preflight
+  serves one. Preserve, strict and engines that state no mode are unchanged.
+- Recurrence plugins (sequential-recurrence, recurrent-state-recovery) split prompts at a fixed `exact_rows` 512
+  whatever prompt span the model took: the Qwen4 route kept the 1,024-token prefill_chunk Glimmer's route pinned, so a
+  583-token prompt's rows ran the chunked kernel and a 255-token prefix's, or a decode's, the exact scan. Smoke
+  compared rows of two summation orders: causal failed with 16-bit KV pages, and with fp8:row pages
+  decode_matches_prefill failed (6 of 48 top-1 disagreements, read as rounding by the prompt's length), which the
+  build took for an fp8 KV fault and answered with 16-bit pages. `exact_rows` now defaults to -1, the model's longest
+  prompt span once it tells it (at least 512), so every span runs the scan and a prefix's rows equal the whole
+  prompt's; a stated value behaves as before.
+- A route pulled from a package could not take an upgrade candidate: `crit engine upgrade --run` refused it (the route
+  has no run of its own), and the next step it named, `crit run create --onto ENGINE`, started a run of the same model
+  from the engine's newest route (on the Qwen4-onto-Glimmer engine, Qwen4's), not the route being upgraded. A run of a
+  model the engine already routes on this GPU now starts from that route; the refusal and the next step say how to
+  make the upgrade package its candidate. `--onto` also matched the run's model to the engine's routes by the
+  checkpoint folder's name, seldom a route key (meta-models--Muse-Glimmer-1.5-30B-NVFP4@<revision> against
+  muse-glimmer-1.5-30b@NVFP4), so a real checkpoint was never taken for a port either; routes are now found by the
+  checkpoint folder they record.
+
 ## [0.32.0] - 2026-12-20
 
 ### Overview

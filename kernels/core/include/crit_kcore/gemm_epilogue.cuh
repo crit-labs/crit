@@ -116,4 +116,41 @@ __device__ __forceinline__ void store_scaled_staged(const float (&acc)[MT][NT][4
     }
 }
 
+// The same a warp at a time, for a block whose warps finish apart (a persistent loop the copy engine runs ahead of): 8
+// rows of the warp's tile through its own `scratch` (kWarpScratch<OUT, NT> bytes, 16-byte aligned) into 16-byte stores;
+// store_scaled where out, ld or the valid columns do not allow them.
+template <class OUT, int NT>
+constexpr int kWarpScratch = 8 * 8 * NT * int(sizeof(OUT));
+template <class OUT, int MT, int NT>
+__device__ __forceinline__ void store_scaled_warp(const float (&acc)[MT][NT][4], const float (&rs)[MT][2],
+                                                  const float (&cs)[NT][2], int wm0, int wn0, int lane, OUT* scratch,
+                                                  OUT* out, std::size_t ld, int valid_m, int valid_n) {
+    constexpr int kPer = 16 / int(sizeof(OUT)), kCols = 8 * NT, kVec = kCols / kPer;
+    if(reinterpret_cast<std::uintptr_t>(out) % 16 || ld % kPer || wn0 + kCols > valid_n) {
+        store_scaled<OUT>(acc, rs, cs, wm0, wn0, lane, out, ld, valid_m, valid_n);
+        return;
+    }
+    const int gid = lane >> 2, tig = lane & 3;
+#pragma unroll
+    for(int i = 0; i < MT; ++i)
+#pragma unroll
+        for(int h = 0; h < 2; ++h) {
+            const int row0 = wm0 + 16 * i + 8 * h;
+            if(row0 >= valid_m) return;
+#pragma unroll
+            for(int j = 0; j < NT; ++j)
+                store_pair<OUT>(scratch + gid * kCols + 8 * j + 2 * tig, acc[i][j][2 * h] * rs[i][h] * cs[j][0],
+                                acc[i][j][2 * h + 1] * rs[i][h] * cs[j][1]);
+            __syncwarp();
+#pragma unroll
+            for(int e = lane; e < 8 * kVec; e += 32) {
+                const int r = e / kVec, v = e % kVec;
+                if(row0 + r < valid_m)
+                    *reinterpret_cast<uint4*>(out + std::size_t(row0 + r) * ld + wn0 + kPer * v) =
+                        *reinterpret_cast<const uint4*>(scratch + r * kCols + kPer * v);
+            }
+            __syncwarp();
+        }
+}
+
 }  // namespace crit::kcore::gemm_out

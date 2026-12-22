@@ -19,6 +19,7 @@ import time
 from unittest.mock import patch
 
 from .runs import RunFixture, RunStore, with_plugins
+from crit.engine.routes import remove_tree
 from crit_api.engine import EngineError, ServedEngine
 from crit_api.options import serving_capabilities
 
@@ -60,7 +61,7 @@ def scripted_serving(test, capabilities):
     environment.start()
     test.addCleanup(environment.stop)
     offered = capabilities if callable(capabilities) else (lambda: capabilities)
-    for module in ('crit_api.engine', 'crit_api.installed'):
+    for module in ('crit_api.engine', 'crit_api.routed'):
         patcher = patch(module + '.package_capabilities',
                         lambda package, model, configuration: serving_capabilities(offered()))
         patcher.start()
@@ -299,14 +300,17 @@ class ServeFixture(RunFixture):
             shared = None
         if shared is None:
             # What the test before this one left (its runtime folder, its records) goes with the folder.
-            shutil.rmtree(root, ignore_errors=True)
+            # (remove_tree: an engine the test grew holds read-only pool files, which Windows deletes only once
+            # the attribute is cleared; rmtree's ignore_errors left them, and the copy found its folder there)
+            if root.exists():
+                remove_tree(root)
             shutil.copytree(built, root)
         if self.shared_engine:
             # Registered first, so it looks after the test's other cleanups ran (its server stopped).
             kept['untouched'], kept['signature'] = False, _signature(root)[0]
             self.addCleanup(self._settle, root)
         else:
-            self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+            self.addCleanup(lambda: root.exists() and remove_tree(root))
         self.root = root
         for name, value in kept['state'].items():
             setattr(self, name, copy.deepcopy(value))

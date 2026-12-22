@@ -155,6 +155,14 @@ class Metrics:
                    "Engine loads completed: at start, after a retired host and for each model switch.", [({}, served.loads)])
             metric("crit_serve_model_switches_total", "counter",
                    "Engine loads that replaced another model's engine.", [({}, served.switches)])
+            metric("crit_serve_model_switch_seconds_total", "counter",
+                   "Seconds those switches took, closing the replaced engine and freeing its model included.",
+                   [({}, round(getattr(served, "switch_seconds", 0.0), 3))])
+            last = getattr(served, "last_switch", None)
+            if last:
+                metric("crit_serve_last_switch_seconds", "gauge",
+                       "Seconds the last model switch took, with the model it loaded and the one it replaced.",
+                       [({"model": str(last["model"]), "from": str(last["from"])}, last["seconds"])])
             engine = engine_status.get("engine") or {}
             state = engine_status.get("state", "unknown")
             metric("crit_serve_engine_loaded", "gauge", "1 while an engine is loaded, with its run and candidate.",

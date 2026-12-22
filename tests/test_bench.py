@@ -67,7 +67,10 @@ class BenchTests(Installed):
         self.assertEqual(seen["model"], str(self.store.root / record["checkpoint"]["folder"]))
         self.assertEqual(seen["parts"], ("speed",), "no reference scores in the data: speed only")
         self.assertEqual(seen["options"]["context_tokens"], 4096)
-        self.assertEqual(seen["options"]["label"], f"{ENGINE} @ {self.revision[:12]}")
+        self.assertEqual(seen["options"]["label"],
+                         f"{ENGINE} fixture@BF16 route {record['digest'][:16]} @ {self.revision[:12]}",
+                         "the result names the route and the bytes it measured")
+        self.assertEqual(seen["options"]["identity"]["package_sha256"], record["digest"])
         self.assertEqual(seen["server"], f"crit serve --engine {ENGINE}")
         self.assertEqual([m["id"] for m in seen["models"]["data"]], [ENGINE])
         self.assertEqual(out.parent, self.store.folder(ENGINE) / "bench")
@@ -155,25 +158,31 @@ class ReportTests(Installed):
             "Path('ran.json').write_text(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
         return hub
 
+    def label(self, record):
+        return f"{ENGINE} fixture@BF16 route {record['digest'][:16]} @ {self.revision[:12]}"
+
     def test_a_bench_result_of_the_cards_commit_goes_to_crit_hubs_tool(self):
-        self.install()
+        record = self.install()
         hub = self.checkout()
         result = self.root / "result.json"
-        write_json(result, {"server": f"crit serve --engine {ENGINE}", "label": f"{ENGINE} @ {self.revision[:12]}"})
+        write_json(result, {"server": f"crit serve --engine {ENGINE}", "label": self.label(record)})
         with patch("sys.stderr"):
             self.assertEqual(report.report(ENGINE, result, hub, "someone", self.store, gpu="rtx5090"), 0)
         ran = read_json(hub / "ran.json")
         self.assertEqual(ran[0], str((hub / "engines" / ENGINE).resolve()))
-        self.assertEqual(ran[1:], [str(result.resolve()), "--by", "someone", "--gpu", "rtx5090"])
+        self.assertEqual(ran[1:], [str(result.resolve()), "--by", "someone", "--gpu", "rtx5090", "--model", "fixture@BF16"])
 
-    def test_a_result_of_another_engine_or_commit_is_refused(self):
-        self.install()
+    def test_a_result_of_another_engine_route_or_commit_is_refused(self):
+        record = self.install()
         hub = self.checkout()
         result = self.root / "result.json"
         write_json(result, {"server": "crit serve run-1/candidate-0001", "label": "x"})
         with self.assertRaisesRegex(ValueError, "not a crit bench result of someone/fast-engine"):
             report.report(ENGINE, result, hub, "someone", self.store)
         write_json(result, {"server": f"crit serve --engine {ENGINE}", "label": f"{ENGINE} @ {self.revision[:12]}"})
+        with self.assertRaisesRegex(ValueError, "route fixture@BF16 as installed"):
+            report.report(ENGINE, result, hub, "someone", self.store)   # a label without the route's digest
+        write_json(result, {"server": f"crit serve --engine {ENGINE}", "label": self.label(record)})
         card = dict(self.card, source={**self.card["source"], "revision": "e" * 40})
         (hub / "engines" / ENGINE / "card.yaml").write_text(yaml.safe_dump(card), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "a result describes the commit it was measured on"):

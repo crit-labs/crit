@@ -31,6 +31,9 @@ from .memory import of as memory_of
 from .rounds import _method, capture_stream, warm_ups
 
 BUCKETS = (16, 64, 128, 512)
+# The buckets of a prefill chunk where the model leaves them to Core (buckets_of): each twice the one before and half a step
+# between from 512 up, so a long prompt's last chunk carries little padding.
+STEPS = (64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096)
 # Replays of a captured bucket at load, of padding: the first uploads the graph to the device, so a request's first
 # chunk does not pay for it. Nothing is timed (the buckets' times were once; eight replays of every bucket then cost
 # seconds of a load).
@@ -43,6 +46,18 @@ DECODE_SLOTS = ("sampler", "drafter", "verifier")
 
 class PromptsRefused(PluginError):
     """A selection whose plugins cannot run a prompt chunk inside a captured graph: the model runs it eagerly."""
+
+
+def buckets_of(asked, chunk):
+    """The token counts a model captures for prompt chunks of up to `chunk` tokens, from its option: comma-separated
+    counts, none for an empty one, and for "auto" Core's: STEPS below the chunk and the chunk itself, where the engine
+    asks its prompt rows no more than repeatable (a padded chunk's rows may round otherwise than the eager chunk's)."""
+    if str(asked).strip() != "auto":
+        return [int(b) for b in str(asked).split(",") if b.strip()]
+    from .kernels import asks
+    if asks("prompt") not in (None, "repeatable"):
+        return []
+    return [b for b in STEPS if b < chunk] + [int(chunk)]
 
 
 def prompt_fact(slot):
@@ -71,10 +86,13 @@ class PromptGraphs:
     assembled the engine (its rounds capture into it too: crit_plugins.rounds' rule for the plugins holds), else
     one of the driver's own; None (the default) shares where the engine has a pool, False gives each bucket its
     own. history: the ids of the sequence before a chunk that the batch carries (PromptBatch's history: run()'s
-    `before`), for a forward that reads each token's ids with the ones before it."""
+    `before`), for a forward that reads each token's ids with the ones before it. next_pools: the pools of a draft
+    layer, which writes a prompt position's rows from the token after it: the driver keeps a second batch, `next`, of the
+    same bucket and frontier whose tokens are the ones after the chunk's (as many as run() was given), which stages and
+    settles these pools and which the forward reads for them; None: no such batch."""
 
     def __init__(self, forward, *, device, buckets=BUCKETS, parts=None, uses=None, pools=(), extra_parts=(),
-                 share_pool=None, history=0):
+                 share_pool=None, history=0, next_pools=None):
         import torch
         self.torch, self.forward, self.device = torch, forward, torch.device(device)
         buckets = sorted({int(b) for b in buckets})
@@ -82,11 +100,14 @@ class PromptGraphs:
             raise ValueError("prompt buckets are token counts of one or more")
         self.buckets = buckets
         self.batch = PromptBatch(buckets[-1], self.device, history=history)
-        found = {}
+        self.next = None if next_pools is None else PromptBatch(buckets[-1], self.device)
+        found, after = {}, {}
         for part in (*pools, *extra_parts):
             if part is not None:
                 found.setdefault(id(part), part)
-        self.parts = list(found.values())
+        for part in next_pools or ():
+            after.setdefault(id(part), part)
+        self.parts, self.next_parts = list(found.values()), list(after.values())
         self._checked = (parts, uses)
         get = getattr(parts, "get", None) if parts is not None else None
         self._placement = get("placement") if callable(get) else None
@@ -120,18 +141,19 @@ class PromptGraphs:
 
     # Running ----------------------------------------------------------------------------------------------------------
 
-    def run(self, sequence, frontier, tokens, before=()):
+    def run(self, sequence, frontier, tokens, before=(), after=None):
         """The chunk `tokens` of `sequence` from position `frontier` as a captured graph: its output (the graph's
         own, overwritten by the next run: read or copy it first), or None when it runs on the model's eager path
         instead (choose). Every part stages the sequence before the replay and settles it after. While Core's loader
         counts the calls each slot gets (parts.observer), the replay counts as a call of every slot its capture
-        called. before: the sequence's ids ahead of the chunk, for a batch with a history."""
+        called. before: the sequence's ids ahead of the chunk, for a batch with a history; after: the id that follows
+        the chunk where the sequence has one yet (its prompt goes on), for a driver with a `next` batch."""
         bucket = self.choose(len(tokens))
         if bucket is None:
             self.counts["eager_chunks"] += 1
             return None
         graph, output = self.graphs[bucket]
-        self._stage(bucket, sequence, frontier, tokens, derive=False, before=before)   # the graph derives the rest
+        self._stage(bucket, sequence, frontier, tokens, derive=False, before=before, after=after)   # the graph derives
         graph.replay()
         if self._observer is not None:
             self._observer.replayed(self.slot_calls[bucket])
@@ -141,26 +163,35 @@ class PromptGraphs:
         self.counts["padding"] += bucket - len(tokens)
         return output
 
-    def run_eager(self, sequence, frontier, tokens, bucket, before=()):
+    def run_eager(self, sequence, frontier, tokens, bucket, before=(), after=None):
         """The same padded chunk run eagerly (the plugins' calls the graph replays, made one by one): what run() gives
         for it, for tests and for a device without graphs."""
-        self._stage(bucket, sequence, frontier, tokens, before=before)
+        self._stage(bucket, sequence, frontier, tokens, before=before, after=after)
         output = self.forward(self.batch)
         self._settle()
         return output
 
-    def _stage(self, bucket, sequence, frontier, tokens, derive=True, before=()):
+    def _staged(self):
+        """[(batch, the parts it stages and settles)]: the chunk's, then its following tokens'."""
+        return [(self.batch, self.parts)] + ([] if self.next is None else [(self.next, self.next_parts)])
+
+    def _stage(self, bucket, sequence, frontier, tokens, derive=True, before=(), after=None):
         self.batch.fill(bucket, sequence, frontier, tokens, derive=derive, before=before)
-        for part in self.parts:
-            stage = _method(part, "stage_prompt")
-            if stage is not None:
-                stage(self.batch)
+        if self.next is not None:
+            self.next.fill(bucket, sequence, frontier, list(tokens[1:]) + ([] if after is None else [after]),
+                           derive=derive)
+        for batch, parts in self._staged():
+            for part in parts:
+                stage = _method(part, "stage_prompt")
+                if stage is not None:
+                    stage(batch)
 
     def _settle(self):
-        for part in self.parts:
-            commit = _method(part, "commit_prompt")
-            if commit is not None:
-                commit(self.batch)
+        for batch, parts in self._staged():
+            for part in parts:
+                commit = _method(part, "commit_prompt")
+                if commit is not None:
+                    commit(batch)
 
     def telemetry(self):
         """Chunks run as graphs and eagerly, and the real and padding tokens the graphs ran (host counters)."""
@@ -181,7 +212,7 @@ class PromptGraphs:
         self._record()
         if self.problems or self.device.type != "cuda":
             return []
-        for bucket in self.buckets:
+        for bucket in reversed(self.buckets):   # the longest first: the shorter ones fit the memory it took
             if bucket not in self.graphs:
                 self.capture(bucket)
         return sorted(self.graphs)
@@ -217,7 +248,8 @@ class PromptGraphs:
             self._stage(bucket, None, 0, [], derive=False)
 
             def chunk():
-                self.batch.derive()
+                for batch, _ in self._staged():
+                    batch.derive()
                 return self.forward(self.batch)
             graph, output, self.slot_calls[bucket] = capture_graph(self.device, stream, pool, chunk, self._observer)
         torch.cuda.current_stream(self.device).wait_stream(stream)
@@ -235,7 +267,7 @@ class PromptGraphs:
         return graph
 
     def _reset(self):
-        for part in self.parts:
+        for part in (*self.parts, *self.next_parts):
             reset = _method(part, "reset_capture")
             if reset is not None:
                 reset()
@@ -253,4 +285,4 @@ class PromptGraphs:
         self._planned = self.captured_bytes
 
 
-__all__ = ["BUCKETS", "PromptGraphs", "PromptsRefused", "prompt_fact", "prompt_problems"]
+__all__ = ["BUCKETS", "buckets_of", "PromptGraphs", "PromptsRefused", "prompt_fact", "prompt_problems"]

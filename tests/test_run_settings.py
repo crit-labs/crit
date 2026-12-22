@@ -257,5 +257,16 @@ class RunSettingsTest(unittest.TestCase):
             self.assertNotIn(PROJECT_VARIABLE, os.environ)   # named only while the command ran
 
 
+
+class DevicePathTest(unittest.TestCase):
+    def test_the_settings_device_is_a_path_relative_to_the_project(self):
+        from crit.settings import device_path
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        self.assertIsNone(device_path(root))
+        (root / "settings.toml").write_text('device = "probes/gpu.json"\n', encoding="utf-8")
+        self.assertEqual(device_path(root), root / "probes" / "gpu.json")
+        self.assertEqual(device_path(root, {"device": str(root / "elsewhere.json")}), root / "elsewhere.json")
+
 if __name__ == "__main__":
     unittest.main()

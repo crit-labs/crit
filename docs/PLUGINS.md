@@ -301,7 +301,12 @@ measurement is the engine's only when the engine was warm: the process's first l
 checkpoint's pages cold and compiles kernels, so a decision measured there (a spans calibration at 2.45 s per 512
 tokens where a warm load times 0.9) is no decision to replay. Every decision says how it was measured
 (`conditions`: the load of the process it was measured in, `first_load`), and a record whose decision was measured on
-a first load, or does not say, is measured again (`stale` says why). `crit plugins decisions PACKAGE --model MODEL`
+a first load, or does not say, is measured again (`stale` says why). A record also names the engine it was measured
+on (`engine`: `crit_plugins.decisions.engine_identity`, the digest of the package's configuration, tuning tables and
+plugins, without the record, the kernels' record and compiled kernels), and a record made for another engine does not
+answer: a candidate that changed its kernel tables or KV options and kept its parent's record measures its decisions
+again, and its `serve --check` says to record them for it, where it replayed timings of another engine before (a
+record that names no engine, written before records did, answers as it did). `crit plugins decisions PACKAGE --model MODEL`
 loads the engine twice, drops the first load's measurements and writes the second's record into the package. With
 `--context TOKENS` it loads once more, at the lower context crit run's checks and Eval reopen the engine at, and the
 record holds a decision keyed by the context (model-template's prompt spans) once at each, so neither reopen times it
@@ -397,7 +402,9 @@ quantized row in the same launch. Neither plugin knows the other; the model plug
   matmul reads `crit_plugins.quantized.carried(x, form)`.
 - **Producer**, optional: `norms.quantize` is the tuple of forms its row functions write with `quantize=form`
   (`rms_norm`, `gated_rms_norm`, `silu_mul`, `gelu_mul`, `sigmoid_mul`, `stream_sum`, `stream_add_norm`). The
-  returned rows carry `y.quantized = {form: tensors, "version": y._version}`.
+  returned rows carry `y.quantized = {form: tensors, "version": y._version}`. A consumer that names `"fp8_codes"` reads
+  nothing else of the rows, so `stream_add_norm` with `rows=False` may leave them unwritten (NaN), for a caller that
+  reads them only through that product and `stream_sum`.
 - **Model**: model-template's `Context.quantize(*matrices)` gives the keyword for the norms call whose rows those
   matrices multiply (`{}` where the plugins share no form or the step's calls of a matrix read different ones), and
   a block lists the matrices that read its input rows as `reads`, for the residual that norms them.
@@ -696,6 +703,16 @@ setting) keeps the stored precision. A precision the mode chooses for both phase
 multiply too) keeps the prompt rows `exact`; one for the prompt rows alone lowers them, and the plugin states the
 level it keeps, which a `strict` engine refuses.
 
+**KV pages are 8 bits at most in `speed` with `relaxed`.** Every attention read moves an engine's keys and values, so
+an engine built for the most tokens a second never keeps them in 16 bits: in quality mode `speed` with exactness
+`relaxed`, a KV page stores a key or value in 8 bits at most (FP8 with the checkpoint's KV scales, fp8:row, INT8 or
+NVFP4). A KV option left to choose takes 8 bits there, and a pool of 16- or 32-bit KV pages is refused when the
+engine loads, naming the rule and the setting (`crit_plugins.kernels.kv_pages_refused`, which attention-state applies
+to every pool of keys and values it makes and model-template to its options `kv` and `mtp_kv`), so no candidate,
+ablation variant or preflight of such a run serves one. A pool of keys only (a block's index keys) holds no KV pages.
+`preserve`, `strict` and an engine that states no mode are not bound. A route whose 8-bit pages fail a check is a
+defect to fix in the pages' path, not a reason for 16-bit ones; a strict or preserve build may keep them.
+
 The prompt activations are asked as the levels are. A build plan declares what its candidate's prompt rows multiply
 (`prompt_activations`, [the plan](RUN_RECORDS.md#plan)); `crit run ... candidate` writes it into the candidate's
 configuration, and Core tells the plugins before any is made (`crit_plugins.kernels.use_activations`). A projections
@@ -882,8 +899,8 @@ package keeps and runs the bytes its manifest lists, even when a script without 
 A crit engine is its plugins, run through Core's loader, and nothing else. crit serve reaches the engine through Core's
 resident adapter (`crit_core.engine.resident`, chat-resident-v1) and crit-eval through Core's eval-v1 adapter (`crit
 eval run --package DIR`, `crit_core/eval_adapter.py`); both serve the same engine, and what it serves is Core's to say
-(`crit_core.engine.capabilities`). crit serve serves a run's candidates and the engines `crit pull` installed, nothing
-else: a package becomes servable as a run's candidate (`crit run ... candidate` and `package`), which `crit run ...
+(`crit_core.engine.capabilities`). crit serve serves a run's candidates, the engines `crit pull` installed and the
+routes of an engine `crit engine add` grew from sealed candidates, nothing else: a package becomes servable as a run's candidate (`crit run ... candidate` and `package`), which `crit run ...
 eval` and `crit run ... serve` serve before it is sealed and crit serve once it is ([serving](SERVING.md)), so an
 engine measured outside a run, a proof of a model's plugins among them, is built and sealed through crit's run tools
 too. `crit run candidate` and `crit run package` check every source and package with `check_package` before they
@@ -893,6 +910,144 @@ crit serve's `/v1/models` card carries the facts in `engine_facts`, and the abla
 runs the variant it was given. A package keeps its plugins in `plugins/`, grouped by category as
 crit's library groups them (`plugins/attention/softmax-attention`): they are part of its bytes, like the rest of its source, so a plugin from another engine or
 from crit-hub is copied in.
+
+### An engine of routes
+
+An engine grows per model instead of being built again for each one. Each model it serves is a **route**: what a
+package is today, the files of the sealed package its run measured (its plugins, their `_sources`, its kernel tuning,
+its decisions record and its `configuration.json`) with the checkpoint and the limits it serves at. A route's
+**digest** is the hash of its configuration and of every file it pins, by path and SHA-256, so a route names the exact
+bytes it was measured on. The engine keeps every route's files once, in a pool addressed by their SHA-256:
+
+```text
+engine/
+  engine.json                       its name, the GPU it is built for, each route's digest, the default route
+  pool/<sha[:2]>/<sha256>           every file any route pins, stored once, read-only
+  routes/<model>/route.json         a route: its files, digest, checkpoint, limits, origin (run, candidate, package)
+  .routes/<digest>/                 a route materialised as a plain plugin package, built again at will
+```
+
+Core's loader stays single-model. crit serve picks the route for the request's model, materialises it as a plain
+package (hard links into the pool, checked byte for byte) and loads it with `crit_core.engine.load(package, model,
+configuration)`, so rule 2 of the charter holds per route: one plugin per slot in every route. A one-route engine is
+exactly a package: the route's digest is the package's (`crit.engine.routes.package_digest`), and `crit engine export`
+writes a route back out as a standalone package. A package's own `manifest.json`, a record about it, is no file of
+its route.
+
+```sh
+crit engine add someone/grown --workspace runs --run RUN [--candidate ID] [--as MODEL]
+crit engine add someone/grown --package DIR --model CHECKPOINT --context TOKENS [--as MODEL] [--device PROBE]
+crit engine show someone/grown
+crit engine remove someone/grown MODEL
+crit engine export someone/grown MODEL OUT
+crit engine status someone/grown [--library] [--fit [--device PROBE]] [--workspace WORKSPACE]
+crit engine upgrade someone/grown MODEL OUT [--plugin plugins/ID] [--from ROUTE]
+crit engine upgrade someone/grown MODEL --run WORKSPACE [--plugin plugins/ID] [--from ROUTE] [--approved-by NAME]
+crit engine upgrade someone/grown MODEL --finish --run WORKSPACE [--candidate ID]
+crit engine list
+```
+
+`ENGINE` is a folder, or `OWNER/NAME` in the engine store (`--store`, default `PROJECT/engines`), which crit serve
+`--engine OWNER/NAME` serves ([serving](SERVING.md#installed-engines)); the first `add` makes it. A run's sealed
+candidate (its selected one unless `--candidate` names another) becomes a route with the run's checkpoint, the
+manifest of its files, its context and headrooms and the GPU of its device file; a package becomes one with the
+checkpoint `--model` names (every file hashed), the context `--context` gives, settings.toml's headrooms and the GPU of
+`--device` (else settings.toml's device), after `check_package` finds it an engine for that checkpoint. A route is named
+by its model as crit-hub names a checkpoint (`--as`; default the model id of the engine's route of that checkpoint
+where it has one, so `--replace` finds it, else the checkpoint folder's name). In a store, a checkpoint or
+drafter in the store's `models/` and the store's engine a run built onto are recorded by their store folders, never by
+an absolute path, so a moved store still serves; a checkpoint outside the store keeps its path. The compiled kernels the run
+kept beside its sealed package (`crit plugins compile PACKAGE --out RUN_ROOT/compiled`) join the route as its
+`compiled/`, so its first start on a machine like the run's compiles nothing; the sealed package stays as it is and
+the route's origin records what was carried.
+
+A model may have several routes side by side, each its own run and certification: a `fast` route measured for speed,
+an `exact` one in preserve mode, a long-context one. `--route NAME` names one; its key is `MODEL:NAME` (its folder
+`routes/MODEL~NAME/`, as a Windows file name holds no colon), while a model's unnamed route is keyed `MODEL`. Named
+routes share the pool's bytes like any others and follow the same growth rule; `remove`, `export`, `upgrade` and
+`status` take the route's key.
+
+The growth rule: adding a model adds a route and may add files to the pool, and never changes a byte another route
+pins. crit checks it by comparing every other route's digest before and after the merge and refuses the merge
+otherwise, so a route's certification can never be invalidated by a model added later. A model-specific change to a
+shared plugin is a new plugin that `extends` it, and a newer library version of a shared plugin is a second set of
+bytes in the pool that only the new route pins. A model that has a route keeps it: a new version of it is a route
+upgrade, `--replace`, made after its candidate's checks and Eval, and the new route records the digest it
+replaces. `crit engine remove MODEL` drops the route and deletes every pool file and materialised package no other
+route pins.
+
+A route's per-GPU layer is one GPU, since kernel tuning, measured decisions and compiled kernels belong to the GPU they
+were swept and measured on: its tuning tables (the folder configuration `kernel_tuning` names), its decisions record
+(configuration `decisions`, else `decisions.json`) and its compiled kernels (`.so`, `.cubin`, `.ptx` and their kind,
+`crit.engine.routes.gpu_layer`). The rest, its plugins, their sources and its configuration, is portable. The engine
+records the GPU of its first route; a route measured on another GPU is that GPU's version of the route, keyed
+`MODEL[:NAME]#GPU` (`#rtx-4090`), beside the original and under the same growth rule. crit serve serves each route in
+its version for the machine's GPU (settings.toml's `device`; no device, the original), and refuses one with no version
+for it, naming the port. `crit engine port ENGINE ROUTE OUT [--device PROBE]` writes the route's portable part, every
+file but its per-GPU layer, with a configuration that names no kernel tuning and no decisions record, so it loads on
+the new GPU with the kernels' default knobs; `crit run create --onto ENGINE` on that GPU, for the route's checkpoint,
+is the port run, which starts from that part ([onto engine](RUN_RECORDS.md#onto-engine)): the same plugins, the
+kernels swept again, the decisions recorded again, `crit serve --check` and a certified Eval, then `crit engine add`.
+
+Routes pin their own plugin versions, so a route added later may pin a newer version of a plugin an older route
+shares. `crit engine status` says, per route, which plugins it pins (`plugins/<id>`, and `plugins/_sources/<folder>`
+for code they import) are the pool's newest version (the bytes of the most recently added route that holds the plugin)
+and which lag, with the route that holds the newest and the files an upgrade would touch, and which other routes pin
+the same bytes; `--library` adds how each route's plugins stand to crit's library, as `crit plugins status` says for
+a package. A route that lags keeps serving its pins. Moving it is a deliberate, staged step: `crit engine upgrade
+ENGINE MODEL OUT` writes the route's package with the lagging plugins (or only those `--plugin` names) replaced by
+the newest version, and prints the steps that follow. The package becomes a new candidate in the route's run, whose
+parent is the certified one; its plugin tests and `crit serve --check --data` take minutes, `crit eval ab` compares it
+with the route, and a certified Eval runs only when the card's numbers should change. Then `crit engine add ENGINE
+--run RUN --candidate ID --replace` moves the route, which records the digest it replaces. `crit engine upgrade
+ENGINE MODEL --run WORKSPACE` makes it a candidate of the route's own run instead
+([feeding an improvement back](#feeding-an-improvement-back)).
+
+`crit engine add --run` keeps the run's measurements that hold for the route in the engine's `measurements/`: the
+Eval, `serve --check` and A/B of its package, and the plugin tests of the plugin closures it pins
+([reusable measurements](RUN_RECORDS.md#reusable-measurements)). `crit engine status` counts, per route, the kept
+measurements that hold for it as it is; `crit engine upgrade` says what the upgrade invalidates and what it keeps:
+the route's Eval, check and A/B go with its digest, a plugin's tests only where its closure changed, and every other
+route keeps all of its.
+
+#### Feeding an improvement back
+
+A route built later often improves a plugin the engine's older routes share: the second model's run tuned a sampler, a
+kernel or a scheduler, and measured it. That improvement can go back to every route that pins the plugin, so each
+model the engine gains can make its other routes better. `crit engine status` names it: per route, `offers` lists each
+plugin another route holds in other bytes, the route it comes from, the version (the sha of its files) and that
+route's evidence for it (`crit.engine.improve`): the Eval and A/B kept for that route as a whole, the plugin tests of
+that version's closure, and the rows of the ablations its run kept (`candidates/ID/logs/ablation-*.json`) that name the
+plugin, with the change it made in that engine. An offer is `measured` when it has evidence, `unmeasured` when it has
+none (a newer version is never an improvement by being newer), and `declined` when this route already took that version
+on that evidence and did not qualify; new evidence offers it again. `improvements` names the measured offers. `--fit`
+checks each offer without the GPU: the route's package with the other version, Core's `check_package` against the
+route's checkpoint and the device (`--device`, else settings.toml's).
+
+`crit engine upgrade ENGINE ROUTE --from SOURCE --run WORKSPACE` makes the improvement a candidate of the route's run,
+under crit run's rules. It writes the route's package with SOURCE's versions of the plugins they differ in (or those
+`--plugin` names) into `work/upgrades/`, copies SOURCE's evidence beside it, and writes the plan: `upgrade`, the route (its candidate takes the certified Eval whatever its rung), a lever per swapped
+plugin (`upgrade-ID`), its change cited `measured:` from the copied ablation where one measured it, an estimate of no
+change otherwise (said in the result), and a forecast moved from the parent's newest Eval by the measured changes. The
+parent is the route's candidate. The plan is recorded through crit run's own checks (`crit run plan`); one they refuse
+(the parent not on the ladder, a review owed, a lever without a measured change where one is needed) stays as a draft
+beside the package, with the refusal and the step that records it once completed. A recorded plan becomes the
+candidate, and `crit run next` names its steps. The candidate takes a budgeted candidate: a run that is stopped or has
+used its segment's budget takes one only with the user's approval, `--approved-by NAME`, which opens a segment of one
+candidate (`crit run resume --candidates 1`) and records who approved it; without it the result says so and records
+nothing. The engine's `upgrades/ROUTE.jsonl` records each upgrade started and finished.
+
+The candidate's measurements reuse what still holds ([reusable measurements](RUN_RECORDS.md#reusable-measurements)):
+the plugin tests of every plugin whose closure the swap leaves unchanged. The swapped plugins' tests, `crit serve
+--check` and every Eval part are measured again, as each of them measures the loaded engine and the swap changes it;
+the result's `measurements.reuse` says which. The normal certified Eval rules decide whether it qualifies.
+
+`crit engine upgrade ENGINE ROUTE --finish --run WORKSPACE` closes it. A plan crit run refused at the upgrade, completed
+and recorded by hand, keeps its `upgrade` field, and its candidate is the one finished. Once the candidate is selected in its run, the
+route moves onto it, as `crit engine add --replace` does: the route records the digest it replaced, and its origin's
+`improved_from` names each plugin, the route it came from and its version. A candidate sealed without qualifying leaves
+the route as it was and is recorded `not_qualified` with the versions and the evidence it was judged on, so status
+does not offer them again until new evidence arrives. A candidate still open is told its next step.
 
 ### Memory
 
@@ -1269,9 +1424,10 @@ own):
 | Lanes (`max_concurrency`) | Core's | `steps.lanes(bound)`: `LANES` (4), at most the model's bound (the most it takes) and the caller's cap on the requests Core holds (crit serve's `--max-concurrency`, at least 2 since every engine batches). The model sizes what a lane holds (recurrent states, a captured round's rows, draft buffers) for the answer, and its info reports it. |
 | Waiting places (`max_pending`) | Core's | `steps.pending(bound, lanes)`: `PENDING` (2), at most the model's bound, within the cap less the lanes. Core's runtime orders them by [priority](../inference/core/src/runtime/README.md#request-priority). |
 | The prompt spans | Core's | `steps.calibrated(plugin, chunk, key=, measure=, ...)`: Core settles the model's three timed prompt steps as the plugin's decision `spans` (recorded like any other), fits them (`fit`) and gives the budget; a step's bound is `steps.seconds(bound)`, at most `SECONDS` (three quarters of the cancel grace), the model's tighter where it names one. |
+| The most prompt rows a step takes (`prefill_chunk`) | Core's, within the model's bound | `steps.chunk(bound)` is the most Core would take (`CHUNKS`, up to 4,096); `calibrated(..., chosen=True)` then takes the longest of them whose step at position 0 the three timed steps predict within `STALL` (0.3 of the grace: what a cancel or a reply decoding beside the prompt waits for) and whose temporaries take at most `CHUNK_SHARE` of the device's memory and `CHUNK_ROOM` of what is free. A configuration that names a chunk pins it. |
 | The activation reserve | Core's | Planned before load from the model's need (`steps.activations(need)`, `ACTIVATIONS` without one); once the warm requests ran Core keeps its measured step arena free and the givers take the rest. |
 | The release threshold | Core's | `steps.release()` at a prompt's or a request's end, below `steps.threshold()`: the configuration's `release_below_mib` (0: never), else the device's headroom and the step arena, what the next step needs free. A model plugin releases through it and keeps no threshold of its own. |
-| Vocabulary, positions, the most prompt rows a step takes (`prefill_chunk`), the most tokens a row reports (`max_row_tokens`), page size, whether it chunks or runs prefill passes, captured rounds and prompt buckets, prompt-cache entries | The model's | Facts and limits of the model plugin and its slots, reported in its info: Core schedules within them. |
+| Vocabulary, positions, the most tokens a row reports (`max_row_tokens`), page size, whether it chunks or runs prefill passes, captured rounds and prompt buckets, prompt-cache entries | The model's | Facts and limits of the model plugin and its slots, reported in its info: Core schedules within them. |
 
 The context is the caller's (a run's KV capacity, a measurement's lower context); a model plugin's own context
 option applies only where a load names none. A model plugin that states no `step_contract` (an engine's older copy)
@@ -1611,7 +1767,7 @@ each result counting its rounds and accepted drafts.
 ### Captured prompt chunks
 
 A model plugin runs a sequence's short prompt chunk as one captured graph through Core's
-`crit_plugins.prompt_graphs.PromptGraphs(forward, device=, buckets=, parts=, uses=, pools=, extra_parts=, history=)`:
+`crit_plugins.prompt_graphs.PromptGraphs(forward, device=, buckets=, parts=, uses=, pools=, extra_parts=, history=, next_pools=)`:
 `forward(batch)` is the chunk's forward over a `PromptBatch` (the chunk's tokens first, then padding to the bucket,
 `valid_t` marking the real ones, positions frontier + i for all), the same prompt arithmetic as the model's eager
 path, its output (a tensor, or several in a tuple or list) at fixed addresses. `prepare()` captures every bucket at load (16, 64, 128 and 512 tokens by
@@ -1622,7 +1778,9 @@ the batch's device tensors only and its padding changes no state; pools stage th
 A forward that reads each token's id with the ids before it (hashed n-grams) asks a `history`: the batch then carries
 that many of the sequence's ids ahead of the chunk (`run(sequence, frontier, tokens, before=)`), and
 `batch.windows(count)` is each token's window of `count` ids, -1 before the sequence's first token, a view of the
-batch's buffer.
+batch's buffer. A forward that also writes a draft layer's keys and values, a position's from the token after it, names
+that layer's pools `next_pools`: the driver then keeps a second batch, `next`, with the same bucket and frontier and the
+tokens from the chunk's second on (`run(..., after=)` gives the one past its end), which stages and settles those pools.
 Core chooses the bucket, by the chunk's length alone and never by a time: a replay gives exactly what the eager path
 gives for the same padded chunk, and the unpadded eager path's output only where every plugin's prompt form keeps a
 row's bits whatever the padding, so the chunk's length must decide which arithmetic it runs. An engine that wants its
@@ -1781,7 +1939,7 @@ where none does, each with its torch fallback ([kernels and plugins](#kernels-an
 | `kv_cache` | `attention-state` | A paged KV pool of every sequence: BF16, FP16, FP32 and FP8 E4M3 pages with the layer's scales (static ones from the checkpoint through `kv:scales`), FP8 E4M3 (`fp8:row`), INT8 or NVFP4 (`nvfp4`, quality mode speed's: E2M1 codes with an E4M3 scale per 16 values) pages with one scale per position and KV head, copy-on-write forks, pools of keys only and rows at chosen slots (`kv:keys`); rows of up to its `window` tokens read as window rows; with `step_rows`, a step's slots and window rows' metadata in device buffers at fixed addresses, so a model replays its decode steps from CUDA graphs; round slots for captured rounds (up to `round_rows`, pages reserved at bind, slots computed and lengths committed on the device) and prompt buffers for captured prompt chunks; over FP8 and INT8 pages a fresh buffer of a prompt chunk's own 16-bit keys and values (`fresh_mib`, off by default: 0 reads the chunk from the pages, which keeps a scored continuation on the served decode's reads; facts `prompt_kv`, `prompt_kv_fresh_tokens`); its unused pages lent to a device expert cache (`spare`, `lendable()`, `on_reserve()`); pools of sliding-window layers whose sequences are rings of pages (`kv:sliding`: `sliding`, `span`, `positions`; fact `kv_sliding_bytes_per_sequence`); pages written by crit's kernel paged-kv-attention where it loads; `kv_bytes_per_token` in its facts |
 | `attention` | `softmax-attention` (base), `partitioned-attention` | Each row's queries over its sequence's pages read in place (one device form, attention-state's code/device_attention.py): FlashInfer's paged prefill over 16-bit and FP8 prompt rows when FlashInfer is installed (the KV split pinned, so a row does not depend on the rows beside it); decode and verify windows of every page type through crit's kernel paged-kv-attention's split-KV reader (KV partitions walking each row's length on the device, merged by their log-sum-exps; block lists take PIECE_PARTITIONS in every launch, so prompt, step and round rows sum a list in one order), in a step as in a captured round, so a decode row's bits are the same in both and plain, log-probability and replay requests decode what a drafted round decodes (softmax-attention's `decode: flashinfer` reads a step's window rows with FlashInfer's decode instead, for engines that decode in steps only), with tree masks and block lists; fp8:row and INT8 prompt rows through its prompt reader; otherwise the rows gathered and torch's SDPA, or a masked softmax over the page tables that captures in a CUDA graph. Captured prompt chunks read the staged prompt table on the device. `prompt_reader`: `prefill` (the default) reads prompt rows through a prompt reader, the fastest and another reduction than decode rows'; `decode` reads a step's prompt rows and captured chunks in the decode's reduction (window rows of up to 64 columns through the split-KV reader, or its torch fallback), so a scored token equals the same token served, bit for bit (facts `prompt_reads`, `served_vs_scored`). `prompt_precision` (default `16-bit`; `int8`, `int8-fp8`, `fp4-fp8` in quality mode speed only, never chosen by itself) reads prompt chunks through paged-kv-attention's `low-prefill` (SageAttention2's INT8 Q K^T over smoothed keys and FP8 P V, row-exact) where its feature check serves the pool, the 16-bit prompt reader elsewhere (attention-state's README, "Low-precision prompt chunks"); a model plugin takes it through the attention slot, with no option of its own. partitioned-attention is the same on one GPU, with log-sum-exps and `merge` for partials of other devices |
 | `projections` | `projections-dense` (base), `quantized-projections`, `host-expert-arithmetic` (cpu) | BF16 matrices (`out_dtype` FP32 for logits, on the CPU too). quantized-projections: stored BF16, FP8 (per channel or tensor), MXFP8, NVFP4 and AWQ / GPTQ INT4 matrices (INT4 with a zero point a group, repacked at load); with `prompt_gemm: native` the quantized prompt GEMMs on crit's own kernels, and with `auto` (the default) only where they measured faster than the provider path; MXFP8 checkpoints' own activations with `mxfp8_activations: mxfp8`; prompt rows through cuBLASLt (torch's scaled matmul) with FP8 or NVFP4 activations, or with 16-bit activations on the matrix decoded a chunk of rows at a time (BF16, FP16 accumulation or FP8 rows by `prompt` and `prompt_roles`; FP8 matrices' W8A16 with `fp8_activations: bf16`); with `prompt_gemm: pinned` every format's prompt GEMMs on one split-K-free cuBLASLt algorithm per shape and format, chosen at load (pinned-gemm), and with `fixed_tiles` the BF16 and weight-only ones through fixed-tile-gemm, so a prompt row's bits are the same at every prompt length, chunk and padded bucket (`row_invariance` `prompt_rows`); decode rows (up to `decode_rows`, 16) through mma-rows' tensor-core tile or decode-gemv's GEMVs at the prompt rows' activations (`decode_activations: prompt`) or 16-bit ones, each row's bits alone and batched; short prompts through the tile as far as it measured faster (`tile_rows: auto`); every call path of a matrix run once at load, so no request compiles; the prompt arithmetic of every format in its facts (`prompt_arithmetic`); draft-only matrices re-encoded at load (`encode`). host-expert-arithmetic: stored NVFP4 / INT4 matrices weight only (the FP32 order) or W4A4 / W4A8 (the integer block order) on the CPU, BF16 a row at a time, every row's bits those of the row alone at any count |
-| `recurrence` | `sequential-recurrence` (base), `recurrent-state-recovery`, `householder-recurrence` | Every sequence's FP32 state and convolution window in a pool; decode tokens and verify windows of a step or a captured round in one column-scan launch (recurrent-scans where installed, else torch), the accepted prefix kept on the device (`commit`: deferred, checkpoints or recompute); prompt rows of up to `exact_rows` tokens (a stated value, 512 by default: the largest default prompt bucket; 0: none) through the same scan, so their bits are a decode's, and longer ones through fla's chunked kernel (sequential-recurrence; each of its autotuned Triton kernels pinned to one stated tile, `FLA_TILES`, since fla's autotune picks among tiles of other bits) or recurrent-scans' two-pass prefill (recurrent-state-recovery); which one a chunk runs and on which tiles follows from the configuration, never from a timing (a model whose chunk grid stays within `exact_rows` keeps every prompt row exact and a prefix's rows equal to the whole prompt's); householder-recurrence: a gated DeltaProduct layer's `steps` updates a token as those rows over sub-tokens, its state pool counting sub-tokens and its convolution window tokens |
+| `recurrence` | `sequential-recurrence` (base), `recurrent-state-recovery`, `householder-recurrence` | Every sequence's FP32 state and convolution window in a pool; decode tokens and verify windows of a step or a captured round in one column-scan launch (recurrent-scans where installed, else torch), the accepted prefix kept on the device (`commit`: deferred, checkpoints or recompute); prompt rows of up to `exact_rows` tokens (by default -1: the model's longest prompt span once it tells it, at least 512, so every span runs the scan and a prefix's rows equal the whole prompt's whatever prefill_chunk a route pins; a stated value otherwise, 0: none) through the same scan, so their bits are a decode's, and longer ones through fla's chunked kernel (sequential-recurrence; each of its autotuned Triton kernels pinned to one stated tile, `FLA_TILES`, since fla's autotune picks among tiles of other bits) or recurrent-scans' two-pass prefill (recurrent-state-recovery); which one a chunk runs and on which tiles follows from the configuration, never from a timing (a model whose chunk grid stays within `exact_rows` keeps every prompt row exact and a prefix's rows equal to the whole prompt's); householder-recurrence: a gated DeltaProduct layer's `steps` updates a token as those rows over sub-tokens, its state pool counting sub-tokens and its convolution window tokens |
 | `router` | `topk-router` (base) | Softmax or sigmoid routing, correction bias, group limits, renormalization: one launch of crit's kernel topk-routing where it loads and the rule has no group limit, torch otherwise; capture-safe (a row of NaN logits still picks valid distinct experts, NaN ranking below -inf) |
 | `experts` | `experts-reference` (base), `expert-offload`, `grouped-experts`, `host-expert-tier` (cpu), `heterogeneous-expert-dispatch` | expert-offload: experts larger than the device in one plugin, the model calling it as for experts that fit (begin, load, open, forward), its decision tree placing them on the device, in host memory behind a device cache in every byte the device has free while the engine serves, or in a file, misses computed by the CPU tier while the link copies them in beside the round (or copied over the link), prompt chunks staged, a diagnosis in its telemetry. experts-reference: the routed SwiGLU block over the experts' dense matrices, FP64 products in fixed chunks, capture-safe. grouped-experts: each expert one bundle in its stored format (bf16, fp8 channel or block, nvfp4 W4A16, or with `activations: nvfp4` each NVFP4 layer as its stored matrices declare, W4A4 where they carry input scales, int4, mxfp4), the routes grouped by expert on the device over the plugin's bundles or a residency cache's slot store, through crit's kernel grouped-experts or its torch fallback; a route's bits independent of the rows beside it and of decode against prompt; a long prompt chunk runs in parts, each combined into its tokens' rows as it goes, one prompt workspace serving the shorter prompt-sized calls of its shape. host-expert-tier: NVFP4 W4A4 / INT4 W4A8 experts in host-expert-arithmetic's declared integer block order on the CPU (a native tier built at load over a pinned worker pool, or torch with the same bits). heterogeneous-expert-dispatch: on CUDA, the routes an expert cache sends to the CPU (slot -2) computed by host-expert-tier's tier and joined inside the stream through one of the host's handoffs, the split never changing a bit |
 | `expert_residency` | `device-expert-cache` | The directory on the device (`experts:cache`): one capture-safe plan launch and one fill launch per routed layer (a slot table: slot, -1 not routed, -2 the CPU tier), fills by SM loads from a registered host store, prompt chunks through a copy-engine ring that never admits, a KV pool's unused pages as slots, clock or ranked policy, telemetry and per-row counters through `count_round`; the same cache over opaque byte rows of the model's own layout (`experts:rows`: `row_store`, `row_cache`, read back by `cache.rows()`) |
@@ -1856,7 +2014,7 @@ decodes (a drafter, copied drafts, a draft width, a vocabulary subset) can look 
 long prompts or other languages. `--data EVAL_DATA` adds crit-eval's speed cases and held-out prompts to every
 variant (`eval:ID`, `eval:heldout:ID`): each request is the case's messages at the model's sampling as Eval sends them,
 `--seeds N` requests each (default 3, one seed apiece where the package declares seeded sampling), and the report
-judges each plugin on their geometric mean with the run's cases. Use it on every ablation of a drafting engine.
+judges each plugin on their geometric mean with the run's cases (prefill on Eval's long prompts alone). Use it on every ablation of a drafting engine.
 
 `--set PLUGIN.OPTION=VALUE[;PLUGIN.OPTION=VALUE...]` (repeatable) serves an option variant `set:...`: the full
 selection with those options changed, on the same cases. With `--set` and no `--variant`, only `full` and the option
@@ -1888,10 +2046,11 @@ the report of the variants it served and leaves the rest unmeasured.
 
 The report, `candidates/ID/logs/ablation-ATTEMPT.json`, holds each variant's per-case medians (decode and prefill
 tokens per second, time to first token, tokens per round) and warmup requests, their geometric mean over the cases
-with the time per decode round they give, its crit smoke items, and a row per plugin. Its prefill is measured on the
-cases' own prompts, often a few hundred tokens: a prompt-path change that pays on long prompts (Eval's certified
-prefill is measured at long contexts) can look neutral there. `--data` adds Eval's speed cases, whose prompts reach
-further; judge a prompt-path change on those or on an Eval of the candidate.
+with the time per decode round they give, its crit smoke items, and a row per plugin. Prefill is scored as Eval scores
+it: with `--data`, over the long prompts of Eval's protocol (`speed.prefill_cases`) alone, which the variant's
+`prefill_cases` names; the short prompts count in the time to first token. Without them it is the mean over the run's
+own cases, often a few hundred tokens long, where a prompt-path change that pays on long prompts can look neutral:
+judge one with `--data` or on an Eval of the candidate.
 
 | Field | Meaning |
 | --- | --- |
@@ -1899,6 +2058,7 @@ further; judge a prompt-path change on those or on an Eval of the candidate.
 | `alone` | `only:ID` against `base`: what it adds on its own |
 | `breaks` | crit smoke tests that fail with it and pass without it (`load` when the engine only loads without it) |
 | `verdict` | `breaks`, `pays` (better by more than the noise, 3%, on some KPI and worse on none; with `--rounds`, better in every round and by more than 0.5% in their median), `slows`, `trades` (better on one KPI, worse on another), `neutral` or `unmeasured` |
+| `prefill_cases` | The change of prefill on each prompt it is scored over, `in_engine` and `alone` |
 | `paired` | With `--rounds`: each KPI's change in every round, `in_engine` and `alone` |
 | `judged` | The KPIs the verdict read (below: the time per decode round in place of decode where both variants draft) |
 

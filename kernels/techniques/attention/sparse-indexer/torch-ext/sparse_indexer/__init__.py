@@ -59,6 +59,7 @@ __all__ = ["block_plan", "own_block", "pooled_keys", "scores", "select", "topk"]
 OWN_BLOCK = ("topk", "select")
 
 FP8 = torch.float8_e4m3fn
+PROGRAMS = 8192   # score_kernel's programs a launch, past which a program takes several blocks of keys (scores)
 _KNOBS = {}
 
 # The scores, the selects and own_block launch as programmatic dependents where the device has it: each waits for
@@ -138,10 +139,13 @@ def scores(q, keys, weights, ends, *, key_scales=None, scale=None, out: Optional
     while group % tm:      # a program's tokens are of one group (TM is a speed knob: no bit follows it)
         tm -= 1
     bn = int(k["BN"])
-    grid = (triton.cdiv(t, tm), triton.cdiv(n, bn))
+    # A program a block of keys, or, where that is more than PROGRAMS, one for every stripes-th block: a store's room is
+    # mostly blocks past every token's end, and a program that finds nothing to do still costs its launch.
+    rows, blocks = triton.cdiv(t, tm), triton.cdiv(n, bn)
+    grid = (rows, min(blocks, triton.cdiv(PROGRAMS, rows)))
     _kernels.score_kernel[grid](
         q, keys.view(torch.uint8) if fp8 else keys, key_scales if fp8 else ends, ends if weights is None else weights,
-        ends, out, slots if slots is not None else ends, t, n, group,
+        ends, out, slots if slots is not None else ends, t, n, grid[1], group,
         float(scale if scale is not None else d ** -0.5), q.stride(0), q.stride(1), keys.stride(0),
         0 if weights is None else weights.stride(0),
         out.stride(0), slots.stride(0) if slots is not None and slots.dim() == 2 else 0,

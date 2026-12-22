@@ -46,18 +46,24 @@ PreparedPrompt(ids), without the chat template or prepare_prompt. Every Resident
 conversation to the ids a reply prefills (its template_kwargs and continue_final_message included) and detokenizes
 ids (chat-tokenize-v1, which capabilities() declares): crit serve's /tokenize, /detokenize, /apply-template and
 /v1/messages/count_tokens call tokenize(), render() and detokenize() on their own thread, beside generation, so they
-read only the tokenizer and the chat template. A ResidentChat whose replies reason (a reasoning format, from
+read only the tokenizer and the chat template. A request may carry its own chat template ("chat_template", a Jinja
+source; chat-request-template-v1, which capabilities() declares): its prompt renders with that template in place of the
+model's, and its reply's calls and reasoning are parsed in the formats that template teaches, so a client that fixes
+the template (crit Eval sends the one its data was prepared with) gets the same prompts whatever template the server
+renders other requests with. A ResidentChat whose replies reason (a reasoning format, from
 reasoning_format or the chat templates) ends the reasoning at a budget (chat-thinking-budget-v1, which capabilities()
 declares where the templates teach a format): with limits.thinking_tokens a generation stops where the reasoning
 would pass it, the reply gets the format's closing marker and generate_prepared continues from the prompt plus the
 reply so far, within the same output cap.
 """
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import array
 import base64
 import sys
+import threading
 
 # DRY's request fields (Core's sampling rules, inference/core/src/sampling/README.md#dry): its breakers come as pieces
 # of text, which ResidentChat turns into the token ids Core's law takes (dry_breaker_ids).
@@ -100,6 +106,12 @@ PREDICTION_CAPABILITY = "chat-prediction-v1"
 CONTINUE_CAPABILITY = "chat-continue-v1"
 COMPLETION_CAPABILITY = "completion-v1"
 TOKENIZE_CAPABILITY = "chat-tokenize-v1"
+# A request's own chat template ("chat_template", a Jinja source of at most MAX_TEMPLATE_BYTES) renders its prompt in
+# place of the model's, and its reply is parsed in the formats that template teaches. A ResidentChat keeps the last
+# REQUEST_TEMPLATES of them compiled.
+REQUEST_TEMPLATE_CAPABILITY = "chat-request-template-v1"
+MAX_TEMPLATE_BYTES = 1 << 20
+REQUEST_TEMPLATES = 8
 # A request with limits.thinking_tokens ends the reply's reasoning there with the format's closing marker.
 THINKING_BUDGET_CAPABILITY = "chat-thinking-budget-v1"
 # The tokens a step of a repeated reasoning format's reply past its thinking budget, where the sampler cannot bias the
@@ -132,9 +144,11 @@ TOP_LOGPROBS = 20  # the most alternatives per token a request asks for (OpenAI'
 MIN_LOGPROB = -9999.0  # what a zero probability reads as, as OpenAI reports it (JSON has no infinity)
 TEMPLATE_KWARGS_CAPABILITY = "chat-template-kwargs-v1"
 # The chat-template variables a request may set (chat-template-kwargs-v1) and the values each takes: the thinking
-# switches chat templates read (enable_thinking or thinking) and a reasoning effort (reasoning_effort).
+# switches chat templates read (enable_thinking or thinking) and a reasoning effort (reasoning_effort), in any of the
+# names templates declare (some take xhigh, others max); a template that refuses a value it
+# does not declare fails the request with its own message.
 TEMPLATE_KWARGS = {"enable_thinking": (False, True), "thinking": (False, True),
-                   "reasoning_effort": ("low", "medium", "high")}
+                   "reasoning_effort": ("low", "medium", "high", "minimal", "xhigh", "max")}
 
 
 def dry_breaker_ids(tokenizer, pieces):
@@ -232,7 +246,7 @@ def forces_calls(text, tool_format=None):
 
 def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=None, images=False, concurrent=False,
                  logprobs=False, score=False, plain=False, grammars=False, constraints=False, continuation=True,
-                 completion=None, tokenize=True, reasoning_format=None, prompt_cache=False):
+                 completion=None, tokenize=True, reasoning_format=None, prompt_cache=False, request_template=True):
     """The serving capabilities a package built on ResidentChat declares, for a model's ModelText and the package's
     own `tool_format` (ResidentChat.tool_format) and `reasoning_format` (ResidentChat.reasoning_format), if any; a
     reasoning format, its own or the one the templates teach, declares chat-thinking-budget-v1, and False declares
@@ -245,7 +259,8 @@ def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=Non
     The TEMPLATE_KWARGS the chat templates read are declared with chat-template-kwargs-v1. Every ResidentChat fits
     its output to the context (chat-fit-output-v1) and takes a request's predicted reply (chat-prediction-v1: drafts
     for an engine that sets ResidentChat.predicts, unread by any other). prompt_cache: it sets ResidentChat.prompt_cache and its
-    generate_tokens takes prompt_cache (chat-prompt-cache-v1)."""
+    generate_tokens takes prompt_cache (chat-prompt-cache-v1). request_template False: its prompt_ids() override
+    renders its own prompt, so a request's chat_template (chat-request-template-v1) would not reach it."""
     unknown = sorted(set(sampling) - set(SAMPLING))
     if unknown:
         raise ValueError("Unknown sampling fields: " + ", ".join(unknown))
@@ -255,6 +270,7 @@ def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=Non
     result += [CONTINUE_CAPABILITY] if continuation else []
     result += [COMPLETION_CAPABILITY] if (not images if completion is None else completion) else []
     result += [TOKENIZE_CAPABILITY] if tokenize else []
+    result += [REQUEST_TEMPLATE_CAPABILITY] if request_template else []
     result += [IMAGES_CAPABILITY] if images else []
     result += [CONCURRENT_CAPABILITY] if concurrent else []
     result += [LOGPROBS_CAPABILITY] if logprobs else []
@@ -606,6 +622,14 @@ def served_sampling(defaults, request, applied):
     return {**served, **request}
 
 
+class _TemplateView:
+    """A request's own chat template (ResidentChat._view): the model's text with that template as its only one, and
+    what ResidentChat finds the template teaches, kept under the names it keeps them under for the model's own."""
+
+    def __init__(self, text):
+        self.text = text
+
+
 # The prompt-token caches of the process by the identity (path and sha256) of the files the text layer read, so every
 # ResidentChat of one tokenizer shares one: they hold tokenizer output only, bounded per cache.
 _PROMPT_TOKEN_CACHES = {}
@@ -633,7 +657,8 @@ class ResidentChat:
     crit_core.text.LoopDetector options) ends a reply that has settled into repeating one span exactly, through the
     generator's cancelled(), as "stop" with the tokens so far; a grammar-constrained reply is never cut. Off (None)
     by default. A request takes the model's own sampling for the fields it does not set (served_sampling): the
-    served default is the run's frozen recon's, else generation_config.json's."""
+    served default is the run's frozen recon's, else generation_config.json's. A request's "chat_template"
+    (chat-request-template-v1) renders that request with its template in place of the model's (_view)."""
     sampling = ()
     logprobs = False
     scores = False
@@ -692,6 +717,7 @@ class ResidentChat:
         # The served default sampling: what the run's recon froze, else the model's generation defaults as read.
         frozen = (self.configuration.get("recon") or {}).get("sampling")
         self.default_sampling = dict(self.text.generation.sampling_defaults() if frozen is None else frozen)
+        self._views, self._views_lock = OrderedDict(), threading.Lock()   # request templates (_view), shared by copies
         self.kept_special = None   # tool-marker special tokens, found on the first request with tools
         self.calls_format = None   # tool_format, else the template's registered format, found with them
         unknown = sorted(set(self.sampling) - set(SAMPLING))
@@ -778,11 +804,12 @@ class ResidentChat:
 
     def prompt_ids(self, request):
         messages, tools, variables = self._chat_template(request)
+        text = self._text(request)
         if not request.get("continue_final_message"):
-            return self.text.encode_chat(messages, tools=tools, **variables)
+            return text.encode_chat(messages, tools=tools, **variables)
         from crit_core.text import TextError
         try:
-            return self.text.encode_chat(messages, tools=tools, **variables)
+            return text.encode_chat(messages, tools=tools, **variables)
         except TextError as exc:
             raise RequestRejected("The model's chat template cannot continue the final message: " + str(exc)) from None
 
@@ -805,11 +832,63 @@ class ResidentChat:
         """The request's template_kwargs: variables of TEMPLATE_KWARGS the chat templates read, each set to a value it
         takes. RequestRejected otherwise."""
         found = request.get("template_kwargs") or {}
-        if found and getattr(self, "_read_variables", None) is None:
-            self._read_variables = template_kwargs(self.text)
+        if not found:
+            return found
+        view = self._view(request)
+        read = self._taught(view, "_read_variables", template_kwargs)
         for name, value in found.items():
-            if name not in self._read_variables or not template_value(name, value):
+            if name not in read or not template_value(name, value):
                 raise RequestRejected(f"The chat template does not take {name} = {value!r}")
+        return found
+
+    def _view(self, request):
+        """The _TemplateView of the request's own chat template (chat-request-template-v1), or None for a request
+        without one: the model's text with that template as its "default", compiled on its first request and kept for
+        the next ones (the last REQUEST_TEMPLATES). RequestRejected for one that is not a template's source or does
+        not compile."""
+        source = request.get("chat_template")
+        if source is None:
+            return None
+        if not isinstance(source, str) or not source.strip():
+            raise RequestRejected("chat_template must be a chat template's source")
+        data = source.encode("utf-8", "surrogatepass")
+        if len(data) > MAX_TEMPLATE_BYTES:
+            raise RequestRejected(f"chat_template exceeds {MAX_TEMPLATE_BYTES:,} bytes")
+        import hashlib
+        key = hashlib.sha256(data).hexdigest()
+        if getattr(self, "_views", None) is None:   # a subclass that set up self.text itself
+            self._views, self._views_lock = OrderedDict(), threading.Lock()
+        with self._views_lock:
+            view = self._views.get(key)
+            if view is not None:
+                self._views.move_to_end(key)
+                return view
+        from crit_core.text import ChatTemplates, TextError
+        try:
+            templates = ChatTemplates.from_sources({"default": source}, special_tokens=self.text.tokenizer.special_tokens,
+                                                   clock=None)
+        except TextError as exc:
+            raise RequestRejected("chat_template: " + str(exc)) from None
+        view = _TemplateView(replace(self.text, templates=templates, template_origin="request"))
+        with self._views_lock:
+            view = self._views.setdefault(key, view)
+            while len(self._views) > REQUEST_TEMPLATES:
+                self._views.popitem(last=False)
+        return view
+
+    def _text(self, request):
+        """The text a chat request renders with: its own chat template's (_view), else the model's."""
+        view = self._view(request)
+        return self.text if view is None else view.text
+
+    def _taught(self, view, name, find):
+        """What the chat templates teach, kept under `name` once found (find(text)): on the request template's view,
+        else on the adapter for the model's own templates."""
+        holder = self if view is None else view
+        found = getattr(holder, name, None)
+        if found is None:
+            found = find(holder.text)
+            setattr(holder, name, found)
         return found
 
     def completion_ids(self, request):
@@ -857,7 +936,7 @@ class ResidentChat:
         with refused_text():
             ids = self.prompt_ids(request)
             messages, tools, variables = self._chat_template(request)
-            return self.text.render(messages, tools=tools, **variables), ids
+            return self._text(request).render(messages, tools=tools, **variables), ids
 
     def detokenize(self, ids):
         """chat-tokenize-v1: the text of `ids`, special tokens included."""
@@ -882,6 +961,7 @@ class ResidentChat:
         from crit_core.text.markers import prompt_ends_with
 
         ids, raw = prompt.ids, "prompt" in request
+        view = None if raw else self._view(request)   # a request's own chat template, which its reply is parsed by
         prompt_tokens = len(ids) if prompt.token_count is None else prompt.token_count
         if type(prompt_tokens) is not int or prompt_tokens < 1:
             raise ValueError("Prepared prompt token_count must be a positive integer")
@@ -939,17 +1019,16 @@ class ResidentChat:
             raise RequestRejected("This engine keeps no reply to a response_format (chat-constraints-v1)")
         choice = request.get("tool_choice", "auto")
         if request.get("tools"):   # calls only come when tools are offered
-            if getattr(self, "calls_format", None) is None:   # also subclasses that set up self.text themselves
-                self.calls_format = (self.tool_format if self.tool_format is not None
-                                     else template_tool_format(self.text))
-            calls_format = self.calls_format
+            # The package's own format, else the one the templates teach (also for subclasses that set up self.text).
+            calls_format = self._taught(view, "calls_format", lambda text: (
+                self.tool_format if self.tool_format is not None else template_tool_format(text)))
             if calls_format is not None and choice != "none":
                 if choice != "auto" and not (self.grammars and forces_calls(self.text, calls_format)):
                     raise RequestRejected("This engine parses tool calls from free generation: tool_choice must be "
                                           "auto or none")
                 reply = ToolReply(calls_format, request, emit, tokenizer=self.text.tokenizer)
-        thinking = None if raw else self._reasoning_format()
-        kept = self._kept_markers(calls_format, thinking)
+        thinking = None if raw else self._reasoning_format(view)
+        kept = self._kept_markers(calls_format, thinking, view)
         dropped = ((set(self.text.tokenizer.special_ids) - kept) | self.stop_ids) if kept else self.stop_ids
         splitter = None
         boundaries = dict(reply.parser.token_ids) if reply else {}
@@ -1162,30 +1241,29 @@ class ResidentChat:
         except (TextError, UnsupportedConstraint) as exc:
             raise RequestRejected("This engine cannot force the call: " + str(exc)) from None
 
-    def _reasoning_format(self):
-        """reasoning_format, else the reasoning format the chat templates use (None: no split; False disables it)."""
-        if getattr(self, "_thinking", None) is None:
+    def _reasoning_format(self, view=None):
+        """reasoning_format, else the reasoning format the chat templates use (None: no split; False disables it):
+        the model's templates, or a request's own (`view`, _view)."""
+        def find(text):
             chosen = getattr(self, "reasoning_format", None)
-            sources = [self.text.templates[n].source for n in getattr(self.text, "templates", {})]
+            sources = [text.templates[n].source for n in getattr(text, "templates", {})]
             if chosen is False or (chosen is None and not sources):
-                self._thinking = False
-            else:
-                from crit_core.text.reasoning import reasoning_format, template_reasoning_format
-                name = chosen if chosen is not None else template_reasoning_format(sources)
-                self._thinking = reasoning_format(name) if name else False
-        return self._thinking or None
+                return False
+            from crit_core.text.reasoning import reasoning_format, template_reasoning_format
+            name = chosen if chosen is not None else template_reasoning_format(sources)
+            return reasoning_format(name) if name else False
+        return self._taught(view, "_thinking", find) or None
 
-    def _kept_markers(self, calls_format, thinking):
+    def _kept_markers(self, calls_format, thinking, view=None):
         """Special-token ids the reply text keeps: tool-call markers when tools are offered, reasoning markers and
         the message headers the splitter drops."""
-        cache = getattr(self, "_kept_cache", None)
-        if cache is None:
-            cache = self._kept_cache = {}
+        cache = self._taught(view, "_kept_cache", lambda text: {})
         key = (calls_format is not None, thinking is not None)
         if key not in cache:
-            kept = set(kept_special_ids(self.text, calls_format)) if calls_format is not None else set()
+            text = self.text if view is None else view.text
+            kept = set(kept_special_ids(text, calls_format)) if calls_format is not None else set()
             if thinking is not None:
-                kept |= spelled_special_ids(self.text, (thinking.opening, thinking.closing, *thinking.headers))
+                kept |= spelled_special_ids(text, (thinking.opening, thinking.closing, *thinking.headers))
             cache[key] = frozenset(kept)
         return cache[key]
 
@@ -1229,7 +1307,7 @@ __all__ = ["ResidentChat", "PreparedPrompt", "RequestRejected", "ContextExceeded
            "SCORE_CAPABILITY", "PLAIN_CAPABILITY", "PROMPT_CACHE_CAPABILITY",
            "COMPLETION_CAPABILITY", "CONTINUE_CAPABILITY", "FIT_OUTPUT_CAPABILITY", "PREDICTION_CAPABILITY",
            "PREDICTION_FACTS", "TEMPLATE_KWARGS_CAPABILITY",
-           "TOKENIZE_CAPABILITY", "THINKING_BUDGET_CAPABILITY",
+           "TOKENIZE_CAPABILITY", "THINKING_BUDGET_CAPABILITY", "REQUEST_TEMPLATE_CAPABILITY", "MAX_TEMPLATE_BYTES",
            "TEMPLATE_KWARGS", "ENGINE_FACTS", "DRAFT_FACTS", "EXPERT_FACTS", "REQUEST_FACTS", "TOP_LOGPROBS",
            "capabilities", "engine_facts",
            "forces_calls", "chat_prompt", "kept_special_ids", "logprob_row", "clamp_logprob", "ScoreRows",

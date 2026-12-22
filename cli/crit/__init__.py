@@ -1,5 +1,5 @@
 """crit: run records, Kernels, Eval dispatch and the serving API's command line."""
-__version__ = "0.32.0"
+__version__ = "0.33.0"
 
 
 def _models():

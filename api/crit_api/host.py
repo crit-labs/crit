@@ -42,10 +42,13 @@ def close_outcome(report, number=None):
             "message": str(report.get("message") or "")[:4000], "close": number}
 
 
-def start_report(process, files, engine_seconds, engine, model_reused):
+def start_report(process, files, engine_seconds, engine, model_reused, close_seconds=None, free_seconds=None):
     """A load's start as crit serve reports it: its seconds (the host process's own start where this was its first
     load, its model files read and its engine's load), and Core's account of the engine's load (crit_core.start:
-    phases, plugins, what it built, cold), read from the engine's telemetry (load.start); None where it has none."""
+    phases, plugins, what it built, cold), read from the engine's telemetry (load.start); None where it has none.
+    A load that replaced an engine also says what making room took, outside its seconds: close_seconds, closing the
+    engine it replaced, and free_seconds, freeing the other model's weights (a model switch); None where it did
+    neither."""
     core = None
     try:
         report = getattr(engine, "telemetry", None)
@@ -57,7 +60,9 @@ def start_report(process, files, engine_seconds, engine, model_reused):
     seconds = (process or 0.0) + files + engine_seconds
     return {"seconds": round(seconds, 3), "process_seconds": None if process is None else round(process, 3),
             "model_files_seconds": round(files, 3), "engine_seconds": round(engine_seconds, 3),
-            "model_reused": bool(model_reused), "cold": bool((core or {}).get("cold")), "core": core}
+            "model_reused": bool(model_reused), "cold": bool((core or {}).get("cold")), "core": core,
+            "close_seconds": None if close_seconds is None else round(close_seconds, 3),
+            "free_seconds": None if free_seconds is None else round(free_seconds, 3)}
 
 
 def effective_configuration_problem(engine, configuration):
@@ -212,11 +217,15 @@ class Host:
         # Another candidate, or the same one at other limits (a measurement's lower context) or with another
         # configuration (an ablation's variant): the engine is closed and built again; the model's pool, its mapped
         # files and device weights, stays.
+        closing = self.engine is not None
+        made_room = time.monotonic()
         self.detach()
-        began = time.monotonic()
+        closed = time.monotonic()
+        close_seconds = closed - made_room if closing else None
         # The process's own start counts toward its first load only: a later load in this host starts with it running.
-        process = began - BEGAN if self.loads == 0 and self.closes == 0 else None
+        process = closed - BEGAN if self.loads == 0 and self.closes == 0 else None
         model_id = digest(spec['model_manifest'])
+        free_seconds = None
         if self.pool.model_id is not None and self.pool.model_id != model_id:
             # One model at a time: settle leases and free old weights before any
             # new model allocation. A failed fence/free quarantines the host.
@@ -227,6 +236,8 @@ class Host:
             except BaseException:
                 self.blocked = True
                 raise
+            free_seconds = time.monotonic() - closed
+        began = time.monotonic()
         if model_id not in self.pools:
             self.pools[model_id] = ModelPool(self.root / 'models' / model_id, self.host_limit, self.device_limit)
         self.pool = self.pools[model_id]
@@ -291,7 +302,8 @@ class Host:
                 raise ValueError(problem)
         self.identity, self.limits, self.configuration = identity, spec.get("limits", {}), spec.get("configuration")
         self.facts = engine_facts(self.engine)
-        self.start = start_report(process, files, time.monotonic() - began - files, self.engine, not loaded)
+        self.start = start_report(process, files, time.monotonic() - began - files, self.engine, not loaded,
+                                  close_seconds, free_seconds)
         self.loads += 1
         self.status("ready")
 

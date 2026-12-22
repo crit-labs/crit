@@ -274,7 +274,7 @@ class KVPool:
         self._round_start = torch.tensor([[1], [0]], dtype=torch.int64, device=self.device)
         # Captured prompt chunks (prompts:kv_cache): the staged chunk's KV slots (made for the largest bucket at the
         # first stage_prompt) and its sequence's page table, at fixed addresses.
-        self.prompt_slots = None
+        self.prompt_slots, self._prompt_host = None, None   # stage_prompt's buffer and its staging in host memory
         self.prompt_table = torch.full((1, self.table_pages), self.dump, dtype=torch.int32, device=self.device)
         # With a fresh buffer: the staged chunk's first position its attention reads fresh (its frontier, a chunk past
         # the window, a prompt row; else past the bucket: a chunk of up to `window` tokens reads its pages, as the same
@@ -689,8 +689,12 @@ class KVPool:
                 raise RuntimeError("stage_prompt runs outside the graph, before each replay")
             self.prompt_slots = torch.full((batch.tokens_max,), self.dump * self.page, dtype=torch.int64,
                                            device=self.device)
+            pinned = self.prompt_slots.is_cuda
+            self._prompt_host = (torch.empty(batch.tokens_max, dtype=torch.int64, pin_memory=pinned),
+                                 torch.empty(self.table_pages, dtype=torch.int32, pin_memory=pinned),
+                                 torch.cuda.Event() if pinned else None)
         frontier, count = batch.frontier, batch.count
-        slots, table = [], []
+        table = []
         if batch.sequence is not None:
             sequence = batch.sequence
             if sequence in self.slot_of:
@@ -704,17 +708,22 @@ class KVPool:
                 for p in self._indices(frontier // self.page, last // self.page + 1):
                     if self.refs[table[p]] > 1:   # shared with a fork: copy before writing
                         table[p] = self._copy(table[p])
-            slots = [self._slot(table, q) for q in range(frontier, frontier + count)]
             table = self._logical(table, max(self._covered(sequence), math.ceil((frontier + count) / self.page)))
             self.device_tables.pop(sequence, None)
-        host = torch.full((batch.bucket,), self.dump * self.page, dtype=torch.int64)
-        if slots:
-            host[:len(slots)] = torch.tensor(slots, dtype=torch.int64)
-        self.prompt_slots[:batch.bucket].copy_(host)
-        row = torch.full((self.table_pages,), self.dump, dtype=torch.int32)
+        host, row, copied = self._prompt_host
+        if copied is not None:
+            copied.synchronize()   # the last chunk's copies out of the staging
+        host[:batch.bucket] = self.dump * self.page
+        row.fill_(self.dump)
         if table:
             row[:len(table)] = torch.tensor(table, dtype=torch.int32)
-        self.prompt_table[0].copy_(row)
+        if table and count:
+            at = torch.arange(frontier, frontier + count)
+            host[:count] = row[at // self.page].long() * self.page + at % self.page
+        self.prompt_slots[:batch.bucket].copy_(host[:batch.bucket], non_blocking=True)
+        self.prompt_table[0].copy_(row, non_blocking=True)
+        if copied is not None:
+            copied.record()
         if self.prompt_fresh_first is not None:
             self.prompt_fresh_first.fill_(frontier)   # a prompt chunk however short: its own positions fresh
 

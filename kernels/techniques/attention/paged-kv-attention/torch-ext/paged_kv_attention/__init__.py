@@ -115,8 +115,8 @@ def _dependent(device):
 
 __all__ = ["KINDS", "PIECE", "MAX_COLUMNS", "MAX_WIDTH", "EPILOGUES", "Derive", "attend", "derive", "cuda_block",
            "cuda_chunk", "cuda_parts", "cuda_ramp", "cuda_splits", "flash_block", "flash_chunk", "flash_parts",
-           "flash_tile", "head_chunk", "low_prompt", "owner", "partitions", "piece_size", "prefill", "prefill_low",
-           "prefill_rows", "release", "sigmoid_gate", "tile_for", "workspace_floats", "write"]
+           "flash_tile", "head_chunk", "low_prompt", "owner", "partitions", "piece_size", "prefill", "prefill_blocks",
+           "prefill_blocks_bytes", "prefill_low", "prefill_rows", "release", "shares_blocks", "sigmoid_gate", "tile_for", "workspace_floats", "write"]
 
 KINDS = {"bf16": 0, "fp16": 0, "fp8": 1, "fp8:row": 2, "int8": 3, "nvfp4": 4, "nvfp4:decoded": 5}
 # "nvfp4:decoded" (5): nvfp4 rows decoded to the queries' 16-bit type (e2m1 x e4m3, exact) beside their FP32 scales per
@@ -532,7 +532,7 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
            partitions=None, parents=None, blocks=None, block_size=None, out=None, lse=None, workspace=None, piece=None,
            fused=False, fresh=None, vsplit=None, tile=None, num_warps=None, num_stages=None, maxnreg=None,
            flash=False, chunk=None, ramp=None, sinks=None, sliding=0, derive=None, bias=None, gate=None,
-           visible=False):
+           visible=False, regs=None):
     """Decode and verify windows over paged KV (see the module's description).
 
     q [tokens][heads][dim] BF16 or FP16 (FP16 for "fp16" pages); key_pages/value_pages one layer's pages, key_scales/
@@ -555,7 +555,8 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
     shift and first int64 tensors of one element a row, or of one element for every row (a captured chunk's, on the
     device). vsplit: a fused launch's programs per tile, each holding a part of the value columns (default
     FUSED_VSPLIT past 128 value columns, else 1: fewer registers, each recomputing the scores; the same bits). tile,
-    num_warps, num_stages, maxnreg: another launch configuration than tile_for()'s (a measurement's),
+    num_warps, num_stages, maxnreg: another launch configuration than tile_for()'s (a measurement's), regs a block-sparse
+    launch's REGS knob (a measurement's: its tuning's otherwise),
     whose columns keep their bits only where the GPU multiplies it with mma.sync too.
 
     flash: the flash structures instead (structures "flash-window" and "flash-fused", _flash.py): a row's keys in
@@ -734,12 +735,15 @@ def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, column
         rule = (WIDE_WARPS, 1) if max(d, dv) > 256 else (WARPS, STAGES)
         warps = num_warps or _warps(tuned["WARPS"], rule[0], bm, capability)
         stages = num_stages or tuned["STAGES"] or rule[1]
+        regs = int(tuned["REGS"] if regs is None else regs)
         grid = (parts, hkv, R * columns)
         _kernels._sparse_kernel[grid](q, kp, vp, ks, vs, tables, rows, starts, count_ptr, firsts, par, off_ptr,
                                       blocks, blocks.stride(0), k, int(block_size), po, pm, pl, q.stride(0),
                                       q.stride(1), tables.stride(0), tables.shape[1], parts, scale,
                                       float(multipliers[0]), float(multipliers[1]), columns, COLS=columns,
-                                      BLOCK_M=bm, num_warps=warps, num_stages=stages, **common, **_dependent(q.device))
+                                      BLOCK_M=bm, num_warps=warps, num_stages=stages, REGS=regs,
+                                      LIST=max(16, min(1024, triton.next_power_of_2(k))), **common,
+                                      **_dependent(q.device))
         fixed = triton.cdiv(k * int(block_size), piece)
     block_p = triton.next_power_of_2(parts)
     merge = _knobs("merge", key, columns)
@@ -999,13 +1003,14 @@ class _Params(ctypes.Structure):
     """cuda_window.cu's Params, field for field."""
     _fields_ = ([(n, ctypes.c_void_p) for n in ("q", "kp", "vp", "ks", "vs", "tables", "rows", "starts", "counts",
                                                 "firsts", "parents", "offsets", "po", "pm", "pl", "out", "lse", "fk",
-                                                "fv", "fshift", "ffirst", "run", "sync", "sinks", "state", "bias")]
+                                                "fv", "fshift", "ffirst", "run", "sync", "sinks", "state", "bias",
+                                                "list_n", "list_id", "list_in")]
                 + [(n, ctypes.c_longlong) for n in ("stride_qt", "stride_qh", "stride_ot", "stride_oh", "stride_fk",
                                                     "stride_fv", "first0", "ffirst0")]
                 + [(n, ctypes.c_int) for n in ("stride_fr", "tab_stride", "tab_width", "hq", "hkv", "g", "page",
                                                "n_parts", "chunk", "cols", "flags", "page_shift", "block", "group",
                                                "tiles", "merge", "ring", "ramp", "ramp_k", "window", "state_part",
-                                               "extent")]
+                                               "extent", "list_cap", "list_block")]
                 + [(n, ctypes.c_float) for n in ("qk_scale", "k_mult", "v_mult", "pad2")])
 
 
@@ -1013,14 +1018,14 @@ _cuda_libs = {}
 _fused_workspaces = {}
 
 
-def _cuda_lib(device, B=0, **variant):
+def _cuda_lib(device, B=0, L=0, **variant):
     """The CUDA flash tile's library for a variant (query dtype T, page kind, head widths, the caller's warps W, stages
-    S and value split VS or 0, B 1 for launches that add a distance bias), compiled by the build for this GPU on first
-    use."""
-    key = (str(device), tuple(sorted(dict(variant, B=B).items())))
+    S and value split VS or 0, B 1 for launches that add a distance bias, L 1 for prompt chunks over block lists),
+    compiled by the build for this GPU on first use."""
+    key = (str(device), tuple(sorted(dict(variant, B=B, L=L).items())))
     lib = _cuda_libs.get(key)
     if lib is None:
-        lib = _crit_cuda.library(device, B=B, **variant)
+        lib = _crit_cuda.library(device, B=B, L=L, **variant)
         lib.crit_cw_plan.argtypes = [ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
                                      ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.POINTER(ctypes.c_int)]
         lib.crit_cw_plan.restype = ctypes.c_int
@@ -1030,6 +1035,9 @@ def _cuda_lib(device, B=0, **variant):
         lib.crit_cw_merge.argtypes = [ctypes.POINTER(_Params), ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                       ctypes.c_int]
         lib.crit_cw_merge.restype = ctypes.c_int
+        lib.crit_cw_union.argtypes = [ctypes.c_void_p, ctypes.c_longlong] + [ctypes.c_void_p] * 4 + \
+            [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        lib.crit_cw_union.restype = ctypes.c_int
         lib.crit_cw_error.restype = ctypes.c_char_p
         lib.crit_cw_error.argtypes = [ctypes.c_int]
         lib.crit_cw_resident.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -1752,6 +1760,123 @@ def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scale
              num_warps=tuned["WARPS"],
              # A derived chunk holds a block of rows, their partners and keys in FP32: one stage (speed only, the same bits)
              num_stages=1 if derived is not None else tuned["STAGES"] or (3 if int8_qk else 2))))
+    return out
+
+
+def shares_blocks(kind, dim, value_dim, heads, kv_heads, page, dtype, device):
+    """Whether prefill_blocks reads such a prompt chunk: pages of a kind the CUDA flash tile takes, key and value
+    heads of one width of 64, 128 or 256, and a tile of 2 to 64 whole columns. The answer holds at every chunk
+    length: a rule by length would give a prompt's first tokens other bits as the prompt grows."""
+    if kind not in KINDS or dim != value_dim or dim not in CUDA_WIDTHS or dtype not in (torch.bfloat16, torch.float16):
+        return False
+    try:
+        plan = _blocks_plan(kind, dim, heads, kv_heads, page, dtype, device)
+    except (RuntimeError, ValueError, OSError):   # no nvcc, or a GPU the sources or the tile do not fit
+        return False
+    return plan is not None
+
+
+BLOCKS_ROWS = 2048   # the rows prefill_blocks' tile is planned for, whatever the chunk's: a tuning may choose the block and the
+# tile by rows, which would give a prompt's first tokens other bits as the prompt grows
+
+
+def _blocks_plan(kind, d, hq, hkv, page, dtype, device):
+    """(library, entry, row groups, block, columns a tile) of a chunk over block lists, the same for every chunk; None
+    where its tile holds no 2 to 64 whole columns."""
+    lib = _cuda_lib(device, L=1, T=int(dtype == torch.float16), KIND=KINDS[kind], D=d, DV=d, W=0, S=0, VS=0)
+    entry, warps, _, block, _ = _cuda_plan(lib, _CUDA_PREFILL, hq, hkv, page, BLOCKS_ROWS)
+    rows, g = 16 * warps, hq // hkv
+    if rows % g or not 2 <= rows // g <= 64:
+        return None
+    return lib, entry, warps, block, rows // g
+
+
+def blocks_workspace(tokens, k, columns, positions, block_size):
+    """(tiles, the blocks a tile's list holds at most, bytes) of prefill_blocks' lists: a tile's `columns` tokens list
+    at most columns x k blocks, and no more than the `positions` its page table holds."""
+    tiles = -(-tokens // columns)
+    cap = min(columns * k, -(-positions // block_size))
+    return tiles, cap, tiles * (12 * cap + 8)
+
+
+def prefill_blocks_bytes(tokens, k, heads, kv_heads, kind, dim, page, dtype, device, positions, block_size):
+    """The bytes prefill_blocks' lists take for such a chunk (its workspace)."""
+    columns = _blocks_plan(kind, dim, heads, kv_heads, page, dtype, device)[4]
+    return blocks_workspace(tokens, k, columns, positions, block_size)[2]
+
+
+def prefill_blocks(q, key_pages, value_pages, kind, table, position, page, blocks, block_size, *, key_scales=None,
+                   value_scales=None, multipliers=(1.0, 1.0), scale=None, out=None, lse=None, sinks=None, live=None,
+                   workspace=None):
+    """prefill() of a chunk whose tokens each see their listed KV blocks only (a block-sparse attention's prompt
+    chunk): blocks [T][k] int32 block ids of block_size positions, each token's ascending and then -1. Neighbouring
+    tokens list mostly the same blocks, so a tile of them (its 64 query rows: 8 tokens of 8 query heads a KV head)
+    walks the union of their lists once, a block's keys and values loaded and staged for all of them, and masks each
+    token's scores to its own blocks and positions; attend(blocks=) reads every token's list apart, on a tile the one
+    token fills an eighth of. Two launches: the lists merged a tile (crit_cw_union: ascending ids and the tokens that
+    list each), then the prompt tile over them (cuda_window.cu's L variant, structure cuda-prefill).
+
+    A token's sums run over its tile's list in blocks of 32 positions, so its bits follow the lists of the tokens in
+    its tile (those of its own multiple of the tile's columns in the chunk), never the chunk's length or what lies
+    outside the tile: the same chunk gives the same bits (repeatable), another reduction than attend's.
+
+    position: an int or a one-element int64 device tensor; live: a one-element int64 device tensor, the chunk's tokens
+    (a padded chunk's tokens past it read nothing: zeros). workspace: a tensor whose bytes hold the lists
+    (blocks_workspace; a caller's declared memory), 8-byte aligned; default: torch's allocator's."""
+    k_kind = _check_kind(kind, key_scales)
+    _check_sinks(sinks, q)
+    T, hq, d = q.shape
+    hkv, device = key_pages.shape[-2], q.device
+    if blocks.dtype != torch.int32 or blocks.dim() != 2 or blocks.shape[0] != T or blocks.stride(-1) != 1:
+        raise ValueError(f"blocks are int32 [{T}][k], rows contiguous")
+    if block_size < 1:
+        raise ValueError("block-sparse attention takes the blocks' size in positions")
+    if d not in CUDA_WIDTHS or _width(value_pages.shape[-1], k_kind) != d or \
+            not _aligned16(key_pages, value_pages):
+        raise ValueError("a chunk over block lists reads keys and values of one width of 64, 128 or 256, pages 16-byte "
+                         "aligned")
+    plan = _blocks_plan(kind, d, hq, hkv, page, q.dtype, device)
+    if plan is None:
+        raise ValueError(f"a tile holds no 2 to 64 whole columns of {hq // hkv} query heads (shares_blocks)")
+    lib, entry, _, block, columns = plan
+    out = torch.empty_like(q) if out is None else out
+    _cuda_rows_ok(q, out)
+    table = _as(table, torch.int32)
+    k = int(blocks.shape[1])
+    tiles, cap, need = blocks_workspace(T, k, columns, table.shape[0] * page, block_size)
+    if workspace is None:
+        workspace = torch.empty(need, dtype=torch.uint8, device=device)
+    elif workspace.numel() * workspace.element_size() < need or workspace.data_ptr() % 8:
+        raise ValueError(f"the lists take {need} bytes, 8-byte aligned (blocks_workspace)")
+    members = workspace.data_ptr()
+    ids = members + 8 * tiles * cap
+    counts = ids + 4 * tiles * cap
+    stream = torch.cuda.current_stream(device).cuda_stream
+    with torch.cuda.device(device):
+        err = lib.crit_cw_union(blocks.data_ptr(), blocks.stride(0), None if live is None else live.data_ptr(), counts,
+                                ids, members, T, k, columns, cap, ctypes.c_void_p(stream))
+    if err:
+        raise RuntimeError(f"paged-kv-attention block lists: {lib.crit_cw_error(err).decode()}")
+    kp, vp = _codes(key_pages, kind, device), _codes(value_pages, kind, device)
+    P = _cuda_params(q, kp, vp, key_scales if k_kind >= 2 else None,
+                     (value_scales if value_scales is not None else key_scales) if k_kind >= 2 else None, out, lse,
+                     float(scale if scale is not None else d ** -0.5), multipliers, hq, hkv, page)
+    flags = CUDA_FLAGS["one_row"] | CUDA_FLAGS["one_split"]
+    P.tables, P.tab_stride, P.tab_width = table.data_ptr(), 0, table.shape[0]
+    if torch.is_tensor(position):
+        position = _as(position, torch.int64)
+        flags |= CUDA_FLAGS["pos_t"]
+        P.firsts = position.data_ptr()
+    else:
+        P.first0 = int(position)
+    if lse is not None:
+        flags |= CUDA_FLAGS["lse"]
+    if sinks is not None:
+        flags |= CUDA_FLAGS["sinks"]
+        P.sinks = sinks.data_ptr()
+    P.list_n, P.list_id, P.list_in, P.list_cap, P.list_block = counts, ids, members, cap, int(block_size)
+    P.n_parts, P.chunk, P.cols, P.flags, P.block = 1, 0, T, flags, block
+    _cuda_launch(lib, _CUDA_PREFILL, entry, P, device, (tiles, 1, hkv))
     return out
 
 

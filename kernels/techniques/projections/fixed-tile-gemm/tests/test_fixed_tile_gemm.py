@@ -88,11 +88,20 @@ def test_split_k_is_within_fp32_accumulation_and_deterministic(m, n, k):
     assert 1 <= t["SPLIT"] <= ftg.SPLITS_MAX
 
 
-def test_split_k_splits_narrow_matrices_at_few_rows():
-    sms = torch.cuda.get_device_properties(dev).multi_processor_count
-    assert ftg.split_tile(64, 5120, 17408, dev)["SPLIT"] == max(1, min(4, round(sms / 80)))
-    assert ftg.split_tile(8192, 5120, 17408, dev)["SPLIT"] == 1
-    assert ftg.split_tile(16, 5120, 1024, dev)["SPLIT"] == 1      # K too short to split
+def test_the_untuned_split_is_the_matrixs_own_at_every_row_count():
+    # A row's sums follow the split: one that followed the row count gave a prompt's first tokens other bits as the
+    # prompt grew.
+    for n, k, splits in ((640, 2048, 2), (128, 8192, 4), (5120, 17408, 3), (5120, 6144, 1), (16, 1024, 1)):
+        assert {ftg.split_tile(m, n, k, dev)["SPLIT"] for m in (1, 16, 64, 128, 1024, 2048, 4096)} == {splits}
+
+
+@pytest.mark.parametrize("n, k", [(640, 2048), (64, 4096), (1500, 2048), (2560, 17408)])
+def test_the_split_gemms_keep_a_rows_bits_at_every_row_count(n, k):
+    x, w = operands(4096, n, k)
+    for f in (ftg.mm_split, ftg.mm_cuda_split):
+        whole = f(x, w)
+        for rows in (1, 20, 64, 90, 128, 700, 2048, 3072):
+            assert torch.equal(f(x[:rows].clone(), w), whole[:rows]), (f.__name__, rows)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

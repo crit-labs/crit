@@ -19,6 +19,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("pool_delta(Tensor! out, Tensor! states, Tensor! stash, Tensor! control, Tensor(a!)? scratch, Tensor q, Tensor k, "
           "Tensor v, Tensor log_decay, Tensor beta, Tensor? meta, Tensor? starts, Tensor? slots, Tensor? table, int rows, "
           "int kind, int layer, int capacity, float epsilon, float scale, bool normalize_keys, bool normalize_queries, bool pipelined, bool linear=False) -> ()");
+  ops.def("pool_delta_prompt(Tensor! out, Tensor states_in, Tensor! states_out, Tensor q, Tensor k, Tensor v, "
+          "Tensor log_decay, Tensor beta, Tensor? meta, float epsilon, float scale, bool normalize_keys, "
+          "bool normalize_queries) -> ()");
   ops.def("pool_delta_replay(Tensor! states, Tensor! stash, Tensor! control, Tensor? scratch, Tensor? accepted, "
           "Tensor? meta, Tensor? slots, Tensor? table, int rows, int columns, int capacity, int key_heads, int mode) -> ()");
   ops.def("pool_conv(Tensor! out, Tensor! window, Tensor! stash, Tensor! pending, Tensor(a!)? scratch, Tensor x, "
@@ -39,6 +42,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("ssd_prefill", torch::kCUDA, &ssd_prefill);
   ops.impl("ssd_scan", torch::kCUDA, &ssd_scan);
   ops.impl("pool_delta", torch::kCUDA, &pool_delta);
+  ops.impl("pool_delta_prompt", torch::kCUDA, &pool_delta_prompt);
   ops.impl("pool_delta_replay", torch::kCUDA, &pool_delta_replay);
   ops.impl("pool_conv", torch::kCUDA, &pool_conv);
   ops.impl("conv_segments", torch::kCUDA, &conv_segments);

@@ -5,6 +5,8 @@
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("plan(Tensor ids, Tensor? slots, int experts, Tensor! item_slot, Tensor! item_routes, Tensor! item_count) -> ()");
+  ops.def("sorted_plan(Tensor ids, Tensor? slots, int experts, Tensor! counts, Tensor! item_slot, Tensor! item_routes, "
+          "Tensor! item_count) -> ()");
   ops.def("items(Tensor order, Tensor counts, Tensor starts, Tensor item_end, Tensor? slots, int experts, "
           "Tensor! item_slot, Tensor! item_routes, Tensor! item_count) -> ()");
   ops.def("gate_up(Tensor x, int top, Tensor store, int[] layout, bool a4, Tensor item_slot, Tensor item_routes, "
@@ -75,6 +77,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("declared_rows", torch::kCUDA, &declared_rows);
   ops.impl("declared_intermediate", torch::kCUDA, &declared_intermediate);
   ops.impl("plan", torch::kCUDA, &plan);
+  ops.impl("sorted_plan", torch::kCUDA, &sorted_plan);
   ops.impl("items", torch::kCUDA, &items);
   ops.impl("gate_up", torch::kCUDA, &gate_up);
   ops.impl("down", torch::kCUDA, &down);

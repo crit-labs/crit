@@ -452,7 +452,10 @@ like a stored one, under `fp8_activations` and `decode_activations`; `nvfp4`, a 
 the same encoder as `encode="nvfp4"` (E2M1 codes, an E4M3 scale per 16 values, one FP32 global scale), weight only;
 `auto`, the default, `nvfp4` where the engine's configuration states quality mode `speed` with exactness `relaxed`
 (a build for the most tokens a second), `fp8` in `speed` otherwise and `stored` in `preserve` or where it states
-none ([precision](../../../../docs/PLUGINS.md#precision)). Every decode step reads the whole head, so the 27B model's head
+none ([precision](../../../../docs/PLUGINS.md#precision)); where the configuration asks `stored` prompt activations
+of NVFP4 (W4A4, which a weight-only re-encoded head cannot serve), `auto` keeps the head in `fp8` instead. Option
+`prompt`, the prompt arithmetic of weight-only NVFP4 matrices, is `auto` by default: the arithmetic the
+configuration's prompt activations ask of NVFP4 (`fp8`, `fp16_acc`, `bf16`), else `bf16`. Every decode step reads the whole head, so the 27B model's head
 moves about 1.3 GB a step in FP8 instead of 2.5 GB in BF16, and the device holds that much less: the encoder's
 slices and the load's warm-up go back to the device when the head's load returns, and the 16-bit copy at the plugin's
 next call after the model plugin dropped it (`release_dropped`), rather than staying in torch's cache, so what

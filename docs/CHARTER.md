@@ -9,7 +9,7 @@ silently.
 ## What crit is
 
 crit is an agent toolkit for inference engines. An agent uses it to improve an existing engine or to build one from
-scratch for one LLM on one machine, to test every change in a correct, repeatable environment against that machine's
+scratch for one machine, one route per LLM, to test every change in a correct, repeatable environment against that machine's
 physical limits, and to serve the result. It is built for agents: building an engine by hand is not a supported
 path.
 
@@ -22,11 +22,16 @@ It has five parts and one front door:
 | [Kernels](../kernels/README.md) | A kernel core of building blocks (format decoders, tensor-core multiplies per GPU generation, pipelines, reductions) and kernel techniques composed from them, as crit has Core and Inference: each technique has knobs an engine sweeps and tunes on its own device and shapes, timed beside the vendor and open libraries it is measured against, and a workbench to check and time a kernel. Engineered kernels are mined for mechanisms that become core blocks or new structures. |
 | [Models](../models/README.md) | Model plugins: a models core every model plugin extends (`model-template`: the step model and the serving contracts), model techniques (the attention kinds, recurrences, FFNs, experts and residual schemes an architecture is composed of, each with what it reads) and a cache of finished model plugins (one an architecture), with `crit models` to inspect a checkpoint against them, check a new model plugin on a tiny random checkpoint against its reference and keep it, so an architecture is built once. |
 | [Eval](https://github.com/crit-labs/crit-eval) | `crit-eval`, a separate package: one fixed suite that measures speed and quality through the same API a client uses, every score next to its physical limit on the device it ran on. |
-| [CLI](../cli/README.md) | `crit`: `crit run` keeps a run's records (recon, plans, candidates, builds, checks, Evals, ablations, stop, cost), `crit serve` serves an engine, `crit core` builds Core's runtime, `crit smoke`, `crit plugins`, `crit kernels`, `crit inference`, `crit pull`, `crit bench`, `crit hub`. `crit mcp` offers `crit run`, `crit eval`, `crit kernels`, `crit inference`, `crit pull` and `crit serve` as MCP tools ([MCP](../mcp/README.md)). |
+| [CLI](../cli/README.md) | `crit`: `crit run` keeps a run's records (recon, plans, candidates, builds, checks, Evals, ablations, stop, cost), `crit serve` serves an engine, `crit core` builds Core's runtime, `crit smoke`, `crit plugins`, `crit kernels`, `crit inference`, `crit engine`, `crit pull`, `crit bench`, `crit hub`. `crit mcp` offers `crit run`, `crit eval`, `crit kernels`, `crit inference`, `crit pull` and `crit serve` as MCP tools ([MCP](../mcp/README.md)). |
 
 An engine is Core plus a selection of plugins, one per slot (`model`, `placement`, `projections`, `attention`,
 `kv_cache`, `sampler`, and every slot the model plugin requires), and nothing else. A candidate is a sealed plugin
 package; crit serve, Eval and `crit run` run nothing of it but its plugins ([Plugins](PLUGINS.md#every-engine-is-plugins)).
+An engine grows per model: each model it serves is a route, the sealed package its run measured, pinned by a digest of
+its configuration and every file; the engine stores every route's files once, adding a model never changes a byte
+another route pins, and a route's per-GPU layer (its kernel tuning, decisions and compiled kernels) is one GPU: a
+sibling GPU gets its own version of the route, ported with the same plugins
+([an engine of routes](PLUGINS.md#an-engine-of-routes)).
 
 Sibling repositories:
 
@@ -101,9 +106,9 @@ What a run takes. Each one is the user's; crit freezes it at `crit run create` a
 | Speculative match | `reported` or `required`: whether speculative output must equal plain greedy | `reported` |
 | Sampling | The model's `generation_config.json`; only the user overrides it (`eval_sampling`) | the model's |
 | Workload and cases | Prompt and output sizes, concurrency, repetitions, mode | 512 / 128, concurrency 1 |
-| Candidate budget | Candidates on the [candidate ladder](RUN_RECORDS.md#the-candidate-ladder) | 5 |
+| Candidate budget | Candidates on the [candidate ladder](RUN_RECORDS.md#the-candidate-ladder) | 3 |
 | Companion drafters | Up to 8 published drafter folders | none |
-| Jump-off engine | A crit-built engine from crit-hub (`create --from-engine`), or the user's external engine, served behind an OpenAI-compatible API and recorded as an [external candidate](RUN_RECORDS.md#external-engines) with its launch command | none |
+| Jump-off engine | A crit-built engine from crit-hub (`create --from-engine`), the user's own engine of routes to build onto (`create --onto`, the run recorded as derived), or the user's external engine, served behind an OpenAI-compatible API and recorded as an [external candidate](RUN_RECORDS.md#external-engines) with its launch command | none |
 | Machine settings | `settings.toml`: memory headroom, `wsl_run_root`, defaults above | `settings.example.toml` |
 
 ## Outputs
@@ -136,8 +141,8 @@ Rules hold for every run, every model and every machine. Where crit enforces one
    no number or rule true only for one model family, dtype, GPU or backend. What engines share enters Core as
    bookkeeping. Core and the plugin contract stay backend-neutral, so every backend can be added. What decides how
    an engine computes and schedules on the device is Core's, defined once ([what Core decides](../inference/core/README.md#what-core-decides)).
-2. **Every engine crit builds is Core plus plugins; plugins are the truth.** One plugin per slot, every need met, no conflict, one
-   memory budget; a slot's arithmetic lives in that slot's plugin, never inline in the model plugin. Core's loader
+2. **Every engine crit builds is Core plus plugins; plugins are the truth.** One plugin per slot in every route, every need
+   met, no conflict, one memory budget; a slot's arithmetic lives in that slot's plugin, never inline in the model plugin. Core's loader
    checks this. There is no other engine shape: a doc, example or engine that describes one is out of date and gets
    rewritten or replaced. An engine may write every plugin itself instead of taking one from the library. An external
    engine is the exception that proves the rule: crit never reshapes it, it only lends it techniques and kernels and
@@ -236,7 +241,8 @@ Things no run, agent or contribution may do. Most are enforced by crit; the rest
 - **Keep run data out of crit.** Model-specific source, models, dependencies, builds and results live in the run
   workspace; generated files, caches and run data never enter the repository.
 - **Clean-room runs stay clean.** A request to build from crit alone keeps crit's providers and excludes earlier
-  results: past runs, earlier engines for the model and records outside the run.
+  results: past runs, earlier engines for the model and records outside the run. It never builds onto an engine
+  (`--onto`): a route built onto one is recorded as derived.
 - **No engine names in crit.** crit's code, docs, tests and changelogs describe behaviour generically and never name
   other inference engines as references.
 - **No one-off rules.** A heuristic or phrasing from one conversation or one run does not become a rule; rules hold for

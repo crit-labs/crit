@@ -24,6 +24,14 @@
 #define CRIT_KCORE_HAS_TMA (CRIT_KCORE_ARCH >= 900)
 #define CRIT_KCORE_HAS_PDL (CRIT_KCORE_ARCH >= 900)
 
+// setmaxnreg (a block's registers shared out unevenly): the architecture-specific and family targets of 9.0 on.
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
+    (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 900)
+#define CRIT_KCORE_HAS_SETMAXNREG 1
+#else
+#define CRIT_KCORE_HAS_SETMAXNREG 0
+#endif
+
 // wgmma (warpgroup MMA from shared memory descriptors): sm_90a only (not 10.x or 12.x).
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define CRIT_KCORE_HAS_WGMMA 1

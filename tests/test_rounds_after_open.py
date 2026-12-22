@@ -4,12 +4,14 @@ import ctypes
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "core" / "python"))
 
-from crit_core.native import NativeError, NativeRounds, _LAUNCH, _WAIT  # noqa: E402
+from crit_core.native import ModelTurns, NativeError, NativeRounds, _LAUNCH, _WAIT  # noqa: E402
 from crit_plugins import rounds  # noqa: E402
 
 
@@ -44,6 +46,54 @@ class HeldRoundsTests(unittest.TestCase):
         self.assertEqual(self.native._keep[1], ("new", {(1, 1): 5}, {(1, 1): 6}))
         self.native.close()
         self.assertEqual(closed, [11, 22])
+
+
+class ModelTurnsTests(unittest.TestCase):
+    """A step waiting for the model lock goes ahead of a capture waiting for it: the first request after a load
+    takes its steps between captures instead of waiting for all of them."""
+
+    def test_a_waiting_step_goes_before_a_waiting_capture(self):
+        turns, order = ModelTurns(), []
+        holding, release = threading.Event(), threading.Event()
+
+        def first():
+            with turns.step():
+                holding.set()
+                release.wait(5)
+                order.append("first step")
+
+        def capture():
+            with turns.capture():
+                order.append("capture")
+
+        def step():
+            with turns.step():
+                order.append("second step")
+
+        threads = [threading.Thread(target=first)]
+        threads[0].start()
+        holding.wait(5)
+        threads.append(threading.Thread(target=capture))
+        threads[1].start()
+        time.sleep(.05)   # the capture waits for the lock the first step holds
+        threads.append(threading.Thread(target=step))
+        threads[2].start()
+        deadline = time.monotonic() + 5
+        while turns._waiting < 1 and time.monotonic() < deadline:
+            time.sleep(.001)
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(order, ["first step", "second step", "capture"])
+
+    def test_a_capture_runs_at_once_when_no_step_waits_and_the_lock_is_reentrant(self):
+        turns = ModelTurns()
+        with turns.capture():
+            with turns.step():   # the capture's own thread (a step the capture's model code runs)
+                pass
+        with turns.step(), turns.step():
+            pass
+        self.assertEqual(turns._waiting, 0)
 
 
 class CapturesSettingTests(unittest.TestCase):

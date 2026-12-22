@@ -29,12 +29,12 @@ KEYS = {"schema", "norm_offset", "mixers", "ffn", "draft", "pre_norm",
 # The options every composed model reads, with their defaults: this core's plugin.json declares the same
 # (tests/test_plugin.py holds them equal), and a model plugin takes them by extending it.
 DEFAULTS = {
-    # concurrency, pending, span_seconds and activations_mib: CORE (-1), Core's Steps decide (step contract 3)
+    # concurrency, pending, prefill_chunk, span_seconds and activations_mib: CORE (-1), Core's Steps decide (step contract 3)
     "concurrency": CORE, "pending": CORE, "admission": "reserve", "context": 4096, "kv_margin": 8192, "kv": "auto",
-    "prefill_chunk": 512, "span_seconds": float(CORE), "passes": "auto", "pass_mib": 1024,
+    "prefill_chunk": CORE, "span_seconds": float(CORE), "passes": "auto", "pass_mib": 1024,
     "activations_mib": CORE, "release_below_mib": 640,   # release_below_mib: no longer read (Core's Steps.threshold)
     "prompt_cache": 1, "prompt_cache_host_share": 0.1, "prompt_cache_disk": "", "prompt_cache_disk_gib": 0.0,
-    "rounds": True, "branches": True, "prompt_buckets": "", "mtp": False, "width": 3, "widths": "",
+    "rounds": True, "branches": True, "prompt_buckets": "auto", "mtp": False, "width": 3, "widths": "",
     "width_policy": "fixed", "ragged_verify": False, "mtp_encode": "auto", "mtp_kv": "auto", "draft_head": "shared", "experts_encode": "stored",
     "draft_head_slices": 8,
     "draft_vocab": 0, "head_vocab": 0, "vocab_counts": "", "kernel_tuning": "", "draft_folder": "",

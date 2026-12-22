@@ -212,8 +212,12 @@ class StatePool:
         # Prompt rows up to this many tokens run the scan (forward): in an eager call, and inside a captured graph. The
         # plugin that makes the pool sets both from its exact_rows option; never measured here.
         self.scan_rows = self.scan_rows_captured = DEFAULT_EXACT_ROWS
+        # Whether every prompt row runs the pairs' kernel where that is the chunked one, whatever its length (crossover();
+        # the plugin's exact_rows -1).
+        self.pairs_always = False
         # recurrent-scans' chunked prefill for prompt rows past scan_rows: "fp32" (its two-pass prefill in FP32,
-        # structure delta-prefill-rb) or "tensor_cores" (structure delta-prefill-tc: FP16 operands, FP32 accumulation
+        # structure delta-prefill-rb), "tensor_pairs" (structure delta-prompt-pairs: BF16 rows on tensor cores, every
+        # FP32 operand in two BF16 parts) or "tensor_cores" (structure delta-prefill-tc: FP16 operands, FP32 accumulation
         # and state), the plugin's prefill option.
         self.prefill = "fp32"
         # recurrent-scans' structure for the pool rows: pool-delta (False) or pool-delta-pipe (True: the same bits on
@@ -648,11 +652,12 @@ def _pin_fla():
     return True
 
 
-def chunked_kind(pool, geometry, prompt):
+def chunked_kind(pool, geometry, prompt, dtype=None):
     """The chunked kernel prompt rows run through: "fla" (prompt "fla", fla installed and pinned to FLA_TILES, its
-    normalization), else recurrent-scans' chunked prefill by the pool's prefill: "tensor_cores" (prefill
-    "tensor_cores", keys 64 or 128, values a multiple of 16), "two_pass" (its FP32 prefill, values a multiple of 64), or
-    None (the scan: also every row with prompt "scan", the plugins' prompt_rows)."""
+    normalization), else recurrent-scans' chunked prefill by the pool's prefill: "tensor_pairs" (prefill "tensor_pairs",
+    keys 64 or 128, values a multiple of 8, rows of BF16: dtype, the rows' own; None: a layer whose projections give
+    it), "tensor_cores" (prefill "tensor_cores", keys 64 or 128, values a multiple of 16), "two_pass" (its FP32 prefill,
+    values a multiple of 64), or None (the scan: also every row with prompt "scan", the plugins' prompt_rows)."""
     from crit_plugins.primitives import rule
     if getattr(pool, "decay_keys", False):   # a decay a key row: the chunked form in torch, on any device
         return None if prompt == "scan" or rule(geometry) not in CHUNKED_RULES else "kda"
@@ -662,11 +667,23 @@ def chunked_kind(pool, geometry, prompt):
         if fla_pinned():
             return "fla"
     if pool.kernels is not None and pool.keys in (64, 128):
-        if getattr(pool, "prefill", "fp32") == "tensor_cores" and pool.values % 16 == 0:
+        asked = getattr(pool, "prefill", "fp32")
+        if (asked == "tensor_pairs" and dtype in (None, pool.torch.bfloat16)
+                and pool.kernels.pool_delta_prompt_supported(pool.key_heads, pool.heads, pool.keys, pool.values)):
+            return "tensor_pairs"
+        if asked == "tensor_cores" and pool.values % 16 == 0:
             return "tensor_cores"
         if pool.values % 64 == 0:
             return "two_pass"
     return None
+
+
+def crossover(pool, chunked, captured):
+    """The longest prompt row the scan runs, longer ones the `chunked` kernel: the pool's scan_rows (scan_rows_captured
+    inside a captured graph), or 0 for the pairs' kernel where the pool gives it every prompt row (pairs_always)."""
+    if chunked == "tensor_pairs" and getattr(pool, "pairs_always", False):
+        return 0
+    return pool.scan_rows_captured if captured else pool.scan_rows
 
 
 def asked_prompt(prompt_rows, prompt, pinned=False):
@@ -686,12 +703,13 @@ def asked_prompt(prompt_rows, prompt, pinned=False):
 
 
 def asked_prefill(prefill):
-    """The plugins' prefill option as a pool takes it: auto (the default) is fp32, the two-pass prefill in FP32, which
-    sums in another order than the scan and rounds nothing more; tensor_cores rounds the operands to FP16 once a chunk,
-    a precision lever a configuration names (on a 35B hybrid MoE NVFP4 engine, RTX 5090: prefill of 14k tokens 13,139 tok/s
-    against fp32's 11,681, but 15 of 254 rows of a 255-token prefix chose another top-1 than the whole 583-token prompt,
-    over crit smoke's causal share, where fp32 kept 10)."""
-    return "fp32" if prefill == "auto" else prefill
+    """The plugins' prefill option as a pool takes it: auto (the default) is tensor_pairs, the chunked prefill on tensor
+    cores with every FP32 operand in two BF16 parts, at the FP32 prefill's accuracy (rows it does not take, not BF16 or
+    of another shape, run fp32, the two-pass prefill in FP32 on CUDA cores); tensor_cores rounds the operands to FP16
+    once a chunk, a precision lever a configuration names (on a 35B hybrid MoE NVFP4 engine, RTX 5090: 15 of 254 rows of
+    a 255-token prefix chose another top-1 than the whole 583-token prompt, over crit smoke's causal share, where fp32
+    kept 10)."""
+    return "tensor_pairs" if prefill == "auto" else prefill
 
 
 def prompt_exactness(prompts):
@@ -715,6 +733,9 @@ CHUNKED_AGREEMENT = ("the state after the prompt and its outputs within 2e-3 + 2
 CHUNKED_ARITHMETIC = {
     "fla": "fla's chunked gated-delta kernel on its stated tiles (FP32 inputs with chunk_fp32: TF32 tensor-core dots)",
     "two_pass": "recurrent-scans' two-pass prefill (delta-prefill-rb): FP32 on CUDA cores",
+    "tensor_pairs": "recurrent-scans' chunked WY prefill on tensor cores in pairs (delta-prompt-pairs): BF16 keys, "
+                    "queries and values multiplied exactly, every FP32 operand as two BF16 parts, FP32 accumulation and "
+                    "state; two_pass for rows that are not BF16",
     "tensor_cores": "recurrent-scans' chunked WY prefill on tensor cores (delta-prefill-tc): FP16 operands rounded once a "
                     "chunk, FP32 accumulation and state; values and states within FP16's range",
     "kda": "the chunked delta rule with a decay a key row (the WY form, chunks of 64) in torch, FP32",
@@ -837,8 +858,8 @@ def _round_spans(batch):
 def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, exact_rows=None, chunk_fp32=True,
             prompt="fla", out=None):
     """Outputs [tokens][heads][values] FP32 of a StepBatch's or RoundBatch's rows, each from its sequence's committed
-    state. A prompt row (more than widest + 1 tokens) of at most exact_rows tokens (None: the pool's scan_rows, or
-    scan_rows_captured while the stream captures a graph, both the plugin's exact_rows) runs the scan, one launch a
+    state. A prompt row (more than widest + 1 tokens) of at most exact_rows tokens (None: the pool's crossover(), the
+    plugin's exact_rows) runs the scan, one launch a
     layer with the step's decode rows, its state the
     bits of decoding its tokens one by one; a longer one the chunked kernel (chunked_kind), in FP32 with chunk_fp32
     where fla runs it: in BF16 its outputs part from the exact recurrence by up to tens of percent where a strong decay
@@ -880,11 +901,11 @@ def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, ex
             _torch_state(pool, li, rows_at[r:r + 1], kind, first, count, (q, k, v, g, b), args, out, scratch, r)
         _unbound_zero(torch, out, sequences, batch)
         return out
-    chunked = chunked_kind(pool, geometry, prompt)
+    chunked = chunked_kind(pool, geometry, prompt, q.dtype)
     plan = pool._plan(batch)
     rows, prompts, index = plan["rows"], plan["prompts"], plan["index"]
     if exact_rows is None:   # the pool's stated crossover (the plugin's exact_rows)
-        exact_rows = pool.scan_rows_captured if capturing() else pool.scan_rows
+        exact_rows = crossover(pool, chunked, capturing())
     meta, kinds, slots, pooled = pool.delta_rows(plan, exact_rows, chunked)
     finals = [r for r, kind in enumerate(kinds) if kind == FINAL]
     size = pool.heads * pool.keys * pool.values
@@ -913,6 +934,9 @@ def forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, ex
             final = _fla(torch, q[span], k[span], v[span], g[span], b[span], state, geometry, chunk_fp32, out[span])
         elif chunked == "kda":
             final = _kda(torch, q[span], k[span], v[span], g[span], b[span], state, geometry, out[span], pool)
+        elif chunked == "tensor_pairs":
+            final = torch.empty_like(state)
+            _pairs(pool, q[span], k[span], v[span], g[span], b[span], state[None], final[None], geometry, out[span])
         else:
             final = _two_pass(pool, q[span], k[span], v[span], g[span], b[span], state, geometry, out[span],
                               chunked == "tensor_cores")
@@ -976,8 +1000,9 @@ def _prompt_state(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, prompt, 
         raise ValueError(f"a prompt chunk of {batch.bucket} tokens (its bucket), not {v.shape[0]}")
     args = (geometry["epsilon"], geometry["query_scale"], geometry["normalize_keys"], geometry["normalize_queries"],
             linear_rule(geometry))
-    chunked = chunked_kind(pool, geometry, prompt)
-    if chunked is not None and pool.scan_rows_captured is not None and batch.bucket > pool.scan_rows_captured:
+    chunked = chunked_kind(pool, geometry, prompt, q.dtype)
+    exact_rows = crossover(pool, chunked, True)
+    if chunked is not None and exact_rows is not None and batch.bucket > exact_rows:
         return _prompt_chunked(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, chunked, args, out)
     out.zero_()
     if pool.kernels is not None:
@@ -1000,10 +1025,12 @@ def _prompt_state(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, prompt, 
 def _prompt_chunked(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, chunked, args, out):
     """A captured prompt chunk through the chunked kernel: the staged sequence's pending count applied (its flush row),
     its live state gathered, the bucket run with the padding's decay and beta masked to a step that changes nothing, the
-    final state scattered back (padding alone writes back what it read)."""
+    final state scattered back (padding alone writes back what it read). The pairs' kernel reads the staged row itself:
+    its real rows from the pool's live state, in place, and nothing else a launch."""
     torch = pool.torch
     valid = batch.valid_t[:, None]
-    g, b = torch.where(valid.view(-1, *[1] * (g.dim() - 1)), g, 0.0), torch.where(valid, b, 0.0)
+    if chunked != "tensor_pairs":
+        g, b = torch.where(valid.view(-1, *[1] * (g.dim() - 1)), g, 0.0), torch.where(valid, b, 0.0)
     if pool.kernels is not None:
         pool.kernels.pool_delta(out, pool.states, pool.stash, pool.control, None, q, k, v, g, b, meta=pool.prompt_flush,
                                 rows=1, kind=STASH, layer=li, capacity=pool.capacity, epsilon=args[0], scale=args[1],
@@ -1011,6 +1038,8 @@ def _prompt_chunked(pool, li, q, k, v, g, b, batch, geometry, chunk_fp32, chunke
                                     linear=args[4])
     else:
         _torch_state(pool, li, pool.prompt_index, FLUSH)
+    if chunked == "tensor_pairs":
+        return _pairs(pool, q, k, v, g, b, pool.states[li], pool.states[li], geometry, out, pool.prompt_meta)
     state = pool.states[li].index_select(0, pool.prompt_index)[0]
     if chunked == "fla":
         final = _fla(torch, q, k, v, g, b, state, geometry, chunk_fp32, out)
@@ -1088,6 +1117,14 @@ def _kda(torch, q, k, v, g, b, state, geometry, out, pool):
         S = S * last.exp()[:, :, None] + (k[:, i] * (last[:, None, :] - Gi).exp()).transpose(-1, -2) @ fresh
     out.copy_(found.reshape(heads, n * c, -1)[:, :tokens].transpose(0, 1))
     return S
+
+
+def _pairs(pool, q, k, v, g, b, before, after, geometry, out, meta=None):
+    """BF16 rows through pool_delta_prompt from the states `before` ([sequences][heads][keys][values]) into `after`:
+    entry 0, or the staged row meta's sequence and count."""
+    return pool.kernels.pool_delta_prompt(out, before, after, q, k, v, g, b, meta=meta, epsilon=geometry["epsilon"],
+                                          scale=geometry["query_scale"], normalize_keys=geometry["normalize_keys"],
+                                          normalize_queries=geometry["normalize_queries"])
 
 
 def _two_pass(pool, q, k, v, g, b, state, geometry, out, tensor_cores=False):

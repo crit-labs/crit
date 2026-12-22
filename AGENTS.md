@@ -54,6 +54,15 @@ release's tag: records go in the folder `--project` names (default the current o
   the run's origin ([origin engine](docs/RUN_RECORDS.md#origin-engine)). Its source at the pinned commit is
   candidate 1 (`"lineage": "origin-engine"`), unchanged; its small Eval is the run's baseline. When `resolve` says
   the model is another checkpoint, candidate 1 absorbs what `recon --compare` says differs.
+- **Build onto the user's engine when they name one.** `create --onto ENGINE` keeps the engine's newest route (or the
+  run's model's own route, where the engine has one on this GPU) as a package under `captured/onto/` and records the engine ([onto engine](docs/RUN_RECORDS.md#onto-engine)); candidate 1
+  starts from it with the model plugin for this run's architecture, and the selected candidate joins the engine with
+  `crit engine add`. A request to build from crit alone never takes `--onto`.
+- **When an engine gains a route, check whether its other routes gain from it.** `crit engine status ENGINE --fit`
+  lists, per route, the plugins the new route holds in other versions with the new route's evidence; an improvement
+  that fits goes back as a candidate of that route's run (`crit engine upgrade ENGINE ROUTE --from NEW --run
+  WORKSPACE`, its budget the user's to extend) and moves the route with `--finish` once it qualifies
+  ([feeding an improvement back](docs/PLUGINS.md#feeding-an-improvement-back)). Report the offers you did not take.
 - **Run the preflight first.** `crit run ... preflight`, which `next` names on a new run, serves a cut of the
   run's checkpoint with the library's plugins at their defaults in minutes, sized from the run, and keeps its report
   in the run folder ([preflight](docs/RUN_RECORDS.md#preflight)). Its failed scenarios are where the library at its
@@ -200,7 +209,9 @@ measures it:
 | 3, 4 | Crit rounds: improve with crit's toolkit, each technique measured against its floor | At most medium (stage 2) |
 | 5 on | Crit round, then critique rounds: the parent's two weakest terms improved beside other levers | Full, certified |
 
-The segment's last budgeted candidate always takes the full Eval, and only the full Eval qualifies a candidate.
+The segment's last budgeted candidate always takes the full Eval, and only the full Eval qualifies a candidate. At
+the default budget of 3 that is candidate 3: proof of concept, plugin round, then one crit round, certified. A
+larger budget the user gives climbs the rungs above.
 When Eval refuses the run's model, `crit run ... eval` records the run's [rung
 unreachable](docs/RUN_RECORDS.md#rung-unreachable) state: seal each candidate `built` after `serve --check`, plan
 from the newest one, and expect none certified. A
@@ -354,7 +365,9 @@ How to judge a round:
   and count each matrix in the memory plan at the bytes it is held in. Where `weights_policy` is `as_stored`, set
   quantized-projections' `head` and `trunk` to `stored`. In `speed` the KV pages, the MTP layer and the experts'
   arithmetic follow the mode too (8- and 4-bit where they pay); the KV pages' format is the one that measures fastest
-  at the run's context. The plan's `prompt_activations` are
+  at the run's context. In `speed` with `relaxed` the KV pages are never 16-bit: 8 bits at most, and crit refuses a
+  16-bit KV pool there at load ([precision](docs/PLUGINS.md#precision)). Where 8-bit pages fail a check, find and fix
+  why; 16-bit pages are no fallback in that setting. The plan's `prompt_activations` are
   written into the candidate's configuration: an activation option left on `auto` takes them, and Core refuses an
   engine that serves others at load, naming the option that chose them. Where a 4-bit format's `stored` activations
   fail quality, `fp8` (8-bit activations on the 4-bit weights) is the rung before `bf16`; measure it before giving

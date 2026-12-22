@@ -8,7 +8,7 @@ built, and crit run checks a candidate's plan against it when the candidate is c
 import json
 from pathlib import Path
 
-GIB = 1 << 30
+from crit.records import GIB
 
 
 def resolve(package, model, context=None, configuration=None):

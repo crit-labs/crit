@@ -9,7 +9,7 @@ leniently through crit_eval.machine_settings(), which finds the project crit nam
 from pathlib import Path
 import tomllib
 
-GIB = 1 << 30
+from crit.records import GIB
 # What settings.toml may hold, with each value's type.
 SETTINGS = {"wsl_run_root": str, "ram_headroom_gib": (int, float), "vram_headroom_gib": (int, float),
             "context_reserve_gib": (int, float), "device": str, "context_tokens": int,
@@ -35,6 +35,36 @@ def load(project):
         if (isinstance(item, bool) and SETTINGS[key] is not bool) or not isinstance(item, SETTINGS[key]):
             raise ValueError(f"{path}: {key} has the wrong type")
     return value
+
+
+def device_path(project, settings=None):
+    """settings.toml's device, this machine's crit eval probe result, as a path (relative to the project when written
+    relative), or None when the settings name none."""
+    settings = load(project) if settings is None else settings
+    if "device" not in settings:
+        return None
+    path = Path(settings["device"]).expanduser()
+    return path if path.is_absolute() else Path(project) / path
+
+
+PROBE_BYTES = 16 << 20
+
+
+def probe_file(project, given=None, beside=None):
+    """The crit eval probe result a command reads, in the one order every command takes: the path it was given
+    (--device), else settings.toml's device, else `beside` when that file exists (the probe an engine store holds),
+    else None."""
+    path = given if given is not None else device_path(project)
+    if path is None and beside is not None and Path(beside).is_file():
+        path = beside
+    return None if path is None else Path(path)
+
+
+def device_probe(project, given=None, beside=None):
+    """The probe result probe_file finds, read; None where it finds none."""
+    from crit.records import read_json
+    path = probe_file(project, given, beside)
+    return None if path is None else read_json(path, max_bytes=PROBE_BYTES)
 
 
 def vram_headroom_gib(settings):

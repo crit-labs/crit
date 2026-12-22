@@ -11,8 +11,9 @@ from ._ops import ops
 
 __all__ = ["causal_conv1d", "gated_delta_prefill", "gated_delta_scan", "ssd_prefill", "ssd_scan",
            "STASH", "CHECKPOINTS", "RECOMPUTE", "FINAL", "FLUSH", "REPLAY", "FLUSH_PENDING",
-           "pool_blocks", "pool_half_floats", "pool_conv_blocks", "pool_delta", "pool_delta_replay", "pool_conv",
-           "conv_segments", "pool_conv_prompt", "pool_conv_supported"]
+           "pool_blocks", "pool_half_floats", "pool_conv_blocks", "pool_delta", "pool_delta_prompt",
+           "pool_delta_prompt_supported",
+           "pool_delta_replay", "pool_conv", "conv_segments", "pool_conv_prompt", "pool_conv_supported"]
 
 
 def causal_conv1d(x: torch.Tensor, weight: torch.Tensor, state: torch.Tensor, bias: Optional[torch.Tensor] = None,
@@ -136,6 +137,26 @@ def pool_delta(out, states, stash, control, scratch, q, k, v, log_decay, beta, m
     without the delta rule's correction by k . S; everything else (stash, checkpoints, replay) the same. Capture-safe."""
     ops.pool_delta(out, states, stash, control, scratch, q, k, v, log_decay, beta, meta, starts, slots, table, rows, kind,
                    layer, capacity, epsilon, scale, normalize_keys, normalize_queries, pipelined, linear)
+    return out
+
+
+def pool_delta_prompt_supported(key_heads: int, value_heads: int, dk: int, dv: int) -> bool:
+    """Whether pool_delta_prompt takes a layer of this shape."""
+    return dk in (64, 128) and dv >= 8 and dv % 8 == 0 and value_heads % key_heads == 0
+
+
+def pool_delta_prompt(out, states_in, states_out, q, k, v, log_decay, beta, meta=None, epsilon=1e-6, scale=1.0,
+                      normalize_keys=True, normalize_queries=True):
+    """One sequence's prompt rows on tensor cores at FP32's accuracy (structure delta-prompt-pairs: the chunked WY form,
+    BF16 inputs multiplied exactly, every FP32 operand as a BF16 pair). q, k [T][key heads][dk] and v [T][value heads]
+    [dv] BF16 as the projections give them (16-byte aligned rows and heads), log_decay and beta [T][value heads] FP32,
+    out [T][value heads][dv] FP32. The state is read from entry 0 of states_in ([sequences][value heads][dk][dv]) and
+    written to entry 0 of states_out (which may be states_in) over every row; with meta ([5] int32 on the device: first,
+    count, sequence, kind, slot; count and sequence read) the first `count` rows are real and continue entry `sequence`,
+    the padding rows output zeros, and a sequence below 0 touches no state. A token's bits do not depend on the padding.
+    Capture-safe: the same launches for any chunk."""
+    ops.pool_delta_prompt(out, states_in, states_out, q, k, v, log_decay, beta, meta, epsilon, scale, normalize_keys,
+                          normalize_queries)
     return out
 
 

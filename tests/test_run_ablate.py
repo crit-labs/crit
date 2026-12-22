@@ -237,14 +237,21 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
             prompt = [{"role": "user", "content": "tell me about rivers"}]
             (Path(data) / "prepared.json").write_text(json.dumps({
                 "sampling": {"temperature": 1.0, "top_p": 0.95},
-                "speed": [{"id": "chat", "messages": prompt, "output_tokens": 32}],
+                "speed": [{"id": "chat", "messages": prompt, "output_tokens": 32},
+                          {"id": "long-summary", "messages": prompt, "output_tokens": 32},
+                          {"id": "agent-long", "messages": prompt, "output_tokens": 32}],
+                "speed_unmeasurable": {"agent-long": "its document is too short"},
                 "heldout": [{"id": "de", "messages": prompt, "output_tokens": 16}]}), encoding="utf-8")
             result = ablate(self.store, self.run_id, candidate, repetitions=2, smoke=False, noise=JITTER, data=data,
                             seeds=2, sets=["draft-three.width=1"])
         self.assertEqual([row["name"] for row in result["variants"]], ["full", "set:draft-three.width=1"])
         report = read_json(self.directory / result["report"])
         full = report["variants"][0]
-        self.assertEqual(sorted(full["cases"]), ["case-0001", "eval:chat", "eval:heldout:de"])
+        self.assertEqual(sorted(full["cases"]), ["case-0001", "eval:agent-long", "eval:chat", "eval:heldout:de",
+                                                 "eval:long-summary"])
+        # Prefill is scored on the long prompts Eval scores it on for this model, not on every case of the bench.
+        self.assertEqual(full["prefill_cases"], ["eval:long-summary"])
+        self.assertAlmostEqual(full["kpis"]["prefill_tps"], full["cases"]["eval:long-summary"]["prefill_tps"])
         self.assertEqual((report["eval_data"], report["seeds"]), (data, 2))
         (row,) = report["blame"]
         self.assertEqual(row["plugin"], "set:draft-three.width=1")

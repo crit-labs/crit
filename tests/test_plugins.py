@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / "cli"))
 
 from crit_plugins import PluginError, Registry, assemble, check, model_problems  # noqa: E402
 from crit_plugins.assemble import plugins_root  # noqa: E402
-from crit_plugins.ablation import blame, describe, engine_facts, option_variants, summary, toggles, variants  # noqa: E402
+from crit_plugins.ablation import (blame, describe, engine_facts, option_variants, settings, summary,  # noqa: E402
+                                   toggles, variants)  # noqa: E402
 from crit_plugins.testing import run_tests  # noqa: E402
 from crit.plugins import main  # noqa: E402
 from support.plugins import PLUGINS, library_defines, write_plugins  # noqa: E402
@@ -1168,6 +1169,28 @@ class AblationTests(PluginFixture, unittest.TestCase):
         # A variant that failed in a round is failed, with that round's reason.
         failed = combine([dict(full["rounds"][0], name="full"), {"name": "full", "state": "failed", "detail": "OOM"}])
         self.assertEqual((failed["state"], failed["detail"]), ("failed", "OOM"))
+
+    def test_prefill_is_scored_on_the_long_prompts_where_the_bench_has_any(self):
+        # Fourteen short prompts that do not move and two long ones that do: 12% and 8% faster on the prompts Eval
+        # scores prefill on, where a mean over all sixteen cases reads 1.2%.
+        def variant(name, a, b):
+            cases = {f"short-{i}": {"decode_tps": 100.0, "prefill_tps": 1000.0, "ttft_ms": 60.0} for i in range(14)}
+            cases.update({"eval:a": {"decode_tps": 100.0, "prefill_tps": a, "ttft_ms": 1000.0},
+                          "eval:b": {"decode_tps": 100.0, "prefill_tps": b, "ttft_ms": 1000.0}})
+            long = ["eval:a", "eval:b"]
+            return {"name": name, "state": "measured", "cases": cases, "prefill_cases": long,
+                    "kpis": summary(cases, long), "smoke": {"failed": []}}
+        full, faster = variant("full", 10000.0, 10000.0), variant("set:x.y=1", 11200.0, 10800.0)
+        self.assertLess(summary(faster["cases"])["prefill_tps"] / summary(full["cases"])["prefill_tps"], 1.013)
+        self.assertEqual(summary(full["cases"], ["elsewhere"]), summary(full["cases"]))   # none in the bench: every case
+        (row,) = settings([full, faster])
+        self.assertEqual(row["verdict"], "pays")
+        self.assertAlmostEqual(row["in_engine"]["prefill_tps"], (1.12 * 1.08) ** 0.5 - 1)
+        self.assertAlmostEqual(row["prefill_cases"]["in_engine"]["eval:a"], 0.12)
+        self.assertIn("prefill +10.0% (eval:a +12.0%, eval:b +8.0%), ttft", describe(row))
+        one = {"use": {"attention": "attn-fp8"}, "base": {"attention": "attn-plain"}}
+        (row,) = blame([faster | {"name": "full"}, full | {"name": "base", "also": ["without:attn-fp8"]}], one)
+        self.assertAlmostEqual(row["prefill_cases"]["in_engine"]["eval:b"], 0.08)
 
     def test_blame_compares_the_round_time_where_both_variants_draft(self):
         # A Qwen3.8-27B engine's own projections decode 1.9% faster than cuBLASLt's at 3.20 tokens a round against

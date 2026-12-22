@@ -99,6 +99,21 @@ def test_keys_past_every_end_change_no_score_and_are_never_read(fp8):
 
 
 @pytest.mark.kernels_ci
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("past", [False, True])
+def test_a_program_of_several_blocks_scores_as_one_of_each(fp8, past, monkeypatch):
+    """Past PROGRAMS a program takes every so many-th block of keys: the same scores, and with past the same -inf."""
+    q, keys, scales, _, w, ends = problem(45, 16, 256, 5000, seed=9, fp8=fp8)
+    ends = (ends % 1500).contiguous()
+    found = []
+    for programs in (1 << 20, 100, 1):
+        monkeypatch.setattr(si, "PROGRAMS", programs)
+        out = torch.full((45, 5000), 7.0, device=dev)
+        found.append(si.scores(q, keys, w, ends, key_scales=scales, out=out, past=past).view(torch.int32))
+    assert all(torch.equal(found[0], other) for other in found[1:])
+
+
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("n,k", [(5000, 512), (700, 64), (300, 512), (1, 1), (4097, 2048)])
 def test_topk_picks_the_references_positions(n, k):
     g = torch.Generator().manual_seed(n + k)

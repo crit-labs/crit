@@ -1,0 +1,280 @@
+{
+ "schema": "crit-kernel-tuning-v1",
+ "kernel": "grouped-experts",
+ "capability": "12.0",
+ "sweeps": [
+  {
+   "capability": "12.0",
+   "date": "2026-12-22",
+   "device": "NVIDIA GeForce RTX 5090",
+   "source": "ffff0ae65bc5b49535a655bb0ad9256d8db30e61798fb7cddefc7bd964c792ed"
+  }
+ ],
+ "structures": {
+  "fp4-tile": {
+   "configs": [
+    {
+     "WM": 4,
+     "WN": 2,
+     "TILES": 0,
+     "STAGES": 3,
+     "PRODUCER": 0
+    },
+    {
+     "WM": 4,
+     "WN": 2,
+     "TILES": 4,
+     "STAGES": 2,
+     "PRODUCER": 0
+    },
+    {
+     "WM": 4,
+     "WN": 2,
+     "TILES": 2,
+     "STAGES": 3,
+     "PRODUCER": 2
+    },
+    {
+     "WM": 4,
+     "WN": 4,
+     "TILES": 0,
+     "STAGES": 3,
+     "PRODUCER": 1
+    },
+    {
+     "WM": 4,
+     "WN": 2,
+     "TILES": 4,
+     "STAGES": 2,
+     "PRODUCER": 1
+    }
+   ],
+   "table": [
+    {
+     "key": {
+      "gate_up": 0,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": [
+      1,
+      2048
+     ],
+     "config": 1,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "gate_up": 0,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": [
+      2049,
+      4096
+     ],
+     "config": 0,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "gate_up": 0,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": [
+      4097,
+      1048576
+     ],
+     "config": 1,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "gate_up": 1,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": [
+      1,
+      2048
+     ],
+     "config": 2,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "gate_up": 1,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": [
+      2049,
+      4096
+     ],
+     "config": 3,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "gate_up": 1,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": [
+      4097,
+      1048576
+     ],
+     "config": 4,
+     "sweep": 0
+    }
+   ],
+   "report": [
+    {
+     "shape": {
+      "gate_up": 0,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": 2048,
+     "tuned_us": 212.256,
+     "config": {
+      "PRODUCER": 0,
+      "STAGES": 2,
+      "TILES": 4,
+      "WM": 4,
+      "WN": 2
+     },
+     "default_us": 212.992,
+     "speedup": 1.003,
+     "tuned_GBs": 721.3,
+     "library_us": 1122.368,
+     "library_timed": "graph",
+     "paired_us": 210.944,
+     "vs_library": 5.321,
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "gate_up": 0,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": 4096,
+     "tuned_us": 319.52,
+     "config": {
+      "PRODUCER": 0,
+      "STAGES": 3,
+      "TILES": 0,
+      "WM": 4,
+      "WN": 2
+     },
+     "default_us": 319.52,
+     "speedup": 1.0,
+     "tuned_GBs": 479.1,
+     "library_us": 698.56,
+     "library_timed": "graph",
+     "paired_us": 319.52,
+     "vs_library": 2.186,
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "gate_up": 0,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": 8192,
+     "tuned_us": 550.144,
+     "config": {
+      "PRODUCER": 0,
+      "STAGES": 2,
+      "TILES": 4,
+      "WM": 4,
+      "WN": 2
+     },
+     "default_us": 552.256,
+     "speedup": 1.004,
+     "tuned_GBs": 278.3,
+     "library_us": 1194.432,
+     "library_timed": "graph",
+     "paired_us": 557.088,
+     "vs_library": 2.144,
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "gate_up": 1,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": 2048,
+     "tuned_us": 327.04,
+     "config": {
+      "PRODUCER": 2,
+      "STAGES": 3,
+      "TILES": 2,
+      "WM": 4,
+      "WN": 2
+     },
+     "default_us": 343.456,
+     "speedup": 1.05,
+     "tuned_GBs": 926.6,
+     "library_us": 1274.208,
+     "library_timed": "graph",
+     "paired_us": 331.808,
+     "vs_library": 3.84,
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "gate_up": 1,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": 4096,
+     "tuned_us": 522.4,
+     "config": {
+      "PRODUCER": 1,
+      "STAGES": 3,
+      "TILES": 0,
+      "WM": 4,
+      "WN": 4
+     },
+     "default_us": 562.208,
+     "speedup": 1.076,
+     "tuned_GBs": 580.1,
+     "library_us": 1444.192,
+     "library_timed": "graph",
+     "paired_us": 534.592,
+     "vs_library": 2.701,
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "gate_up": 1,
+      "hidden": 2048,
+      "inter": 512
+     },
+     "rows": 8192,
+     "tuned_us": 906.048,
+     "config": {
+      "PRODUCER": 1,
+      "STAGES": 2,
+      "TILES": 4,
+      "WM": 4,
+      "WN": 2
+     },
+     "default_us": 999.424,
+     "speedup": 1.103,
+     "tuned_GBs": 334.5,
+     "library_us": 2469.248,
+     "library_timed": "graph",
+     "paired_us": 923.712,
+     "vs_library": 2.673,
+     "sweep": 0
+    }
+   ]
+  }
+ }
+}
