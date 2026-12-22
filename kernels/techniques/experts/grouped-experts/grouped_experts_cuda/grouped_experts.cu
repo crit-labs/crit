@@ -606,13 +606,30 @@ __global__ void plan_kernel(Plan p) {
     plan_block(p);
 }
 
+// The larger plan's three launches (plan.cuh).
+__global__ void count_routes_kernel(Plan p, int* counts) {
+    kc::griddep_start();
+    count_routes(p, counts);
+}
+__global__ void place_items_kernel(Plan p, int blocks, int* counts) {
+    kc::griddep_start();
+    place_items(p, blocks, counts);
+}
+__global__ void place_routes_kernel(Plan p, int blocks, const int* counts) {
+    kc::griddep_start();
+    place_routes(p, blocks, counts);
+}
+
 __global__ void items_kernel(const long long* order, const int* counts, const int* starts, const int* item_end,
                              int experts, const int* slots, Items items) {
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int u = static_cast<int>(i / items.width), j = static_cast<int>(i % items.width);
     if(u >= items.capacity) return;
     const int total = item_end[experts - 1];
-    if(i == 0) *items.count = total;
+    if(i == 0) {
+        *items.count = total;
+        if(items.first) items.first[total] = starts[experts - 1] + counts[experts - 1];
+    }
     if(u >= total) {
         items.routes[i] = -1;
         return;
@@ -626,12 +643,15 @@ __global__ void items_kernel(const long long* order, const int* counts, const in
     const int e = lo, base = e ? item_end[e - 1] : 0;
     const int pos = (u - base) * items.width + j;
     items.routes[i] = pos < counts[e] ? static_cast<int>(order[starts[e] + pos]) : -1;
-    if(j == 0) items.slot[u] = slots ? slots[e] : e;
+    if(j == 0) {
+        items.slot[u] = slots ? slots[e] : e;
+        if(items.first) items.first[u] = starts[e] + pos;
+    }
 }
 
 // out[t] = the sum of token t's routes; with add.out, add.out[t] = gated_add(that sum, add.rows[t], add.gate[t])
 // instead (the kernel core's gated add, in add.out's type): a block's rows finished with the add that follows them.
-__global__ void combine_kernel(const float* y, const long long* ids64, const int* ids32, const float* weights,
+__global__ void combine_kernel(const void* y, bool half, const long long* ids64, const int* ids32, const float* weights,
                                const int* slots, int experts, int top, int hidden, bool skip, float* out, Add add) {
     kc::griddep_start();
     const int t = blockIdx.y;
@@ -643,7 +663,14 @@ __global__ void combine_kernel(const float* y, const long long* ids64, const int
         const long long e = ids64 ? ids64[r] : static_cast<long long>(ids32[r]);
         if(e < 0 || e >= experts || (skip && slots && slots[e] < 0)) continue;
         const float w = weights[r];
-        const float4 v = *reinterpret_cast<const float4*>(y + r * hidden + c);
+        float4 v;
+        if(half) {
+            const uint2 pair = *reinterpret_cast<const uint2*>(static_cast<const bf16*>(y) + r * hidden + c);
+            v = make_float4(__uint_as_float(pair.x << 16), __uint_as_float(pair.x & 0xffff0000u),   // BF16 is FP32's
+                            __uint_as_float(pair.y << 16), __uint_as_float(pair.y & 0xffff0000u));  // upper half
+        } else {
+            v = *reinterpret_cast<const float4*>(static_cast<const float*>(y) + r * hidden + c);
+        }
         acc.x = __fmaf_rn(w, v.x, acc.x);
         acc.y = __fmaf_rn(w, v.y, acc.y);
         acc.z = __fmaf_rn(w, v.z, acc.z);
@@ -1020,7 +1047,8 @@ bool valid(const Layout& L) {
              L.gate_up_scale >= 0 && L.gate_up_inverse >= 0 && L.down_scale >= 0 && L.down_inverse >= 0));
 }
 bool valid(const Items& it) {
-    return it.slot && it.routes && it.count && (it.width == 8 || it.width == 32 || it.width == 64) && it.capacity >= 0;
+    return it.slot && it.routes && it.count && it.capacity >= 0 &&
+           (it.width == 8 || it.width == 32 || it.width == 64 || (it.width == kWideRoutes && it.first));
 }
 
 }  // namespace
@@ -1033,6 +1061,23 @@ cudaError_t enqueue_plan(const long long* ids64, const int* ids32, int routes, i
     const int threads = plan_threads(routes);
     const Plan p{ids64, ids32, routes, experts, slots, items};
     return kc::launch_programmatic(plan_kernel, dim3(1), dim3(threads), threads * sizeof(unsigned), stream, p);
+}
+
+cudaError_t enqueue_sorted_plan(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
+                                const Items& items, int* counts, cudaStream_t stream) {
+    if((!ids64 && !ids32) || routes < 0 || experts < 1 || experts > kCountExperts || !counts || !valid(items))
+        return cudaErrorInvalidValue;
+    const Plan p{ids64, ids32, routes, experts, slots, items};
+    const int blocks = (routes + kCountRoutes - 1) / kCountRoutes, threads = plan_threads(experts);
+    if(blocks) {
+        const cudaError_t e = kc::launch_programmatic(count_routes_kernel, dim3(blocks), dim3(kCountRoutes),
+                                                      experts * sizeof(int), stream, p, counts);
+        if(e != cudaSuccess) return e;
+    }
+    const cudaError_t e = kc::launch_programmatic(place_items_kernel, dim3(1), dim3(threads), 0, stream, p, blocks, counts);
+    if(e != cudaSuccess || !blocks) return e;
+    return kc::launch_programmatic(place_routes_kernel, dim3(blocks), dim3(kCountRoutes), kCountRoutes * sizeof(int), stream,
+                                   p, blocks, static_cast<const int*>(counts));
 }
 
 cudaError_t enqueue_items(const long long* order, const int* counts, const int* starts, const int* item_end,
@@ -1063,7 +1108,7 @@ cudaError_t enqueue_down(const bf16* h, const std::uint8_t* store, const Layout&
     return dispatch<false>(p, a4, items, tokens, stream);
 }
 
-cudaError_t enqueue_combine(const float* y, const long long* ids64, const int* ids32, const float* weights,
+cudaError_t enqueue_combine(const void* y, bool half, const long long* ids64, const int* ids32, const float* weights,
                             const int* slots, int experts, int tokens, int top, int hidden, bool skip_negative,
                             float* out, cudaStream_t stream, const Add& add) {
     const bool adds = add.out != nullptr;
@@ -1074,8 +1119,8 @@ cudaError_t enqueue_combine(const float* y, const long long* ids64, const int* i
         return cudaErrorInvalidValue;
     if(tokens == 0) return cudaSuccess;
     const dim3 grid((hidden / 4 + 127) / 128, tokens);
-    return kc::launch_programmatic(combine_kernel, grid, dim3(128), 0, stream, y, ids64, ids32, weights, slots, experts,
-                                   top, hidden, skip_negative, out, add);
+    return kc::launch_programmatic(combine_kernel, grid, dim3(128), 0, stream, y, half, ids64, ids32, weights, slots,
+                                   experts, top, hidden, skip_negative, out, add);
 }
 
 cudaError_t enqueue_a4_inputs(const bf16* x, int top, const std::uint8_t* store, const Layout& layout,

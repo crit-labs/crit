@@ -300,6 +300,67 @@ class PackageFormatTests(unittest.TestCase):
         self.assertEqual("".join(e for e in emitted if isinstance(e, str)), content)
 
 
+# The assistant tool-call rendering of Mistral-family templates (NemoChonk-Nano), reduced to the call syntax.
+NAME_ARGS_TEMPLATE = """{%- for message in messages %}{{- message.content }}{%- for tool in message.tool_calls %}
+{{- '[TOOL_CALLS]' }}{%- set arguments = tool['function']['arguments'] %}
+{%- if arguments is not string %}{%- set arguments = arguments|tojson|safe %}{%- endif %}
+{{- tool['function']['name'] ~ '[ARGS]' ~ arguments }}{%- endfor %}{%- endfor %}"""
+
+
+class NameArgsTests(unittest.TestCase):
+    CALLS = [("read_file", {"path": "src/a b.py", "lines": 20, "options": {"x": [1, 2]}}), ("list", {})]
+
+    def render(self, content, calls):
+        message = {"role": "assistant", "content": content, "tool_calls": [
+            {"type": "function", "function": {"name": name, "arguments": arguments}} for name, arguments in calls]}
+        return ChatTemplate(NAME_ARGS_TEMPLATE).render([message])
+
+    def test_detected_with_its_markers(self):
+        self.assertEqual(tool_call_format(NAME_ARGS_TEMPLATE), "name-args")
+        self.assertEqual(format_markers("name-args"), ("[TOOL_CALLS]", "[ARGS]"))
+
+    def test_calls_without_a_closing_marker_parse_back_in_any_chunking(self):
+        text = self.render("I'll look.", self.CALLS)
+        rng = random.Random(5)
+        for chunks in [None, [1] * len(text)] + [[rng.randint(1, 9) for _ in range(len(text))] for _ in range(20)]:
+            self.assertEqual(joined(events(ToolCallParser("name-args", TOOLS), text, chunks)),
+                             ("I'll look.", [{"name": n, "arguments": a} for n, a in self.CALLS]))
+        single = joined(events(ToolCallParser("name-args", TOOLS, parallel=False), text))
+        self.assertEqual(single[1], [{"name": "read_file", "arguments": self.CALLS[0][1]}])
+
+    def test_malformed_and_unknown_calls_stay_text(self):
+        for text in ("[TOOL_CALLS]nope[ARGS]{}", "[TOOL_CALLS]list[ARGS][1]", "[TOOL_CALLS]list{}",
+                     '[TOOL_CALLS]list[ARGS]{"a": 1, "a": 2}', "[TOOL_CALLS]list[ARGS]{"):
+            self.assertEqual(joined(events(ToolCallParser("name-args", TOOLS), text)), (text, []))
+        self.assertEqual(joined(events(ToolCallParser("name-args", TOOLS), "plain [ARGS] text")),
+                         ("plain [ARGS] text", []))
+
+    def test_calls_stream_from_their_name(self):
+        text = self.render("Sure.", self.CALLS)
+        for chunks in (None, [3] * 60, [17] * 10):
+            content, final, steps = streamed(text, "name-args", chunks)
+            self.assertEqual(content, "Sure.")
+            self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in final],
+                             self.CALLS)
+            StreamingTests.check(self, final, steps[-1])
+        _, _, steps = streamed(text, "name-args")
+        named = text.index("[ARGS]") + len("[ARGS]")
+        self.assertEqual(rebuilt(steps[named - 1])[0][1:], ("read_file", "{"))   # before its arguments end
+        self.assertEqual(rebuilt(steps[text.index("a b.py") + 1])[0][2], '{"path": "src/a ')
+        # the end of the reply ends the last call; a reply cut inside it keeps it so far
+        with self.assertRaises(TextError):
+            streamed('[TOOL_CALLS]read_file[ARGS]{"path": "a', "name-args")
+        _, cut, _ = streamed('[TOOL_CALLS]read_file[ARGS]{"path": "a', "name-args", cut=True)
+        self.assertEqual(cut[0]["function"]["arguments"], '{"path": "a')
+
+    def test_call_grammar_writes_the_template_calls(self):
+        grammar = call_grammar("name-args", TOOLS)
+        both, first = (self.render("", calls).encode() for calls in (self.CALLS, self.CALLS[:1]))
+        self.assertEqual((matches(grammar, both), matches(grammar, first)), (True, True))
+        self.assertFalse(matches(grammar, self.render("Sure.", self.CALLS[:1]).encode()))
+        self.assertFalse(matches(call_grammar("name-args", TOOLS, parallel=False), both))
+
+
 class CallGrammarTests(unittest.TestCase):
     """call_grammar: a reply that only calls, written as the chat template writes calls (forced tool_choice)."""
     TEMPLATES = {"xml-function": XML_TEMPLATE,

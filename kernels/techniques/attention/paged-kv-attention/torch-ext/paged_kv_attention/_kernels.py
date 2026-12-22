@@ -26,9 +26,13 @@ from crit_kcore.load import gdc_launch_dependents, gdc_wait   # programmatic dep
 
 
 @triton.jit
-def _values(x, KIND: tl.constexpr, HW_FP8: tl.constexpr, OUT: tl.constexpr):
-    """Codes or 16-bit values as loaded from a page to the dot product's dtype, exactly (E4M3 codes load as bytes)."""
-    if KIND == 1 or KIND == 2:
+def _values(x, KIND: tl.constexpr, HW_FP8: tl.constexpr, OUT: tl.constexpr, REGS: tl.constexpr = False):
+    """Codes or 16-bit values as loaded from a page to the dot product's dtype, exactly (E4M3 codes load as bytes).
+    REGS (E4M3 codes, HW_FP8, a 16-bit OUT): converted in registers as loaded (formats.e4m3_in_registers), the same
+    values."""
+    if (KIND == 1 or KIND == 2) and REGS and HW_FP8 and OUT != tl.float32:
+        y = formats.e4m3_in_registers(x, OUT)
+    elif KIND == 1 or KIND == 2:
         y = formats.e4m3_to(x, OUT, HW_FP8)
     else:
         y = x.to(OUT)
@@ -76,13 +80,14 @@ def _decode_nvfp4_kernel(src_ptr, ss_ptr, table_ptr, out_ptr, os_ptr, rows_total
 
 
 @triton.jit
-def _page_tile(rows, cols, mask, N: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr, OUT: tl.constexpr):
+def _page_tile(rows, cols, mask, N: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr, OUT: tl.constexpr,
+               REGS: tl.constexpr = False):
     """Columns `cols` of page rows of N values (rows: each row's first element, _row) in OUT before their scale,
-    exactly: codes or 16-bit values converted, nvfp4 decoded; masked rows zero."""
+    exactly: codes or 16-bit values converted (REGS: _values'), nvfp4 decoded; masked rows zero."""
     if KIND == 4:
         y = _nvfp4_tile(rows, cols, mask, N, OUT, HW_FP8)
     else:
-        y = _values(tl.load(rows[:, None] + cols[None, :], mask=mask[:, None], other=0), KIND, HW_FP8, OUT)
+        y = _values(tl.load(rows[:, None] + cols[None, :], mask=mask[:, None], other=0), KIND, HW_FP8, OUT, REGS)
     return y
 
 
@@ -304,20 +309,21 @@ def _piece_scores(qrow, live, krow, nm, BLOCK_M: tl.constexpr, PIECE: tl.constex
 
 @triton.jit
 def _piece_values(acc0, acc1, acc2, acc3, alpha, pv, vrow, nm, c0, N: tl.constexpr, DV: tl.constexpr,
-                  DC: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr):
+                  DC: tl.constexpr, KIND: tl.constexpr, HW_FP8: tl.constexpr, REGS: tl.constexpr = False):
     """The value accumulators (up to four chunks of DC of the DV value columns from c0 of rows of N values; vrow: each
-    row's first element) rescaled by alpha and given a piece's probabilities times its values."""
+    row's first element) rescaled by alpha and given a piece's probabilities times its values. REGS: the values'
+    codes converted in registers (_values)."""
     dc = tl.arange(0, DC)
-    v0 = _page_tile(vrow, c0 + dc, nm, N, KIND, HW_FP8, pv.dtype)
+    v0 = _page_tile(vrow, c0 + dc, nm, N, KIND, HW_FP8, pv.dtype, REGS)
     acc0 = acc0 * alpha[:, None] + tl.dot(pv, v0)
     if DV // DC > 1:
-        v1 = _page_tile(vrow, c0 + DC + dc, nm, N, KIND, HW_FP8, pv.dtype)
+        v1 = _page_tile(vrow, c0 + DC + dc, nm, N, KIND, HW_FP8, pv.dtype, REGS)
         acc1 = acc1 * alpha[:, None] + tl.dot(pv, v1)
     if DV // DC > 2:
-        v2 = _page_tile(vrow, c0 + 2 * DC + dc, nm, N, KIND, HW_FP8, pv.dtype)
+        v2 = _page_tile(vrow, c0 + 2 * DC + dc, nm, N, KIND, HW_FP8, pv.dtype, REGS)
         acc2 = acc2 * alpha[:, None] + tl.dot(pv, v2)
     if DV // DC > 3:
-        v3 = _page_tile(vrow, c0 + 3 * DC + dc, nm, N, KIND, HW_FP8, pv.dtype)
+        v3 = _page_tile(vrow, c0 + 3 * DC + dc, nm, N, KIND, HW_FP8, pv.dtype, REGS)
         acc3 = acc3 * alpha[:, None] + tl.dot(pv, v3)
     return acc0, acc1, acc2, acc3
 
@@ -621,11 +627,14 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
                    HQ: tl.constexpr, HKV: tl.constexpr, G: tl.constexpr, D: tl.constexpr, DV: tl.constexpr,
                    BLOCK_M: tl.constexpr, PIECE: tl.constexpr, PAGE: tl.constexpr, KIND: tl.constexpr,
                    HW_FP8: tl.constexpr, TREE: tl.constexpr, COUNTS: tl.constexpr, OFFSETS: tl.constexpr,
-                   DC: tl.constexpr, PDL: tl.constexpr = 0):
+                   DC: tl.constexpr, PDL: tl.constexpr = 0, REGS: tl.constexpr = 0, LIST: tl.constexpr = 1024):
     """Program (partition b, KV head, row x column): one token's query heads of the KV head over the positions of its
     listed KV blocks (blocks[token][0 .. n_blocks - 1], -1 for none), read as one run of n_blocks * block_size
     positions in list order, its tiles b, b + n_parts, ...; positions past the token's own (or outside its tree) are
-    not seen. Writes partials for every b below the tile count, empty ones included."""
+    not seen. The tiles past the list's last listed block (entries -1 to its end: a sparse indexer's list of a short
+    sequence, ascending then -1) are not walked: they see nothing, so a tile of them left the partials as they were
+    (p 0, alpha 1), and a decode row of 60 positions walked a 513-entry list's 65 tiles. Writes partials for every b
+    below the list's tile count, empty ones included."""
     _dependent(PDL)
     b = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -655,7 +664,12 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
         acc2 = tl.zeros([BLOCK_M, DC], tl.float32)
         acc3 = tl.zeros([BLOCK_M, DC], tl.float32)
         ones = tl.full([PIECE, 16], 1.0, q_ptr.dtype.element_ty)
-        for i in range(b, n_tiles, n_parts):
+        listed = 0   # entries up to the list's last listed block
+        for j in range(0, n_blocks, LIST):
+            at = j + tl.arange(0, LIST)
+            entry = tl.load(blk_ptr + tok * blk_stride + at, mask=at < n_blocks, other=-1)
+            listed = tl.maximum(listed, tl.max(tl.where(entry >= 0, at + 1, 0)))
+        for i in range(b, tl.cdiv(listed * block_size, PIECE), n_parts):
             u = i * PIECE + tl.arange(0, PIECE)
             e = u // block_size
             blk = tl.load(blk_ptr + tok * blk_stride + e, mask=e < n_blocks, other=-1).to(tl.int64)
@@ -685,7 +699,7 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
                 pv = (p * v_mult).to(ones.dtype)
             acc0, acc1, acc2, acc3 = _piece_values(acc0, acc1, acc2, acc3, alpha, pv,
                                                    _row(v_ptr, slot, HKV, kvh, DV, KIND), nm, 0, DV, DV, DC, KIND,
-                                                   HW_FP8)
+                                                   HW_FP8, REGS)
             l_i = l_i * alpha + asm.row_sum(p, ones, True)
             m_i = m_new
         idx = ((_partial_row(off_ptr, r, COLS, OFFSETS) + c) * HQ + kvh * G + g) * n_parts + b

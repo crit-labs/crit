@@ -127,10 +127,11 @@ the engine's device with the engine's tuned knobs or its defaults) for the rest:
 pool rows (`pool_delta`: a launch for the decode and verify rows of many sequences, each
 from its own state, writing a stash, per-column checkpoints or its start state;
 `pool_delta_replay`: the recompute commit and the flush; `pool_conv`, `conv_segments`: the
-causal convolution over pooled windows) and its chunked prefill (`gated_delta_prefill`: on
-tensor cores, structure `delta-prefill-tc`, the chunked WY form with FP16 operands and FP32
-accumulation and state; or in FP32 on CUDA cores, `delta-prefill-rb`; both plugins' `prefill`
-option, `auto`: `fp32` by default). What this entry adds is the speculative part: which state a
+causal convolution over pooled windows) and its chunked prefills (both plugins' `prefill`
+option: `tensor_pairs`, structure `delta-prompt-pairs`, the chunked WY form on tensor cores at
+FP32's accuracy, what `auto` takes for BF16 rows; `fp32`, `delta-prefill-rb`, in FP32 on CUDA
+cores, for rows of another dtype; `tensor_cores`, `delta-prefill-tc`, FP16 operands with FP32
+accumulation and state). What this entry adds is the speculative part: which state a
 verify keeps, and how the accepted prefix becomes the live state without a host read
 (below), and the pool that ties a slot's rows to them.
 
@@ -205,8 +206,10 @@ with its FP32 casts 0.88 ms; recurrent-scans' two-pass prefill (FP32 SIMT) 1.32 
 chunk 2.05 ms; the convolution 0.03 ms. recurrent-scans' prefill on tensor cores (`prefill:
 tensor_cores`) takes 0.21 ms per 2,048-token chunk and 0.78 ms per 8,192 on FP32
 inputs, ahead of fla and of FlashInfer's `chunk_gated_delta_rule` on BF16 inputs (0.29 and
-0.84 ms; the kernel's README has the sweep). `prefill: auto` (the default) takes `fp32`, the
-FP32 two-pass prefill: another summation order and nothing more. `tensor_cores` rounds the
+0.84 ms; the kernel's README has the sweep). `prefill: auto` (the default) takes `tensor_pairs`:
+BF16 keys, queries and values multiplied exactly on tensor cores and every FP32 operand as two
+BF16 parts, 0.15 ms per 2,048-token chunk and 0.59 ms per 8,192 (16 key and 32 value heads of
+128) at the accuracy of FP32, another summation order and nothing more. `tensor_cores` rounds the
 operands to FP16 once a chunk, a precision lever a configuration names: on Qwen4-35B-A3B NVFP4
 (RTX 5090, exactness `relaxed`) a 14k-token prefill ran at 13,139 tok/s against `fp32`'s 11,681
 and the scan's 9,765, but 15 of 254 rows of a 255-token prefix chose another top-1 than the
@@ -214,7 +217,9 @@ whole 583-token prompt, over crit smoke's `causal` share, where `fp32` kept 10.
 `sequential-recurrence` runs fla where it is installed and the same prefill otherwise. Every
 chunked kernel sums in another order than the scan, so a prompt row's bits follow the prompt's
 length and chunking: the facts' `recurrence_prompts` pools say which kernel runs
-(`chunked`, `chunked_arithmetic`) and `chunked_row_invariant: false`.
+(`chunked`, `chunked_arithmetic`) and `chunked_row_invariant: false`. `tensor_pairs` follows them
+least: a token's bits depend on the tokens before it and its 32-token chunk alone, so spans cut at
+multiples of 32 give a prefix the whole prompt's rows but in its last chunk.
 
 **Short prompts.** A chunked kernel pays a fixed cost per call (fla: ~15 Triton launches a
 layer, 0.12 ms of GPU time at 16 tokens and ~0.7 ms of host time), the column scan one launch
@@ -223,8 +228,10 @@ convolution). A prompt row of up to `exact_rows` tokens runs the scan, a longer 
 chunked kernel, in an eager call and in a captured prompt bucket alike (`exact_rows: 0`: every
 prompt row the chunked kernel; `prompt_rows: scan`: every prompt row the scan, which `auto`
 takes where the engine asks `row-exact` or higher of its prompt rows,
-[exactness](../../../../docs/PLUGINS.md#exactness)). The two paths give other bits, so the configuration states
-the value (default 512, the largest of `crit_plugins.prompt_graphs`' default buckets) and no
+[exactness](../../../../docs/PLUGINS.md#exactness)). By default (`exact_rows: -1`) `tensor_pairs`
+takes every prompt row, its rows following no span, and any other chunked kernel only rows past the
+longest prompt span, at least 512. The two paths give other bits, so a configuration that wants
+another crossover states the value (512 is the largest of `crit_plugins.prompt_graphs`' default buckets) and no
 pool measures it when it is made: a crossover measured at load moved with the machine's load
 (eager 861 to 1,044 tokens from one process to the next on one RTX 5090), and where it fell
 between a prompt's last chunk and its full chunks (953 and 1,024 rows) a prefix's rows parted

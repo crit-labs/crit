@@ -25,6 +25,10 @@ def check_state(state, geometry):
     return tuple(float(v) for v in state)
 
 
+FOLLOWS = "exact_rows -1: the longest prompt span"   # the prompt records' source where exact_rows follows the spans
+PAIRS = "exact_rows -1: every prompt row through the pairs' kernel"   # and where no prompt row needs the scan for it
+
+
 class RecurrenceSlot:
     """The device form of a gated-delta recurrence plugin. owner: the plugin's id (its pools' name in the device's
     readings); folder: the plugin's folder (where load_kernel finds its kernel tuning); chunk_fp32: the chunked
@@ -89,6 +93,13 @@ class RecurrenceSlot:
         self.made.append(pool)
         return pool
 
+    def _rows(self):
+        """The pools' crossover: exact_rows, or where it is -1 the model's longest prompt span once told (spans()), at
+        least DEFAULT_EXACT_ROWS."""
+        if self.exact_rows >= 0:
+            return int(self.exact_rows)
+        return max(device_states.DEFAULT_EXACT_ROWS, getattr(self, "longest", 0))
+
     def prompted(self, pool):
         """Sets the pool's crossovers from the exact_rows option, the same value in an eager call and inside a captured
         graph: prompt rows of up to that many tokens run the scan, longer ones the chunked kernel (0: every prompt
@@ -97,7 +108,11 @@ class RecurrenceSlot:
         pool.prefill = device_states.asked_prefill(self.arithmetic)
         pool.pipelined = self.scan == "pool-delta-pipe"
         chunked = device_states.chunked_kind(pool, device_states.STANDARD, self.prompt)
-        pool.scan_rows = pool.scan_rows_captured = int(self.exact_rows)
+        pool.scan_rows = pool.scan_rows_captured = self._rows()
+        # exact_rows -1 asks that a prefix's rows equal the whole prompt's at any span: the pairs' kernel gives that by
+        # itself (a token's bits follow the tokens before it and its 32-token chunk), so every prompt row runs it.
+        pool.pairs_always = self.exact_rows < 0
+        always = pool.pairs_always and chunked == "tensor_pairs"
         if pool.chunk is not None:
             chunked = "chunk_rows"
         self.prompts.append({"decode": "chunk" if pool.chunk is not None else "scan",
@@ -105,9 +120,10 @@ class RecurrenceSlot:
                              "layers": len(pool.layers), "chunked": chunked,
                              "chunked_arithmetic": device_states.CHUNKED_ARITHMETIC.get(chunked),
                              "chunked_row_invariant": None if chunked is None else False,
-                             "scan_rows": None if chunked is None else pool.scan_rows,
-                             "scan_rows_captured": None if chunked is None else pool.scan_rows_captured,
-                             "source": "exact_rows", "default": device_states.DEFAULT_EXACT_ROWS,
+                             "scan_rows": None if chunked is None else 0 if always else pool.scan_rows,
+                             "scan_rows_captured": None if chunked is None else 0 if always else pool.scan_rows_captured,
+                             "source": "exact_rows" if self.exact_rows >= 0 else PAIRS if always else FOLLOWS,
+                             "default": device_states.DEFAULT_EXACT_ROWS,
                              "scan": self.scan if pool.kernels is not None else None})
 
     def spans(self, longest):
@@ -116,10 +132,21 @@ class RecurrenceSlot:
         in the chunked kernel's order, so a long prompt's rows follow its chunking and a prefix's leave the whole
         prompt's past exact_rows tokens (crit smoke's causal_long: a hybrid MoE candidate at exact_rows 1024 under
         2,048-token spans). Each pool's prompt record keeps the span (facts: longest_span); stderr says it once.
-        Returns the warning, or None."""
+        exact_rows -1 (FOLLOWS) takes the span instead (at least DEFAULT_EXACT_ROWS): every pool's crossover becomes
+        it, so every span runs the scan; a pool on the pairs' kernel runs every prompt row there (PAIRS), whose rows do
+        not follow the chunking. Returns the warning, or None."""
         longest = int(longest)
+        if self.exact_rows < 0:
+            self.longest = longest
+            for pool in self.made:
+                pool.scan_rows = pool.scan_rows_captured = self._rows()
+            for record in self.prompts:
+                if record["scan_rows"] is not None and record.get("source") != PAIRS:
+                    record["scan_rows"] = record["scan_rows_captured"] = self._rows()
+                    record["source"] = FOLLOWS
         past = [record for record in self.prompts
                 if record["chunked"] is not None and record["decode"] == "scan" and record["scan_rows"] is not None
+                and record.get("source") != PAIRS
                 and record["scan_rows"] < longest]
         for record in self.prompts:
             record["longest_span"] = longest

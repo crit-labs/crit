@@ -163,7 +163,7 @@ class ProjectionTests(ProjectionFixture):
         self.assertEqual((found["parent_arena_bytes"], found["spare_bytes"]), (317 << 20, 38 << 20))
         self.assertIn("step arena grows by 951 MiB", found["detail"])
         self.assertIn("left 38 MiB above the run's VRAM headroom", found["detail"])
-        self.assertIn("prefill_chunk 560 or less fits the parent's room", found["detail"])
+        self.assertIn("prefill_chunk 544 or less fits the parent's room", found["detail"])
 
     def test_nemochonk_with_its_calibration_and_qwen4_at_its_own_chunk(self):
         folder = self.parent("nemochonk-model", NEMOCHONK_OPTIONS, NEMOCHONK, [NEMOCHONK_SPANS],

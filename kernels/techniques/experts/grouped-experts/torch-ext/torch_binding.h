@@ -6,10 +6,13 @@
 #include "crit_kcore/torch.cuh"
 
 // ids [routes] (int64 or int32), slots [experts] int32 or empty; the items int32: item_slot [capacity], item_routes
-// [capacity][width] (width 8, 32 or 64), item_count [1]. plan takes up to 1024 routes; items the larger ones from a stable
+// [capacity][width] (width 8, 32 or 64), item_count [1]. plan takes up to 1024 routes, sorted_plan any number
+// over up to 1024 experts (counts int32 [routes / 512, rounded up, + 1][experts], scratch); items the rest, from a stable
 // sort (order int64 [routes]; counts, starts and item_end int32 [experts]).
 void plan(const torch::Tensor& ids, const std::optional<torch::Tensor>& slots, int64_t experts, torch::Tensor& item_slot,
           torch::Tensor& item_routes, torch::Tensor& item_count);
+void sorted_plan(const torch::Tensor& ids, const std::optional<torch::Tensor>& slots, int64_t experts,
+                 torch::Tensor& counts, torch::Tensor& item_slot, torch::Tensor& item_routes, torch::Tensor& item_count);
 void items(const torch::Tensor& order, const torch::Tensor& counts, const torch::Tensor& starts,
            const torch::Tensor& item_end, const std::optional<torch::Tensor>& slots, int64_t experts,
            torch::Tensor& item_slot, torch::Tensor& item_routes, torch::Tensor& item_count);

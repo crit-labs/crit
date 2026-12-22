@@ -6,6 +6,7 @@ import hashlib
 import json
 import operator
 import re
+import sys
 import threading
 import time
 import uuid
@@ -18,7 +19,8 @@ from crit.run.store import ROOT, RunStore
 from crit_core.serving import (COMPLETION_CAPABILITY, CONCURRENT_CAPABILITY, CONSTRAINTS_CAPABILITY,
                                CONTINUE_CAPABILITY, FIT_OUTPUT_CAPABILITY, GRAMMAR_CAPABILITY, IMAGES_CAPABILITY,
                                PREDICTION_CAPABILITY,
-                               MIN_LOGPROB, PLAIN_CAPABILITY, PROMPT_CACHE_CAPABILITY, REQUEST_FACTS, SCORE_CAPABILITY, STREAM_CAPABILITY,
+                               MIN_LOGPROB, PLAIN_CAPABILITY, PROMPT_CACHE_CAPABILITY, REQUEST_FACTS,
+                               REQUEST_TEMPLATE_CAPABILITY, SCORE_CAPABILITY, STREAM_CAPABILITY,
                                THINKING_BUDGET_CAPABILITY,
                                TOKENIZE_CAPABILITY, unpacked_scores)
 
@@ -413,6 +415,22 @@ def _kept_capabilities(package, model_path, configuration):
         return None
 
 
+def switched_line(model, seconds, start):
+    """The line crit serve prints when a request loads another model's engine (a switch): how long the request waited
+    for it, and where the seconds went (crit_api.host.start_report: closing the engine it replaced, freeing that
+    model's weights, its model files and Core's load, crit_core.start.summary)."""
+    from crit_core.start import summary
+    parts = []
+    for key, name in (("close_seconds", "closed the last engine"), ("free_seconds", "freed its model"),
+                      ("model_files_seconds", "model files")):
+        if (start or {}).get(key) is not None:
+            parts.append(f"{name} {start[key]:.1f} s")
+    core = (start or {}).get("core")
+    if core:
+        parts.append("engine " + summary(core))
+    return f"crit serve: switched to {model} in {seconds:.1f} s" + (": " + ", ".join(parts) if parts else "")
+
+
 class ServedEngine:
     """Verifies sealed candidates of one run, keeps the requested one loaded in the resident host and runs requests
     within its declared capacity. Switching candidates reuses compatible model allocations.
@@ -437,7 +455,7 @@ class ServedEngine:
                  host_limit=None, device_limit=None, timeout=600, load_timeout=None, verify_model=False, attempt=None,
                  kv_tokens=None, max_queue=None, queue_timeout=None, idle_unload=None, max_concurrency=None,
                  configuration=None, one_process=False):
-        # No workspace: a subclass that serves engines from elsewhere (crit_api.installed) verifies its own.
+        # No workspace: a subclass that serves engines from elsewhere (crit_api.routed) verifies its own.
         self.store = RunStore(workspace, project) if workspace is not None else None
         self.run_id = run_id or single_run(self.store)
         self.requested_candidate = candidate_id
@@ -466,6 +484,8 @@ class ServedEngine:
         self.listed = None
         self.closed = False
         self.loads = self.switches = 0  # completed engine loads, and those that replaced another candidate's engine
+        self.switch_seconds = 0.0   # the seconds those switches took, from the request's load to the engine loaded
+        self.last_switch = None     # the last switch: {"model", "seconds", "close_seconds", "free_seconds", ...}
         self.last_load = None
 
     def _verify(self, candidate_id, *, store=None, run_id=None):
@@ -736,7 +756,7 @@ class ServedEngine:
                  sampling=None, tool_options=None, on_tools=None, on_reasoning=None, on_started=None, logprobs=None,
                  decode=None, template_kwargs=None, fit_output=False, on_admitted=None, priority=0, request_id=None,
                  timeout=None, continue_final_message=False, prompt=None, echo=False, thinking_tokens=None,
-                 prompt_cache=None, prediction=None):
+                 prompt_cache=None, prediction=None, chat_template=None):
         """Run one request. `on_text(text)` receives each piece of accepted text as the adapter streams it.
         `response_format` (from crit_api.server.response_format or structured_outputs) goes into the request record
         for adapters that declare chat-constraints-v1, and also chat-constraints-grammar-v1 for type grammar.
@@ -744,7 +764,8 @@ class ServedEngine:
         for every token's log-probability with n alternatives; decode "plain" asks a chat-plain-v1 adapter to decode
         one token per target pass; prompt_cache False asks a chat-prompt-cache-v1 adapter to prefill every prompt
         token, whatever its prompt cache holds; template_kwargs set the chat-template variables a chat-template-kwargs-v1 adapter
-        declares; fit_output asks a chat-fit-output-v1 adapter to cut max_tokens to the room the prompt leaves in the
+        declares; chat_template (a Jinja source) asks a chat-request-template-v1 adapter to render the prompt with it
+        in place of the model's own; fit_output asks a chat-fit-output-v1 adapter to cut max_tokens to the room the prompt leaves in the
         context, and the telemetry then carries the cap it applied as max_output_tokens; continue_final_message asks
         a chat-continue-v1 adapter to continue the final assistant message, its reply only what follows it;
         thinking_tokens asks a chat-thinking-budget-v1 adapter to end the reply's reasoning after that many tokens.
@@ -799,6 +820,7 @@ class ServedEngine:
                                      (continue_final_message, CONTINUE_CAPABILITY),
                                      (thinking_tokens is not None, THINKING_BUDGET_CAPABILITY),
                                      (prompt is not None, COMPLETION_CAPABILITY),
+                                     (chat_template is not None, REQUEST_TEMPLATE_CAPABILITY),
                                      (echo and logprobs is not None, SCORE_CAPABILITY)):
                 if used and capability not in capabilities:
                     raise EngineError("This engine package does not declare " + capability, 400)
@@ -816,6 +838,8 @@ class ServedEngine:
                 extra["prompt_cache"] = bool(prompt_cache)
             if continue_final_message:
                 extra["continue_final_message"] = True
+            if chat_template is not None:
+                extra["chat_template"] = chat_template
             if prediction and PREDICTION_CAPABILITY in capabilities:
                 extra["prediction"] = prediction
             try:
@@ -925,6 +949,7 @@ class ServedEngine:
 
     def _load(self, spec, candidate_id, stop):
         """Load the candidate's engine on the host: None once loaded, else "cancelled" or "timed_out"."""
+        began = time.monotonic()
         try:
             loaded = self.runtime.call("load", {"spec": spec}, _CommandStop(stop, self._stopping),
                                        self.load_seconds(spec), stall=LOAD_STALL_SECONDS)
@@ -934,18 +959,28 @@ class ServedEngine:
                 return loaded["status"]
             if loaded["status"] != "completed":
                 raise EngineError(loaded.get("error") or "Engine loading failed")
-            self._loaded(candidate_id, loaded)
+            self._loaded(candidate_id, loaded, time.monotonic() - began)
         except BaseException as exc:
             if not self._stopping.is_set():
                 self._retire(exc)
             raise
         return None
 
-    def _loaded(self, candidate_id, loaded):
+    def _loaded(self, candidate_id, loaded, seconds=None):
         """A completed load: counted for GET /metrics, then admission hands the engine as many of the candidate's
-        requests at once as it holds (its max_concurrent_requests, crit serve's cap applied by Core)."""
+        requests at once as it holds (its max_concurrent_requests, crit serve's cap applied by Core). A load that
+        replaced another candidate's engine (a switch) prints where its `seconds` went, and /metrics and /health
+        carry it (last_switch)."""
         if self.last_load not in (None, candidate_id):
             self.switches += 1
+            if seconds is not None:
+                start = self.runtime.status().get("start") or {}
+                model = self.model_id(candidate_id)
+                self.switch_seconds += seconds
+                self.last_switch = {"model": model, "from": self.model_id(self.last_load), "seconds": round(seconds, 3),
+                                    **{key: start.get(key) for key in ("close_seconds", "free_seconds",
+                                                                         "model_files_seconds", "engine_seconds")}}
+                print(switched_line(model, seconds, start), file=sys.stderr, flush=True)
         self.loads += 1
         self.last_load = candidate_id
         self.lock.configure(candidate_id, int(loaded.get("max_concurrent_requests", 1)))
@@ -1091,7 +1126,7 @@ class ServedEngine:
     def tokenize(self, operation, fields, stop, candidate_id=None):
         """Run a tokenize request (chat-tokenize-v1) on the candidate's engine: "tokenize" a text ({"prompt",
         "add_special_tokens"}), "render" a conversation as a reply would prefill it ({"messages"}, the tool options
-        and any "template_kwargs" and "continue_final_message") or "detokenize" ids ({"tokens"}). While the
+        and any "template_kwargs", "chat_template" and "continue_final_message") or "detokenize" ids ({"tokens"}). While the
         candidate's engine is loaded it runs at once, beside any generation and outside admission; otherwise it is
         admitted and loads the engine as a reply would (a full queue refuses it as one, Overloaded), and `stop` (the
         client's disconnect) cancels that wait and load as a reply's, a 499. Returns TOKENIZED[operation]:

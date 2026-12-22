@@ -5,7 +5,7 @@ value columns), also when the configuration changes from one call to the next (a
 block layout is consumed by another);
 delta-prefill-rb's outputs and final state are the same values (a zero's sign aside, kernel.json); delta-prefill-tc's
 the same bits in every configuration (its knobs regroup whole warps' work, stage the same loads, or overlap the two
-passes in one launch)."""
+passes in one launch), and so do delta-prompt-pairs'."""
 import pytest
 import torch
 
@@ -15,6 +15,7 @@ PREFILL = [{"COLS": 16, "THREADS": 256, "MINB": 2}, {"COLS": 32, "THREADS": 128,
            {"COLS": 64, "THREADS": 1024, "MINB": 0}, {"COLS": 32, "THREADS": 512, "MINB": 2}]
 TC = [{"WARPS": 1, "STAGES": 1, "OVERLAP": 0}, {"WARPS": 2, "STAGES": 2, "OVERLAP": 1},
       {"WARPS": 8, "STAGES": 2, "OVERLAP": 1}, {"WARPS": 4, "STAGES": 1, "OVERLAP": 0}]
+PAIRS = [{"WARPS": 2, "STAGES": 2}, {"WARPS": 8, "STAGES": 3}, {"WARPS": 4, "STAGES": 3}]
 POOL = [{"SLOTS": 4, "PREFETCH": 0, "MINB": 0}, {"SLOTS": 2, "PREFETCH": 1, "MINB": 3},
         {"SLOTS": 1, "PREFETCH": 0, "MINB": 6}, {"SLOTS": 1, "PREFETCH": 1, "MINB": 0, "LANE_COLS": 8},
         {"SLOTS": 2, "PREFETCH": 1, "MINB": 0, "LANE_COLS": 16}, {"SLOTS": 4, "PREFETCH": 0, "MINB": 3, "LANE_COLS": 8},
@@ -23,6 +24,7 @@ PIPE = [{"LANE_COLS": 4, "ITEMS": 1, "STAGES": 1, "MINB": 0}, {"LANE_COLS": 4, "
         {"LANE_COLS": 4, "ITEMS": 4, "STAGES": 2, "MINB": 0}, {"LANE_COLS": 16, "ITEMS": 8, "STAGES": 2, "MINB": 2}]
 rs = kbuild.load("recurrent-scans")
 kn = kbuild.load("recurrent-scans", configs={"delta-prefill-rb": PREFILL, "delta-prefill-tc": TC, "pool-delta": POOL,
+                                             "delta-prompt-pairs": PAIRS,
                                              "pool-delta-pipe": PIPE})
 dev = torch.device("cuda")
 
@@ -79,6 +81,23 @@ def test_tensor_core_prefill_configurations_give_the_default_bits(T, dv):
         found = run(kn)
         assert torch.equal(found[0], base[0]) and torch.equal(found[1], base[1]), TC[i - 1]
     kbuild.select(kn, "delta-prefill-tc", -1)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("T,dv", [(37, 128), (700, 80)])
+def test_prompt_pairs_configurations_give_the_default_bits(T, dv):
+    q, k, v, logd, beta, s0 = prefill_inputs(T, 2, 6, dv, seed=T)
+    q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+    def run(module):
+        after, out = torch.empty_like(s0)[None].contiguous(), torch.empty(v.shape, device=dev)
+        return module.pool_delta_prompt(out, s0[None], after, q, k, v, logd, beta, scale=128 ** -0.5), after
+    base = run(rs)
+    for i in range(0, len(PAIRS) + 1):
+        kbuild.select(kn, "delta-prompt-pairs", i)
+        found = run(kn)
+        assert torch.equal(found[0], base[0]) and torch.equal(found[1], base[1]), i
+    kbuild.select(kn, "delta-prompt-pairs", -1)
 
 
 @pytest.mark.kernels_ci

@@ -106,12 +106,12 @@ class StreamsTests(t.Layout):
                            exactness=self._chunk_exactness(), **options)
         graphs = engine.model.prompts
         if graphs is not None and not cuda:
-            def run(sequence, frontier, tokens, before=()):
+            def run(sequence, frontier, tokens, before=(), after=None):
                 bucket = next((b for b in graphs.buckets if b >= len(tokens)), None)
                 if bucket is None:
                     return None
                 graphs.counts["graph_chunks"] += 1
-                return graphs.run_eager(sequence, frontier, tokens, bucket, before)
+                return graphs.run_eager(sequence, frontier, tokens, bucket, before, after)
             graphs.graphs, graphs.run = dict.fromkeys(graphs.buckets), run
         return engine, graphs
 

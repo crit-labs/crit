@@ -360,7 +360,12 @@ class IndexedAttention(Attention):
         if not self.sparse:
             return {"decode": None, "prompt": None}
         if self.kernel is not None or self.full_scores:
-            return {"decode": "row-exact", "prompt": "exact"}
+            # an attention plugin that reads the blocks neighbouring prompt tokens list once for all of them: a prompt
+            # row's sums then follow the lists beside it
+            shares = getattr(self.m.attention, "shares_prompt_blocks", None)
+            shared = shares is not None and shares(self.m.pools[self.pool], self.heads,
+                                                  self.m.torch.bfloat16)
+            return {"decode": "row-exact", "prompt": "repeatable" if shared else "exact"}
         return {"decode": "repeatable", "prompt": "repeatable"}
 
     def write(self, h, ctx):

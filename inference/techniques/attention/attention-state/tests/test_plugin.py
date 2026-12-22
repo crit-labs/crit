@@ -16,6 +16,27 @@ class AttentionStateTests(PluginTestCase):
         self.assertEqual(out["fork"][:4], out["parent"])
         self.assertEqual(len(out["parent"]), 4)
 
+    def test_in_speed_with_exactness_relaxed_kv_pages_are_8_bit_at_most(self):
+        # The rule (docs/PLUGINS.md#precision): an engine built for the most tokens a second keeps its keys and values
+        # in 8 bits at most. A pool of keys and values in 16 or 32 bits is refused there, naming the rule and the
+        # setting; a pool of keys only (a block's index keys) and every pool in preserve or strict are as before.
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        kv = self.assemble()["kv_cache"]
+        kernels.use_quality_mode("speed")
+        kernels.use_exactness("relaxed")
+        for dtype in ("bf16", "fp16", "fp32"):
+            with self.assertRaisesRegex(ValueError, "8 bits at most.*quality mode speed with exactness relaxed"):
+                kv.pool([0], 1, 16, 32, "cpu", dtype)
+        kv.pool([0], 1, 16, 32, "cpu", "fp8:row")
+        kv.pool([0], 1, 16, 32, "cpu", "bf16", value_dim=0)    # keys only: no KV pages
+        kernels.use_exactness("strict")
+        kv.pool([0], 1, 16, 32, "cpu", "bf16")
+        kernels.use_exactness("relaxed")
+        kernels.use_quality_mode("preserve")
+        kv.pool([0], 1, 16, 32, "cpu", "bf16")
+
     def test_capacity_is_kept(self):
         kv = self.assemble()["kv_cache"]
         kv.open(1, 2, 2, 2)

@@ -126,6 +126,17 @@ __global__ void consumer_kernel(const int* data, int* out, int n) {
 
 }  // namespace
 
+// Warps 0 to 3 lend their registers, warps 4 to 7 take them (and wait until they are free): the block still ends, each
+// lane's value its own.
+__global__ void __launch_bounds__(256, 3) registers_kernel(int* out) {
+    const int i = threadIdx.x;
+    int value = 3 * i + 1;
+    if(i < 128) kc::registers_dec<24>();
+    else kc::registers_inc<136>();   // 80 a thread at three blocks: 2 x 80 - 24
+    for(int r = 0; r < 5; ++r) value = value * 7 + r;
+    out[i] = value;
+}
+
 int main() {
     const check::Flags f = check::flags();
     std::mt19937 rng(11);
@@ -234,6 +245,18 @@ int main() {
             long long bad = 0;
             for(int i = 0; i < n; ++i) bad += O[i].x != v[i].x || O[i].y != v[i].y || O[i].z != v[i].z || O[i].w != v[i].w;
             report("mbarrier + tma_load_1d", bad);
+        }
+        {   // registers shared out unevenly
+            int* out = check::dev<int>(256);
+            registers_kernel<<<1, 256>>>(out);
+            auto O = check::get(out, 256);
+            long long bad = 0;
+            for(int i = 0; i < 256; ++i) {
+                int value = 3 * i + 1;
+                for(int r = 0; r < 5; ++r) value = value * 7 + r;
+                bad += O[i] != value;
+            }
+            report("registers_dec / registers_inc", bad);
         }
         {   // 2-D tiles of a [40][72] BF16 matrix (values 1 + index as integers), plain and 128-byte swizzled
             const int rows = 40, cols = 72;

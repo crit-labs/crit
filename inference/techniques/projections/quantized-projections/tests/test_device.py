@@ -4,6 +4,7 @@ NVFP4 codes and scales round trip, and each row's result is the same alone and i
 gives the FP64 codec's codes."""
 import struct
 import unittest
+import unittest.mock
 
 from crit_plugins.testing import PluginTestCase
 from crit_plugins.testing import long_call
@@ -494,6 +495,18 @@ class DeviceMatrixTests(PluginTestCase):
             self.assertLess(float((found.float() - exact).abs().max() / exact.abs().max()), bound, prompt)
             one = plugin.matmul(x[:1], m, prompt=long_call(x[:1], plugin)).float()
             self.assertLess(float((one - exact[:1]).abs().max() / exact[:1].abs().max()), 1e-2, prompt)
+
+    def test_weight_only_fp8_prompt_rows_are_quantized_in_one_kernel_with_the_same_bits(self):
+        codec, stored = self.nvfp4_weight()
+        x = self.torch.randn(200, 256, generator=self.torch.Generator().manual_seed(9)).cuda().to(self.torch.bfloat16)
+        x[3] = 0
+        for gemm in ("native", "provider"):
+            plugin = self.assemble(options={"activations": "bf16", "prompt": "fp8", "prompt_gemm": gemm})["projections"]
+            m = plugin.load(stored, "nvfp4")
+            found = plugin.matmul(x, m, prompt=long_call(x, plugin))
+            with unittest.mock.patch.dict(m.modules, {"quantize": None}):   # torch's operations
+                want = plugin.matmul(x, m, prompt=long_call(x, plugin))
+            self.assertTrue(self.torch.equal(found, want), gemm)
 
     def test_it_reports_the_prompt_activations_of_what_it_loaded(self):
         codec, stored = self.nvfp4_weight()

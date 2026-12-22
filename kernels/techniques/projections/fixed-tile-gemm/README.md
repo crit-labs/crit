@@ -33,9 +33,9 @@ kernel.json lists them; the default knobs run MM_TILE with the switch to MM_SMAL
 | Structure | What | Knobs (order knobs in bold) |
 | --- | --- | --- |
 | mm | the fixed-tile GEMM, any row count, row invariant | BLOCK_M (16-256), BLOCK_N (32-256), **BLOCK_K** (32, 64, 128), WARPS (2, 4, 8), STAGES (2-6), SMALL (1: MM_SMALL's tile where the knobs' tile would not fill the device twice over); default_rows: 1-32 rows 16 x 64, 4 warps, 6 stages, no switch |
-| mm-split | `mm_split`: the same GEMM with K split over SPLIT programs a tile, FP32 partials added in split order by a second pass, one rounding; NOT row invariant (the split may follow the row count), deterministic | the tile knobs as mm's, SPLIT (0: up to 4, at least 1,024 values of K each, as many as bring the tiles to the device's multiprocessors); default_rows: 1-32 rows 16 x 64 (4 warps, 6 stages), 33-96 rows 64 x 64 (4 warps, 4 stages) |
+| mm-split | `mm_split`: the same GEMM with K split over SPLIT programs a tile, FP32 partials added in split order by a second pass, one rounding; row invariant at SPLIT 0 (the split is the matrix's own; a tuned SPLIT may follow the row count), deterministic | the tile knobs as mm's, SPLIT (0: up to 4, at least 1,024 values of K each, as many as bring the 128 x 128 tiles of 1,024 rows to 170 multiprocessors, whatever the call and the device); default_rows: 1-32 rows 16 x 64 (4 warps, 6 stages), 33-96 rows 64 x 64 (4 warps, 4 stages) |
 | cuda-mm | `mm_cuda`: the CUDA GEMM (below), row invariant whatever the knobs | TM (16-256), TN (64-256), WM, WN (warps along each), BK (64, 128 bytes of K a stage), STAGES (2-4), GROUP, EPI (0: stores from registers, 1: through shared memory); default_rows: 1-32 rows 16 x 64 (4 warps), 33-256 rows 64 x 128 (8 warps), 4 stages |
-| cuda-mm-split | `mm_cuda_split`: the CUDA GEMM with K split over SPLIT CTAs a tile (FP32 partials added in split order, one rounding); NOT row invariant, deterministic | cuda-mm's and SPLIT (0: mm-split's rule); default_rows: 1-32 rows as cuda-mm's, 33-96 rows 64 x 128 (8 warps, 4 stages), the defaults from 97 rows (the split fills narrow matrices) |
+| cuda-mm-split | `mm_cuda_split`: the CUDA GEMM with K split over SPLIT CTAs a tile (FP32 partials added in split order, one rounding); row invariant as mm-split, deterministic | cuda-mm's and SPLIT (0: mm-split's rule); default_rows: 1-32 rows as cuda-mm's, 33-96 rows 64 x 128 (8 warps, 4 stages), the defaults from 97 rows (the split fills narrow matrices) |
 
 `tile(M, N, K, device)` gives a call's launch parameters from the build's `_crit_tuning.knobs("mm", {N, K}, M)`. The
 tile, warps, stages and the switch choose which outputs a program computes and how its loads are staged, never an
@@ -61,6 +61,12 @@ structure finds: 34816 x 5120 128 x 256, one split, 1.05; 5120 x 17408 128 x 128
 64 x 128 x 128, 1.06; 5120 x 6144 128 x 64, two splits, 1.07; 14336 x 5120 128 x 256, three splits, 1.02). From 256
 rows the tl.dot GEMM stays 0.93-1.01 of cuBLAS even per shape: the row-invariant mm keeps narrow matrices at 0.85-0.93
 from 64 rows (no split of K in a row-invariant structure).
+
+These split columns were measured when the untuned split followed the call's row count. It is now the matrix's own, from
+its shape alone, so a prompt's tokens keep their bits as the prompt grows into another bucket: matrices of up to 2,048
+outputs split K at every row count, wider ones only one part for each 8,192 values of K
+(one FP32 accumulator sums no more: at 17,408 values an unsplit sum is 2.2e-5 off, three parts 6.5e-6), so an untuned 5,120-output matrix at 64-128 rows runs at the
+unsplit GEMM's speed. A tuning's SPLIT still follows the row count where the sweep picks it.
 
 ## Build, test, tune
 
@@ -97,7 +103,7 @@ accumulator, whatever the configuration and the row count: the tile, warps, stag
 a CTA computes and how its loads are staged, never an output's order, so a row's bits are the same in any call (row
 invariant, one configuration a shape usable by pinned prompts; the tests check slices and four configurations bit for
 bit). `mm_cuda_split(x, dense, dtype=None)`: K split over SPLIT CTAs a tile, each writing FP32 partials, added in
-split order by a second pass and rounded once (not row invariant: the split may follow the row count; deterministic).
+split order by a second pass and rounded once (row invariant at SPLIT 0; a tuned SPLIT may follow the row count; deterministic).
 Both take BF16 or FP16 operands whose rows are 16-byte aligned with K a multiple of 8 (`cuda_ok`), out in x's dtype or
 FP32; quantized-projections' native and pinned prompts call them (`prompt_gemm` fixed_tiles keeps the Triton `mm`).
 

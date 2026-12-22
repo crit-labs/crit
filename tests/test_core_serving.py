@@ -16,7 +16,7 @@ from test_core_tools import BRACKET, XML_TEMPLATE  # noqa: E402
 from crit_api.engine import reply  # noqa: E402
 from crit_api.logprobs import completion_logprobs  # noqa: E402
 from crit_core.constraints import ByteGrammar, GrammarState, byte_vocabulary, matches  # noqa: E402
-from crit_core.serving import RequestRejected, ResidentChat, capabilities  # noqa: E402
+from crit_core.serving import MAX_TEMPLATE_BYTES, RequestRejected, ResidentChat, capabilities  # noqa: E402
 from test_core_reasoning import THINK_TEMPLATE  # noqa: E402
 
 TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
@@ -171,8 +171,8 @@ class ResidentChatTests(unittest.TestCase):
         engine = Decoder(self.context, self.model)
         self.assertEqual(capabilities(engine.text, Decoder.sampling),
                          ["chat-json-v1", "chat-resident-v1", "chat-fit-output-v1", "chat-prediction-v1", "chat-stream-v1",
-                          "chat-config-v1", "chat-continue-v1", "completion-v1", "chat-tokenize-v1", "chat-tools-v1",
-                          "chat-tool-stream-v1", "chat-sampling-temperature-v1",
+                          "chat-config-v1", "chat-continue-v1", "completion-v1", "chat-tokenize-v1",
+                          "chat-request-template-v1", "chat-tools-v1", "chat-tool-stream-v1", "chat-sampling-temperature-v1",
                           "chat-sampling-seed-v1"])
         self.assertNotIn("chat-tools-v1", capabilities(Decoder(self.context, self.plain).text))
         self.assertNotIn("chat-continue-v1", capabilities(engine.text, Decoder.sampling, continuation=False))
@@ -181,8 +181,32 @@ class ResidentChatTests(unittest.TestCase):
         self.assertNotIn("completion-v1", capabilities(engine.text, images=True))
         self.assertIn("completion-v1", capabilities(engine.text, images=True, completion=True))
         self.assertNotIn("chat-tokenize-v1", capabilities(engine.text, Decoder.sampling, tokenize=False))
+        self.assertNotIn("chat-request-template-v1", capabilities(engine.text, request_template=False))
         with self.assertRaises(ValueError):
             capabilities(engine.text, ["warmth"])
+
+    def test_a_request_renders_and_is_parsed_with_its_own_chat_template(self):
+        engine = Decoder(self.context, self.model)
+        own = engine.generate(request(), threading.Event())
+        self.assertEqual(engine.calls[-1][0], engine.text.encode_chat(request()["messages"], add_generation_prompt=True))
+        self.assertEqual((own["assistant"], own.get("reasoning", "")), ("Hi there", ""))
+        # The request's template renders its prompt, and its reasoning markers split the reply: the prompt opens the
+        # reasoning, so all the model writes is reasoning.
+        given = request(chat_template=THINK_TEMPLATE)
+        found = engine.generate(given, threading.Event())
+        prompt = "user:hello;assistant:<think>"
+        self.assertEqual(engine.calls[-1][0], engine.text.tokenizer.encode(prompt, add_special_tokens=False))
+        self.assertEqual((found["assistant"], found["reasoning"]), ("", "Hi there"))
+        self.assertEqual(engine.render(given), (prompt, engine.calls[-1][0]))
+        self.assertEqual(engine.prompt_ids(given), engine.calls[-1][0])
+        # The model's own template is untouched, and a template is compiled once.
+        self.assertEqual(engine.generate(request(), threading.Event())["assistant"], "Hi there")
+        engine.generate(given, threading.Event())
+        self.assertEqual(len(engine._views), 1)
+        for bad, message in (("{% if %}", "chat_template: "), ("", "chat template's source"),
+                             (["x"], "chat template's source"), ("x" * (MAX_TEMPLATE_BYTES + 1), "exceeds")):
+            with self.subTest(bad=bad[:8]), self.assertRaisesRegex(RequestRejected, message):
+                engine.generate(request(chat_template=bad), threading.Event())
 
     def test_a_final_assistant_message_is_continued_and_the_reply_is_only_what_follows(self):
         engine = Decoder(self.context, self.plain)

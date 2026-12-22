@@ -439,6 +439,75 @@
       },
       "bench": "bench.py:Fp4Tile"
     },
+    "fp4-wide": {
+      "what": "nvfp4 W4A4 items of 128 routes (Workspace(width=128); the plugin's prompt_items) with fp4-decode's bits, on bundles of hidden and inter multiples of 256: the routes' operands packed in item order, so the copy engine loads a block's weights and routes, codes and scales, as tensor-map boxes, one thread issuing them up to STAGES steps of 256 k ahead (its warps' registers lent to the computing ones); as many blocks as the device holds, each running one row tile of an item after another with the next one's copies in flight; the same chains, parts and part-order sum an output as fp4-tile",
+      "call": "route_outputs",
+      "rows": [
+        1,
+        1048576
+      ],
+      "tune_rows": [
+        1024,
+        2048,
+        4096
+      ],
+      "key": [
+        "gate_up",
+        "hidden",
+        "inter"
+      ],
+      "exactness": "exact",
+      "bits_of": "fp4-decode",
+      "knobs": {
+        "WM": {
+          "values": [
+            1,
+            2,
+            4
+          ],
+          "default": 4,
+          "what": "warps along a task's matrix rows (row groups)"
+        },
+        "WN": {
+          "values": [
+            2,
+            4,
+            8
+          ],
+          "default": 4,
+          "what": "warps along the item's routes, each 16 / WN of its n-tiles"
+        },
+        "TILES": {
+          "values": [
+            2,
+            4
+          ],
+          "default": 2,
+          "what": "MMA row tiles a warp owns, sharing each B fragment (gate/up: 8 inter rows each, down: 16 output rows)"
+        },
+        "STAGES": {
+          "values": [
+            2,
+            3,
+            4
+          ],
+          "default": 2,
+          "what": "steps of 256 k of the task's weights and routes in shared memory"
+        },
+        "BLOCKS": {
+          "values": [
+            1,
+            2
+          ],
+          "default": 1,
+          "what": "blocks a multiprocessor holds at least (the registers a thread may take)"
+        }
+      },
+      "yardstick": {
+        "library": "FlashInfer grouped GEMM (flashinfer.grouped_mm.grouped_mm_bf16, cuDNN MoE backend) on the pass's weights widened to BF16 once, as the BF16 path's benches: no library takes grouped NVFP4 W4A4 one pass at a time"
+      },
+      "bench": "bench.py:Fp4Wide"
+    },
     "fp8-decode": {
       "what": "fp8:channel and fp8:block W8A8 items of 8 routes (decode rows) on the E4M3 tensor cores (mma.sync e4m3 m16n8k32, 8.9 on; kind::mxf8f6f4 with unit scales on the sm_120 family): every route's inputs and the intermediate quantized by crit's declared group quantizer (each 128 values of a row in E4M3 at amax / 448), the weights' own E4M3 codes the A operand, K cut into k_parts(K) parts at fixed 128-k block boundaries as fp4-decode's, each part's 128-k block sums folded into its running sum with one fmaf by the activation's scale times the weight's (fp8:block's grid; fp8:channel's row scale on the finished sum), the parts' sums added in part order in FP32 (a part a warp, through shared memory), the routes' operands read straight from global memory, DEPTH weight steps (64 k) in flight (mma_experts.cu's mainloop, its FP8 atom)",
       "call": "route_outputs",
@@ -584,7 +653,7 @@
       "exactness": "declared"
     },
     "plan-combine": {
-      "what": "the routes grouped by expert (a one-block bitonic sort up to 1,024 routes, items from a stable sort beyond) and each token's routes summed in route order",
+      "what": "the routes grouped by expert (a one-block bitonic sort up to 1,024 routes, a counting sort of three launches beyond, up to 1,024 experts, and items from torch's stable sort past those) and each token's routes summed in route order",
       "exactness": "row-exact"
     }
   }

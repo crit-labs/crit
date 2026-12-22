@@ -126,6 +126,32 @@ def decisions_of(package, configuration):
     return path
 
 
+# What crit run writes into a candidate's configuration that only records it, no input its plugins measure with: the
+# model recon's sampling, chat template and stop tokens, and where a value came from.
+_RECORDS_ONLY = ("recon", "provenance")
+
+
+def measured_configuration(configuration):
+    """A configuration as its engine's measurements see it: Core's resolution of what it asks (the exactness, the
+    prompt activations, the quality mode, the VRAM headroom), stated or left to Core's default alike, without what
+    only records it (_RECORDS_ONLY). A candidate's package, whose configuration crit run completes with those values,
+    and the source its decisions were recorded in, which leaves them to the defaults, then load one engine."""
+    kept = {key: value for key, value in configuration.items() if key not in _RECORDS_ONLY}
+    return {**kept, "exactness": exactness_levels(configuration), "prompt_activations": activations_of(configuration),
+            "quality_mode": quality_mode_of(configuration), "vram_headroom_bytes": headroom_of(configuration)}
+
+
+def engine_identity_of(package, configuration):
+    """The engine a package's decisions record answers for (crit_plugins.decisions.engine_identity), from the
+    configuration the package carries as its measurements see it (measured_configuration): what a caller loads it
+    with besides (a drafter folder on this machine, the context) changes no measurement the record holds. A folder
+    that carries none (a record named for a bare folder) answers for the configuration given."""
+    from crit_plugins.decisions import engine_identity
+    carried = Path(package) / CONFIGURATION
+    found = read_configuration(package) if carried.is_file() else configuration
+    return engine_identity(package, measured_configuration(found))
+
+
 def policy_of(package, configuration, cache=None):
     """The engine's policy (crit_plugins.policy.Policy): what its configuration asks of its plugins (the kernel
     tuning, the decisions record, the exactness, the quality mode, the prompt activations) and the folder for files
@@ -135,9 +161,11 @@ def policy_of(package, configuration, cache=None):
     from crit_plugins.policy import Policy
     if cache is None and os.environ.get(PLUGIN_CACHE):
         cache = os.environ[PLUGIN_CACHE]
+    record = decisions_of(package, configuration)
     return Policy(tuning=tuning_of(package, configuration), exactness=exactness_levels(configuration),
                   quality_mode=quality_mode_of(configuration), activations=activations_of(configuration),
-                  decisions=decisions_of(package, configuration), cache=cache)
+                  decisions=record, cache=cache,
+                  identity=engine_identity_of(package, configuration) if record is not None else None)
 
 
 def package_tuning(package, configuration):
@@ -154,7 +182,7 @@ def package_decisions(package, configuration):
     Returns the file or None."""
     from crit_plugins.decisions import use_record
     path = decisions_of(package, configuration)
-    use_record(path)
+    use_record(path, engine_identity_of(package, configuration) if path is not None else None)
     return path
 
 

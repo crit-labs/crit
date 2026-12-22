@@ -96,6 +96,25 @@ class HostRowsTests(PluginTestCase):
             self.assertEqual(os.stat(joined[0]).st_mtime_ns, written, "reopened, not written again")
             again.close()
 
+    def test_a_resident_table_is_read_from_any_address_of_its_file(self):
+        # A checkpoint file's rows start wherever its header ends: rows off a 16-byte address are gathered from the one
+        # below it, and are the same rows, the file's last included (nothing past the file's pages is mapped).
+        torch, device = self.torch, self.device()
+        if os.name == "nt" or torch.device(device).type != "cuda":
+            self.skipTest("a resident table is registered host memory of a CUDA device")
+        table = torch.randint(0, 256, (512, 64), dtype=torch.uint8)
+        want = [0, 511, 7, 7, 300]
+        for lead in (0, 2, 8, 24, 4090, 4096 * 9 - 512 * 64 % 4096):
+            with self.subTest(lead=lead):
+                path = os.path.join(self.folder.name, f"led-{lead}.bin")
+                with open(path, "wb") as f:
+                    f.write(b"\1" * lead + table.numpy().tobytes())
+                rows = self.plugin()
+                rows.open({"paths": [path], "offsets": [lead], "rows": [512]}, 64, torch.uint8, device, resident=True)
+                got = rows.lookup(self.ids(want))
+                self.assertTrue(got.is_contiguous() and torch.equal(got.cpu(), table[want]))
+                rows.close()
+
     def test_prefetched_rows_come_from_the_cache_and_the_rest_are_read(self):
         torch, device = self.torch, self.device()
         for native in (True, False):

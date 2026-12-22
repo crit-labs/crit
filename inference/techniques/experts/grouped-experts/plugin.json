@@ -85,9 +85,19 @@
       "choices": [
         "auto",
         "fp4-prompt",
-        "fp4-tile"
+        "fp4-tile",
+        "fp4-wide"
       ],
-      "description": "the items an FP4 prompt call's routes are grouped in (fp4, fp4-row, fp4-row2 at 8 routes an expert or more): fp4-prompt (crit's kernel's structure of 32-route items), fp4-tile (64-route items through its block tile, the weights staged in shared memory and shared by its warps), or auto (the default): the one the engine's sweep report of grouped-experts on this device timed faster at the call's tokens over both passes (crit_kernels.select), fp4-tile where no report times both. A route's bits are the same in either. The facts name the choice for each shape (prompt_items)"
+      "description": "the items an FP4 prompt call's routes are grouped in (fp4, fp4-row, fp4-row2 at 8 routes an expert or more): fp4-prompt (crit's kernel's structure of 32-route items), fp4-tile (64-route items through its block tile, the weights staged in shared memory and shared by its warps), fp4-wide (128-route items whose operands lie packed, loaded by the copy engine: fp4 on experts of hidden and inter multiples of 256, others run fp4-tile), or auto (the default): the one the engine's sweep report of grouped-experts on this device timed fastest at the call's tokens over both passes (crit_kernels.select); where no report times them all, fp4-wide from 16 routes an expert, else fp4-tile. A route's bits are the same in each. The facts name the choice for each shape (prompt_items)"
+    },
+    "prompt_routes": {
+      "type": "choice",
+      "default": "auto",
+      "choices": [
+        "auto",
+        "fp32"
+      ],
+      "description": "what a prompt chunk's routes hold their experts' rows in until the combine sums them: auto (the default), BF16 in quality mode speed on the fp4 and fp8 arithmetics where the engine asks its prompt rows row-exact or less (each value rounded once, as the experts of a BF16 checkpoint give them; half the bytes the down pass writes and the combine reads, and half that buffer), else FP32; or fp32. Decode rows keep FP32"
     },
     "workspace_mib": {
       "type": "int",

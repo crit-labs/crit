@@ -78,7 +78,9 @@ averaged in), so a deep step that runs past the bound shrinks the next chunks at
 ones, whatever the load predicted. The load's calibration gives the form: the template times three prompt steps on
 a sequence of its own (a short and a full `prefill_chunk` at position 0, a full one at the deepest position the
 engine serves, its earlier KV written with zeros), and Core's step plan settles them as the template's decision and
-fits the form and the peak bytes a row takes (`steps.calibrated`), a
+fits the form and the peak bytes a row takes (`steps.calibrated`), and where `prefill_chunk` is left to Core (-1, the
+default) picks the chunk from the same form: a step's fixed part is paid once a chunk, so a larger chunk prefills
+faster until the step is too long for a cancel or the requests decoding beside it, or too large for the device. It is a
 [measured decision](../../../docs/PLUGINS.md#measured-decisions) `crit plugins decisions` records in the package. The
 bound is Core's (`steps.seconds`), `span_seconds` a tighter one where it is lower (0.75 s by default, Core's most: three
 quarters of the grace, since a step's fixed part, such as an
@@ -416,8 +418,7 @@ for decode rows), Gemma 4's smaller variants (layers that share another layer's 
 input, the double-wide MLP: gemma4-model's layout refuses a config that has them, `requires`), FP8 in blocks other than MXFP8's
 (the projections slot loads FP8 per channel, per tensor and MXFP8), experts stored in other names than
 `experts.N.{gate,up,down}_proj` or the fused `gate_up_proj` / `down_proj`, captured prompt chunks for a block-sparse
-indexed attention without crit's kernel sparse-indexer or a streams residual whose MTP layer drafts (their chunks run
-eager). A draft layer shipped in a GGUF of its own
+indexed attention without crit's kernel sparse-indexer (its chunks run eager). A draft layer shipped in a GGUF of its own
 (a converter's mtp-only file), a lone gemma4 or deepseek2 GGUF without its base model's config.json (Core derives no
 config for those architectures yet), a Gemma 4 GGUF whose converter trimmed the token rows past the tokenizer's
 vocabulary, and a gated delta net whose value heads the converter tiled in a matrix stored in a format whose blocks are

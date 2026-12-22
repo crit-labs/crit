@@ -13,13 +13,13 @@ it ran before knobs; at 1 to 32 rows (default_rows) a 16 x 64 tile in 4 warps an
 mm_split (structure mm-split, exactness repeatable): the same GEMM with K split over SPLIT programs a tile, each
 writing its FP32 partial sums, then one pass adding the partials in split order and rounding once: more programs for
 narrow matrices at a few rows (a matrix of 5,120 outputs has 40 to 80 tiles on a device of 170 multiprocessors). The
-sums follow the split, which a tuning may choose by the row count: a row's bits may change with the rows beside it
-(deterministic on a repeat). For prompts whose rows need not keep their bits (quantized-projections' prompt_gemm
+sums follow the split. The untuned one is the matrix's own at every row count, so a row keeps its bits; a tuning may
+choose it by the row count (deterministic on a repeat). For prompts whose rows need not keep their bits (quantized-projections' prompt_gemm
 native); mm stays the row-invariant GEMM (fixed_tiles, pinned).
 
 mm_cuda / mm_cuda_split (structures cuda-mm, cuda-mm-split): the same GEMMs in CUDA (cuda_gemm.cu, compiled by the build
 for this GPU, kernel.json "cuda"): mm_cuda row invariant (every output summed over K in k16 steps in one accumulator
-whatever the configuration and the row count), mm_cuda_split with K split over CTAs (not row invariant). Rows 16-byte
+whatever the configuration and the row count), mm_cuda_split with K split over CTAs (row invariant as mm_split). Rows 16-byte
 aligned and K a multiple of 8 (cuda_ok); out in x's dtype or FP32."""
 import torch
 import triton
@@ -119,22 +119,25 @@ def tile(M, N, K, device):
 
 SPLITS_MAX = 4            # mm-split's most splits of K (SPLIT 0, the untuned rule)
 SPLIT_K_MIN = 1024        # and the fewest K values a split takes
-ORDER_MULTIPROCESSORS = 170   # the multiprocessors the untuned split rule counts: a definition (an RTX 5090's), never
-# the device's, so every GPU sums a row in the same order
+SPLIT_ROWS = 1024         # the rows the untuned rule counts, and the multiprocessors: definitions (a prompt chunk's rows,
+ORDER_MULTIPROCESSORS = 170   # an RTX 5090's), never the call's or the device's, so a row's sums have one order at every
+# row count of its matrix and on every GPU
+SPLIT_K_MOST = 8192       # the most K values one FP32 accumulator sums: an error that grows with them stays under 1e-5
 
 
 def split_tile(M, N, K, device):
     """mm-split's launch parameters for an [M][K] x [N][K] call: the tuning's knobs for (N, K) at M rows, and the
     splits: SPLIT, or with SPLIT 0 as many (up to SPLITS_MAX, each at least SPLIT_K_MIN values of K) as bring the
-    tiles to ORDER_MULTIPROCESSORS, the order's multiprocessors whatever the device (the splits are the sums'
-    order)."""
+    128 x 128 tiles of SPLIT_ROWS rows to ORDER_MULTIPROCESSORS, and at least one for each SPLIT_K_MOST values of K:
+    the matrix's own, whatever M."""
     k = _knobs("mm-split", {"N": N, "K": K}, M)
     t = {"BLOCK_M": k["BLOCK_M"], "BLOCK_N": k["BLOCK_N"], "BLOCK_K": k["BLOCK_K"], "GROUP_M": MM_TILE["GROUP_M"],
          "num_warps": k["WARPS"], "num_stages": k["STAGES"]}
     splits = k["SPLIT"]
     if not splits:
-        tiles = triton.cdiv(M, t["BLOCK_M"]) * triton.cdiv(N, t["BLOCK_N"])
-        splits = max(1, min(SPLITS_MAX, round(ORDER_MULTIPROCESSORS / tiles), K // SPLIT_K_MIN))
+        tiles = triton.cdiv(SPLIT_ROWS, 128) * triton.cdiv(N, 128)
+        splits = max(1, min(SPLITS_MAX, (ORDER_MULTIPROCESSORS + tiles // 2) // tiles, K // SPLIT_K_MIN),
+                     min(SPLITS_MAX, triton.cdiv(K, SPLIT_K_MOST)))
     t["SPLIT"] = splits
     return t
 
@@ -152,7 +155,7 @@ def _check(x, dense):
 
 def mm_split(x: torch.Tensor, dense: torch.Tensor, dtype=None) -> torch.Tensor:
     """x [M][K] times dense [N][K] as mm, with K split over split_tile()'s SPLIT programs a tile (their FP32 partials
-    added in split order, one rounding): NOT row invariant (the split may follow the row count); one split is mm's
+    added in split order, one rounding): row invariant unless a tuned SPLIT follows the row count; one split is mm's
     launch in the split tile."""
     M, N, K = _check(x, dense)
     out = torch.empty(M, N, dtype=dtype or x.dtype, device=x.device)
@@ -262,7 +265,7 @@ def mm_cuda(x: torch.Tensor, dense: torch.Tensor, dtype=None) -> torch.Tensor:
 
 
 def mm_cuda_split(x: torch.Tensor, dense: torch.Tensor, dtype=None) -> torch.Tensor:
-    """mm_cuda with K split over CTAs a tile (structure cuda-mm-split: SPLIT, or the device-filling rule), the FP32
-    partials added in split order and rounded once: NOT row invariant (the split may follow the row count);
+    """mm_cuda with K split over CTAs a tile (structure cuda-mm-split: SPLIT, or mm_split's rule), the FP32
+    partials added in split order and rounded once: row invariant unless a tuned SPLIT follows the row count;
     deterministic."""
     return _cuda_mm(1, x, dense, dtype)

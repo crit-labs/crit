@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 for _folder in ("inference/core/python", "api", "../crit-eval", "kernels", "cli", "tests"): sys.path.insert(0, str(ROOT / _folder))
 from crit.pull import requirements as machine
 from crit.pull.cli import main, pull
-from crit.pull.store import InstallStore, given_drafters
+from crit.engine.routes import Engine
+from crit.engine.routes import given_drafters, remove_tree
+from crit.engine.store import EngineStore
 from crit.run.records import digest, file_sha, inventory, read_json, write_json
 from support.engines import selection
 from support.runs import with_plugins
@@ -50,7 +52,7 @@ def git(folder, *arguments):
 class PullTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.addCleanup(lambda: self.root.exists() and remove_tree(self.root))   # read-only pool files too
         toolkit = patch("crit.pull.requirements.toolkit", return_value="13.1")
         toolkit.start()
         self.addCleanup(toolkit.stop)
@@ -65,7 +67,7 @@ class PullTests(unittest.TestCase):
         self.card = self.hub_card()
         self.device = self.root / "device.json"
         write_json(self.device, DEVICE)
-        self.store = InstallStore(self.root / "store")
+        self.store = EngineStore(self.root / "store")
 
     def engines_repository(self):
         """A crit-engines checkout with fast-engine/: a plugin package (the toy engine's plugins and the configuration
@@ -81,6 +83,8 @@ class PullTests(unittest.TestCase):
                                          encoding="utf-8")
         (repository / "fast-engine" / "THIRD_PARTY.md").write_text("# Credits\n", encoding="utf-8")
         git(repository.parent, "init", "--quiet", str(repository))
+        # the bytes this test wrote are the ones committed (Git for Windows converts line endings by default)
+        git(repository, "config", "core.autocrlf", "false")
         git(repository, "add", "-A")
         git(repository, "-c", "user.name=fixture", "-c", "user.email=fixture@example.com", "commit", "--quiet", "-m", "fixture")
         return git(repository, "rev-parse", "HEAD")
@@ -144,17 +148,20 @@ class PullTests(unittest.TestCase):
         record = self.install()
         folder = self.store.folder(ENGINE)
         self.assertEqual(record["source"], {"repository": "https://github.com/crit-labs/crit-engines",
-                                            "revision": self.revision, "path": "fast-engine"})
+                                            "revision": self.revision, "path": "fast-engine", "route": "engine"})
+        self.assertEqual(record["model"], "fixture@BF16")
+        self.assertNotEqual(record["source_digest"], record["digest"], "the build's outputs are part of the route")
         self.assertEqual(record["checkpoint"]["folder"], f"models/fixture--model@{'f' * 40}")
         self.assertEqual(record["checkpoint"]["from"], "local folder")
         self.assertEqual(record["limits"]["kv_tokens"], 4096, "the context the card measured")
         self.assertTrue(all(row["met"] for row in record["requirements"]["checks"]))
         self.assertEqual(record["build"]["outputs"], ["built.txt"])
-        self.assertEqual((folder / "package/built.txt").read_text(), "built")
+        package = Engine(folder).materialise("fixture@BF16")
+        self.assertEqual((package / "built.txt").read_text(), "built")
         self.assertTrue((folder / "THIRD_PARTY.md").is_file())
-        manifest = read_json(folder / "package/manifest.json")
-        self.assertFalse({"launch", "capabilities"} & set(manifest))   # Core's loader runs it and says what it serves
-        self.assertTrue((folder / "package/plugins/toy-model/plugin.json").is_file())
+        self.assertTrue((folder / "routes/fixture@BF16/logs/build.log").is_file())
+        self.assertFalse((package / "manifest.json").exists(), "a route pins the package, not its record of itself")
+        self.assertTrue((package / "plugins/toy-model/plugin.json").is_file())
         self.assertEqual(file_sha(self.store.root / record["checkpoint"]["folder"] / "model.fixture"),
                          file_sha(self.model / "model.fixture"))
         for path in folder.rglob("*.json"):
@@ -165,31 +172,148 @@ class PullTests(unittest.TestCase):
 
     def test_the_installed_engine_serves_and_still_serves_after_the_store_moves(self):
         self.install()
-        from crit_api.installed import InstalledEngine
+        from crit_api.routed import RoutedEngine
         environment = patch.dict("os.environ", {"CRIT_RUNTIME_DIRECTORY": str(self.root / "runtime-owner")})
         environment.start()
         self.addCleanup(environment.stop)
         moved = self.root / "elsewhere"
         shutil.move(str(self.store.root), str(moved))
-        engine = InstalledEngine(moved, ENGINE, host_limit=1 << 20, device_limit=1 << 20)
+        engine = RoutedEngine(EngineStore(moved).open(ENGINE), reference=ENGINE,
+                              host_limit=1 << 20, device_limit=1 << 20)
         self.addCleanup(engine.close)
         engine.open()
         self.assertEqual(engine.model_id(), ENGINE)
-        self.assertEqual(engine.resolve_model("anything"), ENGINE)
-        self.assertEqual(engine.candidates(), [{"candidate_id": ENGINE, "label": "fast-engine"}])
+        self.assertEqual(engine.resolve_model("anything"), "fixture@BF16", "one route serves any model name")
+        self.assertEqual(engine.candidates(), [{"candidate_id": "fixture@BF16", "label": "fast-engine"}])
         status, assistant, _ = engine.generate([{"role": "user", "content": "hello"}], 16, threading.Event())
         self.assertEqual(status, "completed")
         self.assertEqual(json.loads(assistant)["weights"], "synthetic input, not a model")
         self.assertEqual(engine.spec()["limits"]["kv_tokens"], 4096)
 
-    def test_a_second_pull_keeps_a_sound_install_and_a_changed_package_fails_to_serve(self):
+    def test_a_second_pull_keeps_a_sound_install_and_repairs_a_damaged_one(self):
         first = self.install()
         self.assertEqual(self.install()["installed_at"], first["installed_at"])
-        (self.store.folder(ENGINE) / "package" / SCRIPTED).write_text("changed", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "differ"):
-            self.store.spec(ENGINE)
-        self.assertNotEqual(self.install()["installed_at"], first["installed_at"], "a broken install is pulled again")
-        self.store.spec(ENGINE)
+        engine = Engine(self.store.folder(ENGINE))
+        removed = engine.materialise("fixture@BF16") / SCRIPTED
+        removed.chmod(0o644)   # a hard link of a read-only pool file, which Windows deletes only once that is cleared
+        removed.unlink()
+        self.assertTrue((engine.materialise("fixture@BF16") / SCRIPTED).is_file(), "rebuilt from the pool")
+        row = next(r for r in engine.route("fixture@BF16")["files"] if r["path"] == SCRIPTED)
+        blob = engine.blob(row["sha256"])
+        blob.chmod(0o644)
+        blob.write_text("changed", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "the engine is damaged"):
+            engine.materialise("fixture@BF16")
+        again = self.install()
+        self.assertNotEqual(again["installed_at"], first["installed_at"], "a broken install is pulled again")
+        self.assertEqual(again["digest"], first["digest"])
+        engine.materialise("fixture@BF16")
+
+    def two_routes(self, source_digest=None):
+        """A card measured on two checkpoints whose card.lock.json publishes a route for each (the routes form)."""
+        from crit.engine.routes import package_digest
+        other = self.root / "other-model"
+        other.mkdir()
+        (other / "model.fixture").write_text("another synthetic input", encoding="utf-8")
+        self.hub_card(checkpoints={"fixture@BF16": {"repository": "fixture/model", "revision": "f" * 40},
+                                   "other@NVFP4": {"repository": "fixture/other", "revision": "e" * 40}})
+        lock_path = self.hub / "engines" / ENGINE / "card.lock.json"
+        lock = read_json(lock_path)
+        exported = source_digest or package_digest(self.root / "crit-engines" / "fast-engine" / "engine")
+        lock["checkpoints"]["other@NVFP4"] = {"repository": "fixture/other", "revision": "e" * 40,
+                                              "files": inventory(other)}
+        lock["routes"] = {model: {"path": "engine", "source_digest": exported, "provenance": lock["provenance"]}
+                          for model in ("fixture@BF16", "other@NVFP4")}
+        write_json(lock_path, lock)
+        return other
+
+    def test_a_pull_of_another_checkpoint_adds_its_route_to_the_same_engine(self):
+        other = self.two_routes()
+        with self.assertRaisesRegex(ValueError, "name one with --checkpoint"):
+            self.install()
+        first = self.install(checkpoint="fixture@BF16")
+        second = self.install(checkpoint="other@NVFP4", model=other, context=2048)
+        engine = Engine(self.store.folder(ENGINE))
+        self.assertEqual(engine.route_keys(), ["fixture@BF16", "other@NVFP4"])
+        self.assertEqual(engine.route("fixture@BF16")["digest"], first["digest"], "the growth rule kept the first route")
+        self.assertEqual(second["checkpoint"]["repository"], "fixture/other")
+        self.assertEqual(self.store.list()[0]["routes"], ["fixture@BF16", "other@NVFP4"])
+
+    def test_a_route_other_than_the_one_the_card_publishes_is_refused(self):
+        self.two_routes(source_digest="0" * 64)
+        with self.assertRaisesRegex(ValueError, "not the route the card publishes"):
+            self.install(checkpoint="fixture@BF16")
+        self.assertEqual(self.store.list(), [])
+
+    def legacy_install(self):
+        """The folder an older crit pull left: install.json beside one package, the card it read, and the checkpoint
+        in the store's models/ (made here from a current install, then its engine files removed)."""
+        record = self.install()
+        folder = self.store.folder(ENGINE)
+        engine = Engine(folder)
+        old = self.root / "old"
+        engine.export("fixture@BF16", old / "package")
+        for name in ("card.json", "card.lock.json", "THIRD_PARTY.md"):
+            shutil.copy2(folder / name, old / name)
+        checkpoint = {k: v for k, v in record["checkpoint"].items() if k != "files_sha256"}
+        lock = read_json(folder / "card.lock.json")
+        write_json(old / "install.json", {
+            "schema_version": 1, "record_kind": "engine_install", "engine": ENGINE, "title": "fast-engine",
+            "installed_at": "2026-12-13T12:37:44Z", "crit_version": "0.29.0", "card": record["card"],
+            "source": record["source"],
+            "checkpoint": checkpoint | {"files_sha256": digest(lock["checkpoints"]["fixture@BF16"]["files"])},
+            "package": {"sha256": "0" * 64, "files": 3}, "limits": record["limits"],
+            "requirements": {"checks": [{"requirement": "gpu_arch", "required": ["sm_120a"], "met": True,
+                                         "found": "NVIDIA GeForce RTX 5090 (compute capability 12.0)"}],
+                             "ignored": False},
+            "build": None, "downloads": []})
+        remove_tree(folder)   # its pool files are read-only (Windows deletes them only once that is cleared)
+        shutil.copytree(old, folder)
+        return folder
+
+    def test_an_engine_an_older_crit_installed_is_converted_in_place(self):
+        folder = self.legacy_install()
+        package = (folder / "package" / "configuration.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, f"crit engine migrate {ENGINE} converts it in place"):
+            self.store.open(ENGINE)
+        self.assertIn("crit engine migrate", self.store.list()[0]["error"])
+        from crit.engine.migrate import migrate
+        result = migrate(self.store, ENGINE, self.device, day="2026-12-21")
+        engine = self.store.open(ENGINE)
+        self.assertEqual(engine.route_keys(), ["fixture@BF16"])
+        self.assertEqual(engine.gpu, {"device": "NVIDIA GeForce RTX 5090", "compute_capability": "12.0"})
+        route = engine.route("fixture@BF16")
+        self.assertEqual(route["origin"]["converted"]["from"], "install.json")
+        self.assertEqual(route["origin"]["crit_version"], "0.29.0")
+        self.assertEqual(route["checkpoint"]["folder"], f"models/fixture--model@{'f' * 40}")
+        self.assertTrue((folder / "card.lock.json").is_file())
+        kept = self.store.root / ".legacy-installs" / "2026-12-21" / ENGINE
+        self.assertEqual(Path(result["kept"]), kept)
+        self.assertEqual((kept / "package" / "configuration.json").read_bytes(), package, "the old folder is kept whole")
+        self.assertTrue((kept / "install.json").is_file())
+        serving = engine.serving("fixture@BF16")
+        self.assertEqual(serving["model_path"], str(self.store.root / route["checkpoint"]["folder"]))
+        self.assertEqual([row["engine"] for row in self.store.list()], [ENGINE], "the kept folder is no engine")
+        with self.assertRaisesRegex(ValueError, "an engine of routes already"):
+            migrate(self.store, ENGINE, self.device)
+
+    def test_a_conversion_downloads_nothing_and_leaves_a_folder_it_cannot_convert(self):
+        folder = self.legacy_install()
+        shutil.rmtree(self.store.root / "models")
+        from crit.engine.migrate import migrate
+        with self.assertRaisesRegex(ValueError, "not in the store.*downloads nothing"):
+            migrate(self.store, ENGINE, self.device)
+        self.assertTrue((folder / "install.json").is_file(), "the old install is untouched")
+        self.assertFalse((self.store.root / ".legacy-installs").exists())
+        self.assertEqual([p.name for p in self.store.root.iterdir() if p.name.startswith(".migrate-")], [])
+
+    def test_crit_pull_converts_an_older_install_before_it_installs(self):
+        folder = self.legacy_install()
+        record = self.install()
+        self.assertFalse((folder / "install.json").exists())
+        self.assertEqual(record["model"], "fixture@BF16")
+        self.assertTrue((self.store.root / ".legacy-installs").is_dir())
+        self.assertEqual(self.store.open(ENGINE).route_keys(), ["fixture@BF16"])
 
     def test_a_machine_that_misses_the_requirements_installs_nothing_unless_asked(self):
         write_json(self.device, DEVICE | {"compute_capability": "8.9", "memory_total_bytes": 24 * 10**9})
@@ -248,12 +372,13 @@ class PullTests(unittest.TestCase):
         self.hub_card(downloads=[download], lock_downloads=[rows])
         record = self.install(downloads={"someone/drafter": folder})
         self.assertEqual(record["downloads"], [{
-            "kind": "drafter", "repository": "someone/drafter", "revision": "d" * 40, "path": "eagle",
-            "folder": f"models/someone--drafter@{'d' * 40}/eagle", "files_sha256": digest(rows["files"]),
-            "from": "local folder"}])
-        self.assertEqual(self.store.spec(ENGINE)["drafters"], [str(self.store.root / record["downloads"][0]["folder"])])
-        from crit_api.installed import InstalledEngine
-        engine = self.serve(InstalledEngine(self.store.root, ENGINE, host_limit=1 << 20, device_limit=1 << 20))
+            "repository": "someone/drafter", "revision": "d" * 40,
+            "folder": f"models/someone--drafter@{'d' * 40}/eagle"}])
+        from crit_api.routed import RoutedEngine, route_spec
+        folder = self.store.folder(ENGINE)
+        self.assertEqual(route_spec(Engine(folder), "fixture@BF16", False)["drafters"],
+                         [str(self.store.root / record["downloads"][0]["folder"])])
+        engine = self.serve(RoutedEngine(folder, reference=ENGINE, host_limit=1 << 20, device_limit=1 << 20))
         status, assistant, _ = engine.generate([{"role": "user", "content": "drafters"}], 16, threading.Event())
         self.assertEqual((status, json.loads(assistant)), ("completed", ["synthetic drafter"]))
 
@@ -276,17 +401,15 @@ class PullTests(unittest.TestCase):
         with patch("crit.pull.requirements.driver_cuda", return_value="13.2"):
             record = self.install(downloads={"someone/prebuilt": archive})
             folder = self.store.folder(ENGINE)
-            self.assertEqual((folder / "package/built.txt").read_text(), "prebuilt")
-            self.assertFalse((folder / "logs/build.log").exists(), "nothing was built")
+            self.assertEqual((Engine(folder).materialise("fixture@BF16") / "built.txt").read_text(), "prebuilt")
+            self.assertFalse((folder / "routes/fixture@BF16/logs/build.log").exists(), "nothing was built")
             self.assertEqual(record["build"]["artifact"], {k: download[k] for k in ("repository", "revision", "file", "sha256")}
                              | {"from": "local file"})
             self.assertEqual(record["build"]["outputs"], ["built.txt", "lib/kernels.so"])
             self.assertTrue(all(row["met"] for row in record["build"]["toolchain"]))
-            self.assertEqual(read_json(folder / "package/manifest.json")["build"]["artifact"]["sha256"], download["sha256"])
-            self.store.spec(ENGINE)
             record = self.install(force=True, from_source=True, downloads={"someone/prebuilt": archive})
             self.assertEqual(record["build"]["command"], ["python", "build.py"])
-            self.assertEqual((self.store.folder(ENGINE) / "package/built.txt").read_text(), "built")
+            self.assertEqual((Engine(folder).materialise("fixture@BF16") / "built.txt").read_text(), "built")
 
     def test_an_artifact_for_another_toolchain_is_left_for_the_build(self):
         for built, driver in (({"gpu_arch": ["sm_90a"]}, "13.1"), ({}, "12.8"), ({"python": "3.9"}, "13.1")):
@@ -296,7 +419,8 @@ class PullTests(unittest.TestCase):
                 with patch("crit.pull.requirements.driver_cuda", return_value=driver), patch("sys.stderr"):
                     record = self.install(force=True)
                 self.assertEqual(record["build"]["command"], ["python", "build.py"])
-                self.assertEqual((self.store.folder(ENGINE) / "package/built.txt").read_text(), "built")
+                built = Engine(self.store.folder(ENGINE)).materialise("fixture@BF16") / "built.txt"
+                self.assertEqual(built.read_text(), "built")
 
     def test_an_artifact_is_checked_by_its_sha256_and_never_replaces_the_source(self):
         archive, download = self.artifact()
@@ -339,14 +463,17 @@ class PullTests(unittest.TestCase):
                      str(self.model), "--device", str(self.device), "--store", str(self.store.root), "--context", "2048"]
         with patch("sys.stdout"), patch("sys.stderr"):
             self.assertEqual(main(arguments), 0)
-        self.assertEqual(self.store.get(ENGINE)["limits"]["kv_tokens"], 2048)
+        self.assertEqual(Engine(self.store.folder(ENGINE)).route("fixture@BF16")["limits"]["kv_tokens"], 2048)
         with patch("sys.stderr"):
             self.assertEqual(main(["other/engine", "--hub", str(self.hub), "--store", str(self.store.root),
                                    "--device", str(self.device)]), 1)
 
 
 class DraftFolderTests(unittest.TestCase):
-    def test_a_draft_folder_missing_here_is_the_first_drafter_download(self):
+    def test_a_draft_folder_is_the_routes_drafter_download_even_where_the_builders_folder_exists(self):
+        # A sealed configuration names the folder its drafter was read from on the builder's machine (a session
+        # folder that may be deleted, or hold something else, later): the route's own drafter download, verified as
+        # the route's, is what every load reads.
         with tempfile.TemporaryDirectory() as tmp:
             here = Path(tmp) / "drafter"
             here.mkdir()
@@ -355,7 +482,7 @@ class DraftFolderTests(unittest.TestCase):
                 "kept": {"draft_folder": str(here)}, "other": {"width": 3}}}}
             given = given_drafters(configuration, ["/store/models/drafter", "/store/models/second"])
             self.assertEqual(given["plugins"]["options"]["m"], {"draft_folder": "/store/models/drafter", "width": 15})
-            self.assertEqual(given["plugins"]["options"]["kept"], {"draft_folder": str(here)})
+            self.assertEqual(given["plugins"]["options"]["kept"], {"draft_folder": "/store/models/drafter"})
             self.assertEqual(given["plugins"]["options"]["other"], {"width": 3})
             self.assertEqual(given["plugins"]["use"], {"model": "m"})
             self.assertEqual(configuration["plugins"]["options"]["m"]["draft_folder"], "/builder/session/models/drafter")

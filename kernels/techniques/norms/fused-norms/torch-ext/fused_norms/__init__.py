@@ -50,7 +50,7 @@ LAYOUTS = ("halves", "interleaved")
 APPROXIMATIONS = {"none": 1, "tanh": 2}
 STREAM_GATES = {"none": 4, "silu": 0, "gelu": 1, "gelu_tanh": 2, "sigmoid": 3}
 GATED_ADD_EXACT = ("none", "sigmoid")   # gated_add's activations whose result has the bits of torch's operations
-QUANTIZE = ("fp8_rows",)   # the projections' activation forms a row function also gives its rows in (quantize=)
+QUANTIZE = ("fp8_rows", "fp8_codes")   # the projections' activation forms a row function also gives its rows in (quantize=)
 # The calls whose arithmetic is the kernel core's definition (crit_kcore.epilogue: act_mul, silu_gates, gated_add,
 # act, softplus_decay, sigmoid_torch), so a fused hook of that name in another kernel (crit_plugins.fused: decode-gemv's
 # dot GEMV, grouped-experts' combine; row-ops' root_gate) gives their bits: act_mul is silu_mul's, gelu_mul's and
@@ -118,15 +118,21 @@ def _warps(block, rows, span):
     return max(1, min(16, block * rows // span))
 
 
-def _one_tile(width, group):
-    """Whether a token's `group` rows of `width` values are in one program of the rows kernel: the tokens' rows are
-    then quantized in their launch (token_rows_kernel, as many programs' work at once as before). Rows over several
-    programs would run one after another in the token's program, which costs more than the projections' own
-    quantizing pre-pass saves (4 streams of 2,048: 0.9 us more a call on an RTX 5090), so they carry nothing."""
+# The tokens from which a token's rows that take several programs of the rows kernel are quantized in their launch too.
+# The programs of such a launch run one after another in the token's own, which a call of few tokens waits for; a prompt
+# chunk of many has more tokens than the GPU runs at once, and saves the pre-pass's read of every row.
+MANY_TOKENS = 1024
+
+
+def _one_launch(width, group, tokens):
+    """Whether the launch that makes `tokens` tokens' `group` rows of `width` values also quantizes them
+    (token_rows_kernel): where one program of the rows kernel holds a token's rows, as many programs' work at once as
+    before, or from MANY_TOKENS tokens on. Else they carry nothing and the projection quantizes them (4 streams of
+    2,048 at 9 tokens: 0.9 us more a call in one launch on an RTX 5090)."""
     if _block(width) > WIDEST_BLOCK:
         return False
     rows = _config(width)[1]
-    return group <= rows and rows % group == 0
+    return rows % group == 0 or (tokens >= MANY_TOKENS and group % rows == 0)
 
 
 def _config(width, structure="rows"):
@@ -222,7 +228,8 @@ def _result(x, shape, out_dtype, out):
 def _quantized(y, tokens, width, quantize):
     """The buffers of y's token rows ([tokens][width]: a token's heads or streams one row) in the projections'
     activation form `quantize`, or None where the launch does not quantize them: fp8_rows, each row as mma-rows'
-    quantize_fp8_rows gives it, (values BF16 [tokens][width]: each E4M3 value, scale FP32 [tokens]), for BF16 rows
+    quantize_fp8_rows gives it, (values BF16 [tokens][width]: each E4M3 value, scale FP32 [tokens]); fp8_codes, the
+    same with the values as E4M3 codes (bytes). For BF16 rows
     of a multiple of 16 values that fit one block and lie one after another."""
     if quantize is None:
         return None
@@ -230,7 +237,7 @@ def _quantized(y, tokens, width, quantize):
         raise ValueError(f"quantize is one of {', '.join(QUANTIZE)}, not {quantize!r}")
     if y.dtype != torch.bfloat16 or width % 16 or _block(width) > WIDEST_BLOCK or tokens == 0 or not y.is_contiguous():
         return None
-    return (torch.empty(tokens, width, dtype=torch.bfloat16, device=y.device),
+    return (torch.empty(tokens, width, dtype=torch.uint8 if quantize == "fp8_codes" else torch.bfloat16, device=y.device),
             torch.empty(tokens, dtype=torch.float32, device=y.device))
 
 
@@ -299,7 +306,8 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
     r = residual if residual is not None else x
     g = z if z is not None else x
     tokens = x.shape[0] if x.dim() > 1 else 1
-    quant = _quantized(y, tokens, n_rows // tokens * width, quantize) if _one_tile(width, n_rows // tokens) else None
+    quant = _quantized(y, tokens, n_rows // tokens * width, quantize) \
+        if _one_launch(width, n_rows // tokens, tokens) else None
     with _on(x):
         if quant is not None:
             block, rows, span = _config(width)
@@ -690,7 +698,10 @@ def stream_sum(x: torch.Tensor, gate: Optional[torch.Tensor] = None, activation:
     [dim]; gate x's shape (one gate per value) or [tokens][streams] (one per stream), or None for the plain sum
     (scale 1 / streams: their mean); activation none (the gate itself), silu, gelu, gelu_tanh or sigmoid. y
     [tokens][dim]. A per-token mix of S streams into S streams is S calls, each into its output stream's out= view.
-    quantize: as rms_norm's (y.quantized[form], a token one program)."""
+    quantize: as rms_norm's (y.quantized[form], a token one program). x may be stream_add_norm's unwritten rows (rows
+    False), made here from the streams it normed."""
+    normed = getattr(x, "normed", None)
+    x, factors, weight, swg, offset = normed if normed is not None else (x, x, None, 0, 0.0)
     _streams(x, "x")
     tokens, streams, width = x.shape
     if activation not in STREAM_GATES:
@@ -717,8 +728,10 @@ def stream_sum(x: torch.Tensor, gate: Optional[torch.Tensor] = None, activation:
         q, row_scale = quant if quant is not None else (y, y)
         return ((tokens * n_blocks,),
                 (x, x.stride(0), x.stride(1), gate if gate is not None else x, *sg, y, y.stride(0), streams, width,
-                 n_blocks, float(scale), q, q.stride(0), row_scale),
+                 n_blocks, float(scale), q, q.stride(0), row_scale, factors, weight if weight is not None else x, swg,
+                 offset),
                 dict(HAS_GATE=gate is not None, ACT=STREAM_GATES[activation], BLOCK=block, QUANT=quant is not None,
+                     NORMED=0 if normed is None else 1 if weight is None else 2,
                      num_warps=QUANT_WARPS if quant is not None else k["WARPS"], **_dependent(x.device)))
     with _on(x):
         _launch(_triton.stream_sum_kernel, "stream-sum", tokens, call, S=streams, D=width)
@@ -1005,22 +1018,57 @@ def routed_stream_add_norm(streams: torch.Tensor, routes, weights: Optional[torc
     return y, streams
 
 
+def _codes_alone(streams, x, weights, weight, swg, eps, offset, quantize):
+    """stream_add_norm's rows left unwritten (rows False): NaN rows without memory that carry their form (_carry) and
+    what stream_sum makes them from (y.normed: the streams, their factors, the weight, its row stride and offset), or
+    None where the launch would not quantize the rows or its programs hold other rows than one token's."""
+    tokens, count, width = streams.shape
+    if quantize not in QUANTIZE or streams.dtype != torch.bfloat16 or tokens * count == 0 or count * width % 16 \
+            or _block(count * width) > WIDEST_BLOCK or not _one_launch(width, count, tokens):
+        return None
+    block, rows, span = _config(width)
+    if count % rows or not _aligned([streams, x] + ([weight] if weight is not None else []),
+                                    [(streams.stride(0), streams.stride(1)), (x.stride(0), 0)]):
+        return None
+    codes = torch.empty(tokens, count * width, dtype=torch.uint8 if quantize == "fp8_codes" else torch.bfloat16,
+                        device=x.device)
+    scale, factors = (torch.empty(n, dtype=torch.float32, device=x.device) for n in (tokens, tokens * count))
+    with _on(streams):
+        _triton.token_codes_kernel[(tokens,)](
+            x, x.stride(0), streams, streams.stride(0), streams.stride(1), weight if weight is not None else x, swg,
+            width, float(eps), float(offset), weights if weights is not None else x,
+            *((weights.stride(0), weights.stride(1)) if weights is not None else (0, 0)), codes, codes.stride(0), scale,
+            factors, HAS_W=weight is not None, HAS_XW=weights is not None, G=count, HB=rows, BD=block,
+            num_warps=_warps(block, rows, span), **_dependent(x.device))
+    y = torch.full((1, 1, 1), float("nan"), dtype=streams.dtype, device=x.device).expand(tokens, count, width)
+    y.normed = (streams, factors, weight, swg, float(offset))
+    return _carry(y, quantize, (codes, scale))
+
+
 def stream_add_norm(streams: torch.Tensor, x: torch.Tensor, weights: Optional[torch.Tensor],
                     weight: Optional[torch.Tensor], eps: float, offset: float = 0.0,
                     out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
-                    quantize: Optional[str] = None):
+                    quantize: Optional[str] = None, rows: bool = True):
     """stream_add, then rms_norm of every stream, in one launch: streams[t][s] += weights[t][s] * x[t] in place (in
     the streams' dtype; weights [tokens][streams] or None for 1), then y = the rows of the streams as stored, over
     their root mean square, times offset + weight ([dim], or [streams][dim]: a weight per stream); (y, streams), y in
-    out_dtype (the streams' by default). quantize: as rms_norm's (each token's streams one quantized row)."""
+    out_dtype (the streams' by default). quantize: as rms_norm's (each token's streams one quantized row). rows False:
+    the caller reads y only as the form it carries and through stream_sum, while the streams keep their values; where
+    the launch quantizes the rows it then leaves y unwritten (every value of y reads NaN, no memory held) and stream_sum
+    makes the values again from the streams, with the same bits: a prompt chunk moves a third less memory."""
     _streams(streams, "streams")
     _check(x, "x", streams.device)
     tokens, count, width = streams.shape
+    lean = not rows and out is None and out_dtype in (None, streams.dtype)
     if tuple(x.shape) != (tokens, width):
         raise ValueError(f"x of shape {tuple(x.shape)} for streams of shape {tuple(streams.shape)}")
     if weights is not None and (weights.device != streams.device or tuple(weights.shape) != (tokens, count)):
         raise ValueError(f"weights of shape {tuple(weights.shape)}: one per token and stream, on {streams.device}")
     groups, swg, grouped = _weight(weight, streams)
+    if lean:
+        y = _codes_alone(streams, x, weights, weight, swg, eps, offset, quantize)
+        if y is not None:
+            return y, streams
     y = _result(streams, streams.shape, out_dtype, out)
     if tokens == 0 or count == 0:
         return y, streams
@@ -1042,7 +1090,7 @@ def stream_add_norm(streams: torch.Tensor, x: torch.Tensor, weights: Optional[to
         return y, streams
     xw = weights if weights is not None else x
     sw = (weights.stride(0), weights.stride(1)) if weights is not None else (0, 0)
-    quant = _quantized(y, tokens, count * width, quantize) if _one_tile(width, count) else None
+    quant = _quantized(y, tokens, count * width, quantize) if _one_launch(width, count, tokens) else None
     with _on(streams):
         if quant is not None:
             _triton.token_rows_kernel[(tokens,)](

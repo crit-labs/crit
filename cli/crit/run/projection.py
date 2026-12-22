@@ -50,10 +50,12 @@ def _manifest_default(package, plugin):
 
 
 def chunk_of(configuration, package=None):
-    """The prompt chunk a configuration sets for its model plugin, else its package's manifest default, else None."""
+    """The prompt chunk a configuration sets for its model plugin, else its package's manifest default, else None (also
+    where it is left to Core: the spans decision then holds the choice)."""
     plugin, options = _model(configuration)
     value = (options.get(plugin) or {}).get(OPTION)
-    return int(value) if isinstance(value, int) else _manifest_default(package, plugin)
+    found = int(value) if isinstance(value, int) else _manifest_default(package, plugin)
+    return None if found is not None and found < 0 else found
 
 
 def changed_options(parent, child):
@@ -127,7 +129,7 @@ def parent_record(folder):
     missing = [] if report is not None else ["a serve --check report with the full-context request"]
     chunk = chunk_of(configuration, package)
     if spans is not None and isinstance((spans.get("key") or {}).get("chunk"), int):
-        chunk = spans["key"]["chunk"]
+        chunk = (spans.get("choice") or {}).get("chunk", spans["key"]["chunk"])   # Core's choice where it chose one
     return {"candidate_id": candidate.get("candidate_id", folder.name), "configuration": configuration,
             "chunk": chunk, "costs": None if spans is None else spans.get("choice"),
             "observed": observed(report) if report is not None else {}, "missing": missing}

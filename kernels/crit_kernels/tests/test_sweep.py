@@ -3,6 +3,8 @@ are swept as part of its shapes, one order group serves every length and row cou
 and tunings without length ranges load and look up as before."""
 import json
 
+import pytest
+
 from crit_kernels import build as kbuild
 from crit_kernels import sweep
 
@@ -256,7 +258,8 @@ def _pipeline(monkeypatch, stop_after=None):
         events.append(("built", i))
         return {"s": plan[i][1]}, ("does not compile" if i == 2 else None)
 
-    def measure(kernel_id, root, manifest, item, benches, shape_sets, results, dropped, where, timer, torch):
+    def measure(kernel_id, root, manifest, item, benches, shape_sets, results, dropped, where, timer, torch,
+                measured=None, only=None, modules=None):
         i = plan.index(item)
         events.append(("timed", i, lock_held[-1]))
         if all(("s", json.dumps(c, sort_keys=True)) in dropped for _, c in item[2]):
@@ -267,8 +270,8 @@ def _pipeline(monkeypatch, stop_after=None):
 
     stopped = sweep._Stop()
     if stop_after is not None:
-        def measure_then_stop(*args):
-            measure(*args)
+        def measure_then_stop(*args, **kwargs):
+            measure(*args, **kwargs)
             if len([e for e in events if e[0] == "timed"]) == stop_after:
                 stopped._stop()
         monkeypatch.setattr(sweep, "_measure_build", measure_then_stop)
@@ -402,3 +405,161 @@ def test_a_configuration_compiles_only_for_the_key_values_its_table_names():
     assert "case 1: return true;" in header
     swept = kbuild.tuning_header(manifest, checked, sweep=True)
     assert "case 1:" not in swept and "  return true;" in swept
+
+
+def _faulting_device(conn, spec):
+    """A measuring process (sweep._device_main's protocol) whose configurations with "fault" kill it mid-call, as a
+    sticky illegal memory access did, and with "lost" report the lost device first."""
+    import os
+    conn.send(("ready",))
+    while True:
+        message = conn.recv()
+        if message[0] == "measure":
+            _, item, dropped = message
+            s, _, indices = item
+            for _, c in indices:
+                cj = json.dumps(c, sort_keys=True)
+                if (s, cj) in dropped:
+                    continue
+                conn.send(("starting", s, cj))
+                if c.get("fault"):
+                    os._exit(1)
+                if c.get("lost"):
+                    conn.send(("fault", s, cj, "{'N': 64} rows 32", "AcceleratorError: an illegal memory access"))
+                    return
+                conn.send(("measured", s, cj, {(s, (64,), 1, cj): 1.0}, {}))
+            conn.send(("done",))
+        elif message[0] == "finish":
+            conn.send(("finished", message[1], {}))
+        else:
+            return
+
+
+def test_a_configuration_that_breaks_the_device_is_dropped_and_the_sweep_goes_on():
+    """An illegal memory access is sticky: in the sweep's own process it failed every later configuration and ended
+    the sweep. The GPU side runs in a process of its own: the faulting configuration is dropped with the fault, the
+    process is replaced, and the rest are measured, none twice."""
+    configs = [{"K": 0}, {"K": 1, "fault": True}, {"K": 2}, {"K": 3, "lost": True}, {"K": 4}]
+    plan = [("s", configs[1:], list(enumerate(configs)))]
+    lines = []
+    device = sweep._DeviceProcess({"kernel_id": "toy"}, lines.append, target=_faulting_device)
+    device.start()
+    results, dropped, library = {}, {}, {}
+    try:
+        device.measure(plan[0], results, dropped)
+        device.finish(results, dropped, library)
+    finally:
+        device.close()
+    measured = {json.loads(k[3])["K"] for k in results}
+    assert measured == {0, 2, 4}
+    assert device.started == 3
+    faults = {json.loads(cj)["K"]: why for (_, cj), why in dropped.items()}
+    assert set(faults) == {1, 3}
+    assert "died" in faults[1] and "illegal memory access" in faults[3] and "rows 32" in faults[3]
+    assert any("re-timed" in line for line in lines)
+
+
+class _Runtime:
+    """A bench whose CHUNK is read at run time."""
+    runtime = ("CHUNK",)
+
+
+RUNTIME = {"id": "toy3", "structures": {"s": {"key": ["D"], "tune_rows": [1, 64], "knobs": {
+    "WARPS": {"values": [0, 2, 4, 8], "default": 0}, "CHUNK": {"values": [0, 128, 256], "default": 0, "order": True}}}}}
+
+
+def test_runtime_knobs_are_timed_over_the_fastest_compiled_configurations(monkeypatch):
+    """A structure's runtime knobs (a split's positions: the same compiled code) are timed in a second stage, over
+    the compiled configurations among the fastest at some shape and row count: every compiled configuration is still
+    timed, and every runtime value is, over those (the product of both took hours for paged-kv-attention)."""
+    bench = _Runtime()
+    configs = sweep.configurations(RUNTIME, "s", bench)
+    assert len(configs) == 12
+    first = [c for c in configs if not sweep.deferred(RUNTIME, "s", c, bench)]
+    assert [c["WARPS"] for c in first] == [0, 2, 4, 8] and all(c["CHUNK"] == 0 for c in first)
+    # relative sums: WARPS 8 3 + 1, WARPS 4 1 + 3.5, WARPS 2 4 + 4; top 2: WARPS 8 and 4, and the defaults' (WARPS 0)
+    times = {(1, 0): 5.0, (1, 2): 4.0, (1, 4): 1.0, (1, 8): 3.0, (64, 0): 9.0, (64, 2): 8.0, (64, 4): 7.0, (64, 8): 2.0}
+    results = {("s", (64,), r, json.dumps({"CHUNK": 0, "WARPS": w}, sort_keys=True)): t for (r, w), t in times.items()}
+    picks = sweep.runtime_picks(RUNTIME, ["s"], {"s": [{"D": 64}]}, results, {"s": bench}, top=2)
+    assert {json.loads(c)["WARPS"] for c in picks["s"]} == {0, 4, 8}
+    # The second stage builds only those: two more runtime values for each of the three picked, none of WARPS 2's.
+    later = {"s": [c for c in configs if sweep.deferred(RUNTIME, "s", c, bench)]}
+    second = sweep.second_stage(RUNTIME, later, picks, {"s": bench}, chunk=4)
+    built = sorted((c["WARPS"], c["CHUNK"]) for _, _, indices in second for _, c in indices)
+    assert built == [(0, 128), (0, 256), (4, 128), (4, 256), (8, 128), (8, 256)]
+    assert [len(group) for _, group, _ in second] == [4, 2]   # in builds of `chunk`, the defaults built into each
+
+
+def test_a_triton_build_compiles_in_the_pool_without_launching(monkeypatch):
+    """_precompile, the build pool's compile of a Triton build: every configuration's calls on each shape it runs and
+    tuned row count go through Triton as compiles (warmup), not launches; a call that fails is left to the timing
+    process; Triton's launches are restored after."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")   # a host runner without CUDA has no Triton
+    from triton.runtime.jit import JITFunction
+    seen = []
+
+    def recorded(self, *call, grid, warmup, **kwargs):
+        seen.append(("triton", warmup))
+
+    class Bench:
+        def valid_for(self, knobs, shape):
+            return not (knobs["K"] == 2 and shape["D"] == 128)
+
+        def inputs(self, shape, rows, device):
+            return (shape["D"], rows)
+
+        def run(self, module, state):
+            seen.append(("run", module.selected, state))
+            JITFunction.run(None, grid=(1,), warmup=False)
+            if state == (128, 16):
+                raise RuntimeError("an output read before it was computed")
+
+    class Module:
+        selected = None
+    module = Module()
+    monkeypatch.setattr(JITFunction, "run", recorded)
+    monkeypatch.setattr(kbuild, "find", lambda *a: (None, None))
+    monkeypatch.setattr(kbuild, "load", lambda *a, **k: module)
+    monkeypatch.setattr(kbuild, "select", lambda m, s, i: setattr(m, "selected", i))
+    monkeypatch.setattr(sweep, "_bench_class", lambda *a: Bench())
+    for name in ("set_per_process_memory_fraction", "synchronize", "empty_cache"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a: None)
+    manifest = {"structures": {"s": {"bench": "bench.py:Bench", "tune_rows": [1, 16]}}}
+    item = ("s", [{"K": 2}], [(0, {"K": 0}), (1, {"K": 2})])
+    got = sweep._precompile(("toy", None, manifest, item, [{"D": 64}, {"D": 128}], 0.1))
+    assert got == ([{"K": 2}], None)
+    runs = [e[1:] for e in seen if e[0] == "run"]
+    assert runs == [(0, (64, 1)), (0, (64, 16)), (0, (128, 1)), (0, (128, 16)), (1, (64, 1)), (1, (64, 16))]
+    assert {e for e in seen if e[0] == "triton"} == {("triton", True)}   # compiles only
+    assert JITFunction.run is recorded and module.selected == -1
+
+
+
+def test_the_runtime_stage_takes_the_lowest_summed_relative_times():
+    """The second stage takes the RUNTIME_TOP compiled configurations of the lowest sum over the points of their time
+    relative to the fastest there (and the defaults'), not every point's fastest: one fastest at one row count but
+    slow at the other is left out for two fast at both."""
+    bench = _Runtime()
+    times = {(1, 0): 2.0, (1, 2): 1.1, (1, 4): 1.0, (1, 8): 1.2,
+             (64, 0): 2.0, (64, 2): 1.0, (64, 4): 3.0, (64, 8): 1.05}
+    results = {("s", (64,), r, json.dumps({"CHUNK": 0, "WARPS": w}, sort_keys=True)): t for (r, w), t in times.items()}
+    picks = sweep.runtime_picks(RUNTIME, ["s"], {"s": [{"D": 64}]}, results, {"s": bench}, top=2)
+    # sums: WARPS 2 1.1 + 1.0, WARPS 8 1.2 + 1.05, WARPS 4 1.0 + 3.0, the defaults 2.0 + 2.0
+    assert {json.loads(c)["WARPS"] for c in picks["s"]} == {0, 2, 8}
+
+
+def test_fp8_block_rows_benches_hold_every_token_count_their_structures_tune():
+    """Each bench's inputs hold as many activation rows as its structure's tune_rows ask for: a shorter slice told the
+    kernel 8,192 tokens over 4,096 rows, which read past them (gemm-staged's illegal accesses and wrong bits)."""
+    from pathlib import Path
+    import pytest
+    folder = Path(__file__).resolve().parents[2] / "techniques" / "projections" / "fp8-block-rows"
+    manifest = json.loads((folder / "kernel.json").read_text())
+    for name, spec in manifest["structures"].items():
+        bench = sweep._bench_class(folder, spec["bench"])
+        rows = max(spec["tune_rows"])
+        s = bench.inputs({"N": 16, "K": 64}, rows, "cpu")
+        assert s["x"].shape[0] == s["xs"].shape[0] == rows, name
+        with pytest.raises(ValueError, match="activation rows"):
+            bench.inputs({"N": 16, "K": 64}, 10 ** 6, "cpu")

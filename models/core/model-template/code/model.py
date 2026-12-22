@@ -31,7 +31,7 @@ from .blocks import Context, input_blocks
 from .checkpoint import Matrices, open_checkpoint, stop_tokens
 from .passes import Pass
 from .shape import PAGE, Shape
-from crit_plugins.steps import CONTRACT, GRACE, QUANTUM, StepBudget
+from crit_plugins.steps import CHUNK, CHUNK_TIMED, CONTRACT, GRACE, QUANTUM, StepBudget, repeated
 from .rows import RowGroups
 from . import shortlist as shortlists
 
@@ -765,6 +765,8 @@ class ComposedModel(Shape):
             [getattr(layer.mixer, "pool", None)] + [getattr(block, "pool", None) for block in layer.before]
             + list(getattr(layer.mixer, "windows", ())))
             if key in self.state_keys] for layer in self.decoder]
+        if self.chunk_chosen and self.offload:   # the step arena is taken from the experts' cache
+            self.chunk = min(self.chunk, self.step_plan.chunk(least=True))
         self.passes, self.passes_reason = self._passes(options)
         self.pass_bytes = int(options["pass_mib"]) << 20
         # The most prompt tokens a pass holds (Core's prefill_pass_tokens): those whose states its budget keeps, a
@@ -829,11 +831,12 @@ class ComposedModel(Shape):
                                  packed=bool(options.get("ragged_verify")) and bool(drafting), **drafting)
 
         # -- captured prompt chunks ----------------------------------------------------------------------------------------
-        self.prompts, self.prompts_refused, self.chunk_rows = None, None, False
+        self.prompts, self.prompts_refused, self.chunk_rows, self.chunk_drafts = None, None, False, False
         # An MTP layer over residual streams reads the streams of a prompt's rows: a captured chunk returns them beside
         # the head rows ([streams | head rows]) and the step splits them.
         self.chunk_streams = bool(self.mtp and self.feature_head is None and self.residual.width != self.hidden)
-        buckets = [int(b) for b in str(options["prompt_buckets"]).split(",") if b.strip()]
+        from crit_plugins.prompt_graphs import buckets_of
+        buckets = buckets_of(options["prompt_buckets"], self.chunk)
         eager = sorted({type(block).__name__ for layer in self.decoder for block in (layer.mixer, *layer.before)
                         if not getattr(block, "captures_prompts", True)})
         if buckets and eager:
@@ -849,10 +852,14 @@ class ComposedModel(Shape):
             # inside the chunk (draft_cache.py): no host work and no step memory between a replay and the next.
             self.chunk_rows = (self.pools.get("mtp") is None and callable(getattr(self.feature_head, "keep", None))
                                and not self.feature_head.next_token)
+            # An MTP layer's keys and values of the chunk's positions too, from the tokens after them (_prompt_forward).
+            self.chunk_drafts = self.pools.get("mtp") is not None and self.mtp_layer is not None \
+                and getattr(self.mtp_layer["layer"].mixer, "captures_prompts", True)
             # The batch carries the ids before a chunk for the blocks that read token windows (its history).
             self.prompts = PromptGraphs(self._prompt_forward, device=self.device, buckets=buckets, parts=parts,
                                         uses=uses, history=max(self.window_tokens - 1, 0),
-                                        pools=[p for k, p in self.pools.items() if k not in self.draft_keys])
+                                        pools=[p for k, p in self.pools.items() if k not in self.draft_keys],
+                                        next_pools=self.draft_pools if self.chunk_drafts else None)
             if not self.prompts.problems:
                 from crit_plugins.rounds import captures
                 if captures() == "background" and self.rounds is not None:
@@ -1437,7 +1444,10 @@ class ComposedModel(Shape):
     def _spans(self, options):
         # 0: every span the prefill chunk, untimed; CORE (the default) or a bound: Core's Steps.seconds
         seconds = 0.0 if float(options["span_seconds"]) == 0 else self.step_plan.seconds(options["span_seconds"])
+        chosen = self.chunk_chosen and self.chunk > CHUNK
         if seconds <= 0 or not self.device.type == "cuda" or self.chunk <= QUANTUM:   # no shorter span to choose
+            if chosen:   # and nothing timed to choose a chunk by
+                self.chunk = CHUNK
             return self._budget(self.chunk)
         torch = self.torch
         key = {"device": torch.cuda.get_device_name(self.device), "layers": self.layers, "hidden": self.hidden,
@@ -1457,14 +1467,19 @@ class ComposedModel(Shape):
                 memory = of(self.device)
             room = max(0, free_device_bytes() - int(memory.headroom))
         deepest = max(0, (self.kv_tokens - self.width - 1 - self.chunk) // QUANTUM * QUANTUM)
+        # Where the configuration leaves prefill_chunk to Core, Core chooses it from the same three steps
+        # (steps.chosen_chunk), and everything made from here on (the captured buckets, Core's settings) follows it.
+        choice = dict(chosen=True, memory=torch.cuda.get_device_properties(self.device).total_memory) if chosen else {}
         # Core's prompt-step budget, calibrated by Core from the three steps the model times (Steps.calibrated): Core
         # times every prompt step and the spans follow what such steps take as the engine serves, unless a chunk's
         # boundaries change its rows' bits (prompt rows below row-exact), where they stay the calibration's.
         from crit_plugins.kernels import asks
-        return self._plan().calibrated("model-template", self.chunk, key=key, measure=self._measure_spans,
-                                       seconds=seconds, room=room, deepest=deepest,
-                                       units=len(self.decoder) if self.passes else 1,
-                                       adaptive=asks("prompt") not in (None, "repeatable"))
+        spans = self._plan().calibrated("model-template", self.chunk, key=key, measure=self._measure_spans,
+                                        seconds=seconds, room=room, deepest=deepest,
+                                        units=len(self.decoder) if self.passes else 1,
+                                        adaptive=asks("prompt") not in (None, "repeatable"), **choice)
+        self.chunk = spans.chunk
+        return spans
 
     def _plan(self):
         """Core's step plan for this engine (LoadContext.steps), or Core's defaults where no Core context made it (a
@@ -1479,20 +1494,22 @@ class ComposedModel(Shape):
 
     def _measure_spans(self):
         """Three prompt steps on a sequence of its own: a short and a full chunk at position 0, a full chunk at the
-        deepest position served (its earlier KV positions written with zeros); each run twice as Core's measured step
-        (crit_plugins.memory: the step pool, so Core's arena holds it), the second timed and its peak what its
-        temporaries took from Core's allocator."""
+        deepest position served (its earlier KV positions written with zeros); each run as Core's measured step
+        (crit_plugins.memory: the step pool, so Core's arena holds it), once untimed and then until its fastest time
+        repeats (crit_plugins.steps.repeated), its peak what its temporaries took from Core's allocator."""
         import time
         torch = self.torch
         memory = getattr(self.parts.context, "memory", None) if hasattr(self.parts, "context") else None
         if memory is None:
             from crit_plugins.memory import of
             memory = of(self.device)
-        short = max(QUANTUM, (self.chunk // 4) // QUANTUM * QUANTUM)
-        deep = max(0, (self.kv_tokens - self.width - 1 - self.chunk) // QUANTUM * QUANTUM)
+        # (a chunk left to Core to choose is not run whole: the form carries the costs of CHUNK_TIMED rows further)
+        full = min(self.chunk, CHUNK_TIMED) if self.chunk_chosen else self.chunk
+        short = max(QUANTUM, (full // 4) // QUANTUM * QUANTUM)
+        deep = max(0, (self.kv_tokens - self.width - 1 - full) // QUANTUM * QUANTUM)
         g = torch.Generator().manual_seed(0)
         timings, peaks = [], {}
-        for number, (rows, position) in enumerate([(short, 0), (self.chunk, 0), (self.chunk, deep)]):
+        for number, (rows, position) in enumerate([(short, 0), (full, 0), (full, deep)]):
             sequence = ("model-template calibration", number)
             self._open(sequence)
             try:
@@ -1527,14 +1544,19 @@ class ComposedModel(Shape):
                             self.experts.end_step(False)
                     torch.cuda.synchronize(self.device)
                     timed["seconds"] = time.perf_counter() - started
-                for run in range(2):
+
+                def run():
+                    nonlocal peak
                     torch.cuda.synchronize(self.device)
                     # Core's measured step: its temporaries come from the step pool and count as a prompt step's,
                     # so the step arena holds the deepest chunk (no warm request reaches that position); where an
                     # expert cache opened before it left no room, Core's givers make it and the chunk runs again
                     step = memory.measure(chunk, "prompt")
-                    seconds, peak = timed["seconds"], step.took
-                timings.append([rows, position, seconds])
+                    peak = step.took
+                    return timed["seconds"]
+                peak = 0
+                run()
+                timings.append([rows, position, repeated(run)])
                 peaks[rows] = max(peaks.get(rows, 0), peak)
             finally:
                 self._close(sequence)
@@ -1565,8 +1587,9 @@ class ComposedModel(Shape):
             found["images"] = False
         found["step_bytes"] = self.step_bytes()   # Core's step arena: the most one step takes
         if self.passes:   # Core's prefill passes: a pass runs a chunk through a layer a step at least
+            # (its chunks are spans, QUANTUM rows at least, or the prefill chunk where that is shorter)
             found.update(prefill_pass_tokens=self.pass_tokens,
-                         prefill_pass_steps=self.layers * (self.pass_tokens // QUANTUM + 2))
+                         prefill_pass_steps=self.layers * (self.pass_tokens // min(QUANTUM, self.chunk) + 2))
         # A sparse attention selects its blocks once a row's blocks pass the budget: Core serves a prompt past it at
         # load (two whole chunks past, so a chunk of rows that all select runs), and its kernels compile there.
         budgets = [layer.mixer.top * layer.mixer.block for layer in self.decoder if getattr(layer.mixer, "sparse", False)]
@@ -1755,9 +1778,16 @@ class ComposedModel(Shape):
         """A captured prompt chunk's forward (crit_plugins.prompt_graphs): the final-normed hidden rows of the bucket,
         the same prompt arithmetic as the eager path; with a drafter technique's head its feature rows (the tapped
         rows, then the final-normed rows: the head reads their last hidden columns), which its prompt rows read, and
-        (chunk_rows) those rows of the bucket's positions too: (feature rows, the head's cache_rows)."""
-        if self.chunk_streams:
+        (chunk_rows) those rows of the bucket's positions too: (feature rows, the head's cache_rows). An MTP layer's
+        keys and values of the chunk's positions are written here too (chunk_drafts), from the driver's `next` batch."""
+        if self.chunk_drafts:
             head_rows, streams = self._hidden(batch.tokens_t, batch, feature=True)
+            self._mtp_write(self.prompts.next.tokens_t, streams, self.prompts.next)
+            if not self.chunk_streams:
+                return head_rows
+        elif self.chunk_streams:
+            head_rows, streams = self._hidden(batch.tokens_t, batch, feature=True)
+        if self.chunk_streams:
             self.chunk_head_dtype = head_rows.dtype   # the split casts the head rows back (a widening: no change)
             common = self.torch.promote_types(streams.dtype, head_rows.dtype)
             return self.torch.cat((streams.to(common), head_rows.to(common)), dim=-1)
@@ -1790,10 +1820,15 @@ class ComposedModel(Shape):
             packed.append((s.handle, first, count, PREFILL))
             tokens += s.prompt[first + 1:first + 1 + count]
             index += range(at, at + count)
-        batch = StepBatch.build(packed, self.device)
+        self._mtp_write(torch.tensor(tokens, dtype=torch.int64, device=self.device),
+                        hidden[torch.tensor(index, dtype=torch.int64, device=self.device)],
+                        StepBatch.build(packed, self.device))
+
+    def _mtp_write(self, tokens, feature, batch):
+        """The MTP pool's rows of the batch's positions from the tokens after them and the target's feature rows there
+        (_mtp_prompt's; a captured chunk's, whose batch is PromptGraphs' `next`)."""
         ctx = Context(self, batch, self.rows.of(batch), self._reserve(batch, self.draft_keys))
-        x = self._mtp_input(torch.tensor(tokens, dtype=torch.int64, device=self.device),
-                            hidden[torch.tensor(index, dtype=torch.int64, device=self.device)], ctx)
+        x = self._mtp_input(tokens, feature, ctx)
         b = self.mtp_layer
         b["layer"].mixer.write(self.residual.draft_keys(b["res"], x, ctx), ctx)
 
@@ -2102,7 +2137,8 @@ class ComposedModel(Shape):
                 s.resume = None
             if placement.phase == PREFILL and self.prompts is not None and self.prompts.graphs and not s.images:
                 found = self.prompts.run(s.handle, s.done, inputs,   # the ids before the chunk: its prompt's
-                                         s.prompt[max(0, s.done - self.window_tokens):s.done])
+                                         s.prompt[max(0, s.done - self.window_tokens):s.done],
+                                         after=next(iter(s.prompt[s.done + len(inputs):][:1]), None))
                 if found is not None:   # the graph's output, overwritten by its next run
                     if self.chunk_rows:   # the head's rows into the session now; the last feature row for the logits
                         found, drafted = found
@@ -2110,6 +2146,8 @@ class ComposedModel(Shape):
                         if count > 0:
                             self.feature_head.keep(s, s.done, count, drafted)
                         hidden = found[len(inputs) - 1:len(inputs)].clone() if placement.logits else None
+                    elif self.chunk_drafts:   # the draft layer's rows are written: the last row, for the logits
+                        hidden = found[len(inputs) - 1:len(inputs)].clone()
                     else:
                         hidden = found[:len(inputs)].clone()
                     if self.chunk_streams:
@@ -2173,6 +2211,8 @@ class ComposedModel(Shape):
                 e += 1
         for placement, s, h, inputs in graphed:
             count = min(s.done + len(inputs), len(s.prompt) - 1) - s.done
+            if self.chunk_drafts:
+                continue
             if mtp is not None and count > 0:
                 self._mtp_prompt([(s, s.done, count, 0)], h)
             elif self.feature_head is not None and count > 0 and not self.chunk_rows:   # from the feature rows

@@ -63,6 +63,7 @@ class FusedNorms(rows.Rows):
     def _routed_add_norm(self, streams, x, weights, weight, eps, offset=0.0, out_dtype=None, out=None, **quantize):
         if isinstance(x, Routes):
             if "routes" in self.fusable:
+                quantize.pop("rows", None)   # its launch writes them
                 return self.kernel.routed_stream_add_norm(streams, x.parts(), weights, weight, eps, offset, out_dtype,
                                                           out, **quantize)
             x = x.join()

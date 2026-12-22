@@ -188,10 +188,14 @@ def _mean(values):
     return math.exp(sum(math.log(v) for v in values) / len(values))
 
 
-def summary(cases):
+def summary(cases, prefill_cases=()):
     """A variant's KPIs over the run's cases: the geometric mean of each case's median, None where a case lacks it,
-    with its tokens per round and the time per decode round they give (1000 x tokens per round / decode_tps)."""
-    out = {kpi: _mean([case.get(kpi) for case in cases.values()]) for kpi in KPIS}
+    with its tokens per round and the time per decode round they give (1000 x tokens per round / decode_tps).
+    prefill_cases: the cases prefill is scored over where the bench has any (the long prompts Eval scores it on), else
+    every case. A mean over a bench's many short prompts, whose prefill is mostly a step's fixed cost, hides what a
+    change does to the long ones; a short prompt still counts in the time to first token."""
+    scored = [case for case_id, case in cases.items() if case_id in prefill_cases] or list(cases.values())
+    out = {kpi: _mean([case.get(kpi) for case in (scored if kpi == "prefill_tps" else cases.values())]) for kpi in KPIS}
     out["accepted_tokens_per_round"] = _mean([case.get("accepted_tokens_per_round") for case in cases.values()])
     out[ROUND] = _mean([1000 * case["accepted_tokens_per_round"] / case["decode_tps"]
                         if _positive(case.get("accepted_tokens_per_round")) and _positive(case.get("decode_tps"))
@@ -271,6 +275,14 @@ def _compare(value, against):
     return out
 
 
+def _long_prompts(value, against):
+    """{case: relative change of its prefill} over the cases both variants scored prefill on (`prefill_cases`)."""
+    both = [case for case in value.get("prefill_cases") or () if case in (against.get("prefill_cases") or ())]
+    rates = lambda variant, case: ((variant.get("cases") or {}).get(case) or {}).get("prefill_tps")
+    changes = {case: _change("prefill_tps", rates(value, case), rates(against, case)) for case in both}
+    return {case: change for case, change in changes.items() if change is not None}
+
+
 def _verdict(effects, noise, broken=False):
     """breaks, trades, pays, slows, neutral or unmeasured from `effects` (_compare's, the KPIs judged): a KPI is better
     when its change is above `noise` and its lowest change above 0, worse when its change is below -noise and its
@@ -312,6 +324,8 @@ def blame(report_variants, selection, noise=NOISE):
             if value and against:
                 effects[key] = _compare(value, against)
                 row[key] = {kpi: effect[0] for kpi, effect in effects[key].items()}
+                if _long_prompts(value, against):
+                    row.setdefault("prefill_cases", {})[key] = _long_prompts(value, against)
         _paired_rows(row, effects)
         breaks = set()
         if full and without:
@@ -363,6 +377,8 @@ def settings(report_variants, noise=NOISE):
         if variant.get("state") == "measured" and full:
             effects["in_engine"] = _compare(variant, full)
             row["in_engine"] = {kpi: effect[0] for kpi, effect in effects["in_engine"].items()}
+            if _long_prompts(variant, full):
+                row["prefill_cases"] = {"in_engine": _long_prompts(variant, full)}
             row["breaks"] = sorted(_failed(variant) - _failed(full))
         _paired_rows(row, effects)
         if variant.get("state") == "failed" and variant.get("infrastructure"):
@@ -383,13 +399,15 @@ def settings(report_variants, noise=NOISE):
 
 def describe(row):
     """One line for a blame row."""
-    def changes(values, paired):
+    def changes(values, paired, prompts):
+        cases = " (" + ", ".join(f"{case} {value:+.1%}" for case, value in prompts.items()) + ")" if prompts else ""
         shown = [f"{kpi.split('_')[0]} {value:+.1%}" + (f" (rounds {min(paired[kpi]):+.1%} to {max(paired[kpi]):+.1%})"
                                                         if len(paired.get(kpi) or ()) > 1 else "")
+                 + (cases if kpi == "prefill_tps" else "")
                  for kpi, value in values.items() if value is not None]
         return ", ".join(shown) or "unmeasured"
-    paired = row.get("paired") or {}
-    engine, alone = (changes(row[key], paired.get(key) or {}) for key in ("in_engine", "alone"))
+    paired, prompts = row.get("paired") or {}, row.get("prefill_cases") or {}
+    engine, alone = (changes(row[key], paired.get(key) or {}, prompts.get(key)) for key in ("in_engine", "alone"))
     line = f"{row['plugin']}: {row['verdict']}; in the engine {engine}; alone {alone}"
     if row["breaks"]:
         line += "; fails " + ", ".join(row["breaks"]) + " with it and passes without it"

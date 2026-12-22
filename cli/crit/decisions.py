@@ -39,7 +39,7 @@ def record(package, model, context=None, out=None, log=None):
     decision measures on a warm load, and write what those loads decided as one record (decisions.merge: a decision
     keyed by the context once at each). Returns {"path", "rows": the decisions, "named": whether the configuration
     names the file, "contexts"}."""
-    from crit_core.engine import load, read_configuration
+    from crit_core.engine import engine_identity_of, load, read_configuration
     from crit_plugins import decisions
     say = log or (lambda text: None)
     package = Path(package)
@@ -60,10 +60,12 @@ def record(package, model, context=None, out=None, log=None):
         finally:
             engine.close()
     rows = decisions.merge(*reports)
-    decisions.write(path, rows)
     named = isinstance(name, str) and (package / name).resolve() == path.resolve()
     if not named and name is None:
         named = name_record(package, path)
+    # The engine the record is made for (crit_core.engine.engine_identity_of), with the configuration as it names the
+    # record: a package whose configuration, tuning or plugins change does not replay it.
+    decisions.write(path, rows, engine_identity_of(package, read_configuration(package)))
     # The kernels' record beside it: the matrices and CUDA variants the loads recorded, so a first start of the
     # package elsewhere builds what a later start does (crit_plugins.kernels.carry)
     from crit_plugins.kernels import CARRIED, carry

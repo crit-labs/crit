@@ -793,7 +793,8 @@ class DeviceRecurrenceTests(PluginTestCase):
         return stack
 
     def test_prompt_rows_run_the_scan_up_to_the_stated_exact_rows_and_nothing_times_them(self):
-        """By default a pool's prompt rows run the scan up to 512 tokens (exact_rows' default), in an eager call and in
+        """By default a pool's prompt rows run the scan up to 512 tokens (exact_rows -1 before the model tells its
+        prompt spans: 512), in an eager call and in
         a captured graph alike, and the chunked kernel past it; making the pool and running its rows time nothing.
         A prompt row through the scan has the state bits of the serial decode, and is within the stated tolerance of
         the chunked kernel's; the facts say where the pool switches, why, and how the paths agree."""
@@ -805,8 +806,9 @@ class DeviceRecurrenceTests(PluginTestCase):
         for shape in ((16, 48, 128, 128), (2, 6, 64, 64)):
             for kernels in ((True, False) if self.device() == "cuda" else (False,)):
                 with self.subTest(shape=shape, kernels=kernels):
-                    plugin = self.assemble(options={"kernels": kernels})["recurrence"]
-                    chunked = self.assemble(options={"kernels": kernels, "exact_rows": 0})["recurrence"]
+                    # (prefill fp32: on the pairs' kernel no prompt row runs the scan, test_prompt_graphs)
+                    plugin = self.assemble(options={"kernels": kernels, "prefill": "fp32"})["recurrence"]
+                    chunked = self.assemble(options={"kernels": kernels, "prefill": "fp32", "exact_rows": 0})["recurrence"]
                     rig = Rig(torch, self.device(), *shape, channels=32, tokens=600, seed=47, dtype=torch.bfloat16)
                     with self.untimed(states) as timed:
                         pool = rig.pool(plugin)
@@ -818,7 +820,8 @@ class DeviceRecurrenceTests(PluginTestCase):
                             self.assertEqual(stated["chunked"], None)
                             continue
                         self.assertEqual((stated["source"], stated["default"], stated["chunked"], stated["scan_rows"],
-                                          stated["scan_rows_captured"]), ("exact_rows", 512, kind, 512, 512))
+                                          stated["scan_rows_captured"]),
+                                         ("exact_rows -1: the longest prompt span", 512, kind, 512, 512))
                         self.assertIn("2e-3 + 2e-2", report["chunked"])
                         tokens = 48
                         serial, other = rig.pool(plugin), rig.pool(chunked)

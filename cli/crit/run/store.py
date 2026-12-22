@@ -23,6 +23,7 @@ from .records import (
     validate_spec, verify_inventory, write_json,
 )
 from . import cost, hub, ladder, plans, recon, replay
+from .onto import describe_onto, onto_terms, store_base
 
 ROOT = Path(__file__).resolve().parents[3]
 # The folders the repository publishes (its .gitignore allowlist, which a test holds this to) and the ones it keeps
@@ -420,15 +421,21 @@ class RunStore:
         return bounds
 
     @store_operation
-    def create(self, data, origin=None):
+    def create(self, data, origin=None, onto=None):
         """A new run; with `origin`, a crit-hub engine folder the run starts from (hub.describe_engine), whose
-        published evidence is kept under captured/origin/."""
-        if origin is not None:
+        published evidence is kept under captured/origin/; with `onto`, (reference, folder) of an engine of routes
+        the run builds onto (crit.run.onto), whose newest route is kept under captured/onto/."""
+        if origin is not None or onto is not None:
             if not isinstance(data, dict):
                 raise ValueError("A request object is required")
+        if origin is not None:
             if "origin_engine" in data:
                 raise ValueError("Name the origin engine once: --from-engine or the request's origin_engine")
             data = {**data, "origin_engine": hub.describe_engine(origin)}
+        if onto is not None:
+            if "onto_engine" in data:
+                raise ValueError("Name the engine once: --onto or the request's onto_engine")
+            data = {**data, "onto_engine": describe_onto(*onto, data)}
         spec = request_spec(data)
         while True:
             run_id = "run-" + utc_now().strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
@@ -443,6 +450,9 @@ class RunStore:
                 (root / name).mkdir()
             if "origin_engine" in spec:
                 spec["origin_engine"] = hub.store_evidence(spec["origin_engine"], root)
+                validate_spec(spec)
+            if "onto_engine" in spec:
+                spec["onto_engine"] = store_base(spec["onto_engine"], root)
                 validate_spec(spec)
             run = record("run", run_id, created_at=now(), spec=spec, request_sha256=digest(spec))
             write_json(root / "run.json", run, immutable=True)
@@ -775,6 +785,22 @@ class RunStore:
             write_json(path, value, immutable=True)
             self._event(root, "rung_unreachable", candidate_id, detail={"reason": value["reason"], "scope": scope},
                         reference={"path": ladder.UNREACHABLE, "sha256": file_sha(path)})
+        return value
+
+    @store_operation
+    def rung_reachable(self, run_id, candidate_id):
+        """Clear the run's rung-unreachable record when crit run ... eval finds Eval can measure the run's model
+        again and the record stands no candidate on the ladder (crit.run.ladder.unused_unreachable): Eval's refusal
+        was the environment's, fixed since. Returns the cleared record, or None where it stays (or there is none)."""
+        root = self._recording(run_id)
+        with lease(root):
+            if not ladder.unused_unreachable(root):
+                return None
+            path = safe_path(root, ladder.UNREACHABLE)
+            value = read_json(path)
+            path.unlink()
+            self._event(root, "rung_reachable", candidate_id,
+                        detail={"reason": value["reason"], "recorded_at": value["recorded_at"]})
         return value
 
     @store_operation
@@ -1137,7 +1163,18 @@ class RunStore:
             # What the run's engines kept to load sooner (served.run_cache: an expert store of tens of gigabytes)
             # goes with the run's last segment; a resumed run's first load builds it again.
             shutil.rmtree(root / ".plugin-cache", ignore_errors=True)
+            # What the run learned about crit, from its records as they stand at its end (crit.runs.backlog).
+            from crit.runs.backlog import settle
+            settle(root, run_id)
         return self.get(run_id)
+
+    @store_operation
+    def feedback(self, run_id, summary, slot=None, plugin=None, kernel=None, check=None):
+        """crit run ... feedback: the agent's item about crit (kind toolkit), appended to feedback.jsonl."""
+        root = self._recording(run_id)
+        with lease(root):
+            from crit.runs.backlog import toolkit
+            return toolkit(root, run_id, summary, slot=slot, plugin=plugin, kernel=kernel, check=check)
 
     @store_operation
     def cost(self, run_id, transcripts, agent=None, prices=None, until=None, idle=None):
@@ -1264,6 +1301,7 @@ class RunStore:
                    "(approved) to keep its own" if lower else "")
                 + ". resolve records whether this run's model is the exact checkpoint it was measured on; when not, "
                 "recon --compare says what candidate 1 must absorb.\n")
+        onto_line = onto_terms(run, root, self.root)
         budget = bounds["limits"].get("candidate_budget")
         budget_line = (f"candidate budget: {budget} candidates on the candidate ladder (docs/RUN_RECORDS.md#the-candidate-ladder); "
                        f"safety window until {bounds['deadline_at']} UTC" if budget is not None else
@@ -1285,7 +1323,7 @@ Segment: {bounds['segment_id']}; {budget_line}; attempt cap {bounds['limits']['a
 
 The user's terms (never change them; only the user amends them):
 {chr(10).join(terms)}
-{origin_line}
+{origin_line}{onto_line}
 Hand-off serve command, with the recommended candidate:
 
     crit serve --workspace "{self.root}" --run {run['run_id']} --candidate CANDIDATE_ID --project "{self.project}"

@@ -55,7 +55,13 @@ class Sandwich:
 
     def _added(self, x, y, weight):
         """The stream with a block's normed output added, at the stream's precision."""
-        return (x.float() + self.m._norm(y.to(x.dtype), weight).float()).to(x.dtype)
+        return self._sum(x, self.m._norm(y.to(x.dtype), weight))
+
+    def _sum(self, x, y):
+        """x + y summed in FP32 and rounded once to x's dtype: the norms' gated_add without a gate, one launch, where
+        they have it, else torch's operations (the same bits)."""
+        fused = getattr(self.m.norms, "gated_add", None)
+        return fused(x, y, None, "none", x.dtype) if fused is not None else (x.float() + y.float()).to(x.dtype)
 
     def row(self, state):
         """The row a layer reads on entry (the stream), which a drafter technique may tap (residual.py)."""

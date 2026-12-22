@@ -162,7 +162,7 @@ class DeviceTests(PluginTestCase):
         self.assertTrue(torch.equal(pools[0].state(0, "a"), pools[1].state(0, "a")))
 
     def test_prompt_rows_follow_the_float64_recurrence_and_the_reference_plugin(self):
-        for prefill in ("tensor_cores", "fp32"):
+        for prefill in ("tensor_pairs", "tensor_cores", "fp32"):
             with self.subTest(prefill=prefill):
                 self.prompt_rows(prefill)
 
@@ -180,7 +180,7 @@ class DeviceTests(PluginTestCase):
         if self.dev == "cuda" and mine.kernels(self.dev, self.dk) is not None:   # the kernel built: its prefill ran
             self.assertEqual(facts["chunked"], "two_pass" if prefill == "fp32" else prefill)
             self.assertIs(facts["chunked_row_invariant"], False)
-            self.assertIn("FP16" if prefill == "tensor_cores" else "FP32", facts["chunked_arithmetic"])
+            self.assertIn({"tensor_pairs": "BF16", "tensor_cores": "FP16", "fp32": "FP32"}[prefill], facts["chunked_arithmetic"])
         d = {n: t[:150].double() for n, t in self.inputs.items()}
         normal = lambda x: x / torch.sqrt((x * x).sum(-1, keepdim=True) + 1e-6)  # noqa: E731
         S = torch.zeros(self.h, self.dk, self.dv, dtype=torch.float64, device=self.dev)

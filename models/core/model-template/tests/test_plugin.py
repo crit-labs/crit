@@ -53,6 +53,26 @@ class LayoutTests(PluginTestCase):
                 set_ = shape.precision({**compose.DEFAULTS, "mtp_encode": "fp8", "mtp_kv": "bf16"})
                 self.assertEqual((set_["mtp_encode"], set_["mtp_kv"]), ("fp8", "bf16"))   # an option set is that way
 
+    def test_in_speed_with_exactness_relaxed_no_kv_pages_are_16_bit(self):
+        # The rule (docs/PLUGINS.md#precision): KV pages 8 bits at most in speed with exactness relaxed. The target's
+        # pages (kv) and the draft layer's (mtp_kv) set to bf16 are refused naming the option; auto never takes it.
+        from crit_plugins import kernels
+        shape, compose = template("shape"), template("compose")
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        kernels.use_quality_mode("speed")
+        kernels.use_exactness("relaxed")
+        self.assertEqual(shape.precision(compose.DEFAULTS)["mtp_kv"], "fp8:row")
+        with self.assertRaisesRegex(ValueError, "mtp_kv bf16.*8 bits at most"):
+            shape.precision({**compose.DEFAULTS, "mtp_kv": "bf16"})
+        with self.assertRaisesRegex(ValueError, "kv bf16.*8 bits at most"):
+            shape.kv_pages("bf16", scales=False)
+        self.assertEqual(shape.kv_pages("auto", scales=False), "fp8:row")
+        self.assertEqual(shape.kv_pages("auto", scales=True), "fp8")
+        kernels.use_exactness("strict")
+        self.assertEqual(shape.kv_pages("bf16", scales=False), "bf16")
+        self.assertEqual(shape.precision({**compose.DEFAULTS, "mtp_kv": "bf16"})["mtp_kv"], "bf16")
+
     def test_the_draft_encodings_auto_takes_only_what_the_projections_plugin_makes(self):
         # A BF16 checkpoint served by a projections plugin that re-encodes nothing (projections-dense) in speed: auto
         # keeps the drafter's matrices as stored rather than asking a re-encoding the plugin refuses (the load used to

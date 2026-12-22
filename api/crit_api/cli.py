@@ -25,9 +25,10 @@ def parser():
     result = argparse.ArgumentParser(prog="crit serve", description=__doc__)
     result.add_argument("--workspace", type=Path, help="Folder containing the run-* project directories")
     result.add_argument("--models", type=Path, help="JSON catalog of named models from sealed runs (docs/SERVING.md)")
-    result.add_argument("--engine", metavar="OWNER/NAME", help="Serve an engine crit pull installed, as OWNER/NAME")
-    result.add_argument("--store", type=Path, help="Installed-engine store --engine reads (default: PROJECT/engines, "
-                                                   "where crit pull installs)")
+    result.add_argument("--engine", metavar="ENGINE", help="Serve an engine without a run: OWNER/NAME in the engine "
+                        "store (crit pull, crit engine add), or an engine's folder; the request's model picks its route")
+    result.add_argument("--store", type=Path, help="Engine store --engine reads OWNER/NAME from (default: "
+                                                   "PROJECT/engines, where crit pull installs)")
     result.add_argument("--run", help="Run ID (default: the workspace's only run)")
     result.add_argument("--candidate", help="Candidate ID (default: the run's selected candidate)")
     result.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: 127.0.0.1, this machine only)")
@@ -43,6 +44,10 @@ def parser():
                         help="The certificate's PEM private key (default: the key in --ssl-certfile)")
     result.add_argument("--cors-origin", help="Allow browser requests from this origin, for example http://localhost:3000 or *")
     result.add_argument("--model-name", help="Model ID reported to clients (default: RUN_ID/CANDIDATE_ID)")
+    result.add_argument("--chat-template", type=Path, metavar="FILE",
+                        help="Render chat requests with this Jinja chat template in place of the model's own; tool "
+                             "calls and reasoning are parsed in the formats it teaches. A request's own chat_template "
+                             "still wins (crit Eval sends the one its data was prepared with)")
     result.add_argument("--reasoning-alias", action="store_true",
                         help='Return reasoning under "reasoning" as well as "reasoning_content", for clients that '
                              "read the field reasoning (off by default: a client that joins every field of a delta, "
@@ -122,7 +127,7 @@ def write_launchers(args, argv):
     if not args.models and "--workspace" not in options:
         options += ["--workspace", str(args.workspace)]
     command = [sys.executable, "-m", "crit.cli"]
-    paths = {"--models", "--workspace", "--api-key-file", "--ssl-certfile", "--ssl-keyfile"}
+    paths = {"--models", "--workspace", "--api-key-file", "--ssl-certfile", "--ssl-keyfile", "--chat-template"}
     def absolute_option(previous, argument):
         name, equals, value = argument.partition("=")
         if equals and name in paths:
@@ -166,6 +171,21 @@ def tls_context(args):
     return context
 
 
+def chat_template(path):
+    """The source of crit serve --chat-template's file (None without one), read as transformers reads
+    chat_template.jinja and compiled once here, so a template that does not compile stops the start instead of
+    failing every request."""
+    if path is None:
+        return None
+    from crit_core.text import ChatTemplate, TextError
+    source = path.read_text(encoding="utf-8")
+    try:
+        ChatTemplate(source, clock=None)
+    except TextError as exc:
+        raise ValueError(f"--chat-template {path}: {exc}") from None
+    return source
+
+
 def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
@@ -195,6 +215,7 @@ def main(argv=None):
         parser().error("--ssl-keyfile needs --ssl-certfile")
     try:
         keys, tls = api_keys(args), tls_context(args)
+        args.chat_template_source = chat_template(args.chat_template)
     except (OSError, ValueError) as exc:
         print("error: " + str(exc), file=sys.stderr)
         return 2
@@ -261,8 +282,9 @@ def _serve(args, keys, tls):
                        queue_timeout=args.queue_timeout, idle_unload=args.idle_unload,
                        max_concurrency=args.max_concurrency, one_process=args.one_process)
         if args.engine:
-            from .installed import InstalledEngine
-            engine = InstalledEngine(args.store or args.project / "engines", args.engine, **options)
+            from .routed import engine_of, machine_gpu
+            engine = engine_of(args.engine, args.store or args.project / "engines", machine_gpu(args.project),
+                               **options)
         else:
             engine = (ModelCatalog(args.models, **options) if args.models else
                       ServedEngine(args.workspace, args.run, args.candidate, **options))
@@ -277,7 +299,8 @@ def _serve(args, keys, tls):
         api = Api(engine, args.model_name, keys, args.cors_origin,
                   log=lambda line: print(line, file=sys.stderr, flush=True), reasoning_alias=args.reasoning_alias,
                   lenient=args.lenient, ping_interval=args.sse_ping_interval,
-                  loop_guard=LoopGuard(args.loop_guard, args.loop_repeats))
+                  loop_guard=LoopGuard(args.loop_guard, args.loop_repeats),
+                  chat_template=getattr(args, "chat_template_source", None))
         try:
             server = Server((args.host, args.port), api, tls)
         except OSError as exc:

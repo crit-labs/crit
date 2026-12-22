@@ -52,10 +52,11 @@
       "default": "auto",
       "choices": [
         "auto",
+        "tensor_pairs",
         "tensor_cores",
         "fp32"
       ],
-      "description": "sequential-recurrence's: recurrent-scans' chunked prefill for rows past exact_rows (auto: fp32)"
+      "description": "sequential-recurrence's: recurrent-scans' chunked prefill for rows past exact_rows (auto: tensor_pairs, and fp32 for rows that are not BF16)"
     },
     "scan": {
       "type": "choice",

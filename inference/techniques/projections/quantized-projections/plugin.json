@@ -117,13 +117,14 @@
     },
     "prompt": {
       "type": "choice",
-      "default": "bf16",
+      "default": "auto",
       "choices": [
+        "auto",
         "bf16",
         "fp16_acc",
         "fp8"
       ],
-      "description": "with activations bf16, the prompt GEMMs' arithmetic: the matrix decoded to BF16 (FP32 accumulation), to FP16 accumulating in FP16 (twice the rate, FP16 out), or to FP8 rows against FP8 activation rows (rowwise scaled)"
+      "description": "with activations bf16 (and for weight-only NVFP4 matrices: re-encoded at load, or stored without an activation scale), the prompt GEMMs' arithmetic: the matrix decoded to BF16 (FP32 accumulation), to FP16 accumulating in FP16 (twice the rate, FP16 out), or to FP8 rows against FP8 activation rows (rowwise scaled); auto takes the one the configuration's prompt_activations asks of nvfp4, else bf16"
     },
     "prompt_gemm": {
       "type": "choice",

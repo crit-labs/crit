@@ -217,6 +217,20 @@ class ExactOperandTests(PluginTestCase):
         # decode and prompt in FP8 alike: the tile's prompt rows read the same FP8 rows
         self.assertEqual(matrices.activation_form(matrix("tile", "fp8_rows"), 100, True), "fp8_rows")
 
+    def test_the_native_prompt_gemm_reads_fp8_rows_as_codes(self):
+        from types import SimpleNamespace
+        from crit_plugins.assemble import load_module
+        matrices = load_module(self.registry()["quantized-projections"]).device_matrices
+        def form(rows, kind="fp8_rows", **found):
+            return matrices.activation_form(SimpleNamespace(
+                mma=SimpleNamespace(QUANTIZED=("fp8_rows",)), format="fp8:channel", decode_rows=16, gemv_rows=0,
+                tile_rows=64, gemm="native", native_gemm=kind and {"kind": kind},
+                mma_acts={"decode": "fp8_rows", "prompt": "fp8_rows"}, **found), rows, True)
+        self.assertEqual([form(64), form(65), form(4096)], ["fp8_rows", "fp8_codes", "fp8_codes"])
+        self.assertIsNone(form(4096, pin_rows=256))   # pinned pieces quantize their own rows
+        self.assertIsNone(form(4096, kind="mx"))
+        self.assertIsNone(form(4096, kind=None))
+
 
 if __name__ == "__main__":
     unittest.main()

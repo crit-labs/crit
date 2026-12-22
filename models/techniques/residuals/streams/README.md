@@ -28,7 +28,7 @@ product:
 | Launch | What |
 | --- | --- |
 | the streams' add and norm | `norms.stream_add_norm`: the block output before joins the streams, each stream normalized |
-| down product | the low-rank down matrix (with the injection weights' rows) over a token's streams as one row; its FP8 rows are quantized by the product's own pre-pass, because four streams of 2,048 values are two programs of the norm |
+| down product | the low-rank down matrix (with the injection weights' rows) over a token's streams as one row; a decode call's FP8 rows are quantized by the product's own pre-pass, because four streams of 2,048 values are two programs of the norm; a prompt chunk's come from the norm as codes, the normed streams themselves then unwritten (the gated stream sum norms the streams again from the norm's factors, the same bits) |
 | activation and gates | `norms.silu_gates`: `silu(down / S)` for the up product, already in the form it multiplies, and `2 * sigmoid(inject / S)`. Without the fused form (a norms plugin written before it): torch's cast, divide and fill around two `sigmoid_mul` calls, the same bits in five launches and a pre-pass |
 | up product | the low-rank up matrix |
 | gated stream sum | `norms.stream_sum`, its row in the form the block's first product reads. In the up product's own launch where the projections plugin takes the `stream_sum` hook for the mix's stream count and the block reads 16-bit rows ([fused calls](../../../../docs/PLUGINS.md#fused-calls)): the same bits, one launch less |

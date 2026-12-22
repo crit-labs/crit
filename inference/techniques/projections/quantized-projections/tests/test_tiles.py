@@ -189,8 +189,8 @@ class TileTests(PluginTestCase):
 
     def test_rows_that_carry_themselves_quantized_multiply_to_the_same_bits_without_the_pre_pass(self):
         """crit_plugins.quantized: rows carrying their FP8 form (as the kernel that made them writes it) go to the
-        tiles as they are, for decode rows and prompt chunks, where activation_form names the form; the outputs are
-        the bits of the same rows without it."""
+        tiles as they are, for decode rows and prompt chunks, and those past the tiles to the native GEMM as codes, where
+        activation_form names the form; the outputs are the bits of the same rows without it."""
         torch = self.torch
         self.tile_here()
         from crit_plugins import quantized
@@ -214,15 +214,15 @@ class TileTests(PluginTestCase):
                 form = plugin.activation_form(m, rows, prompt)
                 if form is None:
                     continue
-                self.assertEqual(form, "fp8_rows")
+                self.assertEqual(form, "fp8_codes" if prompt and rows > m.tile_rows else "fp8_rows")
                 codes = torch.empty(rows, k, dtype=torch.uint8, device="cuda")
                 scale = torch.empty(rows, dtype=torch.float32, device="cuda")
                 m.mma.quantize_fp8_rows(x, codes, scale)
-                values = codes.view(torch.float8_e4m3fn).to(torch.bfloat16)
+                values = codes if form == "fp8_codes" else codes.view(torch.float8_e4m3fn).to(torch.bfloat16)
                 del used[:]
                 carrying = quantized.attach(x.clone(), form, (values, scale))
                 self.assertTrue(torch.equal(plugin.matmul(carrying, m, prompt=prompt), want), (rows, prompt))
-                self.assertTrue(any(used), (rows, prompt))
+                self.assertTrue(any(used) or form == "fp8_codes", (rows, prompt))
                 # the product reads what the rows carry, not the rows
                 other = quantized.attach(x.clone(), form, (torch.zeros_like(values), scale))
                 self.assertFalse(plugin.matmul(other, m, prompt=prompt).any(), (rows, prompt))

@@ -32,6 +32,9 @@ FORMS = {
                 "row's absolute maximum * fp32(1 / 448), at least 1e-12 (NaN with a NaN in the row), each value "
                 "e4m3(clamp(x / scale, -448, 448)) held in BF16, which is exact (a W8A8 projection kernel's own "
                 "row quantizer writes the same, and its products take them with their scale)",
+    "fp8_codes": "(codes [tokens][K] of one byte, scale FP32 [tokens]): fp8_rows' values as E4M3 codes, which an FP8 "
+                 "tensor-core product reads. A consumer that names this form (activation_form) reads nothing else of "
+                 "the rows, so a producer asked to (stream_add_norm's rows=False) may leave y itself unwritten",
 }
 
 

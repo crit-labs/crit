@@ -14,6 +14,7 @@
   "sources": [
     "recurrent_scans_cuda/recurrent_rows.cu",
     "recurrent_scans_cuda/delta_tensor_cores.cu",
+    "recurrent_scans_cuda/delta_pairs.cu",
     "recurrent_scans_cuda/recurrent_kernels.cu",
     "recurrent_scans_cuda/binding.cpp",
     "recurrent_scans_cuda/pool_binding.cpp",
@@ -142,6 +143,52 @@
         "library": "FlashInfer chunk_gated_delta_rule (log-domain gates, keys and queries normalized beforehand as here) on q, k and v rounded to BF16 once (it takes 16-bit inputs only), the start state transposed once to its V-major layout; fla is not installed in crit-venv"
       },
       "bench": "bench.py:DeltaPrefillTc"
+    },
+    "delta-prompt-pairs": {
+      "what": "pool_delta_prompt, one sequence's prompt rows on tensor cores at FP32's accuracy: the chunked WY form over 32-token chunks from the model's BF16 keys, queries and values, which the tensor cores multiply exactly (the L2 normalization a factor on the FP32 sums), every FP32 operand (the state, T diag(beta), P, the deltas) a BF16 pair hi + lo; pass 1, block per key head and chunk, the pairs of each value head's Tb and P; pass 2, block per value head and WARPS x 8 value columns, the chunks in order, each warp's state slice [dk][8 columns] in MMA accumulators, a product's accumulators transposed between the lanes (movmatrix) into the next one's B operand, the chunk's rows and tiles through STAGES cp.async stages; a captured chunk's real rows and sequence read on the device. The knobs regroup the work only",
+      "operations": [
+        "gated-delta"
+      ],
+      "call": "pool_delta_prompt",
+      "rows": [
+        1,
+        1048576
+      ],
+      "tune_rows": [
+        512,
+        2048,
+        8192
+      ],
+      "key": [
+        "k_heads",
+        "v_heads",
+        "dk",
+        "dv"
+      ],
+      "exactness": "repeatable",
+      "knobs": {
+        "WARPS": {
+          "values": [
+            2,
+            4,
+            8
+          ],
+          "default": 4,
+          "what": "warps a pass-2 block, 8 value columns each (the grid is value heads x dv / (8 WARPS))"
+        },
+        "STAGES": {
+          "values": [
+            2,
+            3
+          ],
+          "default": 2,
+          "what": "pass 2's shared-memory stages: STAGES - 1 chunks load while one computes"
+        }
+      },
+      "yardstick": {
+        "library": "FlashInfer chunk_gated_delta_rule (log-domain gates, keys and queries normalized in its kernel) on the same BF16 q, k and v, the start state transposed once to its V-major layout; fla is not installed in crit-venv"
+      },
+      "bench": "bench.py:DeltaPromptPairs"
     },
     "delta-chunk-rows": {
       "what": "gated_delta_chunk_rows, the chunk-aligned exact form on delta-prefill-tc's code: many rows in one launch pair (grid z the row), each row its sequence's tokens from a 64-aligned position (a decode step: its chunk so far plus the new token; a verify window; a prompt), from its own state slot, the state after its complete chunks to another slot (or none). A token's output depends on its sequence only through its chunk's tokens up to it and the chunk's start state, so decode, verify and prompt rows of the same tokens give the same bits whatever the launch holds beside them (tests/test_chunk_exact.py); delta-prefill-tc's knobs, which regroup the work only",

@@ -117,6 +117,8 @@ class SplitterTests(unittest.TestCase):
     def test_template_detection_and_package_formats(self):
         self.assertEqual(template_reasoning_format([THINK_TEMPLATE, "{{ x }}"]), "think-tags")
         self.assertIsNone(template_reasoning_format(["{{ messages[0].content }}"]))
+        self.assertEqual(template_reasoning_format(["{{- '[THINK]' ~ block['thinking'] ~ '[/THINK]' -}}"]),
+                         "think-brackets")
         with self.assertRaises(TextError):
             template_reasoning_format([None])
         own = ReasoningSplitter(ReasoningFormat("[[r]]", "[[/r]]"))

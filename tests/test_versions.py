@@ -29,8 +29,9 @@ PLACES = {
     "docs/CONTRIBUTING.md": [r"crit-" + NUMBER + r"-py3-none-any\.whl"],
     "mcp/server.json": [lambda text: json.loads(text)["version"], lambda text: json.loads(text)["packages"][0]["version"]],
 }
-# Files that name earlier versions too: the changelog's history.
-HISTORY = {"CHANGELOG.md"}
+# Files that name earlier versions too: the changelog's history, and the README's case studies, which name the crit
+# each run used.
+HISTORY = {"CHANGELOG.md", "README.md"}
 # Files that name another package's version that equals crit's by chance (gguf-py's, in a hash's comment).
 OTHERS = {"tests/test_reusable_techniques.py"}
 

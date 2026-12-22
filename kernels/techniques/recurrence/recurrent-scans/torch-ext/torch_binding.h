@@ -48,6 +48,12 @@ void pool_delta(torch::Tensor& out, torch::Tensor& states, torch::Tensor& stash,
                 const std::optional<torch::Tensor>& slots, const std::optional<torch::Tensor>& table, int64_t rows,
                 int64_t kind, int64_t layer, int64_t capacity, double epsilon, double scale, bool normalize_keys,
                 bool normalize_queries, bool pipelined, bool linear);
+// One sequence's prompt rows on tensor cores in BF16 pairs (recurrent_kernels.h's enqueue_delta_prompt_pairs): BF16 q, k
+// [T, key heads, dk], v [T, value heads, dv]; states [sequences, value heads, dk, dv]; meta [5] int32 on the device.
+void pool_delta_prompt(torch::Tensor& out, const torch::Tensor& states_in, torch::Tensor& states_out, const torch::Tensor& q,
+                       const torch::Tensor& k, const torch::Tensor& v, const torch::Tensor& log_decay,
+                       const torch::Tensor& beta, const std::optional<torch::Tensor>& meta, double epsilon, double scale,
+                       bool normalize_keys, bool normalize_queries);
 void pool_delta_replay(torch::Tensor& states, torch::Tensor& stash, torch::Tensor& control,
                        const std::optional<torch::Tensor>& scratch, const std::optional<torch::Tensor>& accepted,
                        const std::optional<torch::Tensor>& meta, const std::optional<torch::Tensor>& slots,

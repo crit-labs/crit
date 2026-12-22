@@ -321,6 +321,26 @@ __device__ __forceinline__ void tma_load_3d(void* dst, const void* map, int x, i
 #endif
 }
 
+// ------------------------------------------------------------------------------------- registers (sm_90a, sm_120a on)
+
+// A block's registers shared out unevenly (setmaxnreg): warps that only issue copies give registers up (dec, N of 24 to
+// 256, a multiple of 8) and the warps that compute take them (inc: waits until the block has them free). Every lane of a
+// warp calls it at once. A warp takes only what warps of its own sub-core gave up (warp i on sub-core i % 4, seen on
+// sm_120): lend one warp in each of the four, or the taking warps wait for ever.
+// Without setmaxnreg (a build that is not architecture specific) both do nothing.
+template <int N>
+__device__ __forceinline__ void registers_dec() {
+#if CRIT_KCORE_HAS_SETMAXNREG
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(N) : "memory");
+#endif
+}
+template <int N>
+__device__ __forceinline__ void registers_inc() {
+#if CRIT_KCORE_HAS_SETMAXNREG
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(N) : "memory");
+#endif
+}
+
 // ------------------------------------------------------------------------------------------- programmatic launch
 
 // Programmatic dependent launch (9.0 on; nothing below): wait for the previous kernel in the stream before reading

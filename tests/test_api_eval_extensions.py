@@ -237,5 +237,35 @@ class ResidentPlainTests(unittest.TestCase):
                 self.assertNotIn("prompt_activations", engine_facts(Engine.__new__(Engine)))
 
 
+# A message "template" answers with the chat template the request record carries.
+TEMPLATE_ADAPTER = EVAL_ADAPTER + r'''
+_plain_generate = Engine.generate
+
+def _template_generate(self, request, cancellation):
+    if request['messages'][-1]['content'] != 'template':
+        return _plain_generate(self, request, cancellation)
+    return self.response(request, json.dumps({'chat_template': request.get('chat_template')}), output_tokens=1)
+
+Engine.generate = _template_generate
+'''
+
+
+class RequestTemplateTests(Served, unittest.TestCase):
+    """Eval's own chat template (chat-request-template-v1) reaches the engine with the request, over crit serve's
+    --chat-template."""
+    extra_capabilities = ("chat-score-v1", "chat-plain-v1", "chat-request-template-v1")
+    adapter_suffix = TEMPLATE_ADAPTER
+
+    def test_the_request_s_template_reaches_the_engine_over_crit_serve_s(self):
+        for default, extra, expected in ((None, {}, None), (None, {"chat_template": "E"}, "E"), ("S", {}, "S"),
+                                         ("S", {"chat_template": "E"}, "E")):
+            with self.subTest(default=default, extra=extra):
+                self.server.api.chat_template = default
+                response, value = self.chat("template", **extra)
+                self.assertEqual(response.status, 200, value)
+                self.assertEqual(json.loads(value["choices"][0]["message"]["content"]), {"chat_template": expected})
+        self.server.api.chat_template = None
+
+
 if __name__ == "__main__":
     unittest.main()

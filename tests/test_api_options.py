@@ -80,6 +80,9 @@ class SamplingValidationTests(unittest.TestCase):
                 ({"reasoning_effort": "minimal"}, both, {"enable_thinking": True, "reasoning_effort": "low"}),
                 ({"reasoning_effort": "high"}, effort, {"reasoning_effort": "high"}),
                 ({"reasoning_effort": "xhigh"}, both, {"enable_thinking": True, "reasoning_effort": "high"}),
+                # a template's own effort names pass through as it declares them
+                ({"chat_template_kwargs": {"reasoning_effort": "max"}}, effort, {"reasoning_effort": "max"}),
+                ({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}, effort, {"reasoning_effort": "xhigh"}),
                 ({"reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True}}, switch,
                  {"enable_thinking": True}),
                 ({"chat_template_kwargs": {}, "reasoning_effort": None}, [], {})):
@@ -91,6 +94,7 @@ class SamplingValidationTests(unittest.TestCase):
                 ({"chat_template_kwargs": {"enable_thinking": False}}, effort, "chat_template_kwargs"),
                 ({"chat_template_kwargs": {"enable_thinking": 0}}, switch, "chat_template_kwargs"),
                 ({"chat_template_kwargs": {"bos_token": "<s>"}}, both, "chat_template_kwargs"),
+                ({"chat_template_kwargs": {"reasoning_effort": "huge"}}, effort, "chat_template_kwargs"),
                 ({"chat_template_kwargs": ["enable_thinking"]}, switch, "chat_template_kwargs"),
                 ({"reasoning_effort": "max"}, switch, "reasoning_effort"),
                 ({"reasoning_effort": "none"}, effort, "reasoning_effort"),

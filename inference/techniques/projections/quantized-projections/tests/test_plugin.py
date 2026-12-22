@@ -199,6 +199,30 @@ class QuantizedProjectionsTests(PluginTestCase):
         p = self.assemble(options={"head": "nvfp4", "trunk": "nvfp4"})["projections"]
         self.assertEqual((p.head, p.trunk), ("nvfp4", "nvfp4"))
 
+    def test_auto_options_serve_the_prompt_activations_the_configuration_asks(self):
+        # A head re-encoded to NVFP4 from 16 bits is weight only: it cannot serve "stored" (W4A4) prompt rows, so
+        # with stored asked of NVFP4 head auto keeps FP8 rows (a speed+relaxed engine of the library's defaults, as
+        # crit run preflight builds it, was refused at load: its prompt rows multiply {"fp8": "stored", "nvfp4":
+        # "bf16"}). A weight-only prompt arithmetic asked of NVFP4 (fp8, fp16_acc, bf16) is what prompt auto takes.
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        self.addCleanup(kernels.use_activations, None)
+        kernels.use_quality_mode("speed")
+        kernels.use_exactness("relaxed")
+        for asked, head, prompt in (("stored", "fp8", "bf16"), ({"fp8": "stored", "nvfp4": "stored"}, "fp8", "bf16"),
+                                    ({"fp8": "stored", "nvfp4": "fp8"}, "nvfp4", "fp8"),
+                                    ({"nvfp4": "fp16_acc"}, "nvfp4", "fp16_acc"), (None, "nvfp4", "bf16")):
+            with self.subTest(asked=asked):
+                kernels.use_activations(asked)
+                p = self.assemble()["projections"]
+                self.assertEqual((p.head, p.prompt), (head, prompt))
+                if head == "fp8" and asked:
+                    self.assertIn("prompt_activations", p.head_by)
+        kernels.use_activations("stored")
+        p = self.assemble(options={"head": "nvfp4", "prompt": "bf16"})["projections"]
+        self.assertEqual((p.head, p.prompt), ("nvfp4", "bf16"), "an option set is that way")
+
     def test_a_plan_prices_a_4_bit_matrix_at_the_bytes_its_encoding_takes(self):
         from crit_plugins import kernels
         self.addCleanup(kernels.use_quality_mode, None)

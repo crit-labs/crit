@@ -100,6 +100,13 @@
       "max": 128,
       "description": "Positions per piece of the split-KV reader (0: the kernel's default from the head width and the page kind); a row's bits depend on it"
     },
+    "sparse_partitions": {
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 64,
+      "description": "KV partitions of a block-sparse launch's decode and verify rows (a sparse attention's listed blocks; partitioned-attention's option of the same name); prompt rows keep attention-state's PIECE_PARTITIONS (4). 0: PIECE_PARTITIONS, a decoded row keeping the same row's bits in a prompt (exact prompt rows); another count reads decode rows apart from prompt rows (row-exact prompt rows). A decode row over 4 partitions and 2 KV heads is 8 programs, latency bound: on candidate 12 of Qwen4-35B-A3B onto Glimmer (RTX 5090, fp8:row pages) 64 took the drafter-off step from 4,804 to 4,478 us with 16-bit pages and from 4,878 to 4,486 with fp8:row, where fp8:row's conversions no longer showed (wsl-evidence/2026-12-20-design-one-engine-that-grows-per-model)"
+    },
     "workspace_mib": {
       "type": "int",
       "default": 128,

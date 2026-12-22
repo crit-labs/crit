@@ -46,6 +46,7 @@ class ReasoningFormat(NamedTuple):
 
 REASONING_FORMATS = {
     "think-tags": ReasoningFormat("<think>", "</think>"),
+    "think-brackets": ReasoningFormat("[THINK]", "[/THINK]"),   # bracketed markers, usually special tokens
 }
 
 

@@ -117,6 +117,30 @@ class Decisions(unittest.TestCase):
         self.assertEqual(self.settle(90.0), "link")
         self.assertIn("does not say how", decisions.settled("offload", "misses")["stale"])
 
+    def test_a_warm_loads_measurement_is_kept_for_the_engines_later_loads_in_the_process(self):
+        # crit serve opens an engine again at each switch back to its model: it decides as its first warm load did
+        self.addCleanup(decisions._KEPT.clear)
+        with mock.patch.object(policy, "_LOADS", itertools.count(1)):
+            decisions.use_record(None, identity="engine-a")     # the process's first load: cold, not kept
+            self.assertEqual(self.settle(50.0), "cpu")
+            decisions.use_record(None, identity="engine-a")     # a warm load measures, and keeps it
+            self.assertEqual(self.settle(90.0), "link")
+            self.assertEqual(decisions.settled("offload", "misses")["source"], "measured")
+            decisions.use_record(None, identity="engine-a")     # a later load of the same engine settles from it
+            self.assertEqual(self.settle(10.0), "link")
+            row = decisions.settled("offload", "misses")
+            self.assertEqual((row["source"], row["conditions"]), ("kept", {"load": 2, "first_load": False}))
+            self.assertEqual(decisions.report()["measured"], 0)
+            decisions.use_record(None, identity="engine-a")     # another key is another decision
+            self.assertEqual(self.settle(10.0, key={"device": "b", "hidden": 8}), "cpu")
+            decisions.use_record(None, identity="engine-b")     # another engine measures its own
+            self.assertEqual(self.settle(10.0), "cpu")
+            decisions.write(self.path)
+            decisions.use_record(self.path, identity="engine-a")   # a record answers ahead of the kept decision
+            self.assertEqual(self.settle(95.0), "cpu")
+            self.assertEqual(decisions.settled("offload", "misses")["source"], "recorded")
+        self.assertEqual(self.calls, 4)
+
     def test_a_process_settles_a_decision_once(self):
         self.assertEqual(self.settle(50.0), "cpu")
         self.assertEqual(self.settle(95.0), "cpu")
@@ -140,6 +164,67 @@ class Decisions(unittest.TestCase):
             decisions.settle("p", "n", key={"a": 1}, measure=lambda: {"x": float("nan")}, decide=lambda _: 1)
         with self.assertRaises(decisions.DecisionError):
             decisions.settle("p", "n", key=["a"], measure=dict, decide=lambda _: 1)
+
+    def test_a_record_made_for_another_engine_is_measured_again_and_says_so(self):
+        # A record keeps the identity of the engine it was measured on (engine_identity: its configuration, tuning
+        # tables and plugins): a candidate that changed its kernel tables or KV options and kept its parent's record
+        # replayed decisions timed on another engine, and its serve --check failed decisions_alike and step_memory.
+        self.settle(50.0)
+        decisions.write(self.path, identity="a" * 64)
+        decisions.use_record(self.path, identity="a" * 64)
+        self.assertEqual(self.settle(90.0), "cpu")
+        self.assertEqual(decisions.settled("offload", "misses")["source"], "recorded")
+        decisions.use_record(self.path, identity="b" * 64)
+        self.assertEqual(self.settle(90.0), "link")
+        row = decisions.settled("offload", "misses")
+        self.assertEqual(row["source"], "measured")
+        self.assertIn("another engine", row["stale"])
+        decisions.write(self.path)                       # a record that names no engine (written before) still answers
+        decisions.use_record(self.path, identity="b" * 64)
+        self.settle(90.0)
+        self.assertEqual(decisions.settled("offload", "misses")["source"], "recorded")
+
+    def test_an_engines_identity_is_what_its_measurements_depend_on(self):
+        package = Path(self.tmp.name) / "package"
+        (package / "plugins" / "p").mkdir(parents=True)
+        (package / "plugins" / "p" / "plugin.py").write_text("x = 1\n", encoding="utf-8")
+        (package / "tuning").mkdir()
+        (package / "tuning" / "table.json").write_text("{}", encoding="utf-8")
+        configuration = {"plugins": {"use": {"model": "p"}}, "kernel_tuning": "tuning"}
+        first = decisions.engine_identity(package, configuration)
+        # The record itself, the kernels' record, compiled kernels and the configuration's record name are no part.
+        (package / "decisions.json").write_text("{}", encoding="utf-8")
+        (package / "kernel-record.json").write_text("{}", encoding="utf-8")
+        (package / "compiled").mkdir()
+        (package / "compiled" / "compiled.json").write_text("{}", encoding="utf-8")
+        (package / "plugins" / "p" / "build.so").write_bytes(b"binary")
+        self.assertEqual(decisions.engine_identity(package, {**configuration, "decisions": "decisions.json"}), first)
+        (package / "tuning" / "table.json").write_text('{"x": 1}', encoding="utf-8")
+        self.assertNotEqual(decisions.engine_identity(package, configuration), first, "a kernel table changed")
+        tuned = decisions.engine_identity(package, configuration)
+        options = {**configuration, "plugins": {**configuration["plugins"], "options": {"p": {"kv": "fp8:row"}}}}
+        self.assertNotEqual(decisions.engine_identity(package, options), tuned, "an option changed")
+
+    def test_a_candidates_completed_configuration_is_the_engine_its_source_recorded(self):
+        # crit run completes a candidate's configuration with Core's resolved values and its records (recon,
+        # provenance): the source the decisions were recorded in, which leaves them to the defaults, loads the same
+        # engine, so its record answers in the candidate's package; a value that changes the engine does not.
+        from crit_core.engine import engine_identity_of
+        from crit_plugins.memory import HEADROOM
+        source, package = Path(self.tmp.name) / "source", Path(self.tmp.name) / "package"
+        configuration = {"plugins": {"use": {"model": "p"}}, "quality_mode": "speed"}
+        completed = {**configuration, "exactness": {"decode": "repeatable", "prompt": "repeatable"},
+                     "vram_headroom_bytes": HEADROOM, "provenance": {"vram_headroom_bytes": "user"},
+                     "recon": {"sampling": {"temperature": 1.0}}}
+        for folder, value in ((source, configuration), (package, completed)):
+            (folder / "plugins" / "p").mkdir(parents=True)
+            (folder / "plugins" / "p" / "plugin.py").write_text("x = 1\n", encoding="utf-8")
+            (folder / "configuration.json").write_text(json.dumps(value), encoding="utf-8")
+        self.assertEqual(engine_identity_of(package, completed), engine_identity_of(source, configuration))
+        for changed in ({"exactness": "strict"}, {"vram_headroom_bytes": HEADROOM * 2}, {"quality_mode": "preserve"}):
+            (package / "configuration.json").write_text(json.dumps({**completed, **changed}), encoding="utf-8")
+            self.assertNotEqual(engine_identity_of(package, completed), engine_identity_of(source, configuration),
+                                changed)
 
     def test_a_package_names_its_record(self):
         from crit_core.engine import package_decisions

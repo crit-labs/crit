@@ -88,7 +88,9 @@ but `files`.
 **The device form.** A table on the device is indexed by `index_select`. A table in host memory (a tensor's rows,
 or a file with `mapped=True`) lives in memory registered for the device, and `lookup` gathers the step's rows over
 the link by `index_select` on a CUDA view of it: no device memory for the table, no copy per step, capture-safe
-(memory-table-rows' `host` option is this). A table in files is read by the native reader: `lookup(ids)` copies the
+(memory-table-rows' `host` option is this). The gather loads 16 bytes at a time only from rows at
+16-byte addresses, else a byte, and a checkpoint file's rows start where its header ends: such rows are gathered from
+the 16-byte address below them and cut on the device (4,096 rows of 4 KiB: 0.66 ms instead of 2.5, RTX 5090). A table in files is read by the native reader: `lookup(ids)` copies the
 ids into pinned memory, enqueues the reader's gather as a host function on the stream (a CUDA graph captures it as a
 host node), and copies the rows to the device, so a captured round reads its rows with no Python on the way.
 `prefetch(ids)` starts reading rows known ahead (the next prompt chunk's, a round's pending tokens') into the hot-row

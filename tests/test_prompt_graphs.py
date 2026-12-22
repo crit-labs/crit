@@ -143,6 +143,46 @@ class PromptGraphTests(unittest.TestCase):
         self.assertEqual(prompts.prepare(), [], "a host device captures nothing")
         self.assertIsNone(prompts.run(0, 0, [1, 2]), "and runs every chunk eagerly")
 
+    def drafting(self, device, chunks, run):
+        """A driver whose forward also writes a draft layer's rows from the tokens after the chunk's: the drafts' pool
+        holds what the draft layer run on the prompt's tokens from the second on holds."""
+        from crit_plugins.prompt_graphs import PromptGraphs
+        target, drafts, alone = ToyModel(1, device), ToyModel(1, device), ToyModel(1, device)
+        for model in (target, drafts, alone):
+            model.pool.open(0)
+
+        def forward(batch):
+            drafts.forward(prompts.next)
+            return target.forward(batch)
+        prompts = PromptGraphs(forward, device=device, buckets=(16, 64), pools=[target.pool], next_pools=[drafts.pool])
+        prompts.prepare()
+        ids, at = [i for chunk in chunks for i in chunk], 0
+        for chunk in chunks:
+            after = ids[at + len(chunk)] if at + len(chunk) < len(ids) else None
+            run(prompts, at, chunk, after)
+            at += len(chunk)
+        alone.eager(0, 0, ids[1:])
+        self.assertEqual(drafts.pool.totals[1].tolist(), alone.pool.totals[1].tolist())
+        self.assertEqual(drafts.pool.states[1].tolist(), alone.pool.states[1].tolist())
+        self.assertEqual((drafts.pool.lengths[0], target.pool.lengths[0]), (len(ids) - 1, len(ids)))
+
+    def test_a_draft_layers_rows_are_written_in_the_chunk_from_the_tokens_after_it(self):
+        chunks = [list(range(5, 21)), list(range(40, 47)), [9]]   # the last chunk's only token has none after it
+        self.drafting("cpu", chunks, lambda p, at, chunk, after: p.run_eager(0, at, chunk, 16, after=after))
+        if CUDA:
+            self.drafting("cuda", chunks, lambda p, at, chunk, after: p.run(0, at, chunk, after=after))
+
+    def test_core_chooses_the_buckets_of_a_chunk_where_prompt_rows_may_round(self):
+        from unittest.mock import patch
+        from crit_plugins import kernels
+        from crit_plugins.prompt_graphs import buckets_of
+        for level, found in ((None, [64, 128, 256, 512, 768, 1024]), ("repeatable", [64, 128, 256, 512, 768, 1024]),
+                             ("exact", [])):
+            with patch.object(kernels, "asks", lambda rows, level=level: level):
+                self.assertEqual(buckets_of("auto", 1024), found)
+                self.assertEqual(buckets_of("64, 512", 1024), [64, 512])
+                self.assertEqual(buckets_of("", 1024), [])
+
     def test_a_fill_moves_the_chunk_in_one_copy_and_derives_positions_and_validity(self):
         from crit_plugins.device import PromptBatch
         batch = PromptBatch(8, "cpu")

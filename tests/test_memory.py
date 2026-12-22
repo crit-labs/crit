@@ -449,6 +449,26 @@ class StepMemoryTests(unittest.TestCase):
         self.free_segment(64)                    # the workspace goes too
         self.assertEqual((self.memory.steps()["granted"], self.memory.steps()["retired"]), (0, 0))
 
+    def test_a_step_the_load_measured_does_not_retire_a_prompt_s_pool_after_every_chunk(self):
+        # The load times an eager chunk at the deepest position, which takes nearly the whole arena; the chunks served
+        # after it are captured graphs whose temporaries are a fraction of it. Judged by the load's step, each of them
+        # gave its pool back and the next made it anew (11% of a 14,336-token prompt's time).
+        with self.memory.measured("prompt"):
+            self.segment(400)
+        self.memory.retire_pool()
+        self.free_segment(400)
+        self.memory.size_arena()
+        self.memory.serve()
+        for made in (100, 0, 0):                 # the first chunk's segments serve the next ones
+            self.memory.begin_step(512)
+            if made:
+                self.segment(made)
+            self.memory.end_step(True)
+        self.assertEqual((self.memory.steps()["retired"], self.memory.steps()["granted"]), (0, 100 * MIB))
+        self.memory.begin_step(512)
+        self.memory.end_step(False)              # the prompt ended
+        self.assertEqual(self.memory.steps()["retired"], 100 * MIB)
+
     def test_a_long_prompt_keeps_its_pool_while_another_chunk_fits_the_arena(self):
         # torch reuses the pool's cached blocks for a like chunk and a deeper chunk adds segments of its own: the pool
         # retires once the next chunk's most would pass the arena, and when the prompt ends in any case.

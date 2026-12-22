@@ -1,12 +1,13 @@
-"""crit bench OWNER/NAME: measure an engine crit pull installed with crit Eval on this machine, and print its card's
-stats beside the ones measured here.
+"""crit bench OWNER/NAME: measure a route of an engine crit pull installed (its default route, or --route ROUTE)
+with crit Eval on this machine, and print its card's stats beside the ones measured here.
 
 It readies crit Eval's data for the installed checkpoint in --data when the folder holds none (a published reference
 package for the checkpoint when there is one, else crit eval prepare, with the sampling the card measured at), serves
 the engine through crit serve as `crit serve --engine` does, and runs crit Eval over its chat API at the context it
 was installed at: the speed suite, and quality where the data holds the reference's scores for the checkpoint
-(--reference scores them first, which reads the whole checkpoint). The result file (--out) is what `crit hub report`
-adds to the card, as a reproduction of the GPU and model it measured or a new result.
+(--reference scores them first, which reads the whole checkpoint). The result is labelled with the engine, the route,
+its route digest and the source commit, so it names the bytes it measured. The result file (--out) is what `crit hub
+report` adds to the card, as a reproduction of the GPU and model it measured or a new result.
 """
 import argparse
 import datetime
@@ -22,38 +23,39 @@ from crit.run.served import QUALITY, SERVED
 from crit.run.store import ROOT
 
 from .cli import device_probe, log
-from .store import InstallStore, engine_id
+from crit.engine.store import EngineStore, engine_id
 
 # The six headline stats, as crit-hub's cards name them.
 STATS = ("decode_tok_s", "prefill_tok_s", "ttft_ms", "ppl", "kld_mean", "context_tokens")
 
 
 class InstalledEngines:
-    """crit Eval's engines for an installed engine (crit_eval.run.runner.run takes it as its adapter): the engine
-    served through crit serve at the context it was installed at, in one resident host for the whole run."""
+    """crit Eval's engines for a route of an installed engine (crit_eval.run.runner.run takes it as its adapter): the
+    route served through crit serve at the context it was installed at, in one resident host for the whole run."""
 
-    def __init__(self, installs, engine, prepared, kv_tokens):
-        self.installs, self.engine, self.prepared, self.kv_tokens = installs, engine, prepared, kv_tokens
+    def __init__(self, folder, engine, route, prepared, kv_tokens):
+        self.folder, self.engine, self.route = folder, engine, route
+        self.prepared, self.kv_tokens = prepared, kv_tokens
         self.server = f"crit serve --engine {engine}"
-        self.current = None   # (InstalledEngine, HTTP server) once opened
+        self.current = None   # (RoutedEngine, HTTP server) once opened
 
     def create_eval_engine(self, context):
-        from crit_api.installed import InstalledEngine
+        from crit_api.routed import RoutedEngine
         from crit_api.server import Api, Server
         from crit_eval.run import chat
         if context.get("context_tokens") not in (None, self.kv_tokens):
             raise ValueError(f"{self.engine} serves at the {self.kv_tokens:,} tokens of context it was installed at, not "
                              f"{context['context_tokens']:,}; crit pull --context installs it at another")
         if self.current is None:
-            engine = InstalledEngine(self.installs.root, self.engine)
-            log(f"crit bench: loading {self.engine} at {self.kv_tokens:,} tokens of context")
+            engine = RoutedEngine(self.folder, reference=self.engine, route=self.route)
+            log(f"crit bench: loading {self.engine}'s route for {self.route} at {self.kv_tokens:,} tokens of context")
             engine.open()
             server = Server(("127.0.0.1", 0), Api(engine))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.current = (engine, server)
         engine, server = self.current
         served = chat.Server("http://127.0.0.1:%d/v1" % server.server_address[1], self.prepared,
-                             engine.model_id()).create_eval_engine(context)
+                             engine.model_id(self.route)).create_eval_engine(context)
         served.close = lambda: None   # one host serves every engine Eval opens; stop() ends it
         return served
 
@@ -180,8 +182,8 @@ def ready_data(model, data, sampling=None):
 
 
 def bench(engine, store, data, out=None, project=ROOT, device=None, parts=None, stage=None, budget_minutes=None,
-          reference=False, quality_mode=None):
-    """Measure the installed engine; returns (result, the card's stats it compares with, their label, the result
+          reference=False, quality_mode=None, route=None):
+    """Measure a route of the installed engine (`route`, a route key, else its default route); returns (result, the card's stats it compares with, their label, the result
     file). The card's stats compare only when its result was judged in the quality mode measured here: with
     quality_mode naming another, they are left out (None) and the label says the card's mode."""
     from crit_core.machine import engine_lock
@@ -192,11 +194,14 @@ def bench(engine, store, data, out=None, project=ROOT, device=None, parts=None, 
     from crit_eval.run.runner import run as run_eval
     from crit.settings import load as load_settings
     engine = engine_id(engine)
-    from crit_api.installed import installed_spec
-    spec = installed_spec(store, engine)   # the package and checkpoint as installed, verified, with what Core serves
-    install, folder = store.get(engine), store.folder(engine)
-    card = read_json(folder / "card.json")
-    model, model_id = Path(spec["model_path"]), install["checkpoint"]["model"]
+    from crit_api.routed import route_spec
+    installed = store.open(engine)
+    model_id = route or installed.record["default"]
+    route = installed.route(model_id)
+    spec = route_spec(installed, model_id)   # the route and checkpoint as installed, verified, with what Core serves
+    folder = installed.folder
+    card = read_json(folder / "card.json") if (folder / "card.json").is_file() else {}
+    model = Path(spec["model_path"])
     probe = device_probe(project, store, device)
     gpu = gpu_of(card, probe.get("device"))
     stated = card_result(card, gpu, model_id)
@@ -227,21 +232,21 @@ def bench(engine, store, data, out=None, project=ROOT, device=None, parts=None, 
                 "scores them first, which reads the whole checkpoint)")
             parts = tuple(p for p in parts if p != "quality")
     settings = load_settings(project)
-    kv_tokens = install["limits"]["kv_tokens"]
+    kv_tokens = route["limits"]["kv_tokens"]
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out = Path(out).expanduser().absolute() if out else folder / "bench" / f"{stamp}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     mode = quality_mode or card_mode(stated)
-    engines = InstalledEngines(store, engine, load_json(data / PREPARED), kv_tokens)
-    source = install["source"]
+    engines = InstalledEngines(folder, engine, model_id, load_json(data / PREPARED), kv_tokens)
     try:
         with engine_lock(f"crit bench {engine}"):
-            result = run_eval(engines, str(model), data, out, {}, parts, label=f"{engine} @ {source['revision'][:12]}",
+            result = run_eval(engines, str(model), data, out, {}, parts, label=result_label(engine, route),
                               device=probe, context_tokens=kv_tokens, quality_mode=mode,
                               exactness=card_exactness(stated), stage=stage,
                               budget_seconds=budget_minutes * 60 if budget_minutes else None,
                               vram_headroom_bytes=vram_headroom_bytes(settings),
-                              identity={"engine": engine, "package_sha256": spec["package_sha256"]}, log=log)
+                              identity={"engine": engine, "route": model_id, "package_sha256": spec["package_sha256"]},
+                              log=log)
     finally:
         engines.stop()
     if not stated:
@@ -253,11 +258,19 @@ def bench(engine, store, data, out=None, project=ROOT, device=None, parts=None, 
     return result, stated.get("stats"), f"card ({stated['gpu']}, {mode})", out
 
 
+def result_label(engine, route):
+    """A crit bench result's label: the engine, the route, its route digest (the bytes measured) and, for a route
+    crit pull installed, the source commit it was built from."""
+    revision = ((route["origin"].get("source") or {}).get("revision") or "")[:12]
+    return f"{engine} {route['route']} route {route['digest'][:16]}" + (f" @ {revision}" if revision else "")
+
+
 def parser():
     """The arguments of crit bench (crit mcp offers its tools from them)."""
     parser = argparse.ArgumentParser(prog="crit bench", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("engine", metavar="OWNER/NAME", help="An engine crit pull installed")
+    parser.add_argument("--route", metavar="ROUTE", help="The route to measure, MODEL or MODEL:NAME (default: the engine's default)")
     parser.add_argument("--data", type=Path, required=True,
                         help="crit Eval's data for the installed checkpoint: readied here when the folder holds none")
     parser.add_argument("--out", type=Path, help="The result file (default: the engine's bench/ folder in the store)")
@@ -285,12 +298,12 @@ def main(argv=None):
     command = parser()
     args = command.parse_args(argv)
     try:
-        store = InstallStore(args.store or args.project / "engines")
+        store = EngineStore(args.store or args.project / "engines")
         stage = args.stage if args.stage in (None, "full") else int(args.stage)
         with named_project(args.project):   # Eval reads the project's settings.toml, as the bench does
             result, card_stats, label, out = bench(args.engine, store, args.data, args.out, args.project, args.device,
                                                    args.parts, stage, args.budget_minutes, args.reference,
-                                                   args.quality_mode)
+                                                   args.quality_mode, args.route)
     except (ValueError, OSError, KeyError) as exc:
         print("error: " + str(exc), file=sys.stderr)
         return 1

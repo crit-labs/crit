@@ -635,16 +635,34 @@ def speed_encoding(mode, setting):
     return ("nvfp4", "speed with exactness relaxed") if setting == "relaxed" else ("fp8", "speed")
 
 
-def asked_head(head, mode, setting=None):
+def asked_head(head, mode, setting=None, asked=None):
     """The `head` option under the quality mode and exactness setting the engine states (speed_encoding): auto is
     nvfp4 in speed with exactness relaxed, fp8 in speed otherwise, stored in preserve or where no mode is stated. A
-    head set to one way is that way. Returns (head, what chose it or None)."""
+    head re-encoded to NVFP4 from 16 bits is weight only, so where the configuration asks stored activations of NVFP4
+    (`asked`, crit_plugins.kernels.activation("nvfp4"): W4A4, which no re-encoded matrix serves) auto keeps it in FP8
+    rows instead. A head set to one way is that way. Returns (head, what chose it or None)."""
     if head not in HEADS:
         raise ValueError(f"quantized-projections: head is one of {', '.join(HEADS)}, not {head!r}")
     if head != "auto":
         return head, None
     encoded, by = speed_encoding(mode, setting)
+    if encoded == "nvfp4" and asked == "stored":
+        return "fp8", ("the configuration's prompt_activations (stored of nvfp4: a head re-encoded to NVFP4 is weight "
+                       "only)")
     return (encoded, by) if encoded else ("stored", None)
+
+
+PROMPT_CHOICES = ("auto", *device_matrices.PROMPTS)
+
+
+def asked_prompt(prompt, asked=None):
+    """The `prompt` option (weight-only NVFP4 matrices' prompt arithmetic) under what the configuration asks of
+    NVFP4 (`asked`): auto takes an arithmetic asked (fp8, fp16_acc, bf16), else bf16. Returns the arithmetic."""
+    if prompt not in PROMPT_CHOICES:
+        raise ValueError(f"quantized-projections: prompt is one of {', '.join(PROMPT_CHOICES)}, not {prompt!r}")
+    if prompt != "auto":
+        return prompt
+    return asked if asked in device_matrices.PROMPTS else "bf16"
 
 
 TRUNKS = ("auto", "stored", "fp8", "nvfp4")
@@ -719,7 +737,7 @@ def create(context, options, parts):
         found = GroupedIntProjections(int(options["format"][3:]), options["group"])
     found.device = getattr(context, "device", None)
     found.cache = getattr(context, "cache", None)
-    found.activations, found.prompt = options["activations"], options["prompt"]
+    found.activations, found.prompt = options["activations"], asked_prompt(options["prompt"], activation("nvfp4"))
     found.gemm, gemv, asked = asked_gemm(options["prompt_gemm"], options["gemv"], asks("prompt"))
     how = f"prompt_gemm {found.gemm}" + (f" (auto, for the {asked} prompt rows the configuration's exactness asks)"
                                          if asked else "")
@@ -732,7 +750,7 @@ def create(context, options, parts):
         raise ValueError(f"quantized-projections: {how} gives prompt rows the decode tile's bits: gemv mma "
                          "or fp4, not " + gemv)
     found.roles = prompt_roles(options["prompt_roles"])
-    found.head, found.head_by = asked_head(options["head"], quality_mode(), exactness_setting())
+    found.head, found.head_by = asked_head(options["head"], quality_mode(), exactness_setting(), activation("nvfp4"))
     found.trunk, found.trunk_by = asked_trunk(options["trunk"], quality_mode(), exactness_setting())
     found.trunk_keep = role_names(options["trunk_keep"])
     found.gemv = gemv
@@ -769,9 +787,9 @@ def resolve(context, options, dry):
     the head, a matrix beside the table (the models core does): its held bytes count, its stored bytes do not (the
     table stays a lookup table)."""
     from crit_core.model import open_model
-    from crit_plugins.kernels import exactness_setting, quality_mode
+    from crit_plugins.kernels import activation, exactness_setting, quality_mode
     pricer = DeviceMatrices()
-    pricer.head, _ = asked_head(options["head"], quality_mode(), exactness_setting())
+    pricer.head, _ = asked_head(options["head"], quality_mode(), exactness_setting(), activation("nvfp4"))
     pricer.trunk, _ = asked_trunk(options["trunk"], quality_mode(), exactness_setting())
     pricer.trunk_keep = role_names(options["trunk_keep"])
     tensors = getattr(open_model(context.model).weights, "tensors", None) or {}

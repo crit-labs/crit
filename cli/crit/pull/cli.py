@@ -1,4 +1,5 @@
-"""crit pull OWNER/NAME: install a crit-hub engine, so that crit serve --engine OWNER/NAME serves it.
+"""crit pull OWNER/NAME: install a crit-hub engine's route for one checkpoint, so that crit serve --engine OWNER/NAME
+serves it.
 
 It reads the engine's card (from a crit-hub checkout with --hub, else crit-hub's index.json), checks the card's
 requirements against this machine (a crit eval probe result, and nvcc), fetches the engine's source at the commit
@@ -6,8 +7,9 @@ the card pins (from a crit-engines checkout with --engines, else its repository)
 the sealed run's in card.lock.json, fetches the checkpoint at its pinned Hugging Face revision (or takes a local
 folder with --model) and checks every file against card.lock.json, fetches and checks the card's drafter downloads
 the same way, runs the card's build command (or unpacks a prebuilt artifact whose toolchain matches this machine
-instead), and installs the built package in the engine store (crit.pull.store). Nothing is installed until every
-step has passed.
+instead), and adds the built package to the engine in the store as the checkpoint's route (crit.engine.routes): a
+pull of another checkpoint of the card adds a route to the same engine, under its growth rule, so nobody downloads
+every model to run one. Nothing is installed until every step has passed.
 """
 import argparse
 import hashlib
@@ -24,11 +26,14 @@ import urllib.request
 
 from crit.card import CARD, LOCK, check_source, read_folder
 from crit.cli import default_project
-from crit.records import GIB, digest, file_sha, inventory, now, read_json, safe_path, write_json
+from crit.records import GIB, canonical, digest, file_sha, inventory, now, read_json, safe_path, text, write_json
 from crit.run.store import ROOT
 
+from crit.engine.routes import (CONFIGURATION, ENGINE_FILE, PLUGINS, Engine, gpu_of, package_digest,
+                                remove_tree, route_folder_name, route_key)
+from crit.engine.store import LEGACY_INSTALL, EngineStore, checkpoint_folder, engine_id
+
 from . import requirements as machine
-from .store import INSTALL, MANIFEST, PLUGINS, InstallStore, checkpoint_folder, engine_id
 
 INDEX = "https://crit-hub.dev/index.json"
 BUILD_SECONDS = 1800
@@ -91,6 +96,27 @@ def choose_checkpoint(engine, lock, wanted=None):
     return ids[0]
 
 
+def lock_route(engine, lock, model):
+    """The route the card publishes for `model`, a route key (MODEL, or MODEL:NAME for one of several routes of a
+    checkpoint): card.lock.json's routes[model] (its package's folder in the card's source, the route digest of that
+    folder as exported, the sealed run's provenance), or for a card from before routes its one provenance and the
+    package at engine/."""
+    routes = lock.get("routes")
+    if routes is None:
+        if ":" in model:
+            raise ValueError(f"{engine}'s card.lock.json publishes one route per checkpoint, not {model}")
+        return {"path": "engine", "provenance": lock.get("provenance") or {}}
+    route = routes.get(model) if isinstance(routes, dict) else None
+    if not isinstance(route, dict) or not isinstance(route.get("path"), str) or not isinstance(route.get("provenance"), dict):
+        raise ValueError(f"{engine}'s card.lock.json publishes no route for {model}: routes.{model} is {{path, "
+                         "source_digest, provenance}")
+    canonical(text(route["path"], f"{engine}'s routes.{model}.path"))   # a relative folder of the source
+    if route.get("source_digest") is not None:
+        from crit.records import sha
+        sha(route["source_digest"], f"{engine}'s routes.{model}.source_digest")
+    return route
+
+
 def context_tokens(card, model, device, requested=None):
     """The context the engine serves at: --context, else the context its card measured on this checkpoint (on this
     GPU when the card measured on it)."""
@@ -107,11 +133,8 @@ def context_tokens(card, model, device, requested=None):
 
 def device_probe(project, store, given=None):
     """A crit eval probe result: --device, else settings.toml's device, else one this command runs into the store."""
-    from crit.settings import load as load_settings
-    path = given
-    if path is None and "device" in load_settings(project):
-        path = Path(load_settings(project)["device"]).expanduser()
-        path = path if path.is_absolute() else Path(project) / path
+    from crit.settings import PROBE_BYTES, probe_file
+    path = probe_file(project, given)
     if path is None:
         path = store.root / "device.json"
         if not path.is_file():
@@ -123,7 +146,7 @@ def device_probe(project, store, given=None):
                                  "pass --device with a crit eval probe result or --ignore-requirements") from None
             if eval_main(["probe", "--out", str(path)]):
                 raise ValueError("crit eval probe failed; pass --device with a probe result or --ignore-requirements")
-    return read_json(Path(path), max_bytes=16 << 20)
+    return read_json(path, max_bytes=PROBE_BYTES)
 
 
 def git(*arguments, check=True):
@@ -149,7 +172,10 @@ def fetch_source(source, store, checkout=None):
         if git("-C", repo, "cat-file", "-e", revision + "^{commit}", check=False).returncode:
             log(f"crit pull: fetching {repository} at {revision[:12]}")
             git("-C", repo, "fetch", "--quiet", "--depth", "1", repository, revision)
-    return git("-C", repo, "archive", "--format=tar", revision, "--", path).stdout  # a path is never an option
+    # The committed bytes, which the card's digests name: git archive converts line endings as a checkout would, and
+    # Git for Windows sets core.autocrlf, so every text file came out with CRLF and no route matched its card.
+    return git("-c", "core.autocrlf=false", "-c", "core.eol=lf", "-C", repo, "archive", "--format=tar", revision,
+               "--", path).stdout  # a path is never an option
 
 
 def unpack(archive, path, target):
@@ -360,22 +386,46 @@ def build(package, command, log_path, seconds):
         shutil.rmtree(cache)
 
 
+def installed_route(store, engine, model):
+    """The route `engine` has for `model` in the store, checked (its files against its digest, its checkpoint on
+    disk), else None."""
+    folder = store.folder(engine)
+    if not (folder / ENGINE_FILE).is_file():
+        return None
+    try:
+        found = Engine(folder)
+        route = found.route(model)
+        found.materialise(model)
+        checkpoint = route.get("checkpoint") or {}
+        if not checkpoint.get("folder") or not safe_path(store.root, checkpoint["folder"]).is_dir():
+            return None
+        return route
+    except ValueError:
+        return None
+
+
 def pull(engine, store, project=ROOT, hub=None, index=None, checkout=None, model=None, checkpoint=None, device=None,
          context=None, force=False, ignore_requirements=False, build_seconds=BUILD_SECONDS, downloads=None,
-         from_source=False):
-    """Install the engine; returns its install record. `downloads` maps a download's repository to a local copy (a
-    drafter's folder, an artifact's file); `from_source` builds even when a prebuilt artifact matches this machine."""
+         from_source=False, route_name=None):
+    """Install the card's route for one checkpoint (its route `route_name` when the card publishes several for it)
+    into the engine `engine` of the store (made by the first pull); returns the route's install record. `downloads` maps a download's repository to a local copy (a drafter's folder,
+    an artifact's file); `from_source` builds even when a prebuilt artifact matches this machine."""
     downloads = dict(downloads or {})
     engine = engine_id(engine)
-    if not force:
-        try:
-            store.spec(engine)
-            log(f"crit pull: {engine} is installed and checks out; --force installs it again")
-            return store.get(engine)
-        except (ValueError, KeyError, OSError):
-            pass
     card, lock, origin = read_card(engine, hub, index)
     model_id = choose_checkpoint(engine, lock, checkpoint)
+    key = route_key(model_id, route_name)
+    if (store.folder(engine) / LEGACY_INSTALL).is_file() and not (store.folder(engine) / ENGINE_FILE).is_file():
+        from crit.engine.migrate import migrate
+        from crit.settings import probe_file
+        log(f"crit pull: {engine} was installed by an older crit; converting it into a one-route engine in place")
+        converted = migrate(store, engine, probe_file(project, device, store.root / "device.json"))
+        log(f"crit pull: its old folder is kept at {converted['kept']}")
+    installed = installed_route(store, engine, key)
+    if installed is not None and not force:
+        log(f"crit pull: {engine} has a sound route {key}; --force installs it again")
+        return route_record(engine, installed)
+    route = lock_route(engine, lock, key)
     entry = lock["checkpoints"][model_id]
     probe = {} if ignore_requirements and device is None else device_probe(project, store, device)
     rows = machine.check(card.get("requirements") or {}, probe) if probe else []
@@ -400,24 +450,24 @@ def pull(engine, store, project=ROOT, hub=None, index=None, checkout=None, model
               "ram_headroom_bytes": ram_headroom_bytes(settings)}
     staging = Path(tempfile.mkdtemp(dir=store.root, prefix=".pull-"))
     try:
-        folder = staging / "engine"
-        package = folder / "package"
+        package = staging / "package"
         source = staging / "source"
         source.mkdir()
         unpack(fetch_source(card["source"], store, checkout), card["source"].get("path"), source)
-        if not (source / "engine" / PLUGINS).is_dir():
+        where = f"{card['source'].get('path') or '.'}/{route['path']}"
+        if not (safe_path(source, route["path"]) / PLUGINS).is_dir():
             raise ValueError(f"{card['source']['repository']} at {card['source']['revision'][:12]} holds no "
-                             f"{card['source'].get('path') or '.'}/engine/{PLUGINS}/: not a crit engine export, which "
-                             "is a plugin package")
-        shutil.copytree(source / "engine", package)
-        for notice in ("THIRD_PARTY.md", "LICENSES.txt"):
-            if (source / notice).is_file():
-                shutil.copy2(source / notice, folder / notice)
-        configuration = read_json(package / "configuration.json")
-        expected = (lock.get("provenance") or {}).get("configuration_sha256")
+                             f"{where}/{PLUGINS}/: not a crit engine export, whose routes are plugin packages")
+        shutil.copytree(safe_path(source, route["path"]), package)
+        configuration = read_json(package / CONFIGURATION)
+        expected = route["provenance"].get("configuration_sha256")
         if expected and digest(configuration) != expected:
-            raise ValueError(f"{engine}'s engine/configuration.json at {card['source']['revision'][:12]} is not the "
+            raise ValueError(f"{engine}'s {where}/{CONFIGURATION} at {card['source']['revision'][:12]} is not the "
                              "configuration its sealed run measured (card.lock.json provenance)")
+        source_digest = package_digest(package)
+        if route.get("source_digest") and source_digest != route["source_digest"]:
+            raise ValueError(f"{engine}'s {where} at {card['source']['revision'][:12]} is not the route the card "
+                             "publishes: its route digest differs from card.lock.json's")
         sources = {row["path"]: row["sha256"] for row in inventory(package)}
         model_folder, model_from = fetch_checkpoint(store, entry, model)
         drafters = fetch_drafters(store, card, lock, downloads)
@@ -432,7 +482,7 @@ def pull(engine, store, project=ROOT, hub=None, index=None, checkout=None, model
                                   if artifact.get(k)} | {"from": found}, "toolchain": toolchain}
             command = None
         elif command:
-            build(package, command, folder / "logs" / "build.log", build_seconds)
+            build(package, command, staging / "logs" / "build.log", build_seconds)
         files = inventory(package)
         outputs = [row["path"] for row in files if sources.get(row["path"]) != row["sha256"]]
         from crit_core.engine import check_package
@@ -443,43 +493,63 @@ def pull(engine, store, project=ROOT, hub=None, index=None, checkout=None, model
             raise ValueError(f"{engine} is no engine Core can load: {exc}") from None
         for cache in sorted(package.rglob("__pycache__"), reverse=True):
             shutil.rmtree(cache)
-        files = inventory(package)
-        manifest = {"schema_version": 1, "record_kind": "installed_package", "engine": engine, "files": files,
-                    "build": ({"command": command, "outputs": outputs} if command else
-                              {"artifact": built["artifact"], "outputs": outputs} if built else None),
-                    "configuration_sha256": digest(configuration)}
-        write_json(package / MANIFEST, manifest)
         from crit import __version__
-        record = {"schema_version": 1, "record_kind": "engine_install", "engine": engine, "title": card.get("title") or engine,
-                  "installed_at": now(), "crit_version": __version__,
-                  "card": {**origin, "summary": card.get("summary"), "contributor": card.get("contributor")},
-                  "source": {k: card["source"].get(k) for k in ("repository", "revision", "path")},
-                  "checkpoint": {"model": model_id, "repository": entry["repository"], "revision": entry.get("revision"),
-                                 "folder": model_folder, "files_sha256": digest(entry["files"]), "from": model_from},
-                  "package": {"sha256": digest(manifest), "files": len(files)},
-                  "limits": limits,
-                  "requirements": {"checks": rows, "ignored": bool(ignore_requirements)},
-                  "build": ({"command": command, "log": "logs/build.log", "outputs": outputs} if command else
-                            built | {"outputs": outputs} if built else None),
-                  "downloads": drafters}
-        write_json(folder / "card.json", card)
-        write_json(folder / "card.lock.json", lock, max_bytes=16 << 20)
-        write_json(folder / INSTALL, record)
-        target = store.folder(engine)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        old = staging / "replaced"
-        if target.exists():
-            target.rename(old)
-        try:
-            folder.rename(target)
-        except OSError:
-            if old.exists():
-                old.rename(target)
-            raise
+        install = {"kind": "pull", "title": card.get("title") or engine, "installed_at": now(),
+                   "crit_version": __version__,
+                   "card": {**origin, "summary": card.get("summary"), "contributor": card.get("contributor")},
+                   "source": {k: card["source"].get(k) for k in ("repository", "revision", "path")} | {"route": route["path"]},
+                   "source_digest": source_digest, "provenance": route["provenance"],
+                   "requirements": {"checks": rows, "ignored": bool(ignore_requirements)},
+                   "build": ({"command": command, "log": "logs/build.log", "outputs": outputs} if command else
+                             built | {"outputs": outputs} if built else None)}
+        checkpoint_record = {"model": model_id, "repository": entry["repository"], "revision": entry.get("revision"),
+                             "folder": model_folder, "files": entry["files"], "files_sha256": digest(entry["files"]),
+                             "from": model_from}
+        folder = store.folder(engine)
+        if not (folder / ENGINE_FILE).is_file():
+            # The first route makes the engine, staged and moved in whole.
+            made = Engine.create(staging / "engine", engine, gpu_of(probe))
+            target_engine = made
+        else:
+            target_engine = Engine(folder)
+        target_engine.add(package, model_id, name=route_name, checkpoint=checkpoint_record, limits=limits,
+                                  # each drafter's folder in the store (its repository's path folded into it)
+                                  drafters=[{k: d[k] for k in ("repository", "revision", "folder") if d.get(k)}
+                                            for d in drafters],
+                                  origin=install, gpu=gpu_of(probe), label=install["title"],
+                                  replace=key in target_engine.record["routes"])
+        log_folder = target_engine.folder / "routes" / route_folder_name(key) / "logs"
+        if (staging / "logs" / "build.log").is_file():
+            log_folder.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(staging / "logs" / "build.log", log_folder / "build.log")
+        for notice in ("THIRD_PARTY.md", "LICENSES.txt"):
+            if (source / notice).is_file():
+                shutil.copy2(source / notice, target_engine.folder / notice)
+        write_json(target_engine.folder / "card.json", card)
+        write_json(target_engine.folder / "card.lock.json", lock, max_bytes=16 << 20)
+        if target_engine.folder != folder:
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            old = staging / "replaced"
+            if folder.exists():
+                folder.rename(old)
+            try:
+                target_engine.folder.rename(folder)
+            except OSError:
+                if old.exists():
+                    old.rename(folder)
+                raise
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
-    store.spec(engine)  # the installed engine serves as recorded
-    return record
+        remove_tree(staging)
+    return route_record(engine, Engine(folder).route(key))
+
+
+def route_record(engine, route):
+    """What crit pull prints for an installed route: its install record (the route's origin) with the engine, the
+    route, its digest, its checkpoint, limits and drafter downloads."""
+    checkpoint = {k: v for k, v in route["checkpoint"].items() if k != "files"}
+    return {"engine": engine, "route": route["route"], "model": route["model"], "digest": route["digest"],
+            **route["origin"],
+            "checkpoint": checkpoint, "limits": route["limits"], "downloads": route.get("drafters") or []}
 
 
 def parser():
@@ -495,7 +565,12 @@ def parser():
     parser.add_argument("--model", type=Path, metavar="FOLDER",
                         help="A local copy of the checkpoint, checked file by file and hard-linked into the store "
                              "(default: download it at the pinned Hugging Face revision)")
-    parser.add_argument("--checkpoint", metavar="MODEL", help="The checkpoint, when the engine was measured on several")
+    parser.add_argument("--checkpoint", metavar="MODEL",
+                        help="The checkpoint whose route to install, when the engine has several; a pull of another "
+                             "checkpoint adds its route to the same engine")
+    parser.add_argument("--route", metavar="NAME",
+                        help="The checkpoint's named route, when the card publishes several for it (MODEL:NAME in "
+                             "card.lock.json's routes; default: its unnamed route)")
     parser.add_argument("--device", type=Path, help="A crit eval probe result to check the requirements against "
                                                      "(default: settings.toml's device, else a probe run now)")
     parser.add_argument("--context", type=int, metavar="TOKENS",
@@ -505,7 +580,7 @@ def parser():
                         help="crit checkout whose settings.toml gives the device and headroom and whose engines/ is the "
                              "default store (default: this checkout); a crit installed without a checkout takes any "
                              "folder (default: the current one)")
-    parser.add_argument("--force", action="store_true", help="Install again over an installed engine")
+    parser.add_argument("--force", action="store_true", help="Install the checkpoint's route again over the installed one")
     parser.add_argument("--ignore-requirements", action="store_true",
                         help="Install even when this machine does not meet the card's requirements")
     parser.add_argument("--build-timeout", type=float, default=BUILD_SECONDS, metavar="SECONDS",
@@ -515,7 +590,7 @@ def parser():
     parser.add_argument("--download", action="append", default=[], metavar="REPOSITORY=PATH",
                         help="A local copy of one of the card's downloads (a drafter's folder, an artifact's file), "
                              "checked like a download (repeatable; default: fetch it from Hugging Face)")
-    parser.add_argument("--list", action="store_true", help="List the installed engines instead")
+    parser.add_argument("--list", action="store_true", help="List the installed engines and their routes instead")
     return parser
 
 
@@ -532,20 +607,20 @@ def main(argv=None):
         command.error("--download is REPOSITORY=PATH, such as owner/drafter=./drafter")
     local = dict(value.split("=", 1) for value in args.download)
     try:
-        store = InstallStore(args.store or args.project / "engines")
+        store = EngineStore(args.store or args.project / "engines")
         if args.list:
             print(json.dumps(store.list(), indent=2))
             return 0
         record = pull(args.engine, store, args.project, args.hub, args.index, args.engines, args.model,
                       args.checkpoint, args.device, args.context, args.force, args.ignore_requirements,
-                      args.build_timeout, local, args.build_from_source)
+                      args.build_timeout, local, args.build_from_source, args.route)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         from ..errors import report
         report(exc, "error: ", sys.stderr)
         return 1
     print(json.dumps(record, indent=2))
     serve = "crit serve --engine " + record["engine"] + (f" --store {args.store}" if args.store else "")
-    log(f"crit pull: installed {record['engine']}; serve it with: {serve}")
+    log(f"crit pull: installed {record['engine']}'s route {record['route']}; serve it with: {serve}")
     return 0
 
 

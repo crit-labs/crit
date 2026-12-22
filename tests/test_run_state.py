@@ -82,6 +82,37 @@ class NextStepTests(RunFixture, unittest.TestCase):
         self.assertIn("--lifecycle build_failed", found["command"])
 
 
+class ReadyPlanTests(unittest.TestCase):
+    """Which recorded plan next builds from: a plan whose candidates never reached the ladder is no longer ready once
+    a plan recorded after it has put its candidate there (a run that changed course from the same parent)."""
+
+    def plan_step(self, plans, counted):
+        from unittest.mock import patch
+        from crit.run import state
+        summaries = [{"plan_id": plan_id, "segment_id": "segment-0001", "parent_candidate_id": parent,
+                      "decision": "build", "superseded_by": None, "candidate_id": cid,
+                      "candidate_ids": [cid] if cid else []}
+                     for plan_id, parent, cid in plans]
+        step = lambda name, command, why, *rest: {"step": name, "why": why}   # noqa: E731 - the step's shape
+        with patch("crit.run.ladder.counted", lambda root: counted), \
+                patch("crit.run.plans.summaries", lambda root, run: summaries), \
+                patch("crit.run.ladder.uncertified", lambda root: None):
+            return state._plan_step(step, None, None, {"segment_id": "segment-0001", "limits": {"candidate_budget": 9}})
+
+    def test_a_plan_a_later_plan_moved_past_is_not_named_again(self):
+        # plan-0002's two candidates failed their checks; plan-0003, from the same parent, reached the ladder.
+        found = self.plan_step([("plan-0001", None, "candidate-0002"), ("plan-0002", "candidate-0002", "candidate-0004"),
+                                ("plan-0003", "candidate-0002", "candidate-0009")],
+                               {"candidate-0002": "segment-0001", "candidate-0009": "segment-0001"})
+        self.assertEqual(found["step"], "plan", found["why"])
+
+    def test_a_plan_recorded_after_the_newest_on_the_ladder_is_ready(self):
+        found = self.plan_step([("plan-0001", None, "candidate-0002"), ("plan-0002", "candidate-0002", None)],
+                               {"candidate-0002": "segment-0001"})
+        self.assertEqual(found["step"], "candidate")
+        self.assertIn("plan-0002", found["why"])
+
+
 class TransitionTableTests(RunFixture, unittest.TestCase):
     """The one transition table (crit.run.state.OPERATIONS): every state has a legal action, next names only commands
     the table allows in the candidate's state, and every operation refuses outside its states with the table's reason;

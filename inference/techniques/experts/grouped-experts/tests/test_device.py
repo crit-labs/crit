@@ -93,12 +93,12 @@ class DeviceExpertsTests(PluginTestCase):
         self.torch = __import__("torch") if self.device() else None
 
     def experts(self, fmt, activations="bf16", kernel=True, E=6, seed=0, arithmetic="tensor", layer=3, inputs=True,
-                into=None, where=None):
+                into=None, where=None, prompt_routes="auto"):
         """A plugin (or `into`) with E experts of `fmt` loaded in `layer`, their matrices carrying input_scale (each
         expert's pair kept in self.inputs) unless inputs is False."""
         torch = self.torch
         experts = into or self.assemble(USE, {"activations": activations, "kernel": kernel,
-                                              "arithmetic": arithmetic})["experts"]
+                                              "arithmetic": arithmetic, "prompt_routes": prompt_routes})["experts"]
         g = torch.Generator().manual_seed(seed)
         self.inputs = {}
         for e in range(E):
@@ -502,6 +502,37 @@ class DeviceExpertsTests(PluginTestCase):
                                     inputs=inputs)
                 self.assertTrue(torch.equal(prompt, rows.forward(3, x, ids, w)))
                 self.assertEqual(auto.exactness(), {"decode": "row-exact", "prompt": "row-exact" if split else "exact"})
+
+    def test_prompt_routes_in_16_bits_keep_a_prompt_rows_own_bits_and_say_so(self):
+        # Where the engine asks its prompt rows less than exact, their routes stay in BF16 until the combine: close to the
+        # FP32 routes, the same bits at every row count, and the plugin states row-exact; prompt_routes fp32 keeps exact.
+        from crit_plugins import kernels
+        torch = self.torch
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        self.with_kernel()
+        probe = self.assemble(USE)["experts"].kernel
+        kernels.use_quality_mode("speed")
+        x, ids, w = self.routes(300, 4, 8, 23)
+        for fmt, here in (("nvfp4", probe.fp4_available()), ("fp8:channel", probe.fp8_available())):
+            if not here:
+                continue
+            for asked in ("row-exact", "repeatable", "exact"):
+                with self.subTest(fmt=fmt, asked=asked):
+                    kernels.use_exactness({"decode": "row-exact", "prompt": asked})
+                    auto = self.experts(fmt, "auto", True, E=8, seed=21, arithmetic="auto")
+                    full = self.experts(fmt, "auto", True, E=8, seed=21, arithmetic="auto", prompt_routes="fp32")
+                    half = asked != "exact"
+                    got, want = (e.forward(3, x, ids, w, prompt=True) for e in (auto, full))
+                    self.assertEqual(torch.equal(got, want), not half)
+                    self.assertLess(float((got - want).abs().max() / want.abs().max()), 5e-3)
+                    self.assertTrue(torch.equal(auto.forward(3, x, ids, w), want))   # a decoded row keeps FP32 routes
+                    for first, count in ((0, 1), (7, 60), (100, 200)):
+                        cut = slice(first, first + count)
+                        self.assertTrue(torch.equal(auto.forward(3, x[cut].clone(), ids[cut].clone(), w[cut].clone(),
+                                                                 prompt=True), got[cut]), (first, count))
+                    self.assertEqual(auto.exactness(), {"decode": "row-exact", "prompt": "row-exact" if half else "exact"})
+                    self.assertEqual(full.exactness(), {"decode": "row-exact", "prompt": "exact"})
 
     def test_the_fp4_arithmetic_refuses_what_it_does_not_compute(self):
         self.with_kernel()
@@ -1099,9 +1130,15 @@ class PromptItemsTests(PluginTestCase):
         self.assertEqual(experts._prompt_items(4, 8, 128, 256, 128, "fp4-row"), (None, False))       # decode rows
         self.assertEqual(experts._prompt_items(4096, 8, 128, 256, 128, "fp4-row"), (64, True))
         self.assertEqual(experts.facts()["experts"]["prompt_items"]["256x128@4096"],
-                         {"structure": "fp4-tile", "by": "the sweep report's faster at these tokens"})
-        for asked, want in (("fp4-prompt", (32, False)), ("fp4-tile", (64, True))):
+                         {"structure": "fp4-tile", "by": "the sweep report's fastest at these tokens"})
+        for asked, want in (("fp4-prompt", (32, False)), ("fp4-tile", (64, True)), ("fp4-wide", (64, True))):   # inter 128
             chosen = self.assemble(USE, {"prompt_items": asked})["experts"]
             self.assertEqual(chosen._prompt_items(4096, 8, 128, 256, 128, "fp4"), want, asked)
+        # experts fp4-wide takes: the fp4 arithmetic, hidden and inter multiples of 256, from 16 routes an expert
+        module._report = lambda device: None
+        if experts.kernel is not None:
+            for tokens, inter, arithmetic, want in ((256, 512, "fp4", (128, False)), (255, 512, "fp4", (64, True)),
+                                                    (4096, 384, "fp4", (64, True)), (4096, 512, "fp4-row", (64, True))):
+                self.assertEqual(experts._prompt_items(tokens, 8, 128, 256, inter, arithmetic), want)
         with self.assertRaisesRegex(Exception, "prompt_items"):
             self.assemble(USE, {"prompt_items": "wide"})

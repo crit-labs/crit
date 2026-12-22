@@ -14,8 +14,8 @@
 // its loads are staged, never an output's order, so a row's bits do not depend on the rows beside it (row invariant;
 // tests/test_fixed_tile_gemm.py checks configurations and row counts against each other).
 // cuda-mm-split: the same tiles with K split over SPLIT CTAs a tile (FP32 partials, added in split order by a second
-// pass and rounded once): more CTAs for narrow matrices at a few rows; the split may follow the row count, so NOT row
-// invariant (deterministic on a repeat).
+// pass and rounded once): more CTAs for narrow matrices at a few rows; SPLIT 0's split is the matrix's own at
+// every row count, so row invariant too; a tuned SPLIT may follow the row count.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -265,13 +265,15 @@ int launch_any(Params p, cudaStream_t stream) {
                      : launch<TM, TN, WM, WN, BK, STAGES, GROUP, EPI, Half>(p, stream);
 }
 
-constexpr int kSplitsMax = 4, kSplitKMin = 1024;   // the untuned split rule's bounds (SPLIT 0)
+// The untuned split rule (SPLIT 0): its bounds, and the rows and multiprocessors it counts whatever the call and the
+// device, so a matrix's split, and with it a row's bits, are the same at every row count and on every GPU.
+constexpr int kSplitsMax = 4, kSplitKMin = 1024, kSplitRows = 1024, kOrderSms = 170, kSplitKMost = 8192;
 
 }  // namespace
 
 // The configuration of a call (structure 0: cuda-mm, 1: cuda-mm-split): out = {tm, tn, splits, kchunk}. The split
-// (cuda-mm-split): SPLIT, or with SPLIT 0 as many (up to 4, each at least 1,024 values of K) as bring the tiles to the
-// device's multiprocessors; kchunk a multiple of the stage's values. Returns 0, or 1 where this build holds no such
+// (cuda-mm-split): SPLIT, or with SPLIT 0 as many (up to 4, each at least 1,024 values of K) as bring the tiles of
+// kSplitRows rows to kOrderSms, and at least one for each kSplitKMost values; kchunk a multiple of the stage's values. Returns 0, or 1 where this build holds no such
 // configuration.
 extern "C" int crit_ftg_plan(int structure, long long N, long long K, int M, int* out) {
     int tm = 0, tn = 0, bk = 0, split = 1;
@@ -292,11 +294,13 @@ extern "C" int crit_ftg_plan(int structure, long long N, long long K, int M, int
             default: return 1;
         }
         if(split == 0) {
-            const long long tiles = ((M + tm - 1) / tm) * ((N + tn - 1) / tn);
-            long long s = tiles > 0 ? (sms() + tiles / 2) / tiles : 1;
+            const long long tiles = ((kSplitRows + 127) / 128) * ((N + 127) / 128);
+            long long s = tiles > 0 ? (kOrderSms + tiles / 2) / tiles : 1;
             s = s < kSplitsMax ? s : kSplitsMax;
             s = s < K / kSplitKMin ? s : K / kSplitKMin;
-            split = int(s < 1 ? 1 : s);
+            const long long k = (K + kSplitKMost - 1) / kSplitKMost;   // one FP32 accumulator sums at most kSplitKMost values
+            const long long least = k < kSplitsMax ? k : kSplitsMax;
+            split = int(s < least ? least : s);
         }
     }
     const int bv = bk / 2;

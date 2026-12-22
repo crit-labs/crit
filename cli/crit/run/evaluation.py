@@ -31,8 +31,8 @@ import time
 
 from . import ladder
 from .attempt import Attempt, Expired, packaged, remaining, unsealed
-from .records import (file_sha, ident, load_run, now, quality_mode, quality_terms, read_json, safe_path,
-                      user_quality_budget)
+from .records import (digest, file_sha, ident, load_run, now, quality_mode, quality_terms, read_json, safe_path,
+                      user_quality_budget, write_json)
 from .served import Served
 from .store import amendments
 
@@ -202,13 +202,37 @@ def baseline_result(store, run_id, value):
     return read_json(path)
 
 
+def eval_key(package_sha, device, prepared, data, options, parts):
+    """The measurement key of an Eval (crit.measurements): the package it measured, the GPU, the checkpoint as Eval
+    identifies it, crit Eval's protocol and version, and every option that changes what it measures, the prepared
+    data's sha256 among them (the baseline as the digest of the result it is). The label is a name, not a
+    measurement, and stays out."""
+    import crit_eval
+    from crit_eval import EVAL_DIR, load_json
+    from crit_eval.quality.prepare import PREPARED
+    from crit.engine.routes import gpu_of
+    from crit.measurements import measurement_key
+    chosen = {name: options.get(name) for name in (
+        "stage", "certify", "budget_seconds", "context_tokens", "quality_budget", "exactness", "speculative_match",
+        "quality_mode", "vram_headroom_bytes", "context_reserve_bytes")}
+    # The baseline is the result --baseline resolved to (baseline_result): its content, not where it was read from.
+    chosen["baseline"] = digest(options["baseline"]) if options.get("baseline") is not None else None
+    chosen["context_basis"] = {k: v for k, v in (options.get("context_basis") or {}).items() if k != "device_file"}
+    return measurement_key("eval", {"package_sha256": package_sha}, gpu_of(device), prepared["model"]["sha256"],
+                           {"crit_eval": crit_eval.__version__, "protocol": load_json(EVAL_DIR / "protocol.json")["protocol"]},
+                           {**chosen, "parts": sorted(parts), "prepared_sha256": file_sha(Path(data) / PREPARED)})
+
+
 def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, seconds=None, label=None, stage=None,
-             certify=False, budget_seconds=None, resume=None):
+             certify=False, budget_seconds=None, resume=None, reuse=False):
     """Reserve, score the data's quality texts on the run's model unless stored, serve the candidate, run Eval on it
     over the chat API, stop the server and settle. stage, certify and budget_seconds: how far Eval measures
     (crit_eval.run.runner.run). resume: True or an attempt id: go on from that Eval attempt's journal (the newest's
     with True), which must have measured this package with the same options. Returns the retained result (path
-    relative to the run, sha256) and its status."""
+    relative to the run, sha256) and its status. Every completed Eval is kept in the workspace's measurements/ by its
+    key (eval_key, crit.measurements); `reuse` takes the one kept under this Eval's exact key instead of measuring
+    (an attempt that copies it, labelled `reused` with where and why), and is refused, naming the fields that differ,
+    where the key changed."""
     from crit_eval import load_json, machine_settings
     from crit_eval.quality.prepare import PREPARED, model_identity, prepared_template
     from crit_eval.run.journal import path_for
@@ -235,6 +259,9 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
                          f"{candidate_id} built (crit run ... seal --candidate {candidate_id} --lifecycle built) once "
                          "serve --check passed: it stands on the ladder, the next plan starts from it, and no "
                          "candidate is certified")
+    # A refusal that no longer holds (the environment it named fixed) clears the record while it stands no candidate on
+    # the ladder: the run certifies after all.
+    store.rung_reachable(run_id, candidate_id)
     if not (data / PREPARED).is_file():
         raise ValueError(f"{data} holds no {PREPARED}: prepare it from the run's model first "
                          f"(crit eval prepare --model {model} --data {data})")
@@ -250,6 +277,33 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     settings = machine_settings()
     reserve = settings.get("context_reserve_gib")
     earlier = resumable(store, run_id, root, folder, None if resume is True else resume) if resume else None
+    from crit.measurements import FOLDER, MeasurementStore, reused_label
+    measurements = MeasurementStore(store.root / FOLDER)
+    package_sha = digest(read_json(folder / "package" / "manifest.json"))
+    # The terms in force now (the newest segment's amendments), which the attempt's reservation takes.
+    latest = amendments(root, max(p.stem for p in (root / "segments").glob("segment-*.json")))
+    _, latest_exactness, latest_match = quality_terms(run["spec"]["correctness"], latest)
+    key_options = dict(device=device, baseline=baseline,
+                       quality_budget=user_quality_budget(run["spec"]["correctness"], latest) or None,
+                       exactness=latest_exactness, speculative_match=latest_match,
+                       quality_mode=quality_mode(run["spec"]["correctness"]),
+                       context_tokens=constraints["kv_tokens"], context_basis=basis,
+        vram_headroom_bytes=constraints["vram_headroom_bytes"],
+        context_reserve_bytes=round(reserve * (1 << 30)) if reserve is not None else None, stage=stage,
+        certify=certify, budget_seconds=budget_seconds)
+    key = eval_key(package_sha, device, prepared, data, key_options, parts)
+    found = measurements.lookup(key)
+    reused = None
+    if reuse:
+        if resume:
+            raise ValueError("--reuse takes a whole kept Eval; --resume goes on from an attempt's journal: give one")
+        if "reuse" not in found:
+            raise ValueError(f"--reuse: refused, {found['refused']}; an Eval is reused only where its key is unchanged, "
+                             "so run it without --reuse")
+        reused = found["reuse"]
+        kept = store.root / reused["result"]["path"]
+        if not kept.is_file() or file_sha(kept) != reused["result"]["sha256"]:
+            raise ValueError(f"--reuse: refused, the kept result {reused['result']['path']} is gone or changed")
     attempt = Attempt(store, run_id, candidate_id, "eval", seconds, "eval", "Eval", "Eval")
     reservation = attempt.reservation
     changes = amendments(root, reservation["segment_id"])
@@ -274,11 +328,25 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     store.eval_started(run_id, reservation, journal, earlier)
     with attempt.running() as log:
         out.parent.mkdir(parents=True, exist_ok=True)
-        result = _measure(store, run_id, candidate_id, attempt, attempt.deadline_at, model, data, out, parts,
-                          options, log)
+        if reused is not None:
+            result = read_json(store.root / reused["result"]["path"], max_bytes=256 << 20)
+            result["reused"] = {**reused_label(reused, found["why"]), "parts": sorted(parts)}
+            write_json(out, result, max_bytes=256 << 20)
+            log(f"crit run eval: reused the Eval kept under key {reused['key_sha256'][:12]} ({found['why']}), measured "
+                f"by {reused['source'].get('run_id')}/{reused['source'].get('candidate_id')} {reused['source'].get('attempt')}")
+        else:
+            if "reuse" in found:
+                log(f"crit run eval: an Eval of this exact key is kept ({found['reuse']['key_sha256'][:12]}); "
+                    "--reuse takes it instead of measuring")
+            result = _measure(store, run_id, candidate_id, attempt, attempt.deadline_at, model, data, out, parts,
+                              options, log)
     # Eval and the server ran in this process; the resident host's exit is part of the cleanup. The journal and the
     # result (complete, or what an attempt that stopped measured) are evidence beside the log.
-    attempt.settle(evidence=(journal, out))
+    settled = attempt.settle(evidence=(journal, out))
+    if (settled.get("outcome") == "completed" and reused is None and out.is_file()
+            and (result.get("status") or {}).get("gates") is not None):
+        measurements.record(key, result={"path": out.relative_to(store.root).as_posix(), "sha256": file_sha(out)},
+                            source={"run_id": run_id, "candidate_id": candidate_id, "attempt": attempt.id})
     attempt.finish(f"; its journal keeps what it measured: crit run --id {run_id} eval --candidate {candidate_id} "
                    f"--resume {attempt.id} goes on from there" if journal.is_file() else "")
     # A candidate created from a plan gets the plan's outcome: its forecast next to what Eval measured.

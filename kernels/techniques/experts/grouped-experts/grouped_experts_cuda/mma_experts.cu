@@ -83,6 +83,7 @@ struct MmaPass {
     const float* rcp;             // FP4 with row scales: each route's 1 / g of its operands (fp4_rows_kernel), else
                                   // null (the bundle's input scales); gate/up then writes h BF16 for the next quantizer
     int terms;                    // FP4 with row scales: the operands' terms (1, or 2: [term 1 | term 2] a route row)
+    bool half;                    // down: y in BF16 (each value rounded once) instead of FP32
 };
 
 __device__ __forceinline__ float input_scale(const std::uint8_t* bundle, const Layout& L, int i) {
@@ -115,9 +116,9 @@ __device__ __forceinline__ void quantize_block(const float* v, float g, uint2& c
 }
 
 // Route r's FP4 gate/up operands, its 16-value block b: x [tokens][hidden] BF16 (route r reads token r / top)
-// quantized at its expert's gate/up input scale (the bundle in its slot).
+// quantized at its expert's gate/up input scale (the bundle in its slot) into the operands' row `row`.
 __device__ __forceinline__ void fp4_input_block(const bf16* x, int top, const std::uint8_t* bundle, const Layout& L, int r,
-                                                int b, std::uint8_t* codes, std::uint8_t* scales) {
+                                                int row, int b, std::uint8_t* codes, std::uint8_t* scales) {
     const int H = L.hidden, blocks = H / 16;
     const float g = input_scale(bundle, L, 0);
     const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<long long>(r / top) * H + 16 * b);
@@ -133,8 +134,8 @@ __device__ __forceinline__ void fp4_input_block(const bf16* x, int top, const st
     uint2 out;
     std::uint8_t s;
     quantize_block(v, g, out, s);
-    *reinterpret_cast<uint2*>(codes + static_cast<long long>(r) * (H / 2) + 8 * b) = out;
-    scales[static_cast<long long>(r) * blocks + b] = s;
+    *reinterpret_cast<uint2*>(codes + static_cast<long long>(row) * (H / 2) + 8 * b) = out;
+    scales[static_cast<long long>(row) * blocks + b] = s;
 }
 
 // Item u's routes' FP4 gate/up operands (fp4_input_block). One thread a 16-value block of one route.
@@ -148,7 +149,8 @@ __global__ void fp4_inputs_kernel(const bf16* x, int top, const std::uint8_t* st
     if(j >= it.width) return;
     const int r = it.routes[static_cast<long long>(u) * it.width + j];
     if(r < 0) return;
-    fp4_input_block(x, top, store + static_cast<long long>(it.slot[u]) * L.bytes, L, r, b, codes, scales);
+    fp4_input_block(x, top, store + static_cast<long long>(it.slot[u]) * L.bytes, L, r,
+                    it.first ? it.first[u] + j : r, b, codes, scales);
 }
 
 // The plan (block 0, plan.cuh) and every planned route's FP4 gate/up operands (blocks 1 on: one thread a 16-value
@@ -167,7 +169,7 @@ __global__ void plan_fp4_inputs_kernel(Plan p, const bf16* x, int top, const std
     if(r >= p.routes) return;
     const int s = route_slot(p, r);
     if(s < 0) return;
-    fp4_input_block(x, top, store + static_cast<long long>(s) * L.bytes, L, r, b, codes, scales);
+    fp4_input_block(x, top, store + static_cast<long long>(s) * L.bytes, L, r, r, b, codes, scales);
 }
 
 // Item u's routes' FP4 operands at a scale of each route's own (no input scales): route r's row r / div of rows
@@ -337,10 +339,16 @@ struct WeightRing {
 // for the down pass (FP4 with input scales) or as h in BF16 for its quantizer (FP8, FP4 with row scales); down's rows
 // by their factors, unweighted, a route's row each. routes: the warp's n-tiles' routes (8 a tile, -1 none), active of
 // them live; rows and r0 the warp's matrix rows.
-template <int A, int TILES, int NT, bool GATEUP, int ROWS>
+// PACKED (fp4-wide): `packed` holds the warp's first operand row, its live routes and a scratch of shared memory; gate/up
+// then writes its codes to the packed rows, 8 bytes a store, and down its rows through the scratch, 16 bytes a store.
+struct Packed {
+    int first = 0, count = 0;
+    unsigned char* scratch = nullptr;
+};
+template <int A, int TILES, int NT, bool GATEUP, int ROWS, bool PACKED = false>
 __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bundle, const std::uint8_t* wscales,
                                        float (&acc)[TILES][NT][4], const int (&rows)[ROWS], const int* routes,
-                                       int active, int r0, int g, int t4) {
+                                       int active, int r0, int g, int t4, const Packed& packed = {}) {
     const Layout& L = p.layout;
     const int H = L.hidden, I = L.inter;
     (void)H, (void)I;
@@ -368,7 +376,8 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
             if(n >= active) break;
 #pragma unroll
             for(int c = 0; c < 2; ++c) {
-                const int r = routes[8 * n + 2 * t4 + c];
+                const int at = 8 * n + 2 * t4 + c;
+                const int r = !PACKED ? routes[at] : at < packed.count ? packed.first + at : -1;
                 const float rr = A == kFp4 && p.rcp ? (r >= 0 ? p.rcp[r] : 0.0f) : 1.0f;   // the route's 1 / g
                 float hv[TILES];
 #pragma unroll
@@ -402,13 +411,25 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
                         for(int o = 4; o < 32; o <<= 1) amax = kc::abs_max(amax, __shfl_xor_sync(0xffffffffu, amax, o));
                         uint32_t code2[2], s;
                         kc::nvfp4_quantize_pair(hv[2 * q], hv[2 * q + 1], amax, g_dn, code2, s);
-                        // inter rows i (lane g) and i + 1 (lane g + 1, lane ^ 4) of each tile: one byte, low nibble first
+                        if constexpr(PACKED) {   // the 16 codes gathered on lane g = 0
+                            uint32_t w[2] = {code2[0] << (4 * g), code2[1] << (4 * g)};
 #pragma unroll
-                        for(int h = 0; h < 2; ++h) {
-                            const uint32_t other = __shfl_xor_sync(0xffffffffu, code2[h], 4);
-                            if(r >= 0 && !(g & 1))
-                                hc[static_cast<long long>(r) * (I / 2) + (r0 + 16 * q + 8 * h + g) / 2] =
-                                    static_cast<std::uint8_t>(code2[h] | (other << 4));
+                            for(int o = 4; o < 32; o <<= 1) {
+                                w[0] |= __shfl_xor_sync(0xffffffffu, w[0], o);
+                                w[1] |= __shfl_xor_sync(0xffffffffu, w[1], o);
+                            }
+                            if(r >= 0 && g == 0)
+                                *reinterpret_cast<uint2*>(hc + static_cast<long long>(r) * (I / 2) + (r0 + 16 * q) / 2) =
+                                    make_uint2(w[0], w[1]);
+                        } else {   // inter rows i (lane g) and i + 1 (lane g + 1, lane ^ 4) of each tile: one byte, low
+                                   // nibble first
+#pragma unroll
+                            for(int h = 0; h < 2; ++h) {
+                                const uint32_t other = __shfl_xor_sync(0xffffffffu, code2[h], 4);
+                                if(r >= 0 && !(g & 1))
+                                    hc[static_cast<long long>(r) * (I / 2) + (r0 + 16 * q + 8 * h + g) / 2] =
+                                        static_cast<std::uint8_t>(code2[h] | (other << 4));
+                            }
                         }
                         if(r >= 0 && g == 0)
                             p.out_scales[static_cast<long long>(r) * (I / 16) + (r0 + 16 * q) / 16] =
@@ -419,6 +440,7 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
         }
     } else {
         float* y = reinterpret_cast<float*>(p.out);
+        bf16* y16 = reinterpret_cast<bf16*>(p.out);   // p.half
         float f[ROWS];
         if constexpr(A == kFp4) {
             const float* inverse = reinterpret_cast<const float*>(bundle + L.down_inverse);
@@ -433,6 +455,29 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
 #pragma unroll
         for(int n = 0; n < NT; ++n) {
             if(n >= active) break;
+            if constexpr(PACKED) {   // the 8 routes' rows of the warp into the scratch, then out 16 bytes a store
+                constexpr int W = 16 * TILES;
+#pragma unroll
+                for(int t = 0; t < TILES; ++t)
+#pragma unroll
+                    for(int i = 0; i < 4; ++i) {
+                        const float v = __fmul_rn(acc[t][n][i], f[2 * t + (i >> 1)]);
+                        const int at = (2 * t4 + (i & 1)) * W + 16 * t + 8 * (i >> 1) + g;
+                        if(p.half) reinterpret_cast<bf16*>(packed.scratch)[at] = __float2bfloat16_rn(v);
+                        else reinterpret_cast<float*>(packed.scratch)[at] = v;
+                    }
+                __syncwarp();
+                const int size = p.half ? 2 : 4, chunks = W * size / 16;
+                for(int c = threadIdx.x & 31; c < 8 * chunks; c += 32) {
+                    const int j = c / chunks, at = 16 * (c % chunks);
+                    if(8 * n + j < packed.count)
+                        *reinterpret_cast<uint4*>(static_cast<unsigned char*>(p.out) +
+                                                  (static_cast<long long>(routes[8 * n + j]) * H + r0) * size + at) =
+                            *reinterpret_cast<const uint4*>(packed.scratch + j * W * size + at);
+                }
+                __syncwarp();
+                continue;
+            }
 #pragma unroll
             for(int t = 0; t < TILES; ++t)
 #pragma unroll
@@ -441,7 +486,10 @@ __device__ __forceinline__ void finish(const MmaPass& p, const std::uint8_t* bun
                     const int row = rows[2 * t + (i >> 1)];
                     if(r >= 0) {
                         const float v = __fmul_rn(acc[t][n][i], f[2 * t + (i >> 1)]);
-                        y[static_cast<long long>(r) * H + row] = A == kFp4 && p.rcp ? __fmul_rn(v, p.rcp[r]) : v;
+                        const float o = A == kFp4 && p.rcp ? __fmul_rn(v, p.rcp[r]) : v;
+                        const long long at = static_cast<long long>(r) * H + row;
+                        if(p.half) y16[at] = __float2bfloat16_rn(o);
+                        else y[at] = o;
                     }
                 }
         }
@@ -1090,6 +1138,187 @@ __global__ void __launch_bounds__((WM * WN + 1) * 32) ws_kernel(MmaPass p, const
     }
 }
 
+// fp4-wide: FP4 items of 128 routes whose operands lie packed in item order (Items::first), so a step of a block's whole
+// tile is a few boxes of the copy engine's: the weights' codes and scales (3-D tensor maps over the store) and the
+// routes' (2-D, the operands' rows), one thread issuing them up to STAGES steps of 256 k ahead. A block runs one row
+// tile of an item after another (task t: item t / tiles, row tile t % tiles, blockIdx.x + n gridDim.x), its slots and
+// their barriers' phases carried from one to the next, so a tile's first steps land while the last one's outputs are
+// written. The consumer warps' fragments, MMAs, parts and part-order sums are tile_kernel's: its bits.
+constexpr int kWideK = 256;
+template <int NT, int TILES, int WM, int WN, int STAGES, bool GATEUP>
+struct Wide {
+    static constexpr int R = 8 * NT, AROWS = WM * TILES * 16, CW = WM * WN;
+    static constexpr int BOX = GATEUP ? AROWS / 2 : AROWS;   // rows a box of weights (gate/up: gate's, then up's)
+    static constexpr int KB = kWideK / 2, KS = kWideK / 16;  // a row's bytes a step: codes, scales
+    static constexpr int kW = 0, kB = AROWS * KB, kWS = kB + R * KB, kBS = kWS + AROWS * KS;
+    static constexpr int kBytes = kBS + R * KS;
+    static constexpr int SLOT = (kBytes + 1023) / 1024 * 1024;   // the 128-byte swizzle's period
+    static constexpr int SCRATCH = GATEUP ? 0 : 8 * 16 * TILES * 4;   // a down warp's rows of 8 routes on their way out
+    static constexpr int SMEM = 1024 + STAGES * SLOT + CW * SCRATCH;
+    static constexpr int ROWS_BLOCK = WM * TILES * (GATEUP ? 8 : 16);   // matrix rows a task
+    // Registers a thread: the block's even share of BLOCKS blocks' 64K, of which the producer warps (four, one a
+    // sub-core) give all but 32 to the consumers (setmaxnreg).
+    static constexpr int PRODUCERS = 4, THREADS = (CW + PRODUCERS) * 32;
+    static constexpr int share(int blocks) {
+        const int even = 65536 / (blocks * THREADS) / 8 * 8;
+        return even > 248 ? 248 : even;
+    }
+    static constexpr int consumer(int blocks) {
+        const int more = share(blocks) + (share(blocks) - 32) * PRODUCERS / CW / 8 * 8;
+        return more > 248 ? 248 : more;
+    }
+};
+struct WideMaps {
+    CUtensorMap weights, weight_scales, codes, scales;
+};
+
+template <int NT, int TILES, int WM, int WN, int STAGES, int BLOCKS, bool GATEUP>
+__global__ void __launch_bounds__(Wide<NT, TILES, WM, WN, STAGES, GATEUP>::THREADS, BLOCKS)
+wide_kernel(const __grid_constant__ MmaPass p, const __grid_constant__ Items it, const __grid_constant__ WideMaps maps) {
+    if constexpr(!kHasFp4 || !CRIT_KCORE_HAS_TMA) {
+        __trap();
+    } else {
+    using C = Wide<NT, TILES, WM, WN, STAGES, GATEUP>;
+    constexpr int R = C::R, NTW = NT / WN, ROWS = 2 * TILES, CW = C::CW, SLOT = C::SLOT, RT = GATEUP ? 8 : 16;
+    static_assert(NT % WN == 0 && STAGES >= 2 && C::BOX <= 256 && R <= 256, "a box holds at most 256 rows");
+    static_assert(!GATEUP || TILES % 2 == 0, "FP4's intermediate blocks of 16 rows are tile pairs");
+    extern __shared__ __align__(16) unsigned char wide_raw[];
+    unsigned char* smem = wide_raw + ((1024u - (kc::smem_u32(wide_raw) & 1023u)) & 1023u);
+    __shared__ __align__(8) uint64_t bars[2 * STAGES];
+    uint64_t* full = bars;
+    uint64_t* empty = bars + STAGES;
+    const Layout& L = p.layout;
+    const int H = L.hidden, I = L.inter, K = GATEUP ? H : I, M = GATEUP ? I : H;
+    const int tiles = (M + C::ROWS_BLOCK - 1) / C::ROWS_BLOCK, tasks = *it.count * tiles, steps = K / kWideK;
+    if(static_cast<int>(blockIdx.x) >= tasks) return;
+    if(threadIdx.x == 0) {
+#pragma unroll
+        for(int s = 0; s < STAGES; ++s) {
+            kc::mbarrier_init(full + s, 1);
+            kc::mbarrier_init(empty + s, CW);
+        }
+        kc::fence_barrier_init();
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+
+    if(warp >= CW) {
+        kc::registers_dec<32>();
+        if(warp != CW || lane != 0) return;
+        int step = 0;
+        for(int task = blockIdx.x; task < tasks; task += gridDim.x) {
+            const int u = task / tiles, row = (task % tiles) * C::ROWS_BLOCK, slot_z = it.slot[u], first = it.first[u];
+            for(int st = 0; st < steps; ++st, ++step) {
+                const int slot = step % STAGES;
+                if(step >= STAGES) kc::mbarrier_wait(empty + slot, uint32_t((step / STAGES - 1) & 1));
+                unsigned char* base = smem + slot * SLOT;
+                uint64_t* bar = full + slot;
+                kc::mbarrier_arrive_expect_tx(bar, uint32_t(C::kBytes));
+                kc::tma_load_3d(base + C::kW, &maps.weights, C::KB * st, row, slot_z, bar);
+                kc::tma_load_3d(base + C::kWS, &maps.weight_scales, C::KS * st, row, slot_z, bar);
+                if constexpr(GATEUP) {
+                    kc::tma_load_3d(base + C::kW + C::BOX * C::KB, &maps.weights, C::KB * st, up_row0(L) + row, slot_z, bar);
+                    kc::tma_load_3d(base + C::kWS + C::BOX * C::KS, &maps.weight_scales, C::KS * st, up_row0(L) + row,
+                                    slot_z, bar);
+                }
+                kc::tma_load_2d(base + C::kB, &maps.codes, C::KB * st, first, bar);
+                kc::tma_load_2d(base + C::kBS, &maps.scales, C::KS * st, first, bar);
+            }
+        }
+        return;
+    }
+    kc::registers_inc<C::consumer(BLOCKS)>();
+
+    const int wm = warp / WN, wn = warp % WN, n0 = wn * NTW;
+    const int P = k_parts(K);
+    auto part_half = [&](int q) { return q * (K / kGroup) / P; };   // the 128-k block part q begins at
+    int step = 0;
+    for(int task = blockIdx.x; task < tasks; task += gridDim.x) {
+        const int u = task / tiles, r0 = (task % tiles) * C::ROWS_BLOCK + wm * RT * TILES;
+        const int first = it.first[u], count = it.first[u + 1] - first - 8 * n0;   // the warp's live routes
+        const int act = count <= 0 ? 0 : count >= 8 * NTW ? NTW : (count + 7) >> 3;
+        const bool live = r0 < M && act > 0;
+        float acc[TILES][NTW][4], total[TILES][NTW][4];
+#pragma unroll
+        for(int t = 0; t < TILES; ++t)
+#pragma unroll
+            for(int n = 0; n < NTW; ++n)
+#pragma unroll
+                for(int i = 0; i < 4; ++i) acc[t][n][i] = 0.0f;
+        int done = 0, part_end = part_half(1);
+        for(int st = 0; st < steps; ++st, ++step) {
+            const int slot = step % STAGES;
+            kc::mbarrier_wait(full + slot, uint32_t((step / STAGES) & 1));
+            if(live) {
+                const unsigned char* base = smem + slot * SLOT;
+                const int q = lane >> 3, qr = lane & 7;
+#pragma unroll
+                for(int half = 0; half < 2; ++half) {
+                    uint32_t a[ROWS][4];
+                    uint2 sa[TILES];
+#pragma unroll
+                    for(int t = 0; t < TILES; ++t) {
+                        // half h of row tile t: gate/up's box h, rows 8 t on; down's rows 16 t + 8 h on
+                        const int tg = wm * TILES + t;
+                        const int sr = GATEUP ? (q & 1) * C::BOX + 8 * tg + qr : 16 * tg + 8 * (q & 1) + qr;
+                        const int ss = GATEUP ? (t4 & 1) * C::BOX + 8 * tg + g : 16 * tg + 8 * (t4 & 1) + g;
+#pragma unroll
+                        for(int m = 0; m < 2; ++m)
+                            kc::ldmatrix_x4(a[2 * t][2 * m], a[2 * t + 1][2 * m], a[2 * t][2 * m + 1],
+                                            a[2 * t + 1][2 * m + 1],
+                                            base + C::kW + kc::tile::offset<128>(sr, (q >> 1) + 2 * m + 4 * half));
+                        sa[t] = *reinterpret_cast<const uint2*>(base + C::kWS + ss * C::KS + 8 * half);
+                    }
+                    // a 64-k step of every cell before the next: a cell's MMAs lie TILES x NTW apart
+#pragma unroll
+                    for(int m = 0; m < 2; ++m)
+#pragma unroll
+                        for(int n = 0; n < NTW; ++n) {
+                            if(n >= act) break;
+                            uint32_t b[2];
+                            kc::ldmatrix_x2(b[0], b[1],
+                                            base + C::kB + kc::tile::offset<128>(8 * (n0 + n) + qr, (q & 1) + 2 * m + 4 * half));
+                            const uint32_t sb = *reinterpret_cast<const uint32_t*>(base + C::kBS + (8 * (n0 + n) + g) * C::KS +
+                                                                                   8 * half + 4 * m);
+#pragma unroll
+                            for(int t = 0; t < TILES; ++t)
+                                kc::mma_nvf4_m16n8k64(acc[t][n], a[2 * t][2 * m], a[2 * t + 1][2 * m],
+                                                      a[2 * t][2 * m + 1], a[2 * t + 1][2 * m + 1], b[0], b[1],
+                                                      m ? sa[t].y : sa[t].x, sb);
+                        }
+                    if(2 * st + half + 1 == part_end) {   // a part ends: its chain into total, in part order
+#pragma unroll
+                        for(int t = 0; t < TILES; ++t)
+#pragma unroll
+                            for(int n = 0; n < NTW; ++n)
+#pragma unroll
+                                for(int i = 0; i < 4; ++i) {
+                                    total[t][n][i] = done ? __fadd_rn(total[t][n][i], acc[t][n][i]) : acc[t][n][i];
+                                    acc[t][n][i] = 0.0f;
+                                }
+                        ++done;
+                        part_end = part_half(done + 1);
+                    }
+                }
+            }
+            __syncwarp();
+            if(lane == 0) kc::mbarrier_arrive(empty + slot);   // the warp is done with the slot
+        }
+        if(!live) continue;
+        int rows[ROWS];
+#pragma unroll
+        for(int t = 0; t < TILES; ++t) {
+            rows[2 * t] = GATEUP ? r0 + 8 * t + g : r0 + 16 * t + g;
+            rows[2 * t + 1] = GATEUP ? up_row0(L) + r0 + 8 * t + g : r0 + 16 * t + 8 + g;
+        }
+        const std::uint8_t* bundle = p.store + static_cast<long long>(it.slot[u]) * L.bytes;
+        const Packed out{first + 8 * n0, count, smem + STAGES * SLOT + warp * C::SCRATCH};
+        finish<kFp4, TILES, NTW, GATEUP, ROWS, true>(p, bundle, nullptr, total, rows,
+                                                     it.routes + static_cast<long long>(u) * R + 8 * n0, act, r0, g, t4, out);
+    }
+    }
+}
+
 // ----------------------------------------------------------------------------------------------- one launch a layer
 
 // fp4-decode's calls of at most kLayerRoutes routes in items of 8 as one persistent launch (grouped_experts.h,
@@ -1337,7 +1566,7 @@ __global__ void __launch_bounds__(kLayerThreads, 2) layer_kernel(LayerCall c) {
             if(r < plan.routes) {
                 const int s = route_slot(plan, r);
                 if(s >= 0)
-                    fp4_input_block(c.x, c.top, c.gate_up.store + static_cast<long long>(s) * L.bytes, L, r, i % blocks,
+                    fp4_input_block(c.x, c.top, c.gate_up.store + static_cast<long long>(s) * L.bytes, L, r, r, i % blocks,
                                     const_cast<std::uint8_t*>(c.gate_up.codes),
                                     static_cast<std::uint8_t*>(const_cast<void*>(c.gate_up.scales)));
             }
@@ -1420,18 +1649,49 @@ cudaError_t launch_tile(const MmaPass& base, const Items& items, cudaStream_t st
     return cudaGetLastError();
 }
 
+// fp4-wide: as many blocks as the device holds at once, each running tasks until none is left.
+template <int NT, bool GATEUP, int TILES, int WM, int WN, int STAGES, int BLOCKS>
+cudaError_t launch_wide(const MmaPass& p, const Items& items, cudaStream_t stream) {
+    using C = Wide<NT, TILES, WM, WN, STAGES, GATEUP>;
+    const Layout& L = p.layout;
+    const uint64_t K = GATEUP ? L.hidden : L.inter, M = GATEUP ? L.inter : L.hidden, any = uint64_t(1) << 24;
+    const uint64_t rows = GATEUP ? gate_up_rows(L) : L.hidden;
+    const auto type = CU_TENSOR_MAP_DATA_TYPE_UINT8;
+    const auto swizzled = CU_TENSOR_MAP_SWIZZLE_128B;
+    WideMaps maps{};
+    if(kc::make_tensor_map_3d(&maps.weights, type, p.store + (GATEUP ? L.gate_up : L.down), any, rows, K / 2, K / 2,
+                              uint64_t(L.bytes), C::BOX, C::KB, swizzled) != CUDA_SUCCESS ||
+       kc::make_tensor_map_3d(&maps.weight_scales, type, p.store + (GATEUP ? L.gate_up_scale : L.down_scale), any, rows,
+                              K / 16, K / 16, uint64_t(L.bytes), C::BOX, C::KS) != CUDA_SUCCESS ||
+       kc::make_tensor_map_2d(&maps.codes, type, p.codes, uint64_t(items.rows), K / 2, K / 2, C::R, C::KB, swizzled) !=
+           CUDA_SUCCESS ||
+       kc::make_tensor_map_2d(&maps.scales, type, p.scales, uint64_t(items.rows), K / 16, K / 16, C::R, C::KS) !=
+           CUDA_SUCCESS)
+        return cudaErrorInvalidValue;
+    auto kernel = wide_kernel<NT, TILES, WM, WN, STAGES, BLOCKS, GATEUP>;
+    static kc::PerDevice<cudaError_t> optin;
+    if(const cudaError_t e = kc::shared_memory_optin(optin, kernel, C::SMEM); e != cudaSuccess) return e;
+    constexpr int threads = C::THREADS;
+    static kc::PerDevice<int> held;
+    const long long resident = kc::resident_ctas(held, kernel, threads, C::SMEM);
+    const long long tasks = static_cast<long long>(items.capacity) * ((M + C::ROWS_BLOCK - 1) / C::ROWS_BLOCK);
+    kernel<<<static_cast<unsigned>(resident < tasks ? resident : tasks), threads, C::SMEM, stream>>>(p, items, maps);
+    return cudaGetLastError();
+}
+
 #ifdef CRIT_SWEEP_BUILD
 constexpr bool kMmaTuning = CRIT_CONFIG_COUNT_fp4_decode > 1 || CRIT_CONFIG_COUNT_fp4_prompt > 1 ||
-                            CRIT_CONFIG_COUNT_fp4_tile > 1 ||
+                            CRIT_CONFIG_COUNT_fp4_tile > 1 || CRIT_CONFIG_COUNT_fp4_wide > 1 ||
                             CRIT_CONFIG_COUNT_fp8_decode > 1 || CRIT_CONFIG_COUNT_fp8_prompt > 1;
 constexpr bool kBuiltFp4Decode = !kMmaTuning || CRIT_CONFIG_COUNT_fp4_decode > 1;
 constexpr bool kBuiltFp4Prompt = !kMmaTuning || CRIT_CONFIG_COUNT_fp4_prompt > 1;
 constexpr bool kBuiltFp4Tile = !kMmaTuning || CRIT_CONFIG_COUNT_fp4_tile > 1;
+constexpr bool kBuiltFp4Wide = !kMmaTuning || CRIT_CONFIG_COUNT_fp4_wide > 1;
 constexpr bool kBuiltFp8Decode = !kMmaTuning || CRIT_CONFIG_COUNT_fp8_decode > 1;
 constexpr bool kBuiltFp8Prompt = !kMmaTuning || CRIT_CONFIG_COUNT_fp8_prompt > 1;
 #else
-constexpr bool kBuiltFp4Decode = true, kBuiltFp4Prompt = true, kBuiltFp4Tile = true, kBuiltFp8Decode = true,
-               kBuiltFp8Prompt = true;
+constexpr bool kBuiltFp4Decode = true, kBuiltFp4Prompt = true, kBuiltFp4Tile = true, kBuiltFp4Wide = true,
+               kBuiltFp8Decode = true, kBuiltFp8Prompt = true;
 #endif
 // The arithmetics of the weight formats the build compiled (crit_formats.h): FP4's of nvfp4, FP8's of the FP8 formats.
 constexpr bool kFp4Format = CRIT_FORMAT_nvfp4, kFp8Format = CRIT_FORMAT_fp8_channel || CRIT_FORMAT_fp8_block;
@@ -1473,6 +1733,16 @@ cudaError_t built_tile(const MmaPass& p, const Items& items, cudaStream_t stream
     }
 }
 
+template <bool BUILT, bool GATEUP, int WM, int WN, int TILES, int STAGES, int BLOCKS>
+cudaError_t built_wide(const MmaPass& p, const Items& items, cudaStream_t stream) {
+    if constexpr(!BUILT) {
+        (void)p, (void)items, (void)stream;
+        return cudaErrorNotSupported;
+    } else {
+        return launch_wide<kWideRoutes / 8, GATEUP, TILES, WM, WN, STAGES, BLOCKS>(p, items, stream);
+    }
+}
+
 // FP4's gate/up tiles come in pairs (the intermediate's 16-row blocks): one tile a warp runs two.
 template <int A, bool GATEUP, int TILES>
 constexpr int tiles_of() { return A == kFp4 && GATEUP && TILES == 1 ? 2 : TILES; }
@@ -1500,6 +1770,17 @@ cudaError_t dispatch_fp4(const MmaPass& p, const Items& items, int tokens, int t
             : built<kBuiltFp4Prompt && kFp4Format, kFp4, 8, GATEUP, warps, tiles_of<kFp4, GATEUP, tiles>(), depth, chunk>(p, items, stream);
                 CRIT_CONFIGS_fp4_prompt(CRIT_GX_FP4P)
 #undef CRIT_GX_FP4P
+                default: return cudaErrorInvalidConfiguration;
+            }
+        case kWideRoutes:
+            if(p.rcp || !items.first || items.rows < 1 || H % kWideK || I % kWideK || p.layout.gate_up_scale % 16 ||
+               p.layout.down_scale % 16)
+                return cudaErrorInvalidValue;
+            switch(crit_lookup_fp4_wide(GATEUP ? 1 : 0, H, I, rows)) {
+#define CRIT_GX_FP4W(index, wm, wn, tiles, stages, blocks) \
+    case index: return built_wide<kBuiltFp4Wide && kFp4Format, GATEUP, wm, wn, tiles, stages, blocks>(p, items, stream);
+                CRIT_CONFIGS_fp4_wide(CRIT_GX_FP4W)
+#undef CRIT_GX_FP4W
                 default: return cudaErrorInvalidConfiguration;
             }
         default:
@@ -1568,6 +1849,9 @@ bool fp8_layout(const Layout& L) {
 bool items_ok(const Items& it) {
     return it.slot && it.routes && it.count && (it.width == 8 || it.width == 32 || it.width == 64) && it.capacity >= 0;
 }
+bool packed_ok(const Items& it) {   // ... or fp4-wide's
+    return items_ok(it) || (it.slot && it.routes && it.count && it.first && it.width == kWideRoutes && it.capacity >= 0);
+}
 
 }  // namespace
 
@@ -1588,7 +1872,7 @@ bool fp8_available(cudaStream_t stream) { return (probe(stream) & 2) != 0; }
 
 cudaError_t enqueue_fp4_inputs(const bf16* x, int top, const std::uint8_t* store, const Layout& layout,
                                const Items& items, std::uint8_t* codes, std::uint8_t* scales, cudaStream_t stream) {
-    if(!x || top < 1 || !store || !codes || !scales || !fp4_layout(layout) || !items_ok(items))
+    if(!x || top < 1 || !store || !codes || !scales || !fp4_layout(layout) || !packed_ok(items))
         return cudaErrorInvalidValue;
     if(items.capacity == 0) return cudaSuccess;
     constexpr int threads = 128;
@@ -1615,7 +1899,7 @@ cudaError_t enqueue_plan_fp4_inputs(const long long* ids64, const int* ids32, in
 cudaError_t enqueue_fp4_gate_up(const std::uint8_t* codes, const std::uint8_t* scales, const std::uint8_t* store,
                                 const Layout& layout, const Items& items, std::uint8_t* h_codes,
                                 std::uint8_t* h_scales, cudaStream_t stream, int tokens, int tile) {
-    if(!codes || !scales || !store || !h_codes || !h_scales || !fp4_layout(layout) || !items_ok(items))
+    if(!codes || !scales || !store || !h_codes || !h_scales || !fp4_layout(layout) || !packed_ok(items))
         return cudaErrorInvalidValue;
     if(items.capacity == 0) return cudaSuccess;
     const MmaPass p{store, layout, items.slot, items.routes, items.count, codes, scales, h_codes, h_scales, 0};
@@ -1623,10 +1907,12 @@ cudaError_t enqueue_fp4_gate_up(const std::uint8_t* codes, const std::uint8_t* s
 }
 
 cudaError_t enqueue_fp4_down(const std::uint8_t* h_codes, const std::uint8_t* h_scales, const std::uint8_t* store,
-                             const Layout& layout, const Items& items, float* y, cudaStream_t stream, int tokens, int tile) {
-    if(!h_codes || !h_scales || !store || !y || !fp4_layout(layout) || !items_ok(items)) return cudaErrorInvalidValue;
+                             const Layout& layout, const Items& items, void* y, bool half, cudaStream_t stream, int tokens,
+                             int tile) {
+    if(!h_codes || !h_scales || !store || !y || !fp4_layout(layout) || !packed_ok(items)) return cudaErrorInvalidValue;
     if(items.capacity == 0) return cudaSuccess;
-    const MmaPass p{store, layout, items.slot, items.routes, items.count, h_codes, h_scales, y, nullptr, 0};
+    const MmaPass p{store, layout, items.slot, items.routes, items.count, h_codes, h_scales, y, nullptr, 0, nullptr, 0,
+                    half};
     return dispatch_fp4<false>(p, items, tokens, tile, stream);
 }
 
@@ -1729,10 +2015,11 @@ cudaError_t enqueue_fp8_gate_up(const std::uint8_t* codes, const float* scales, 
 }
 
 cudaError_t enqueue_fp8_down(const std::uint8_t* h_codes, const float* h_scales, const std::uint8_t* store,
-                             const Layout& layout, const Items& items, float* y, cudaStream_t stream, int tokens) {
+                             const Layout& layout, const Items& items, void* y, bool half, cudaStream_t stream, int tokens) {
     if(!h_codes || !h_scales || !store || !y || !fp8_layout(layout) || !items_ok(items)) return cudaErrorInvalidValue;
     if(items.capacity == 0) return cudaSuccess;
-    const MmaPass p{store, layout, items.slot, items.routes, items.count, h_codes, h_scales, y, nullptr, 0};
+    const MmaPass p{store, layout, items.slot, items.routes, items.count, h_codes, h_scales, y, nullptr, 0, nullptr, 0,
+                    half};
     return dispatch_fp8<false>(p, items, tokens, stream);
 }
 

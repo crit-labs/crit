@@ -98,6 +98,30 @@ std::size_t delta_tc_rows_scratch_bytes(const DeltaShape&, int count, int widest
 cudaError_t enqueue_delta_chunk_rows_tc(const DeltaShape&, const DeltaInputs&, const int* meta, int count, int widest,
                                         const float* states_in, float* states_out, void* scratch, float* out,
                                         std::size_t out_stride, cudaStream_t stream);
+// One sequence's prompt rows on tensor cores at FP32's accuracy (delta_pairs.cu, structure delta-prompt-pairs), from the
+// rows as a model has them: BF16 keys, queries and values, normalized in the kernel (x / sqrt(sum x^2 + epsilon)), the
+// state read from and written to a pool of [v_heads][dk][dv] entries. Rows and heads by their strides in values, each a
+// multiple of 8, the pointers 16-byte aligned. dk 64 or 128, dv a multiple of 8.
+struct DeltaPrompt {
+    const void *q = nullptr, *k = nullptr, *v = nullptr;   // BF16
+    std::size_t q_row = 0, q_head = 0, k_row = 0, k_head = 0, v_row = 0, v_head = 0;
+    const float *log_decay = nullptr, *beta = nullptr;     // [t * row + h]
+    std::size_t gate_row = 0, beta_row = 0;
+    float epsilon = 1e-6f, scale = 1.f;
+    bool normalize_keys = true, normalize_queries = true;
+    const float* state_in = nullptr;    // sequence s's entry at s * state_sequence
+    float* state_out = nullptr;         // may be state_in
+    std::size_t state_sequence = 0;
+    float* out = nullptr;               // [t * out_row + h * dv]
+    std::size_t out_row = 0;
+    int rows = 0;                       // the rows of the inputs and of out
+    // Null: every row is real, of entry 0. Else a row on the device (first, count, sequence, ..): the first `count` rows
+    // are real and continue entry `sequence`; the others output zeros; a sequence below 0 touches no state.
+    const std::int32_t* meta = nullptr;
+};
+bool delta_pairs_supported(const DeltaShape&);
+std::size_t delta_pairs_scratch_bytes(const DeltaShape&, int rows);   // 16-byte aligned
+cudaError_t enqueue_delta_prompt_pairs(const DeltaShape&, const DeltaPrompt&, void* scratch, cudaStream_t stream);
 // Column scan: `rows` tokens one after another from state_in (which may alias state_out), writing outputs and, with
 // checkpoints, the state after each token ([rows][v_heads][dk][dv]).
 cudaError_t enqueue_delta_columns(const DeltaShape&, const DeltaInputs&, int rows, const float* state_in, float* state_out,

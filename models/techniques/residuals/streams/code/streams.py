@@ -127,6 +127,8 @@ class Streams:
         if pending is None:
             return norms.rms_norm(streams, weight, m.eps, offset=m.norm_offset, **quantize)
         if m.fused_norms:
+            if quantize.get("quantize") == "fp8_codes" and len(mix.down) == 1:
+                quantize = {**quantize, "rows": False}   # the down product reads the codes, mix's stream_sum the streams
             return norms.stream_add_norm(streams, pending[0], pending[1], weight, m.eps, offset=m.norm_offset,
                                          **quantize)[0]
         norms.stream_add(streams, pending[0], pending[1])

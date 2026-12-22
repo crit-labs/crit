@@ -1,11 +1,11 @@
 """Triton kernels of the sparse indexer: a token's index score over each compressed key, the heads' weighted ReLU sum
 of their query-key products, then the top k keys of each token.
 
-score_kernel: program (a block of TM tokens, a block of BN keys). Its tile rows are the tokens' heads (row j: token
+score_kernel: program (a block of TM tokens, every STRIPES-th block of BN keys from its own). Its tile rows are the tokens' heads (row j: token
 j // H, head j % H), TM x H rows of D values times BN keys of D values on the tensor cores (FP32 sums from 16-bit
 operands, or E4M3 keys converted exactly), then ReLU, times the head's factor (its weight times the scale), summed
 over the heads in FP32 (an explicit tree: heads 2 i and 2 i + 1, then the pairs' sums) and written; keys at or past
-the token's end get -inf. A program whose keys all lie at or past its tokens' ends computes nothing: it writes -inf,
+the token's end get -inf. A block whose keys all lie at or past its tokens' ends is not computed: it gets -inf,
 or with PAST off leaves them unwritten (select and a round, whose choice reads only below a token's end), so a call
 over every key a pool can hold costs what the tokens' own keys cost. A token's score depends on its own query,
 weights and keys: never on the tokens beside it, nor on TM, BN or the warps. With SLOTS the keys are read where a pool stores them: key j of the program's tokens is
@@ -45,62 +45,65 @@ def _dependent(PDL: tl.constexpr):
 # ends, and the ends standing in for key scales and weights a call has not (ks_ptr, w_ptr), are a slice of a request's
 # at any offset; slots a row's slice of a step's: one specialization whatever their offsets, so a call after load
 # compiles nothing its round or prompt chunk did not (the reads are gathers, no vector load follows their alignment)
-@triton.jit(do_not_specialize=["T", "N", "GROUP", "stride_ot", "stride_sg"],
+@triton.jit(do_not_specialize=["T", "N", "STRIPES", "GROUP", "stride_ot", "stride_sg"],
             do_not_specialize_on_alignment=["end_ptr", "ks_ptr", "w_ptr", "slot_ptr"])
-def score_kernel(q_ptr, k_ptr, ks_ptr, w_ptr, end_ptr, out_ptr, slot_ptr, T, N, GROUP, scale, stride_qt, stride_qh,
+def score_kernel(q_ptr, k_ptr, ks_ptr, w_ptr, end_ptr, out_ptr, slot_ptr, T, N, STRIPES, GROUP, scale, stride_qt, stride_qh,
                  stride_kn, stride_wt, stride_ot, stride_sg, H: tl.constexpr, D: tl.constexpr, TM: tl.constexpr,
                  BN: tl.constexpr, FP8: tl.constexpr, HW_FP8: tl.constexpr, LOG_H: tl.constexpr, SLOTS: tl.constexpr,
                  PAST: tl.constexpr, WEIGHTS: tl.constexpr, PDL: tl.constexpr = 0):
     _dependent(PDL)
     tb = tl.program_id(0)
-    nb = tl.program_id(1)
     t2 = tb * TM + tl.arange(0, TM)
     tm = t2 < T
     ends = tl.load(end_ptr + t2, mask=tm, other=0)
-    n = nb * BN + tl.arange(0, BN)
-    nm = n < N
-    if nb * BN < tl.max(ends, 0):   # a key of the program lies below a token's end
-        rows = tb * TM * H + tl.arange(0, TM * H)        # (token, head) pairs
-        tok = rows // H
-        head = rows % H
-        live = tok < T
-        d = tl.arange(0, D)
-        q = tl.load(q_ptr + tok[:, None].to(tl.int64) * stride_qt + head[:, None] * stride_qh + d[None, :],
-                    mask=live[:, None], other=0.0)
-        if SLOTS:   # the keys in place: the store's rows at the sequence's slots
-            at = tl.load(slot_ptr + ((tb * TM) // GROUP).to(tl.int64) * stride_sg + n, mask=nm, other=0).to(tl.int64)
-        else:
-            at = n.to(tl.int64)
-        kc = tl.load(k_ptr + at[:, None] * stride_kn + d[None, :], mask=nm[:, None], other=0)
-        if FP8:
-            if HW_FP8:
-                kv = kc.to(tl.float8e4nv, bitcast=True).to(q.dtype)
+    last = tl.max(ends, 0)                           # a key at or past it is past every end of the program's tokens
+    rows = tb * TM * H + tl.arange(0, TM * H)        # (token, head) pairs
+    tok = rows // H
+    head = rows % H
+    live = tok < T
+    d = tl.arange(0, D)
+    for nb in range(tl.program_id(1), (N + BN - 1) // BN, STRIPES):   # the program's blocks of keys, one or more
+        n = nb * BN + tl.arange(0, BN)
+        nm = n < N
+        if nb * BN < last:   # a key of the block lies below a token's end
+            q = tl.load(q_ptr + tok[:, None].to(tl.int64) * stride_qt + head[:, None] * stride_qh + d[None, :],
+                        mask=live[:, None], other=0.0)
+            if SLOTS:   # the keys in place: the store's rows at the sequence's slots
+                at = tl.load(slot_ptr + ((tb * TM) // GROUP).to(tl.int64) * stride_sg + n, mask=nm,
+                             other=0).to(tl.int64)
             else:
-                kv = (kc.to(tl.float8e4nv, bitcast=True).to(tl.float32)).to(q.dtype)
-        else:
-            kv = kc
-        s = tl.dot(q, tl.trans(kv))                        # [TM * H, BN] FP32
-        if FP8:
-            s = s * tl.load(ks_ptr + at, mask=nm, other=0.0)[None, :]
-        if WEIGHTS:
-            f = tl.load(w_ptr + tok.to(tl.int64) * stride_wt + head, mask=live, other=0.0) * scale
-        else:   # every head's weight 1: its factor the scale (1 x scale, the same bits)
-            f = tl.full((TM * H,), scale, tl.float32)
-        s = tl.maximum(s, 0.0) * f[:, None]
-        # The head sum as an explicit tree: heads 2 i and 2 i + 1 added, then the pairs' sums, and so on (tl.sum's
-        # tree follows the tile's register layout, so TM, BN and the warps changed a token's bits; this order is the
-        # source's).
-        tree = tl.permute(tl.reshape(s, (TM, H, BN)), (0, 2, 1))   # [TM, BN, H]
-        for level in tl.static_range(LOG_H):
-            left, right = tl.split(tl.reshape(tree, (TM, BN, H >> (level + 1), 2)))
-            tree = left + right
-        total = tl.reshape(tree, (TM, BN))
-        total = tl.where(n[None, :] < ends[:, None], total, float("-inf"))
-        tl.store(out_ptr + t2[:, None].to(tl.int64) * stride_ot + n[None, :], total, mask=tm[:, None] & nm[None, :])
-    else:   # every key at or past every token's end: no key is read, no product made
-        if PAST:
-            tl.store(out_ptr + t2[:, None].to(tl.int64) * stride_ot + n[None, :],
-                     tl.full((TM, BN), float("-inf"), tl.float32), mask=tm[:, None] & nm[None, :])
+                at = n.to(tl.int64)
+            kc = tl.load(k_ptr + at[:, None] * stride_kn + d[None, :], mask=nm[:, None], other=0)
+            if FP8:
+                if HW_FP8:
+                    kv = kc.to(tl.float8e4nv, bitcast=True).to(q.dtype)
+                else:
+                    kv = (kc.to(tl.float8e4nv, bitcast=True).to(tl.float32)).to(q.dtype)
+            else:
+                kv = kc
+            s = tl.dot(q, tl.trans(kv))                        # [TM * H, BN] FP32
+            if FP8:
+                s = s * tl.load(ks_ptr + at, mask=nm, other=0.0)[None, :]
+            if WEIGHTS:
+                f = tl.load(w_ptr + tok.to(tl.int64) * stride_wt + head, mask=live, other=0.0) * scale
+            else:   # every head's weight 1: its factor the scale (1 x scale, the same bits)
+                f = tl.full((TM * H,), scale, tl.float32)
+            s = tl.maximum(s, 0.0) * f[:, None]
+            # The head sum as an explicit tree: heads 2 i and 2 i + 1 added, then the pairs' sums, and so on (tl.sum's
+            # tree follows the tile's register layout, so TM, BN and the warps changed a token's bits; this order is
+            # the source's).
+            tree = tl.permute(tl.reshape(s, (TM, H, BN)), (0, 2, 1))   # [TM, BN, H]
+            for level in tl.static_range(LOG_H):
+                left, right = tl.split(tl.reshape(tree, (TM, BN, H >> (level + 1), 2)))
+                tree = left + right
+            total = tl.reshape(tree, (TM, BN))
+            total = tl.where(n[None, :] < ends[:, None], total, float("-inf"))
+            tl.store(out_ptr + t2[:, None].to(tl.int64) * stride_ot + n[None, :], total,
+                     mask=tm[:, None] & nm[None, :])
+        else:   # every key at or past every token's end: no key is read, no product made
+            if PAST:
+                tl.store(out_ptr + t2[:, None].to(tl.int64) * stride_ot + n[None, :],
+                         tl.full((TM, BN), float("-inf"), tl.float32), mask=tm[:, None] & nm[None, :])
 
 
 # ends, and select's out and own_block positions, are slices of a call's at any offset (select's groups of tokens):

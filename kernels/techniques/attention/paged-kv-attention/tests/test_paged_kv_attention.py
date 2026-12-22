@@ -600,6 +600,41 @@ def _tuned(knobs):
 
 
 @pytest.mark.kernels_ci
+@pytest.mark.parametrize("kind", ["fp8:row", "fp8"])
+@pytest.mark.parametrize("columns", [1, 4, 16])
+def test_fp8_codes_converted_in_registers_keep_a_decode_rows_bits(kind, columns):
+    """The block-sparse launch's REGS (FP8 values converted in registers as loaded) gives the bits of the codes
+    converted where the dot reads them for decode and verify rows (up to 16 columns a row), at every warp and stage
+    count, over full lists and lists ending in -1; a 16-bit query and 256-wide heads as Qwen4's. Prompt tiles (64
+    columns a row) take another summation order with it (an output row in a few hundred differs in its last bits),
+    which is why REGS is an order knob."""
+    if torch.cuda.get_device_capability(dev) < (8, 9):
+        pytest.skip("REGS converts with the hardware's E4M3 conversion (compute capability 8.9 on)")
+    cache = Cache(kind, 2, 256, 256, 16, [2100, 2100, 2100])
+    n = 3 * columns
+    q = _q(n, 16, 256, 21 + columns)
+    g = torch.Generator().manual_seed(5 + columns)
+    lists = []
+    for i in range(n):
+        listed = torch.randperm(520, generator=g)[:96].sort().values.to(torch.int32)
+        if i % 2:   # a short sequence's list: ascending, then -1
+            listed = torch.cat([listed[:15], torch.full((81,), -1, dtype=torch.int32)])
+        lists.append(listed)
+    blocks = torch.stack(lists).to(dev)
+    rows, starts, firsts = [0, 1, 2], [0, columns, 2 * columns], [2000, 2007, 2014]
+    lse = torch.empty(n, 16, device=dev)
+    for warps in (1, 2, 4):
+        for stages in (1, 3):
+            want = cache.attend(q, rows, starts, firsts, columns, blocks=blocks, block_size=4, lse=lse,
+                                num_warps=warps, num_stages=stages, regs=0).clone()
+            want_lse = lse.clone()
+            got = cache.attend(q, rows, starts, firsts, columns, blocks=blocks, block_size=4, lse=lse,
+                               num_warps=warps, num_stages=stages, regs=1)
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), (warps, stages)
+            assert torch.equal(lse, want_lse), (warps, stages)
+
+
+@pytest.mark.kernels_ci
 def test_speed_knobs_keep_every_bit_and_prompt_blocks_stay_within_bounds():
     tuned = _tuned(SPEED)
     global pk

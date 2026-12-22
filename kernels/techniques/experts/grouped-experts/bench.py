@@ -146,7 +146,7 @@ def expert_shapes(model):
     top = model.get("num_experts_per_tok", "moe_top_k", "top_k")
     if not (hidden and inter and experts and top) or hidden % 64 or inter % 64:
         return []
-    formats = {m["format"] for m in model.matrices() if ".experts." in m["name"]}
+    formats = {m["format"] for m in model.stored() if ".experts." in m["name"]}   # never among an engine's matrices
     quant = model.quantization or {}
     zp = (str(quant.get("quant_method", "")).lower() in ("awq", "gptq") and int(quant.get("bits", 4)) == 4 and
           any(n.endswith(".qweight") and ".experts." in n for n in model.tensors))
@@ -222,7 +222,7 @@ class _Bench:
                 self._x[(H, rows)] = torch.stack([torch.randn(H, generator=torch.Generator().manual_seed(1000 + t))
                                                   for t in range(rows)]).bfloat16().to(device)
             x = self._x[(H, rows)]
-            ws = gx.Workspace(rows, top, experts, H, I, device, width=self.width)
+            ws = gx.Workspace(rows, top, experts, H, I, device, width=min(self.width, 64))   # the BF16 path's items
             gx.route_outputs(x, ids, store, None, lay, ws, a4)   # plans the items, h of the untuned build
             if a4:
                 xin, xtop = ws.xa.clone(), 1
@@ -463,3 +463,24 @@ class Fp4Tile(_Fp4):
         tiles = knobs["TILES"] or 4   # 0: 2 for gate/up, 4 for down (the larger bounds the block)
         stage = 64 * (64 + 16) + 64 * (8 + 8) + knobs["WM"] * tiles * 16 * (64 + 16 + 8 + 8)
         return 8 % knobs["WN"] == 0 and knobs["STAGES"] * stage <= gates.shared_memory_optin()
+
+
+class Fp4Wide(_Fp4):
+    """Items of 128 routes, their operands packed (Workspace(width=128)): bundles of hidden and inter multiples of 256, a
+    configuration within this GPU's shared memory and registers a block."""
+    structure = "fp4-wide"
+    width = 128
+
+    def shapes(self, model):
+        return [s for s in super().shapes(model) if int(s["hidden"]) % 256 == 0 and int(s["inter"]) % 256 == 0]
+
+    def valid(self, knobs):
+        from crit_kernels import gates
+        rows, warps = knobs["WM"] * knobs["TILES"] * 16, knobs["WM"] * knobs["WN"]
+        stage = -(-(rows + self.width) * (128 + 16) // 1024) * 1024
+        smem = 1024 + knobs["STAGES"] * stage + warps * 512 * knobs["TILES"]
+        # two accumulators a cell of 16 rows x 8 routes and one step's fragments in a thread's share of 64K registers
+        share = min(248, 65536 // (knobs["BLOCKS"] * (warps + 4) * 32) // 8 * 8)   # the kernel's Wide::consumer
+        registers = min(248, share + (share - 32) * 4 // warps // 8 * 8)
+        need = 8 * knobs["TILES"] * 16 // knobs["WN"] + 10 * knobs["TILES"] + 24
+        return smem <= gates.shared_memory_optin() and need <= registers

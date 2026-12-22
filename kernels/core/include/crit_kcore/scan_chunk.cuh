@@ -7,6 +7,7 @@
 #pragma once
 #include "crit_kcore/mma.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <cstdint>
@@ -54,6 +55,37 @@ __device__ __forceinline__ void f16_a_of_accumulators(uint32_t (&a)[4], const fl
     a[1] = f16x2(lo[2], lo[3]);
     a[2] = f16x2(hi[0], hi[1]);
     a[3] = f16x2(hi[2], hi[3]);
+}
+
+// Two FP32 values as BF16 pairs, x = hi + lo up to the pair's 17 bits of significand: hi each value rounded to nearest, lo
+// what the rounding left, rounded the same way (packed as two values a word, the first in the low half). A product of
+// pairs is the sum of the parts' products (hi hi + hi lo + lo hi; lo lo lies below the pair's own rounding): an FP32
+// operand on tensor cores at a pair's accuracy, over FP32's range.
+struct BfPair { uint32_t hi, lo; };
+__device__ __forceinline__ BfPair bf16_pair(float x, float y) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(x, y);
+    const uint32_t hi = *reinterpret_cast<const uint32_t*>(&h);
+    const __nv_bfloat162 l = __floats2bfloat162_rn(x - __uint_as_float(hi << 16), y - __uint_as_float(hi & 0xffff0000u));
+    return {hi, *reinterpret_cast<const uint32_t*>(&l)};
+}
+
+// An 8 x 8 matrix of 16-bit values, lane (gid, tig) holding row gid, columns 2 tig and 2 tig + 1 of it, transposed between
+// the warp's lanes.
+__device__ __forceinline__ uint32_t transpose_8x8(uint32_t pair) {
+    uint32_t r;
+    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(r) : "r"(pair));
+    return r;
+}
+
+// An m16 x n8 accumulator tile (mma.cuh's C layout) as the B operand (k16 x n8) of the next product, whose k is the tile's
+// rows, in BF16 pairs.
+__device__ __forceinline__ void bf16_pair_b(uint32_t (&hi)[2], uint32_t (&lo)[2], const float (&c)[4]) {
+#pragma unroll
+    for(int i = 0; i < 2; ++i) {
+        const BfPair p = bf16_pair(c[2 * i], c[2 * i + 1]);
+        hi[i] = transpose_8x8(p.hi);
+        lo[i] = transpose_8x8(p.lo);
+    }
 }
 
 // A warp's slice of a recurrent state S [DK keys][dv values] (row-major in memory), kept transposed, S^T [16 values]

@@ -5,7 +5,7 @@
   "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8, NVFP4), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, a CUDA flash tile (queries in shared memory, 16 rows a warp) for both, and low-precision prompt chunks (INT8 or FP4 queries times smoothed keys, FP8 P V) for quality mode speed",
   "package": "paged_kv_attention",
   "language": "triton",
-  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_gate_kernel", "_low_prefill_kernel", "_merge_kernel", "_prefill_kernel", "_round_slots_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_merge", "cw_merge2", "cw_window"],
+  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_gate_kernel", "_low_prefill_kernel", "_merge_kernel", "_prefill_kernel", "_round_slots_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_merge", "cw_merge2", "cw_union", "cw_window"],
   "capabilities": [
     "8.0",
     "8.6",
@@ -77,6 +77,10 @@
       "B": [
         0,
         1
+      ],
+      "L": [
+        0,
+        1
       ]
     },
     "device": {
@@ -91,7 +95,8 @@
         "W": 0,
         "S": 0,
         "VS": 0,
-        "B": 0
+        "B": 0,
+        "L": 0
       },
       {
         "T": 1,
@@ -101,7 +106,8 @@
         "W": 0,
         "S": 0,
         "VS": 0,
-        "B": 0
+        "B": 0,
+        "L": 0
       },
       {
         "T": 0,
@@ -111,7 +117,8 @@
         "W": 0,
         "S": 0,
         "VS": 0,
-        "B": 1
+        "B": 1,
+        "L": 0
       },
       {
         "T": 1,
@@ -121,7 +128,8 @@
         "W": 0,
         "S": 0,
         "VS": 0,
-        "B": 0
+        "B": 0,
+        "L": 0
       },
       {
         "T": 0,
@@ -131,7 +139,19 @@
         "W": 0,
         "S": 0,
         "VS": 0,
-        "B": 0
+        "B": 0,
+        "L": 0
+      },
+      {
+        "T": 0,
+        "KIND": 2,
+        "D": 256,
+        "DV": 256,
+        "W": 0,
+        "S": 0,
+        "VS": 0,
+        "B": 0,
+        "L": 1
       }
     ]
   },
@@ -415,7 +435,9 @@
       "tune_rows": [
         1,
         8,
-        64
+        64,
+        512,
+        2048
       ],
       "key": [
         "D",
@@ -447,6 +469,15 @@
           ],
           "default": 0,
           "what": "pipeline stages of a piece's loads (0: three, one past 256-wide heads)"
+        },
+        "REGS": {
+          "values": [
+            0,
+            1
+          ],
+          "default": 0,
+          "order": true,
+          "what": "FP8 pages (compute capability 8.9 on): 1 a piece's values converted in registers as loaded, moving through shared memory to the dot as 16-bit values (ldmatrix), 0 where the dot reads them (Triton's placement: the codes read from shared memory a byte at a time); other pages ignore it. The same values and a decode or verify row's bits (up to 16 columns a row), but a prompt tile's (64 columns a row) dot takes another summation order with it, so an engine's tokens differed (candidate 12 of Qwen4 onto Glimmer): an order knob, one value a shape. The keys keep Triton's placement: converted in registers, their dot took another summation order"
         }
       },
       "yardstick": {

@@ -837,6 +837,18 @@ class RunRecordTests(RunFixture, unittest.TestCase):
                                                      "cleanup_settled": True, "logs": [], "failure": "stopped"})
         self.assertEqual(self.store.stop(self.run_id, "cancelled")["state"]["stopping_reason"], "cancelled")
 
+    def test_feedback_is_the_agents_fixed_shape_and_the_stop_settles_the_rest(self):
+        from crit.runs.backlog import FEEDBACK, items_of
+        from crit.runs.survey import RunView
+        item = self.store.feedback(self.run_id, "crit plugins test cannot filter by slot", slot="attention")
+        self.assertEqual((item["kind"], item["slot"]), ("toolkit", "attention"))
+        self.store.stop(self.run_id, "cancelled")
+        lines = [json.loads(line) for line in (self.directory / FEEDBACK).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(lines[-1]["record_kind"], "feedback_settled")
+        found, derived = items_of(RunView(self.directory))
+        self.assertEqual(derived, ["check_failed", "fallback"])
+        self.assertIn("toolkit", [row["kind"] for row in found])
+
     def test_failed_build_retains_source_logs_and_has_no_invented_series(self):
         candidate = self.candidate()
         reservation = self.store.reserve(self.run_id, candidate["candidate_id"], "build")

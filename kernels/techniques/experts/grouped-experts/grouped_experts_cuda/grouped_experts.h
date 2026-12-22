@@ -68,10 +68,16 @@ struct Items {
     int* slot = nullptr;      // [capacity]
     int* routes = nullptr;    // [capacity][width]
     int* count = nullptr;     // [1]
-    int width = 8, capacity = 0;   // width 8, 32 or 64
+    int width = 8, capacity = 0;   // width 8, 32, 64 or (fp4-wide) 128
+    // Items of 128 (fp4-wide): their routes' FP4 operands lie packed in item order, item u's route j in row first[u] + j
+    // of the operands' `rows` rows, first[count] the planned routes: a box of the copy engine's an item.
+    int* first = nullptr;     // [capacity + 1]
+    int rows = 0;
 };
+constexpr int kWideRoutes = 128;
 
-// The largest call the one-block plan takes; larger calls group their routes from a stable sort (enqueue_items).
+// The largest call the one-block plan takes; larger calls of up to kCountExperts experts group their routes by a counting
+// sort (enqueue_sorted_plan), those of more from the caller's stable sort (enqueue_items).
 constexpr int kSmallPlanRoutes = 1024;
 // The experts a call may name, in either plan: a call's items (at most 65535, the launches' second grid dimension)
 // hold at least one per routed expert.
@@ -80,6 +86,14 @@ constexpr int kMaxExperts = 65535;
 // Items from ids (int64 or int32, [routes]) for routes <= kSmallPlanRoutes: one block, no host synchronization.
 cudaError_t enqueue_plan(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
                          const Items& items, cudaStream_t stream);
+// The same from any number of routes over at most kCountExperts experts, in three launches: counts, a scratch of
+// sorted_plan_ints(routes, experts) ints.
+constexpr int kCountRoutes = 512, kCountExperts = 1024;
+inline long long sorted_plan_ints(long long routes, int experts) {
+    return ((routes + kCountRoutes - 1) / kCountRoutes + 1) * experts;
+}
+cudaError_t enqueue_sorted_plan(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
+                                const Items& items, int* counts, cudaStream_t stream);
 // Items from routes sorted by expert (order, stable), each expert's count and first position, and the inclusive
 // running sum of its items (ceil(count / width)); invalid routes sort past every expert.
 cudaError_t enqueue_items(const long long* order, const int* counts, const int* starts, const int* item_end,
@@ -114,8 +128,8 @@ struct Add {
 };
 // out [tokens][hidden] FP32: sum = fmaf(weights[t][j], y[t * top + j], sum) over j ascending for the routes with
 // 0 <= id < experts and, when skip_negative and slots are given, slots[id] >= 0. With add.out, the sums go through the
-// gated add into add.out instead (out unused).
-cudaError_t enqueue_combine(const float* y, const long long* ids64, const int* ids32, const float* weights,
+// gated add into add.out instead (out unused). half: y holds BF16 (enqueue_fp4_down's and enqueue_fp8_down's half).
+cudaError_t enqueue_combine(const void* y, bool half, const long long* ids64, const int* ids32, const float* weights,
                             const int* slots, int experts, int tokens, int top, int hidden, bool skip_negative,
                             float* out, cudaStream_t stream, const Add& add = Add{});
 // The declared arithmetic (crit's integer block order, host-expert-arithmetic's host_int.h, which crit's CPU expert
@@ -154,7 +168,7 @@ cudaError_t enqueue_fp4_gate_up(const std::uint8_t* codes, const std::uint8_t* s
                                 const Layout& layout, const Items& items, std::uint8_t* h_codes,
                                 std::uint8_t* h_scales, cudaStream_t stream, int tokens = 0, int tile = 0);
 cudaError_t enqueue_fp4_down(const std::uint8_t* h_codes, const std::uint8_t* h_scales, const std::uint8_t* store,
-                             const Layout& layout, const Items& items, float* y, cudaStream_t stream, int tokens = 0, int tile = 0);
+                             const Layout& layout, const Items& items, void* y, bool half, cudaStream_t stream, int tokens = 0, int tile = 0);
 // enqueue_plan_fp4_inputs, enqueue_fp4_gate_up and enqueue_fp4_down of decode items (width 8) in one persistent launch,
 // for 1 to kLayerRoutes routes: the same items, operands, intermediate and y, bit for bit. sync: kLayerSync int32s,
 // zero before the first call; every launch leaves them zero (a captured graph replays it as it is).
@@ -208,6 +222,6 @@ cudaError_t enqueue_fp8_gate_up(const std::uint8_t* codes, const float* scales, 
                                 const Layout& layout, const Items& items, __nv_bfloat16* h, cudaStream_t stream,
                                 int tokens = 0);
 cudaError_t enqueue_fp8_down(const std::uint8_t* h_codes, const float* h_scales, const std::uint8_t* store,
-                             const Layout& layout, const Items& items, float* y, cudaStream_t stream, int tokens = 0);
+                             const Layout& layout, const Items& items, void* y, bool half, cudaStream_t stream, int tokens = 0);
 
 }  // namespace crit::techniques::grouped_experts

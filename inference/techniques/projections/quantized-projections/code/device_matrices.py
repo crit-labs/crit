@@ -821,7 +821,9 @@ def _native_rows(x, m, out_dtype):
     p["jobs"][2:3].fill_(tokens)
     jobs = p["jobs"].view(torch.uint8)
     if p["kind"] == "fp8_rows":
-        q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])
+        from crit_plugins.quantized import carried
+        found = carried(x, NATIVE_FORM)   # from the kernel that made the rows (activation_form), or quantized here
+        q, row_scale = quantized_fp8_rows(x, m.modules["quantize"]) if found is None else found
         p["module"].gemm_native(p["table"], jobs, m.rows, bound, q.view(torch.uint8), row_scale.reshape(tokens, 1),
                                 m.columns, out, mx=False)
     elif p["kind"] == "mx":
@@ -1249,6 +1251,9 @@ def _tile(x, m, out_dtype, phase):
 QUANTIZED = {"fp8_rows": "fp8_rows"}   # mma-rows' activations -> the form rows carry them in (crit_plugins.quantized)
 
 
+NATIVE_FORM = "fp8_codes"              # and the form the native prompt GEMM reads its FP8 rows in
+
+
 def _carried(x, m, acts):
     """(values, scale) of rows x that carry themselves as mma-rows' `acts` quantizes them (crit_plugins.quantized:
     written by the kernel that made the rows, the pre-pass's bits), where the matrix's build takes them; else None."""
@@ -1266,7 +1271,7 @@ def _carried(x, m, acts):
 def activation_form(m, rows, prompt):
     """The form (crit_plugins.quantized.FORMS) a call of `rows` rows in that phase reads its rows in where they
     carry it, or None where the call's path quantizes or multiplies the rows itself: matmul's routing, a matrix on
-    mma-rows' tiles whose activations there are quantized."""
+    mma-rows' tiles whose activations there are quantized, or W8A8 prompt rows on the native GEMM."""
     if getattr(m, "mma", None) is None or m.format in ("int4_zp", "fp8:block"):
         return None
     if prompt and rows <= m.decode_rows:
@@ -1275,8 +1280,11 @@ def activation_form(m, rows, prompt):
         acts = None if rows <= m.gemv_rows else m.mma_acts["decode"]
     elif getattr(m, "gemm", "provider") == "tile":
         acts = m.mma_acts["decode"]
+    elif rows > m.tile_rows:
+        plan = getattr(m, "native_gemm", None)   # _native_rows' FP8 rows, but for the pieces of pinned ones
+        return NATIVE_FORM if plan is not None and plan["kind"] == "fp8_rows" and not getattr(m, "pin_rows", None) else None
     else:
-        acts = m.mma_acts["prompt"] if rows <= m.tile_rows else None
+        acts = m.mma_acts["prompt"]
     return QUANTIZED.get(acts) if acts in getattr(m.mma, "QUANTIZED", ()) else None
 
 
@@ -1416,7 +1424,7 @@ def _padded_carry(x, padded):
     zeros, and dropped)."""
     import torch
     from crit_plugins.quantized import attach, carried
-    for form in QUANTIZED.values():
+    for form in (*QUANTIZED.values(), NATIVE_FORM):
         found = carried(x, form)
         if found is not None:
             tensors = tuple(torch.zeros(padded.shape[0], *t.shape[1:], dtype=t.dtype, device=t.device) for t in found)
@@ -1663,7 +1671,7 @@ def _provider_rows(x, m, out_dtype):
         if prompt == "fp8" and getattr(m, "gemm", "provider") == "native" and _fp8_chunks(m) is not None:
             return _fp8_decoded_rows(x, m, out_dtype)
         if prompt == "fp8":
-            q, row_scale = fp8_rows(x)
+            q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])
             scale_a = row_scale[:, None].contiguous()
             return _decoded(q, m, lambda n0, n1, out: device_nvfp4.decode_fp8(t["codes"][n0:n1], t["scale"][n0:n1],
                                                                              t["fp8_factor"][n0:n1], out,
@@ -1748,7 +1756,7 @@ def _fp8_decoded_rows(x, m, out_dtype):
     t, plans = m.tensors, m.fp8_chunk_plans
     module = m.modules["fp8_native"]
     tokens = x.shape[0]
-    q, row_scale = fp8_rows(x)
+    q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])   # one kernel where mma-rows is here
     q8, scale_a = q.view(torch.uint8).contiguous(), row_scale.reshape(tokens, 1).contiguous()
     direct = out_dtype in (None, torch.bfloat16) and getattr(module, "NATIVE_BF16_OUT", False)
     dtype = torch.bfloat16 if direct else torch.float32

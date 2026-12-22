@@ -13,6 +13,15 @@ in minutes instead of spending candidates finding it.
 
 ## 1. The request
 
+Before a run, `crit fit MODEL [--device PROBE]` says what the checkpoint can reach on the device at all: crit Eval's
+limit model on the library engine's sizing, the same placement and max context `create` and `recon` use, with the
+decode ceiling of one plain pass in each expert source, and the prefill and TTFT floors at a few prompt lengths
+(`--prompt`). Every number is a bound, never a forecast; the off-device expert sources are priced at even routing, the
+pessimistic case, which an engine whose cache hits more often passes. MODEL is a checkpoint folder or a Hugging Face repository
+(`OWNER/NAME[@REVISION]`), of which crit reads only the config and the safetensors headers (range reads, cached in
+`CRIT_CACHE_HOME`'s `headers/` as sparse files); a crit-hub checkout beside crit (or `--hub`) adds the cards of that checkpoint with
+what they measured. `--json` prints the report.
+
 Probe the device (`crit eval probe --out device.json`, or `device` in `settings.toml`) and `create` sizes the
 context as Eval's [max context](https://github.com/crit-labs/crit-eval/blob/main/docs/CONTEXT.md): the context the
 user wants (`context_tokens`, default 200,000) capped by the model's positions and the KV cache that fits, frozen as
@@ -25,7 +34,7 @@ when the user asks.
   "model_path": "ABSOLUTE_LOCAL_MODEL_PATH",
   "correctness_criteria": "REPLACE_WITH_FIXED_CRITERIA",
   "device": "ABSOLUTE_PATH_TO_DEVICE_JSON",
-  "candidate_budget": 5,
+  "candidate_budget": 3,
   "workload": {
     "prompt_tokens": 512, "output_tokens": 128, "concurrency": 1,
     "repetitions": 3, "warmup_runs": 1, "mode": "resident"
@@ -35,7 +44,7 @@ when the user asks.
 ```
 
 ```text
-crit run --project CRIT_ROOT --root RUN_ROOT create --record request.json [--from-engine ENGINE_DIR]
+crit run --project CRIT_ROOT --root RUN_ROOT create --record request.json [--from-engine ENGINE_DIR | --onto ENGINE]
 ```
 
 These values are a template, not acceptance criteria; `cases` holds several workloads. `model_path` is the model as
@@ -191,14 +200,14 @@ the engine as built on the same cases ([ablation](PLUGINS.md#ablation)).
 | Who serves a miss: expert-offload's `misses` (`auto`, `cpu`, `link`) | `auto` | The CPU tier or the link for decode misses; `auto` takes the CPU tier only where a timed miss there needs under four fifths of the link's time ([expert-offload tuning](../inference/techniques/experts/expert-offload/README.md#tuning)) |
 | Cache residency: expert-offload's `policy` (`recent`, `ranked`) | `recent` | What the device expert cache holds beside the CPU tier: the experts routed last, or decayed route counts ranked every `swap_period` rounds ([device-expert-cache](../inference/techniques/experts/device-expert-cache/README.md)) |
 | Copy budget: expert-offload's `swaps` | 512 | The most misses a round copies into the cache over the link ([expert-offload tuning](../inference/techniques/experts/expert-offload/README.md#tuning)) |
-| Captured prompt chunks: the model plugin's `prompt_buckets` | none (every chunk eager) | Prompt chunks of these token counts run as captured graphs, so a chunk's launches cost one replay: first tokens sooner, most where prompts are short or chunks small ([model-template](../models/core/model-template/README.md)) |
-| Exact prompt rows of a recurrence: `exact_rows` (sequential-recurrence, recurrent-state-recovery) | 512 | Prompt rows up to this many tokens run the exact column scan, longer ones the chunked kernel (faster on long chunks, another summation order); a `prefill_chunk` above it sends every full chunk through the chunked kernel, whose workspace the step arena must hold ([recurrent-state-recovery](../inference/techniques/recurrence/recurrent-state-recovery/README.md)) |
+| Captured prompt chunks: the model plugin's `prompt_buckets` | `auto` | Prompt chunks of these token counts run as captured graphs (`auto`: Core's sizes up to the prompt span, where the engine asks its prompt rows no more than `repeatable`, none elsewhere), so a chunk's launches cost one replay: first tokens sooner, most where prompts are short or chunks small ([model-template](../models/core/model-template/README.md)) |
+| Exact prompt rows of a recurrence: `exact_rows` (sequential-recurrence, recurrent-state-recovery) | -1 | -1: every prompt row through the tensor-core kernel (`prefill: tensor_pairs`), whose bits for a token follow only the tokens before it and its 32-token chunk. A count: prompt rows up to it run the exact column scan, longer ones the chunked kernel (another summation order) ([recurrent-state-recovery](../inference/techniques/recurrence/recurrent-state-recovery/README.md)) |
 | Sparse attention's decode partitions: partitioned-attention's `sparse_partitions` | 0 (the prompt rows' count) | How many partitions a decode or verify row's listed KV blocks split into: more fill more of the GPU for a round's few rows, and round decode rows apart from prompt rows (exactness `relaxed`) ([partitioned-attention](../inference/techniques/attention/partitioned-attention/README.md)) |
 | Prompt GEMM: quantized-projections' `prompt_gemm` | `auto` | Which GEMM prompt rows go through (a provider's, fixed or pinned tiles, crit's tile, native); `auto` takes the fastest that keeps the level the configuration asks of prompt rows ([quantized-projections](../inference/techniques/projections/quantized-projections/README.md)) |
 | Decode activations per format: quantized-projections' `decode_formats` | none | Per stored format, whether decode rows keep the prompt rows' activations or 16-bit ones (`nvfp4=prompt,fp8=bf16`): a cheaper decode product, priced by Eval's drift budget ([quantized-projections](../inference/techniques/projections/quantized-projections/README.md)) |
 | Draft-only weights: the model plugin's `mtp_encode` and `draft_head` | `auto`, `shared` | A draft layer's matrices and the draft steps' head re-encoded (`fp8`, `nvfp4`) for the drafts alone: the stored target verifies every draft, so the encoding moves acceptance and the draft's time, never the tokens. Measure it with widths, on tokens a round and the draft's own time ([model-template](../models/core/model-template/README.md)) |
 | Routed experts' encoding: the model plugin's `experts_encode` (`stored`, `nvfp4`, `fp8`) | `stored` | A checkpoint's 16-bit routed experts re-encoded to NVFP4 or FP8 rows as they load, transformed target weights (weights policy `transformable`): about a quarter (NVFP4) or half (FP8) of the bytes, so a mixture whose BF16 experts would go to expert-offload's host tier fits on the device and every expert read is a device read; the experts' error is Eval's drift budget's ([model-template](../models/core/model-template/README.md)) |
-| Prompt span: the model plugin's `prefill_chunk` | 512 | The tokens a prompt step takes; the step arena holds a full chunk at the bytes a row the load's calibration measured ([model-template](../models/core/model-template/README.md), [step settings](PLUGINS.md#step-settings-core-decides-the-model-plugin-states-its-limits)) |
+| Prompt span: the model plugin's `prefill_chunk` | Core's (-1) | The most tokens a prompt step takes: Core takes the longest of 512 to 4,096 whose step the load's three timed steps predict short enough for a cancel and small enough for the device; a value pins it; the step arena holds a full chunk at the bytes a row the load's calibration measured ([model-template](../models/core/model-template/README.md), [step settings](PLUGINS.md#step-settings-core-decides-the-model-plugin-states-its-limits)) |
 | Fused calls: quantized-projections' `fusion` (`auto`, `off`) | `auto` | Decode projections on the FP8 dot GEMV do streams' mix gates (`silu_gates`) in their own launch: fewer launches a round, the same bits; `off` measures what it is worth ([fused calls](PLUGINS.md#fused-calls)). The GEMV launches as a programmatic dependent either way (decode-gemv) |
 | Planned activations: the model plugin's `activations_mib` | Core's | The device memory the load plans for a step's temporaries before Core measures any step; it does not size the step arena, which the measured steps do ([model-template](../models/core/model-template/README.md)) |
 

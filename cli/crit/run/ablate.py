@@ -55,12 +55,16 @@ def eval_cases(data, seeds=None):
     """crit-eval's speed cases and held-out prompts from its prepared data (DATA/prepared.json) as ablation cases:
     each request its messages (and tools) at the prepared sampling, `seeds` measured requests with seeds 1 to
     `seeds`, its output tokens as Eval decodes them, named eval:ID (eval:heldout:ID). Their prompt tokens are crit
-    serve's rendering of the messages, not checked against Eval's."""
+    serve's rendering of the messages, not checked against Eval's. A case Eval scores prefill on (its protocol's long
+    prompts the model can run) says so (`scores_prefill`), and the variants' prefill is scored on those."""
     import json
+    import crit_eval
     seeds = SEEDS if seeds is None else seeds
     prepared = json.loads((Path(data) / "prepared.json").read_text(encoding="utf-8"))
     # Data prepared before crit-eval-v7 names no sampling: the protocol default (temperature 1.0), never greedy.
     sampling = dict(prepared.get("sampling") or {"temperature": 1.0})
+    protocol = json.loads((crit_eval.EVAL_DIR / "protocol.json").read_text(encoding="utf-8"))
+    long = {"eval:" + case for case in crit_eval.prefill_cases(protocol, prepared.get("speed_unmeasurable"))}
     out = []
     for prefix, rows in (("eval:", prepared.get("speed") or []), ("eval:heldout:", prepared.get("heldout") or [])):
         for row in rows:
@@ -72,6 +76,7 @@ def eval_cases(data, seeds=None):
             # an expert-offload build's ablations rep 1 decoded at 0.87 of its case's median, rep 3 at 1.11).
             out.append({"case_id": prefix + row["id"], "request": request, "prompt_tokens": None,
                         "output_tokens": int(row["output_tokens"]), "concurrency": 1, "warm": True,
+                        "scores_prefill": prefix + row["id"] in long,
                         "warmup_runs": 0, "repetitions": seeds, "seeds": list(range(1, seeds + 1))})
     if not out:
         raise ValueError(f"{data}: prepared.json holds no speed case or held-out prompt with messages")
@@ -617,8 +622,9 @@ def _bench(store, run_id, served, engine, port, load_ms, cases, smoke, smoke_tes
                           "accepted_tokens_per_round": _median(m["metrics"], "accepted_tokens_per_round"),
                           "warmups": warmups[case_id]}
                 for case_id, m in measured.items()}
-    kpis = _import("crit_plugins.ablation").summary(per_case)
-    row.update(state="measured", load_ms=round(load_ms, 1), cases=per_case, kpis=kpis)
+    long = [case["case_id"] for case in cases if case.get("scores_prefill")]
+    kpis = _import("crit_plugins.ablation").summary(per_case, long)
+    row.update(state="measured", load_ms=round(load_ms, 1), cases=per_case, prefill_cases=long or list(per_case), kpis=kpis)
     if smoke:
         from .recon import smoke_reference_of
         from .records import exactness_setting

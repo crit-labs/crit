@@ -388,7 +388,7 @@ class _Part:
             raise
         self._mapping, self._registered, self._host_at = mapping, registered, mapping.address + first
         self.rows_count = rows
-        view = memory.device_tensor(registered + (offset - first), nbytes, self.device)
+        view = memory.device_tensor(registered, size, self.device)[offset - first:offset - first + nbytes]
         self.rows_u8, self.mode = view.view(rows, self.row_bytes), "mapped"
         return True
 
@@ -421,7 +421,15 @@ class _Part:
         """uint8 [n][row_bytes] on the device (the host for a CPU table)."""
         import torch
         if self.mode in ("device", "mapped"):
-            return self.rows_u8.index_select(0, ids.to(self.rows_u8.device))
+            rows, pad = self.rows_u8, self._pad()
+            if not pad:
+                return rows.index_select(0, ids.to(rows.device))
+            # The gather loads 16 bytes at a time only from rows at 16-byte addresses, else a byte: a 4,096-row chunk of
+            # a table in host memory took 2.5 ms instead of 0.64 (RTX 5090, 16 MB of rows). A checkpoint file's rows may
+            # start anywhere, so they are gathered from the address below, and cut out of that on the device.
+            wide = rows.view(-1).as_strided((self.rows_count, self.row_bytes + 16), (self.row_bytes, 1),
+                                            rows.storage_offset() - pad)
+            return wide.index_select(0, ids.to(rows.device))[:, pad:pad + self.row_bytes].contiguous()
         if not capturing and self.reader.failed():
             raise RuntimeError("a read of the table's rows failed in a host function: its rows were zeros; the table "
                                "serves no more lookups")
@@ -449,6 +457,16 @@ class _Part:
             site.event = torch.cuda.Event()
             site.event.record(stream)
         return site.out[:n]
+
+    def _pad(self):
+        """The bytes from the 16-byte address below the rows held on the link (mode mapped) to their first, where the
+        view has room for them on both sides (_file_resident's lead and tail); 0 where the rows are aligned."""
+        rows = self.rows_u8
+        pad = rows.data_ptr() % 16
+        if self.mode != "mapped" or not rows.is_cuda or not pad or self.row_bytes % 16 or rows.storage_offset() < pad:
+            return 0
+        end = rows.storage_offset() - pad + self.rows_count * self.row_bytes + 16
+        return pad if end <= rows.untyped_storage().nbytes() else 0
 
     def _set(self, rows):
         import torch

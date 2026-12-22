@@ -1716,6 +1716,14 @@ class MetricsTests(DialectFixture, unittest.TestCase):
             self.assertEqual(response.status, 200, data)
         found = samples(self.call("GET", "/metrics")[1].decode())
         self.assertEqual((found["crit_serve_engine_loads_total"], found["crit_serve_model_switches_total"]), (3, 2))
+        # Each switch says where its seconds went: closing the replaced engine, then loading this one
+        self.assertGreaterEqual(found["crit_serve_model_switch_seconds_total"], 0)
+        health = json.loads(self.call("GET", "/health")[1])
+        last = health["last_switch"]
+        self.assertEqual((last["model"], last["from"]), (self.run_id + "/" + self.a, self.run_id + "/" + self.b))
+        self.assertGreaterEqual(last["seconds"], last["close_seconds"])   # the synthetic engine closes at once
+        self.assertEqual(found['crit_serve_last_switch_seconds{model="%s",from="%s"}' % (last["model"], last["from"])],
+                         last["seconds"])
 
 
 class QueuedMetricsTests(DialectFixture, unittest.TestCase):

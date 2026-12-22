@@ -15,7 +15,8 @@ loader holds the load to it.
 """
 import json
 
-from crit_plugins.kernels import quality_mode
+from crit_plugins.kernels import kv_pages_refused, quality_mode
+from crit_plugins.steps import CHUNK, CORE
 
 from .blocks import library
 from .residual import DEFAULT
@@ -44,8 +45,32 @@ def precision(options, facts=None):
     if speed and facts is not None:
         made = set(facts("projections"))
         chosen["mtp_encode"] = (next((e for e in DRAFT_ENCODINGS if f"projections:draft-{e}" in made), "bf16"), "bf16")
-    return {**options, **{name: pick[0] if speed else pick[1] for name, pick in chosen.items()
-                          if options.get(name) == "auto"}}
+    found = {**options, **{name: pick[0] if speed else pick[1] for name, pick in chosen.items()
+                           if options.get(name) == "auto"}}
+    refused = kv_pages_refused(PAGE_BITS.get(found.get("mtp_kv"), 8), f"mtp_kv {found.get('mtp_kv')}")
+    if refused:
+        raise ValueError(f"model-template: {refused}")
+    return found
+
+
+PAGE_BITS = {"bf16": 16, "fp16": 16, "fp32": 32}   # the KV page kinds wider than 8 bits a stored key or value
+
+
+def kv_pages(asked, scales):
+    """The target's KV page kind for option kv: auto takes fp8 with the checkpoint's static k_scale / v_scale
+    (scales), else fp8:row in quality mode speed and bf16 otherwise; a kind wider than 8 bits is refused in speed with
+    exactness relaxed (crit_plugins.kernels.kv_pages_refused), nvfp4 outside speed and fp8 without the scales."""
+    kind = ("fp8" if scales else "fp8:row" if quality_mode() == "speed" else "bf16") if asked == "auto" else asked
+    refused = kv_pages_refused(PAGE_BITS.get(kind, 8), f"kv {kind}")
+    if refused:
+        raise ValueError(f"model-template: {refused}")
+    if kind == "nvfp4" and quality_mode() != "speed":
+        raise ValueError("model-template: nvfp4 KV pages are quality mode speed's (every attention read changes "
+                         "more than fp8:row's): state quality speed, or choose kv bf16 or fp8:row")
+    if kind == "fp8" and not scales:
+        raise ValueError("model-template: fp8 KV pages take the checkpoint's static k_scale and v_scale, which it "
+                         "does not store: choose kv bf16 or fp8:row")
+    return kind
 
 
 def _own_price(layers, kv_heads, head_dim, dtype="bf16", value_dim=None):
@@ -103,7 +128,10 @@ class Shape:
         self.step_plan = steps if steps is not None else Steps()
         self.concurrency = self.step_plan.lanes(int(options["concurrency"]))
         self.pending_max = self.step_plan.pending(int(options["pending"]), self.concurrency)
-        self.chunk = int(options["prefill_chunk"])
+        # The prefill chunk: the configuration's, or left to Core (steps.CORE), the most it may choose until the spans'
+        # calibration settles it (ComposedModel._spans): the pools below are sized for it.
+        self.chunk_chosen = int(options["prefill_chunk"]) == CORE
+        self.chunk = self.step_plan.chunk(int(options["prefill_chunk"]))
         self.sequences = self.concurrency + 1   # every request decoding at once, and a score's
         self.kept = int(options["prompt_cache"])
         self.ck = ck = checkpoint
@@ -160,15 +188,7 @@ class Shape:
         self.full = [i for i, k in enumerate(self.kinds) if k != "linear_attention"
                      and getattr(self._block(self._layer_spec(i)["block"]), "keeps_kv", True)]
         scales = bool(self.full) and all(f"{self.layer_prefix(i)}self_attn.k_scale" in ck for i in self.full)
-        self.kv_dtype = options["kv"]
-        if self.kv_dtype == "auto":
-            self.kv_dtype = "fp8" if scales else "fp8:row" if quality_mode() == "speed" else "bf16"
-        if self.kv_dtype == "nvfp4" and quality_mode() != "speed":
-            raise ValueError("model-template: nvfp4 KV pages are quality mode speed's (every attention read changes "
-                             "more than fp8:row's): state quality speed, or choose kv bf16 or fp8:row")
-        if self.kv_dtype == "fp8" and not scales:
-            raise ValueError("model-template: fp8 KV pages take the checkpoint's static k_scale and v_scale, which it "
-                             "does not store: choose kv bf16 or fp8:row")
+        self.kv_dtype = kv_pages(options["kv"], scales)
         self.kv_scales = self.kv_dtype == "fp8"
         self.kv_tokens = self.context + int(options["kv_margin"])
         # Each window's layers share a pool, so they share a head shape (a family whose layer kinds differ in shape
@@ -183,6 +203,12 @@ class Shape:
                 raise ValueError(f"model-template: the attention layers of window {window} have key/value heads x "
                                  f"widths {sorted(found)}: layers that share a KV pool share a head shape")
             self.shapes[window] = found.pop()
+        if self.chunk_chosen:   # a ring holds a chunk beside its window for every sequence
+            self.chunk = self.step_plan.chunk(held=self.sequences * sum(
+                _own_price(len(layers), *self.shapes[window], self.kv_dtype)
+                for window, layers in self.windows.items() if window))
+        while self.chunk_chosen and self.chunk > max(self.context, CHUNK):
+            self.chunk //= 2   # no prompt is longer than the context
         self.declared = self._declared()
 
     # -- the KV pools ----------------------------------------------------------------------------------------------------

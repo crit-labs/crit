@@ -520,6 +520,7 @@ class CudaFused(_Windows):
     structure = "cuda-fused"
     flash = "cuda"
     fused = True
+    runtime = ("SERIAL",)   # the share of the GPU's programs at which a launch runs serial: read by _cuda_serial
 
     def variants(self, shape):
         return _cuda_variants(shape)
@@ -565,9 +566,10 @@ class Split(_Windows):
 
 
 class Sparse(_Base):
-    """`rows` decode tokens (rows of one column, row r over sequence r mod 4 at position N - 1 - 7r, N 8,192), each
-    seeing 16 listed blocks of 64 positions (its own block among them), over four partitions as attention-state's
-    block-sparse launches take."""
+    """`rows` decode tokens (rows of one column, row r over sequence r mod 4 at position N - 1 - (7r mod (N - 1,024)),
+    N 8,192: the 1, 8 and 64 rows of decode and verify rounds and the 512 and 2,048 of a long prompt's chunks, its
+    heaviest use), each seeing 16 listed blocks of 64 positions (its own block among them), over four partitions as
+    attention-state's block-sparse launches take."""
     widest = 512
     structure = "sparse"
     N, BLOCKS, BLOCK, SEQUENCES = 8192, 16, 64, 4
@@ -579,7 +581,8 @@ class Sparse(_Base):
         pages = self.pages(shape, self.SEQUENCES, n, device)
         if key not in self._states:
             q = _queries(range(rows), hq, d, _dtype(shape), device)
-            firsts = torch.tensor([n - 1 - 7 * r for r in range(rows)], dtype=torch.int64, device=device)
+            span = n - self.BLOCK * self.BLOCKS   # a row's position leaves room for its 16 blocks below it
+            firsts = torch.tensor([n - 1 - (7 * r) % span for r in range(rows)], dtype=torch.int64, device=device)
             blocks = []
             for r in range(rows):
                 own = int(firsts[r]) // self.BLOCK
@@ -591,6 +594,10 @@ class Sparse(_Base):
             self._states[key] = dict(q=q, firsts=firsts, starts=starts, rows=starts % self.SEQUENCES, blocks=blocks,
                                      out=out, pages=pages, key=key, R=rows)
         return self._states[key]
+
+    def valid_for(self, knobs, shape):
+        """REGS over FP8 pages only (the others convert nothing in registers: the same kernel)."""
+        return not knobs.get("REGS") or _kind(shape) in ("fp8", "fp8:row")
 
     def run(self, module, s):
         p = s["pages"]

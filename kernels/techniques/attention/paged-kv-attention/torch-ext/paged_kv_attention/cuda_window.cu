@@ -79,6 +79,10 @@ namespace {
 #ifndef CRIT_VARIANT_B
 #define CRIT_VARIANT_B 0          // 1: launches may add a distance bias (F_BIAS); 0 compiles it out
 #endif
+#ifndef CRIT_VARIANT_L
+#define CRIT_VARIANT_L 0          // 1: prompt chunks over block lists their tile's columns share (crit_cw_union); the
+                                  // library then holds the prompt structure alone
+#endif
 #ifndef CRIT_VARIANT_SMEM
 #define CRIT_VARIANT_SMEM 101376  // the GPU's shared memory a block (opt-in): fewer stages, then warps, past it
 #endif
@@ -108,6 +112,11 @@ __host__ __device__ constexpr int copy_bytes(int w) {
     return row_bytes(w) % 16 == 0 ? 16 : row_bytes(w) % 8 == 0 ? 8 : 4;
 }
 constexpr bool BIAS = CRIT_VARIANT_B != 0;
+// Block lists (a block-sparse attention's prompt chunk): the tile walks the union of its columns' listed KV blocks
+// (list_id, ascending, list_n of them), each block's keys and values loaded once for every column, and a column sees a
+// position where its bit of the block's membership (list_in) is set and the position is not past its own.
+constexpr bool LISTS = CRIT_VARIANT_L != 0;
+static_assert(!LISTS || !BIAS, "a chunk over block lists takes no distance bias");
 static_assert(D % 64 == 0 && DV % 64 == 0 && D <= 256 && DV <= 256, "head widths of 64, 128 or 256");
 
 enum : int {
@@ -149,6 +158,9 @@ struct Params {
     float* state;           // F_STATE_OUT / F_STATE_IN: every thread's running state between a chunk's two passes
     const float* bias;      // F_BIAS: each query row's scores for the positions 0 .. extent - 1 behind its own (FP32
                             // [tokens][hq][extent], natural log), added after the scale
+    const int* list_n;      // LISTS: each tile's listed blocks: how many, their ids (list_cap a tile, ascending) and the
+    const int* list_id;     // tile's columns that list each (a bit a column)
+    const unsigned long long* list_in;
     long long stride_qt, stride_qh, stride_ot, stride_oh, stride_fk, stride_fv;
     long long first0, ffirst0;
     int stride_fr, tab_stride, tab_width, hq, hkv, g, page, n_parts, chunk, cols, flags, page_shift;
@@ -158,6 +170,7 @@ struct Params {
                             // F_SEGMENT: the pass's first position
     int extent;             // F_BIAS: the positions behind a row its bias reaches; F_SEGMENT: the position the pass
                             // ends before (0: the range's end)
+    int list_cap, list_block;   // LISTS: the ids a tile's list holds at most, and a block's positions
     float qk_scale, k_mult, v_mult, pad2;
 };
 
@@ -314,9 +327,10 @@ __host__ __device__ constexpr int smem_bytes(int dvp, int bn, int warps, int sta
     const int cb = BYTE_PAGES ? 1 : 2;
     const int stage = PACKED ? bn * stage_row(D) + bn * stage_row(dvp) + bn * 8
                              : bn * D * cb + bn * dvp * cb + (BYTE_PAGES || SCALED16 ? bn * 8 : 0);
+    const int lists = LISTS ? bn * 16 : 0;   // a stage's positions and their blocks' columns
     const int conv = BYTE_PAGES && !ireg ? bn * (D + dvp) * 2 + bn * 8 : 0;
     const int scores = vw > 1 ? warps * (bn / 8) * 32 * 16 : 0;
-    return 16 * warps * D * 2 + stages * stage + conv + scores;
+    return 16 * warps * D * 2 + stages * (stage + lists) + conv + scores;
 }
 
 // Tile memory of the fused launch's sync words: ticket, done, then three a tile.
@@ -357,7 +371,9 @@ struct Tile {
     static constexpr int STAGE_K = PACKED ? BN * stage_row(D) : BN * D * CB;
     static constexpr int STAGE_V = PACKED ? BN * stage_row(DVP) : BN * DVP * CB;
     static constexpr int STAGE_S = BYTE_PAGES || SCALED16 ? BN * 2 * 4 : 0;   // a block's raw scales (row kinds)
-    static constexpr int STAGE_BYTES = STAGE_K + STAGE_V + STAGE_S;
+    static constexpr int STAGE_L = LISTS ? BN * 16 : 0;   // LISTS: each position (int) and its block's columns (64 bits)
+    static_assert(!LISTS || STAGES >= 2, "a listed stage's positions are read until its block ends");
+    static constexpr int STAGE_BYTES = STAGE_K + STAGE_V + STAGE_S + STAGE_L;
     static constexpr int CONV_BYTES = BYTE_PAGES && !IREG ? BN * (D + DVP) * 2 + BN * 2 * 4 : 0;
     static constexpr int SC_BYTES = VW > 1 ? WARPS * NT * 32 * 16 : 0;   // the groups' block scores (fragment order)
     static constexpr int SMEM = smem_bytes(DVP, BN, WARPS, STAGES, VW, IREG);
@@ -382,6 +398,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
     constexpr int ROWS = C::ROWS, THREADS = C::THREADS, NT = C::NT, NV = C::NV, KSTEPS = C::KSTEPS;
     constexpr int NVW = C::NVW;
     constexpr int Q_BYTES = C::Q_BYTES, STAGE_K = C::STAGE_K, STAGE_V = C::STAGE_V, STAGE_BYTES = C::STAGE_BYTES;
+    constexpr int STAGE_AT = STAGE_K + STAGE_V + C::STAGE_S;   // LISTS: where a stage keeps its positions
     __shared__ int s_word;
     T* sq = reinterpret_cast<T*>(smem);
     unsigned char* stages = smem + Q_BYTES;
@@ -430,7 +447,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
         const Split sp = split_of(s_at, chunk, p.ramp, p.ramp_k);
         lo = sp.lo, hi = n_keys, s_end = sp.lo + sp.size;
     } else if(one_split) {
-        lo = 0, hi = n_keys;
+        lo = 0, hi = LISTS ? p.list_n[mt] * p.list_block : n_keys;   // (LISTS: places in the tile's list)
         if(flags & F_SEGMENT) {
             // A pass over positions [state_part, extent) of one range (a decoded segment of nvfp4 rows), continuing the
             // state the pass before it left (F_STATE_IN) and leaving its own (F_STATE_OUT): whole blocks, so the
@@ -560,16 +577,42 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
         const int pg = __ldg(table + min(n / p.page, p.tab_width - 1));
         return (long long)pg * p.page + n % p.page;
     };
+    // The position at place v of the walk, and whether there is one: v itself, or with LISTS place v of the tile's list
+    // (nothing past the chunk is read), written down for the block's mask (the place's one writer: sub 0).
+    struct Place {
+        int n;
+        bool in;
+    };
+    auto place = [&](int v, unsigned char* st, int pos, bool write) -> Place {
+        if constexpr(LISTS) {
+            int n = 0;
+            bool in = v < hi;
+            if(in) {
+                const long long e = (long long)mt * p.list_cap + v / p.list_block;
+                n = __ldg(p.list_id + e) * p.list_block + v % p.list_block;
+                in = n < first + count;
+                if(write) reinterpret_cast<unsigned long long*>(st + STAGE_AT)[pos] = in ? __ldg(p.list_in + e) : 0ull;
+            } else if(write) {
+                reinterpret_cast<unsigned long long*>(st + STAGE_AT)[pos] = 0ull;
+            }
+            if(write) reinterpret_cast<int*>(st + STAGE_AT + BN * 8)[pos] = n;
+            return {n, in};
+        } else {
+            return {v, v < hi};
+        }
+    };
     // Threads take positions (TPP threads a position, its row's slot looked up once a block), each its row's chunks.
     constexpr int TPP = THREADS / BN < 1 ? 1 : THREADS / BN;
     auto issue = [&](int n0, int s, int parts = 3) {   // parts: 1 the keys, 2 the values (16-bit pages, IREG)
         unsigned char* st = stages + s * STAGE_BYTES;
         for(int pos = tid / TPP; pos < BN; pos += THREADS / TPP) {
-            const int n = n0 + pos, sub = tid % TPP;
+            const int sub = tid % TPP;
+            const Place at = place(n0 + pos, st, pos, sub == 0 && (parts & 1));
+            const int n = at.n;
             if constexpr(!BYTE_PAGES) {
                 T* sk = reinterpret_cast<T*>(st);
                 T* sv = reinterpret_cast<T*>(st + STAGE_K);
-                const bool ok = n < hi;
+                const bool ok = at.in;
                 const T* krow = reinterpret_cast<const T*>(p.kp);
                 const T* vrow = reinterpret_cast<const T*>(p.vp);
                 long long srow = 0;
@@ -609,7 +652,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                 unsigned char* sk = st + pos * stage_row(D);
                 unsigned char* sv = st + STAGE_K + pos * stage_row(DVP);
                 float* ss = reinterpret_cast<float*>(st + STAGE_K + STAGE_V);
-                const bool ok = n < hi && n < ffirst;
+                const bool ok = at.in && n < ffirst;
                 const unsigned char* krow = reinterpret_cast<const unsigned char*>(p.kp);
                 const unsigned char* vrow = reinterpret_cast<const unsigned char*>(p.vp);
                 long long row = 0;
@@ -644,7 +687,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                 unsigned char* sk = st;
                 unsigned char* sv = st + STAGE_K;
                 float* ss = reinterpret_cast<float*>(st + STAGE_K + STAGE_V);
-                const bool ok = n < hi && n < ffirst;
+                const bool ok = at.in && n < ffirst;
                 const unsigned char* krow = reinterpret_cast<const unsigned char*>(p.kp);
                 const unsigned char* vrow = reinterpret_cast<const unsigned char*>(p.vp);
                 long long row = 0;
@@ -883,7 +926,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
         }
         // A warp skips the math of blocks past its rows' last position (their syncs it keeps).
         // (warp votes: the same on every lane, which the compiler then knows, so these branches take no divergence)
-        const bool active = __all_sync(0xffffffffu, warp_live && n0 <= warp_last);
+        const bool active = __all_sync(0xffffffffu, warp_live && (LISTS || n0 <= warp_last));
         const T* kb = BYTE_PAGES ? ck : reinterpret_cast<const T*>(stages + s * STAGE_BYTES);
         const T* vb = BYTE_PAGES ? cv : reinterpret_cast<const T*>(stages + s * STAGE_BYTES + STAGE_K);
         // IREG: the stage's codes and raw scales
@@ -978,7 +1021,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
             }
         }
         // scale, mask (VW > 1: the warp's tiles, then shared with the group's other warps)
-        const bool full = __all_sync(0xffffffffu, n0 + BN - 1 <= warp_seen && (win == 0 || n0 > warp_last - win));
+        const bool full = !LISTS && __all_sync(0xffffffffu, n0 + BN - 1 <= warp_seen && (win == 0 || n0 > warp_last - win));
         // F_BIAS: a seen position d behind its row (d < extent) gets the row's bias[d], in base 2 as the scores are
         // (a bias of 0 past the extent: x + 0 changes no bit)
         auto add_bias = [&](int t, int i) {
@@ -1001,7 +1044,11 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                 const int n = n0 + pos;
                 const float f = IREG ? kf[t][i & 1] : BYTE_PAGES ? cks[pos] : SCALED16 ? key_factor(pos) : p.qk_scale;
                 bool vis = live[h] && n < hi;
-                if(tree) {
+                if constexpr(LISTS) {
+                    const unsigned char* at = stages + s * STAGE_BYTES + STAGE_AT;
+                    vis = live[h] && ((reinterpret_cast<const unsigned long long*>(at)[pos] >> (col[h] - c_lo)) & 1ull) &&
+                          reinterpret_cast<const int*>(at + BN * 8)[pos] <= lim[h];
+                } else if(tree) {
                     const int wd = n - first;
                     vis = vis && (n < first || (wd >= 0 && wd < count && ((anc[h] >> wd) & 1ull)));
                 } else {
@@ -1636,6 +1683,96 @@ __global__ void __launch_bounds__(MERGE2_THREADS) cw_merge2(const Params p) {
     *reinterpret_cast<uint32_t*>(out) = pack_out(kc::softmax_finish(acc0, lt), kc::softmax_finish(acc1, lt));
 }
 
+// -- LISTS: the blocks a tile's columns list, once each --------------------------------------------------------------
+// Program (tile): its columns' block lists ([k] ids a token, ascending, then -1) merged into one ascending list, each
+// block with the columns that list it (a bit a column). The ids go by in spans of UNION_SPAN: a span's memberships are
+// gathered in shared memory (every column's cursor moves on past the span), then written in id order; spans no column
+// lists are skipped. The list, and so the tile's sums, follow the lists alone: never a thread's timing. A token at or
+// past `live` (a padded chunk's tokens) lists nothing.
+struct Union {
+    const int* blocks;                // [tokens][k], rows stride apart
+    const long long* live;            // the chunk's tokens on the device (nullptr: tokens)
+    int* n;                           // [tiles]
+    int* id;                          // [tiles][cap]
+    unsigned long long* in;           // [tiles][cap]
+    long long stride;
+    int tokens, k, cols, cap;         // cols: the columns a tile (at most 64)
+};
+constexpr int UNION_THREADS = 256, UNION_WARPS = UNION_THREADS / 32, UNION_SPAN = 4096, UNION_GROUPS = UNION_SPAN / 32;
+static_assert(UNION_GROUPS <= UNION_THREADS && UNION_GROUPS % 32 == 0, "a thread a group of 32 ids");
+
+__global__ void __launch_bounds__(UNION_THREADS) cw_union(const Union a) {
+    __shared__ unsigned long long in[UNION_SPAN];
+    __shared__ int cursor[64], groups[UNION_GROUPS], sums[UNION_WARPS], s_low;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tile = blockIdx.x;
+    const int col0 = tile * a.cols;
+    const long long live = a.live ? min(*a.live, (long long)a.tokens) : a.tokens;
+    const int cols = int(max(min((long long)a.cols, live - col0), 0ll));
+    int* out_id = a.id + (long long)tile * a.cap;
+    unsigned long long* out_in = a.in + (long long)tile * a.cap;
+    if(tid < 64) cursor[tid] = 0;
+    int written = 0;
+    for(;;) {
+        if(tid == 0) s_low = INT32_MAX;
+        __syncthreads();
+        if(tid < cols && cursor[tid] < a.k) {   // the lowest id not taken yet
+            const int id = a.blocks[(col0 + tid) * a.stride + cursor[tid]];
+            if(id >= 0) atomicMin(&s_low, id);
+        }
+        __syncthreads();
+        const int low = s_low;
+        if(low == INT32_MAX) break;
+        const int first = low / UNION_SPAN * UNION_SPAN;
+        for(int i = tid; i < UNION_SPAN; i += UNION_THREADS) in[i] = 0ull;
+        __syncthreads();
+        for(int c = warp; c < cols; c += UNION_WARPS) {
+            const int* list = a.blocks + (col0 + c) * a.stride;
+            int at = cursor[c], took;
+            do {
+                const int id = at + lane < a.k ? list[at + lane] : -1;
+                const bool take = id >= 0 && id - first < UNION_SPAN;
+                if(take) atomicOr(&in[id - first], 1ull << c);
+                took = __popc(__ballot_sync(0xffffffffu, take));
+                at += took;
+            } while(took == 32);
+            if(lane == 0) cursor[c] = at;
+        }
+        __syncthreads();
+        for(int g = warp; g < UNION_GROUPS; g += UNION_WARPS) {
+            const int here = __popc(__ballot_sync(0xffffffffu, in[32 * g + lane] != 0ull));
+            if(lane == 0) groups[g] = here;
+        }
+        __syncthreads();
+        // the groups' exclusive sums, a thread a group
+        const int mine = tid < UNION_GROUPS ? groups[tid] : 0;
+        int sum = mine;
+#pragma unroll
+        for(int off = 1; off < 32; off <<= 1) {
+            const int left = __shfl_up_sync(0xffffffffu, sum, off);
+            if(lane >= off) sum += left;
+        }
+        if(lane == 31) sums[warp] = sum;
+        __syncthreads();
+        int total = 0;
+#pragma unroll
+        for(int w = 0; w < UNION_WARPS; ++w) {
+            if(w < warp) sum += sums[w];
+            total += sums[w];
+        }
+        if(tid < UNION_GROUPS) groups[tid] = sum - mine;
+        __syncthreads();
+        for(int g = warp; g < UNION_GROUPS; g += UNION_WARPS) {
+            const unsigned long long m = in[32 * g + lane];
+            const uint32_t set = __ballot_sync(0xffffffffu, m != 0ull);
+            const int at = written + groups[g] + __popc(set & ((1u << lane) - 1u));
+            if(m != 0ull && at < a.cap) out_id[at] = first + 32 * g + lane, out_in[at] = m;
+        }
+        written += total;
+        __syncthreads();
+    }
+    if(tid == 0) a.n[tile] = min(written, a.cap);
+}
+
 // -- configurations: the tuning's (crit_tuning.h), their rules resolved for this variant
 
 struct Resolved {
@@ -1681,7 +1818,9 @@ constexpr Resolved resolve(int bn, int warps, int stages, int vsplit, bool fused
     while(vw > 1 && warps * vw > 16) vw /= 2;
     if(CRIT_VARIANT_S) stages = CRIT_VARIANT_S;
     else if(!stages) stages = narrow ? 1 : 2;
-    while(stages > 1 && smem_bytes(dvp, bn, warps, stages, vw, ireg) > CRIT_VARIANT_SMEM) --stages;
+    constexpr int LEAST = LISTS ? 2 : 1;   // a listed stage keeps its positions until its block ends
+    if(stages < LEAST) stages = LEAST;
+    while(stages > LEAST && smem_bytes(dvp, bn, warps, stages, vw, ireg) > CRIT_VARIANT_SMEM) --stages;
     while(warps > 1 && smem_bytes(dvp, bn, warps, stages, vw, ireg) > CRIT_VARIANT_SMEM) --warps;
     return Resolved{dvp, bn, warps, stages, split, vw, ireg,
                     smem_bytes(dvp, bn, warps, stages, vw, ireg) <= CRIT_VARIANT_SMEM};
@@ -1701,9 +1840,11 @@ constexpr int NW = sizeof(kWindow) / sizeof(kWindow[0]);
 constexpr int NF = sizeof(kFused) / sizeof(kFused[0]);
 constexpr int NP = sizeof(kPrefill) / sizeof(kPrefill[0]);
 
-// A sweep build instantiates only the structure it sweeps (its configurations, the others' defaults unused).
+// A sweep build instantiates only the structure it sweeps (its configurations, the others' defaults unused), and a
+// cuda-fused build the window launch too: a fused call whose partials fit runs as the window launch and its merge
+// (_fused_as_window, every decode row), so without it each cuda-fused configuration failed its first row count.
 #ifdef CRIT_SWEEP_BUILD
-#ifdef CRIT_SWEEP_STRUCTURE_cuda_window
+#if defined(CRIT_SWEEP_STRUCTURE_cuda_window) || defined(CRIT_SWEEP_STRUCTURE_cuda_fused)
 constexpr bool BUILD_WINDOW = true;
 #else
 constexpr bool BUILD_WINDOW = false;
@@ -1767,7 +1908,7 @@ template <int I>
 Launch window_entry() {
     constexpr Resolved r = window_resolved<I>();
     constexpr int c = window_c<I>(), o = window_o<I>();
-    if constexpr(BUILD_WINDOW && r.ok && (!SWEEP || c == o))
+    if constexpr(BUILD_WINDOW && !LISTS && r.ok && (!SWEEP || c == o))
         return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM_SPLIT>;
     else
         return nullptr;
@@ -1783,7 +1924,7 @@ constexpr Resolved fused_resolved() {
 template <int I>
 Launch fused_entry() {
     constexpr Resolved r = fused_resolved<I>();
-    if constexpr(BUILD_FUSED && r.ok) return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM_RING>;
+    if constexpr(BUILD_FUSED && !LISTS && r.ok) return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM_RING>;
     else return nullptr;
 }
 // Serial entries: the fused launch's tiles, one program a tile walking its splits in turn (the fused configuration's
@@ -1791,7 +1932,7 @@ Launch fused_entry() {
 template <int I>
 Launch serial_entry() {
     constexpr Resolved r = fused_resolved<I>();
-    if constexpr(BUILD_FUSED && r.ok) return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM_SERIAL>;
+    if constexpr(BUILD_FUSED && !LISTS && r.ok) return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM_SERIAL>;
     else return nullptr;
 }
 template <int I>
@@ -1904,6 +2045,15 @@ extern "C" int crit_cw_params_size() { return int(sizeof(Params)); }
 extern "C" int crit_cw_resident(int structure, int entry) {
     const Launch fn = table_of(structure)[entry];
     return fn ? fn(nullptr, nullptr, 0, 0, 0) : 0;
+}
+
+// A chunk's block lists merged a tile (cw_union): blocks [tokens][k] int32, `cols` columns a tile.
+extern "C" int crit_cw_union(const int* blocks, long long stride, const long long* live, int* n, int* id,
+                             unsigned long long* in, int tokens, int k, int cols, int cap, void* stream) {
+    if(!LISTS || cols < 1 || cols > 64 || tokens < 1 || k < 1) return int(cudaErrorInvalidValue);
+    const Union a{blocks, live, n, id, in, stride, tokens, k, cols, cap};
+    cw_union<<<(tokens + cols - 1) / cols, UNION_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    return int(cudaGetLastError());
 }
 
 extern "C" int crit_cw_launch(int structure, int entry, const Params* p, void* stream, int gx, int gy, int gz) {

@@ -8,7 +8,8 @@ run's creation for the first) to its own seal, so a candidate's row is what it c
 the last seal are the selection and handoff. Time is wall time between those events, and active time is wall time
 less the idle stretches given with --idle (FROM..UNTIL, when the agent's session was offline and nothing ran); tokens
 come from the transcripts (Claude Code's own `<synthetic>` messages are no model requests), and the price is the agent's API-equivalent at the recorded rates: a fact about this run, never a
-goal.
+goal. The record states what the run started from (`start`: scratch, from-engine, onto or port, crit.runs.starts),
+which crit runs starts compares.
 
 Transcript formats, detected per file: Claude Code session JSONL (one `assistant` line per response with
 `message.usage`), Codex rollout JSONL (`event_msg` lines whose payload is a `token_count`), and a plain JSONL of
@@ -344,7 +345,8 @@ def account(root, run, candidates, transcripts, agent=None, prices=None, until=N
                            **({"active_hours": _hours(_active(created, row["until"], idle))} if idle else {}),
                            "tokens": cumulative_tokens, "usd": None if cumulative_incomplete else round(cumulative_usd, 4)}})
     run_seconds = round((close - created).total_seconds())
-    value = record("run_cost", run["run_id"], recorded_at=now(), agent=agent,
+    from crit.runs.starts import start_of
+    value = record("run_cost", run["run_id"], recorded_at=now(), agent=agent, start=start_of(run["spec"]),
                    transcripts=facts, prices={"source": source, "usd_per_million_tokens": table},
                    run={"from": created.isoformat().replace("+00:00", "Z"), "until": close.isoformat().replace("+00:00", "Z"),
                         "until_source": "given" if until else ("run_stopped" if stopped else "now"),

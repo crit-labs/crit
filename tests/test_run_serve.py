@@ -78,6 +78,30 @@ class RunServeTests(MeasureFixture, unittest.TestCase):
                                                 "--workspace .* --candidate candidate-"):
             served.serve(self.store, self.run_id, candidate, port=0)
 
+    def test_a_check_and_its_plugin_tests_are_kept_by_their_keys(self):
+        from crit.measurements import FOLDER, MeasurementStore, invalidated
+        from crit.run.records import load_run, write_json
+        candidate = self.served()
+        folder = self.directory / "candidates" / candidate
+        manifest = read_json(folder / "package" / "manifest.json")
+        plugin = next(row["path"].split("/")[1] for row in manifest["files"] if row["path"].startswith("plugins/"))
+        (folder / "logs").mkdir(exist_ok=True)
+        write_json(folder / "logs" / "serve-check-attempt-0009.json", {"checks": []})
+        report = [{"name": f"plugin_test_{plugin}", "state": "passed"}, {"name": "streaming", "state": "passed"}]
+        served._keep_measurements(self.store, self.run_id, candidate, self.directory, load_run(self.directory),
+                                  manifest, "attempt-0009", report, smoke=True, data=None, plugin_tests=True)
+        kept = MeasurementStore(self.store.root / FOLDER)
+        check = list(kept.entries("serve-check"))
+        from crit.run.checks import verdict
+        self.assertEqual((len(check), check[0]["summary"]["status"]), (1, verdict(report)[0]))
+        tests = list(kept.entries("plugin-test"))
+        self.assertEqual([t["key"]["subject"]["plugin"] for t in tests], [f"plugins/{plugin}"])
+        files = [{"path": r["path"], "sha256": r["sha256"]} for r in manifest["files"]]
+        other = [dict(r, sha256="0" * 64) if r["path"].startswith(f"plugins/{plugin}/") else r for r in files]
+        changed = invalidated(files, other, "a", "b")
+        self.assertEqual(changed["plugin_tests_invalidated"], [f"plugins/{plugin}"])
+        self.assertEqual(changed["route_measurements"], "invalidated")
+
 
 
 class CoreItemsTests(unittest.TestCase):
