@@ -30,8 +30,8 @@ class SwitchCheckTests(ServeFixture, unittest.TestCase):
         original = switch._chat
 
         def chat(address, model, prompt, max_tokens):
-            _, served, seconds = original(address, model, prompt, max_tokens)
-            return next(replies), served, seconds
+            text, served, seconds = original(address, model, prompt, max_tokens)
+            return text if prompt == switch.SWITCH else next(replies), served, seconds
 
         with mock.patch.object(switch, "_chat", chat):
             with self.assertRaisesRegex(ValueError, "reply changed"):

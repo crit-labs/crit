@@ -1,4 +1,4 @@
-// Decode GEMVs on CUDA cores (decode_gemv.h): the entry points, the INT4 repacking and the hardware probe. gemv-cuda's
+// Decode GEMVs on CUDA cores (decode_gemv.h): the entry points and the INT4 repacking. gemv-cuda's
 // kernel is gemv_cuda.cuh, its instances a file a weight format (gemv_<format>.cu), which a build compiles for the
 // formats its engine asked for (crit_formats.h; the Python calls take another format to a build of every one).
 #include "decode_gemv.h"
@@ -6,11 +6,10 @@
 #include "crit_formats.h"
 
 #include "crit_kcore/formats.cuh"
+#include "crit_kcore/instructions.cuh"
 
 namespace crit::kernels::decode_gemv {
 namespace {
-
-__global__ void hardware_kernel(int* out) { *out = CRIT_KCORE_HAS_E2M1_CVT; }
 
 // AWQ or GPTQ tensors into crit's INT4 rows (repack_int4): one thread a byte of codes (two inputs of a row), then one a
 // group of a row for its zero point and scale.
@@ -128,14 +127,6 @@ cudaError_t enqueue_repack_int4(int kind, const std::uint32_t* qweight, const st
   return cudaGetLastError();
 }
 
-int hardware_decode() {
-  int* found = nullptr;
-  int value = -1;
-  if (cudaMalloc(&found, sizeof(int)) != cudaSuccess) return -1;
-  hardware_kernel<<<1, 1>>>(found);
-  if (cudaMemcpy(&value, found, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) value = -1;
-  cudaFree(found);
-  return value;
-}
+int hardware_decode() { return (crit::kcore::instructions() & crit::kcore::kE2m1Conversion) != 0; }
 
 }  // namespace crit::kernels::decode_gemv

@@ -1,14 +1,59 @@
 """crit run serve: a packaged candidate served through crit serve before it is sealed, under a check attempt that
 settles when the server stops."""
 import json
+import os
 import threading
 import unittest
 import urllib.request
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_run_measure import MeasureFixture
-from crit.run import served
+from test_run_measure import ADAPTER, MeasureFixture
+from crit.run import measure, served
 from crit.run.records import read_json
+from crit_api.engine import ServedEngine
+from crit_core.engine import PLUGIN_CACHE
+from crit_core.native import STEP_PROBE
+from crit_plugins.rounds import CAPTURES
+
+# The scripted engine, which also writes what decides how its host loads an engine beside the model.
+TELLING = ADAPTER.replace(
+    "        Path(request['model_path']).with_name('host.pid').write_text(str(os.getpid()))\n",
+    "        Path(request['model_path']).with_name('host.pid').write_text(str(os.getpid()))\n"
+    "        Path(request['model_path']).with_name('host.json').write_text(json.dumps(\n"
+    f"            [os.environ.get(name) for name in {(CAPTURES, PLUGIN_CACHE, STEP_PROBE)!r}]))\n")
+
+
+class LoadedAlikeTests(MeasureFixture, unittest.TestCase):
+    """The commands that serve a candidate start its host with crit serve's environment
+    (crit_api.residency.host_environment), and leave their own process's alone."""
+
+    def host(self):
+        return json.loads(self.model.with_name("host.json").read_text(encoding="utf-8"))
+
+    def test_a_measured_engine_and_a_served_one_load_alike(self):
+        self.resolve()
+        candidate = self.served(adapter=TELLING)
+        expected = ["background", str(self.directory / ".plugin-cache"), None]
+        with patch.dict(os.environ):
+            for name in (CAPTURES, PLUGIN_CACHE, STEP_PROBE):
+                os.environ.pop(name, None)
+            before = dict(os.environ)
+            measure.measure(self.store, self.run_id, candidate)
+            self.assertEqual(self.host(), expected)
+
+            def ready(engine, port):
+                self.assertEqual(engine.candidate_id, candidate)
+                measure._request(port, {**self.case, "max_tokens": 4, "stream": True,
+                                        "stream_options": {"include_usage": True}}, 60)
+                stop.set()
+            stop = threading.Event()
+            served.serve(self.store, self.run_id, candidate, port=0, ready=ready, stop=stop)
+            self.assertEqual(self.host(), expected)
+            served.serve(self.store, self.run_id, candidate, port=0, ready=ready, stop=stop,
+                         variables={PLUGIN_CACHE: "", STEP_PROBE: "1"})   # the preflight's own
+            self.assertEqual(self.host(), ["background", "", "1"])
+            self.assertEqual(dict(os.environ), before)
 
 
 class RunServeTests(MeasureFixture, unittest.TestCase):
@@ -16,7 +61,7 @@ class RunServeTests(MeasureFixture, unittest.TestCase):
     def serve_in_thread(self, candidate):
         ready, stop, out = threading.Event(), threading.Event(), {}
 
-        def bound(port):
+        def bound(engine, port):
             out["port"] = port
             ready.set()
 
@@ -137,11 +182,15 @@ class CoreItemsTests(unittest.TestCase):
         self.assertEqual(item["state"], "failed")
         self.assertIn('expert-offload.misses chose "cpu" at load 1 and "link" at load 2', item["detail"])
         self.assertIn("crit plugins decisions PACKAGE", item["detail"])
-        # Alike, but measured: the next process may part
-        alike = self.items(first, first)["decisions_alike"]
-        self.assertEqual(alike["state"], "unverified")
-        self.assertIn("2 decisions measured at load, without the package's record: expert-offload.misses (load 1, 2)",
-                      alike["detail"])
+        # Alike, but measured, at these loads or by an earlier start here: another machine may part
+        kept = report(("expert-offload", "misses", "cpu", "kept"), ("rounds", "width-costs:rate", [1, 2], "recorded"))
+        for loads, count, named in (((first, first), 2, "expert-offload.misses (load 1, 2)"),
+                                    ((first, kept), 2, "expert-offload.misses (load 1, 2)"),
+                                    ((kept, kept), 1, "expert-offload.misses (load 1, 2)")):
+            alike = self.items(*loads)["decisions_alike"]
+            self.assertEqual(alike["state"], "unverified")
+            self.assertIn(f"{count} decisions measured on this machine, not in the package's record: {named}",
+                          alike["detail"])
         recorded = report(("expert-offload", "misses", "cpu", "recorded"))
         self.assertEqual(self.items(recorded, recorded)["decisions_alike"]["state"], "passed")
         self.assertEqual(self.items({"decisions": {"decisions": []}})["decisions_alike"]["state"], "passed")
@@ -282,47 +331,33 @@ class StartItemTests(unittest.TestCase):
 
 
 class WarmedTests(unittest.TestCase):
-    """Served.warmed: an engine loaded crit serve's way (its round captures and some warm requests after it opened,
-    telemetry load.warming) is measured once they are done, as a served engine's first requests come after them."""
+    """ServedEngine.warmed: a served engine (its round captures and some warm requests after it opened, telemetry
+    load.warming) is measured once they are done, as a user's later requests find it."""
 
-    def served(self):
-        found = served.Served.__new__(served.Served)
-        self.logged = []
-        found.log = self.logged.append
-        return found
+    def warmed(self, telemetry, **options):
+        """ServedEngine.warmed of an engine whose telemetry reports are telemetry()'s."""
+        engine = ServedEngine.__new__(ServedEngine)
+        engine.telemetry = lambda candidate_id=None: telemetry()
+        return engine.warmed(**{"poll": 0, **options})
 
     def test_waits_while_the_engine_warms_and_not_for_one_that_cannot_say(self):
         reports = [{"load": {"warming": True}}, {"load": {"warming": True}}, {"load": {"warming": False}},
                    {"load": {"warming": True}}]
 
-        class Engine:
-            def telemetry(self):
-                return reports.pop(0)
-        self.served().warmed(Engine(), poll=0)
+        self.assertTrue(self.warmed(lambda: reports.pop(0)))
         self.assertEqual(len(reports), 1, "it read until the engine had warmed, and no further")
-
-        class Silent:
-            asked = 0
-
-            def telemetry(self):
-                self.asked += 1
-                return None
-        silent = Silent()
-        self.served().warmed(silent, poll=0)
-        self.assertEqual(silent.asked, 3)
-
-        class Captured:   # an engine that captured in its load reports no warming
-            def telemetry(self):
-                return {"load": {}}
-        self.served().warmed(Captured(), poll=0)
+        silent = []
+        self.assertTrue(self.warmed(lambda: silent.append(None)))
+        self.assertEqual(len(silent), 3)
+        self.assertTrue(self.warmed(lambda: {"load": {}}))   # an engine that captured in its load
 
     def test_an_engine_that_never_ends_warming_is_measured_at_the_bound(self):
-        class Engine:
-            def telemetry(self):
-                return {"load": {"warming": True}}
-        found = self.served()
-        found.warmed(Engine(), seconds=0, poll=0)
-        self.assertIn("still captures its rounds", self.logged[0])
+        self.assertFalse(self.warmed(lambda: {"load": {"warming": True}}, seconds=0))
+        found = served.Served.__new__(served.Served)
+        logged = []
+        found.log = logged.append
+        found.warmed(SimpleNamespace(warmed=lambda: False))
+        self.assertIn("still captures its rounds", logged[0])
 
 
 class CloseItemTests(unittest.TestCase):

@@ -49,20 +49,21 @@ def release_cached_under(free_below, device="cuda"):
 
 
 def invariant_rows(projections):
-    """The most rows one matmul call of this projections plugin takes as decode rows, each row's bits those of the row
-    alone: its facts' row_invariance rows, at least DECODE_ROWS. A model plugin splits a step's decode rows (verify
-    windows included) into calls of at most this many; a longer call is prompt rows."""
+    """The most rows one matmul call of this projections plugin takes as decode rows whatever the matrix, each row's bits
+    those of the row alone: its facts' row_invariance rows, at least DECODE_ROWS. A model plugin that cuts a step's
+    decode rows (verify windows included) itself makes calls of at most this many; Core's RowGroups cuts them for each
+    matrix (projections:call-rows)."""
     facts = projections.facts() if callable(getattr(projections, "facts", None)) else {}
     rows = (facts.get("row_invariance") or {}).get("rows")
     return max(DECODE_ROWS, int(rows)) if rows else DECODE_ROWS
 
 def decode_call(rows, limit, plugin):
     """Refuse a decode call (prompt False) of more than `limit` rows: the projections slot multiplies decode rows in
-    calls of at most invariant_rows (crit_plugins.device.row_groups cuts them so) and a prompt chunk, of any length,
+    calls of at most the rows its kernel takes (crit_plugins.row_groups cuts them so) and a prompt chunk, of any length,
     with prompt True; a longer call without its phase is a caller's error, never taken as a prompt chunk."""
     if rows > limit:
         raise ValueError(f"{plugin}: a decode call of {rows} rows, past the {limit} a decode call holds: a prompt "
-                         "chunk is multiplied with prompt=True (crit_plugins.device.row_groups)")
+                         "chunk is multiplied with prompt=True (crit_plugins.row_groups)")
 
 
 # slot -> {method: what it takes and returns}: the device form a plugin running on a device adds to its host form.
@@ -108,7 +109,8 @@ DEVICE_EXTENSIONS = {
     # per-sequence state follows the round's slots. A plugin whose configuration can keep it out of a captured round
     # (a device expert cache over a file tier, a table read through Python) also has round_problems() -> [reason, ...]
     # ([] when it can be captured, no arguments), which the round driver asks before any capture (round_problems):
-    # a reason refuses the round, and the model decodes through step().
+    # a reason refuses the round, and the model decodes through step(). Where it takes the keyword `prompt`, a captured
+    # prompt chunk asks round_problems(prompt=True) instead: the reasons its prompt form cannot run in one.
     # A pool of a rounds:<slot> fact with a fixed number of round slots says how many as round_rows (an int);
     # crit_plugins.rounds.Rounds refuses rounds of more rows when it is built.
     # packed:<slot> (no methods of its own): the plugin's device form, and the pool it returns, also take a packed
@@ -116,6 +118,9 @@ DEVICE_EXTENSIONS = {
     # rows x (width + 1)); one configured so that it cannot says why through round_problems(packed=True). A driver
     # asked for packed rounds runs rectangular ones where a slot the model's verify calls lacks it
     # (crit_plugins.rounds.packed_problems).
+    # captures:<slot> (no methods of its own; the model plugin's is captures:model): the plugin's calls, prompt chunks
+    # and rounds alike, may be captured before any of them ran: what a call keeps for later ones it makes in a
+    # crit_plugins.memory.lasting() block (crit_plugins.graphs).
     "rounds:kv_cache": {
         "bind": "bind(slot, sequence, capacity): round slot `slot` holds `sequence`; its pages are reserved up to "
                 "`capacity` positions, so a captured round never allocates",
@@ -222,6 +227,27 @@ def _rank_of(value):
 _NEGATIVE_INFINITY = _rank_of(float("-inf"))   # a score at or below it may not be read
 
 
+JOB_ROWS = 4096   # the counts of the first table of prompt jobs
+_JOBS = {}        # (device, a table's counts) -> the table
+
+
+def prompt_job(device, tokens):
+    """The job a prompt GEMM kernel that takes a list of jobs reads for one matrix and `tokens` activation rows (uint8
+    [12]: matrix 0, first row 0, the count, each an int32). It is a row of a table the process keeps on the device, so
+    that no product launches a kernel to write its count."""
+    import torch
+    counts = max(JOB_ROWS, 1 << int(tokens).bit_length())
+    key = (str(device), counts)
+    if key not in _JOBS:
+        def table():
+            jobs = torch.zeros(counts, 3, dtype=torch.int32)
+            jobs[:, 2] = torch.arange(counts)
+            return jobs.to(device).view(torch.uint8)
+        from .memory import of
+        _JOBS[key] = of(device).process("device", f"prompt jobs of up to {counts - 1} rows", table)
+    return _JOBS[key][tokens]
+
+
 def topk_blocks(scores, k, positions=None, block_size=None):
     """The KV blocks each query reads under block-sparse attention (DEVICE_INTERFACES["attention"] forward's blocks,
     fact attention:blocks), chosen canonically from an indexer's scores: scores [tokens][blocks] (FP32 or wider; -inf
@@ -323,6 +349,15 @@ POOL_EXTENSIONS = {"rounds:kv_cache": "kv_cache", "prompts:kv_cache": "kv_cache"
                    "kv:keys": "kv_cache"}
 
 
+def device_key(device):
+    """One name a device, "cuda:0" for "cuda" where that is the current one: the key of what is kept once a device."""
+    import torch
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return str(device)
+
+
 def capturing():
     """Whether the current CUDA stream is capturing a graph: False where torch is not loaded or no CUDA device is
     (torch.cuda.is_current_stream_capturing raises without one), so device forms that also run on the CPU can ask."""
@@ -357,7 +392,13 @@ class StepBatch:
     (each row's phase: PREFILL, a prompt chunk however short, or DECODE, a decode token or a verify window), on the
     host as lists and on the device as tensors (`starts_t` int32, `positions_t` int64, `rows_t` int64: each token's
     row). A plugin reads a row's phase from here (prompt_row(), prompts), never from its length: a one-token prompt
-    chunk is a prompt row, a verify window of any width a decode row (docs/PLUGINS.md, a row's phase)."""
+    chunk is a prompt row, a verify window of any width a decode row (docs/PLUGINS.md, a row's phase).
+
+    span: each row is a span, tokens computed together that all see each other (attention:span) and that the
+    sequence's KV does not keep: a mixer block attends them through forward_span and writes nothing.
+
+    shared: what a plugin's calls of one pass over the batch make for one another, under the plugin's own key (a table
+    every layer reads). It goes with the pass: a batch filled again, or released, shares nothing."""
     sequences: list
     starts: list
     positions: list
@@ -366,9 +407,11 @@ class StepBatch:
     positions_t: object = field(default=None, repr=False)
     rows_t: object = field(default=None, repr=False)
     phases: tuple = field(default=(), repr=False)
+    span: bool = False
+    shared: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
-    def build(cls, rows, device):
+    def build(cls, rows, device, span=False):
         """A batch from rows of (sequence, first position, token count, phase), in the order the model packed them;
         phase is PREFILL or DECODE (crit_core.batch), the row's placement's: required, as no plugin may infer it."""
         import torch
@@ -387,11 +430,15 @@ class StepBatch:
             positions += range(first, first + count)
             row_of += [r] * count
             phases.append(phase)
-        batch = cls(sequences, starts, positions, device, phases=tuple(phases))
+        batch = cls(sequences, starts, positions, device, phases=tuple(phases), span=bool(span))
         batch.starts_t = torch.tensor(starts, dtype=torch.int32, device=device)
         batch.positions_t = torch.tensor(positions, dtype=torch.int64, device=device)
         batch.rows_t = torch.tensor(row_of, dtype=torch.int64, device=device)
         return batch
+
+    def release(self):
+        """The pass over the batch is done: what its calls shared goes, before a capture of the pass ends."""
+        self.shared.clear()
 
     @property
     def rows(self):
@@ -493,11 +540,13 @@ class RoundBatch(StepBatch):
         columns [rows][width + 1] (its input tokens), both device tensors; capture-safe. Returns the batch. fresh: the
         frontier and the columns are the caller's own, which nothing changes while the batch is read (tensors made for
         the call, or a buffer written only after the batch's last reader), so the batch reads contiguous int64
-        columns as its tokens and, one column a row, the frontier as its positions, with no launch."""
+        columns as its tokens and, one column a row, the frontier as its positions, with no launch; release() lets
+        them go."""
         if not 1 <= rows <= self.rows_max or not 0 <= width <= self.widest:
             raise ValueError(f"a round of 1..{self.rows_max} rows at width 0..{self.widest}")
         cols = width + 1
         n = rows * cols
+        self.shared.clear()
         self._count, self.width, self.packed, self.total = rows, width, False, n
         import torch
         given = columns[:rows, :cols]
@@ -519,6 +568,11 @@ class RoundBatch(StepBatch):
         self.counts_t = self.column_t = None
         return self
 
+    def release(self):
+        """The pass over the batch is done: it holds the caller's own tensors (a fresh fill's) no longer."""
+        super().release()
+        self.tokens_t = self.positions_t = self.columns_t = self.frontier_t = None
+
     def fill_packed(self, rows, width, frontier, columns, counts, total):
         """A packed round of `rows` rows at `width` drafts and `total` tokens (a host int: the captured bucket): row r's
         first counts[r] columns ([rows] int64 on the device, each in 1 .. width + 1, together `total`) of columns
@@ -528,6 +582,7 @@ class RoundBatch(StepBatch):
         if not 1 <= rows <= self.rows_max or not 0 <= width <= self.widest or not rows <= n <= rows * cols:
             raise ValueError(f"a packed round of 1..{self.rows_max} rows at width 0..{self.widest} holds rows .. "
                              f"rows x (width + 1) tokens, not {total}")
+        self.shared.clear()
         self._count, self.width, self.packed, self.total = rows, width, True, n
         counts = counts[:rows]
         ends = self._ends[:rows]
@@ -648,7 +703,7 @@ class PromptBatch(StepBatch):
         self.bucket = bucket
 
     def fill(self, bucket, sequence, frontier, tokens, derive=True, before=()):
-        """The chunk `tokens` (host ints; empty: padding only, as a capture's warm-ups run) of `sequence` from position
+        """The chunk `tokens` (host ints; empty: padding only, as a capture's runs have it) of `sequence` from position
         `frontier`, padded to `bucket` tokens: one copy from pinned staging (it waits for the previous copy out of it
         to finish first), then derive() unless `derive` is false (a captured chunk derives inside its graph). before:
         the sequence's ids ahead of the chunk (host ints, oldest first; the last `history` of them are kept). Outside
@@ -658,6 +713,7 @@ class PromptBatch(StepBatch):
             raise ValueError(f"a chunk of {count} tokens in a bucket of {bucket} (at most {self.tokens_max})")
         if bucket != self.bucket:
             self._use(bucket)
+        self.shared.clear()
         self.sequence, self.frontier, self.count = sequence, frontier, count
         self.sequences[0] = sequence
         self.positions = range(frontier, frontier + bucket)
@@ -679,7 +735,9 @@ class PromptBatch(StepBatch):
         return self
 
     def derive(self):
-        """positions_t (frontier + i) and valid_t (i < count) from frontier_t and count_t, on the device; capture-safe."""
+        """positions_t (frontier + i) and valid_t (i < count) from frontier_t and count_t, on the device; capture-safe.
+        A chunk's pass starts here: what a stage_prompt() before it shared was made from the last chunk's."""
+        self.shared.clear()
         self.torch.add(self._columns, self.frontier_t, out=self.positions_t)
         self.torch.lt(self._columns, self.count_t, out=self.valid_t)
 
@@ -703,14 +761,37 @@ class PromptBatch(StepBatch):
         return True
 
 
-def row_groups(batch, decode_rows):
-    """[(first, end, prompt)]: the calls a step's matrices multiply a StepBatch, RoundBatch or PromptBatch in, by each
-    row's phase (StepBatch.prompt_row), never its length: a prompt chunk alone with prompt=True (a one-token chunk
-    too), decode tokens (decode rows, verify windows of any width, a round's columns) in runs of up to `decode_rows`
-    (invariant_rows(projections)) with prompt=False, cut as a captured round cuts its columns, so each row has the bits
-    it has alone, in a step as in a round (docs/PLUGINS.md, a row's phase)."""
+class SpanBatch(PromptBatch):
+    """One sequence's span of `length` tokens (StepBatch.span) for a captured graph at fixed device addresses: a
+    PromptBatch whose tokens are all real and all see each other, from position frontier_t on. place() names the
+    sequence and the span's first position; the pools' stage_prompt then gives the attention the pages before the span
+    and takes none for it (count is 0: nothing of a span enters the KV). tokens_t holds no ids: a model's tokens are its
+    own, often known on the device alone."""
+
+    def __init__(self, length, device):
+        super().__init__(length, device)
+        self.span, self.length = True, length
+        self.count_t = self.torch.full((1,), length, dtype=self.torch.int64, device=device)
+        self.last_t = self.count_t - 1
+        self.place(None, 0)
+
+    def place(self, sequence, frontier):
+        """The span of `sequence` (None: no sequence, as a capture's runs have it) from position `frontier`, outside the
+        graph; the pass derives its positions (derive()) inside it."""
+        return self.fill(self.length, sequence, frontier, (), derive=False)
+
+
+def row_groups(batch, decode_rows=None):
+    """[(first, end, prompt)]: the tokens of a StepBatch, RoundBatch or PromptBatch a step's matrices multiply apart, by
+    each row's phase (StepBatch.prompt_row), never its length: a prompt chunk alone with prompt=True (a one-token chunk
+    too), decode tokens (decode rows, verify windows of any width, a round's columns) in runs with prompt=False. A run
+    is as long as the step has decode tokens beside each other, which crit_plugins.row_groups.RowGroups cuts into calls
+    for each matrix; with decode_rows (invariant_rows(projections)), of at most that many rows, the calls themselves
+    for every matrix. Each row then has the bits it has alone, in a step as in a round (docs/PLUGINS.md, a row's
+    phase)."""
     if getattr(batch, "prompt", False):   # a captured prompt chunk: one chunk, its bucket's rows
         return [(0, batch.tokens_t.shape[0], True)]
+    decode_rows = decode_rows or batch.tokens
     if batch.round:
         return [(first, min(first + decode_rows, batch.tokens), False) for first in range(0, batch.tokens, decode_rows)]
     groups, run = [], None

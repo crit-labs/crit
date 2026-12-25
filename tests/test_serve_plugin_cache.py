@@ -1,6 +1,7 @@
-"""crit serve gives its engines' plugins a lasting cache folder (crit_core.engine.PLUGIN_CACHE): plugin-cache under
-crit's cache home unless the environment names one, an empty value keeping none. It keeps what it offers for a package
-(crit_api.engine.package_capabilities) between starts, asked again when a file it was read from changes."""
+"""What an engine's host process starts with has one home (crit_api.residency.host_environment): when its rounds are
+captured, the lasting cache folder of its plugins and crit's own variables for it, whoever serves the engine. crit serve
+keeps what it offers for a package (crit_api.engine.package_capabilities) between starts, asked again when a file it was
+read from changes."""
 import os
 import tempfile
 from pathlib import Path
@@ -11,30 +12,58 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 for _folder in ("inference/core/python", "api", "kernels", "cli"):
     sys.path.insert(0, str(ROOT / _folder))
-from crit_api.cli import captures, plugin_cache  # noqa: E402
-from crit_core.engine import PLUGIN_CACHE  # noqa: E402
+from crit.process.ownership import RuntimeOwnership  # noqa: E402
+from crit_api import residency  # noqa: E402
+from crit_core.engine import KEPT_FILES, PLUGIN_CACHE  # noqa: E402
+from crit_core.native import STEP_PROBE  # noqa: E402
+from crit_plugins.rounds import CAPTURES  # noqa: E402
 
 
-class PluginCacheTests(unittest.TestCase):
-    def test_serve_keeps_plugin_files_under_crits_cache_home(self):
+class HostEnvironmentTests(unittest.TestCase):
+    def environment(self, given=None, **options):
+        """host_environment(**options) where this process's own environment holds only `given` of crit's variables."""
         with mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": "/caches/crit"}):
-            os.environ.pop(PLUGIN_CACHE, None)
-            self.assertEqual(Path(plugin_cache()), Path("/caches/crit/plugin-cache"))
-            self.assertEqual(Path(os.environ[PLUGIN_CACHE]), Path("/caches/crit/plugin-cache"))
+            for name in (PLUGIN_CACHE, CAPTURES, KEPT_FILES, STEP_PROBE):
+                os.environ.pop(name, None)
+            os.environ.update(given or {})
+            before = dict(os.environ)
+            found = residency.host_environment(**options)
+            self.assertEqual(dict(os.environ), before, "this process's environment is left alone")
+        return found
 
-    def test_a_given_folder_or_none_stays(self):
-        for given in ("/elsewhere", ""):
-            with mock.patch.dict(os.environ, {PLUGIN_CACHE: given}):
-                self.assertEqual(plugin_cache(), given)
+    def test_rounds_are_captured_after_the_engine_is_ready_unless_the_user_says_otherwise(self):
+        self.assertEqual(self.environment()[CAPTURES], "background")
+        self.assertEqual(self.environment({CAPTURES: ""})[CAPTURES], "background")
+        self.assertEqual(self.environment({CAPTURES: "load"})[CAPTURES], "load")
 
+    def test_plugin_files_are_kept_under_crits_cache_home_or_the_servers_folder_unless_the_user_names_one(self):
+        self.assertEqual(Path(self.environment()[PLUGIN_CACHE]), Path("/caches/crit/plugin-cache"))
+        run = Path("runs") / "run-a" / ".plugin-cache"
+        self.assertEqual(self.environment(plugin_cache=run)[PLUGIN_CACHE], str(run))
+        for own in ("", "/srv/stores"):   # empty: no cache
+            self.assertEqual(self.environment({PLUGIN_CACHE: own}, plugin_cache=run)[PLUGIN_CACHE], own)
 
-class CapturesTests(unittest.TestCase):
-    def test_serve_captures_rounds_after_it_is_ready_unless_told_otherwise(self):
-        with mock.patch.dict(os.environ, {}):
-            os.environ.pop("CRIT_CAPTURES", None)
-            self.assertEqual(captures(), "background")
-        with mock.patch.dict(os.environ, {"CRIT_CAPTURES": "load"}):
-            self.assertEqual(captures(), "load")
+    def test_crits_own_variables_go_over_everything(self):
+        found = self.environment({PLUGIN_CACHE: "/srv/stores"}, variables={PLUGIN_CACHE: "", STEP_PROBE: 1})
+        self.assertEqual((found[PLUGIN_CACHE], found[STEP_PROBE]), ("", "1"))
+        self.assertNotIn(KEPT_FILES, found)
+
+    def test_every_host_of_a_runtime_starts_with_it(self):
+        for one_process in (False, True):
+            with self.subTest(one_process=one_process), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(residency, "guarded_tree") as started, \
+                    mock.patch.object(residency, "Supervisor"), mock.patch.object(residency, "write_json"):
+                owner = RuntimeOwnership(folder)
+                runtime = residency.ResidentRuntime(owner, 0, 0, one_process, "stores", {STEP_PROBE: "1"})
+                with mock.patch.object(owner, "update"):
+                    for _ in range(2):   # the second is a fresh host for a reload
+                        runtime.start()
+                        runtime.log.close()
+                        runtime.tree = None
+                kept = runtime.kept_files() if one_process else None
+                expected = residency.host_environment("stores", {STEP_PROBE: "1"}, kept)
+                self.assertEqual([call.kwargs["env"] for call in started.call_args_list], [expected] * 2)
+                self.assertEqual(expected.get(KEPT_FILES), str(kept) if one_process else None)
 
 
 class KeptCapabilitiesTests(unittest.TestCase):

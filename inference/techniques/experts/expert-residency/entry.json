@@ -10,7 +10,7 @@
     "provides": [
       "Byte-bounded ready-object cache with leases and settled-only eviction",
       "Fixed-slot complete-component upload/publication and protected uses",
-      "C++ slot generations, upload/use identities and sequence exhaustion guards",
+      "Slot generations and upload and use identities, so a stale ticket or receipt is refused",
       "Phase-aware population/read-only reuse with protected reads that preserve replacement ages",
       "Compatible-layout bank budgets including guards/alignment and dual-contiguous component copy runs",
       "Original-demand occurrence/unique counts with caller-measured phase/mode transfer and synchronization costs"

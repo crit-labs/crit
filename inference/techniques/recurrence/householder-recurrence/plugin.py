@@ -1,5 +1,5 @@
 """householder-recurrence: the recurrence slot of gated DeltaProduct layers (code/householder.py)."""
-from .householder.householder import HouseholderPool, HouseholderRecurrence, device_states, sub_tokens  # noqa: F401
+from .householder.householder import HouseholderPool, HouseholderRecurrence, device_states  # noqa: F401
 
 
 def create(context, options, parts):

@@ -66,10 +66,6 @@ class ExactnessTests(unittest.TestCase):
         self.assertEqual(block.exactness(), {"decode": "row-exact", "prompt": "repeatable"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class WorkspaceTests(unittest.TestCase):
     def test_the_selection_scores_into_one_size_whatever_the_step_holds(self):
         # Sized to each step's tokens and blocks, the kernel's buffer took a new size at every prompt chunk of a
@@ -88,3 +84,7 @@ class WorkspaceTests(unittest.TestCase):
         # a bound below one token's scores (a test's score_bytes of 1: a token a group) still holds that token's
         block.score_bytes = 1
         self.assertEqual(block._workspace("cpu", 16).numel(), 16)
+
+
+if __name__ == "__main__":
+    unittest.main()

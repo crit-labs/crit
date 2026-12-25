@@ -3,6 +3,7 @@ NVFP4 codes and scales round trip, and each row's result is the same alone and i
 (built on this GPU, with the engine's tuning or the default knobs) and on the torch fallbacks; draft-only re-encoding
 gives the FP64 codec's codes."""
 import struct
+from pathlib import Path
 import unittest
 import unittest.mock
 
@@ -23,6 +24,10 @@ class DeviceMatrixTests(PluginTestCase):
         self.torch = __import__("torch") if self.device() else None
         if self.device() != "cuda":
             self.skipTest("FP8 and NVFP4 matrices multiply on CUDA (cuBLASLt)")
+        import importlib
+        from crit_plugins.assemble import load_module
+        self.quantizers = importlib.import_module(
+            load_module(self.registry()["quantized-projections"]).device_matrices.__package__ + ".quantizers")
         self.plugin = self.assemble()["projections"]
         g = self.torch.Generator().manual_seed(5)
         self.w = self.torch.randn(96, 256, generator=g).cuda() * 0.1
@@ -33,8 +38,8 @@ class DeviceMatrixTests(PluginTestCase):
         from crit_plugins.assemble import load_module
         codec = load_module(self.registry()["quantized-projections"]).device_matrices
         global_scale = 448.0 * 6.0 / float(self.w.abs().max())
-        codes, scales = codec.nvfp4_rows(self.w, global_scale)
-        linear = codec.from_blocked(scales, 96, 16)
+        codes, scales = self.quantizers.nvfp4_rows(self.w, global_scale)
+        linear = self.quantizers.from_blocked(scales, 96, 16)
         return codec, {"weight": codes.view(self.torch.uint8), "scale": linear.view(self.torch.uint8),
                        "global_scale": self.torch.tensor(global_scale), "input_scale": self.torch.tensor(448.0 * 6.0 / 4.0)}
 
@@ -73,7 +78,7 @@ class DeviceMatrixTests(PluginTestCase):
             tensor = plugin.load({"weight": stored, "scale": scale.max()}, "fp8:tensor")
             self.assertEqual(tuple(plugin.matmul(self.x, tensor, prompt=long_call(self.x, plugin)).shape), (7, 96))
             self.assertEqual(plugin.facts()["decode_activations"], {"fp8": "fp8" if decode == "prompt" else "bf16"})
-            self.assertIn(plugin.facts()["decode_paths"]["fp8"][0], ("mma", "dot", "gemv", "cublaslt", "torch"))
+            self.assertIn(plugin.facts()["decode_paths"]["fp8"][0], ("mma_fp8", "mma", "dot", "gemv", "cublaslt", "torch"))
 
     def test_mxfp8_matrices_multiply_as_their_exact_values_in_decode_and_prompt_rows(self):
         torch = self.torch
@@ -210,10 +215,10 @@ class DeviceMatrixTests(PluginTestCase):
         values = codec.dense(m)
         self.assertLess(float((values - self.w).abs().max()), float(self.w.abs().max()) / 6 + 1e-6)
         # Prompt rows: the activations as matmul encodes them, decoded: the product of the two decoded operands.
-        x = self.torch.randn(20, 256, generator=self.torch.Generator().manual_seed(7)).cuda()
-        codes, scales = codec.nvfp4_rows(x, m.tensors["input_scale"])
-        decoded = (codec.decode_e2m1(codes.view(self.torch.uint8)).view(20, -1, 16)
-                   * codec.from_blocked(scales, 20, 16).float()[..., None]).reshape(20, 256) / m.tensors["input_scale"]
+        x = self.torch.randn(20, 256, generator=self.torch.Generator().manual_seed(7)).cuda().to(self.torch.bfloat16)
+        codes, scales = self.quantizers.nvfp4_rows(x, m.tensors["input_scale"])
+        decoded = (self.quantizers.decode_e2m1(codes.view(self.torch.uint8)).view(20, -1, 16)
+                   * self.quantizers.from_blocked(scales, 20, 16).float()[..., None]).reshape(20, 256) / m.tensors["input_scale"]
         exact = decoded @ values.t()
         found = self.plugin.matmul(x, m, prompt=long_call(x, self.plugin)).float()
         self.assertLess(float((found - exact).abs().max() / exact.abs().max()), 0.01)
@@ -251,21 +256,21 @@ class DeviceMatrixTests(PluginTestCase):
         codec, stored = self.nvfp4_weight()
         plugin = self.assemble(options={"activations": "bf16", "prompt_gemm": "fixed_tiles"})["projections"]
         x = torch.randn(300, 256, generator=torch.Generator().manual_seed(13)).cuda().to(torch.bfloat16)
-        for m in (plugin.load({"weight": self.w}, "bf16"), plugin.load(stored, "nvfp4")):
-            whole = plugin.matmul(x, m, prompt=long_call(x, plugin))
-            for first, rows in ((0, 17), (7, 40), (100, 200)):   # more rows than a decode call takes
-                self.assertTrue(torch.equal(plugin.matmul(x[first:first + rows].clone(), m,
-                                                          prompt=long_call(x[first:first + rows].clone(), plugin)), whole[first:first + rows]),
-                                (m.format, first, rows))
-        self.assertEqual(plugin.facts()["row_invariance"], {"rows": 16, "prompt_rows": True,
-                                                             "prompt_exact": False})
+        loaded = plugin.load({"weight": self.w}, "bf16"), plugin.load(stored, "nvfp4")
+        for m in loaded:
+            whole = plugin.matmul(x, m, prompt=True)
+            for first, rows in ((0, 17), (7, 40), (100, 200)):
+                self.assertTrue(torch.equal(plugin.matmul(x[first:first + rows].clone(), m, prompt=True),
+                                            whole[first:first + rows]), (m.format, first, rows))
+        took = min(map(plugin.call_rows, loaded))   # 64 on mma-rows' tile
+        self.assertEqual(plugin.facts()["row_invariance"], {"rows": took, "prompt_rows": True, "prompt_exact": False})
         # One matrix through cuBLAS for its prompt rows, and the facts no longer promise them.
         mixed = self.assemble(options={"activations": "bf16", "prompt_gemm": "fixed_tiles",
                                        "prompt_roles": "gate_up=fp8"})["projections"]
         mixed.load(stored, "nvfp4")
         self.assertTrue(mixed.facts()["row_invariance"]["prompt_rows"])
         mixed.load(stored, "nvfp4", role="gate_up")
-        self.assertEqual(mixed.facts()["row_invariance"], {"rows": 16, "prompt_rows": False, "prompt_exact": False})
+        self.assertEqual(mixed.facts()["row_invariance"], {"rows": took, "prompt_rows": False, "prompt_exact": False})
 
     def test_a_matrix_of_the_wrong_shape_is_refused(self):
         with self.assertRaisesRegex(ValueError, "one scale per output row"):
@@ -327,18 +332,19 @@ class DeviceMatrixTests(PluginTestCase):
         codec, stored = self.nvfp4_weight()
         plugin = self.assemble(options={"decode_rows": 8, "gemv": "native"})["projections"]   # the tile: test_tiles
         m = plugin.load(stored, "nvfp4")
-        self.assertEqual((m.decode_rows, plugin.facts()["row_invariance"]["rows"]), (8, 8))
+        self.assertEqual((plugin.call_rows(m), plugin.facts()["row_invariance"]["rows"]), (8, 8))
         for weight_only in (plugin.load({"weight": self.w}, "bf16"),
                             self.assemble(options={"decode_rows": 12, "activations": "bf16"})["projections"].load(
                                 stored, "nvfp4")):
             self.assertEqual(weight_only.decode_rows, 8 if weight_only.format == "bf16" else 12)
-        x = torch.randn(9, 256, generator=torch.Generator().manual_seed(15)).cuda().to(torch.bfloat16)
+        x = torch.randn(20, 256, generator=torch.Generator().manual_seed(15)).cuda().to(torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "a decode call of 9 rows, past the 8"):
+            plugin.matmul(x[:9], m, prompt=False)
         from crit_plugins.assemble import load_module
         matrices = load_module(self.registry()["quantized-projections"]).device_matrices
-        self.assertTrue(torch.equal(plugin.matmul(x, m,
-                                                  prompt=long_call(x, plugin)), matrices._prompt_rows(x, m, None)))   # 9 rows: prompt rows
-        for rows in (7, 17):
-            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "8 to 16 rows"):
+        self.assertTrue(torch.equal(plugin.matmul(x, m, prompt=True), m.paths["prompt"][-1].run(x, m, None)))
+        for rows in (7, 65):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "8 to 64 rows"):
                 matrices.load(stored, "nvfp4", "cuda", decode_rows=rows)
 
     def test_fixed_tile_prompt_gemms_give_a_row_the_same_result_whatever_rows_share_them(self):
@@ -475,9 +481,10 @@ class DeviceMatrixTests(PluginTestCase):
         for name in ("decode-gemv", "fixed-tile-gemm"):
             self.assertIn(name, record)
             self.assertIn(record[name]["source"], ("tuned", "built", "fallback"))
-            if record[name]["source"] != "fallback":   # built with the engine's tuning where it has one for the kernel
-                tuning = kernels.tuning_file(name)
-                self.assertEqual(record[name]["source"], "tuned" if tuning else "built", record[name])
+            if record[name]["source"] != "fallback":   # built with the engine's tuning for the kernel or a shipped one
+                tuning, shipped = kernels.tuning_file(name), record[name].get("shipped")
+                self.assertEqual(record[name]["source"], "tuned" if tuning or shipped else "built", record[name])
+                self.assertTrue(shipped is None or Path(shipped).is_file(), record[name])
                 self.assertEqual(record[name].get("tuning"), str(tuning) if tuning else None)
             self.assertIn("quantized-projections", record[name]["plugins"])
 
@@ -587,7 +594,7 @@ class DraftEncodingTests(PluginTestCase):
         from crit_plugins.assemble import load_module
         self.torch = torch
         module = load_module(self.registry()["quantized-projections"])
-        self.matrices, self.codec = module.device_matrices, module.nvfp4
+        self.matrices, self.reencoding, self.codec = module.device_matrices, module.reencoding, module.nvfp4
 
     def weight(self):
         """40 x 96 BF16 values: g = 2^10 exactly (amax 2.625), a block of E2M1 ties (6, then every midpoint, both
@@ -621,7 +628,7 @@ class DraftEncodingTests(PluginTestCase):
                                         fp8.double() * scale.double()[:, None]),
                                        ({"weight": fp8, "scale": scale.max()}, "fp8:tensor",
                                         fp8.double() * float(scale.max()))):
-            found, kind = self.matrices.reencode(stored, format, "nvfp4", self.where)
+            found, kind = self.reencoding.reencode(stored, format, "nvfp4", self.where)
             self.assertEqual(kind, "nvfp4")
             g = float(found["global_scale"])
             amax = float(values.abs().max())
@@ -642,7 +649,7 @@ class DraftEncodingTests(PluginTestCase):
     def test_fp8_re_encoding_gives_e4m3_codes_and_a_row_scale(self):
         torch = self.torch
         w = self.weight()
-        found, kind = self.matrices.reencode({"weight": w}, "bf16", "fp8", self.where)
+        found, kind = self.reencoding.reencode({"weight": w}, "bf16", "fp8", self.where)
         self.assertEqual(kind, "fp8:channel")
         codes, scale = found["weight"].view(torch.uint8).cpu().tolist(), found["scale"].cpu().tolist()
         for n, row in enumerate(self.rows(w)):
@@ -654,15 +661,15 @@ class DraftEncodingTests(PluginTestCase):
         torch = self.torch
         w = self.weight()
         with self.assertRaisesRegex(ValueError, "does not re-encode to fp8"):
-            self.matrices.reencode({"weight": w[:, :32].to(torch.uint8), "scale": torch.ones(40, 2)}, "nvfp4", "fp8")
+            self.reencoding.reencode({"weight": w[:, :32].to(torch.uint8), "scale": torch.ones(40, 2)}, "nvfp4", "fp8")
         with self.assertRaisesRegex(ValueError, "re-encodes to nvfp4, fp8, not 'int4'"):
-            self.matrices.reencode({"weight": w}, "bf16", "int4")
+            self.reencoding.reencode({"weight": w}, "bf16", "int4")
         with self.assertRaisesRegex(ValueError, "multiple of 16 columns"):
-            self.matrices.reencode({"weight": w[:, :40]}, "bf16", "nvfp4")
+            self.reencoding.reencode({"weight": w[:, :40]}, "bf16", "nvfp4")
         bad = w.clone()
         bad[4, 4] = float("inf")
         with self.assertRaisesRegex(ValueError, "non-finite"):
-            self.matrices.reencode({"weight": bad}, "bf16", "nvfp4")
+            self.reencoding.reencode({"weight": bad}, "bf16", "nvfp4")
 
     def test_a_draft_only_matrix_multiplies_as_its_codec_values_and_the_facts_record_the_group(self):
         torch = self.torch
@@ -693,7 +700,7 @@ class DraftEncodingTests(PluginTestCase):
         with self.assertRaisesRegex(ValueError, "re-encodes bf16 to nvfp4, not bf16 to fp8:channel"):
             plugin.load({"weight": w[:32]}, "bf16", role="mtp.gate_up", encode="fp8")   # a shape FP8 takes
         # The same role's matrices stored in another format are a group of their own.
-        fp8 = plugin.load(self.matrices.reencode({"weight": w}, "bf16", "fp8")[0], "fp8:channel", role="mtp.gate_up",
+        fp8 = plugin.load(self.reencoding.reencode({"weight": w}, "bf16", "fp8")[0], "fp8:channel", role="mtp.gate_up",
                           encode="nvfp4")
         self.assertEqual(fp8.format, "nvfp4")
         self.assertEqual(plugin.facts()["draft_encoding"]["mtp.gate_up:fp8:channel"]["encoded"], "nvfp4")
@@ -715,7 +722,7 @@ class DraftEncodingTests(PluginTestCase):
         self.addCleanup(kernels.use_quality_mode, None)
         torch = self.torch
         w = self.weight().to(self.where)[:32]   # cuBLASLt: rows % 16
-        codes = self.matrices.reencode({"weight": w}, "bf16", "fp8")[0]
+        codes = self.reencoding.reencode({"weight": w}, "bf16", "fp8")[0]
         size = {"stored": "bf16", "encoded": "fp8:channel", "matrices": 1, "stored_bytes": 32 * 96 * 2,
                 "encoded_bytes": 32 * 96 + 32 * 4}
         for mode, options, chosen in ((None, {}, None), ("preserve", {}, None), ("speed", {"head": "stored"}, None),
@@ -762,71 +769,48 @@ class DraftEncodingTests(PluginTestCase):
             self.assemble(options={"head": "fp4"})
 
     def test_a_kept_trunk_matrix_is_read_back_as_encoded_under_its_key(self):
-        # A target matrix re-encoded at load is kept in the host's cache under the key the model plugin gives and read
-        # back at the next load, byte for byte; another key (another stored matrix) is encoded again, and no key or no
-        # cache folder keeps nothing.
-        import os
-        import tempfile
+        # A target matrix re-encoded at load is kept in the start's cache (context.prepared) under the key the model
+        # plugin gives, and a later start takes it, byte for byte, from its shape alone: fetch, which reads the stored
+        # tensors, is called only where they are encoded: for another key (another stored matrix), for no key and
+        # without a cache folder, where nothing is kept.
         from crit_plugins import kernels
         self.addCleanup(kernels.use_quality_mode, None)
         kernels.use_quality_mode("speed")
-        torch = self.torch
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        for name, value in (("CRIT_PLUGIN_CACHE_LEDGER", os.path.join(folder.name, "ledger.json")),
-                            ("CRIT_DISK_FLOOR_GIB", "0")):
-            self.addCleanup(os.environ.__setitem__, name, os.environ[name]) if name in os.environ \
-                else self.addCleanup(os.environ.pop, name, None)
-            os.environ[name] = value
-        w = self.weight().to(self.where)
+        torch, cache, w = self.torch, self.cache_folder(), self.weight().to(self.where)
 
-        def loaded(key, cache=folder.name):
-            plugin = self.assemble(options={"head": "fp8"})["projections"]
-            plugin.cache = cache
-            found = [plugin.load({"weight": w}, "bf16", role="o", key=key),   # 40 rows, padded to 48
-                     plugin.load({"weight": w[:32]}, "bf16", role="head", key=key and [key, "head"])]
-            plugin.kept_written()   # written on a thread of their own
-            return found, plugin.facts().get("kept_encodings")
-        first, kept = loaded(["o", 1])
-        self.assertEqual(kept, {"kept": 2})
-        again, restored = loaded(["o", 1])
-        self.assertEqual(restored, {"restored": 2})
-        for a, b in zip(first, again):
-            self.assertEqual((a.format, a.rows, a.out_rows), (b.format, b.rows, b.out_rows))
-            for name in a.tensors:
-                if hasattr(a.tensors[name], "view"):
-                    self.assertEqual(a.tensors[name].device, b.tensors[name].device, name)
-                    self.assertTrue(torch.equal(a.tensors[name].view(torch.uint8), b.tensors[name].view(torch.uint8)))
-        self.assertEqual(loaded(["o", 2])[1], {"kept": 2})
-        self.assertIsNone(loaded(None)[1])
-        self.assertIsNone(loaded(["o", 1], cache=None)[1])
-        # fetch: the stored tensors are read only where they are needed. A kept head is read back from its shape
-        # alone; the padded matrix (its zero rows are encoded with it) and a matrix kept for no key read them.
-        fetched = []
+        def loaded(key, cache=cache, after=None):
+            start, fetched = self.started(cache, after), []
+            plugin = self.assemble(options={"head": "fp8"}, context=start)["projections"]
 
-        def lazily(key, rows=32, role="head"):
-            plugin = self.assemble(options={"head": "fp8"})["projections"]
-            plugin.cache = folder.name
-            meta = {"weight": torch.empty(rows, w.shape[1], dtype=w.dtype, device="meta")}
-            return plugin.load(meta, "bf16", role=role, key=key,
-                               fetch=lambda: fetched.append(role) or {"weight": w[:rows]})
-        lazy = lazily([["o", 1], "head"])
-        self.assertEqual(fetched, [], "a kept matrix is read back without its stored tensors")
-        for name in again[1].tensors:
-            if hasattr(lazy.tensors[name], "view"):
-                self.assertTrue(torch.equal(lazy.tensors[name].view(torch.uint8),
-                                            again[1].tensors[name].view(torch.uint8)))
-        lazily([["o", 3], "head"])
-        self.assertEqual(fetched, ["head"], "a matrix kept for no key is read and encoded")
-        lazily(["o", 1], rows=40, role="o")
-        self.assertEqual(fetched, ["head", "o"])
+            def matrix(role, rows, key):
+                meta = {"weight": torch.empty(rows, w.shape[1], dtype=w.dtype, device="meta")}
+                return plugin.load(meta, "bf16", role=role, key=key,
+                                   fetch=lambda: fetched.append(role) or {"weight": w[:rows]})
+            found = [matrix("o", 40, key), matrix("head", 32, key and [key, "head"])]   # 40 rows, padded to 48
+            start.prepared.wait()   # written on a thread of its own
+            return found, fetched, start.prepared.report().get("quantized-projections"), start
+        first, fetched, kept, start = loaded(["o", 1])
+        self.assertEqual((fetched, kept), (["o", "head"], {"kept": 2}))
+        for after in (None, start):   # read on demand, and ahead in the first start's order
+            again, fetched, found, _ = loaded(["o", 1], after=after)
+            self.assertEqual((fetched, found), ([], {"found": 2}))
+            for a, b in zip(first, again):
+                self.assertEqual((a.format, a.rows, a.out_rows), (b.format, b.rows, b.out_rows))
+                for name in a.tensors:
+                    if hasattr(a.tensors[name], "view"):
+                        self.assertEqual(a.tensors[name].device, b.tensors[name].device, name)
+                        self.assertTrue(torch.equal(a.tensors[name].view(torch.uint8),
+                                                    b.tensors[name].view(torch.uint8)))
+        self.assertEqual(loaded(["o", 2])[1:3], (["o", "head"], {"kept": 2}))
+        self.assertEqual(loaded(None)[1:3], (["o", "head"], None))
+        self.assertEqual(loaded(["o", 1], cache=None)[1:3], (["o", "head"], {"no cache folder": 2}))
 
     def test_16_bit_trunk_matrices_are_held_in_fp8_in_quality_mode_speed_and_as_stored_otherwise(self):
         from crit_plugins import kernels
         self.addCleanup(kernels.use_quality_mode, None)
         torch = self.torch
         w = self.weight().to(self.where)
-        codes = self.matrices.reencode({"weight": w[:32]}, "bf16", "fp8")[0]
+        codes = self.reencoding.reencode({"weight": w[:32]}, "bf16", "fp8")[0]
         for mode, options, chosen in ((None, {}, None), ("preserve", {}, None), ("speed", {"trunk": "stored"}, None),
                                       ("speed", {}, "trunk auto in quality mode speed"),
                                       ("preserve", {"trunk": "fp8"}, "the trunk option")):
@@ -898,7 +882,7 @@ class DraftEncodingTests(PluginTestCase):
         router = plugin.load({"weight": w[:32]}, "bf16", role="router")
         self.assertEqual((down.format, odd.format, head.format, router.format), ("nvfp4",) * 3 + ("bf16",))
         self.assertIsNone(odd.out_rows)
-        codes = self.matrices.reencode({"weight": w[:32]}, "bf16", "nvfp4")[0]
+        codes = self.reencoding.reencode({"weight": w[:32]}, "bf16", "nvfp4")[0]
         self.assertTrue(self.torch.equal(down.tensors["codes"].view(self.torch.uint8),
                                          codes["weight"].view(self.torch.uint8)))
         facts = plugin.facts()

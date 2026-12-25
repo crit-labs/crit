@@ -1,7 +1,7 @@
 """The grouped experts against an FP64 reference of the same decoded weights in every format, and the bits a route
 keeps: the same alone and beside other tokens, in decode-width (8) and prompt-width (32) items, through the one-block
 plan and the sorted one, on a repeat, in a captured CUDA graph, and in a build with other knobs. The bundles are packed
-here in crit's experts:bundles layout (crit's inference/grouped-experts code/bundles.py is the definition)."""
+here in crit's experts:bundles layout (crit's grouped-experts technique's code/bundles.py is the definition)."""
 import math
 
 import pytest

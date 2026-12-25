@@ -17,9 +17,11 @@ bookkeeping around it, which counts tokens where the state counts sub-tokens:
   bucket and count, each times `steps`), made once a step and shared by the layers.
 
 A pool made without steps (a model's declared convolution windows, heads = keys = values = 1) is the plain pool."""
+from functools import cached_property
 from pathlib import Path
 
 from crit_plugins.device import StepBatch
+from crit_plugins.memory import lasting
 
 from ..recurrence import chunked_prefill as recurrence
 from ..recurrence import device_states
@@ -30,28 +32,29 @@ HERE = Path(__file__).resolve().parents[1]   # the plugin's folder
 
 class _RoundRows:
     """A captured round's rows as the recurrence reads them, `steps` sub-tokens a token: rows x steps (width + 1)
-    columns, each row's first sub-token steps times its first token, its slots and token rows as the round's. Made on
-    the device inside the round (capture-safe: views and two products of fixed shapes)."""
+    columns, its slots the round's. tables: each sub-token's row and each row's first sub-token."""
     round, prompt, packed = True, False, False
 
-    def __init__(self, batch, steps):
-        torch = batch.torch
+    def __init__(self, batch, steps, tables):
         self.rows, self.width = batch.rows, steps * (batch.width + 1) - 1
         self.slots_t = batch.slots_t
-        self.starts_t = batch.starts_t * steps
-        self.rows_t = torch.repeat_interleave(batch.rows_t, steps)
+        self.rows_t, self.starts_t = tables
 
 
 class _PromptRows:
     """A captured prompt chunk as the recurrence reads it: a bucket of steps x the chunk's, its count steps x the
-    chunk's real tokens, each sub-token valid where its token is."""
+    chunk's real tokens."""
     round, prompt = False, True
 
-    def __init__(self, batch, steps, torch=None):
+    def __init__(self, batch, steps):
         self.sequence, self.frontier = batch.sequence, batch.frontier * steps
         self.count, self.bucket = batch.count * steps, batch.bucket * steps
-        valid = getattr(batch, "valid_t", None)
-        self.valid_t = None if valid is None else torch.repeat_interleave(valid, steps)
+        self._valid, self._steps = batch.valid_t, steps
+
+    @cached_property
+    def valid_t(self):
+        """Each sub-token valid where its token is, made where the chunk's pass first reads it."""
+        return self._valid.repeat_interleave(self._steps)
 
 
 def _step_rows(batch, steps):
@@ -62,37 +65,6 @@ def _step_rows(batch, steps):
         sequence, first, count, position = batch.row(r)
         rows.append((sequence, steps * position, steps * count, batch.phases[r]))
     return StepBatch.build(rows, batch.device)
-
-
-def sub_tokens(batch, steps):
-    """The batch the state pool reads (made once a batch: its layers share it)."""
-    if steps == 1:
-        return batch
-    held = getattr(batch, "_householder", None)
-    if held is not None and held[0] == steps and held[1] == _key(batch):
-        return held[2]
-    if batch.round:
-        found = _RoundRows(batch, steps)
-    elif batch.prompt:
-        import torch
-        found = _PromptRows(batch, steps, torch)
-    else:
-        found = _step_rows(batch, steps)
-    try:
-        batch._householder = (steps, _key(batch), found)
-    except AttributeError:
-        pass
-    return found
-
-
-def _key(batch):
-    """What a batch's twin follows: a round's rows and width and the tensors it was filled with (a round batch is
-    refilled in place), a prompt chunk's fill, a step batch itself."""
-    if batch.round:
-        return (batch.rows, batch.width, id(batch.starts_t), id(batch.rows_t), id(batch.slots_t))
-    if batch.prompt:
-        return (batch.sequence, batch.frontier, batch.count, batch.bucket, id(getattr(batch, "valid_t", None)))
-    return id(batch)
 
 
 class _View:
@@ -114,6 +86,33 @@ class HouseholderPool:
         self.device, self.sequences, self.torch = states.device, states.sequences, states.torch
         self.channels, self.width, self.dilation = windows.channels, windows.width, windows.dilation
         self.kernels = states.kernels
+        self._tables = {}   # a round's (rows, columns) in sub-tokens -> its tables, constants of the shape
+
+    def sub_tokens(self, batch):
+        """The batch the state pool reads, made once a pass: the layers share it (StepBatch.shared)."""
+        if self.steps == 1:
+            return batch
+        key = ("householder-recurrence", self.steps)
+        found = batch.shared.get(key)
+        if found is None:
+            if batch.round:
+                found = _RoundRows(batch, self.steps, self._round_tables(batch.rows, self.steps * (batch.width + 1)))
+            elif batch.prompt:
+                found = _PromptRows(batch, self.steps)
+            else:
+                found = _step_rows(batch, self.steps)
+            batch.shared[key] = found
+        return found
+
+    def _round_tables(self, rows, columns):
+        """Each sub-token's row and each row's first sub-token of a round of `rows` rows of `columns` sub-tokens."""
+        found = self._tables.get((rows, columns))
+        if found is None:
+            with lasting():
+                row = self.torch.arange(rows + 1, device=self.device)
+                found = row[:rows].repeat_interleave(columns), (row * columns).to(self.torch.int32)
+            self._tables[(rows, columns)] = found
+        return found
 
     # the sequences: both pools in step (the same index a sequence in each)
     @property
@@ -174,11 +173,11 @@ class HouseholderPool:
 
     # captured prompt chunks
     def stage_prompt(self, batch):
-        self.inner.stage_prompt(sub_tokens(batch, self.steps))
+        self.inner.stage_prompt(self.sub_tokens(batch))
         self.win.stage_prompt(batch)
 
     def commit_prompt(self, batch):
-        self.inner.commit_prompt(sub_tokens(batch, self.steps))
+        self.inner.commit_prompt(self.sub_tokens(batch))
         self.win.commit_prompt(batch)
 
     # captured rounds
@@ -239,8 +238,7 @@ class HouseholderRecurrence(RecurrenceSlot):
     def forward(self, layer, query, key, value, log_decay, beta, pool, batch, geometry, out=None):
         if isinstance(pool, HouseholderPool):
             return device_states.forward(layer, query, key, value, log_decay, beta, pool.inner,
-                                         sub_tokens(batch, pool.steps), geometry, None, self.chunk_fp32, self.prompt,
-                                         out)
+                                         pool.sub_tokens(batch), geometry, None, self.chunk_fp32, self.prompt, out)
         return super().forward(layer, query, key, value, log_decay, beta, pool, batch, geometry, out)
 
     def convolve(self, layer, x, weight, bias, pool, batch, activation="silu", out=None):

@@ -219,13 +219,15 @@ class StagedMasks:
 class RoundMasks:
     """token-sampling's round form (device_rounds.RoundSampling) with each round slot's allowed mask: stage(slot,
     params) keeps the slot's rules in the inner form and its Allowed bitmask words in device buffers at fixed addresses;
-    a round masks every logits row of a constrained slot before the inner form predicts or scores, and cuts its drafts
-    (-1: a draft never matched, the target's own draw taken), so a constrained slot emits its column 0's token, whose
-    allowed set is the one staged. Capture-safe.
+    a round reads every logits row of a constrained slot under its mask, and cuts the slot's drafts (-1: a draft never
+    matched, the target's own draw taken), so a constrained slot emits its column 0's token, whose allowed set is the
+    one staged. Capture-safe.
 
     An unconstrained slot's words are every token's (_open: each bit below the vocabulary set) and a staged set's bits
-    past the vocabulary are cleared, so a round finds each column's block in the words alone: one AND with each bit's
-    value and one compare, then the fill (3 launches, where unpacking the bits and joining the flags took 10)."""
+    past the vocabulary are cleared, so the words alone say what each slot allows. The inner form's law reads them with
+    the logits, in its own launches, where it can (reads_allowed); elsewhere (the torch law, greedy rounds,
+    log-probabilities) _masked blocks the rows first: an AND with each bit's value, a compare and the fill. A view that
+    says `constrained` False (a canvas's, whose requests take no constraint) is read as it is."""
 
     def __init__(self, inner):
         self.inner, self.rows, self.vocabulary = inner, 0, 0
@@ -266,9 +268,9 @@ class RoundMasks:
         if not 0 <= slot < self.rows:
             raise ValueError(f"round slot {slot} outside the {self.rows} reserved")
         if allowed is None:
-            self._masks.pop(int(slot), None)
-            self.d_words[slot].copy_(self._open)
-            self.d_masked[slot] = False
+            if self._masks.pop(int(slot), None) is not None:   # else its words are open already
+                self.d_words[slot].copy_(self._open)
+                self.d_masked[slot] = False
             return
         if not hasattr(allowed, "words"):
             from crit_plugins import Allowed
@@ -285,6 +287,8 @@ class RoundMasks:
 
     def _masked(self, view, logits):
         import torch
+        if not getattr(view, "constrained", True):   # a view whose rows never take a mask, over the vocabulary alone
+            return logits
         rows = view.rows
         x = logits.reshape(rows, -1, logits.shape[-1])
         width, words = x.shape[-1], self.d_words[:rows]
@@ -297,6 +301,8 @@ class RoundMasks:
     def predictions_device(self, view, logits, draft_laws=None):
         if view.width:
             view.drafts[:view.rows, :view.width].masked_fill_(self.d_masked[:view.rows, None], -1)
+        if getattr(view, "constrained", True) and self.inner.reads_allowed(view, logits.shape[-1]):
+            return self.inner.predictions_device(view, logits, draft_laws, allowed=self.d_words)
         return self.inner.predictions_device(view, self._masked(view, logits), draft_laws)
 
     def logprobs_device(self, view, logits, tokens):

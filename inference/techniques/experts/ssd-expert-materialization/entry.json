@@ -1,7 +1,7 @@
 {
   "id": "ssd-expert-materialization",
   "category": "experts",
-  "summary": "Checked expert reads, a bounded host tier fed by device evictions, and bounded native mapped gather with batched read-ahead",
+  "summary": "Checked expert reads with read-ahead, a bounded host tier fed by device evictions, and the plugin's bundle store: every expert in one file, read on demand",
   "implementation_status": "reference",
   "implementation_scope": "Checked host expert reads with read-ahead, pending-read reuse and upload retention; a bounded host tier for recently read experts; the plugin's bundle store, every bundle in one file read on demand",
   "agent_guidance": {
@@ -12,15 +12,13 @@
       "Reuse of pending reads and retained source/destination materializations",
       "Bounded host tier in front of the file: serves rereads and holds device-cache evictions (retain) without evicting the current route",
       "Separate read quiescence and ambiguous-upload recovery boundary",
-      "Native mapped-file region gather with request-order outputs, coalesced read-ahead and bounded workers",
-      "Private output allocation, cancellation checks and join-before-release on worker/submission errors",
-      "A native host tier over pinned slots and a read queue that fills them from the file, demand reads first"
+      "The bundle store of experts:store (FileBundleStore): every bundle in one file, a step's misses read in one gather through lookup-table-rows' native row reader behind the host tier"
     ],
     "engine_supplies": [
-      "Trusted encoded descriptors, verified artifact identity and immutable-file guarantees; native gather worker/output limits",
+      "Trusted encoded descriptors, verified artifact identity and immutable-file guarantees",
       "upload hook with destination ownership and physical readiness",
       "Read-ahead prediction, staging limits and upload quiescence",
-      "The pinned memory behind the HostTier's slots and the copies between them and the device cache"
+      "The pinned memory a host tier's hits upload from and the copies between it and the device cache"
     ],
     "preserve": [
       "Exact encoded identity and complete reads",
@@ -52,10 +50,10 @@
   },
   "contract": {
     "input": "ExpertRegion records, immutable file and executor/upload hooks",
-    "output": "Encoded expert bytes or Materialization(owner, encoded_source, readiness); native gather returns owned bytes in region order and advice/worker counters",
-    "ownership": "Source owns pending reads and retains bytes/upload services after ambiguous enqueue. Successful Materialization retains both copy endpoints/readiness. Upload service retains partial destinations; read quiescence does not prove upload quiescence. Native gathers retain their immutable mapping, borrowed request descriptors and private output through every joined task; POSIX callers prevent file mutation/truncation.",
-    "failure": "Reject malformed/changed extents, missing experts and closed-source reads. Failed-upload staging survives until explicit physical upload-quiescence proof. Native mapping validates byte/region/worker caps and drains launched tasks; mapping does not verify checksums or convert OS mapping faults into C++ exceptions.",
-    "core_boundary": "The native file handle, read-only mapping, change detection and read-ahead hint are Core's ReadOnlyFile; this entry adds the sparse coalesced gather. Use core-owned upload buffers/streams; expert representation and prefetch selection remain consumer policy."
+    "output": "Encoded expert bytes or Materialization(owner, encoded_source, readiness); the bundle store writes a gather's bundles in request order into the caller's memory",
+    "ownership": "Source owns pending reads and retains bytes/upload services after ambiguous enqueue. Successful Materialization retains both copy endpoints/readiness. Upload service retains partial destinations; read quiescence does not prove upload quiescence. POSIX callers prevent file mutation/truncation.",
+    "failure": "Reject malformed/changed extents, missing experts and closed-source reads. Failed-upload staging survives until explicit physical upload-quiescence proof.",
+    "core_boundary": "A native file handle, read-only mapping, change detection and read-ahead hint are Core's ReadOnlyFile. Use core-owned upload buffers/streams; expert representation and prefetch selection remain consumer policy."
   },
   "dependencies": [
     "Python standard library"
@@ -83,7 +81,7 @@
     "performance": "Unmeasured for a crit engine; host fixture success is not a speed claim (an upstream engine's host tier measurement is cited in the README for scale only)"
   },
   "native_integration": {
-    "status": "Native mapped gather supplied; physical upload, pinned staging and cache publication remain engine services",
+    "status": "The bundle store's reads are supplied; physical upload, pinned staging and cache publication remain engine services",
     "required_hooks": [
       "Exact immutable region reads and explicit read-completion/quiescence",
       "Owned staging and partial destination cleanup for the selected upload service",

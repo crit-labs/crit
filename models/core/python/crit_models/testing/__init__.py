@@ -110,9 +110,10 @@ class Manifest(PluginTestCase):
         residuals.update(compose.plugin_residuals(self.plugin))   # the plugin's own residuals beside the library's
         residual = residuals[(found.get("residual") or {"block": compose.DEFAULT})["block"]]
         taps = any(callable(getattr(residual, name, None)) for name in ("row", "advance_tapped"))
-        drafts = "draft" in found or taps
+        drafts = "canvas" not in found and ("draft" in found or taps)
         self.assertEqual(("draft:head" in provides, "draft:head-device" in provides), (drafts, drafts))
-        self.assertEqual("taps:hidden-states" in provides, taps)
+        self.assertEqual("taps:hidden-states" in provides, taps and "canvas" not in found)
+        self.assertEqual("decoding:canvas" in provides, "canvas" in found)   # a canvas takes no drafter
         # the models core's MTP head drafts trees (draft:head-tree) where the layout's draft layer is an MTP layer
         mtp = (found.get("draft") or {}).get("block", "mtp" if "draft" in found else None) == "mtp"
         self.assertEqual("draft:head-tree" in provides, mtp)
@@ -124,6 +125,7 @@ class Engines(PluginTestCase):
     library, use, options, plugin_options = BASE, USE, OPTIONS, {}
     devices = ("cuda", "cpu")   # where the selection's plugins run: a class over a CUDA-only plugin names cuda alone
     reference_fp32 = False
+    score_path = "prefill"   # the path a text's scores are asked for on ("denoise": a model that writes canvases)
     # Scores judged on average and by each position's most likely token rather than position by position: where a
     # BF16 rounding of the recurrent state or a route moves a token far down by up to a nat under the sharpened head
     # (crit's hybrid engine test judges the same architecture so).
@@ -284,7 +286,7 @@ class Engines(PluginTestCase):
             return self.reference(torch.tensor([ids], device=self.device)).logits[0].float()
 
     def assertScores(self, engine, ids, limit=0.25):
-        scored = engine.score(ids, 1, "prefill", top_k=1)
+        scored = engine.score(ids, 1, self.score_path, top_k=1)
         logp = self.logits(ids)[:len(ids) - 1].log_softmax(-1)
         expected = logp[torch.arange(len(ids) - 1), torch.tensor(ids[1:])].tolist()
         differences = [abs(a - b) for a, b in zip(scored.target, expected)]
@@ -378,7 +380,7 @@ class Layout(Engines):
         self.assertGreaterEqual(seen["steps"], seen["chunks"] * passed.model.layers - seen["passes"], seen)
         self.assertGreater(passed.telemetry()["core"]["steps"] - before, seen["chunks"])
         (ids,) = self.prompts(1, 70)
-        self.assertEqual(passed.score(ids, 1, "prefill", top_k=1), plain.score(ids, 1, "prefill", top_k=1))
+        self.assertEqual(*(engine.score(ids, 1, self.score_path, top_k=1) for engine in (passed, plain)))
         with ThreadPoolExecutor(3) as pool:   # passes of several requests, and rows decoding beside them
             together = list(pool.map(lambda p: passed.generate(p, 8, stop_tokens=[], sampling=GREEDY)[0], prompts))
         self.assertEqual(together, want)
@@ -420,9 +422,9 @@ class Layout(Engines):
     def test_the_model_has_cores_step_model_interface(self):
         self.assertImplements({"model": self.engine.model})
 
-    def test_prompt_spans_are_timed_at_load_and_decode_runs_in_rounds(self):
+    def test_prompt_spans_are_timed_at_load(self):
         if self.device != "cuda":
-            self.skipTest("spans are timed and rounds captured on a GPU")
+            self.skipTest("spans are timed on a GPU")
         facts = self.engine.model.facts()
         self.assertTrue(facts["spans"]["calibrated"], facts["spans"])
         self.assertEqual(set(facts["spans"]["costs"]), {"c", "a", "b"})
@@ -431,7 +433,11 @@ class Layout(Engines):
         model = self.engine.model
         self.assertGreater(facts["spans"]["row_bytes"], 0)
         self.assertEqual(model.info()["step_bytes"], int(facts["spans"]["row_bytes"] * model.chunk))
-        self.assertEqual(facts["rounds"]["problems"], [])
+
+    def test_decode_runs_in_rounds(self):
+        if self.device != "cuda":
+            self.skipTest("rounds are captured on a GPU")
+        self.assertEqual(self.engine.model.facts()["rounds"]["problems"], [])
         self.assertIsNotNone(self.engine.model.rounds.native)
 
 

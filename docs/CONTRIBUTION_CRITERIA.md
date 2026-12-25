@@ -55,12 +55,10 @@ between them on each device ([guarding against one GPU](../kernels/README.md#one
 technique as mechanism, how a plugin declares and loads a kernel with its fallback, and what a technique keeps
 instead of a list of kernels.
 
-The tool-call work from the Gemma 4 runs shows the pattern. A Gemma-only parser
-(`gemma-call`) went into Core first and was then replaced by `ResidentChat.tool_format`,
-which lets any package supply its own syntax. The second version is what belongs in
-crit's shared code; Gemma 4's syntax itself lives in its family's package
-(`models/cache/gemma4-model/tools.py`), so the next Gemma 4 engine takes it instead of
-writing it again.
+Tool calls show the pattern. Core holds the hook, `ResidentChat.tool_format`, through which any package supplies its own
+syntax. A syntax one family writes lives in that family's package, so the next engine of the family takes it instead of
+writing it again. A syntax a second family writes becomes a registered format under a general name (`named-braces`,
+`crit_core/text/braced.py`), which any model whose chat template teaches it gets.
 
 ## A family's own pieces
 
@@ -100,6 +98,12 @@ the model plugins' model_types, what the checkpoints' configs say, are the only 
 such as tables, declared formats and
 registries, rather than in branches spread through the code, and keep one copy of it.
 When Python and C++ both need the same table, they read one source.
+
+A checkpoint has one reader, Core's
+[`open_model`](../inference/core/python/crit_core/model/README.md#model-sources): code that needs its config, tensors,
+scales or quantization asks that description, so a layout one part has met (shards in a subfolder, a GGUF, a scale that
+is not stored) works in all of them. [test_one_definition.py](../tests/test_one_definition.py) refuses a new reader; the
+few files that open a checkpoint's files themselves stand there with their reasons.
 
 ## Model-neutral code
 
@@ -193,6 +197,11 @@ launch a block, and no framework operations between the blocks.
 
 ## Docs and Inference entries
 
+- A guide says what its reader does: the rules, calls, options and checks. How a module works is said once, in the
+  module's own description, which the guide links. A retelling goes stale and costs every agent that reads it context.
+- A doc says what is true now, in the present tense. What changed, when and why goes into the changelog; no "used to",
+  "no longer", before-and-after numbers or version stories. A measurement that supports today's rule or default stays,
+  and so does a failed lever someone would otherwise try again, in one line.
 - An Inference entry states a technique and its contract for any model that fits the
   technique's assumptions. Measurements from one engine illustrate it. They never set
   thresholds or shares that a reader would copy as tuning constants.

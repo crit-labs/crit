@@ -69,7 +69,7 @@ class TechniqueTests(unittest.TestCase):
                              headers={name: SimpleNamespace(name=name, dtype="BF16", shape=list(shape))
                                       for name, (shape, _) in stored.items()})
         drafter = object.__new__(d.DFlashDrafter)
-        drafter.companion = SimpleNamespace(ck=ck)
+        drafter.companion = SimpleNamespace(ck=ck, source=SimpleNamespace(quantization={}))
         priced = {}
         for encode in ("bf16", "fp8", "nvfp4", "auto"):
             drafter.m = SimpleNamespace(options={"mtp_encode": encode})
@@ -138,8 +138,14 @@ class HeadStepTests(unittest.TestCase):
     def head(self, d, norms, freqs, fused, kernel):
         """DFlashHead's operations over stand-ins of what they read: the model's norms slot and row-ops."""
         from types import MethodType, SimpleNamespace
+
+        class Apart:   # a norms slot without the call for a pair
+            def __getattr__(self, name):
+                if name == "rms_norm_rope_pair":
+                    raise AttributeError(name)
+                return getattr(norms, name)
         head = SimpleNamespace(torch=self.torch, freqs=freqs, rope_scale=1.0, ops=kernel, fused_conv=kernel is not None,
-                               m=SimpleNamespace(norms=norms, fused_norms=fused))
+                               m=SimpleNamespace(norms=norms if fused else Apart()))
         for name in ("_rope", "_norm", "_norm_rope", "_norm_rope_pair", "_conv", "_ops"):
             setattr(head, name, MethodType(getattr(d.DFlashHead, name), head))
         head._mm = lambda x, w, prompt=False: x.float() @ w.float().T

@@ -269,25 +269,6 @@ class FromEvalTests(RunFixture, unittest.TestCase):
             self.assertEqual(main(prefix), 0)
 
 
-class RunCacheTests(unittest.TestCase):
-    def test_a_runs_engines_get_the_runs_plugin_cache_unless_the_user_named_one(self):
-        # The engine's host inherits the environment: crit run names a folder of the run there for files plugins can
-        # build again (an expert store), a later run its own, and a value the user set stays (empty: no cache).
-        import os
-        from pathlib import Path
-        from crit_core.engine import PLUGIN_CACHE
-        with patch.dict(os.environ), patch.object(served.run_cache, "given", None):
-            os.environ.pop(PLUGIN_CACHE, None)
-            served.run_cache(Path("runs") / "run-a")
-            self.assertEqual(os.environ[PLUGIN_CACHE], str(Path("runs") / "run-a" / ".plugin-cache"))
-            served.run_cache(Path("runs") / "run-b")
-            self.assertEqual(os.environ[PLUGIN_CACHE], str(Path("runs") / "run-b" / ".plugin-cache"))
-            for own in ("", "/srv/stores"):
-                os.environ[PLUGIN_CACHE] = own
-                served.run_cache(Path("runs") / "run-c")
-                self.assertEqual(os.environ[PLUGIN_CACHE], own)
-
-
 class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
     evaluated = False   # the tests run serve --check themselves
     def test_serve_check_runs_the_serving_checks_and_records_a_functional_check(self):

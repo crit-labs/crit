@@ -3,6 +3,7 @@ lacks or that does not parse costs that fact only and is listed in `unreadable` 
 survey. Nothing here verifies a run (crit run show does); it reads what is there.
 """
 from datetime import datetime, timezone
+from functools import cached_property
 import json
 from pathlib import Path
 
@@ -89,8 +90,17 @@ class RunView:
     def candidate(self, candidate):
         return self.json(f"candidates/{candidate}/candidate.json", quiet=True)
 
+    @cached_property
+    def events(self):
+        """The run's events in order; one that does not read is noted and left out."""
+        found = (self.json(path.relative_to(self.folder).as_posix()) for path in
+                 sorted(self.folder.glob("events/event-*.json")))
+        return [event for event in found if event is not None]
+
     def state(self):
-        return self.json("state.json", quiet=True) or {}
+        """Where the run's events leave it (crit.run.events.standing)."""
+        from crit.run.events import standing
+        return standing(self.events)
 
     def cost(self):
         return self.json("cost.json", quiet=True)

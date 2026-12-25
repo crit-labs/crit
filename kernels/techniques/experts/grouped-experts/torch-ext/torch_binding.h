@@ -69,15 +69,6 @@ void fp4_layer(const torch::Tensor& ids, const std::optional<torch::Tensor>& slo
                int64_t top, const torch::Tensor& store, c10::ArrayRef<int64_t> layout, torch::Tensor& item_slot,
                torch::Tensor& item_routes, torch::Tensor& item_count, torch::Tensor& codes, torch::Tensor& scales,
                torch::Tensor& h_codes, torch::Tensor& h_scales, torch::Tensor& y, torch::Tensor& sync);
-// fp4_layer with the routes computed in the launch from the router's logits (topk-routing's rule: grouped_experts.h's
-// LayerRoute): ids and weights [tokens][top] are its outputs, no route launch before it.
-void fp4_layer_routed(const torch::Tensor& logits, const std::optional<torch::Tensor>& bias, int64_t softmax,
-                      int64_t before, int64_t renormalize, double epsilon, double floor, double scaling, int64_t round,
-                      torch::Tensor& ids, torch::Tensor& weights, const std::optional<torch::Tensor>& slots,
-                      const torch::Tensor& x, int64_t top, const torch::Tensor& store, c10::ArrayRef<int64_t> layout,
-                      torch::Tensor& item_slot, torch::Tensor& item_routes, torch::Tensor& item_count,
-                      torch::Tensor& codes, torch::Tensor& scales, torch::Tensor& h_codes, torch::Tensor& h_scales,
-                      torch::Tensor& y, torch::Tensor& sync);
 // The FP4 arithmetic at row scales (grouped_experts.h): rows quantized into `terms` FP4 terms at each route's own
 // scale (codes [routes][terms * K / 2], scales [routes][terms * K / 16], rcp [routes]); the gate/up rows into h BF16;
 // the down rows into y.

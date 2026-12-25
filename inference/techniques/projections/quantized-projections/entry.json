@@ -1,7 +1,7 @@
 {
   "id": "quantized-projections",
   "category": "projections",
-  "summary": "Packed G32 integer CPU projections, a row-scaled FP8 host codec and the reference NVFP4 codec",
+  "summary": "Stored BF16, FP8, MXFP8, NVFP4 and INT4 matrices on crit's kernels, with host reference codecs of grouped integers, row-scaled FP8 and NVFP4",
   "implementation_status": "native_source",
   "implementation_scope": "Grouped integer reference, plus a row-scaled FP8 host codec and oracle; NVFP4 codec (E2M1 codes, E4M3 block-16 scales, FP32 divisor, adjacent packing) with an FP64 Python oracle and a scalar C++ batched projection that decodes each block once per batch; the host twin of a matched FP8 decode/prompt order (its activation quantizer, E8M0 scales, an FP64 projection); the projections slot's device form over stored BF16, FP8 and NVFP4 matrices through torch's scaled matmul and crit's kernels (W4A16 GEMVs, decoders, a fixed-tile GEMM, a tensor-core decode tile; built for the engine's device, tuned or with default knobs) with torch fallbacks, and draft-only re-encoding to NVFP4 or FP8 at load; every compute kernel comes from a library or crit's kernel library",
   "agent_guidance": {
@@ -11,7 +11,6 @@
       "Symmetric group quantization with represented FP32 scales",
       "Signed byte/nibble packing, validation and dequantization",
       "Host projection against finite unquantized activations and an optional backend hook",
-      "Validated borrowed G32 packed rows, native scalar/AVX2 projection and dynamically quantized int8 activation groups",
       "Finite E4M3FN and BF16 word conversion, row-scale validation and independent host projection oracle",
       "NVFP4 encode/decode with stated ties-to-even and saturation, adjacent packing and a batched scalar projection reference",
       "The host twin of a matched decode/prompt order for FP8 projections (fp8_block.h: the declared quantizer, E8M0 scales, FP64 bounds); the order itself is described in the README and its kernels are crit's fp8-block-rows",
@@ -19,7 +18,7 @@
     ],
     "engine_supplies": [
       "Actual artifact-format interpretation and any conversion",
-      "CPU feature dispatch and build flags for AVX2, other artifact codecs and device kernels for any of these formats; validated immutable payloads and numerical/quality criteria",
+      "Other artifact codecs; validated immutable payloads and numerical/quality criteria",
       "Owned buffers, readiness and chosen numerical/quality criteria"
     ],
     "preserve": [
@@ -60,7 +59,19 @@
     },
     {
       "path": "inference/techniques/projections/quantized-projections/code/device_matrices.py",
-      "purpose": "Stored BF16, FP8 (channel, tensor) and NVFP4 matrices multiplied on the device through torch._scaled_mm, and draft-only re-encoding to NVFP4 or FP8 at load (torch operations, exact against nvfp4.py): the projections slot's device form"
+      "purpose": "Stored BF16, FP8, MXFP8, NVFP4 and INT4 matrices multiplied on the device, on crit's kernels or through torch's GEMMs: the projections slot's device form"
+    },
+    {
+      "path": "inference/techniques/projections/quantized-projections/code/quantizers.py",
+      "purpose": "The activations' quantizers in torch (E4M3 rows, MXFP8's groups of 32, NVFP4's blocks of 16), bit for bit the kernels' codes, and the layouts of NVFP4 blocks"
+    },
+    {
+      "path": "inference/techniques/projections/quantized-projections/code/reencoding.py",
+      "purpose": "Draft-only re-encoding of stored BF16 and FP8 matrices to NVFP4 or FP8 at load (torch operations, exact against nvfp4.py)"
+    },
+    {
+      "path": "inference/techniques/projections/quantized-projections/code/int4.py",
+      "purpose": "AWQ and GPTQ matrices repacked at load into crit's INT4 rows with a zero point a group"
     },
     {
       "path": "inference/techniques/projections/quantized-projections/code/device_nvfp4.py",
@@ -70,7 +81,7 @@
   "requires": {
     "hardware": "Python 3.11+ for the general integer reference; C++20 for the FP8 and NVFP4 host codecs; the device form: torch with CUDA (FP8 needs sm_89+, NVFP4 W4A4 sm_100/sm_120), for crit's kernels the CUDA toolkit (nvcc) and ninja to build them on first use (else the torch fallbacks)",
     "model": "Exact grouped-integer format or separately validated row-scaled E4M3FN/BF16 format; arbitrary artifact codecs need adaptation; NVFP4 with adjacent packing and a divisor global scale (convert other layouts explicitly)",
-    "workload": "Native G32 supports positive token batches, row-major tensors with width divisible by 32, FP32 or dynamic G32 int8 activations"
+    "workload": "Decode, verify and prompt rows of any count on the device; the host references take one activation or a small batch"
   },
   "contract": {
     "input": "Finite rectangular weight rows and a finite activation vector; FP8 uses contiguous E4M3FN rows and represented BF16 row scales",
@@ -91,9 +102,6 @@
     "crit::fp8::RowWeights",
     "crit::fp8::quantize",
     "crit::fp8::project",
-    "crit::quant::Rows",
-    "crit::quant::quantize",
-    "crit::quant::project",
     "e2m1_value",
     "e4m3_value",
     "e2m1_encode",
@@ -115,8 +123,8 @@
     "artifact-loading"
   ],
   "validation": {
-    "host": "Host fixtures and worked example cover signed/odd nibble packing, zero groups, scale representation and projection geometry; native tests cover every finite FP8 code, ties, zero/subnormal scales, odd extents and invalid words; native G32 fixture compares 108 scalar/SIMD projection profiles to independently reconstructed arithmetic, signed minimum codes, ties, invalid scales/extents and encoded-KV ownership; NVFP4 Python and native fixtures cover all E2M1 codes, every finite E4M3 code, ties, saturation, zero blocks, packing, error bounds and batched projection against FP64",
+    "host": "Host fixtures and worked example cover signed/odd nibble packing, zero groups, scale representation and projection geometry; native tests cover every finite FP8 code, ties, zero/subnormal scales, odd extents and invalid words; NVFP4 Python and native fixtures cover all E2M1 codes, every finite E4M3 code, ties, saturation, zero blocks, packing, error bounds and batched projection against FP64",
     "native": "The native codec fixtures above run on the host; the device form's tests (tests/test_device.py) run every path bit for bit for row invariance, on crit's kernels (built on the GPU, tuned or with default knobs) and on the torch fallbacks, and draft-only re-encoding against nvfp4.py code for code; the matched FP8 order's device fixture lives with its kernels (crit's fp8-block-rows)",
-    "performance": "Kernel and model speed require matched consumer measurements; an AVX2 build alone establishes no speedup"
+    "performance": "Kernel and model speed require matched consumer measurements"
   }
 }

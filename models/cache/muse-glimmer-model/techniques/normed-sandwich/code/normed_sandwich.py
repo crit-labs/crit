@@ -30,7 +30,8 @@ class NormedSandwich(Sandwich):
 
     def _added(self, x, y, weight):
         m = self.m
-        return self._sum(x, m.norms.rms_norm(y.to(x.dtype), weight, self.post_eps, offset=m.norm_offset))
+        y = m.norms.rms_norm(y.to(x.dtype), weight, self.post_eps, offset=m.norm_offset)
+        return m.norms.gated_add(x, y, out_dtype=x.dtype)
 
     def end(self, layers, state, ctx):
         h = self.m.norms.rms_norm(state[0], self.final, self.m.eps, offset=0.0)

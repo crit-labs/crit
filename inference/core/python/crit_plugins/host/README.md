@@ -1,9 +1,8 @@
 # The host's handoffs: in-stream host work
 
 Core's host (`crit_plugins.host`, [docs/PLUGINS.md](../../../../../docs/PLUGINS.md#the-host)) gives every plugin the
-process's cores, its one worker pool and the handoffs described here; this is the handoffs' protocol, which was the
-library's host-work-mailbox entry before Core ran it for every plugin. Core's host memory admission is
-[memory.py](memory.py).
+process's cores, its one worker pool and the handoffs described here: this page is the handoffs' protocol. Core's
+host memory admission is [memory.py](memory.py).
 
 Run host work in the middle of a CUDA stream, including a captured graph, without a host round trip on the
 decision path: a device kernel posts a job into mapped pinned memory, a host service thread runs it, and the

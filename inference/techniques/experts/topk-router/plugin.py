@@ -11,6 +11,8 @@ experts with finite weights, which the model masks to ids -1 by the batch's vali
 from dataclasses import replace
 from pathlib import Path
 
+from crit_plugins.memory import lasting
+
 from .dispatch import routing
 
 HERE = Path(__file__).resolve().parent
@@ -74,11 +76,13 @@ class TopKRouter:
                 return bias
             key = (str(device), id(bias), bias._version)
             if key not in self._bias:
-                self._keep(key, (bias, bias.detach().to(device, torch.float32)))
+                with lasting():
+                    self._keep(key, (bias, bias.detach().to(device, torch.float32)))
             return self._bias[key][1]
         key = (str(device), tuple(float(b) for b in bias))
         if key not in self._bias:
-            self._keep(key, (None, torch.tensor(key[1], dtype=torch.float32, device=device)))
+            with lasting():
+                self._keep(key, (None, torch.tensor(key[1], dtype=torch.float32, device=device)))
         return self._bias[key][1]
 
     def _keep(self, key, value):
@@ -113,28 +117,6 @@ class TopKRouter:
             return ids, weights.to(weights_dtype).float()
         ids, weights = self._torch_select(logits.float(), top, b, rule)
         return ids, weights if weights_dtype is None else weights.to(weights_dtype).float()
-
-    def device_rule(self, logits, top, bias=None, weights_dtype=None):
-        """(bias, rule) where select() would run crit's kernel on these logits as they are (their dtype one the kernel
-        reads, its weights rounding in its launch): the device bias (or None) and the rule as topk-routing's route
-        arguments (softmax, before, renormalize, epsilon, floor, scaling, round), for a launch that routes the rows
-        itself by the kernel core's routine (the experts slot's route=: the same ids and weights bit for bit). None
-        where select() would take another path (a group limit, torch, a cast of the logits)."""
-        import torch
-        if weights_dtype is torch.float32:
-            weights_dtype = None
-        rule = replace(self.routing, correction_bias=bias is not None)
-        tokens, experts = logits.shape
-        rule.validate(experts, top)
-        kernel = self.kernel
-        if (kernel is None or not logits.is_cuda or rule.selected_groups < rule.groups or experts > kernel.MAX_EXPERTS
-                or top > kernel.MAX_TOP or logits.dtype not in getattr(kernel, "DTYPES", ()) or logits.stride(-1) != 1
-                or weights_dtype not in (None, torch.bfloat16, torch.float16)):
-            return None
-        b = self._device_bias(bias, logits.device) if bias is not None else None
-        rounding = {None: 0, torch.bfloat16: 1, torch.float16: 2}[weights_dtype]
-        return b, (rule.scoring == "softmax", rule.score_before_selection, rule.renormalize, rule.renormalize_epsilon,
-                   rule.renormalize_floor, rule.scaling, rounding)
 
     def exactness(self):
         """The level its rows keep (crit_plugins.exactness): crit's kernel routes a token row in a warp of its own, and

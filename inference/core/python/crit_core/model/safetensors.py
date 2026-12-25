@@ -1,4 +1,5 @@
-"""Strict safetensors header and index reader: validates layout and metadata and never reads tensor bytes.
+"""Strict safetensors header and index reader: validates layout and metadata and never reads tensor bytes. header()
+writes the header of a file crit makes.
 
 Files are read unbuffered, so no read request extends past the 8-byte length prefix and the header it declares.
 
@@ -12,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 import hashlib
 import itertools
+import json
 import math
 import os
 from pathlib import Path
@@ -35,6 +37,41 @@ JSON_DEPTH = 64     # nesting limit of headers and indexes (the native reader's 
 # Storage width in bits. Values are never decoded here; sub-byte dtypes must fill whole bytes. safetensors_dtypes.json is
 # the table.
 DTYPE_BITS = MappingProxyType(dict(jsonfile.read(Path(__file__).with_name("safetensors_dtypes.json"))["dtypes"]))
+
+# The dtypes torch has as well, by its names.
+TORCH_NAMES = MappingProxyType({
+    "BOOL": "bool", "U8": "uint8", "I8": "int8", "U16": "uint16", "I16": "int16", "U32": "uint32", "I32": "int32",
+    "U64": "uint64", "I64": "int64", "F8_E4M3": "float8_e4m3fn", "F8_E5M2": "float8_e5m2",
+    "F8_E8M0": "float8_e8m0fnu", "F16": "float16", "BF16": "bfloat16", "F32": "float32", "F64": "float64"})
+
+
+def torch_dtype(dtype):
+    """torch's dtype for a safetensors one, or None where it has none (F4, two values a byte)."""
+    import torch
+    return getattr(torch, TORCH_NAMES.get(dtype, ""), None)
+
+
+def dtype_name(dtype):
+    """The safetensors dtype for torch's, a ValueError where a file cannot hold it."""
+    asked = str(dtype).removeprefix("torch.")
+    found = next((name for name, torch_name in TORCH_NAMES.items() if torch_name == asked), None)
+    if found is None:
+        raise ValueError(f"safetensors has no dtype for {dtype}")
+    return found
+
+
+def header(tensors, metadata=None):
+    """The bytes a file of `tensors` begins with, [(name, dtype, shape, bytes)] in the order their bytes follow it.
+    metadata: {str: str}."""
+    records, at = {}, 0
+    for name, dtype, shape, nbytes in tensors:
+        records[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [at, at + nbytes]}
+        at += nbytes
+    if metadata:
+        records["__metadata__"] = dict(metadata)
+    data = json.dumps(records, separators=(",", ":")).encode()
+    data += b" " * (-len(data) % 8)
+    return len(data).to_bytes(8, "little") + data
 
 
 class SafetensorsError(ValueError):

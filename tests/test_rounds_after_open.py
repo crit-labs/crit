@@ -1,18 +1,21 @@
 """Native rounds whose graphs are captured after the engine opened (crit_plugins.rounds.captures "background"): held,
 every decode step goes to step() until released, and reopen() swaps the launcher only while held."""
+from contextlib import contextmanager, nullcontext
 import ctypes
 import os
 from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "core" / "python"))
 
 from crit_core.native import ModelTurns, NativeError, NativeRounds, _LAUNCH, _WAIT  # noqa: E402
-from crit_plugins import rounds  # noqa: E402
+from crit_plugins import decisions, rounds  # noqa: E402
+from crit_plugins.policy import Policy  # noqa: E402
 
 
 class HeldRoundsTests(unittest.TestCase):
@@ -94,6 +97,93 @@ class ModelTurnsTests(unittest.TestCase):
         with turns.step(), turns.step():
             pass
         self.assertEqual(turns._waiting, 0)
+
+
+class BackgroundTests(unittest.TestCase):
+    """Rounds._native_later over a driver of its own: what the captures' thread does in which turn of the model."""
+
+    def captured(self, close_at=None):
+        """[(what the thread did, its turn or None)] and the engine's policy. close_at: the engine closes while the
+        thread does this."""
+        did, turns, model, policy = [], [], threading.Lock(), Policy(load=0)
+        ended, closing, join = threading.Event(), threading.Event(), threading.Thread.join
+
+        def does(what):
+            did.append((what, len(turns) if model.locked() else None))
+            if what == close_at:
+                threading.Thread(target=native.stop).start()
+                closing.wait(5)
+
+        def joined(thread, *timeout):   # the last a close does: it waits for the captures' thread
+            closing.set()
+            join(thread, *timeout)
+
+        @contextmanager
+        def guard():
+            with model:
+                turns.append(1)
+                yield
+
+        def settle(widths, mode, turn):
+            for size in (4, 1):
+                with turn():
+                    does(f"time {size}")
+            decisions.settle("rounds", "a decision", key={}, measure=lambda: does("decide") or 1, decide=lambda ms: ms)
+
+        def failing():
+            does("a prompt chunk")
+            raise ValueError("no graph")
+        native = SimpleNamespace(hold=lambda: None, reopen=lambda *graphs: does("reopen"),
+                                 release=lambda: does("release"))
+        cuda = SimpleNamespace(set_device=lambda index: None)
+        driver = SimpleNamespace(
+            torch=SimpleNamespace(cuda=cuda, device=lambda device: SimpleNamespace(index=0)), device="cuda:0",
+            later_work=[failing, lambda: does("another")], width_policy=None, forms=(False,), graphs={}, graph_calls={},
+            _settle_read_ahead=settle, _to_capture=lambda widths: [(2, 1), (1, 1)],
+            _capture_native=lambda rows, width, mode: does(f"capture {rows}"), warm=lambda mode: does("warm"))
+        with mock.patch.object(rounds.SpeculativeRounds, "native_rounds", lambda *args, **options: native), \
+             mock.patch.object(threading.Thread, "join", joined), mock.patch("sys.stderr"):
+            with policy.active():
+                rounds.Rounds._native_later(driver, None, [1, 1], "greedy", False)
+            native.later(guard, ended.set)   # what the load does after the captures, but where the engine closes
+            self.assertTrue((ended if close_at is None else closing).wait(5))
+            native.stop()
+        self.assertEqual(ended.is_set(), close_at is None)
+        self.assertFalse(hasattr(driver, "native_failed"), getattr(driver, "native_failed", None))
+        return did, policy
+
+    def test_every_capture_and_every_timed_round_has_a_turn_of_its_own(self):
+        did, policy = self.captured()
+        self.assertEqual(did, [("time 4", 1), ("time 1", 2), ("decide", None), ("capture 2", 3), ("capture 1", 4),
+                               ("a prompt chunk", 5), ("another", 6), ("warm", 7), ("reopen", 7), ("release", 7)])
+        self.assertEqual(policy.decisions.settled("rounds", "a decision")["choice"], 1)   # the engine's own record
+
+    def test_a_capture_that_fails_is_a_fallback_the_engines_facts_carry(self):
+        policy, released, ended = Policy(load=0), [], threading.Event()
+        native = SimpleNamespace(hold=lambda: None, release=lambda: released.append(1))
+
+        def refused(rows, width, mode):
+            raise RuntimeError("nothing gives memory back inside a capture")
+        driver = SimpleNamespace(
+            torch=SimpleNamespace(cuda=SimpleNamespace(set_device=lambda index: None),
+                                  device=lambda device: SimpleNamespace(index=0)), device="cuda:0",
+            _settle_read_ahead=lambda *asked: None, _to_capture=lambda widths: [(1, 1)], _capture_native=refused)
+        with mock.patch.object(rounds.SpeculativeRounds, "native_rounds", lambda *args, **options: native), \
+             mock.patch("sys.stderr"):
+            with policy.active():
+                rounds.Rounds._native_later(driver, None, [1], "greedy", False)
+            native.later(nullcontext, ended.set)
+            self.assertTrue(ended.wait(5))
+            native.stop()
+        self.assertEqual((released, policy.plain_steps), ([], {"rounds": [
+            "their capture after the engine opened failed: RuntimeError: nothing gives memory back inside a capture"]}))
+
+    def test_an_engine_that_closes_leaves_out_what_was_still_to_come(self):
+        order = [what for what, _ in self.captured()[0]]
+        for at, what in enumerate(order[:order.index("warm")]):
+            with self.subTest(what):
+                done = at + 1 if what != "time 1" else at + 2   # a decision that is measured is kept
+                self.assertEqual([found for found, _ in self.captured(close_at=what)[0]], order[:done])
 
 
 class CapturesSettingTests(unittest.TestCase):

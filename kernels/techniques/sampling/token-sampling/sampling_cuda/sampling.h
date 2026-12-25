@@ -56,7 +56,7 @@ cudaError_t enqueue_mask(float* logits, int vocab, int stride, const std::uint32
 
 // ---- Core's whole law on the device -------------------------------------------------------------
 // Device-resident, one per sequence: a request's resolved rules, in double. Steps 2 to 5 and 7 to 12 of
-// Core's sampling rules (inference/core/src/sampling/README.md) run on the device; constraint masks go through enqueue_mask first.
+// Core's sampling rules (inference/core/src/sampling/README.md) run on the device; a constraint's mask is Rows::allowed.
 // Pointers are device memory owned by the engine and borrowed by every launch.
 struct Request {
     double temperature = 0.;            // <= 0 greedy (lowest id on ties)
@@ -115,6 +115,11 @@ struct Rows {
     // [requests][columns], may be null: nonzero where min_tokens suppression yields for the row, the
     // rule of step 3 for the row's constraint (a mask that allows only suppressed tokens, such as stops).
     const std::uint8_t* yield = nullptr;
+    // [requests][allowed_stride], may be null: each request's constraint as a bitmask over the vocabulary
+    // (crit::core::TokenMatcher::allowed_bits: bit t % 32 of word t / 32). Every law and log-probability of its rows
+    // reads a token whose bit is clear as -inf; an unconstrained request's words have every bit set.
+    const std::uint32_t* allowed = nullptr;
+    std::uint32_t allowed_stride = 0;         // >= (vocab + 31) / 32 words
     // DRY's per-row tables, dry_scratch_bytes(dry_window, requests * columns) bytes, 8-byte aligned; null: no row
     // applies DRY (its Request's dry rules are ignored). dry_window: the largest Request::dry_window of these rows.
     void* dry = nullptr;
@@ -146,7 +151,7 @@ struct SparseLaw {
 // Generation log-probabilities (Core's TokenLogprob over the raw rows as passed): per row the chosen token's log-probability and the n (0..kMaxTopK) best alternatives,
 // ranked by log-probability descending then id ascending (-1 and -inf past a row's entries). Off when
 // chosen and top_ids are null. The exps are FP32 with FP64 sums, so values agree with Core's double
-// accumulation to ~1e-6 and the rankings are Core's, ties at the boundary included. Rows masked by
+// accumulation to ~1e-6 and the rankings are Core's, ties at the boundary included. Rows masked by Rows::allowed or
 // enqueue_mask report over the masked row (Core's constrained Sampler reports over the unmasked one).
 struct Logprobs {
     std::uint32_t n = 0;
@@ -227,6 +232,31 @@ cudaError_t enqueue_logprobs(const float* logits, int ld, int rows, int vocab, c
 cudaError_t enqueue_ranked_logprobs(const float* logprobs, int ld, int rows, int vocab, const std::int32_t* chosen,
                                     int n, float* chosen_logprob, std::int32_t* top_ids, float* top_logprobs,
                                     void* scratch, cudaStream_t stream);
+
+// The laws of whole rows of a head's raw outputs, for a rule that reads every probability (a denoised canvas). Row r's
+// values are x = logits[r * ld + t] (FP32, or BF16 with half) through the family's cap where cap > 0 (cap * tanh(x /
+// cap)), over the temperature *heat (device, > 0). heated [rows][vocab] FP32 takes them, best [rows] the id of the
+// largest (the lower id on a tie), entropy [rows] the law's entropy in nats, weights [rows][vocab] BF16 each token's
+// probability over the largest one's, exp(x - max), and total [rows] the weights' sum, so a law is weights / total: a
+// caller that multiplies rows by the laws divides the products once instead of every probability. Sums are FP32 a
+// thread and FP64 past it, grouped by the row alone (row-exact). weights may be null. Scratch: law_scratch_bytes(vocab,
+// rows) bytes, 8-byte aligned.
+struct Laws {
+    const void* logits = nullptr;
+    bool half = false;
+    std::uint32_t ld = 0, rows = 0, vocab = 0;
+    float cap = 0.f;
+    const float* heat = nullptr;
+    float* heated = nullptr;           // [rows][vocab]
+    std::int64_t* best = nullptr;
+    float* entropy = nullptr;
+    void* weights = nullptr;           // [rows][weights_ld] BF16
+    std::uint32_t weights_ld = 0;
+    float* total = nullptr;
+    void* scratch = nullptr;
+};
+std::size_t law_scratch_bytes(std::uint32_t vocab, std::uint32_t rows) noexcept;
+cudaError_t enqueue_laws(const Laws&, cudaStream_t stream);
 
 // After publication: add tokens[r * token_stride + i] for i < n to request r's counts and history and advance its
 // position by n, where n = emitted ? emitted[r * emitted_stride] : 1. In a device speculative round

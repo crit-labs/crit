@@ -29,7 +29,7 @@ class RecoveryLeaseTests(RunFixture, unittest.TestCase):
         second_inside = threading.Event()
         overlaps, outcomes = [], {}
         read_owner = run_lease.read_lease_owner
-        refresh = self.store._refresh
+        complete = run_store.complete
 
         def delayed_read(path):
             owner = read_owner(path)
@@ -39,7 +39,7 @@ class RecoveryLeaseTests(RunFixture, unittest.TestCase):
                     raise AssertionError("first recoverer was not resumed")
             return owner
 
-        def guarded_refresh(*args):
+        def guarded_complete(*args):
             if threading.current_thread().name == "second-recoverer":
                 second_inside.set()
                 second_progress.set()
@@ -47,7 +47,7 @@ class RecoveryLeaseTests(RunFixture, unittest.TestCase):
                     raise AssertionError("second recoverer was not released")
             elif second_inside.is_set():
                 overlaps.append("both recoverers entered the coordinator")
-            return refresh(*args)
+            return complete(*args)
 
         def recover(name):
             try:
@@ -60,7 +60,7 @@ class RecoveryLeaseTests(RunFixture, unittest.TestCase):
         first = threading.Thread(target=recover, args=("first",), name="first-recoverer")
         second = threading.Thread(target=recover, args=("second",), name="second-recoverer")
         with patch.object(run_lease, "read_lease_owner", side_effect=delayed_read), \
-             patch.object(self.store, "_refresh", side_effect=guarded_refresh):
+             patch.object(run_store, "complete", side_effect=guarded_complete):
             try:
                 first.start()
                 self.assertTrue(first_read.wait(10))

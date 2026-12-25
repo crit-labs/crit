@@ -22,6 +22,9 @@ host after a synchronization (the same bits); a capture then raises.
 """
 from pathlib import Path
 
+from crit_plugins.device import capturing
+from crit_plugins.memory import lasting
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -46,15 +49,10 @@ def extension():
     return module, None
 
 
-def capturing():
-    import torch
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-
-
 class DeclaredRoutes:
     """The baseline device part: every device route's unweighted row in the declared integer order in torch (exact, the
     CPU tier's bits), over bundles in a slot store; capture-safe: its constants are made when it is, its workspace at
-    the first call of a shape (refused inside a capture), and a capture's temporaries come from the graph's own pool."""
+    the first call of a shape, outside a capture's graph."""
 
     def __init__(self, declared, bundles, format, hidden, inter, device):
         self.declared, self.bundles, self.format = declared, bundles, format
@@ -69,10 +67,8 @@ class DeclaredRoutes:
         tokens, top = ids.shape
         key = (tokens, top, str(x.device))
         if key not in self.workspace:
-            if capturing():
-                raise RuntimeError(f"call the experts once at {tokens} tokens x {top} routes outside a capture first: "
-                                   "the device part's workspace is made then")
-            self.workspace[key] = torch.zeros(tokens * top, self.hidden, dtype=torch.float32, device=x.device)
+            with lasting():
+                self.workspace[key] = torch.zeros(tokens * top, self.hidden, dtype=torch.float32, device=x.device)
         y = self.workspace[key]
         flat = ids.reshape(-1).long()
         slot_of = slots.long()[flat.clamp(min=0)]
@@ -99,7 +95,7 @@ class KernelRoutes:
     """The device part on crit's grouped-experts kernel: every device route's unweighted row in the declared integer
     order (the CPU tier's bits) and, for a call no CPU route takes part in, optionally in the kernel's tensor arithmetic
     (BF16 tensor cores: the fast prompt path, other bits than the declared order). Routes to negative slots keep their
-    rows (the CPU's are scattered into them). One workspace per call shape, made outside a capture. scratch: the
+    rows (the CPU's are scattered into them). One workspace per call shape, outside a capture's graph. scratch: the
     engine's scratch (crit_plugins.memory's Scratch); with it a call's row buffers are scratch, taken by every
     call (they are read before the call returns its sum), so the shapes a server meets cost the largest call's
     bytes and not a set each, and they share those with every other plugin's calls. Without it each workspace has
@@ -120,40 +116,43 @@ class KernelRoutes:
         self.hidden, self.inter = hidden, inter
         self.workspaces = {}
         self.scratch = scratch
-        self._packed = {}   # routes of a call -> {name: (first byte, bytes)} of its rows in the scratch, "end": bytes
+        self._packed = {}   # routes of a call -> {(name, bytes): first byte} of its rows in the scratch, "end": bytes
 
-    def _rows(self, name, count, width, dtype):
+    def _rows(self, name, count, width, dtype, device):
         """[count][width] of dtype for calls of `count` routes: the next bytes of such a call's scratch (a workspace
-        asks once for each buffer it uses, and every call takes them all: route_outputs)."""
+        asks once for each buffer it uses, and every call takes them all: route_outputs), or the workspace's own."""
         import torch
         nbytes = torch.empty(0, dtype=dtype).element_size() * width * count
-        if count > self.SCRATCH_ROUTES:
-            return torch.zeros(count, width, dtype=dtype, device=self.scratch.memory.device)
+        if self.scratch is None or count > self.SCRATCH_ROUTES:
+            with lasting():
+                return torch.zeros(count, width, dtype=dtype, device=device)
         packed = self._packed.setdefault(count, {"end": 0})
-        if name not in packed:
+        key = (name, nbytes)   # y in FP32 and in BF16 are two buffers
+        if key not in packed:
             first = -(-packed["end"] // 64) * 64
-            packed[name], packed["end"] = (first, nbytes), first + nbytes
-        first, nbytes = packed[name]
+            packed[key], packed["end"] = first, first + nbytes
+        first = packed[key]
         return self.scratch.take(packed["end"])[first:first + nbytes].view(dtype).view(count, width)
 
     def close(self):
         self.workspaces, self._packed = {}, {}
 
-    def prepare(self, tokens, top, experts, device, arithmetic="declared"):
+    def prepare(self, tokens, top, experts, device, arithmetic="declared", items=None):
         """The workspace of calls of `tokens` tokens x `top` routes over a table of `experts` slots, with every row
         buffer `arithmetic` uses, and the call's take of the scratch. A caller whose cache gives device memory back
         calls it before it stages a call's experts: the first call of a shape grows the scratch, the cache releases
-        slots for that, and slots staged before would be among them. route_outputs calls it too."""
+        slots for that, and slots staged before would be among them. route_outputs calls it too. items: (width, tile,
+        half) of the kernel's Workspace, by default its own width for the call's routes and FP32 rows."""
         import torch
-        key = (tokens, top, experts, str(device))
+        key = (tokens, top, experts, str(device), items)
         ws = self.workspaces.get(key)
         if ws is None:
-            if capturing():
-                raise RuntimeError(f"call the experts once at {tokens} tokens x {top} routes outside a capture first: "
-                                   "the device part's workspace is made then")
-            ws = self.workspaces[key] = self.kernel.Workspace(
-                tokens, top, experts, self.hidden, self.inter, device,
-                **({"rows": self._rows} if self.scratch is not None else {}))
+            with lasting():
+                ws = self.workspaces[key] = self.kernel.Workspace(
+                    tokens, top, experts, self.hidden, self.inter, device,
+                    rows=lambda name, count, width, dtype: self._rows(name, count, width, dtype, device),
+                    **({"width": items[0], "tile": items[1]} if items and items[0] else {}),
+                    **({"half": True} if items and items[2] else {}))
         if arithmetic == "declared":      # the rows the kernel makes at an arithmetic's first call, made here
             ws.declared(self.layout)
         elif arithmetic in ("fp4", "fp8"):   # the quantized operands' rows of the own-tensor-core arithmetics
@@ -166,10 +165,10 @@ class KernelRoutes:
             self.scratch.take(self._packed[tokens * top]["end"])
         return ws
 
-    def route_outputs(self, layer, x, ids, store, slots, arithmetic="declared"):
+    def route_outputs(self, layer, x, ids, store, slots, arithmetic="declared", items=None):
         import torch
         tokens, top = ids.shape
-        ws = self.prepare(tokens, top, slots.numel(), x.device, arithmetic)
+        ws = self.prepare(tokens, top, slots.numel(), x.device, arithmetic, items)
         xb = x if x.dtype == torch.bfloat16 and x.is_contiguous() else x.to(torch.bfloat16).contiguous()
         s = (slots if slots.dtype == torch.int32 else slots.int()).contiguous()
         return self.kernel.route_outputs(xb, ids.contiguous(), store, s, self.layout, ws, self.a4, arithmetic)

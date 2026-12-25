@@ -27,12 +27,17 @@ tensors under `base.` and the model's quantization config (quantization_config, 
 
 stored(tensors, base, quantization) gives the scheme's name, its GEMM rate key for the prefill floor and the
 matrix's element count. crit-eval decodes every scheme for its reference (crit_eval.limits.schemes); matrix_parts names the
-tensors and scale conventions of the schemes an engine runs as stored (nvfp4, fp8, plain). A new scheme is one entry
-in RECOGNISERS.
+tensors and scale conventions of the schemes an engine runs as stored (nvfp4, fp8, plain), and describe gives any
+matrix of a checkpoint, a GGUF's block formats included, as far as its headers tell (its scheme, shape and format).
+A new scheme is one entry in RECOGNISERS.
 """
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+
+from .config import TEXT_SECTION_KEYS
+from .gguf import TYPE_BY_NAME
 
 
 class SchemeError(ValueError):
@@ -40,10 +45,13 @@ class SchemeError(ValueError):
 
 
 def quantization_of(config):
-    """The quantization config of a crit_core.model.ModelConfig as plain data: quantization_config, else MLX's
+    """The quantization config of a model as plain data, from its crit_core.model.ModelConfig or config.json's object:
+    quantization_config, the root's or the one a multimodal release nests in its text section, else MLX's
     quantization (MLX checkpoints carry both, alike), else {}."""
-    root = config.to_dict()
-    return root.get("quantization_config") or root.get("quantization") or {}
+    root = config if isinstance(config, Mapping) else config.to_dict()
+    text = next((root[key] for key in TEXT_SECTION_KEYS if isinstance(root.get(key), Mapping)), {})
+    return next((section[key] for key in ("quantization_config", "quantization") for section in (root, text)
+                 if section.get(key)), {})
 
 
 # Schemes whose only decoders are CUDA kernels, so the reference has no CPU dequantization to match, and
@@ -247,10 +255,9 @@ def stored(tensors, base, quantization=None):
     return None
 
 
-
 @dataclass(frozen=True)
 class StoredMatrix:
-    """The stored tensors of one matrix an engine runs without decoding (matrix_parts).
+    """How one matrix is stored (matrix_parts; describe): what it holds is named here, what it does not hold is None.
 
     `shape` is the logical [..., out, in] (leading dimensions for stacked experts); `codes` the tensor of the values
     (nvfp4: U8 E2M1 pairs, low nibble first, [..., out, in / 2]; fp8: F8_E4M3 [..., out, in]; plain: the weight);
@@ -261,14 +268,16 @@ class StoredMatrix:
     `input_scale` names the static activation scale the checkpoint declares for its own inference, with
     `input_divides` alike (compressed-tensors input_global_scale divides, ModelOpt and FP8 input_scale multiply);
     None for dynamic or unquantized activations. `layout` is "compressed-tensors", "modelopt" or None.
-    `scale_encoding` "csf": `scales` names ModelOpt's CSF-compressed scales (csf_scale_shape), decoded to E4M3 first.
+    `scale_encoding` says how `scales` holds them where that is not the scheme's own way: "csf", ModelOpt's
+    CSF-compressed scales (csf_scale_shape), decoded to E4M3 first; "e8m0", MXFP8's one exponent byte per 32 inputs.
     `global_denominator` (nvfp4 layout "amax-denominator"): the tensor the global factor is divided by, weight = code *
     scale * global / denominator, where `global_scale` holds one amax for each matrix of a stack (shape[:-2]) or one
-    for all."""
+    for all. `bits` a weight and the `group` of inputs one scale covers: of a matrix in integer or trellis codes, whose
+    `shape` is None where its headers do not tell it."""
     base: str
     scheme: str
     layout: str | None
-    shape: tuple
+    shape: tuple | None
     codes: str
     scales: str | None = None
     scale_granularity: str | None = None
@@ -279,6 +288,28 @@ class StoredMatrix:
     input_divides: bool = False
     scale_encoding: str | None = None
     global_denominator: str | None = None
+    bits: float | None = None
+    group: int | None = None
+
+    @property
+    def format(self):
+        """The one name of the stored form, which the projections slot loads it by, the engine's facts carry and the
+        kernels are swept for: bf16 (any plain floats, which an engine holds in 16 bits), nvfp4, mxfp8, fp8:channel (a
+        scale a row), fp8:tensor, fp8:block, or gguf:<TYPE>. None for a matrix no engine runs as it is stored: a scheme
+        that is decoded, or codes without scales of their own (a shard of a table whose scale is stored once)."""
+        if self.scheme == "plain":
+            return "bf16"
+        if self.scheme == "gguf":
+            return "gguf:" + self.layout
+        if self.scales is None:
+            return None
+        if self.scale_encoding == "e8m0":
+            return "mxfp8" if self.block == MXFP8_BLOCK else None
+        return FP8_FORMATS[self.scale_granularity] if self.scheme == "fp8" else self.scheme
+
+
+FP8_FORMATS = {"row": "fp8:channel", "tensor": "fp8:tensor", "block": "fp8:block"}
+MXFP8_BLOCK, E8M0 = (1, 32), ("U8", "F8_E8M0")   # MXFP8's scales: the block of one, and the dtypes that hold them
 
 
 def fp8_block(quantization, base, shape, scale_shape):
@@ -346,7 +377,10 @@ def matrix_parts(tensors, base, quantization=None):
     if not has(scale):
         raise SchemeError(f"{base}: FP8 weights without {base}.weight_scale or {base}.weight_scale_inv")
     scale_shape, block = _shape(tensors, base + scale), None
-    if math.prod(scale_shape) == 1:
+    exponents = _dtype(tensors, base + scale) in E8M0
+    if exponents and len(scale_shape) > 1 and scale_shape[:-1] + (scale_shape[-1] * MXFP8_BLOCK[1],) == shape:
+        granularity, block = "block", MXFP8_BLOCK   # of a matrix of 32 inputs too, whose rows have one each
+    elif math.prod(scale_shape) == 1:
         granularity = "tensor"
     elif scale_shape in (shape[:-1] + (1,), shape[:-1]):
         granularity = "row"
@@ -358,7 +392,8 @@ def matrix_parts(tensors, base, quantization=None):
                               f"per block of {list(shape)}")
     layout = "compressed-tensors" if compressed else ("modelopt" if quant_method(quantization) == "modelopt" else None)
     return StoredMatrix(base, name, layout, shape, base + ".weight", base + scale, granularity, block,
-                        input_scale=base + ".input_scale" if has(".input_scale") else None)
+                        input_scale=base + ".input_scale" if has(".input_scale") else None,
+                        scale_encoding="e8m0" if exponents else None)
 
 
 def _amax_denominator(tensors, base):
@@ -379,3 +414,57 @@ def _amax_denominator(tensors, base):
 
 def _elements(tensors, name):
     return math.prod(_shape(tensors, name))
+
+
+def describe(tensors, base, quantization=None):
+    """The StoredMatrix of matrix `base` whatever its scheme, None where no matrix is stored there: for a reader that
+    asks what a checkpoint holds, not how to run it. matrix_parts' for a matrix an engine runs as stored; a GGUF's
+    (scheme gguf, its type as the layout); else codes, shape, bits and group alone, as for the codes of a scheme
+    matrix_parts knows whose own tensors do not make a matrix (a table's shard, its scale stored once for all)."""
+    found = stored(tensors, base, quantization)
+    if found is None:
+        tensor = tensors.get(base + ".weight")
+        type_ = TYPE_BY_NAME.get(tensor.dtype) if tensor is not None else None
+        if type_ is None or not type_.quantized:
+            return None
+        return StoredMatrix(base, "gguf", type_.name, tuple(tensor.shape), tensor.name)
+    scheme, _, elements = found
+    if scheme in PART_SCHEMES:
+        try:
+            return matrix_parts(tensors, base, quantization)
+        except SchemeError:
+            pass
+    codes = next(tensors[base + suffix] for suffix in PRIMARY if base + suffix in tensors)
+    shape = _logical_shape(codes, scheme, elements)
+    scales, group = _shape(tensors, base + ".scales") or _shape(tensors, base + ".weight_scale"), None
+    if shape is not None and scales is not None and len(scales) > 1:   # AWQ's and GPTQ's are [in / group][out]
+        group = shape[-1] // scales[0 if scheme in ("awq", "gptq") else -1]
+    return StoredMatrix(base, scheme, None, shape, codes.name, bits=codes.nbytes * 8 / elements, group=group)
+
+
+def _logical_shape(codes, scheme, elements):
+    """[..., out, in] of a matrix of `elements` weights whose codes are `codes`, None where its header does not tell."""
+    dims = tuple(codes.shape)
+    if scheme == "bnb4":   # one column of bytes: the shape is in a JSON tensor beside it
+        return None
+    if scheme == "nbits":
+        return int(codes.attributes["N"]), int(codes.attributes["K"])
+    if scheme == "exl3":   # [in / 16][out / 16][words]
+        return 16 * dims[1], 16 * dims[0]
+    if scheme == "awq":    # [in][out / 8]
+        return elements // dims[0], dims[0]
+    if scheme == "gptq":   # [in * bits / 32][out]
+        return dims[1], elements // dims[1]
+    return dims[:-1] + (elements // math.prod(dims[:-1]),)
+
+
+def matrices(tensors, quantization=None):
+    """{base: StoredMatrix} of every weight matrix (two dimensions or more) under the headers `tensors` (describe)."""
+    found = {}
+    for name, tensor in tensors.items():
+        suffix = next((suffix for suffix in PRIMARY if name.endswith(suffix)), None)
+        if suffix is not None and len(tensor.shape) > 1:
+            matrix = describe(tensors, name[:-len(suffix)], quantization)
+            if matrix is not None:
+                found[matrix.base] = matrix
+    return found

@@ -45,3 +45,16 @@ class DeviceDraftTests(PluginTestCase):
                 drafter.start(r, [token])
                 self.assertEqual(view.drafts[r, :width].tolist(), drafter.propose(r, width, head.host(token))["tokens"][1:])
         self.assertEqual(head.caught, 3)
+
+    def test_a_draft_is_captured_at_once(self):
+        # captures:drafter
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        torch = __import__("torch")
+        drafter = self.assemble(facts=["draft:head", "draft:head-device"])["drafter"]
+        head, view = Head(torch, "cuda"), round_view(3, 5, "greedy", "cuda")
+
+        def draft():
+            drafter.draft(view, head)
+            return view.drafts
+        self.assertCapturesAtOnce(draft)

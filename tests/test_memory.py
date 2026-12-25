@@ -632,14 +632,15 @@ class DeviceTests(unittest.TestCase):
         # A test's ballast: an elastic range of the driver's memory, outside torch's allocator, that every reading
         # of free memory counts as taken until it is closed. leave: all but that much of what is free.
         gran, before = self.gran, self.memory.free(release=True)
+        card = memory.card_free(torch.cuda.current_device())   # by the card's own count, which may be more
         leave = before // 2 // gran * gran
         held = self.memory.ballast(leave=leave)
         try:
             self.assertIn("ballast/test", self.memory.report()["elastic"])
             self.assertLess(abs(self.memory.free() - leave), (256 << 20))
-            left = memory.card_free(torch.cuda.current_device())
-            if left is not None:
-                self.assertLess(left, leave + (256 << 20))
+            if card is not None:
+                left = memory.card_free(torch.cuda.current_device())
+                self.assertLess(abs(card - left - held.mapped), (256 << 20))
         finally:
             held.close()
         self.assertGreater(self.memory.free(), before - (256 << 20))
@@ -718,12 +719,11 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(self.memory.report()["elastic"]["test/scratch"]["backed"], 5 * gran)
         graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
         with torch.cuda.graph(graph, stream=stream):
-            scratch.take(2 * gran).fill_(5)                        # a captured call takes what a run before it took
-            with self.assertRaises(RuntimeError):                  # and none grows the scratch
-                scratch.take(6 * gran)
+            scratch.take(2 * gran).fill_(5)                        # a captured call takes the same bytes
+            scratch.take(6 * gran)[5 * gran:].fill_(6)             # and grows the scratch as any other does
         first.fill_(0)
         graph.replay()
-        self.assertEqual(int(first.min()), 5)
+        self.assertEqual((int(first.min()), int(scratch.take(6 * gran)[-1]), scratch.bytes), (5, 6, 6 * gran))
         with self.assertRaises(ValueError):
             scratch.take(memory.SCRATCH_BYTES + 1)
 
@@ -909,10 +909,6 @@ class StepPoolNameTests(unittest.TestCase):
         self.assertEqual(device.pools, {first: "core/steps", newest: "core/steps"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LockHostTests(unittest.TestCase):
     def test_host_memory_is_locked_with_the_driver_where_it_registers(self):
         try:
@@ -973,3 +969,7 @@ class LockHostTests(unittest.TestCase):
             gc.collect()
         self.assertEqual(calls, [("lock", address), ("unlock", address)] * 2)
         self.assertEqual(memory._locked, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -173,8 +173,7 @@ class ReconTests(unittest.TestCase):
         own = recon.family(model)
         self.assertEqual(own["plugin"], "gemma4-model")
         self.assertEqual({(p["kind"], p["id"]) for p in own["pieces"]},
-                         {("technique", "shared-kv-attention"), ("technique", "assistant-drafter"),
-                          ("tool_format", "tools.py:TOOL_FORMAT"), ("reasoning_format", "tools.py:REASONING_FORMAT")})
+                         {("technique", "shared-kv-attention"), ("technique", "assistant-drafter")})
         (row,) = recon._drafters([assistant], (2, 128), model)
         self.assertEqual((row["kind"], row["read_by"], row["block"], row["drafts_per_pass"]),
                          ("companion draft block", "gemma4-model", "gemma4-assistant", 1))
@@ -435,10 +434,6 @@ class ReconTests(unittest.TestCase):
                           "provenance": {"vram_headroom_bytes": "default"}})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def header_only_safetensors(path, tensors):
     """A safetensors file with real headers and zeroed data for {name: (dtype, shape)}."""
     import struct
@@ -530,3 +525,7 @@ class FingerprintTests(unittest.TestCase):
         self.assertFalse(result["comparison"]["same"])
         code = main(["--project", str(ROOT), "--root", str(self.store.root), "--id", run_id, "recon", "--compare", str(self.root / "b")])
         self.assertEqual(code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

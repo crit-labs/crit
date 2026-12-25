@@ -9,6 +9,8 @@ from typing import Sequence
 
 import torch
 
+from crit_kcore.records import device_bytes
+
 from ._crit_aliases import module as _alias
 from ._ops import ops
 
@@ -24,10 +26,6 @@ _MATRIX = struct.Struct("<QQiiiifii4x")  # Matrix: codes, scales, rows, cols, sc
                                          # order (the weight codes' blocks), padding
 _ROW_JOB = struct.Struct("<ii8i8i")      # RowJob: matrix, tokens, act_row[8], out_row[8]
 _GEMM_JOB = struct.Struct("<iii")        # GemmJob: matrix, first, count
-
-
-def _device_bytes(packed: bytes, device) -> torch.Tensor:
-    return torch.frombuffer(bytearray(packed), dtype=torch.uint8).to(device)
 
 
 def matrix_table(matrices: Sequence, device=None) -> torch.Tensor:
@@ -48,7 +46,7 @@ def matrix_table(matrices: Sequence, device=None) -> torch.Tensor:
                                int(scale_k), float(post), int(scales.dtype == torch.uint8), order)
         channel = channel and scales.dtype == torch.float32 and int(scale_k) == codes.size(1)
         visit = visit or order == VISIT
-    table = _device_bytes(packed, device or matrices[0][0].device)
+    table = device_bytes(packed, device or matrices[0][0].device)
     table.crit_channel = channel   # every matrix's scales constant along K: gemm_native may take the channel GEMM
     table.crit_visit = visit       # a matrix in the visit order: the native GEMMs (plain codes only) refuse the table
     return table
@@ -62,12 +60,12 @@ def row_jobs(jobs: Sequence, device) -> torch.Tensor:
             raise ValueError("a decode job has 1 to 8 tokens, one output row each")
         pad = [0] * (8 - len(act_rows))
         packed += _ROW_JOB.pack(matrix, len(act_rows), *act_rows, *pad, *out_rows, *pad)
-    return _device_bytes(packed, device)
+    return device_bytes(packed, device)
 
 
 def gemm_jobs(jobs: Sequence, device) -> torch.Tensor:
     """Prompt jobs: (matrix, first activation row, count): out[first + i] = matrix applied to activation row first + i."""
-    return _device_bytes(b"".join(_GEMM_JOB.pack(m, first, count) for m, first, count in jobs), device)
+    return device_bytes(b"".join(_GEMM_JOB.pack(m, first, count) for m, first, count in jobs), device)
 
 
 def rows(table, jobs, max_rows, codes, scales, group, out):

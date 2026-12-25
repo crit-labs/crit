@@ -14,9 +14,8 @@ namespace kc = crit::kcore;
 // Knobs (kernel.json, structure warp-rows; crit_tuning.h picks them per experts, top and token count):
 //   WARPS  warps a block
 //   ROWS   token rows a warp takes, one after another
-// Neither changes what a row computes: a row is one warp's, its selection and weights in registers. The row is the
-// kernel core's kc::route_row (crit_kcore/routing.cuh), which grouped-experts' one-launch layer runs too: the same ids
-// and weights bit for bit.
+// Neither changes what a row computes: a row is one warp's, its selection and weights in registers, by the kernel core's
+// kc::route_row (crit_kcore/routing.cuh).
 
 __host__ __device__ inline kc::RouteRule core_rule(const Rule& r) {
     kc::RouteRule c;

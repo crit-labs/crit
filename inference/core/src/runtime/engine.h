@@ -41,6 +41,7 @@ struct Engine::Impl : std::enable_shared_from_this<Engine::Impl> {
     std::shared_ptr<std::atomic<std::size_t>> outstanding = std::make_shared<std::atomic<std::size_t>>(0);
     std::uint64_t next_request = 0;
     std::size_t prefill_cursor = 0, decode_cursor = 0;
+    std::size_t decoding = 0;   // the rows of the group the model runs, where every one decodes (repeats())
     bool prefer_decode = true;
     bool reserved_prefill_last = false;
     // Completion callbacks own only this signal, never the engine or sessions.
@@ -73,9 +74,12 @@ struct Engine::Impl : std::enable_shared_from_this<Engine::Impl> {
     void admit();
     // batches.cpp: step groups, their execution and publication.
     WorkItem work(const Lane& lane) const;
+    void run_group(std::span<const WorkItem> items);
     void publish_group(std::span<const WorkItem> items, std::vector<RowProgress> rows);
     bool step();
+    bool step_begun();   // the rows whose next step the model began ahead (Model::begun)
     bool step_mixed();
+    bool repeats();      // what Model::listen gives the model
     // worker.cpp: the worker, lane retirement and failure.
     void retire(Lane& lane, Finish finish);
     void retire_ended();

@@ -1,7 +1,7 @@
 {
   "id": "mtp-decode",
   "category": "speculation",
-  "summary": "Indexed token-history proposals and native greedy/probability-preserving speculation with transactional state and tagged budgets; independent physical batch/workspace integration",
+  "summary": "Copy drafts from a request's own tokens, its predicted reply or earlier requests, and the greedy verify of a round, on the host and inside captured rounds",
   "implementation_status": "reference",
   "implementation_scope": "Python indexed copy proposals over accepted context, the greedy verification rule and its commit plan; on the device, drafts and verification inside captured rounds (device_drafts.py, device_verify.py). Device verification of sampled rounds is token-sampling's; model arithmetic and learned MTP heads are engine supplied.",
   "agent_guidance": {
@@ -12,41 +12,24 @@
       "Accepted-context append/rewind, longer history matches and draft/stop/vocabulary limits",
       "Batch cost accounting for shared padded width plus a target bonus per row",
       "Greedy prefix acceptance, correction/bonus and commit handoff",
-      "Native prepare/commit separation with private target forks, partial acceptance, correction/bonus materialization and accepted-history publication",
-      "Native bounded-window copying, single-use round IDs, stop/context/output limits, cancellation and failed-branch retirement",
-      "Probability-based sampled acceptance and positive-residual correction, target bonus and private transactional RNG",
-      "Temperature/fixed-count top-k/top-p/min-p distributions with explicit score/ID tie rules",
-      "Canonical duplicate-merging sparse supports, exact dense fallback, sparse sampling/acceptance/correction and synchronized target/draft repair",
-      "Explicit supported budgets, issued producing-width/configuration tickets, stale/replay rejection and separately recorded preparation costs",
-      "Native incremental exact-window accepted-history index with bounded occurrence search, rollback and context-capacity-independent lookup",
-      "Executable independent physical batch integration with actual host scratch, fixed logical draft width, private state recovery and recorded cap replay",
       "Copy proposals from round slots' token history rings on the device (no host between rounds), a chain over a model's device draft head, long copies over it, and the chain verify of every row of a captured round with acceptance by depth kept on the device (code/device_drafts.py, code/device_verify.py)",
-      "Copy drafts from the reply a request predicts (draft:prediction), held beside the slot's token history and verified like any other draft, with the drafts taken from it and those accepted counted per request"
+      "Copy drafts from the reply a request predicts (draft:prediction), held beside the slot's token history and verified like any other draft, with the drafts taken from it and those accepted counted per request",
+      "Recall: copy drafts from the prompts and outputs of earlier requests (RecallStore), off by default"
     ],
     "engine_supplies": [
-      "Exact target arithmetic and causal D+1 predictions; native target fork, append and rewind restoring logits and non-KV state",
-      "Synchronous physical completion on success/failure and isolated mutable branches, or a separately qualified async/device adaptation such as device-speculative-round, with this loop as its correctness oracle",
-      "Core arena/scratch/history/output reservations and integration of prepared rows with accepted-prefix commit",
-      "Compatible trained draft/MTP arithmetic and tokenizer, correctly filtered distributions and complete pipeline timings",
-      "Validated device support layout/token remapping, complete overflow fallback and actual executed-width/event ownership",
-      "Per-phase legal split/atomic/padding rules, exact workspace layouts and backend completion/capture compatibility for physical batches"
+      "Exact target arithmetic and causal D+1 predictions, and the state at the accepted length after a round, logits and non-KV state included",
+      "A model's device draft head where copies override its chain (override), and token-sampling's predictions for sampled requests"
     ],
     "preserve": [
       "Target predictions use the correct prefix at each position",
       "Emitted tokens, accepted state and remaining output budget agree",
       "Stop semantics and rejection handling remain explicit",
-      "Rejected state never replaces the committed parent; correction/bonus state exists before successful publication",
-      "A failed commit consumes the round and cannot be retried; target forks isolate all mutable state",
-      "Draft and target share token IDs; sampling and acceptance use each model actual filtered probabilities, with private RNG published only alongside accepted state",
-      "Sparse storage never truncates required target/draft mass or overwrites a duplicate positive probability with padding",
-      "Delayed costs train their issued producing width and configuration generation exactly once, after physical settlement",
-      "Physical caps preserve logical proposals, conditioned predictions, accepted state and required context; whole-block operations reject unsafe splitting"
+      "Rejected state never replaces the committed one",
+      "Draft and target share token ids; a copied draft has no law, so a sampled round takes the target's own draw in its column"
     ],
     "adapt": [
-      "Proposer, native copy window/lookback and per-round draft budget",
-      "Verification batching and native state layout priced by actual executed columns and branch state",
-      "Sampling filters, sparse capacity/full fallback and complete-round cost policy, preserving the probability acceptance/correction contract",
-      "Supported graph widths, preparation accounting and engine-controlled payback rule without accepting old-generation timings"
+      "Proposer, copy window and lookback, the override's length and the draft budget",
+      "Verification batching, priced by the columns a round executes"
     ]
   },
   "path": "inference/techniques/speculation/mtp-decode/README.md",
@@ -71,15 +54,15 @@
   ],
   "requires": {
     "hardware": "Python 3.11+ for the host helpers; PyTorch for the device forms",
-    "model": "Autoregressive greedy or probability target, plus compatible probability draft for sampled mode; isolated materialized prefixes, complete rewind/append and causal D+1 verification; no learned MTP heads supplied",
-    "workload": "Bounded greedy or sampled speculative rounds with private state, partial publication and explicit probability filtering"
+    "model": "An autoregressive target with causal D+1 verification and a state that rewinds to the accepted length; no learned MTP heads supplied",
+    "workload": "Bounded speculative rounds over text that repeats itself, its prompt or a predicted reply"
   },
   "contract": {
-    "input": "Accepted prompt/history, bounded proposals, correctly conditioned target predictions, context/output/draft allowances and stop IDs; native target owns fully materialized prefix and next prediction; sampled mode takes compatible target/draft probability states and a private seed",
-    "output": "Python copy batches/commit plans or native provisional round ID/tokens followed by committed tokens and acceptance/repair counts",
-    "ownership": "Serialize access. Native controller owns committed target/history and one private pending branch; borrowed round tokens expire on commit/discard. Targets settle all work before return/throw and isolate mutable fork state. Sampled mode owns both committed models, probability rows and RNG; sparse support/dense views borrow their owner. Failed/discarded rounds leave committed RNG unchanged. Noncopyable adaptive policy owns bounded issued timing records; the engine retains and settles physical events.",
-    "failure": "Reject token/extent/budget errors, malformed probability supports, stale rounds, malformed target histories/predictions and incomplete verification. Complete sparse overflow falls back without losing mass. Failed native commit consumes the branch but leaves a correctly isolated parent unchanged; detected shared parent mutation poisons the controller. Foreign/changed/replayed timing tickets are rejected; valid old-generation observations retire without learning.",
-    "core_boundary": "Return prepared tokens from Session.advance; call native commit(id, accepted) from Session.commit. Core copies borrowed accepted output and publishes only after successful state repair; account branch and temporary storage explicitly."
+    "input": "Accepted prompt/history, bounded proposals, correctly conditioned target predictions, output and draft allowances and stop IDs",
+    "output": "Copy batches and commit plans on the host; on the device, a round's drafts, emitted tokens and counts",
+    "ownership": "Serialize access. One index per request, fed only published tokens; on the device the plugin owns each round slot's token ring.",
+    "failure": "Reject token, extent and budget errors and incomplete verification; a model plugin that loads a draft layer refuses the plugin where nothing would use it (uses_head).",
+    "core_boundary": "Core's round driver (crit_plugins.rounds) runs the device form inside captured rounds and publishes the tokens; Core counts a predicted reply's drafts per request."
   },
   "dependencies": [
     "Python standard library"

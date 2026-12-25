@@ -181,14 +181,19 @@ class NativeServingOptionsTests(unittest.TestCase):
                   "first_token_ms": 1, "decode_steps": 7}
         message = {"messages": [{"role": "user", "content": "hi"}]}
         for speculative, facts, rounds in ((True, {"accepted": [3, 2]}, 2), (True, {"rounds": 4}, 4),
-                                           (True, {}, 7), (False, {}, len(output) - 1)):
+                                           (True, {}, 7), (False, {}, len(output) - 1),
+                                           (False, {"rounds": 2, "passes": [40, 8]}, 48)):
             with self.subTest(speculative=speculative, facts=facts):
                 def generate(ids, limit, **options):
                     options["on_tokens"](output)
                     return output, {"timing": timing, **facts}
                 engine.native.generate.side_effect = generate
                 engine.facts["speculative"] = speculative
-                self.assertEqual(engine._run(message, threading.Event())[1]["decode_rounds"], rounds)
+                telemetry = engine._run(message, threading.Event())[1]
+                self.assertEqual(telemetry["decode_rounds"], rounds)
+                # a canvas's tokens all come after the prefill, the first one too
+                self.assertEqual(telemetry["decode_tokens"], len(output) - (0 if "passes" in facts else 1))
+                self.assertEqual(telemetry.get("passes"), facts.get("passes"))
 
     def test_unsupported_native_sampling_is_not_ignored(self):
         engine = self.engine()

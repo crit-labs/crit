@@ -1,9 +1,12 @@
-"""What a sweep needs to know about a checkpoint: its config.json and every tensor's name, dtype and shape, read from the
-safetensors headers, or a GGUF checkpoint's tensor table (crit_core.model.inspect_gguf_model), alone (no weights are
-loaded, no model code runs)."""
+"""What a sweep needs to know about a checkpoint: its config, its tensors' dtypes and shapes and the matrices rows are
+multiplied by, as Core describes the model (crit_core.model.open_model): from the headers alone, no weights are loaded
+and no model code runs."""
+from functools import cached_property
 import json
-import struct
 from pathlib import Path
+
+from crit_core.model import open_model
+from crit_core.model.config import text_section
 
 
 def loaded_matrices(path):
@@ -26,34 +29,32 @@ def loaded_matrices(path):
 class Model:
     def __init__(self, folder, matrices=None):
         """matrices: the shapes an engine loaded (loaded_matrices), which matrices() returns instead of reading
-        the checkpoint's tensors and guessing its stacks."""
-        self.loaded = matrices
-        self.folder = Path(folder)
-        config = self.folder / "config.json"
-        self.config = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
-        self.tensors = {}   # name -> (dtype, shape)
-        for path in sorted(self.folder.glob("*.safetensors")):
-            with open(path, "rb") as handle:
-                size = struct.unpack("<Q", handle.read(8))[0]
-                header = json.loads(handle.read(size))
-            for name, info in header.items():
-                if name != "__metadata__":
-                    self.tensors[name] = (info["dtype"], tuple(info["shape"]))
-        self.gguf = not self.tensors and any(self.folder.glob("*.gguf"))
-        if self.gguf:   # a GGUF checkpoint: its tensors' GGUF types and element shapes
-            from crit_core.model import inspect_gguf_model
-            for name, info in inspect_gguf_model(self.folder).tensors.items():
-                self.tensors[name] = (info.dtype, tuple(info.shape))
-        if matrices is None and not self.config and not self.tensors:
+        the checkpoint's own and guessing its stacks."""
+        self.loaded, self.folder, self.source = matrices, Path(folder), open_model(folder)
+        if matrices is None and self.source.format is None and not self.config:
             # A folder with no checkpoint in it (such as a model's folder whose files lie in a revision subfolder)
             # would give no shapes, and a sweep or the gates would then check nothing.
-            raise FileNotFoundError(f"{self.folder} holds no checkpoint (no config.json, .safetensors or .gguf files): "
-                                    "give the folder that holds them")
-        quant = self.config.get("quantization_config") or {}
-        self.quantization = quant
-        # The text section by Core's rules: a multimodal checkpoint's text_config (else llm_config) over the root.
-        from crit_core.model.config import text_section
-        self.text = text_section(self.config)
+            raise FileNotFoundError(f"{self.folder} holds no checkpoint (no config.json and no weight files): give the "
+                                    "folder that holds them")
+
+    @cached_property
+    def config(self):
+        """config.json, or the one Core derives for a GGUF without its own; {} where the folder has none."""
+        return self.source.json("config.json") or {}
+
+    @property
+    def quantization(self):
+        return self.source.quantization
+
+    @cached_property
+    def text(self):
+        """The text section by Core's rules: a multimodal checkpoint's text_config (else llm_config) over the root."""
+        return text_section(self.config)
+
+    @cached_property
+    def tensors(self):
+        """{name: (dtype, shape)} of every tensor, by its safetensors dtype or GGUF type."""
+        return {name: (tensor.dtype, tuple(tensor.shape)) for name, tensor in self.source.tensors.items()}
 
     def matrices(self):
         """The matrices an engine of the checkpoint loads: every linear weight stored() finds, then the stacked matrices
@@ -63,48 +64,47 @@ class Model:
         if self.loaded is not None:
             return [dict(m) for m in self.loaded]
         found = self.stored()
-        return found if self.gguf else found + self._stacked(found)
+        return found if self.source.format == "gguf" else found + self._stacked(found)
 
     def stored(self):
-        """Every linear weight the checkpoint stores as {name, N, K, format}, whatever shapes an engine loaded: NVFP4
-        (packed E2M1 codes beside E4M3 block scales), FP8 (E4M3 codes), BF16 or FP16, by the tensors stored for it, and
-        EXL3 (a trellis [K / 16][N / 16][16 bits], its "bits" too). N is the output rows, K the inputs. A GGUF
-        checkpoint's matrices in a GGUF block format are {name, N, K, format: the GGUF type} (an expert stack
-        [E][N][K] with "experts" E)."""
+        """Every linear weight the checkpoint stores as {name, N, K, format}, whatever shapes an engine loaded: N its
+        output rows, K its inputs, the format's name as an engine's facts give it (bf16, nvfp4, fp8, mxfp8, a GGUF's
+        type), or exl3 with its "bits"; a stack of experts [E][N][K] with "experts" E. Left out are the matrices no
+        engine runs as they are stored (AWQ's and GPTQ's: weight_formats.int4_shapes)."""
         found = []
-        if self.gguf:
-            from crit_core.model.gguf_blocks import TYPES
-            for name, (dtype, shape) in self.tensors.items():
-                if dtype in TYPES and len(shape) in (2, 3):
-                    found.append({"name": name.removesuffix(".weight"), "N": shape[-2], "K": shape[-1], "format": dtype,
-                                  **({"experts": shape[0]} if len(shape) == 3 else {})})
-            return found
-        for name, (dtype, shape) in self.tensors.items():
-            if len(shape) == 3 and name.endswith(".trellis") and dtype == "I16":
-                found.append({"name": name[:-8], "N": 16 * shape[1], "K": 16 * shape[0], "format": "exl3",
-                              "bits": shape[2] / 16})
-                continue
-            if len(shape) != 2:
-                continue
-            if name.endswith(".weight_packed") or (name.endswith(".weight") and dtype == "U8"
-                                                    and name[:-len("weight")] + "weight_scale" in self.tensors):
-                base = name.rsplit(".", 1)[0]
-                found.append({"name": base, "N": shape[0], "K": shape[1] * 2, "format": "nvfp4"})
-            elif name.endswith(".weight") and dtype == "F8_E4M3" and "embed" not in name:   # FP8 lookup tables too
-                found.append({"name": name[:-7], "N": shape[0], "K": shape[1], "format": "fp8"})
-            elif name.endswith(".weight") and dtype in ("BF16", "F16") and "norm" not in name and "embed" not in name:
-                found.append({"name": name[:-7], "N": shape[0], "K": shape[1], "format": dtype.lower()})
+        for name, matrix in self.source.matrices.items():
+            stored = "exl3" if matrix.scheme == "exl3" else (matrix.format or "").removeprefix("gguf:").split(":")[0]
+            if stored and self._multiplies(matrix):
+                found.append({"name": name, "N": matrix.shape[-2], "K": matrix.shape[-1], "format": stored,
+                              **({"bits": matrix.bits} if stored == "exl3" else {}),
+                              **({"experts": matrix.shape[0]} if len(matrix.shape) == 3 else {})})
         return found
+
+    def _multiplies(self, matrix):
+        """Whether rows are multiplied by the matrix: a stack of experts or two dimensions, but for a norm and a lookup
+        table; the table the head is tied to is the head's matrix."""
+        if len(matrix.shape) == 3:
+            return "experts" in matrix.base or "_exps" in matrix.base
+        table = "embed" in matrix.base or "embd" in matrix.base
+        return (len(matrix.shape) == 2 and "norm" not in matrix.base.rpartition(".")[2]
+                and (not table or matrix.base == self._tied))
+
+    @cached_property
+    def _tied(self):
+        """The one matrix with a row a token of the vocabulary; None where a head is stored beside the table."""
+        rows = [matrix.base for matrix in self.source.matrices.values()
+                if matrix.shape and len(matrix.shape) == 2 and matrix.shape[0] == self.get("vocab_size")]
+        return rows[0] if len(rows) == 1 else None
 
     @staticmethod
     def _stacked(matrices):
         """Engines stack the matrices of one module that read the same input (q, k and v; gate and up) into one
         matrix of their rows together, so a sweep meets those shapes too: one {name, N, K, format, stacked} per group
-        of two or more siblings with the same K and format (EXL3 trellises stay apart)."""
+        of two or more siblings with the same K and format (EXL3 trellises and stacks of experts stay apart)."""
         groups = {}
         for m in matrices:
             parent, _, leaf = m["name"].rpartition(".")
-            if parent and m["format"] != "exl3":
+            if parent and m["format"] != "exl3" and "experts" not in m:
                 groups.setdefault((parent, m["K"], m["format"]), []).append(m)
         return [{"name": f"{parent}.{'|'.join(m['name'].rpartition('.')[2] for m in group)}",
                  "N": sum(m["N"] for m in group), "K": K, "format": fmt, "stacked": [m["name"] for m in group]}

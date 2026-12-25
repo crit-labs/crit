@@ -7,12 +7,16 @@ The functions keep the plugin's call shapes: an empty tensor stands for an absen
     requests = pack_request(temperature, top_p, min_p, top_k, seed, stream, position, race).cuda()
     sample(logits, vocab, requests, count, columns, position_base, purpose, out, sparse, dense, scratch, lp_n,
            chosen, top_ids, top_values, tree, tree_tokens)
+
+`allowed` (sample, verify): each request's constraint as bitmask words over the vocabulary (int32 [requests or more]
+[words], bit t % 32 of word t // 32 set where token t is allowed), which the laws read with the logits: a token whose
+bit is clear counts as -inf. An unconstrained request's words have every bit set.
 """
 import torch
 
 from ._ops import ops
 
-__all__ = ["layout", "logprob_scratch_bytes", "logprobs", "pack_request", "sample", "scratch_bytes", "verify"]
+__all__ = ["laws", "layout", "logprob_scratch_bytes", "logprobs", "pack_request", "sample", "scratch_bytes", "verify"]
 
 
 def pack_request(temperature=0.0, top_p=1.0, min_p=0.0, top_k=0, seed=0, stream=0, position=0,
@@ -54,21 +58,35 @@ def logprob_scratch_bytes(vocab, rows, n) -> int:
 
 
 def verify(logits, vocab, requests, count, columns, drafts, sparse, dense, predictions, scratch, lp_n, chosen, top_ids,
-           top_values):
+           top_values, allowed=None):
     e = lambda x: _t(x, logits)  # noqa: E731
     ops.verify(logits, int(vocab), requests, int(count), int(columns), e(drafts), e(sparse), e(dense), predictions,
-               e(scratch), int(lp_n), e(chosen), e(top_ids), e(top_values))
+               e(scratch), int(lp_n), e(chosen), e(top_ids), e(top_values), e(allowed))
 
 
 def sample(logits, vocab, requests, count, columns, position_base, purpose, out, sparse, dense, scratch, lp_n, chosen,
-           top_ids, top_values, tree, tree_tokens):
+           top_ids, top_values, tree, tree_tokens, allowed=None):
     e = lambda x: _t(x, logits)  # noqa: E731
     ops.sample(logits, int(vocab), requests, int(count), int(columns), int(position_base), int(purpose), out,
                e(sparse), e(dense), e(scratch), int(lp_n), e(chosen), e(top_ids), e(top_values), e(tree),
-               e(tree_tokens))
+               e(tree_tokens), e(allowed))
 
 
 def logprobs(logits, vocab, chosen, n, chosen_values, top_ids, top_values, scratch, given):
     e = lambda x: _t(x, logits)  # noqa: E731
     ops.logprobs(logits, int(vocab), chosen, int(n), e(chosen_values), e(top_ids), e(top_values), e(scratch),
                  bool(given))
+
+
+def laws(logits, vocab, heat, cap=0.0, weights=None):
+    """The laws of whole rows of a head's raw outputs (enqueue_laws): logits [rows][>= vocab] FP32 or BF16, through the
+    family's cap where cap > 0 (cap * tanh(x / cap)), over the temperature in heat ([1] FP32 on the device). Returns
+    (heated [rows][vocab] FP32, best [rows] int64, entropy [rows] FP32, total [rows] FP32); weights, BF16 [rows][>=
+    vocab], takes each token's probability over the largest one's: the law is weights / total."""
+    rows, device = logits.shape[0], logits.device
+    heated = torch.empty(rows, vocab, dtype=torch.float32, device=device)
+    best = torch.empty(rows, dtype=torch.int64, device=device)
+    entropy, total = (torch.empty(rows, dtype=torch.float32, device=device) for _ in range(2))
+    scratch = torch.empty(int(ops.law_scratch_bytes(int(vocab), rows)), dtype=torch.uint8, device=device)
+    ops.laws(logits, int(vocab), heat, float(cap or 0.0), heated, best, entropy, _t(weights, logits), total, scratch)
+    return heated, best, entropy, total

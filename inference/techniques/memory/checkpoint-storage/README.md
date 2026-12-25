@@ -224,7 +224,7 @@ Use `start(key, prepare, deadline=...)`, `pump`, `decide` and `cancel`; call
 `collect` until abandoned jobs with pending readers are gone.
 
 ```sh
-python -B inference/checkpoint-storage/code/prefetch_example.py
+python -B inference/techniques/memory/checkpoint-storage/code/prefetch_example.py
 ```
 
 ## Adapting it

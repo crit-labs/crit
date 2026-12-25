@@ -20,6 +20,7 @@
   "provides": [
     "draft:head",
     "draft:head-device",
+    "captures:model",
     "taps:hidden-states"
   ],
   "devices": [

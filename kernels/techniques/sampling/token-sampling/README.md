@@ -1,6 +1,8 @@
+# token-sampling
+
 Core's sampling law on the device: one draw per row of logits by Core's rules (temperature, top-k, top-p, min-p) and
 Core's counter-based Philox draws, rejection-sampling verify predictions for speculative rounds, and log-probabilities.
-crit's token-sampling plugin (`inference/token-sampling`) loads it for its captured decode rounds, built for the engine's
+crit's token-sampling plugin (`inference/techniques/sampling/token-sampling`) loads it for its captured decode rounds, built for the engine's
 device with the engine's tuning or the default knobs; token-constraints loads it through the same code. Where it does not
 build, the plugin's torch law serves (capture-safe, slower).
 
@@ -24,10 +26,18 @@ ts = load("token-sampling")
 requests = torch.cat([ts.pack_request(temperature, top_p, min_p, top_k, seed, stream, position) for ...]).cuda()
 scratch = torch.empty(ts.scratch_bytes(vocab, rows), dtype=torch.uint8, device="cuda")
 ts.sample(logits, vocab, requests, count, columns, position_base, purpose, out, sparse, dense, scratch, lp_n,
-          chosen, top_ids, top_values, tree, tree_tokens)    # None for an absent buffer
+          chosen, top_ids, top_values, tree, tree_tokens, allowed)    # None for an absent buffer
 ts.verify(logits, vocab, requests, count, columns, drafts, sparse, dense, predictions, scratch, lp_n, chosen,
-          top_ids, top_values)
+          top_ids, top_values, allowed)
 ```
+
+`allowed` is each request's constraint as a bitmask over the vocabulary (int32 words, `[requests][words]`): the laws read
+a token whose bit is clear as -inf, so a structured-output mask takes no launch of its own.
+
+`laws(logits, vocab, heat, cap, weights)` reads whole rows instead of drawing from them, for a rule that needs every
+probability (entropy-canvas's denoised canvases): the head's raw BF16 or FP32 outputs through the family's cap and over a
+temperature, each row's most likely token, entropy, and weights `exp(x - max)` in BF16 with their sum, so the law is
+`weights / total` and a product with it is divided once a row.
 
 ## Structures and knobs
 
@@ -35,6 +45,7 @@ ts.verify(logits, vocab, requests, count, columns, drafts, sparse, dense, predic
 | --- | --- | --- | --- |
 | `fast-law` | stage blocks of 256 threads x 16 logits a row, each block's exact top 65 keys and FP64 weight partials, then a law block a row | row-exact | none: the block sizes set the FP64 sums' grouping |
 | `full-law` | the full-vocabulary law in one block of 1,024 threads a row | row-exact | none |
+| `whole-law` | every probability of a row (`laws`): the capped, tempered values and the row's largest, then the weights and partial sums, then a row's sums | row-exact | none |
 | `spread-law` | the full law over PARTS blocks a row (cooperative launch) | exact, the bits of `full-law` | PARTS 8, 16, 32 (default 32) |
 
 `CRIT_SAMPLING_ONE_BLOCK=1` takes `full-law`. The bench (`bench.py:Greedy`) times greedy rows against `torch.argmax`.
@@ -43,4 +54,4 @@ ts.verify(logits, vocab, requests, count, columns, drafts, sparse, dense, predic
 
 `tests/test_token_sampling.py`: greedy rows are the argmax (ties to the lower id); the full law's draws are the same
 bits under every PARTS and in one block; a captured draw replays the eager bits; a verify round of greedy drafts
-predicts the target's draws; requests pack a 64-bit seed.
+predicts the target's draws; allowed words give the bits of rows masked beforehand; requests pack a 64-bit seed.

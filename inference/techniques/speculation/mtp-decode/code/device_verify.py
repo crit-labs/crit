@@ -19,6 +19,8 @@ Fixed-shape torch work on the round's buffers: capture-safe, no host value insid
 """
 import torch
 
+from crit_plugins.memory import lasting
+
 
 def accept_chain(view, cache=None):
     """The chain rule above for every row of the round (view.rows rows at view.width): view.n_emitted, view.n_matched
@@ -29,7 +31,8 @@ def accept_chain(view, cache=None):
     cache = {} if cache is None else cache
     key = (width + 1, str(device))
     if key not in cache:
-        cache[key] = torch.arange(width + 1, dtype=torch.int64, device=device)
+        with lasting():
+            cache[key] = torch.arange(width + 1, dtype=torch.int64, device=device)
     columns = cache[key]
     if width:
         matched = (view.drafts[:rows, :width] == predictions[:, :width]).long().cumprod(1).sum(1)

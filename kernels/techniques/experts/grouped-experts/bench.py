@@ -7,6 +7,7 @@ untuned build's bits for every route (the build tests/test_grouped_experts.py ch
 import torch
 
 from crit_kernels import build as kbuild
+from crit_kernels.weight_formats import int4_shapes
 
 FORMATS = {"bf16": 0, "fp8:channel": 1, "fp8:block": 2, "nvfp4": 3, "int4": 4, "mxfp4": 5, "int4_zp": 6}
 GROUP = 128   # int4_zp's inputs a scale and zero point where a shape names none (AWQ's and GPTQ's usual)
@@ -138,31 +139,31 @@ def widen(store, fmt, H, I, part, chunk=16):
 
 
 def expert_shapes(model):
-    """The routed experts' shapes in the model: format (of the expert weights), a4 (nvfp4 experts with input scales:
-    both W4A16 and W4A4), hidden, inter, experts, top."""
+    """The routed experts' shapes in the model: format (of the expert weights; bf16 where no matrix is named an
+    expert's), a4 (nvfp4 experts with input scales: both W4A16 and W4A4), hidden, inter, experts, top. No shape for
+    experts in a format these kernels have no pass for."""
     hidden = model.get("hidden_size")
     inter = model.get("moe_intermediate_size", "expert_intermediate_size")
     experts = model.get("num_experts", "n_routed_experts", "num_local_experts", "moe_num_experts")
-    top = model.get("num_experts_per_tok", "moe_top_k", "top_k")
+    top = model.get("num_experts_per_tok", "moe_top_k", "top_k_experts", "top_k")
     if not (hidden and inter and experts and top) or hidden % 64 or inter % 64:
         return []
-    formats = {m["format"] for m in model.stored() if ".experts." in m["name"]}   # never among an engine's matrices
-    quant = model.quantization or {}
-    zp = (str(quant.get("quant_method", "")).lower() in ("awq", "gptq") and int(quant.get("bits", 4)) == 4 and
-          any(n.endswith(".qweight") and ".experts." in n for n in model.tensors))
-    if zp and hidden % GROUP == 0 and inter % GROUP == 0 and int(quant.get("group_size") or GROUP) == GROUP:
+    stored = [m for m in model.source.matrices.values() if ".experts." in m.base or "_exps" in m.base]
+    formats = {m.format for m in stored}
+    if any(".experts." in s["name"] and s["group"] == GROUP for s in int4_shapes(model)) and \
+            hidden % GROUP == 0 and inter % GROUP == 0:
         fmt = "int4_zp"
-    elif "nvfp4" in formats:
-        fmt = "nvfp4"
-    elif "fp8" in formats:
-        fmt = "fp8:block" if quant.get("weight_block_size") else "fp8:channel"
-    elif str(quant.get("quant_method", "")).lower() == "mxfp4":
+    elif str(model.quantization.get("quant_method", "")).lower() == "mxfp4":
         fmt = "mxfp4"
+    elif formats:
+        fmt = next((f for f in ("nvfp4", "fp8:block", "fp8:channel", "bf16") if f in formats), None)
     else:
         fmt = "bf16"
-    a4s = [0]
-    if fmt == "nvfp4" and any(n.endswith(".input_scale") and ".experts." in n for n in model.tensors):
-        a4s.append(1)
+    if fmt is None:
+        return []
+    if fmt == "nvfp4" and hidden % 128 == 0:
+        inter = cdiv(inter, 128) * 128   # as the grouped-experts plugin stores them (bundles.padded_inter)
+    a4s = [0, 1] if fmt == "nvfp4" and any(m.input_scale for m in stored) else [0]
     return [{"format": FORMATS[fmt], "a4": a4, "gate_up": gate_up, "hidden": int(hidden), "inter": int(inter),
              "experts": int(experts), "top": int(top)} for a4 in a4s for gate_up in (1, 0)]
 
@@ -473,6 +474,18 @@ class Fp4Wide(_Fp4):
 
     def shapes(self, model):
         return [s for s in super().shapes(model) if int(s["hidden"]) % 256 == 0 and int(s["inter"]) % 256 == 0]
+
+    def inputs(self, shape, rows, device):
+        s = super().inputs(shape, rows, device)
+        self._first = None
+        if s["gate_up"]:   # its rows lie packed in item order: where token 0's routes are
+            _, routes, count = s["items"]
+            planned = routes[:int(count.reshape(-1)[0])].reshape(-1)
+            self._first = planned[planned >= 0].argsort()[:self._top]
+        return s
+
+    def first_row(self, out):
+        return super().first_row(out) if self._first is None else out[self._first]
 
     def valid(self, knobs):
         from crit_kernels import gates

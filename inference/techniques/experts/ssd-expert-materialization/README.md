@@ -31,16 +31,14 @@ expert the current route selects (`protected`) is never evicted to make room, an
 cannot fit is refused (`False`), never half held. The capacity is part of the engine's
 host memory, which Core admits (`crit_plugins.host.memory`), not memory beside it.
 
-**Native gather.** `MappedFile(path, maximum_bytes)` maps the file through
-`crit::core::ReadOnlyFile` ([Core files](../../../core/src/io/README.md#read-only-files));
-`file()` exposes it for `identity()` and `verify_unchanged()`.
-`gather(regions, limits, cancellation)` returns private concatenated bytes in request
-order, keeping duplicates. It merges overlapping or adjacent intervals, advises them with
-Core's `advise_willneed` (a hint, never counted as completed I/O), then copies with one
-worker or a bounded set for larger outputs, joining all workers before any failure
-escapes. Cancellation is checked between regions and at 1 MiB boundaries.
-`GatherLimits{output_bytes, regions, workers, parallel_threshold}` bounds each call
-(1-64 workers, threshold in output bytes).
+**The bundle file.** The plugin serves an engine whose experts are read on demand:
+`FileBundleStore` keeps every (layer, expert) bundle in one file and reads the bundles a
+step misses in one gather, in request order, through lookup-table-rows' native row reader
+(a pool of positioned reads, each bundle asked for twice read once) behind the host tier.
+An engine that reads the file itself maps it with Core's `ReadOnlyFile`
+([Core files](../../../core/src/io/README.md#read-only-files)): merge overlapping or adjacent
+regions, advise them with `advise_willneed` (a hint, never counted as completed I/O), then
+copy with a bounded set of workers and join them all before a failure escapes.
 
 ## What the code supplies
 
@@ -71,12 +69,12 @@ transfers; without a host tier the reference deduplicates only pending keys, so 
 rereads the file. Reserve staging for urgent demand and prioritize it over speculative queues.
 For device evictions into the host tier, enqueue the device-to-host copy of the evicted slot
 before anything overwrites it, retain only after that copy completed, and pass the experts the
-current token routes as `protected`. Hold the native tier in pinned host memory so a hit uploads
+current token routes as `protected`. Hold the tier in pinned host memory so a hit uploads
 directly.
 
-Native mapping needs a verified immutable artifact. Windows denies write/delete sharing
-while open; POSIX callers must prevent mutation and can detect it with
-`file().verify_unchanged()`. Mapping computes no checksums and OS mapping faults are not
+A mapped file must be a verified immutable artifact. Windows denies write/delete sharing
+while open; POSIX callers must prevent mutation and can detect it with `ReadOnlyFile`'s
+`verify_unchanged()`. Mapping computes no checksums and OS mapping faults are not
 recoverable C++ errors, so use the checked Python source or an integrity service when
 per-read digests are required. A native backend may also use resident host ranges or
 aligned direct reads; direct I/O must reserve the rounded extent, validate the complete

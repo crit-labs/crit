@@ -637,6 +637,19 @@ class RoundsTests(unittest.TestCase):
         self.assertEqual(tokens, plain([1, 2], len(tokens)))
         self.assertGreater(len(tokens), 1)
 
+    def test_the_largest_round_is_captured_first_unless_a_plugin_is_from_an_earlier_crit(self):
+        # captures:<slot> says that a plugin's calls may be captured before any ran; an engine's older copy lacks it, and
+        # may make what it keeps outside the graphs only in the order it was written for
+        from crit_plugins.rounds import Rounds
+        at_once = {name: [*ROUNDS_FACTS.get(name, ()), f"captures:{slot}"] for slot, name in USE.items()}
+        smallest = [(1, 2), (1, 3), (2, 2), (2, 3)]
+        for provides, order in ((at_once, smallest[::-1]), (ROUNDS_FACTS, smallest),
+                                ({**at_once, "toy-kv": ["rounds:kv_cache"]}, smallest)):
+            model = ToyModel(2, 3, "cpu")
+            rounds = Rounds(model, ToySampler(), rows=2, widest=3, widths=[2, 3], device="cpu", drafter=ToyDrafter(),
+                            head=ToyHead(model), pools=[ToyPool(2, "cpu")], parts=Parts(USE, provides))
+            self.assertEqual(rounds._to_capture([3, 3]), order)
+
     def test_a_model_computes_its_inputs_from_the_tokens_before_each_column_in_a_device_ring(self):
         # The target mixes each token with the one before it (a 2-gram, as hashed n-gram embeddings take): the ring
         # gives every column its previous token inside the round, and keeps the accepted columns' tokens after it.
@@ -1131,11 +1144,12 @@ class RoundsTests(unittest.TestCase):
 class NativeLogprobReplayTests(unittest.TestCase):
     """Core's native rounds serve a request asking for log-probabilities (the driver's buffers, through Core's output
     path) and a replay (its row follows its continuation inside the round) beside plain requests: the same tokens and
-    log-probabilities as the model's own step() rounds give, with their decode rows in native rounds."""
+    log-probabilities as the model's own step() rounds give, with their decode rows in native rounds, rounds launched
+    ahead of the one Core waits for (`ahead`) included."""
 
     TEXT = [11, 3, 29, 3, 7, 40, 2, 2, 19, 23, 5, 31, 8, 13, 17]
 
-    def serve(self, native, requests=None):
+    def serve(self, native, requests=None, ahead=False):
         from crit_core.native import StepEngine, StepResult
         from crit_plugins.rounds import Rounds
         rows, widest, width = 3, 3, 3
@@ -1164,7 +1178,7 @@ class NativeLogprobReplayTests(unittest.TestCase):
                 return self.rounds.telemetry()
 
             def native_rounds(self, library):
-                return self.rounds.native_rounds(library, [width] * rows) if native else None
+                return self.rounds.native_rounds(library, [width] * rows, ahead=ahead) if native else None
 
             def open(self, request):
                 return Session(request)
@@ -1262,6 +1276,19 @@ class NativeLogprobReplayTests(unittest.TestCase):
         self.assertEqual(len(native[2][1]), len(self.TEXT), "and of the replay")
         self.assertLess(native_steps, python_steps / 3, (native_steps, python_steps))
 
+    def test_rounds_launched_ahead_give_every_token_its_log_probabilities(self):
+        # Each round's results stand in a half of their own while the next round runs.
+        requests = [([1, 2, 3], 420, {"logprobs": 2}), ([4, 5, 6, 7], 300, {"logprobs": 1}),
+                    ([9], len(self.TEXT), {"logprobs": 2, "replay": self.TEXT})]
+        (python, _), (native, _) = self.serve(False, requests), self.serve(True, requests, ahead=True)
+        self.assertGreater(self.telemetry["core"]["native_rounds_ahead"], 0)
+        self.assertEqual([tokens for tokens, _ in native], [plain([1, 2, 3], 420), plain([4, 5, 6, 7], 300), self.TEXT])
+        for (tokens, found), (_, expected) in zip(native, python):
+            self.assertEqual(len(found), len(tokens))
+            for (logprob, top), (want, want_top) in zip(found, expected):
+                self.assertAlmostEqual(logprob, want, places=4)
+                self.assertEqual([t for t, _ in top], [t for t, _ in want_top])
+
 
 @unittest.skipIf(torch is None or not torch.cuda.is_available() or not step_library(),
                  "native rounds need CUDA and Core's crit_core_steps (CRIT_CORE_STEP_LIBRARY)")
@@ -1270,7 +1297,10 @@ class NativeComposedRoundTests(unittest.TestCase):
     tokens equal plain greedy decoding, and whose results carry Core's facts of every round (accepted and drafted per
     round from the block's telemetry words, the expert reads and hits) with the model's request_facts merged in."""
 
-    def serve(self, native, listen, policy=None):
+    REQUESTS = (([1, 2, 3], 40, ()), ([4, 5, 6, 7, 8], 23, ()), ([9], 31, ()), ([10, 11], 9, ()),
+                ([12, 13, 14], 17, ()))
+
+    def serve(self, native, listen, policy=None, requests=REQUESTS, ahead=False):
         from crit_core.native import StepEngine, StepResult
         from crit_plugins.rounds import Rounds
         rows, widest, width = 3, 4, 3
@@ -1279,6 +1309,7 @@ class NativeComposedRoundTests(unittest.TestCase):
         class Session:
             def __init__(self, request):
                 self.prompt, self.output, self.slot, self.step_rounds = list(request.prompt), request.output_tokens, None, 0
+                self.stops = tuple(request.stop_tokens)
 
         class Model:
             def __init__(self):
@@ -1296,7 +1327,7 @@ class NativeComposedRoundTests(unittest.TestCase):
                         "max_batch_tokens": 0, "round_counters": list(COUNTERS)}
 
             def native_rounds(self, library):
-                return self.rounds.native_rounds(library, [width] * rows) if native else None
+                return self.rounds.native_rounds(library, [width] * rows, ahead=ahead) if native else None
 
             def open(self, request):
                 return Session(request)
@@ -1311,7 +1342,7 @@ class NativeComposedRoundTests(unittest.TestCase):
                     self.slots.append(s)
                     first = self.toy.prefill(s.slot, s.prompt)
                     self.rounds.bind(s.slot, s, len(s.prompt), first, s.output - 1, capacity=len(s.prompt) + s.output +
-                                     widest + 1, session=s)
+                                     widest + 1, session=s, stops=s.stops)
                     results[id(s)] = StepResult(len(s.prompt), [first], True)
                 decode = [r for r in scheduled if r.prefill_complete]
                 if decode:
@@ -1326,7 +1357,7 @@ class NativeComposedRoundTests(unittest.TestCase):
                 return [results[id(r.session)] for r in scheduled]
 
             def commit(self, decisions):
-                # The device's allowance ends each row where Core does (no stop tokens): nothing to truncate.
+                # The device's allowance and stop tokens end each row where Core does: nothing to truncate.
                 native = self.rounds.native
                 if native is not None and native.last[2]:
                     self.rounds.adopt(*native.last[:2])
@@ -1347,22 +1378,23 @@ class NativeComposedRoundTests(unittest.TestCase):
 
         model = Model()
         engine = StepEngine(model)
-        prompts, counts = [[1, 2, 3], [4, 5, 6, 7, 8], [9], [10, 11], [12, 13, 14]], [40, 23, 31, 9, 17]
         try:
-            def generate(prompt, count):
-                return engine.generate(prompt, count, stop_tokens=[], on_tokens=(lambda found: None) if listen else None)
-            with ThreadPoolExecutor(len(prompts)) as pool:
-                found = list(pool.map(lambda pc: generate(*pc), zip(prompts, counts)))
+            def generate(prompt, count, stops):
+                return engine.generate(prompt, count, stop_tokens=list(stops),
+                                       on_tokens=(lambda found: None) if listen else None)
+            with ThreadPoolExecutor(len(requests)) as pool:
+                found = list(pool.map(lambda request: generate(*request), requests))
             telemetry = engine.telemetry()
         finally:
             engine.close()
-        return [list(t) for t, _ in found], [r for _, r in found], model.decode_steps, prompts, counts, telemetry
+        outputs = [list(t) for t, _ in found]
+        self.assertEqual(outputs, [plain(*request) for request in requests])
+        return outputs, [r for _, r in found], model.decode_steps, telemetry
 
     def test_native_composed_rounds_decode_plain_greedy_and_report_every_round(self):
         for native, listen in ((False, True), (True, False), (True, True)):
             with self.subTest(native=native, listen=listen):
-                outputs, results, steps, prompts, counts, telemetry = self.serve(native, listen)
-                self.assertEqual(outputs, [plain(p, c) for p, c in zip(prompts, counts)])
+                outputs, results, steps, telemetry = self.serve(native, listen)
                 if native:
                     self.assertLess(steps, 10, "every decode step whose rows sit in the slots runs natively")
                 for tokens, result in zip(outputs, results):
@@ -1383,12 +1415,29 @@ class NativeComposedRoundTests(unittest.TestCase):
         from crit_plugins.rounds import StepWidth
         for native in (False, True):
             with self.subTest(native=native):
-                outputs, results, steps, prompts, counts, _ = self.serve(native, False, StepWidth(start=3))
-                self.assertEqual(outputs, [plain(p, c) for p, c in zip(prompts, counts)])
+                outputs, results, steps, _ = self.serve(native, False, StepWidth(start=3))
                 if native:
                     self.assertLess(steps, 10)
                 widths = {w for result in results for w in result["drafted"]}
                 self.assertTrue(widths <= {1, 2, 3, 4} and len(widths) > 1, widths)
+                for tokens, result in zip(outputs, results):
+                    self.assertEqual(len(tokens) - 1, sum(result["accepted"]) + result["rounds"])
+
+    def test_rounds_launched_ahead_decode_plain_greedy_through_ends_and_stop_tokens(self):
+        # Core launches a round before the one it waits for has ended once a row has decoded for a while: five requests
+        # over three rows, ended by their length or at a stop token their reply first has late, at one width and at
+        # those a policy chooses.
+        from crit_plugins.rounds import StepWidth
+        stopped = next(([first], 700, (token,)) for first in range(V) for token in range(V)
+                       if 300 < len(plain([first], 700, (token,))) < 600)
+        requests = [([1, 2, 3], 640, ()), stopped, ([9], 350, ()), ([10, 11], 480, ()), ([12, 13, 14], 170, ())]
+        for policy in (None, StepWidth(start=3)):
+            with self.subTest(policy=policy):
+                outputs, results, steps, telemetry = self.serve(True, True, policy, requests, ahead=True)
+                self.assertLess(steps, 10)
+                core = telemetry["core"]
+                self.assertGreater(core["native_rounds_ahead"], core["native_rounds"] / 4, core)
+                self.assertLess(len(outputs[1]), 600, "the reply ends at its stop token")
                 for tokens, result in zip(outputs, results):
                     self.assertEqual(len(tokens) - 1, sum(result["accepted"]) + result["rounds"])
 

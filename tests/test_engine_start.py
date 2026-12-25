@@ -61,14 +61,10 @@ class StartTests(unittest.TestCase):
         self.assertIn("plugin_cache", NESTED)
 
     def test_a_start_that_keeps_its_check_answers_for_the_first_time_is_cold(self):
-        # A load with no kept answers runs the sizing requests every later start of the engine skips (kept_checks):
-        # it is the engine's first start at that configuration, not the warm one serve --check judges.
-        from crit_core.start import LOAD_CHECKS
-        kept = self.root / "home" / LOAD_CHECKS
-        kept.mkdir(parents=True)
-        (kept / "earlier.json").write_text("{}")
+        # A load with no kept answers runs the sizing requests every later start of the engine skips
+        # (crit_core.start_record): the engine's first start at those sizes, not the warm one serve --check judges.
         start = Start()
-        (kept / "this-engine.json").write_text("{}")
+        start.load_checks = 1
         report = start.report()
         self.assertEqual(report["built"]["load_checks"], 1)
         self.assertTrue(report["cold"])
@@ -97,7 +93,6 @@ class StartTests(unittest.TestCase):
         self.assertEqual(folders["triton"], self.root / "triton")
         self.assertEqual(folders["torch_extensions"], self.root / "extensions")
         self.assertEqual(folders["plugin_cache"], self.root / "plugins")
-        self.assertEqual(folders["load_checks"], self.root / "home" / "load-checks")
         self.assertNotIn("plugin_cache", cache_folders(None))
 
     def test_only_a_warm_start_past_the_budget_is_over_it(self):

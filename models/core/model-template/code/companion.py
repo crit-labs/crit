@@ -12,11 +12,11 @@ technique says fits the model (its `fits(config, shape)`): a folder beside the c
 sibling's subfolder: the snapshot folders a download keeps), looked for first beside the checkpoint, then one level
 up. Two that fit at the same level are refused, naming them: the option names the one meant.
 
-The drafter technique reads the companion through `model.draft_companion` (Companion: its folder, its config, its
-tensors' headers and reads under the names' rules) and states which of the target's state it reads (its taps, and in
-its own words the KV it reads), as any drafter technique does; the models core loads it as the model's device draft
-head through the same facts as a draft layer stored in the checkpoint (draft:head-device, drafter_kind,
-draft_bytes_per_step, draft_width).
+The drafter technique reads the companion through `model.draft_companion` (Companion: its folder, Core's description of
+it, its config, its tensors' headers and reads under the names' rules) and states which of the target's state it reads
+(its taps, and in its own words the KV it reads), as any drafter technique does; the models core loads it as the
+model's device draft head through the same facts as a draft layer stored in the checkpoint (draft:head-device,
+drafter_kind, draft_bytes_per_step, draft_width).
 
 A published hidden-state drafter (EAGLE-3, DFlash and the other formats Core's reader describes:
 crit_core.model.drafters.read_drafter) is a companion any model plugin drafts from, whatever its layout's draft names:
@@ -26,29 +26,31 @@ layout's `companions` names for that format (`"companions": {FORMAT: {"names": [
 release's own spelling mapped back). Its taps are Core's residual-stream indices (tap k: the hidden state after k
 decoder layers), which the models core reads as the row on entry to layer application k (entry_taps), so the
 target's verify writes the residual stream at the drafter's taps (taps:hidden-states)."""
-import json
 from pathlib import Path
 
 
 def _config(folder):
-    path = Path(folder) / "config.json"
-    if not path.is_file():
-        return None
+    """The config of a folder near the checkpoint, None where it holds none Core reads. Read by itself: of a library of
+    models only the one chosen is opened."""
+    from crit_core.model.config import load_model_config
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        return load_model_config(Path(folder)).to_dict()
     except (OSError, ValueError):
         return None
-    return found if isinstance(found, dict) else None
 
 
 class Companion:
-    """A companion drafter's folder: its config (`config`, and `text`: its text_config where it nests one), its
-    tensors (`ck`: a Checkpoint of its safetensors under the layout's draft `names`) and their stored bytes."""
+    """A companion drafter's folder: Core's description of it (`source`: crit_core.model.open_model), its config
+    (`config`, and `text`: its text section over the root's keys), its tensors (`ck`: a Checkpoint of its safetensors
+    under the layout's draft `names`) and their stored bytes."""
 
     def __init__(self, folder, names=None):
+        from crit_core.model import open_model
+        from crit_core.model.config import text_section
         self.folder = Path(folder)
-        self.config = _config(self.folder) or {}
-        self.text = self.config.get("text_config") or self.config
+        self.source = open_model(self.folder)
+        self.config = self.source.json("config.json") or {}
+        self.text = text_section(self.config)
         self.names = names
         self._ck = None
 
@@ -133,20 +135,24 @@ def find(spec, checkpoint, given, drafter, shape):
     fits = getattr(drafter, "fits", None)
 
     def problem(config):
-        if (config or {}).get("model_type") != model_type:
+        if config.get("model_type") != model_type:
             return f"holds no {model_type} checkpoint (config.json model_type)"
         return fits(config, shape) if callable(fits) else None
 
     if given:
         folder = Path(given).expanduser()
-        wrong = problem(_config(folder))
+        try:
+            companion = Companion(folder, spec.get("names"))
+        except ValueError as error:
+            raise ValueError(f"model-template: the draft folder {folder}: {error}") from None
+        wrong = problem(companion.config)
         if wrong:
             raise ValueError(f"model-template: the draft folder {folder} {wrong}")
-        return Companion(folder, spec.get("names"))
+        return companion
     if checkpoint is None:
         return None
     for folders in _near(checkpoint):
-        fit = [folder for folder in folders if not problem(_config(folder))]
+        fit = [folder for folder in folders if not problem(_config(folder) or {})]
         if len(fit) > 1:
             raise ValueError(f"model-template: {len(fit)} {model_type} drafters fit the model beside its checkpoint "
                              f"({', '.join(str(f) for f in fit)}): option draft_folder names the one to draft from")

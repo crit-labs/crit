@@ -14,6 +14,7 @@
     "rounds:embeddings",
     "packed:embeddings",
     "prompts:embeddings",
+    "captures:embeddings",
     "embeddings:host"
   ],
   "options": {

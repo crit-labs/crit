@@ -5,6 +5,8 @@ structure to run, instead of a hand-written tree that repeats the sweep's measur
 - fitting(operation, asked, rows): the structures of crit's kernels that compute the operation (kernel.json's
   structure or kernel "operations"), keep the asked exactness (crit_kernels.exactness.keeps) and take the row count
   (their "rows" range), in the kernels' and structures' order.
+- order(kernel, structure): the order in which a structure adds a row's terms, by which a plugin tells whether two
+  structures give a row the same bits.
 - times(report, structure, key): what a sweep measured for a structure at a shape, {rows: us}, from the report `crit
   kernels sweep` writes beside its tuning (<id>.report.json: each table row's tuned_us, and its yardstick's
   library_us with library=True: the library the structure is measured against, a plugin's provider path).
@@ -35,6 +37,19 @@ def fitting(operation, asked=None, rows=None, kernels=None):
                 continue
             found.append((kid, sid))
     return found
+
+
+def order(kernel_id, structure):
+    """(name, declared): the order in which `structure` of crit's kernel adds a row's terms, from the level its
+    kernel.json states (crit_kernels.exactness): the structure whose bits it has, "declared" for the one order the
+    declared structures share, or None where a row's bits follow the call (repeatable); and whether it is the declared
+    one."""
+    _, manifest = kbuild.find(kernel_id)
+    root = exactness.reference(manifest, structure)
+    level = exactness.level(manifest["structures"][root])
+    if level == "declared":
+        return level, True
+    return None if level == "repeatable" else root, False
 
 
 def times(report, structure, key, library=False):
@@ -83,4 +98,4 @@ def crossover(first, second, most):
     return best
 
 
-__all__ = ["crossover", "fastest", "fitting", "times"]
+__all__ = ["crossover", "fastest", "fitting", "order", "times"]

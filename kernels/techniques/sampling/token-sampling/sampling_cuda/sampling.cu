@@ -1,6 +1,7 @@
 #include "sampling.h"
 
 #include <crit/sampling.h>
+#include <cuda_bf16.h>
 
 #include "crit_kcore/radix.cuh"   // the kernel core's radix keys and digit search (kernels/core/include)
 
@@ -42,6 +43,19 @@ __host__ __device__ constexpr int blocks_per_row(int vocab) { return (vocab + kC
 
 __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
 __device__ __forceinline__ bool masked(float v) { return v == neg_inf(); }
+
+// A row's raw logits as every law reads them: -inf where the row's request allows no such token (Rows::allowed).
+struct RawRow {
+    const float* x = nullptr;
+    const std::uint32_t* allowed = nullptr;   // null: every token
+    __device__ __forceinline__ float operator[](std::int32_t t) const {
+        return !allowed || ((allowed[t >> 5] >> (t & 31)) & 1u) ? x[t] : neg_inf();
+    }
+};
+__device__ __forceinline__ RawRow raw_row(const Rows& rows, std::size_t row) {
+    return {rows.logits + row * rows.stride,
+            rows.allowed ? rows.allowed + row / rows.columns * rows.allowed_stride : nullptr};
+}
 
 // ---- orderable keys -------------------------------------------------------------------------------
 // Unsigned keys that order like the floats: the kernel core's radix keys (-inf lowest among numbers, a NaN below it;
@@ -337,11 +351,6 @@ struct Shared : Common {    // the one-block form: its slots in shared memory to
     Slots slots;
 };
 
-struct SpreadSpace {        // the spread form's rows in scratch: an arrival counter (zeroed before a launch) and slots
-    unsigned* arrived;      // [rows]
-    Slots* slots;           // [rows][2]
-};
-
 __device__ __forceinline__ unsigned ld_acquire_u32(const unsigned* p) {
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
@@ -374,9 +383,9 @@ template<int Parts> struct Group {
     Slots* slots;
     int tid, parity = 0;
     unsigned passed = 0;
-    __device__ Group(Common& shared, const SpreadSpace& space, std::size_t row, int part)
-        : s(shared), arrived(space.arrived + row), slots(space.slots + 2 * row),
-          tid(part * (kLaw / Parts) + int(threadIdx.x)) {}
+    // `count`: the row's arrival counter, zero at the launch; `pair`: its two buffers of slots.
+    __device__ Group(Common& shared, unsigned* count, Slots* pair, int part)
+        : s(shared), arrived(count), slots(pair), tid(part * (kLaw / Parts) + int(threadIdx.x)) {}
     __device__ Common& common() { return s; }
     __device__ void put_part(int w, int b, double x) { __stcg(&slots[parity].part[w][b], x); }
     __device__ void put_rank(int w, std::uint32_t k, std::int32_t i) {
@@ -739,7 +748,7 @@ __device__ std::int32_t race_draw(const float* values, int vocab, const Law& L, 
 
 // Processed values of one row (Core's steps 2 to 5), rounded for the FP32 law, virtual thread tid's ids. Block-wide;
 // ends with a barrier (the group's later exchanges order them for the other blocks of a spread row).
-__device__ void process_row(const float* logits, float* out, int vocab, const Proc& P, int tid) {
+__device__ void process_row(const RawRow& logits, float* out, int vocab, const Proc& P, int tid) {
     for(int t = tid; t < vocab; t += kLaw) {
         bool touched = false;
         out[t] = to_float(process_value(P, t, logits[t], touched));
@@ -749,7 +758,7 @@ __device__ void process_row(const float* logits, float* out, int vocab, const Pr
 
 struct RowView {
     const Request* q;
-    const float* logits;
+    RawRow logits;
     float* values;
     const std::int32_t* staged;
     std::uint32_t staged_count;
@@ -765,7 +774,7 @@ __device__ RowView view_of(const Rows& rows, std::uint32_t r, std::uint32_t c, c
     RowView v;
     v.q = rows.request + r;
     v.row = std::size_t(r) * rows.columns + c;
-    v.logits = rows.logits + v.row * rows.stride;
+    v.logits = raw_row(rows, v.row);
     v.values = rows.scratch + v.row * rows.vocab;
     v.yields = rows.yield && rows.yield[v.row];
     if(rows.tree) {
@@ -1098,7 +1107,7 @@ struct AltShared {
 // When the (n + 1)-th raw candidate's log-probability equals the n-th answer's (values collapsing to one float), a scan
 // of the row in id order resolves that tie group exactly. Writes ids[0, n) and lps[0, n) (-1 and -inf for a row
 // without a finite logit). Block-wide: every thread calls it; it starts and ends with a barrier.
-__device__ void write_alternatives(const float* x, int vocab, const u64* top, int avail, int n, double max, double log_sum,
+__device__ void write_alternatives(const RawRow& x, int vocab, const u64* top, int avail, int n, double max, double log_sum,
                                    std::int32_t* ids, float* lps, AltShared& s) {
     const int tid = int(threadIdx.x);
     __syncthreads();
@@ -1182,7 +1191,7 @@ __device__ void write_alternatives(const float* x, int vocab, const u64* top, in
 // max and log_sum (returned), the chosen token's log-probability when chosen_out is set (-inf for an id outside
 // [0, vocab)), and the n best alternatives. `given`: x is a row of log-probabilities already (no stats), each reported
 // as it is (max = log_sum = 0, so raw_logprob(v) is v). Block-wide.
-__device__ void row_logprobs(const float* x, int vocab, const Stat* stat, const u64* cand, int B, int stride, int n,
+__device__ void row_logprobs(const RawRow& x, int vocab, const Stat* stat, const u64* cand, int B, int stride, int n,
                              std::int32_t chosen, float* chosen_out, std::int32_t* ids, float* lps, double& max,
                              double& log_sum, TopShared<kMergeThreads, kMergeItems>& s, u64* top, AltShared& alt,
                              bool given = false) {
@@ -1216,6 +1225,7 @@ struct RowResult {
     std::int32_t ids[kMaxTopK];
     float p[kMaxTopK];
     double max, log_sum;                // the raw row's normalization (log-probabilities of full-law rows)
+    unsigned arrived;                   // the spread full law's barrier over the row's blocks, zeroed with the verdict
 };
 
 struct Layout {
@@ -1335,7 +1345,7 @@ __global__ void __launch_bounds__(kStageThreads, 2) stage_kernel(const Rows rows
     const int b = int(blockIdx.x - row * std::uint32_t(B));
     const RowPlan p = plan_row(rows, row, fallback_staged, ls.path);
     if(p.K == 0 && !kLp) return;
-    const float* x = rows.logits + std::size_t(row) * rows.stride;
+    const RawRow x = raw_row(rows, row);
     const int vocab = int(rows.vocab), lo = b * kChunk;
     const std::size_t at = std::size_t(row) * B + b;
     const Request& q = rows.request[p.r];
@@ -1542,7 +1552,7 @@ __device__ void fast_law_draw(LawShared& ls, int n, double T, std::int32_t top_k
 }
 
 // Candidates of a merged row into ls.id / ls.v (selectable ones, exact rank order); returns n.
-__device__ int exact_candidates(const u64* top, int K, bool modified, const Proc& P, const float* x, LawShared& ls) {
+__device__ int exact_candidates(const u64* top, int K, bool modified, const Proc& P, const RawRow& x, LawShared& ls) {
     const int tid = int(threadIdx.x);
     if(tid < K) {
         const u64 k = top[tid];
@@ -1601,7 +1611,7 @@ __device__ bool settle(const Rows& rows, const RowPlan& p, std::uint32_t row, bo
     RowResult& R = L.result[row];
     const Request& q = rows.request[p.r];
     const int B = L.B, vocab = int(rows.vocab);
-    const float* x = rows.logits + std::size_t(row) * rows.stride;
+    const RawRow x = raw_row(rows, row);
     const std::size_t at = std::size_t(row) * B;
     merge_lists(L.cand + at * kCand, B, kCand, p.K, top, s);
     Proc P;
@@ -1747,7 +1757,7 @@ law_kernel(const Rows rows, bool want_dense, LawOutputs o, Logprobs lpo, Layout 
         const int B = L.B, n = int(lpo.n);
         const std::size_t at = std::size_t(row) * B;
         double mx = 0., log_sum = 0.;
-        row_logprobs(rows.logits + std::size_t(row) * rows.stride, int(rows.vocab), L.stat + at, L.rawc + at * kCand, B, kCand,
+        row_logprobs(raw_row(rows, row), int(rows.vocab), L.stat + at, L.rawc + at * kCand, B, kCand,
                      n, -1, nullptr, lpo.top_ids + std::size_t(row) * n, lpo.top_logprobs + std::size_t(row) * n, mx, log_sum,
                      s, top, sh.alt);
         if(threadIdx.x == 0) {
@@ -1760,7 +1770,10 @@ law_kernel(const Rows rows, bool want_dense, LawOutputs o, Logprobs lpo, Layout 
     const RowPlan p = plan_row(rows, row, kVerify ? o.verify.drafts : nullptr, sh.law.lists.path);
     std::int32_t token = -1;
     const bool settled = p.K > 0 && settle<kVerify>(rows, p, row, want_dense, o, L, sh.law.ls, sh.law.lists, s, top, sh.law.red, token);
-    if(threadIdx.x == 0) L.result[row].handled = settled;
+    if(threadIdx.x == 0) {
+        L.result[row].handled = settled;
+        L.result[row].arrived = 0;
+    }
 }
 
 // Dense FP32 laws of the settled rows (the full law writes its own rows): zeros, then the kept pairs. (A settled row
@@ -1828,7 +1841,7 @@ select_law_kernel(const float* logits, int ld, int vocab, Params* params, Layout
     }
     merge_lists(L.cand + std::size_t(row) * L.B * kCand, L.B, kCand, K, top, s);
     const Proc none;
-    const int n = exact_candidates(top, K, false, none, logits + std::size_t(row) * ld, ls);
+    const int n = exact_candidates(top, K, false, none, {logits + std::size_t(row) * ld}, ls);
     const double u = crit::core::uniform(P.seed, P.position, P.stream, crit::core::DrawPurpose::sample);
     bool settled = true;
     if(fast_select(P) || n == 0) {
@@ -1884,19 +1897,19 @@ template<int Parts>
 __device__ __forceinline__ std::uint32_t law_column() { return Parts ? blockIdx.x / Parts : blockIdx.x; }
 
 template<int Parts>
-__device__ __forceinline__ Group<Parts> law_group(FullShared<Parts>& s, const SpreadSpace& space, std::size_t row) {
-    if constexpr(Parts != 0) return Group<Parts>(s, space, row, int(blockIdx.x % Parts));
+__device__ __forceinline__ Group<Parts> law_group(FullShared<Parts>& s, RowResult* result, Slots* slots, std::size_t row) {
+    if constexpr(Parts != 0) return Group<Parts>(s, &result[row].arrived, slots + 2 * row, int(blockIdx.x % Parts));
     else return Group<0>(s);
 }
 
 template<int Parts>
 __global__ void __launch_bounds__(kLaw / (Parts ? Parts : 1))
 sample_kernel(Rows rows, std::uint32_t purpose, std::int32_t* out, float* probabilities, SparseLaw* sparse, float* chosen_lp,
-              const RowResult* result, SpreadSpace space) {
+              RowResult* result, Slots* slots) {
     __shared__ FullShared<Parts> s;
     __shared__ Lists lists;
     const RowView r = view_of(rows, blockIdx.y, law_column<Parts>(), nullptr, 0, lists.path);
-    auto g = law_group<Parts>(s, space, r.row);
+    auto g = law_group<Parts>(s, result, slots, r.row);
     if(result[r.row].handled) {
         if(chosen_lp && g.tid == 0) {
             const std::int32_t token = out[r.row];
@@ -1926,15 +1939,14 @@ sample_kernel(Rows rows, std::uint32_t purpose, std::int32_t* out, float* probab
 }
 
 template<int Parts>
-__global__ void __launch_bounds__(kLaw / (Parts ? Parts : 1)) verify_kernel(Verify v, const RowResult* result,
-                                                                              SpreadSpace space) {
+__global__ void __launch_bounds__(kLaw / (Parts ? Parts : 1)) verify_kernel(Verify v, RowResult* result, Slots* slots) {
     __shared__ FullShared<Parts> s;
     __shared__ Lists lists;
     __shared__ SparseQ sq;
     const Rows& rows = v.target;
     const std::uint32_t c = law_column<Parts>(), K = rows.columns - 1;
     const RowView r = view_of(rows, blockIdx.y, c, v.drafts, K, lists.path);
-    auto g = law_group<Parts>(s, space, r.row);
+    auto g = law_group<Parts>(s, result, slots, r.row);
     if(result[r.row].handled) {
         if(v.logprobs.chosen && g.tid == 0) {
             const std::int32_t token = v.predictions[std::size_t(blockIdx.y) * (K + 1) + c];
@@ -2066,8 +2078,7 @@ __global__ void block_kernel(Verify v, const RowResult* result) {
         const std::int32_t token = c < tau ? drafts[c] : next;
         v.predictions[row] = token;
         if(v.logprobs.chosen) {
-            const float* x = rows.logits + row * rows.stride;
-            v.logprobs.chosen[row] = raw_logprob(x[token], result[row].max, result[row].log_sum);
+            v.logprobs.chosen[row] = raw_logprob(raw_row(rows, row)[token], result[row].max, result[row].log_sum);
         }
     }
 }
@@ -2097,7 +2108,7 @@ logprob_merge_kernel(const float* logits, int ld, int vocab, int B, int n, const
     __shared__ AltShared alt;
     const int row = int(blockIdx.x), K = n > 0 ? n + 1 : 0;
     double mx = 0., log_sum = 0.;
-    row_logprobs(logits + std::size_t(row) * ld, vocab, stat + std::size_t(row) * B, cand + std::size_t(row) * B * K, B, K, n,
+    row_logprobs({logits + std::size_t(row) * ld}, vocab, stat + std::size_t(row) * B, cand + std::size_t(row) * B * K, B, K, n,
                  chosen_lp ? chosen[row] : -1, chosen_lp ? chosen_lp + row : nullptr, top_ids + std::size_t(row) * n,
                  top_lps + std::size_t(row) * n, mx, log_sum, s, top, alt, given);
 }
@@ -2193,6 +2204,7 @@ bool valid_rows(const Rows& rows) {
            std::uint64_t(rows.requests) * rows.columns <= std::uint64_t(INT_MAX) / 2 &&
            (!rows.staged || rows.staged_stride >= rows.staged_base + rows.columns - 1) &&
            (!rows.tree || (rows.tree_tokens && rows.columns <= 64)) &&
+           (!rows.allowed || rows.allowed_stride >= (rows.vocab + 31) / 32) &&
            (!rows.dry || (aligned8(rows.dry) && rows.dry_window >= 1 && rows.dry_window <= 0x40000000u));
 }
 
@@ -2206,29 +2218,22 @@ Layout rows_layout(const Rows& rows) {
     return layout(rows.scratch + law_floats(rows.vocab, n), rows.vocab, n);
 }
 
-// The spread form's space: after the processed rows and the fast path's lists, 16-byte aligned from the scratch.
+// The spread form's slots: after the processed rows and the fast path's lists, 16-byte aligned from the scratch.
 std::size_t spread_offset_floats(std::uint32_t vocab, std::uint32_t rows) {
     return (law_floats(vocab, rows) + (fast_bytes(vocab, rows) + sizeof(float) - 1) / sizeof(float) + 3) / 4 * 4;
 }
 std::size_t spread_floats(std::uint32_t rows) {
-    const std::size_t counters = (std::size_t(rows) * sizeof(unsigned) + 15) / 16 * 16;
-    return (counters + std::size_t(rows) * 2 * sizeof(Slots) + sizeof(float) - 1) / sizeof(float);
+    return (std::size_t(rows) * 2 * sizeof(Slots) + sizeof(float) - 1) / sizeof(float);
 }
-SpreadSpace spread_space(const Rows& rows) {
-    const std::uint32_t n = rows.requests * rows.columns;
-    auto* base = reinterpret_cast<unsigned char*>(rows.scratch + spread_offset_floats(rows.vocab, n));
-    SpreadSpace s;
-    s.arrived = reinterpret_cast<unsigned*>(base);
-    s.slots = reinterpret_cast<Slots*>(base + (std::size_t(n) * sizeof(unsigned) + 15) / 16 * 16);
-    return s;
+Slots* spread_slots(const Rows& rows) {   // [rows][2]
+    return reinterpret_cast<Slots*>(rows.scratch + spread_offset_floats(rows.vocab, rows.requests * rows.columns));
 }
 
 // The full law spread over `parts` blocks a row where that runs: a device with cooperative launches, every block of the
 // grid resident at once (the occupancy API times the multiprocessors; a cooperative launch also refuses a grid that
 // is not, with cudaErrorCooperativeLaunchTooLarge, rather than deadlock), and CRIT_SAMPLING_ONE_BLOCK unset or 0.
 // false: the caller launches one block a row (also when the cooperative launch fails).
-bool spread_launch(const void* kernel, int parts, dim3 grid, void** args, unsigned* arrived, std::uint32_t rows,
-                   cudaStream_t stream) {
+bool spread_launch(const void* kernel, int parts, dim3 grid, void** args, cudaStream_t stream) {
     const int threads = kLaw / parts;
     const char* off = std::getenv("CRIT_SAMPLING_ONE_BLOCK");
     if(off && *off && std::strcmp(off, "0") != 0) return false;
@@ -2241,10 +2246,6 @@ bool spread_launch(const void* kernel, int parts, dim3 grid, void** args, unsign
         return false;
     }
     if(std::size_t(grid.x) * grid.y > std::size_t(sms) * std::size_t(per_sm)) return false;
-    if(cudaMemsetAsync(arrived, 0, std::size_t(rows) * sizeof(unsigned), stream) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
     if(cudaLaunchCooperativeKernel(kernel, grid, dim3(threads), args, 0, stream) == cudaSuccess) return true;
     (void)cudaGetLastError();
     return false;
@@ -2319,15 +2320,15 @@ cudaError_t enqueue_sample(const Rows& rows, crit::core::DrawPurpose purpose, st
     {
         std::uint32_t p = std::uint32_t(purpose);
         float* chosen = logprobs.chosen;
-        const RowResult* result = L.result;
-        SpreadSpace space = spread_space(rows);
-        void* args[] = {const_cast<Rows*>(&rows), &p, &out, &probabilities, &sparse, &chosen, &result, &space};
+        RowResult* result = L.result;
+        Slots* slots = spread_slots(rows);
+        void* args[] = {const_cast<Rows*>(&rows), &p, &out, &probabilities, &sparse, &chosen, &result, &slots};
         if(!spread_kernel(rows, [&](auto parts) {
                return spread_launch(reinterpret_cast<const void*>(&sample_kernel<decltype(parts)::value>), parts.value,
-                                    dim3(rows.columns * parts.value, rows.requests), args, space.arrived, count, stream);
+                                    dim3(rows.columns * parts.value, rows.requests), args, stream);
            }))
             sample_kernel<0><<<dim3(rows.columns, rows.requests), kLaw, 0, stream>>>(rows, p, out, probabilities, sparse,
-                                                                                     chosen, result, SpreadSpace{});
+                                                                                     chosen, result, nullptr);
     }
     if(probabilities) dense_kernel<<<count * std::uint32_t(L.B), kStageThreads, 0, stream>>>(rows, L, probabilities);
     return cudaGetLastError();
@@ -2351,14 +2352,14 @@ cudaError_t enqueue_verify(const Verify& v, cudaStream_t stream) {
     if(lp) law_kernel<true, true><<<2 * count, kMergeThreads, 0, stream>>>(rows, false, o, v.logprobs, L);
     else law_kernel<true, false><<<count, kMergeThreads, 0, stream>>>(rows, false, o, v.logprobs, L);
     {
-        const RowResult* result = L.result;
-        SpreadSpace space = spread_space(rows);
-        void* args[] = {const_cast<Verify*>(&v), &result, &space};
+        RowResult* result = L.result;
+        Slots* slots = spread_slots(rows);
+        void* args[] = {const_cast<Verify*>(&v), &result, &slots};
         if(!spread_kernel(rows, [&](auto parts) {
                return spread_launch(reinterpret_cast<const void*>(&verify_kernel<decltype(parts)::value>), parts.value,
-                                    dim3(rows.columns * parts.value, rows.requests), args, space.arrived, count, stream);
+                                    dim3(rows.columns * parts.value, rows.requests), args, stream);
            }))
-            verify_kernel<0><<<dim3(rows.columns, rows.requests), kLaw, 0, stream>>>(v, result, SpreadSpace{});
+            verify_kernel<0><<<dim3(rows.columns, rows.requests), kLaw, 0, stream>>>(v, result, nullptr);
     }
     if(v.rule == VerifyRule::block && rows.columns > 1) block_kernel<<<rows.requests, 32, 0, stream>>>(v, L.result);
     return cudaGetLastError();
@@ -2405,6 +2406,111 @@ cudaError_t enqueue_ranked_logprobs(const float* logprobs, int ld, int rows, int
                                     float* chosen_logprob, std::int32_t* top_ids, float* top_logprobs, void* scratch,
                                     cudaStream_t stream) {
     return launch_logprobs(logprobs, ld, rows, vocab, chosen, n, chosen_logprob, top_ids, top_logprobs, scratch, stream, true);
+}
+
+// ---- whole laws (enqueue_laws) ----------------------------------------------------------------------
+// A row in segments of kSegment logits, a block each: the values and each segment's largest key, then with the row's
+// largest known its weights and partial sums, then a row's sums merged.
+namespace {
+
+constexpr int kLawThreads = 256, kLawItems = 64;
+constexpr int kSegment = kLawThreads * kLawItems;
+
+struct Partial { double weight, moment; };   // sum of w and of w * (x - max) over a segment
+
+__host__ __device__ constexpr std::uint32_t segments(std::uint32_t vocab) { return (vocab + kSegment - 1) / kSegment; }
+
+template<typename T, typename Join>
+__device__ __forceinline__ T block_reduce(T v, T* shared, Join join) {   // the same tree for every row
+    for(int d = 16; d; d >>= 1) v = join(v, __shfl_xor_sync(0xffffffffu, v, d));
+    if(!(threadIdx.x & 31)) shared[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = shared[0];
+    for(int w = 1; w < kLawThreads / 32; ++w) v = join(v, shared[w]);
+    return v;
+}
+
+__device__ __forceinline__ float wide(float v) { return v; }
+__device__ __forceinline__ float wide(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+template<typename In>
+__global__ void heat_kernel(Laws L, u64* top) {
+    __shared__ u64 shared[kLawThreads / 32];
+    const std::uint32_t S = segments(L.vocab), row = blockIdx.x / S, segment = blockIdx.x % S;
+    const In* in = static_cast<const In*>(L.logits) + std::size_t(row) * L.ld;
+    float* out = L.heated + std::size_t(row) * L.vocab;
+    const float heat = *L.heat;
+    u64 best = 0;
+    for(int i = 0; i < kLawItems; ++i) {
+        const std::uint32_t t = segment * kSegment + i * kLawThreads + threadIdx.x;
+        if(t >= L.vocab) break;
+        float x = wide(in[t]);
+        if(L.cap > 0.f) x = tanhf(x / L.cap) * L.cap;
+        x /= heat;
+        out[t] = x;
+        best = umax(best, raw_key(x, std::int32_t(t)));
+    }
+    best = block_reduce(best, shared, [](u64 a, u64 b) { return umax(a, b); });
+    if(!threadIdx.x) top[blockIdx.x] = best;
+}
+
+__global__ void weigh_kernel(Laws L, const u64* top, Partial* partial) {
+    __shared__ double shared[kLawThreads / 32];
+    const std::uint32_t S = segments(L.vocab), row = blockIdx.x / S, segment = blockIdx.x % S;
+    u64 best = 0;
+    for(std::uint32_t s = 0; s < S; ++s) best = umax(best, top[row * S + s]);
+    const float largest = key_value(best);
+    const float* in = L.heated + std::size_t(row) * L.vocab;
+    auto* out = L.weights ? static_cast<__nv_bfloat16*>(L.weights) + std::size_t(row) * L.weights_ld : nullptr;
+    float weight = 0.f, moment = 0.f;
+    for(int i = 0; i < kLawItems; ++i) {
+        const std::uint32_t t = segment * kSegment + i * kLawThreads + threadIdx.x;
+        if(t >= L.vocab) break;
+        const float d = in[t] - largest, w = expf(d);
+        weight += w;
+        if(w > 0.f) moment += w * d;
+        if(out) out[t] = __float2bfloat16(w);
+    }
+    const auto add = [](double a, double b) { return a + b; };
+    const double sum = block_reduce(double(weight), shared, add);
+    __syncthreads();
+    const double mean = block_reduce(double(moment), shared, add);
+    if(!threadIdx.x) partial[blockIdx.x] = {sum, mean};
+}
+
+__global__ void law_sums_kernel(Laws L, const u64* top, const Partial* partial) {
+    const std::uint32_t S = segments(L.vocab), row = blockIdx.x * blockDim.x + threadIdx.x;
+    if(row >= L.rows) return;
+    u64 best = 0;
+    double weight = 0., moment = 0.;
+    for(std::uint32_t s = 0; s < S; ++s) {
+        best = umax(best, top[row * S + s]);
+        weight += partial[row * S + s].weight;
+        moment += partial[row * S + s].moment;
+    }
+    L.best[row] = key_id(best);
+    L.total[row] = float(weight);
+    L.entropy[row] = float(log(weight) - moment / weight);   // -sum p log p, log p = (x - max) - log(sum)
+}
+
+}  // namespace
+
+std::size_t law_scratch_bytes(std::uint32_t vocab, std::uint32_t rows) noexcept {
+    return std::size_t(rows) * segments(vocab) * (sizeof(u64) + sizeof(Partial));
+}
+
+cudaError_t enqueue_laws(const Laws& L, cudaStream_t stream) {
+    if(!L.logits || !L.rows || !L.vocab || L.ld < L.vocab || !L.heat || !L.heated || !L.best || !L.entropy || !L.total ||
+       (L.weights && L.weights_ld < L.vocab) || !L.scratch || !aligned8(L.scratch))
+        return cudaErrorInvalidValue;
+    const unsigned blocks = L.rows * segments(L.vocab);
+    auto* top = static_cast<u64*>(L.scratch);
+    auto* partial = reinterpret_cast<Partial*>(top + blocks);
+    if(L.half) heat_kernel<__nv_bfloat16><<<blocks, kLawThreads, 0, stream>>>(L, top);
+    else heat_kernel<float><<<blocks, kLawThreads, 0, stream>>>(L, top);
+    weigh_kernel<<<blocks, kLawThreads, 0, stream>>>(L, top, partial);
+    law_sums_kernel<<<(L.rows + 31) / 32, 32, 0, stream>>>(L, top, partial);
+    return cudaGetLastError();
 }
 
 cudaError_t enqueue_commit(Request* requests, std::uint32_t count, std::uint32_t vocab, const std::int32_t* tokens,

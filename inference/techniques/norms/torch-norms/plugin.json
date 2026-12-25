@@ -10,6 +10,7 @@
     "rounds:norms",
     "packed:norms",
     "prompts:norms",
+    "captures:norms",
     "norms:fused",
     "norms:lanes"
   ],

@@ -8,7 +8,7 @@ It is built on the official MCP Python SDK (`mcp`, its `MCPServer`, which was Fa
 installs with crit.
 
 ```sh
-python -m pip install -e .        # from the crit checkout
+python -m pip install -e inference/core/python -e models/core/python -e .        # from the crit checkout
 crit mcp --root /path/to/runs     # what the client starts; it speaks MCP on stdin and stdout
 ```
 
@@ -41,8 +41,10 @@ without one: the folder the commands run in, `--cwd`), and `root` (the
 run root) of `crit run` and `workspace` of `crit serve` to `--root`. `crit_run_next` gives the run's next step
 and `crit_run_show` its records.
 
-`crit plugins`, `crit smoke`, `crit bench` and `crit hub` are not tools: an engine's plugins are files the agent
-writes, so it runs `crit plugins list|add|test` and `crit smoke --url` in its own shell beside the server.
+The other commands are not tools: `crit plugins`, `crit engine`, `crit smoke`, `crit fit`, `crit runs`, `crit diff`,
+`crit profile`, `crit bench`, `crit hub` and `crit core`. An engine's plugins are files the agent writes, so it runs
+`crit plugins list|add|test` and `crit smoke --url` in its own shell beside the server, and so `crit engine add`, which
+joins a finished run to an engine (`crit_run_create` with `onto` starts one onto it).
 `crit_run_serve` with `check` runs a candidate's plugin tests and crit smoke as part of the serving check.
 
 | Tool | What it does |

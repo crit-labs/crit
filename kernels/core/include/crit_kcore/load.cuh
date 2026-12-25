@@ -28,6 +28,16 @@ __device__ __forceinline__ uint4 ldg16(const void* p) { return __ldg(reinterpret
 __device__ __forceinline__ uint4 ldg16(const void* p, bool valid) {
     return valid ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0u, 0u, 0u, 0u);
 }
+// The same of data a step reads once, 16 bytes at a time (weights in a decode): the caches drop their lines first (the
+// L2 too, on an RTX 5090), so what is read again stays. A line's next 16 bytes are still in L1, as they are not after an
+// ld_stream16.
+__device__ __forceinline__ uint4 ldg16_once(const void* p, bool valid = true) {
+    uint4 r = make_uint4(0u, 0u, 0u, 0u);
+    if(valid)
+        asm volatile("ld.global.nc.L1::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
 
 // 16 / 8 bytes of data read once (weights in a decode): L1::no_allocate keeps them from evicting what is reused.
 __device__ __forceinline__ uint4 ld_stream16(const void* p) {
@@ -374,7 +384,8 @@ inline bool programmatic_device() {
 
 // An ablation's switch: on unless the environment variable `name` is "0", read at each call so one process can
 // capture a round each way (crit_kcore.load.switch_on is the Python launches' reading). CRIT_PDL: programmatic
-// launches; CRIT_FOLD: a split product's parts added in its own launch (mma-rows, decode-gemv); CRIT_MERGE: two
+// launches; CRIT_FOLD: a split product's parts added in its own launch (decode-gemv); CRIT_OWN: a product
+// that quantizes its rows itself where its tuning says so, in place of a pre-pass (mma-rows); CRIT_MERGE: two
 // launches' work merged into one (grouped-experts' plan beside its inputs); CRIT_PERSISTENT: a persistent launch's
 // tasks (tasks.cuh) in place of the launches they replace (grouped-experts' FP4 layer).
 inline bool switch_on(const char* name) {

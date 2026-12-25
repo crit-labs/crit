@@ -1,25 +1,26 @@
 # Host arithmetic for block-scaled experts
 
-Compute block-scaled expert rows (NVFP4, MXFP4, MXFP8, MXINT8, INT4 or an engine's own block format) on the CPU
-with exactly the arithmetic of the device kernel that would otherwise compute them. A row's dot product is fixed by
-a declared operation order: lanes, product rounding, block order, reduction tree and final multiply. A device kernel
-that declares the same order gives the same bits, so where an expert ran never changes the model's output. The
-entry supplies a portable scalar oracle, a portable vector path that any compiler vectorizes for its CPU (Arm NEON
-and SVE, x86 AVX, RISC-V V), hand-written AVX2 and AVX-512 paths for NVFP4, one device header for CUDA and HIP, the
-same functions for Metal, and a scale-decode hook for checkpoint-specific scale encodings.
+Compute block-scaled expert rows (NVFP4, MXFP4, MXFP8, MXINT8, INT4 or an engine's own block format) on the CPU with
+exactly the arithmetic of the device kernel that would otherwise compute them. A row's dot product is fixed by a
+declared operation order: lanes, product rounding, block order, reduction tree and final multiply. A device kernel that
+declares the same order gives the same bits, so where an expert ran never changes the model's output. The entry supplies
+a portable scalar oracle, a portable vector path that any compiler vectorizes for its CPU (Arm NEON and SVE, x86 AVX,
+RISC-V V), hand-written AVX2 and AVX-512 paths for NVFP4, and a scale-decode hook for checkpoint-specific scale
+encodings. On the device, crit's kernel
+[int-block-experts](../../../../kernels/techniques/experts/int-block-experts/README.md) computes the integer block rows
+below.
 
 ## When to use it
 
-Use it when [measured dispatch](../heterogeneous-expert-dispatch/README.md) puts part of an expert-routed
-step's misses on the CPU, and the output must not depend on that split. Measure that share from the first
-candidate of a model whose experts do not fit the device (recon's `sparse_device_host` scenario) whenever host
-memory reads faster than the host link copies (`crit eval probe`: `host_memory_gbs.read` above the pinned
-`host_to_device_gbs`), as it does on many desktop machines: recon's placement then prices misses computed on the
-CPU below misses copied over the link, so the CPU is a primary source of misses there, not a later refinement. The split varies with cache state,
-host load and request history, so greedy output stops repeating if host and device round differently. One
-engine saw decision forks from mixing CPU W4A8 with device W4A4. In the exactness setting `relaxed` Eval passes such
-forks when they part at near-ties ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)), so there the exact rows are one option to measure against
-the host's own faster arithmetic, not a requirement.
+Use it when [measured dispatch](../heterogeneous-expert-dispatch/README.md) puts part of an expert-routed step's misses
+on the CPU, and the output must not depend on that split. The split varies with cache state, host load and request
+history, so greedy output stops repeating if host and device round differently. Measure the CPU's share from the first
+candidate of a model whose experts do not fit the device (recon's `sparse_device_host` scenario) whenever host memory
+reads faster than the host link copies (`crit eval probe`: `host_memory_gbs.read` above the pinned
+`host_to_device_gbs`), as it does on many desktop machines. In the exactness setting `relaxed` Eval passes forks that
+part at near-ties
+([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)), so there
+the exact rows are one option to measure against the host's own faster arithmetic, not a requirement.
 
 Don't use it when every expert fits on the device, or when measured dispatch gives the CPU no share on the
 target machine. That happens when host compute time exceeds the transfer it replaces. Don't use it either when
@@ -57,27 +58,26 @@ way the host's halving reduction does (crit's kernel `int-block-experts` is one)
 leaves lane 0 the same value.
 
 **Paths.** `rows_scalar` is the oracle. The portable path (`Isa::portable`, what `best_isa()` returns on a CPU without
-the hand-written paths) runs the same operations with every inner loop over independent lanes and a fixed lane
-count, so the compiler vectorizes it for its target without changing any lane's order: it is the vector path on Arm,
-RISC-V and any other CPU, and for every format other than NVFP4 on x86, where it is compiled once more with AVX2 and
-with AVX-512 enabled. For NVFP4 on x86 the hand-written paths are faster. The AVX2 path (two YMM per 16 lanes) and the AVX-512F path (one ZMM
-per 16 lanes) perform each lane's operations in the same order. They interleave four rows so the FMA chains
-overlap, which leaves each row's arithmetic unchanged. `best_isa()` reads cpuid and xgetbv at run time, so one
-binary runs on any x86-64 CPU and uses the widest path the CPU and OS support. Rows are independent, so any
-split across threads gives the same bits. Each ISA file is compiled with its own flags and takes the E2M1
-table as an argument, so no inline function is shared between files built for different instruction sets.
+the hand-written paths) runs the same operations with every inner loop over independent lanes and a fixed lane count, so
+the compiler vectorizes it for its target without changing any lane's order: it is the vector path on Arm, RISC-V and
+any other CPU, and for every format other than NVFP4 on x86, where it is compiled once more with AVX2 and with AVX-512
+enabled. For NVFP4 on x86 the hand-written paths are faster. The AVX2 path (two YMM per 16 lanes) and the AVX-512F path
+(one ZMM per 16 lanes) perform each lane's operations in the same order. They interleave four rows so the FMA chains
+overlap, which leaves each row's arithmetic unchanged. `best_isa()` reads cpuid and xgetbv at run time, so one binary
+runs on any x86-64 CPU and uses the widest path the CPU and OS support. Rows are independent, so any split across
+threads gives the same bits. Each ISA file is compiled with its own flags and takes the E2M1 table as an argument, so no
+inline function is shared between files built for different instruction sets.
 
-**Scale hook.** `ScaleDecoder` writes a row's block scales as the exact floats the device multiplies by. The
-standard decoder reads E4M3 bytes; a decoder that is a pure byte table also sets `byte_table`, and the kernels
-then look scales up inline instead of decoding each row first. A checkpoint that stores scales another way, such as deltas from a
-per-slab base with exception lists, supplies its own decoder in the engine. A scale stored at a power-of-two
-offset with a compensating `post` (for example halved scales against doubled E2M1 codes) gives the same bits.
+**Scale hook.** `ScaleDecoder` writes a row's block scales as the exact floats the device multiplies by. The standard
+decoder reads E4M3 bytes; a decoder that is a pure byte table also sets `byte_table`, and the kernels then look scales
+up inline instead of decoding each row first. A checkpoint that stores scales another way, such as deltas from a
+per-slab base with exception lists, supplies its own decoder in the engine. A scale stored at a power-of-two offset with
+a compensating `post` (for example halved scales against doubled E2M1 codes) gives the same bits.
 
 ## Integer block rows
 
-The FP32 orders above are exact but slow on a CPU: one FMA per token for every 16 weights, about 8 GB/s of weights per
-thread for one token and far less for a verify window's several (14-16 GB/s on 6 threads of a Ryzen 5 9600 at 3 tokens
-an expert, below a PCIe 4.0 link's 25-28). A CPU tier built on them can lose to copying its misses.
+The FP32 orders above are exact but slow on a CPU: one FMA per token for every 16 weights, below a PCIe 4.0 link's rate
+for a verify window's several tokens, so a CPU tier built on them can lose to copying its misses.
 
 `host_int.h` adds an order that is exact *and* fast. A 4-bit weight's value times 2 is a small integer (E2M1: 0, 1, 2,
 3, 4, 6, 8, 12 and negatives; INT4: -8..7), and so is an activation quantized per block (E2M1 x 2 for 4-bit
@@ -87,60 +87,54 @@ to lane b % 16 (or 32), `lane = fma(float(sum), wscale_b * ascale_b, lane)` with
 the halving (or sequential) reduction, times post.
 
 - **Where it is exact.** Exact here means the same bits on every processor, not drift-free. For a checkpoint whose
-  experts declare 4-bit input activations (NVFP4 W4A4) it is the arithmetic the checkpoint declares and the device's
-  W4A4 GEMMs run; for weight-only checkpoints, 8-bit activations are a quantization of the engine's own. Against
-  Eval's reference (the checkpoint's stored weights with exact activations) both are drift, whatever the checkpoint
-  declares: `speed`'s budget admits it, and `preserve` measures it against its budget like any precision
-  change, with the FP32 rows as the drift-free order.
+  experts declare 4-bit input activations (NVFP4 W4A4) it is the arithmetic the checkpoint declares; for weight-only
+  checkpoints, 8-bit activations are a quantization of the engine's own. Against Eval's reference both are drift:
+  `speed`'s budget admits it, and `preserve` measures it against its budget like any precision change, with the FP32
+  rows as the drift-free order.
 - **The rest of the expert, declared too.** `quantize_e2m1x2`, `quantize_int8`, `exp_declared`, `silu_declared` and
   `swiglu_declared` use IEEE operations only (the exp is FMAs and an exact power-of-two scaling, no library `expf`), so
   an expert's intermediate is quantized to the same codes on either processor.
 - **Paths.** The scalar oracle; AVX2 (vpmaddubsw) and AVX-512 with BW and VNNI (vpdpbusd), chosen at run time by
   `best_int_isa()`. A host store may keep experts in `Layout::interleaved` (`interleave_row`): a vector lane then
-  holds one block, so the block sums need no reduction inside a vector. Every path and layout gives the oracle's bits.
-  On AVX-512 the E2M1 quantizer and the SwiGLU run 16 values at a time too (`quantize_e2m1x2(Isa, ...)`,
-  `swiglu_rows`), a group's weight scales come by one gather and a row's lanes reduce in registers: each the scalar
-  function's IEEE operations in its order, so every lane holds the scalar result (a CPU expert of 2.78 MB took 440 us
-  on one thread before and 328 after; six threads then read host memory as fast as it gives random experts).
-- **Kernels.** crit's kernel `int-block-experts` (`kernels/techniques/experts/int-block-experts`, built for the engine's device,
-  tuned or default knobs, none of which changes a bit) runs the same order on the device
-  ([operations.json](operations.json) says how to check one):
-  decode rows for 1 to 8 tokens a matrix and a prompt GEMM on int8 tensor cores, the same bits as the CPU rows.
+  holds one block, so the block sums need no reduction inside a vector. On AVX-512 the E2M1 quantizer and the SwiGLU run
+  16 values at a time too. Every path and layout gives the oracle's bits.
+- **Kernels.** crit's kernel [int-block-experts](../../../../kernels/techniques/experts/int-block-experts/README.md)
+  runs the same order on the device ([operations.json](operations.json) says how to check one): decode rows for 1 to 8
+  tokens a matrix and a prompt GEMM on int8 tensor cores, the same bits as the CPU rows.
 - **Cost.** On one Ryzen 5 9600 (6 threads, WSL2) the interleaved AVX-512 rows read 40-42 GB/s of weights for one token,
   26 GB/s for three and 16-22 GB/s for eight (`host_int_tests` prints its own); the rows layout runs at 30-40, 20 and
   11-16. Beside link copies, the two share host memory's read rate: time both together before setting the split.
 
 ## The plugin
 
-As a projections plugin on the CPU, it multiplies a checkpoint's stored matrices with CPU torch
-tensors: `load(tensors, format, role=None)` for `nvfp4` and `int4` (`{weight, scale, global_scale, input_scale}`, E4M3
-scale per 16) and `bf16`; `matmul(x, matrix, out_dtype=None)`. The option `activations` picks what an NVFP4 matrix
-multiplies: `fp32` (weight only, the 16-lane FP32 order above), `e2m1x2` (W4A4 at the matrix's input_scale) or `int8`
-(W4A8 per 32), the last two in the integer block order; INT4 matrices run W4A8 or W4A4. Activations are quantized per
-row and every row is computed alone, so a row's bits never depend on the rows beside it at any row count (the facts say
-`row_invariance` `prompt_rows`); 16-bit matrices go through torch a row at a time. The rows run natively: `native.py`
-builds `host_capi.cpp` with the host rows into a shared library when the plugin loads (each ISA file with its own
-flags, cached by a hash of the compiler, the flags and every source), and `rows.py` calls it through ctypes, splitting
-a matrix's rows over threads. Without a C++ compiler the same orders run in torch (`declared.py`, option `native: off`
-forces it), with the same bits: torch has no FMA, so `declared.fma32` rounds a * b + c once (the product exact in FP64,
-TwoSum's exact error, the FP64 sum rounded to FP32 and moved one step where it lies exactly between two FP32 values).
-`declared.py` runs on any torch device, so it is also an exact device-side twin of the CPU rows, slow.
+As a projections plugin on the CPU, it multiplies a checkpoint's stored matrices with CPU torch tensors: `load(tensors,
+format, role=None)` for `nvfp4` and `int4` (`{weight, scale, global_scale, input_scale}`, E4M3 scale per 16) and `bf16`;
+`matmul(x, matrix, out_dtype=None)`. The option `activations` picks what an NVFP4 matrix multiplies:
 
-On CUDA (`devices` also names `cuda`: matrices whose stored tensors are CUDA tensors) the same W4A4 and W4A8 matrices
-run on crit's kernel `int-block-experts` ([code/device_int.py](code/device_int.py)): decode rows (calls of up to 16
-rows) on its `rows`, the declared integer block order, every output the CPU rows' bits; prompt rows by option
-`prompt_gemm` (`auto`, the default, is `declared` where the engine asks `row-exact` or higher of its prompt rows and
-`native` otherwise, [exactness](../../../../docs/PLUGINS.md#exactness)): `native` runs W4A4 prompt rows on its
-`gemm-native` (the activations by its
-`quantize_nvfp4`, the declared quantizer's codes and scale bytes; block-scaled FP4 MMAs on sm_120a for NVFP4 weights, the
-s8 MMA a 16-block for INT4 weights), accumulated in the tensor cores: not the declared order, not row invariant and
-not the CPU rows' bits (the facts' `row_invariance` `prompt_rows` false), within 2e-6 of the FP64 product of the same
-quantized activations relative to the products' magnitude; `declared` runs every prompt row on `gemm-staged` in the
-declared order (W4A8 prompt rows always: no 4-bit tensor-core kind multiplies INT8 activations exactly). Each matrix's
-factor of the E2M1 x 2 representation is the kernel table's post and each row's inverse global scale multiplies the
-FP32 output after (both power-of-two scalings apart, so the output is the CPU rows' `total * (factor * inverse)` bit for
-bit). Weight-only (`fp32`) rows are not on CUDA here (quantized-projections' are). tests/test_cuda.py checks the CPU
-rows' bits and the native bound.
+| `activations` | Arithmetic |
+| --- | --- |
+| `fp32` | Weight only, the 16-lane FP32 order |
+| `e2m1x2` | W4A4 at the matrix's input_scale, the integer block order |
+| `int8` | W4A8 per 32, the integer block order |
+
+INT4 matrices run W4A8 or W4A4. Every row is computed alone, so a row's bits never depend on the rows beside it. The
+rows run natively: `native.py` builds `host_capi.cpp` with the host rows into a shared library when the plugin loads,
+and `rows.py` calls it through ctypes, splitting a matrix's rows over threads. Without a C++ compiler (or with `native:
+off`) the same orders run in torch (`declared.py`), with the same bits. `declared.py` runs on any torch device, so it is
+also an exact device-side twin of the CPU rows, slow.
+
+On CUDA the same W4A4 and W4A8 matrices run on crit's kernel `int-block-experts`
+([code/device_int.py](code/device_int.py)): decode rows (calls of up to 16 rows) on its `rows`, every output the CPU
+rows' bits; prompt rows by option `prompt_gemm`:
+
+| `prompt_gemm` | Prompt rows |
+| --- | --- |
+| `auto` (the default) | `declared` where the engine asks `row-exact` or higher of its prompt rows, else `native` ([exactness](../../../../docs/PLUGINS.md#exactness)) |
+| `native` | W4A4 on `gemm-native`, accumulated in the tensor cores: neither row invariant nor the CPU rows' bits, within 2e-6 of the FP64 product relative to the products' magnitude |
+| `declared` | `gemm-staged` in the declared order (W4A8 prompt rows always) |
+
+Weight-only (`fp32`) rows are not on CUDA here (quantized-projections' are). tests/test_cuda.py checks the CPU rows'
+bits and the native bound.
 
 ## What the code supplies
 
@@ -159,29 +153,20 @@ rows' bits and the native bound.
 
 ## What the engine supplies
 
-- **The expert's composition**: which projections (gate, up, down), the activation between them and the
-  routing weight. The activation must also match bitwise. Exact ones (ReLU, ReLU²) do so trivially.
-  Transcendental ones (SiLU, GELU) need the same `exp` and division sequence on both processors, because
-  `expf` differs between CUDA and C libraries in the last bits. CUDA's `expf` finishes with the hardware's
-  approximate `ex2`, which no host code reproduces, so an exact split needs a device kernel whose `exp` is
-  built only from IEEE operations (FMA, multiply, add, exponent scaling) that the host can repeat. The way
-  contributions are summed also has to match: if the host returns a sum over its experts that the device adds
-  to its own sum, the order depends on the split. Returning per-expert rows that the device sums in its plan
-  order keeps it fixed.
-- **A device kernel that declares the same order**: `dot_row_halving_format` or `dot_row_block_format` (CUDA, HIP), their
-  Metal versions, or its own kernel written to the same rules and checked against `dot_rows` with the CUDA fixture's
-  method. The HIP and Metal versions are written to the order but not run in crit's tests (no AMD or Apple GPU in
-  them): check them on the target before relying on the split.
+- **The expert's composition**: which projections (gate, up, down), the activation between them and the routing weight.
+  The activation must also match bitwise. Exact ones (ReLU, ReLU²) do so trivially; transcendental ones (SiLU, GELU)
+  need the same `exp` and division sequence on both processors, built only from IEEE operations, since CUDA's `expf`
+  finishes with the hardware's approximate `ex2`, which no host code reproduces. Return per-expert rows that the device
+  sums in its plan order: a sum over the host's experts would make the order depend on the split.
+- **A device kernel that declares the same order**: crit's int-block-experts for the integer block rows; for the FP32
+  orders, or on a device other than CUDA, its own kernel written to the same rules and checked bit for bit against
+  `dot_rows` or `dot_rows_int` on the target.
 - **Its scale decoder** when the checkpoint's scales are not plain E4M3 bytes, and `post` as the device
   computes it.
-- **Threads and the CPU share.** Split rows or experts over a worker pool, for example behind the
-  [host's handoffs](../../../core/python/crit_plugins/host/README.md). Leave the share to measured dispatch with the host
-  lane timed on the target machine. Host time per expert grows with its weight bytes until the workers
-  saturate host DRAM, and the device pays each miss's transfer at the measured host-to-device rate. Link copies
-  read the same host DRAM, so with both paths busy each runs below its rate alone: time the lanes concurrently
-  before setting the share. Past the
-  share where host time exceeds the transfer it replaces, decode slows down. That point depends on cores,
-  memory bandwidth, the link and the expert size, so no share carries over between machines.
+- **Threads and the CPU share.** Split rows or experts over a worker pool, for example behind the [host's
+  handoffs](../../../core/python/crit_plugins/host/README.md). Leave the share to measured dispatch, with the host lane
+  and the link copies timed concurrently on the target machine: it depends on cores, memory bandwidth, the link and the
+  expert size, so no share carries over between machines.
 
 ## Worked example
 
@@ -235,7 +220,7 @@ NEON path must match the oracle the same way), and the order itself, as long as 
 one.
 
 Adding an order (another lane count, a pairwise first step) means adding it to the oracle, every SIMD path,
-the device function and the fixtures, with bitwise checks against the oracle.
+the device kernel and the fixtures, with bitwise checks against the oracle.
 
 ## Costs and validation
 
@@ -246,17 +231,10 @@ under 0.1 GB/s on the scalar oracle,
 which is a reference, not a fallback for speed.
 
 The [host fixture](../../../../tests/inference/host_nvfp4_tests.cpp) checks the AVX2 and AVX-512 paths bitwise
-against the oracle, for both lane counts, both reductions, the standard decoder and an engine-style hook, and
-token masks up to 8 tokens. Shapes have 64 to 4096 columns. It also checks that splits over 2, 3 and 7
-threads change nothing, that values agree with `crit::nvfp4::project` within FP32 rounding, that the two
-reductions and the two lane counts give different bits on most rows, and that every path gives the Python
-reference's known answers for inputs from a portable generator. It passes with MSVC on Windows and GCC on
-Linux.
+against the oracle (both lane counts, both reductions, the standard decoder and an engine-style hook, masks up to 8
+tokens, splits over 2, 3 and 7 threads), that values agree with `crit::nvfp4::project` within FP32 rounding, and that
+every path gives the Python reference's known answers. It passes with MSVC on Windows and GCC on Linux.
 
-In one MoE engine on that machine, using these rows for its CPU-computed misses in place of its own
-AVX-512 code (the same declared order) gave token-identical output in every run; decode was within 3% and
-short-prompt first tokens about 16% slower than the engine's hand-tuned rows. In a second MoE engine, whose kernels use the
-`block_dot` order and whose checkpoint stores CSF-encoded scales, `block_dot` rows through a scale hook for
-those scales matched the engine's own device row arithmetic on 20,480 rows of real expert weights. That
-engine's expert outputs still differ across processors: its SiLU uses CUDA's `expf`, and its host returns a sum
-over experts rather than per-expert rows.
+In one MoE engine these rows gave token-identical output in place of its own AVX-512 code, decode within 3%. In a
+second, whose checkpoint stores CSF-encoded scales, `block_dot` rows through a scale hook matched the engine's device
+rows on 20,480 rows of real expert weights.

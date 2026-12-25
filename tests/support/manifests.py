@@ -22,9 +22,12 @@ import itertools
 import json
 import math
 import re
-import struct
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "inference/core/python"))
+from crit_core.model import open_model  # noqa: E402
 
 SCHEMA = "crit-checkpoint-manifest-v1"
 VALUE_BYTES = 1024
@@ -49,25 +52,6 @@ def checkpoint_folder(folder):
     return found[0]
 
 
-def _header(path):
-    with open(path, "rb") as f:
-        size = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(size))
-    header.pop("__metadata__", None)
-    return 8 + size, header
-
-
-def _shards(folder):
-    """The checkpoint's safetensors files: those its index names and those beside it the index does not list."""
-    index = folder / "model.safetensors.index.json"
-    listed = []
-    if index.is_file():
-        names = sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
-        listed = [folder / n for n in names]
-    extra = sorted(p for p in folder.glob("*.safetensors") if p not in listed)
-    return listed + extra
-
-
 def _ranges(values):
     """Sorted ints as [[first, last], ...] runs."""
     runs = []
@@ -87,15 +71,10 @@ def read(folder, name=None):
     """The manifest of the checkpoint in `folder` (a dict, as written)."""
     folder = checkpoint_folder(folder)
     configs = {c: json.loads((folder / c).read_text(encoding="utf-8")) for c in CONFIGS if (folder / c).is_file()}
-    groups, values = {}, {}
-    for shard in _shards(folder):
-        begin, header = _header(shard)
-        for tensor, info in header.items():
-            fields = tuple(int(v) for v in FIELD.findall(tensor))
-            key = (FIELD.sub("{}", tensor), info["dtype"])
-            groups.setdefault(key, []).append((fields, tuple(info["shape"])))
-            start, end = info["data_offsets"]
-            values[tensor] = (shard, begin + start, end - start)
+    tensors, groups = open_model(folder).tensors, {}
+    for stored_name, info in tensors.items():
+        fields = tuple(int(v) for v in FIELD.findall(stored_name))
+        groups.setdefault((FIELD.sub("{}", stored_name), info.dtype), []).append((fields, info.shape))
     out = []
     for (pattern, dtype), members in sorted(groups.items()):
         members.sort()
@@ -117,11 +96,10 @@ def read(folder, name=None):
             for f, shape in members:
                 if math.prod(shape) * DTYPE_BYTES[dtype] > VALUE_BYTES:
                     continue
-                tensor = pattern.format(*f)
-                path, at, count = values[tensor]
-                with open(path, "rb") as file:
-                    file.seek(at)
-                    stored[tensor] = base64.b64encode(file.read(count)).decode()
+                tensor = tensors[pattern.format(*f)]
+                with open(tensor.shard, "rb") as file:
+                    file.seek(tensor.data_begin)
+                    stored[tensor.name] = base64.b64encode(file.read(tensor.nbytes)).decode()
             if stored:
                 group["values"] = stored
         out.append(group)

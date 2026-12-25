@@ -12,7 +12,7 @@ attention (`attention:latent`, rank `R = D`) reads it:
 
 | | |
 | --- | --- |
-| query row | `[q * w_k` on the unrotated dimensions, `0` on the rotated ones `| q_rot]` |
+| query row | `[q * w_k` on the unrotated dimensions, `0` on the rotated ones `\| q_rot]` |
 | score | `q_lat . v + q_rot . k_rot = q . k`, the layer's own score at its own scale |
 | output | the mix of the rows' first `R` values: the mix of `v`, the layer's own output |
 
@@ -35,7 +35,4 @@ scale a row, since a static key scale does not scale values). A drafter that rea
 Tested by the package's engine tests ([tests/test_device.py](../../tests/test_device.py)): the same log-probabilities
 and greedy choices as transformers and as the plain attention path, in both checkpoint layouts, and the smaller KV.
 
-Promoted from the 2026-11-25 Gemma 4 build's engine (the 2026-11-24 build wrote the same), reworked to the library's
-standard: its reads of the attention plugin's internals (a fused launch of every KV head over one pool, a warm-up of
-the plugin's latent kernels, a free-memory threshold for torch's cache) are gone; it calls the attention slot's
-`forward(..., latent=D)` a KV head.
+It calls the attention slot's `forward(..., latent=D)` a KV head.

@@ -204,8 +204,9 @@ def normalize(selection, registry=None):
 
 def check(selection, registry, facts=(), strict_options=True, device=None):
     """Check a selection without running any plugin code. Returns (use, order, options): the slot map, the plugin ids
-    in the order they are created (each after the plugins whose facts it needs, the model plugin last, after every
-    slot its step calls) and each one's options. facts: what the checkpoint and the machine provide (the model's
+    in the order they are created (each after the plugins whose facts it needs, the placement plugin before the ones
+    that only plan their memory with it, the model plugin last, after every slot its step calls) and each one's
+    options. facts: what the checkpoint and the machine provide (the model's
     architecture, the GPU), which a plugin's needs may name. device: the device an engine serves on ("cuda"): the
     selection is then a whole engine, which fills every required slot (REQUIRED_SLOTS) with plugins that run there;
     without one it is a part of an engine (a plugin's tests, an ablation's comparison)."""
@@ -264,7 +265,10 @@ def check(selection, registry, facts=(), strict_options=True, device=None):
             # The model's facts are the engine's (its draft head, its layout): they order nothing, since the model is
             # created last.
             after[plugin_id] |= {source for source in sources if source in used and source != model}
-    order = _order(after, [plugin_id for plugin_id in used if plugin_id != model] + ([model] if model else []))
+    # The placement plugin first: a plugin that places tensors of its own (the experts') finds it in its parts without
+    # naming it a need, which would refuse the plugin a selection without a placement (its own tests').
+    order = _order(after, sorted((plugin_id for plugin_id in used if plugin_id != model),
+                                 key=lambda plugin_id: plugin_id != use.get("placement")) + ([model] if model else []))
     options = {}
     for plugin_id, given in selection["options"].items():
         if plugin_id not in used and (strict_options and plugin_id not in selection["base"].values()):
@@ -652,7 +656,7 @@ class Assembly:
         level asked and the levels stated (a phase neither names counted at the default setting's level). None where the
         configuration asks nothing and no plugin states or leaves out a level. A level that does not exist is the
         plugin's error (PluginError)."""
-        from .exactness import DEFAULT_EXACTNESS, LEVELS, PHASES, SETTING_LEVELS, label, unstated
+        from .exactness import DEFAULT_EXACTNESS, LEVELS, PHASES, SETTING_LEVELS, label, lowest, unstated
         from .kernels import exactness as asked_levels
         slots = {}
         for slot, plugin_id in self.use.items():
@@ -674,20 +678,15 @@ class Assembly:
                 missing[plugin_id] = left
         if asked is None and not plugins and not missing:
             return None
-        found = {"asked": asked}
-        for phase in PHASES:
-            levels = [stated[phase] for stated in plugins.values() if stated.get(phase) is not None]
-            if levels:
-                found[phase] = min(levels, key=LEVELS.index)
+        found = {"asked": asked, **{phase: level for phase, level in lowest(plugins.values()).items() if level}}
         if plugins:
             found["plugins"] = plugins
         if missing:
             found["unstated"] = missing
             found["setting"] = "relaxed"
             return found
-        kept = {phase: min([level for level in ((asked or {}).get(phase), found.get(phase)) if level]
-                           or [SETTING_LEVELS[DEFAULT_EXACTNESS][phase]], key=LEVELS.index) for phase in PHASES}
-        found["setting"] = label(kept)
+        kept = lowest([asked or {}, found])
+        found["setting"] = label({phase: kept[phase] or SETTING_LEVELS[DEFAULT_EXACTNESS][phase] for phase in PHASES})
         return found
 
     @_engine_policy
@@ -863,7 +862,7 @@ def assemble(selection, registry, context=None, facts=(), budget=None, device=No
             use_model(context.model, getattr(context, "package", None))
         prebuild([k["name"] for plugin_id in order for k in registry[plugin_id].get("kernels") or ()
                   if not k.get("backend")])
-        from .rounds import build_core_extensions   # Core's own round extensions too, beside them
+        from .extensions import build_core_extensions   # Core's own too, beside them
         build_core_extensions()
         from .native import build_core_libraries   # and its host libraries, where crit core build left none
         build_core_libraries()

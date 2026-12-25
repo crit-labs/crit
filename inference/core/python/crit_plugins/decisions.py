@@ -19,13 +19,13 @@ measures nor decides again. Otherwise it measures, decides and keeps the result 
 file the package carries: its configuration's "decisions" names it inside the package ("decisions":
 "decisions.json"), written by `crit plugins decisions PACKAGE --model MODEL` from one load of the engine, and Core's
 loader applies it before any plugin is made, so the package Eval measured decides as the package served does.
-Without it CRIT_DECISIONS names a file for a quick try, and without either every load measures, as before; the
-report then says so. Each engine settles its own decisions (its policy's Record, crit_plugins.policy): two engines in
-one process never answer from each other's record.
+Without it CRIT_DECISIONS names a file for a quick try, and without either the engine measures on this machine
+(below); the report then says so. Each engine settles its own decisions (its policy's Record, crit_plugins.policy):
+two engines in one process never answer from each other's record.
 
 The engine's telemetry carries the report under "decisions": every decision with its key, its choice, where the
-choice came from ("recorded" or "measured"), the measurement, and one digest over all the choices. Two processes
-whose texts part show different digests when a decision is why.
+choice came from ("recorded", "kept" or "measured"), the measurement, and one digest over all the choices. Two
+processes whose texts part show different digests when a decision is why.
 
 A choice is JSON (a string, a number, a list or an object of those), and so is a key. A decision that only changes
 speed and never a bit (a spin time, a thread count) needs none of this.
@@ -44,12 +44,12 @@ tuning tables and plugins, without the record and the compiled kernels), and a r
 answer: its decisions are measured again and the report says why. A record that names no engine (written before it
 did) answers as before.
 
-A decision an engine measured on a warm load (not the process's first) is kept for the process: a later load of the
-same engine (its engine_identity) in that process settles from it, its source "kept", where no record answers. crit
-serve opens an engine again at every switch back to its model, and measured it again each time (a prompt-span
-calibration: seconds of every switch), choosing anew between near-ties; it now chooses as its first warm load did. A
-measurement from a first load is never kept, so `crit plugins decisions`' second load still measures warm, and an
-engine without an identity keeps nothing.
+A decision no record answers is measured once on a machine, not at every start: a start that built nothing leaves what
+it measured to the engine's later starts, in this process or another (crit_core.start_record: the same files, code and
+device). They decide from that measurement (follow()), the decision's source "kept": a prompt-span calibration takes
+seconds, and measured again a near-tie may fall the other way. The choice is made again, because it may also follow what
+a start finds (the device memory that is free). A configuration whose "decisions" is null measures every decision at
+every load, as `crit plugins decisions` asks for its warm load.
 """
 import hashlib
 import json
@@ -59,11 +59,7 @@ from pathlib import Path
 
 VERSION = 1
 SOURCES = ("recorded", "kept", "measured")
-
-# The decisions engines measured on warm loads in this process: (engine identity, plugin, name, key) -> the measured
-# row (module docstring), which a later load of that engine settles from.
-_KEPT = {}
-_KEPT_GUARD = threading.Lock()
+FIELDS = ("plugin", "name", "key", "choice", "measurement", "conditions")   # a decision as a record holds it
 
 
 class DecisionError(ValueError):
@@ -78,10 +74,15 @@ def _plain(value, what):
         raise DecisionError(f"{what} is JSON (text, numbers, lists and objects of them): {error}") from None
 
 
+def _mark(plugin, name, key):
+    """What tells a decision from any other: the plugin's, its name and its key."""
+    return plugin, name, json.dumps(key, sort_keys=True)
+
+
 class Record:
     """One engine's decisions (crit_plugins.policy.Policy.decisions): the record it settles from (`path`, the
-    package's file, else CRIT_DECISIONS) and what it settled. load: the engine's number among the process's loads (a
-    decision measured in the first load says so)."""
+    package's file, else CRIT_DECISIONS), what earlier starts of the engine measured (follow()) and what it settled.
+    load: the engine's number among the process's loads (a decision measured in the first load says so)."""
 
     def __init__(self, path=None, load=1, identity=None):
         self.path = None if path is None else Path(path)
@@ -92,6 +93,7 @@ class Record:
         self._recorded = {}   # (plugin, name) -> [{"key", "choice", "measurement", "conditions"}, ...] read from the
         #                       record: one a key (a decision keyed by the context, recorded at each one it serves)
         self._read = None     # the file _recorded was read from
+        self._followed = {}   # _mark() -> the decision an earlier start measured
         self._settled = {}    # (plugin, name) -> the decision as report() gives it
 
     def file(self):
@@ -116,6 +118,21 @@ class Record:
                                  "records it again")
         self._read = path
 
+    def follow(self, rows):
+        """Decide from what earlier starts of the engine measured too (`rows`: their known()), where its record does
+        not answer. DecisionError for rows that are no decisions."""
+        found = by_name(rows, "an earlier start's decisions")
+        with self._lock:
+            self._followed = {_mark(plugin, name, row["key"]): {"plugin": plugin, "name": name, **row}
+                              for (plugin, name), kept in found.items() for row in kept}
+
+    def known(self):
+        """What a later start of the engine may follow: the decisions this one follows and those it measured."""
+        with self._lock:
+            measured = {_mark(row["plugin"], row["name"], row["key"]): {k: row[k] for k in FIELDS}
+                        for row in self._settled.values() if row["source"] == "measured"}
+            return [row for _, row in sorted({**self._followed, **measured}.items())]
+
     def settle(self, plugin, name, *, key, measure, decide):
         """settle() for this engine (the module's settle())."""
         if not isinstance(key, dict):
@@ -128,30 +145,23 @@ class Record:
                 return known["choice"]
             rows = self._recorded.get((plugin, name)) or []
             foreign = self._foreign
+            kept = self._followed.get(_mark(plugin, name, key))
         recorded = next((row for row in rows if row["key"] == key), rows[0] if rows else None)
         cold = None if recorded is None else foreign or _cold(recorded.get("conditions") or {})
-        kept = None
-        if self.identity is not None:
-            mark = (self.identity, plugin, name, json.dumps(key, sort_keys=True))
-            with _KEPT_GUARD:
-                kept = _KEPT.get(mark)
         if recorded is not None and recorded["key"] == key and cold is None:
             row = {"plugin": plugin, "name": name, "key": key, "choice": recorded["choice"], "source": "recorded",
                    "measurement": recorded["measurement"], "conditions": recorded.get("conditions") or {}}
-        elif kept is not None:
-            row = {**kept, "source": "kept"}
-            if recorded is not None:
-                row["stale"] = cold or "the record holds this decision for another key"
         else:
-            measurement = _plain(measure(), f"{plugin}.{name}'s measurement")
+            if kept is not None:
+                source, measurement, conditions = "kept", kept["measurement"], kept["conditions"]
+            else:
+                source, measurement = "measured", _plain(measure(), f"{plugin}.{name}'s measurement")
+                conditions = {"load": self.load, "first_load": self.load <= 1}
             row = {"plugin": plugin, "name": name, "key": key,
-                   "choice": _plain(decide(measurement), f"{plugin}.{name}'s choice"), "source": "measured",
-                   "measurement": measurement, "conditions": {"load": self.load, "first_load": self.load <= 1}}
+                   "choice": _plain(decide(measurement), f"{plugin}.{name}'s choice"), "source": source,
+                   "measurement": measurement, "conditions": conditions}
             if recorded is not None:
                 row["stale"] = cold or "the record holds this decision for another key"
-            if self.identity is not None and self.load > 1:
-                with _KEPT_GUARD:
-                    _KEPT[mark] = {k: v for k, v in row.items() if k != "stale"}
         with self._lock:
             self._settled[(plugin, name)] = row
         return row["choice"]
@@ -202,15 +212,21 @@ def read(path):
     rows = value.get("decisions") if isinstance(value, dict) else None
     if not isinstance(value, dict) or value.get("version") != VERSION or not isinstance(rows, list):
         raise DecisionError(f"{path} is no decisions record of version {VERSION} (crit plugins decisions writes one)")
+    return by_name(rows, path)
+
+
+def by_name(rows, where):
+    """Decisions as {(plugin, name): [{"key", "choice", "measurement", "conditions"}, ...]}, one a key;
+    DecisionError for rows that are none, or that hold one decision twice for one key. where: what holds them."""
     found = {}
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k] for k in ("plugin", "name")) \
                 or "choice" not in row or not isinstance(row.get("key"), dict):
-            raise DecisionError(f"{path}: a decision is {{plugin, name, key, choice}}, not {row!r}")
+            raise DecisionError(f"{where}: a decision is {{plugin, name, key, choice}}, not {row!r}")
         kept = found.setdefault((row["plugin"], row["name"]), [])
-        key = _plain(row["key"], f"{path}: {row['plugin']}.{row['name']}'s key")
+        key = _plain(row["key"], f"{where}: {row['plugin']}.{row['name']}'s key")
         if any(other["key"] == key for other in kept):
-            raise DecisionError(f"{path}: {row['plugin']}.{row['name']} is recorded twice for one key")
+            raise DecisionError(f"{where}: {row['plugin']}.{row['name']} is recorded twice for one key")
         kept.append({"key": key, "choice": row["choice"], "measurement": row.get("measurement"),
                      "conditions": row.get("conditions") or {}})
     return found
@@ -255,14 +271,11 @@ def merge(*reports):
     """The decisions of several engines' reports (report()["decisions"]) as one record's rows: each decision once a
     key, the first report's where two hold it (a decision whose key names no context is one row whatever context
     each engine served)."""
-    found, seen = [], set()
+    found = {}
     for rows in reports:
         for row in rows:
-            mark = (row["plugin"], row["name"], json.dumps(row["key"], sort_keys=True))
-            if mark not in seen:
-                seen.add(mark)
-                found.append(row)
-    return found
+            found.setdefault(_mark(row["plugin"], row["name"], row["key"]), row)
+    return list(found.values())
 
 
 def _cold(conditions):
@@ -310,8 +323,7 @@ def write(path, rows=None, identity=None):
     """Write the settled decisions (or rows) as a record at path, made for the engine `identity` names
     (engine_identity), and return how many it holds."""
     rows = report()["decisions"] if rows is None else rows
-    kept = [{k: row[k] for k in ("plugin", "name", "key", "choice", "measurement", "conditions") if k in row}
-            for row in rows]
+    kept = [{k: row[k] for k in FIELDS if k in row} for row in rows]
     text = json.dumps({"version": VERSION, "decisions": kept, **({"engine": identity} if identity else {})},
                       indent=2, sort_keys=True) + "\n"
     Path(path).write_text(text, encoding="utf-8", newline="\n")

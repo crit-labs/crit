@@ -157,7 +157,7 @@ cudaError_t enqueue_quantize_e2m1x2(const float* x, int rows, int cols, float gl
 // order, so decode items and prompt items give a route the same bits; the intermediate quantized the same way at the
 // down's input scale (h codes [routes][inter / 2], scales [routes][inter / 16]). fp4_available: whether this build's
 // code for the current device has the MMA (the sm_120 family's specific targets).
-bool fp4_available(cudaStream_t stream);
+bool fp4_available();
 cudaError_t enqueue_fp4_inputs(const __nv_bfloat16* x, int top, const std::uint8_t* store, const Layout& layout,
                                const Items& items, std::uint8_t* codes, std::uint8_t* scales, cudaStream_t stream);
 // enqueue_plan, then enqueue_fp4_inputs, in one launch (routes <= kSmallPlanRoutes): the same items and operands.
@@ -174,25 +174,10 @@ cudaError_t enqueue_fp4_down(const std::uint8_t* h_codes, const std::uint8_t* h_
 // zero before the first call; every launch leaves them zero (a captured graph replays it as it is).
 constexpr int kLayerRoutes = 32;
 constexpr int kLayerSync = 3 + kLayerRoutes;
-// The routes the layer launch computes itself, where `route` is given (no route launch before it): every block routes
-// the call's token rows from the router's logits [tokens][ld] (logits_dtype 0 FP32, 1 BF16, 2 FP16) by topk-routing's
-// rule (its Rule's fields; the kernel core's route_row, so the same ids and weights bit for bit), top a token, and
-// block 0 writes them out: ids64 [tokens][top] int64 (enqueue_fp4_layer's ids, then an output) and weights
-// [tokens][top] FP32, which the combine reads. experts: the router's experts (at most kMaxExperts).
-struct LayerRoute {
-    const void* logits = nullptr;
-    int ld = 0, logits_dtype = 0;
-    const float* bias = nullptr;   // [experts] FP32 or null: changes the selection only
-    int softmax = 1, before = 0, renormalize = 0;
-    float epsilon = 0.0f, floor = 0.0f, scaling = 1.0f;
-    int round = 0;                 // the weights rounded to BF16 (1) or FP16 (2) and back
-    float* weights = nullptr;
-};
 cudaError_t enqueue_fp4_layer(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
                               const __nv_bfloat16* x, int top, const std::uint8_t* store, const Layout& layout,
                               const Items& items, std::uint8_t* codes, std::uint8_t* scales, std::uint8_t* h_codes,
-                              std::uint8_t* h_scales, float* y, int* sync, cudaStream_t stream,
-                              const LayerRoute* route = nullptr);
+                              std::uint8_t* h_scales, float* y, int* sync, cudaStream_t stream);
 // The same arithmetic at a scale of each route's own, no input scales needed (nvfp4 bundles without them): rows of K
 // values BF16 (route r reads row r / div) quantized at g = 6 * 448 / amax(row) into `terms` FP4 terms (2: the first
 // term's remainder too, at the same g, about 8 bits a value), codes [routes][terms * K / 2], scales [routes][terms *
@@ -211,7 +196,7 @@ cudaError_t enqueue_fp4_down_rows(const std::uint8_t* h_codes, const std::uint8_
 // quantizer, each 128 values in E4M3 at amax / 448: codes [routes][K], FP32 scales [routes][K / 128]; the gate/up and
 // down rows on the E4M3 MMA, one block sum a 128-k block folded with fmaf by the two scales in block order, so decode
 // and prompt items give a route the same bits; h [routes][inter] BF16 between the passes (quantized like the inputs).
-bool fp8_available(cudaStream_t stream);
+bool fp8_available();
 // enqueue_plan, then enqueue_fp8_inputs, in one launch (routes <= kSmallPlanRoutes): the same items and operands.
 cudaError_t enqueue_plan_fp8_inputs(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
                                     const __nv_bfloat16* rows, int div, int K, const Items& items, std::uint8_t* codes,

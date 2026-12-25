@@ -2,14 +2,15 @@
   "schema": "crit-plugin-v1",
   "id": "recurrent-state-recovery",
   "title": "Speculative recurrent-state recovery with a two-pass chunked prefill",
-  "description": "recurrent-state-recovery's two_pass as the host form: pass 1 computes each chunk's part that does not depend on its start state, for every chunk at once; pass 2 walks the chunks in order with matrix products only (no triangular solve), the shape tensor cores suit; equal to the token-by-token recurrence up to rounding. On the device every sequence's state and causal-convolution window in a pool (code/device_states.py): verify windows keep their accepted prefix by the technique's strategy (commit: deferred replay from a stash at the next row, per-column checkpoints with one selected, or recompute from the kept start state), prompt chunks through the column scan up to exact_rows tokens (the configuration's, default 512) and through recurrent-scans' chunked prefill past it (prefill: tensor_cores, the chunked WY form with FP16 operands and FP32 accumulation and state, by default; fp32, the two-pass prefill in FP32). The scans are crit's kernel recurrent-scans (built for the engine's device, with the engine's tuned knobs or its defaults) where it builds, a torch formula otherwise.",
+  "description": "recurrent-state-recovery's two_pass as the host form: pass 1 computes each chunk's part that does not depend on its start state, for every chunk at once; pass 2 walks the chunks in order with matrix products only (no triangular solve), the shape tensor cores suit; equal to the token-by-token recurrence up to rounding. On the device every sequence's state and causal-convolution window in a pool (code/device_states.py): verify windows keep their accepted prefix by the technique's strategy (commit: deferred replay from a stash at the next row, per-column checkpoints with one selected, or recompute from the kept start state), prompt chunks through recurrent-scans' chunked prefill (prefill: tensor_pairs, the chunked WY form on tensor cores at FP32's accuracy, by default; fp32, the two-pass prefill in FP32; tensor_cores, FP16 operands with FP32 accumulation and state), or through the column scan where they are at most exact_rows tokens long. The scans are crit's kernel recurrent-scans (built for the engine's device, with the engine's tuned knobs or its defaults) where it builds, a torch formula otherwise.",
   "fills": [
     "recurrence"
   ],
   "provides": [
     "rounds:recurrence",
     "packed:recurrence",
-    "prompts:recurrence"
+    "prompts:recurrence",
+    "captures:recurrence"
   ],
   "devices": [
     "cuda",

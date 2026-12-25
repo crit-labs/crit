@@ -19,17 +19,18 @@ ENGINE is a folder, or OWNER/NAME in the engine store (--store, default PROJECT/
 OWNER/NAME serves it. Adding a model never changes the bytes another route pins; a model that has a route is replaced
 only with --replace, a deliberate route upgrade: crit engine upgrade writes the route's package with the newer plugin
 versions, which becomes a new candidate in the route's run (its parent the certified one); after its plugin tests,
-crit serve --check, crit eval ab against the route and, when the card's numbers should change, a certified Eval,
+crit run serve --check, crit eval ab against the route and, when the card's numbers should change, a certified Eval,
 crit engine add ENGINE --run RUN --candidate ID --replace moves the route. Until then it keeps serving its pins.
 """
 import argparse
 import json
 from pathlib import Path
 import sys
+import uuid
 
 from crit.cli import default_project
 from .store import ENGINE as ENGINE_NAME, EngineStore
-from crit.records import read_json
+from crit.records import read_json, write_json
 from crit.settings import device_probe, probe_file
 
 from .routes import CONFIGURATION, ENGINE_FILE, Engine, gpu_of, model_id, route_folder_name
@@ -125,23 +126,22 @@ def status(engine, library=False, probe=None, check_fit=False, workspace=None):
 
 
 def _route_run(engine, model, workspace):
-    """The route's run in `workspace`: (run_id, candidate_id, run folder, RunStore). A route a package made (a pull)
-    has no run of its own: its run is then the newest one in `workspace` created with crit run create --onto ENGINE
-    that starts from this route as it is (onto_engine's base: this route at its digest), with no parent candidate
-    (its first candidate starts from the route); a route with neither is refused."""
+    """The route's run in `workspace`: (run_id, candidate_id, run folder, RunStore). It is the run its candidate came
+    from. A route a package made (a pull) has none: its run is then the newest that started from it (crit run create
+    --onto ENGINE: the route at its digest, wherever the engine's folder lies now), with no parent candidate, as that
+    run's first starts from the route; a route with neither is refused."""
+    from crit.run.records import load_run
     from crit.run.store import RunStore
     route = engine.route(model)
-    origin = route.get("origin") or {}
-    store = RunStore(workspace)
+    origin, store = route.get("origin") or {}, RunStore(workspace)
     if origin.get("kind") == "candidate":
-        return origin["run_id"], origin["candidate_id"], Path(store.get(origin["run_id"])["folder"]), store
+        return origin["run_id"], origin["candidate_id"], store.directory(origin["run_id"]), store
     for row in store.list()["runs"]:   # newest first
-        view = store.get(row["run_id"])
-        onto = view["run"]["spec"].get("onto_engine") or {}
+        folder = store.directory(row["run_id"])
+        onto = load_run(folder)["spec"].get("onto_engine") or {}
         base = onto.get("base") or {}
-        if (Path(onto.get("folder") or "").resolve() == Path(engine.folder).resolve() and base.get("route") == model
-                and base.get("digest") == route["digest"]):
-            return row["run_id"], None, Path(view["folder"]), store
+        if (base.get("route"), base.get("digest")) == (model, route["digest"]) and "port" not in onto:
+            return row["run_id"], None, folder, store
     raise ValueError(f"{model}'s route has no run (it was {origin.get('kind') or 'added'} from a package) and "
                      f"{workspace} holds no run created with crit run create --onto ENGINE that starts from it: "
                      "create one, then --run makes the upgrade candidate in it")
@@ -151,10 +151,10 @@ def upgrade(engine, model, out, plugins, workspace=None, source=None, approved_b
     """crit engine upgrade: Engine.upgrade (the pool's newest versions, or `source`'s), what it invalidates of the
     route's kept measurements and what it keeps (crit.measurements.invalidated), and the steps that move the route
     (docs/PLUGINS.md#feeding-an-improvement-back). With `workspace` it is a candidate of the route's own run: the
-    package in work/upgrades/, the source's evidence copied beside it, the plan (crit.engine.improve.upgrade_plan)
-    recorded through crit run's own checks and the candidate made from it; a plan crit cannot complete is left as a
-    draft beside the package with what it needs. A run whose budget is used gets one more candidate only through a
-    resume the user approved (`approved_by`)."""
+    package in work/upgrades/, with the source's evidence, the plan (crit.engine.improve.upgrade_plan) and the
+    candidate's proposal beside it, both recorded through crit run's own checks; what they refuse is left there as a
+    draft to complete. A run whose budget is used gets one more candidate only through a resume the user approved
+    (`approved_by`)."""
     from crit.engine.routes import package_files
     from crit.measurements import invalidated
     from . import improve
@@ -185,7 +185,7 @@ def upgrade(engine, model, out, plugins, workspace=None, source=None, approved_b
              "upgrade --run WORKSPACE writes it into the run with its plan") if run else
             "make the package a candidate in a run of the model (crit run create --onto ENGINE starts it from this "
             "route), as the route has no run",
-            "its plugin tests and crit serve --check --data, then a certified Eval",
+            "its plugin tests and crit run serve --check --data, then a certified Eval",
             "crit engine upgrade ENGINE ROUTE --finish --run WORKSPACE: the route moves once the candidate is selected"]
         return result
     package = Path(result["package"])
@@ -193,14 +193,17 @@ def upgrade(engine, model, out, plugins, workspace=None, source=None, approved_b
                                    f"{package.name}.evidence")
     from crit.plugins import library
     view = store.get(run)
-    plan, unknown = improve.upgrade_plan(folder, view["run"], parent, model, result["replaced"], offered, copies,
-                                         set(library().manifests))
-    plan_path = improve.write_plan(package, plan)
+    upgrade_id = "upgrade-" + uuid.uuid4().hex[:12]   # the log's and the plan's: how --finish finds its candidates
+    plan, unknown = improve.upgrade_plan(folder, view["run"], parent, model, upgrade_id, result["replaced"], offered,
+                                         copies, set(library().manifests))
+    proposal = improve.upgrade_proposal(folder, parent, model, result["replaced"], plan,
+                                        read_json(package / CONFIGURATION))
+    plan_path, proposal_path = (package.with_name(f"{package.name}.{kind}.json") for kind in ("plan", "proposal"))
+    write_json(plan_path, plan)
+    write_json(proposal_path, proposal)
     result["run"] = {"run_id": run, "workspace": str(Path(workspace).absolute()), "parent": parent,
-                     "plan": str(plan_path), "evidence": [str(c) for c in copies.values()]}
-    started = {"record": "upgrade_started", "run_id": run, "package_digest": result["digest"],
-               "from_digest": route["digest"], "plugins": _logged(result["replaced"]),
-               **({"approved_by": approved_by} if approved_by else {})}
+                     "upgrade_id": upgrade_id, "plan": str(plan_path), "proposal": str(proposal_path),
+                     "evidence": [str(c) for c in copies.values()]}
     closed = room(store, run)
     if closed and not approved_by:
         result["run"].update(refused=closed, unknown=unknown)
@@ -211,27 +214,29 @@ def upgrade(engine, model, out, plugins, workspace=None, source=None, approved_b
     if closed:
         store.resume(run, None, 64, True, 1)
         result["run"]["resumed"] = {"candidates": 1, "approved_by": approved_by, "why": closed}
+    improve.log(engine, model, {"record": "upgrade_started", "upgrade_id": upgrade_id, "run_id": run,
+                                "package_digest": result["digest"], "from_digest": route["digest"],
+                                "plugins": [{key: row.get(key) for key in ("plugin", "from", "version", "state",
+                                                                           "evidence_sha256")}
+                                            for row in result["replaced"]],
+                                **({"approved_by": approved_by} if approved_by else {})})
+    build = f"crit run --id {run} candidate --source {package} --record {proposal_path}"
+    after = "crit run next names the steps from there: build, serve --check, Eval"
     try:
-        recorded = store.plan(run, plan)
+        proposal["plan_id"] = result["run"]["plan_id"] = store.plan(run, plan)["plan_id"]
     except ValueError as exc:
         result["run"].update(plan_refused=str(exc), unknown=unknown)
-        result["next"] = [
-            f"complete {plan_path} where crit run's plan check refused it ({exc}), then crit run --id {run} plan "
-            f"--record {plan_path}",
-            f"crit run --id {run} candidate --source {package} --record PROPOSAL (its plan_id, parent {parent})",
-            "crit run next names the steps from there: build, serve --check, Eval"]
-        improve.log(engine, model, {**started, "plan_id": None, "candidate_id": None})
+        result["next"] = [f"complete {plan_path} where crit run's plan check refused it ({exc}), then crit run --id "
+                          f"{run} plan --record {plan_path}",
+                          f"{build}, its plan_id the recorded plan's and a fate for each of its levers", after]
         return result
-    proposal = {"label": f"{model} route upgrade: " + ", ".join(f"{r['plugin']} from {r['from']}"
-                                                                 for r in result["replaced"]),
-                "rationale": "The route takes plugin versions another route of the engine carries and measured "
-                             "(crit engine upgrade): " + "; ".join(f"{r['plugin']} from route {r['from']} ({r['state']})"
-                                                                   for r in result["replaced"]),
-                "strategy": "route upgrade", "configuration": read_json(package / CONFIGURATION),
-                "store_decisions": False, "plan_id": recorded["plan_id"], "parent_candidate_id": parent}
-    candidate = store.candidate(run, package, proposal)["candidate_id"]
-    result["run"].update(plan_id=recorded["plan_id"], candidate_id=candidate)
-    improve.log(engine, model, {**started, "plan_id": recorded["plan_id"], "candidate_id": candidate})
+    write_json(proposal_path, proposal)
+    try:
+        result["run"]["candidate_id"] = store.candidate(run, package, proposal)["candidate_id"]
+    except ValueError as exc:
+        result["run"].update(candidate_refused=str(exc))
+        result["next"] = [f"put right what crit run refused ({exc}), then {build}", after]
+        return result
     result["next"] = [f"crit run --id {run} next: the candidate's build, serve --check and Eval "
                       f"(crit run eval --reuse takes what still holds; {result['measurements']['reuse']})",
                       f"crit engine upgrade ENGINE {model} --finish --run {workspace}: once the candidate is selected "
@@ -240,23 +245,11 @@ def upgrade(engine, model, out, plugins, workspace=None, source=None, approved_b
 
 
 def room(store, run_id):
-    """Why the run cannot take another candidate now (its segment closed, or its candidate budget used), or None."""
-    from crit.records import timestamp, utc_now
-    from crit.run.records import load_run, segment
-    root = Path(store.directory(run_id))
-    state = read_json(root / "state.json")
-    run = load_run(root)
-    bounds = segment(root, run, state["current_segment_id"])
-    if state["stopping_reason"] or utc_now() >= timestamp(bounds["deadline_at"], "deadline"):
-        return f"{run_id} is stopped ({state['stopping_reason'] or 'its segment expired'})"
-    budget = bounds["limits"].get("candidate_budget")
-    if budget is not None and store._segment_candidates(root, bounds) >= budget:
-        return f"{run_id}'s segment has used its {budget} budgeted candidates"
-    return None
-
-
-def _logged(replaced):
-    return [{k: row.get(k) for k in ("plugin", "from", "version", "state", "evidence_sha256")} for row in replaced]
+    """Why the run cannot take another candidate now, which a resume cures (its segment closed, or its candidates or
+    attempts used: the table's reason, crit.run.state), or None."""
+    from crit.run.state import RunState
+    closed = RunState(store.directory(run_id)).room()
+    return closed and f"{run_id}: {closed}"
 
 
 def reuse_note(changes):
@@ -266,70 +259,73 @@ def reuse_note(changes):
             "and every Eval part are measured again, as each part measures the loaded engine, which the swap changes")
 
 
+# What an upgrade that finish() does not close waits for (crit.engine.improve.standing).
+WAITS_FOR = {
+    "planned": "next: once the plan beside its package (in the run's work/upgrades/) is complete and recorded (crit "
+               "run ... plan --record), it builds the candidate",
+    "open": "next: {candidate} is not sealed yet",
+    "draft": "next: {candidate} failed before it stood on the candidate ladder, so its fix is a new candidate from the "
+             "same plan",
+    "eligible": "select --candidate {candidate}"}
+
+
 def finish(engine, model, workspace, candidate=None):
-    """crit engine upgrade --finish: the route's upgrade candidate (the newest started in the engine's upgrades/ log,
-    or `candidate`) moved into the route once selected in its run (engine add --replace's path: the digest it replaced
-    and the source routes recorded), or, sealed without qualifying, recorded as not qualified so status does not offer
-    the same versions again without new evidence. A candidate still open says what is next."""
+    """crit engine upgrade --finish: close the route's newest open upgrade whose run is in `workspace`, or the one
+    `candidate` was made for, by where it stands there (crit.engine.improve.standing). Its candidate selected, the
+    route moves onto it (engine add --replace's path: the digest it replaced and the source routes recorded); not
+    qualified, that is recorded, so status does not offer the same versions again without new evidence. An upgrade that
+    waits for something else says for what, and one closed already how it ended."""
     from . import improve
-    started = [row for row in improve.history(engine, model) if row.get("record") == "upgrade_started"
-               and row.get("run_id") and (candidate is None or row.get("candidate_id") in (candidate, None))]
+    from crit.run.state import RunState
     from crit.run.store import RunStore
-    store = RunStore(workspace)
-    for start in reversed(started):
-        view = store.get(start["run_id"])
-        # A plan crit run refused at the upgrade was recorded later, by hand: its candidate is the run's newest whose
-        # plan records this upgrade.
-        found = start.get("candidate_id") or _upgrade_candidate(view, model, candidate)
-        if found:
-            start = {**start, "candidate_id": found}
-            break
-    else:
-        raise ValueError(f"{model} has no upgrade candidate recorded: crit engine upgrade ... --run makes one, and a "
-                         "plan it left beside the package becomes one once recorded (its plan names upgrade "
-                         f"{model}) and built")
-    row = next((c for c in view["candidates"] if c["candidate_id"] == start["candidate_id"]), None)
-    if row is None:
-        raise ValueError(f"{start['run_id']} has no {start['candidate_id']} (it has "
-                         f"{[c['candidate_id'] for c in view['candidates']]}; errors {view.get('errors')})")
-    selected = view["state"]["selected_candidate_id"] == start["candidate_id"]
-    entry = {"record": "upgrade_finished", "run_id": start["run_id"], "candidate_id": start["candidate_id"],
-             "from_digest": start["from_digest"], "plugins": start["plugins"]}
-    if row["sealed"] and row.get("eligible") and selected:
-        source = sources.from_candidate(workspace, start["run_id"], start["candidate_id"])
+    route, store = engine.route(model), RunStore(workspace)
+    found = []
+    for upgrade in improve.upgrades(engine, model):
+        if (store.root / upgrade["run_id"]).is_dir():   # another's run may lie in another workspace
+            at = RunState(store.directory(upgrade["run_id"]))
+            made = improve.candidates(at, upgrade)
+            if candidate is None or candidate in made:
+                # An upgrade starts from one version of the route: once the route has moved on, it is not open.
+                is_open = upgrade["finished"] is None and upgrade["from_digest"] == route["digest"]
+                found.append((is_open, bool(made), len(found), upgrade, at))
+    if not found:
+        raise ValueError(f"{model} has no upgrade" + (f" that made {candidate}" if candidate else "") + " in a run of "
+                         f"{workspace}: crit engine upgrade ENGINE {model} --run {workspace} starts one")
+    is_open, _, _, upgrade, at = max(found)
+    run, done = upgrade["run_id"], upgrade["finished"]
+    if done is not None:
+        return {"route": model, "outcome": done["outcome"], "candidate_id": done["candidate_id"],
+                "detail": f"closed already, {done['recorded_at']}"}
+    state, candidate = improve.standing(at, upgrade)
+    if not is_open:
+        raise ValueError(f"{model} has moved on since this upgrade started, from {upgrade['from_digest'][:12]} to "
+                         f"{route['digest'][:12]}, and {candidate or 'its package'} lacks what it took since. Start "
+                         f"the upgrade again (crit engine upgrade ENGINE {model} --run {workspace}), or take a "
+                         f"selected candidate as it is (crit engine add ENGINE --workspace {workspace} --run {run} "
+                         "--replace)")
+    entry = {"record": "upgrade_finished", "run_id": run, "candidate_id": candidate,
+             "from_digest": upgrade["from_digest"], "plugins": upgrade["plugins"],
+             **({"upgrade_id": upgrade["upgrade_id"]} if "upgrade_id" in upgrade else {})}
+    if state == "selected":
+        source = sources.from_candidate(workspace, run, candidate)
         source["origin"]["improved_from"] = [{"plugin": p["plugin"], "route": p["from"], "version": p["version"]}
-                                             for p in start["plugins"]]
+                                             for p in upgrade["plugins"]]
         gpu = gpu_of(source["probe"]) if source["probe"] else None
         with sources.with_compiled(source, engine.folder) as package:
-            added = engine.add(package, engine.route(model)["model"], name=_route_name(model),
+            added = engine.add(package, route["model"], name=_route_name(model),
                                checkpoint=source["checkpoint"], limits=source["limits"], origin=source["origin"],
                                gpu=gpu, label=source["label"], replace=True)
         keep_run_measurements(engine, added, workspace)
         improve.log(engine, model, {**entry, "outcome": "replaced", "digest": added["digest"],
-                                    "replaced_digest": added.get("replaces")})
-        return {"route": model, "outcome": "replaced", "digest": added["digest"], "replaced": added.get("replaces"),
+                                    "replaced_digest": added["replaces"]})
+        return {"route": model, "outcome": "replaced", "digest": added["digest"], "replaced": added["replaces"],
                 "improved_from": source["origin"]["improved_from"]}
-    if row["sealed"] and not row.get("eligible"):
-        improve.log(engine, model, {**entry, "outcome": "not_qualified",
-                                    "lifecycle": (row.get("outcome") or {}).get("lifecycle")})
-        return {"route": model, "outcome": "not_qualified", "candidate_id": start["candidate_id"],
+    if state == "not_qualified":
+        improve.log(engine, model, {**entry, "outcome": state, "lifecycle": at.candidate(candidate)["detail"]})
+        return {"route": model, "outcome": state, "candidate_id": candidate,
                 "detail": "the route stays as it was; status offers these versions again only with new evidence"}
-    return {"route": model, "outcome": "open", "candidate_id": start["candidate_id"],
-            "next": (f"crit run --id {start['run_id']} select --candidate {start['candidate_id']}" if row["sealed"] else
-                     f"crit run --id {start['run_id']} next: the candidate is not sealed yet")}
-
-
-def _upgrade_candidate(view, model, candidate=None):
-    """The newest candidate of the run in `view` (or `candidate`, when it is one) whose plan records upgrade `model`."""
-    folder = Path(view["folder"])
-    for row in sorted(view["candidates"], key=lambda c: c["candidate_id"], reverse=True):
-        if candidate is not None and row["candidate_id"] != candidate:
-            continue
-        plan_id = (read_json(folder / "candidates" / row["candidate_id"] / "candidate.json") or {}).get("plan_id")
-        plan = folder / "plans" / plan_id / "plan.json" if plan_id else None
-        if plan is not None and plan.is_file() and read_json(plan).get("upgrade") == model:
-            return row["candidate_id"]
-    return None
+    return {"route": model, "outcome": "open", "candidate_id": candidate,
+            "next": f"crit run --id {run} " + WAITS_FOR[state].format(candidate=candidate)}
 
 
 def _route_name(key):
@@ -347,7 +343,7 @@ def port(engine, model, out, probe, reference):
         "(the run sees the other GPU and starts from this portable part), or start a candidate from the package",
         "crit kernels sweep --out into the package's kernel tuning folder, and name it as configuration kernel_tuning",
         "crit plugins decisions PACKAGE --model MODEL records this GPU's decisions",
-        "crit serve --check --data, then a certified Eval on this GPU",
+        "crit run serve --check --data, then a certified Eval on this GPU",
         f"crit engine add {reference} --run RUN keeps it as {result['becomes']}, beside the original"]
     return result
 
@@ -417,7 +413,8 @@ def parser():
                      "segment of one candidate is opened (crit run resume --candidates 1) for the upgrade")
     sub.add_argument("--finish", action="store_true", help="With --run: move the route onto its upgrade candidate once "
                      "it is selected, or record that it did not qualify")
-    sub.add_argument("--candidate", metavar="ID", help="With --finish: the upgrade candidate (default: the newest)")
+    sub.add_argument("--candidate", metavar="ID", help="With --finish: the upgrade this candidate was made for "
+                     "(default: the newest open one)")
     sub = subs.add_parser("port", help="A route's portable part (its plugins and configuration, without the kernel "
                                        "tuning, decisions and compiled kernels of its GPU), to port it to a sibling GPU")
     sub.add_argument("engine", metavar="ENGINE")

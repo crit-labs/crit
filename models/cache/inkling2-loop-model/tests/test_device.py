@@ -75,8 +75,8 @@ class LoopedTests(t.Layout):
         if self.device != "cuda":
             self.skipTest("row-ops' fused gates run on a GPU")
         import threading
-        # eager chunks (prompt_buckets ""): a captured chunk runs its prompt rows apart from the step's decode rows
-        engine = self.load(prefill_chunk=16, prompt_buckets="")
+        # One step for both: a captured chunk, a prompt run layer by layer and a round would each run their rows apart.
+        engine = self.load(prefill_chunk=16, prompt_buckets="", passes="off", rounds=False)
         residual = engine.model.residual
         if residual.ops is None:
             self.skipTest("row-ops did not build here")

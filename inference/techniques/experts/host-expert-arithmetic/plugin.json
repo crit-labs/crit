@@ -19,7 +19,8 @@
         4,
         8,
         16
-      ]
+      ],
+      "description": "host form: FP32 lanes a row's products are accumulated in (the device form runs 16)"
     },
     "reduce": {
       "type": "choice",
@@ -27,7 +28,8 @@
       "choices": [
         "halving",
         "sequential"
-      ]
+      ],
+      "description": "host form: how the lanes are summed, pairwise halving or in sequence (the device form halves)"
     },
     "product": {
       "type": "choice",
@@ -35,7 +37,8 @@
       "choices": [
         "scaled_elements",
         "block_dot"
-      ]
+      ],
+      "description": "host form: scale each weight, then multiply (scaled_elements, the device form's), or sum a block's products, then scale (block_dot)"
     },
     "activations": {
       "type": "choice",

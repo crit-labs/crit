@@ -21,26 +21,20 @@ out) at verify column n + i - 1, the one that predicted its position, while that
 The verify that follows is the plain target over the same positions: it rewrites the block's keys and values and the
 recurrence's stash, so the draft pass leaves nothing behind but its logits. The drafter only proposes; its arithmetic
 changes which drafts are kept, never what a request emits."""
-import json
-from pathlib import Path
+import math
 
 MASK_TOKEN = "<|fim_pad|>"
 CARRY_K = 8   # the reference's carry: the verify's top 8 tokens a position, mask token excluded
 TARGETS = {"o_proj": ("self_attn", "o"), "out_proj": ("linear_attn", "out")}   # adapter target: (layer part, block attribute)
 
 
-def adapter_config(folder):
-    return json.loads((Path(folder) / "adapter_config.json").read_text(encoding="utf-8"))
-
-
-def mask_id(folder):
-    """The id of the adapter's mask token in the target's tokenizer (tokenizer.json's added tokens)."""
-    path = Path(folder) / "tokenizer.json"
-    if path.is_file():
-        for token in json.loads(path.read_text(encoding="utf-8")).get("added_tokens", []):
-            if token.get("content") == MASK_TOKEN:
-                return int(token["id"])
-    raise ValueError(f"solospec-drafter: the target's tokenizer ({folder}) has no {MASK_TOKEN} token, the adapter's mask")
+def mask_id(whole):
+    """The id of the adapter's mask token in the target's tokenizer (tokenizer.json's added tokens). whole: the
+    target's description files (ComposedModel.whole)."""
+    for token in (whole.json("tokenizer.json") or {}).get("added_tokens") or []:
+        if token.get("content") == MASK_TOKEN:
+            return int(token["id"])
+    raise ValueError(f"solospec-drafter: the target's tokenizer has no {MASK_TOKEN} token, the adapter's mask")
 
 
 def adapted(names, layers):
@@ -85,14 +79,8 @@ def carry_next(torch, top_ids, top_p, count, width, mask, onehot, index):
     return ids, torch.where(valid[..., None], top_p.gather(1, source), onehot)
 
 
-def _lora_bytes(folder):
-    from safetensors import safe_open
-    total = 0
-    with safe_open(str(Path(folder) / "adapter_model.safetensors"), "pt") as f:
-        for key in f.keys():
-            shape = f.get_slice(key).get_shape()
-            total += 2 * int(shape[0]) * int(shape[1])   # held in BF16
-    return total
+def _lora_bytes(ck):
+    return sum(2 * math.prod(ck.shape(name)) for name in ck.names())   # held in BF16
 
 
 class SoloSpecHead:
@@ -103,26 +91,24 @@ class SoloSpecHead:
     next_token = False
     keep = None   # no prompt rows: a prompt chunk computes nothing for the drafter
 
-    def __init__(self, model, folder, rows, widest):
+    def __init__(self, model, companion, rows, widest):
         torch = self.torch = model.torch
         from crit_plugins.device import RoundBatch
-        from safetensors import safe_open
         self.m, self.rows, self.widest = model, rows, widest
-        cfg = adapter_config(folder)
+        cfg, ck = companion.source.json("adapter_config.json"), companion.ck
         scaling = float(cfg["lora_alpha"]) / float(cfg["r"])
         dev, bf16 = model.device, torch.bfloat16
-        self.mask = mask_id(model.ck.folder)
+        self.mask = mask_id(model.whole)
         lora = {}
-        with safe_open(str(Path(folder) / "adapter_model.safetensors"), "pt") as f:
-            for (i, target), (a_name, b_name) in adapted(list(f.keys()), len(model.decoder)).items():
-                part, attribute = TARGETS[target]
-                matrix = getattr(model.decoder[i].mixer, attribute, None)
-                if matrix is None:
-                    raise ValueError(f"solospec-drafter: the adapter adapts layer {i}'s {part}.{target}, which the "
-                                     f"layer's {type(model.decoder[i].mixer).__name__} block does not hold")
-                a = f.get_tensor(a_name).to(dev, bf16)                       # [r][in]
-                b = (f.get_tensor(b_name).float() * scaling).to(dev, bf16)    # [out][r]
-                lora[id(matrix)] = (a.t().contiguous(), b.t().contiguous())
+        for (i, target), (a_name, b_name) in adapted(ck.names(), len(model.decoder)).items():
+            part, attribute = TARGETS[target]
+            matrix = getattr(model.decoder[i].mixer, attribute, None)
+            if matrix is None:
+                raise ValueError(f"solospec-drafter: the adapter adapts layer {i}'s {part}.{target}, which the "
+                                 f"layer's {type(model.decoder[i].mixer).__name__} block does not hold")
+            a = ck.get(a_name, "cpu").to(dev, bf16)                       # [r][in]
+            b = (ck.get(b_name, "cpu").float() * scaling).to(dev, bf16)    # [out][r]
+            lora[id(matrix)] = (a.t().contiguous(), b.t().contiguous())
         self.batch = RoundBatch(rows, widest, dev)
         self.batch.visible, self.batch.lora = True, lora
         self.columns = torch.full((rows, widest + 1), self.mask, dtype=torch.int64, device=dev)
@@ -212,13 +198,13 @@ class SoloSpecDrafter:
         companion = getattr(model, "draft_companion", None)
         if companion is None:
             raise ValueError("solospec-drafter: the adapter is a drafter folder (option draft_folder)")
-        self.m, self.folder = model, Path(companion.folder)
+        self.m, self.companion = model, companion
 
     def taps(self, applications):
         return ()
 
     def weight_bytes(self, ck, vocabulary):
-        return _lora_bytes(self.folder)
+        return _lora_bytes(self.companion.ck)
 
     def device_bytes(self, ck, vocabulary, rows, tokens):
         """The adapter, the drafts' logits a round keeps, and what the draft pass takes inside a captured round beside
@@ -229,7 +215,7 @@ class SoloSpecDrafter:
         return self.weight_bytes(ck, vocabulary) + 3 * logits + rows * (widest + 1) * (1 << 20)
 
     def head(self, taps, rows, widest, tokens, head_matrix):
-        return SoloSpecHead(self.m, self.folder, rows, widest)
+        return SoloSpecHead(self.m, self.companion, rows, widest)
 
 
 DRAFTERS = {"solospec": SoloSpecDrafter}

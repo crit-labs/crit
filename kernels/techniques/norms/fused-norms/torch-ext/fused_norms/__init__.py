@@ -15,8 +15,8 @@ count, so decode rows, verify windows and prompt rows agree: a launch's speciali
 (dimensions of size 1 keep their strides), and a layout the kernels cannot read aligned (a base address or a row stride
 that is not a multiple of 16) is copied into aligned buffers first, so every row is read by one layout. Nothing
 synchronizes with the host and every allocation (the result unless `out` is given, and those copies) comes from
-torch's caching allocator, so CUDA graphs capture every call once its shape has been compiled (call each shape once
-before capturing it). Every tensor of a call is on one device, the one the call runs on.
+torch's caching allocator, so CUDA graphs capture every call, a shape's first one too (it compiles inside the capture).
+Every tensor of a call is on one device, the one the call runs on.
 
 Knobs: each kernel's launch constants (values a program holds, values a warp covers, block sizes, warp counts) come
 from the build's tuning (_crit_tuning, written by crit_kernels.build from a sweep's table or kernel.json's defaults)
@@ -86,8 +86,8 @@ def _launch(kernel, structure, rows, call, **key):
 
 
 _PDL = {}
-# The rows, rope, sums, gates and decays (the kernels without a PDL knob) launch as programmatic dependents where the
-# device has it: each waits for the kernel before it, then lets the next start (tests and A/Bs set False).
+# Every kernel launches as a programmatic dependent where the device has it: it lets the next one start, then waits for the
+# one before it (crit_kcore.load's gdc_relay; tests and A/Bs set False).
 PDL = True
 
 
@@ -101,7 +101,7 @@ def _pdl(device):
 
 
 def _dependent(device):
-    """The launch options of a kernel without a PDL knob: a programmatic dependent where PDL and the device allow."""
+    """A kernel's launch options: a programmatic dependent where PDL and the device allow."""
     pdl = int(PDL and _pdl(device))
     return dict(PDL=pdl, launch_pdl=bool(pdl))
 
@@ -143,19 +143,18 @@ def _config(width, structure="rows"):
     return block, max(1, k["ELEMENTS"] // block), k["SPAN"]
 
 
-def _long_config(width, device):
-    """(CHUNK, warps, one pass, PDL) of the long-rows kernel for rows of `width` values, by the width alone: CHUNK 0
+def _long_config(width):
+    """(CHUNK, warps, one pass) of the long-rows kernel for rows of `width` values, by the width alone: CHUNK 0
     is the row's block (its width rounded up to a power of two) in one pass where that is at most ONE_PASS_BLOCK
     values, else 4,096 values a step in two passes; WARPS 0 is 16 in one pass, 8 in two. A CHUNK at least the row's
-    block reads the row once. PDL (speed only) where the device has programmatic dependent launch."""
+    block reads the row once."""
     k = _knobs("long-rows", 1, D=width)
     chunk, block = k["CHUNK"], _block(width)
     if chunk == 0:
         chunk = block if block <= ONE_PASS_BLOCK else 4096
     one = chunk >= block
     warps = k["WARPS"] or (16 if one else 8)
-    pdl = k.get("PDL", 0) if one and _pdl(device) else 0
-    return (block if one else chunk), warps, one, pdl
+    return (block if one else chunk), warps, one
 
 
 def _check(x, what="x", device=None):
@@ -325,11 +324,11 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
                 GROUPED=grouped, GATE=gate, ROPE=0, TABLE=False, IN_PLACE=False, HAS_XW=False, HB=rows, BD=block,
                 num_warps=_warps(block, rows, span), **_dependent(x.device))
         else:
-            chunk, warps, one, pdl = _long_config(width, x.device)
+            chunk, warps, one = _long_config(width)
             _triton.long_rows_kernel[(n_rows,)](
                 x, *sx, r, *sr, g, *sz, w, groups, swg, y, *sy, B, width, float(eps), float(offset),
                 NORM=norm, HAS_RES=residual is not None, HAS_W=weight is not None, GATE=gate, CHUNK=chunk,
-                ONE_PASS=one, PDL=pdl, num_warps=warps, launch_pdl=bool(pdl))
+                ONE_PASS=one, num_warps=warps, **_dependent(x.device))
     return y
 
 
@@ -340,11 +339,11 @@ def rms_norm(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, offset
     for the rows at index g of x's second-to-last dimension: several streams or heads, each its own weight) or None.
     With residual (x's shape, its own dtype), the residual becomes residual + x in place, rounded to its dtype, those
     rows are normalized, and (y, residual) is returned; y's dtype defaults to the residual's then. quantize (a form
-    of QUANTIZE: fp8_rows): the same launch also writes each of x's leading-dimension rows (a token's heads or
-    streams together, [tokens][the rest]) as the projections' quantizer of that form gives y's, where it can (BF16
-    rows of a multiple of 16 values within one block), and y carries them as y.quantized[form]: fp8_rows (values
-    BF16, each E4M3 value; scale FP32 [tokens]), what mma-rows' mm_rows and mm_prompt take with act_scale. y is the
-    same with and without."""
+    of QUANTIZE): the same launch also writes each of x's leading-dimension rows (a token's heads or streams together,
+    [tokens][the rest]) as the projections' quantizer of that form gives y's, where it can (BF16 rows of a multiple of
+    16 values within one block), and y carries them as y.quantized[form]: (values, scale FP32 [tokens]), the values
+    fp8_rows' in BF16 (each E4M3 value) or fp8_codes' as E4M3 bytes, what mma-rows' mm_rows and mm_prompt take with
+    act_scale. y is the same with and without."""
     y = _rows(x, weight, eps, offset, 1, residual=residual, out_dtype=out_dtype, out=out, quantize=quantize)
     return y if residual is None else (y, residual)
 
@@ -578,19 +577,17 @@ def _product(gate, up, activation, out_dtype, out, interleaved=False, source=Non
     su = strides[1] if not interleaved else (0, 0)
     sy = strides[-1]
     first = source if interleaved else gate
-    has_pdl = _pdl(first.device)
     quant = _quantized(y, n_rows, width, quantize) if gate.dim() == 2 else None
 
     def call(k):
         block = _block(width) if quant is not None else k["BLOCK"]   # a quantized row is one program's
         n_blocks = _cdiv(width, block)
-        pdl = k.get("PDL", 0) if has_pdl else 0
         q, scale = quant if quant is not None else (y, y)
         return ((n_rows * n_blocks,),
                 (first, *sg, first if interleaved else up, *su, y, *sy, n_rows, B, width, n_blocks, q, q.stride(0),
                  scale),
-                dict(ACT=activation, INTERLEAVED=interleaved, BLOCK=block, PDL=pdl, QUANT=quant is not None,
-                     num_warps=QUANT_WARPS if quant is not None else k["WARPS"], launch_pdl=bool(pdl)))
+                dict(ACT=activation, INTERLEAVED=interleaved, BLOCK=block, QUANT=quant is not None,
+                     num_warps=QUANT_WARPS if quant is not None else k["WARPS"], **_dependent(first.device)))
     with _on(first):
         _launch(_triton.act_mul_kernel, "act-mul", n_rows, call, N=width)
     return y if quant is None else _carry(y, quantize, quant)
@@ -669,17 +666,15 @@ def silu_gates(x: torch.Tensor, rank: int, divisor: float = 1.0, scale: float = 
             _product(d[:, rank:], torch.full_like(w, scale), 3, torch.float32, w)
         return y, w
     quant = _quantized(y, tokens, rank, quantize)
-    has_pdl = _pdl(x.device)
     spare = w if w is not None else y
 
     def call(k):
-        pdl = k.get("PDL", 0) if has_pdl else 0
         q, row_scale = quant if quant is not None else (y, y)
         return ((tokens,),
                 (x, x.stride(0), y, y.stride(0), spare, spare.stride(0), n, rank, _reciprocal(divisor), float(scale), q,
                  q.stride(0), row_scale),
-                dict(BLOCK=_block(n), HAS_W=w is not None, PDL=pdl, QUANT=quant is not None, num_warps=QUANT_WARPS,
-                     launch_pdl=bool(pdl)))
+                dict(BLOCK=_block(n), HAS_W=w is not None, QUANT=quant is not None, num_warps=QUANT_WARPS,
+                     **_dependent(x.device)))
     with _on(x):
         _launch(_triton.silu_gates_kernel, "act-mul", tokens, call, N=n)
     return (y if quant is None else _carry(y, quantize, quant)), w

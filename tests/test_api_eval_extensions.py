@@ -168,6 +168,16 @@ class TelemetryTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 telemetry({**base, **bad}, request)
 
+    def test_the_passes_of_canvases_are_the_decode_rounds(self):
+        request = {"limits": {"kv_tokens": 100, "max_output_tokens": 10, "timeout_seconds": 60}}
+        base = {"prompt_tokens": 5, "output_tokens": 7, "prefill_tokens": 5, "prefill_ms": 1.0, "decode_tokens": 7,
+                "decode_ms": 2.0, "ttft_ms": 1.0, "missing": {}, "decode_rounds": 14}
+        found = telemetry({**base, "passes": [9, 5]}, request)
+        self.assertEqual((found["passes"], found["tokens_per_round"], found["decode_tps"]), ([9, 5], 0.5, 3500.0))
+        for bad in ({}, {"passes": [9, 4]}, {"passes": [14, 0]}, {"passes": 14}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                telemetry({**base, **bad}, request)
+
     def test_expert_cache_hits_go_with_their_reads_and_never_exceed_them(self):
         request = {"limits": {"kv_tokens": 100, "max_output_tokens": 10, "timeout_seconds": 60}}
         base = {"prompt_tokens": 5, "output_tokens": 7, "prefill_tokens": 5, "prefill_ms": 1.0, "decode_tokens": 6,

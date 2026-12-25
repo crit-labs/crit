@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from support.runs import ROOT, RunFixture, with_plugins
-from crit.run import store as run_store
+from crit.run import events, store as run_store
 from crit.run.records import inventory
 
 
@@ -99,7 +99,7 @@ if __name__ == "__main__":
 
             run_store.shutil.copytree = crash_copy
         else:
-            run_store.RunStore._refresh = lambda *args: os._exit(73)
+            events.append = lambda *args, **kwargs: os._exit(73)
         run_store.RunStore(sys.argv[3]).candidate(sys.argv[4], Path(sys.argv[5]), json.loads(sys.argv[6]))
     else:
         unittest.main()

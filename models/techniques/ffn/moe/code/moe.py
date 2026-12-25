@@ -2,7 +2,7 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `moe`
 and composes the block moe, parallel-moe a layout names (README.md)."""
-from ..template.blocks import _tensor, sigmoid
+from ..template.blocks import _tensor, scaled
 from ..swiglu.swiglu import SwiGLU
 
 
@@ -35,42 +35,6 @@ def _code_digest():
 
 
 _CODE = [None]
-
-
-def moe_count(m):
-    """The routed experts a layer of the model has (its config's)."""
-    return m.config.moe.experts
-
-
-def _kept_key(m, layer, prefix, count, interleaved, device):
-    """What a layer's store is packed from, for an experts plugin that keeps stores: the stored tensors (each one's
-    file, size, change time and span: Checkpoint.identity), how they are read (the format the slot asks of a draft
-    layer, interleaved gate/up) and the code that reads them; None where the plugin keeps none, it packs on the host
-    or the checkpoint cannot say (a GGUF)."""
-    identity = getattr(m.ck, "identity", None)
-    if (device == "cpu" or identity is None or getattr(m.experts, "restore", None) is None
-            or getattr(m.experts, "keep", None) is None):
-        return None
-    tensors = _identity_digest(m, prefix)
-    if tensors is None:
-        return None
-    return {"tensors": tensors, "count": count, "interleaved": interleaved,
-            "want": m.expert_want(layer),
-            "experts": sorted(m.parts.facts("experts")), "code": _code_digest()}
-
-
-def _identity_digest(m, prefix):
-    """A digest of the checkpoint's identity of the tensors named `prefix`... (Checkpoint.identity), or None where it
-    has none: read once a load for each layer, which asks for its key twice and whose experts plugin hashes the key
-    at each of three uses (a layer's thousands of entries through JSON each time: 1.4 s of a MoE model's first
-    start)."""
-    found = m.__dict__.setdefault("_identity_digests", {})
-    if prefix not in found:
-        import hashlib
-        import json
-        tensors = m.ck.identity(prefix)
-        found[prefix] = hashlib.sha256(json.dumps(tensors).encode()).hexdigest() if tensors else None
-    return found[prefix]
 
 
 def router_rule(moe, defaults=None):
@@ -116,25 +80,11 @@ class MoE:
         self.interleaved = spec.get("gate_up") == "interleaved"
         # The routing weights at the hidden dtype, as most references round them, or FP32 (the spec's weights)
         self.fp32_weights = spec.get("weights") == "fp32"
-        self.reads = [self.router] + (self.shared.reads if self.shared is not None else []) + \
-            ([self.shared_gate] if self.shared_gate is not None else [])
 
     @staticmethod
     def experts_prefix(prefix, spec):
         """The checkpoint prefix of the routed experts of the layer whose FFN block reads `prefix` by `spec`."""
         return prefix + spec.get("experts", "experts.")
-
-    @staticmethod
-    def ahead(m, layer, prefix, spec):
-        """(the layer's experts slot id, the key its kept store has) for an experts plugin that restores stores, before
-        the layer's block is made, so the plugin can read the stores ahead of the loads (restore_ahead); None where
-        load_experts would not restore one."""
-        if layer not in m.expert_ids:
-            return None
-        device = "cpu" if getattr(m.experts, "host_loads", False) else m.device
-        key = _kept_key(m, layer, MoE.experts_prefix(prefix, spec), moe_count(m),
-                        spec.get("gate_up") == "interleaved", device)
-        return None if key is None else (m.expert_ids[layer], key)
 
     def load_experts(self):
         """Every routed expert of the layer into the experts slot: per-expert matrices, or a fused gate_up_proj
@@ -183,7 +133,22 @@ class MoE:
                                             "decoded": self.layer in getattr(m, "experts_decoded", ())})
 
     def _kept_key(self, device):
-        return _kept_key(self.m, self.layer, self.prefix, self.count, self.interleaved, device)
+        """What the layer's store is packed from, for an experts plugin that keeps stores: the stored tensors (each
+        one's file, size, change time and span: Checkpoint.identity), how they are read (the format the slot asks of a
+        draft layer, interleaved gate/up) and the code that reads them; None where the plugin keeps none, it packs on
+        the host or the checkpoint cannot say (a GGUF)."""
+        m, identity = self.m, getattr(self.m.ck, "identity", None)
+        if (device == "cpu" or identity is None or getattr(m.experts, "restore", None) is None
+                or getattr(m.experts, "keep", None) is None):
+            return None
+        tensors = identity(self.prefix)
+        if not tensors:
+            return None
+        import hashlib
+        import json
+        return {"tensors": hashlib.sha256(json.dumps(tensors).encode()).hexdigest(),   # thousands of entries
+                "count": self.count, "interleaved": self.interleaved, "want": m.expert_want(self.layer),
+                "experts": sorted(m.parts.facts("experts")), "code": _code_digest()}
 
     def _load_experts(self, device):
         m, torch = self.m, self.m.torch
@@ -253,30 +218,25 @@ class MoE:
         decode row keeps its decode arithmetic whatever shares the step: a step's decode rows come first, StepLayout;
         experts:phases plugins may give prompt rows another), else None: one call over every row."""
         m = self.m
-        if not (m.offload or getattr(m, "phased_experts", False)):
+        if not (m.offload or m.phased_experts):
             return None
         split = next((first for first, _, prompt in ctx.groups if prompt), None)
         return split if ctx.prompt and split and not getattr(ctx.batch, "prompt", False) else None
 
-    def routed(self, h, ids, weights, ctx, epilogue=None, route=None):
-        """The experts' block of rows h over their routes (FP32), through the experts slot; with an epilogue the
-        experts plugin took (Context.experts_fuse), one call over every row, out the epilogue's. route: _route's (ids
-        and weights then None), the experts slot routing the rows itself."""
+    def routed(self, h, ids, weights, ctx):
+        """The experts' block of rows h over their routes (FP32), through the experts slot."""
         torch, m = self.m.torch, self.m
         split = self._split(ctx)
-        extra = {} if epilogue is None else {"epilogue": epilogue}
-        if route is not None:
-            extra["route"] = route
         if split:
             return torch.cat([m.experts.forward(self.slot, h[:split], ids[:split], weights[:split], prompt=False),
                               m.experts.forward(self.slot, h[split:], ids[split:], weights[split:], prompt=True)])
-        if m.offload or getattr(m, "phased_experts", False):
+        if m.offload or m.phased_experts:
             # Each token's row for the cache's per-row reads and hits, which a round's count_round hands to its
             # requests: a round's rows only (a step's rows are not round slots, and their counts would wait in the
             # cache for the next round's requests).
             return m.experts.forward(self.slot, h, ids, weights, prompt=ctx.prompt,
-                                     rows=ctx.batch.rows_t if ctx.batch.round else None, **extra)
-        return m.experts.forward(self.slot, h, ids, weights, **extra)
+                                     rows=ctx.batch.rows_t if ctx.batch.round else None)
+        return m.experts.forward(self.slot, h, ids, weights)
 
     def shared_rows(self, h, ctx):
         """The shared expert's rows of h and its gate's logits (None without a gate): the layer's work that reads h
@@ -285,60 +245,20 @@ class MoE:
         return shared, (ctx.mm(h, self.shared_gate) if self.shared_gate is not None else None)
 
     def forward(self, h, ctx):
+        """The routed rows, and the shared expert's added to them, sigmoid(its gate) times each token's where the
+        checkpoint gates it: in FP32, rounded once."""
         m = self.m
-        beside = ctx.beside(self.shared_rows, h, ctx) if self.shared is not None else None
-        logits = ctx.mm(h, self.router)
-        route = self._route(logits, h.dtype, ctx)
-        ids, weights = (None, None) if route is not None else self.routes(logits, h.dtype)
-        if beside is not None and not self._split(ctx) and ctx.experts_fuse(self.slot, "gated_add"):
-            # routed + sigmoid(logits) * shared in the experts' combine (crit_plugins.fused: the norms' gated_add's
-            # bits, one launch less), the shared rows joined as the combine needs them; a step whose rows the experts
-            # take in two calls (decode rows and prompt chunks apart) adds them after. Where the call after the block
-            # takes routes (ctx.takes_routes: a streams residual's stream_add_norm), the experts hand them over
-            # uncombined and that call combines them in its own launch, the same bits again (one launch less still)
-            activation = "none" if self.shared_gate is None else "sigmoid"
-            takes = getattr(ctx, "takes_routes", False) and not ctx.prompt
-            hook = "routes" if takes and ctx.experts_fuse(self.slot, "routes") else "gated_add"
-            return self.routed(h, ids, weights, ctx, epilogue=(hook, beside.join, activation, h.dtype),
-                               route=route)
-        routed = self.routed(h, ids, weights, ctx, route=route)
-        if beside is None:
+        shared, gate = (None, None) if self.shared is None else ctx.beside(self.shared_rows, h, ctx)
+        ids, weights = self.routes(ctx.mm(h, self.router), h.dtype)
+        routed = self.routed(h, ids, weights, ctx)
+        if shared is None:
             return routed.to(h.dtype)
-        shared, logits = beside.join()
-        fused = getattr(m.norms, "gated_add", None)
-        if fused is not None:   # routed + sigmoid(logits) * shared in FP32, rounded: one launch, torch's bits
-            return fused(routed, shared, logits, activation="none" if logits is None else "sigmoid", out_dtype=h.dtype)
-        gate = None if logits is None else sigmoid(logits.float())   # the CPU's too a value's own (blocks.py)
-        shared = shared.float()
-        return (routed + (shared if gate is None else gate * shared)).to(h.dtype)
-
-    def _route(self, logits, dtype, ctx):
-        """The experts slot's route= for a decode call that hands it the router's logits instead of routes (its plugin
-        routes them in its own launch where the call allows it, by the router plugin's rule bit for bit:
-        topk-router's device_rule, grouped-experts' takes_routes), else None: a prompt call, rows the experts take
-        through a cache (offload), or a router or experts plugin without the device form. Its fallback is routes()."""
-        m = self.m
-        if (ctx.prompt or m.offload
-                or not getattr(m.experts, "takes_routes", False) or not getattr(m.router, "typed", False)
-                or not hasattr(m.router, "device_rule")):
-            return None
-        found = m.router.device_rule(logits, self.top, bias=self.bias,
-                                     weights_dtype=None if self.fp32_weights else dtype)
-        if found is None:
-            return None
-        bias, rule = found
-        return logits, bias, rule, self.top, lambda: self.routes(logits, dtype)
+        return m.norms.gated_add(routed, shared, gate, "none" if gate is None else "sigmoid", out_dtype=h.dtype)
 
     def routes(self, logits, dtype):
-        """(ids, weights FP32) of the router's rows: the weights at the hidden dtype, as most references round them
-        (or FP32, the spec's weights), in the router's launch where its plugin reads the rows' dtype and rounds
-        (typed), else with torch's casts around it: the same bits."""
-        m = self.m
-        if getattr(m.router, "typed", False):
-            return m.router.select(logits, self.top, bias=self.bias,
-                                   weights_dtype=None if self.fp32_weights else dtype)
-        ids, weights = m.router.select(logits.float(), self.top, bias=self.bias)
-        return ids, weights if self.fp32_weights else weights.to(dtype).float()
+        """(ids, weights FP32) of the router's rows, the weights rounded to the hidden dtype as most references round
+        them, or not (the spec's weights)."""
+        return self.m.router.select(logits, self.top, bias=self.bias, weights_dtype=None if self.fp32_weights else dtype)
 
 
 class ParallelMoE(MoE):
@@ -363,7 +283,6 @@ class ParallelMoE(MoE):
         super().__init__(model, layer, prefix, spec)
         m, torch = self.m, self.m.torch
         self.dense = SwiGLU(m, layer, prefix + spec.get("dense", "mlp."), {})
-        self.reads = list(self.dense.reads)   # the layer's normed input goes to the MLP alone
         at = prefix + spec["router"][:-len("proj")]
         self.route_scale = _tensor(m, at + "scale").float() * m.hidden ** -0.5
         self.expert_scale = _tensor(m, at + "per_expert_scale").float()
@@ -378,11 +297,10 @@ class ParallelMoE(MoE):
             raise RuntimeError("model-template: a parallel-moe block reads the stream its layer adds into, which "
                                "this residual does not give (the layout's residual: sandwich)")
         dense = m._norm(self.dense.forward(h, ctx), self.norm_dense)
-        scored = (m.norms.rms_norm(r, self.unit, m.eps).float() * self.route_scale).to(r.dtype)
-        ids, weights = m.router.select(ctx.mm(scored, self.router).float(), self.top, bias=self.bias)
-        weights = weights.float() * self.expert_scale[ids]
-        routed = self.routed(m._norm(r, self.norm_in), ids, weights, ctx)
-        return (dense.float() + m._norm(routed.to(r.dtype), self.norm_out).float()).to(h.dtype)
+        scored = scaled(m.norms.rms_norm(r, self.unit, m.eps), self.route_scale)
+        ids, weights = m.router.select(ctx.mm(scored, self.router), self.top, bias=self.bias)
+        routed = self.routed(m._norm(r, self.norm_in), ids, weights * m.torch.take(self.expert_scale, ids), ctx)
+        return m.norms.gated_add(dense, m._norm(routed.to(r.dtype), self.norm_out), out_dtype=h.dtype)
 
 
 MoE.router_rule = staticmethod(router_rule)   # what the model checks the router plugin's options against

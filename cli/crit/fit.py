@@ -7,11 +7,11 @@ rates, one weight read at its bandwidth). Every number is a ceiling, an engine's
 
   crit fit MODEL [--device PROBE] [--context TOKENS] [--prompt TOKENS ...] [--hub CHECKOUT] [--json]
 
-MODEL is a checkpoint folder, or a Hugging Face repository (OWNER/NAME[@REVISION]) of which crit reads only the config
-and the safetensors headers (HTTP range reads; no weights), into CRIT_CACHE_HOME's headers/. PROBE is a crit eval probe
-result (default: settings.toml's device). With a crit-hub checkout (--hub, default: a crit-hub folder beside this
-checkout, when there is one), the cards whose checkpoints are this repository are listed beside the ceiling, with what
-they measured.
+MODEL is a checkpoint folder, a GGUF file, or a Hugging Face repository (OWNER/NAME[@REVISION]) of which crit reads only
+the config and the safetensors headers (HTTP range reads; no weights), into CRIT_CACHE_HOME's headers/. PROBE is a crit
+eval probe result (default: settings.toml's device). With a crit-hub checkout (--hub, default: a crit-hub folder beside
+this checkout, when there is one), the cards whose checkpoints are this repository are listed beside the ceiling, with
+what they measured.
 """
 import argparse
 import json
@@ -27,7 +27,8 @@ PROMPTS = (1024, 8192, 32768)          # the prompt lengths the prefill and TTFT
 HF = "https://huggingface.co"
 REPOSITORY = re.compile(r"(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:@(?P<revision>[A-Za-z0-9_.-]+))?")
 CACHED = re.compile(r"(?P<owner>[A-Za-z0-9_.-]+?)--(?P<name>[A-Za-z0-9_.-]+?)(?:@[A-Za-z0-9_.-]+)?")   # crit pull's folders
-HEADER_FILES = ("config.json", "generation_config.json", "tokenizer_config.json", "model.safetensors.index.json")
+HEADER_FILES = ("config.json", "generation_config.json", "tokenizer_config.json", "hf_quant_config.json",
+                "model.safetensors.index.json")
 MAX_HEADER = 256 << 20
 
 
@@ -49,7 +50,7 @@ def headers_only(value, cache=None, fetch=_get):
     filesystems. `fetch(url, headers)` reads a URL."""
     match = REPOSITORY.fullmatch(value)
     if not match:
-        raise ValueError(f"{value} is no checkpoint folder and no Hugging Face repository (OWNER/NAME[@REVISION])")
+        raise ValueError(f"{value} is no checkpoint and no Hugging Face repository (OWNER/NAME[@REVISION])")
     repo, revision = match["repo"], match["revision"] or "main"
     if cache is None:
         from crit_core import cache_home
@@ -79,6 +80,7 @@ def headers_only(value, cache=None, fetch=_get):
                            if name != "__metadata__"), default=0)
         except (ValueError, KeyError, TypeError, IndexError):
             raise ValueError(f"{repo}@{revision}: {shard} has no readable safetensors header") from None
+        (folder / shard).parent.mkdir(parents=True, exist_ok=True)   # a release's shards may lie in a subfolder
         with open(folder / shard, "wb") as file:
             file.write(head + header)
             file.truncate(8 + length + int(payload))
@@ -115,10 +117,10 @@ def hub_cards(hub, repository):
 
 
 def fit(model, device, settings, context=None, prompts=PROMPTS, quality_mode=None):
-    """The ceilings of `model` (a checkpoint folder) on `device` (a crit eval probe result) under the machine's
-    `settings` (settings.toml's values): placement, context and the decode, prefill and TTFT ceilings."""
+    """The ceilings of `model` (a checkpoint folder or a GGUF file) on `device` (a crit eval probe result) under the
+    machine's `settings` (settings.toml's values): placement, context and the decode, prefill and TTFT ceilings."""
     from crit_eval import DEFAULT_CONTEXT_TOKENS
-    from crit_eval.limits.ceiling import best_rates, model_ceiling, prefill_floor_ms, ttft_floor_ms
+    from crit_eval.limits.ceiling import best_rates, canvas_floor_ms, model_ceiling, prefill_floor_ms, ttft_floor_ms
     from crit_eval.limits.context import placement
     from crit.run.records import eval_context, eval_max_context
     from crit.settings import ram_headroom_bytes, vram_headroom_bytes
@@ -133,9 +135,15 @@ def fit(model, device, settings, context=None, prompts=PROMPTS, quality_mode=Non
     where = placement(str(model), device, vram, ram, protocol, tokens or wanted,
                       spec=library_spec(str(model), quality_mode=quality_mode)) or {}
     floors = where.get("plain_pass_floor_ms") or {}
-    decode = {source: {"floor_ms": round(ms, 3), "tok_s": round(1000 / ms, 1)} for source, ms in floors.items() if ms}
     ceiling = model_ceiling(str(model))
     rates, sources = best_rates(device)
+    canvas = _canvas(model, ceiling)
+    if canvas:   # a pass computes a canvas of tokens, and takes at least their arithmetic
+        arithmetic = canvas_floor_ms(ceiling, rates, 0) or 0.0
+        floors = {source: max(ms, arithmetic) for source, ms in floors.items() if ms}
+    gives = canvas["tokens"] / canvas["passes"] if canvas else 1.0
+    decode = {source: {"floor_ms": round(ms, 3), "tok_s": round(1000 * gives / ms, 1)}
+              for source, ms in floors.items() if ms}
     bandwidth = device.get("bandwidth_gbs")
     prompt = []
     for n in sorted({p for p in prompts if p > 0 and (not tokens or p <= tokens)}):
@@ -153,7 +161,18 @@ def fit(model, device, settings, context=None, prompts=PROMPTS, quality_mode=Non
                         **({"missing": sized["missing"]} if sized.get("missing") else {})},
             "placement": {k: where.get(k) for k in ("scenario", "device_bytes", "host_bytes", "expert_cache_bytes",
                                                     "tables") if where.get(k) is not None},
-            "decode": decode, "prompt": prompt, "rates": {"tflops": rates, "sources": sources, "bandwidth_gbs": bandwidth}}
+            **({"canvas": canvas} if canvas else {}), "decode": decode, "prompt": prompt, "rates": {"tflops": rates, "sources": sources, "bandwidth_gbs": bandwidth}}
+
+
+def _canvas(model, ceiling):
+    """{tokens, passes} of a model that writes a canvas of tokens over several passes (crit_core.canvas): how many a
+    canvas holds and the most passes one takes, by the checkpoint's generation_config.json; None for any other."""
+    if not ceiling.get("canvas_length"):
+        return None
+    from crit_core.canvas import schedule
+    from crit_core.model import open_model
+    stored = open_model(model).json("generation_config.json") or {}
+    return {"tokens": ceiling["canvas_length"], "passes": schedule(stored)["max_denoising_steps"]}
 
 
 def render(report, cards=()):
@@ -161,10 +180,15 @@ def render(report, cards=()):
     context = report["context"]
     lines.append(f"  context: {context['fits']:,} of the {context['wanted']:,} tokens wanted fit"
                  + (f" ({', '.join(context['missing'])} missing)" if context.get("missing") else ""))
-    scenario = report["placement"].get("scenario")
+    scenario, canvas = report["placement"].get("scenario"), report.get("canvas")
     lines.append(f"  placement: {scenario or 'unknown'}")
     for source, row in sorted(report["decode"].items(), key=lambda kv: kv[1]["floor_ms"]):
         what = SOURCES.get(source, source) if scenario != "fits_device" else "on the device"
+        if canvas:
+            lines.append(f"  decode, experts {what}: a pass over a canvas of {canvas['tokens']} tokens at least "
+                         f"{row['floor_ms']} ms, {row['tok_s']} tok/s where a canvas takes all its {canvas['passes']} "
+                         "passes and more the fewer it takes")
+            continue
         lines.append(f"  decode ceiling, experts {what}: {row['tok_s']} tok/s (a plain pass at least {row['floor_ms']} ms)")
     if scenario not in (None, "fits_device") and len(report["decode"]) > 1:
         lines.append("    (off-device sources at even routing, the pessimistic case: real routing concentrates on fewer "
@@ -192,7 +216,8 @@ def parser():
     from crit_plugins.exactness import QUALITY_MODES
     parser = argparse.ArgumentParser(prog="crit fit", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("model", metavar="MODEL", help="A checkpoint folder, or OWNER/NAME[@REVISION] on Hugging Face")
+    parser.add_argument("model", metavar="MODEL", help="A checkpoint folder, a GGUF file, or OWNER/NAME[@REVISION] on "
+                                                        "Hugging Face")
     parser.add_argument("--device", type=Path, help="A crit eval probe result (default: settings.toml's device)")
     parser.add_argument("--context", type=int, metavar="TOKENS", help="The context wanted (default: settings.toml's "
                                                                        "context_tokens, else crit Eval's default)")
@@ -219,7 +244,7 @@ def main(argv=None):
             raise ValueError("Name the device: --device with a crit eval probe result (crit eval probe --out "
                              "device.json), or settings.toml's device")
         folder = Path(args.model).expanduser()
-        if not folder.is_dir():
+        if not folder.exists():
             folder = headers_only(args.model)
         report = fit(folder, device, settings, args.context, tuple(args.prompt or PROMPTS), args.quality_mode)
         repository = args.repository or repository_of(folder)

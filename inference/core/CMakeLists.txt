@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(crit_core VERSION 0.33.0 LANGUAGES CXX)
+project(crit_core VERSION 0.34.0 LANGUAGES CXX)
 find_package(Threads REQUIRED)
 function(crit_strict_warnings target)
   if(MSVC)
@@ -59,11 +59,13 @@ add_library(crit_core_steps SHARED src/runtime/step_library.cpp src/runtime/cons
   src/backends/cuda/driver_rounds.cpp)
 target_link_libraries(crit_core_steps PRIVATE crit_core ${CMAKE_DL_LIBS})
 # The library's source stamp (crit_core_steps_source): SHA-256 of the lines "PATH SHA256", each ending in a newline,
-# of every file under include/ and src/ and of python/crit_core/step_settings.json, by path (relative, sorted).
+# of every file under include/ and src/ (their documentation, *.md, left out: no build reads it) and of
+# python/crit_core/step_settings.json, by path (relative, sorted).
 # crit_core.native (source_digest) computes the same over the Core source it runs with and refuses a library built from
 # other source. Configure reruns when one of them changes or a file comes or goes, so the stamp is always the build's.
 file(GLOB_RECURSE crit_source_files LIST_DIRECTORIES false CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/include/* ${CMAKE_CURRENT_SOURCE_DIR}/src/*)
+list(FILTER crit_source_files EXCLUDE REGEX "\\.md$")
 list(APPEND crit_source_files python/crit_core/step_settings.json)
 list(SORT crit_source_files)
 set(crit_source_lines "")

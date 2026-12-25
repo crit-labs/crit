@@ -6,23 +6,25 @@ own loaded bundles (forward) or over a residency cache's slot store and slot tab
 kernel grouped-experts (BF16 tensor cores, every format, the routes grouped by expert on the device; built on this GPU,
 tuned or default knobs), or, where it does not build, through the same arithmetic in torch (code/fallback.py). Either
 way a route's bits do not depend on the rows beside it, on chunking or on decode against prompt, and a call at a fixed
-token count captures in a CUDA graph (after one eager call at that count); every workspace a capture used is kept for
+token count captures in a CUDA graph; every workspace a capture used is kept for
 the plugin's life. In a captured prompt chunk (prompts:experts) the padding's routes, ids -1 as the model masks them,
 read no expert and add nothing. With activations nvfp4 each NVFP4 layer runs as its stored matrices declare: W4A4
 where they carry input_scale, W4A16 where they do not (the facts name each layer's)."""
-import inspect
-import json
 import threading
 from pathlib import Path
 
+from crit_plugins.device import capturing
+from crit_plugins.memory import lasting
+from crit_plugins.prepared import Prepared
 from crit_plugins.primitives import gated
 
-from .grouped import bundles, fallback
+from .grouped import bundles, fallback, prompt_items
 from .prefill import reference
 
 HERE = Path(__file__).resolve().parent
-KERNEL = "grouped-experts"
+PLUGIN = KERNEL = "grouped-experts"
 ANY_EXPERT = (1 << 30) - 1   # the id bound of a combine without a slot table
+PROMPT_ROUTES = 1024         # a call of more routes is prompt-sized: it shares its workspace (_workspace)
 PROMPT_KEEP = 2              # workspaces of prompt-sized calls kept, besides decode shapes and those a capture used
 DECLARED = ("nvfp4", "int4")  # the formats crit's integer block order computes (W4A4, W4A8)
 # The arithmetics on the formats' own tensor cores: (formats, what they need of the GPU)
@@ -31,33 +33,30 @@ TENSOR_CORES = {"fp4": (("nvfp4",), "block-scaled FP4 tensor cores (the sm_120 f
                 "fp4-row": (("nvfp4",), "block-scaled FP4 tensor cores (the sm_120 family)"),
                 "fp4-row2": (("nvfp4",), "block-scaled FP4 tensor cores (the sm_120 family)"),
                 "fp8": (("fp8:channel", "fp8:block"), "E4M3 tensor cores (8.9 on)")}
-WRITES_QUEUED = 3            # stores keep() has copied to the host and not yet written, at most
 MAX_ITEMS = 65535            # route items in one kernel call (the kernel's MAX_ITEMS)
 PLAN_BYTES = 40              # a route's plan temporaries above 1,024 routes (sort keys and order, counts)
 KNOWN = tuple(f for f in bundles.FORMATS if f != "int4_zp") + ("int4_zp:<group>",)
 
 
-# The code a kept store's bytes come from, hashed into its name (_store_code): the bundles' layout and packing
-# (code/bundles.py) and the methods that load, pack, stack and write a layer's bundles. The rest of the plugin (its
-# kernels, its forward calls) does not change a store's bytes, so a change there reopens the stores as they are.
-STORE_FORMAT = 2
-STORE_METHODS = ("pack", "_refuse", "_declare", "load", "load_layer", "_own", "keep", "_restored")
+# The code a layer's store is made by, part of the key it is kept under (_store_code): the bundles' layout and packing
+# (code/bundles.py) and the methods that load, pack, stack and keep a layer's bundles. The rest of the plugin (its
+# kernels, its forward calls) does not change a store's bytes, so a change there finds the stores as they are.
+STORE_METHODS = ("pack", "_refuse", "_widened", "_declare", "load", "load_layer", "_own", "_stacked", "keep")
 _STORE_CODE = []
 
 
 def _store_code():
-    """The code a kept store is made by (STORE_FORMAT, code/bundles.py, the STORE_METHODS of GroupedExperts as
-    written in plugin.py), read once a process."""
+    """A digest of the code a store is made by (code/bundles.py and STORE_METHODS), read once a process."""
     if not _STORE_CODE:
         import ast
+        import hashlib
         text = (HERE / "plugin.py").read_text(encoding="utf-8")
         cls = next(node for node in ast.parse(text).body
                    if isinstance(node, ast.ClassDef) and node.name == "GroupedExperts")
-        methods = {node.name: ast.get_source_segment(text, node) for node in cls.body
-                   if isinstance(node, ast.FunctionDef) and node.name in STORE_METHODS}
-        _STORE_CODE.append(json.dumps({"format": STORE_FORMAT, "methods": methods,
-                                       "bundles": (HERE / "code" / "bundles.py").read_text(encoding="utf-8")},
-                                      sort_keys=True).encode("utf-8"))
+        methods = [ast.get_source_segment(text, node) for node in cls.body
+                   if isinstance(node, ast.FunctionDef) and node.name in STORE_METHODS]
+        packing = (HERE / "code" / "bundles.py").read_text(encoding="utf-8")
+        _STORE_CODE.append(hashlib.sha256("\n".join([packing, *methods]).encode("utf-8")).hexdigest())
     return _STORE_CODE[0]
 
 
@@ -75,16 +74,9 @@ def _rows(tensor, part):
     return None if tensor is None else tensor[part]
 
 
-def capturing():
-    """Whether the current CUDA stream is capturing a graph."""
-    import torch
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-
-
 class GroupedExperts:
     packs_on_host = True   # load() packs host tensors on the host; _own sends a layer's store to the device whole
     packs_later = True     # load_layer(later=True) packs on a thread of its own until settle()
-    _writes = None         # keep()'s writes (disk_cache.Writes), from the first store kept
     _packing = None        # load_layer(later=True)'s packing thread: {"layer", "thread", "failure"} until settle()
 
     def __init__(self, context, options, parts):
@@ -108,8 +100,8 @@ class GroupedExperts:
         # FP4 prompt calls' items: fp4-prompt's 32 routes, fp4-tile's 64 (the block tile), fp4-wide's 128, or auto: the
         # fastest in the engine's sweep report on this device, by the routes an expert where there is none (_prompt_items)
         self.prompt_items = options.get("prompt_items", "auto")
-        if self.prompt_items not in PROMPT_ITEMS:
-            raise ValueError(f"grouped-experts: prompt_items is one of {', '.join(PROMPT_ITEMS)}, not "
+        if self.prompt_items not in prompt_items.CHOICES:
+            raise ValueError(f"grouped-experts: prompt_items is one of {', '.join(prompt_items.CHOICES)}, not "
                              f"{self.prompt_items!r}")
         # prompt calls' route rows until the combine: auto, in 16 bits where _half allows it; fp32
         self.prompt_routes, self.half_routes = options.get("prompt_routes", "auto"), False
@@ -117,28 +109,23 @@ class GroupedExperts:
         self.activation, self.caps = "silu", None   # the blocks' gate (activate)
         self.workspace_bytes = int(options["workspace_mib"]) << 20
         # fused calls (crit_plugins.fused's experts' epilogues): auto, a decode or prompt call's combine finishes its
-        # rows with the gated add after them where the model asks (fuses()); off, the model launches it apart
+        # rows with the gated add after them where the step program asks (fuses()); off, it is launched apart
         self.fusion = options.get("fusion", "auto") == "auto"
         self.device = getattr(context, "device", None)
-        # The folder kept stores go in (restore, keep): the host's cache for files a plugin builds again
-        self.cache = getattr(context, "cache", None)
-        self.kept = {}           # layer -> how its store came: "restored" from the cache, "kept" into it, or why not
-        # restore()'s and _own()'s host buffers, locked with the driver, two at most: [size, tensor, the event of its
-        # last copy to the device, an Event set while keep() has no write of it pending]
+        self.prepared = getattr(context, "prepared", None) or Prepared()   # where stores are kept (restore, keep)
+        # The host buffers a layer is packed into, locked with the driver, two at most: [size, tensor, the event of its
+        # last copy to the device, an Event set while no write of it is pending (keep)]
         self._staging = []
-        # restore_ahead()'s reads: layer -> {"path", "done", "found": {"meta", "store", "event"} or None}
-        self._ahead, self._ahead_ready, self._ahead_thread = {}, None, None
         self.layers = {}         # layer -> {"format", "bytes", "bundles": {expert: uint8}, "store", "captured"}
         self.workspaces = {}
-        self.prompt_shapes = []  # evictable prompt-sized workspace keys, oldest first
-        self.captured = set()    # workspace keys a CUDA graph capture used: kept for the plugin's life
+        self.passing = []        # the prompt-sized workspaces' keys that no captured graph uses, oldest first
         self.declared = {}       # nvfp4 layer -> True (its stored matrices carry input scales: W4A4) or False (W4A16)
         self.paths = {}          # (layer, store) -> W4A4 or not, read from the store's bundles at its first eager call
         self.kernel = None
         if options["kernel"] and self._cuda():
             from crit_plugins.kernels import load_kernel
             self.kernel = load_kernel(KERNEL, folder=HERE)
-            self.half_routes = "half" in inspect.signature(self.kernel.Workspace.__init__).parameters
+            self.half_routes = prompt_items.has_half(self.kernel)
         if "auto" in (self.arithmetic, self.prompt_arithmetic) and speed and self.kernel is not None:
             # fp4-row and fp4-row2 run on the FP4 MMAs
             self.own_cores = frozenset(a for a in TENSOR_CORES if getattr(
@@ -246,6 +233,16 @@ class GroupedExperts:
                              "input_scale")
         return carried[0]
 
+    def _widened(self, format, w4a4, gate_up, down):
+        """An expert's matrices as this plugin's own store holds them: a W4A4 NVFP4 expert whose inter is no whole
+        number of 128-value blocks widened with zeros to the next one (bundles.padded) where its rows then run on the
+        FP4 tensor cores."""
+        if not w4a4 or not ("fp4" in self.own_cores or self.arithmetic == "fp4") or not gated(self.activation):
+            return gate_up, down
+        found = bundles.bundle_layout(gate_up, down, format)
+        wide = bundles.padded_inter(format, found["hidden"], found["inter"])
+        return (gate_up, down) if wide == found["inter"] else bundles.padded(gate_up, down, wide)
+
     def _declare(self, layer, w4a4):
         """A layer's activations, as its experts' stored matrices declare them: every expert of a layer alike."""
         known = self.declared.setdefault(layer, w4a4)
@@ -264,6 +261,7 @@ class GroupedExperts:
         w4a4 = self._refuse(format, gate_up, down)
         if w4a4 is not None:
             self._declare(layer, w4a4)
+        gate_up, down = self._widened(format, w4a4, gate_up, down)
         first = gate_up[0] if isinstance(gate_up, (tuple, list)) else gate_up
         weight = first.get("weight", first.get("qweight")) if isinstance(first, dict) else first
         device = self.device if self.device is not None else weight.device
@@ -310,7 +308,8 @@ class GroupedExperts:
         if layer not in self.layers and format not in bundles.STORED_INT4 and self.device is not None and \
                 str(self.device).startswith("cuda") and getattr(weight, "device", None) is not None and \
                 weight.device.type == "cpu":
-            found = bundles.bundle_layout(gate_up, down, format, gated(self.activation))
+            w4a4 = self._refuse(format, gate_up, down)
+            found = bundles.bundle_layout(*self._widened(format, w4a4, gate_up, down), format, gated(self.activation))
             for other, loaded in self.layers.items():   # as load() does at a new layer's first expert
                 if loaded["store"] is None and loaded["bundles"]:
                     self._own(other)
@@ -329,6 +328,7 @@ class GroupedExperts:
 
         def pack():
             for e, (gate_up, down) in enumerate(experts):
+                gate_up, down = self._widened(format, w4a4, gate_up, down)
                 bundles.pack(gate_up, down, format, gated=activation, out=host[e])
             with torch.cuda.stream(stream):   # the caller's stream: its later work there sees the store
                 store.copy_(host, non_blocking=True)
@@ -339,7 +339,7 @@ class GroupedExperts:
         if not later:
             pack()
             return
-        packing = self._packing = {"layer": layer, "failure": None}
+        packing = self._packing = {"layer": layer, "failure": None, "sent": staged[2]}
 
         def run():
             try:
@@ -359,6 +359,9 @@ class GroupedExperts:
             self.layers.pop(packing["layer"], None)
             raise RuntimeError(f"grouped-experts: layer {packing['layer']}'s experts were not packed: "
                                f"{packing['failure']}") from packing["failure"]
+        if capturing():   # a graph's replays do not wait for the stream that takes the store to the device
+            with lasting():
+                packing["sent"].synchronize()
 
     def _own(self, layer, device=None):
         """The layer's loaded bundles as a store [experts][bytes], expert e in slot e, on `device` (the activations'):
@@ -369,213 +372,98 @@ class GroupedExperts:
         entry = self.layers.get(layer)
         if entry is None:
             raise KeyError(f"no experts of layer {layer} are loaded")
-        store = entry["store"]
-        if store is None or (device is not None and store.device != torch.device(device)):
-            if store is None:
-                found = entry["bundles"]
-                count = max(found) + 1
-                missing = sorted(set(range(count)) - set(found))
-                if missing:
-                    raise KeyError(f"layer {layer} lacks experts {missing[:8]}")
-                rows = [found[e] for e in range(count)]
-                target = device if device is not None else self.device
-                staged = self._stage(count * rows[0].numel()) if (
-                    rows[0].device.type == "cpu" and target is not None and str(target).startswith("cuda")) else None
-                if staged is not None:   # packed on the host: stacked into locked memory, sent to the device whole
-                    host = staged[1].view(count, rows[0].numel())
-                    torch.stack(rows, out=host)
-                    store = torch.empty_like(host, device=target)
-                    store.copy_(host, non_blocking=True)
-                    staged[2].record()
-                    entry["host"] = host, staged[3]   # keep()'s bytes: the buffer is used again once they are written
-                else:
-                    store = torch.stack(rows)
-            if device is not None and store.device != torch.device(device):
-                store = store.to(device)
+        if entry["store"] is None or (device is not None and entry["store"].device != torch.device(device)):
+            with lasting():
+                store = entry["store"] if entry["store"] is not None else self._stacked(layer, entry, device)
+                if device is not None and store.device != torch.device(device):
+                    store = store.to(device)
             entry["store"] = store
             entry["bundles"] = {e: store[e] for e in range(store.shape[0])}   # views: no second copy
         if not entry["captured"] and capturing():
             entry["captured"] = True
-        return store, entry["format"]
+        return entry["store"], entry["format"]
+
+    def _stacked(self, layer, entry, device):
+        """The layer's loaded bundles stacked into a store."""
+        import torch
+        found = entry["bundles"]
+        count = max(found) + 1
+        missing = sorted(set(range(count)) - set(found))
+        if missing:
+            raise KeyError(f"layer {layer} lacks experts {missing[:8]}")
+        rows = [found[e] for e in range(count)]
+        target = device if device is not None else self.device
+        staged = self._stage(count * rows[0].numel()) if (
+            rows[0].device.type == "cpu" and target is not None and str(target).startswith("cuda")) else None
+        if staged is None:
+            return torch.stack(rows)
+        host = staged[1].view(count, rows[0].numel())   # packed on the host: stacked into locked memory, sent whole
+        torch.stack(rows, out=host)
+        store = torch.empty_like(host, device=target)
+        store.copy_(host, non_blocking=True)
+        staged[2].record()
+        entry["host"] = host, staged[3]   # keep()'s bytes: the buffer is used again once they are written
+        return store
 
     # -- kept stores ----------------------------------------------------------------------------------------------------
-    # A layer's store is a function of the stored matrices it was packed from and of this plugin's code: the model
-    # plugin names the first (`key`: the tensors' files and spans, the format it asked for), the plugin adds the second.
-    # keep() writes the store into the host's cache once its loads are done; restore() reads it back at the next load
-    # instead of the checkpoint's per-expert tensors, which a layer of hundreds of experts reads and packs one expert at
-    # a time. Bytes as packed: a restored store is the store the loads would build.
-    def _kept_path(self, key):
-        if not self.cache:
-            return None
-        import hashlib
-        h = hashlib.sha256(json.dumps(key, sort_keys=True, default=str).encode())
-        h.update(_store_code())   # this plugin's code, its bundles' layout and packing among it
-        h.update(json.dumps({"activation": self.activation, "activations": self.activations}, sort_keys=True).encode())
-        return Path(self.cache) / "grouped-experts" / f"{h.hexdigest()[:32]}.store"
+    # A layer's store is a function of the stored matrices it was packed from, which the model plugin names (`key`: the
+    # tensors' files and spans, the format it asked for), and of this plugin's code and options, which the plugin adds.
+    # A model of hundreds of experts a layer reads and packs them one at a time, so Core keeps the store for the
+    # engine's later starts (LoadContext.prepared). A restored store is the store the loads would make.
+    def _kept_key(self, key):
+        return {"key": key, "code": _store_code(), "activation": self.activation, "activations": self.activations,
+                "fp4": "fp4" in self.own_cores or self.arithmetic == "fp4"}
 
-    def restore_ahead(self, items):
-        """Start reading the kept stores of `items` ([(layer, key)], in the order the model restores them) into the
-        device on a thread of their own: a layer's file is read into locked host memory while the layer before it
-        crosses the link on a stream of the thread's, and restore(layer, key) takes the layer's store as read (waiting
-        for it where it is not there yet), so the model's other loads go on meanwhile instead of after each read.
-        Returns how many layers were started: none without a cache folder or a CUDA device."""
-        import torch
-        if not self.cache or not self._cuda() or self.device is None or torch.device(self.device).type != "cuda":
-            return 0
-        planned = [(layer, path, {"path": path, "done": False, "found": None}) for layer, key in items
-                   for path in [self._kept_path(key)]
-                   if path is not None and layer not in self.layers and layer not in self._ahead]
-        if not planned:
-            return 0
-        self._ahead_ready = self._ahead_ready or threading.Condition()
-        for layer, _, entry in planned:
-            self._ahead[layer] = entry
-        index = torch.device(self.device).index
-        self._ahead_thread = threading.Thread(target=self._read_ahead, name="grouped-experts-restore", daemon=True,
-                                              args=(planned, torch.cuda.current_device() if index is None else index))
-        self._ahead_thread.start()
-        return len(planned)
-
-    def _read_ahead(self, planned, index):
-        """restore_ahead()'s thread: each layer's store read and sent to the device in turn, through two locked host
-        buffers (the older one reused once its copy is done); a layer that does not read whole is left to restore()."""
-        import torch
-        from crit_plugins.files import read_into
-        from crit_plugins.memory import lock_host, unlock_host
-        torch.cuda.set_device(index)
-        device, stream, buffers = torch.device("cuda", index), torch.cuda.Stream(index), []
-        try:
-            for layer, path, entry in planned:
-                found = None
-                try:
-                    meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-                    size = meta["experts"] * meta["bytes"]
-                    if path.stat().st_size != size:
-                        raise ValueError("size")
-                    buffer = buffers.pop(0) if len(buffers) == 2 else None
-                    if buffer is not None:
-                        buffer[1].synchronize()
-                        if buffer[0].numel() < size:
-                            unlock_host(buffer[0])
-                            buffer = None
-                    if buffer is None:
-                        tensor = torch.empty(size, dtype=torch.uint8)
-                        if not lock_host(tensor):
-                            raise ValueError("no locked host memory")
-                        buffer = [tensor, torch.cuda.Event()]
-                    buffers.append(buffer)
-                    host = buffer[0][:size]
-                    read_into([(str(path), 0, size)], host.numpy(), cached=False)   # its bytes go to the device
-                    with torch.cuda.stream(stream):
-                        store = torch.empty(size, dtype=torch.uint8, device=device)
-                        store.copy_(host, non_blocking=True)
-                        done = torch.cuda.Event()
-                        done.record(stream)
-                        buffer[1].record(stream)
-                    found = {"meta": meta, "store": store, "event": done}
-                except (OSError, ValueError, KeyError, RuntimeError):
-                    found = None
-                with self._ahead_ready:   # the entry itself: restore() may have taken it from _ahead already
-                    entry.update(done=True, found=found)
-                    self._ahead_ready.notify_all()
-        finally:
-            for tensor, event in buffers:
-                event.synchronize()
-                unlock_host(tensor)
-            with self._ahead_ready:
-                for _, _, entry in planned:
-                    entry["done"] = True
-                self._ahead_ready.notify_all()
-
-    def _taken_ahead(self, layer, path):
-        """restore_ahead()'s store of the layer read from `path`, waited for and ready on the current stream:
-        (meta, store), or None where none was read ahead for it."""
-        ahead = self._ahead.pop(layer, None)
-        if ahead is None:
+    def restore(self, layer, key):
+        """The layer's store as an earlier start kept it for `key`: the facts keep() was given with it, or None where
+        none is kept, and the model then loads the layer's experts."""
+        self.settle()
+        found = None if layer in self.layers else self.prepared.find(PLUGIN, self._kept_key(key))
+        if found is None:
             return None
-        with self._ahead_ready:
-            while not ahead["done"]:
-                self._ahead_ready.wait()
-        found = ahead["found"]
-        if found is None or ahead["path"] != path:
-            return None
-        import torch
-        current = torch.cuda.current_stream(found["store"].device)
-        current.wait_event(found["event"])
-        found["store"].record_stream(current)
-        return found["meta"], found["store"]
+        for other, loaded in self.layers.items():   # as a new layer's first load: the layers before it become stores
+            if loaded["store"] is None and loaded["bundles"]:
+                self._own(other)
+        store, about = found[0]["store"], found[1]
+        if about["declared"] is not None:
+            self._declare(layer, about["declared"])
+        self.layers[layer] = {"format": about["format"], "bytes": store.shape[1], "store": store, "captured": False,
+                              "bundles": {e: store[e] for e in range(store.shape[0])}}
+        return about["facts"]
+
+    def keep(self, layer, key, facts=None):
+        """Keep the layer's store, all its experts loaded, for restore() at a later start, with the model's `facts`
+        about it (JSON). Returns whether it is kept. It is written while the load goes on, from the buffer the layer was
+        packed into, which _stage() gives out again once that is done (a copy of the bytes, a MoE model's 40 stores of
+        432 MB, took its first start 10 s)."""
+        packing = self._packing if self._packing is not None and self._packing["layer"] == layer else None
+        if packing is None:
+            self._own(layer)
+        entry = self.layers[layer]
+        host, written = entry.pop("host", (None, None))
+        if written is not None:
+            written.clear()
+
+        def packed():   # load_layer(later=True) packs on a thread of its own
+            packing["thread"].join()
+            if packing["failure"] is not None:
+                raise RuntimeError(f"not packed: {packing['failure']}")
+        return self.prepared.keep(PLUGIN, self._kept_key(key), {"store": entry["store"] if host is None else host},
+                                  {"format": entry["format"], "declared": self.declared.get(layer),
+                                   "facts": facts or {}},
+                                  ready=packing and packed, done=written and written.set)
 
     def close(self):
-        """The reads ahead and the writes keep() queued end before the plugin goes: their threads are waited for, the
-        stores read ahead dropped, and restore()'s locked buffers let go where no forward() did."""
+        """What a thread still packs or writes from the staging buffers is waited for, and the buffers go."""
         self.settle()
-        self.kept_written()
-        thread, self._ahead_thread = self._ahead_thread, None
-        if thread is not None:
-            thread.join()
-        self._ahead = {}
         if self._staging:
             self._drop_staging()
 
-    def restore(self, layer, key):
-        """The layer's store as keep() wrote it for `key` (what the model read the layer's experts from), read into the
-        device; returns the facts keep() was given with it, or None where none is kept (no cache, another key, or a
-        file that does not read whole), and the model then loads the layer's experts. A store restore_ahead() read
-        is taken as it read it."""
-        self.settle()
-        path = self._kept_path(key)
-        if path is None or layer in self.layers:
-            return None
-        ahead = self._taken_ahead(layer, path) if self._ahead else None
-        if ahead is not None:
-            meta, store = ahead
-            for other, found in self.layers.items():   # as a new layer's first load: the layers before it become stores
-                if found["store"] is None and found["bundles"]:
-                    self._own(other)
-            return self._restored(layer, path, meta, store.view(meta["experts"], meta["bytes"]))
-        try:
-            meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-            if path.stat().st_size != meta["experts"] * meta["bytes"]:
-                raise ValueError("size")
-        except (OSError, ValueError, KeyError):
-            return None
-        import torch
-        from crit_plugins.files import read_into
-        for other, found in self.layers.items():   # as a new layer's first load: the layers before it become stores
-            if found["store"] is None and found["bundles"]:
-                self._own(other)
-        size = meta["experts"] * meta["bytes"]
-        on_device = self.device is not None and torch.device(self.device).type == "cuda"
-        host = self._stage(size) if on_device else None
-        store = host[1] if host is not None else torch.empty(size, dtype=torch.uint8)
-        try:   # in pieces read at once, past the page cache once read: the bytes go to the device
-            read_into([(str(path), 0, size)], store.numpy(), cached=False)
-        except (OSError, ValueError):
-            return None
-        if host is not None:   # one transfer from locked memory, while the next layer's file is read into the other
-            device = torch.empty(size, dtype=torch.uint8, device=self.device)
-            device.copy_(store, non_blocking=True)
-            host[2].record()
-            store = device
-        elif self.device is not None:
-            store = store.to(self.device)
-        return self._restored(layer, path, meta, store.view(meta["experts"], meta["bytes"]))
-
-    def _restored(self, layer, path, meta, store):
-        if meta.get("declared") is not None:
-            self._declare(layer, bool(meta["declared"]))
-        self.layers[layer] = {"format": meta["format"], "bytes": meta["bytes"], "store": store, "captured": False,
-                              "bundles": {e: store[e] for e in range(store.shape[0])}}
-        from crit_plugins import disk_cache
-        disk_cache.touch(path, [path.with_suffix(".json")])
-        self.kept[layer] = "restored"
-        return meta.get("facts") or {}
-
     def _stage(self, size):
-        """A host buffer of `size` bytes locked with the driver for restore() and _own(), the older of two (its last copy
-        and keep()'s write of it done first), so a layer's file is read, or a layer packed, while the layer before it
-        goes to the device; [size, buffer, the event of its copy, keep()'s Event] or None where the driver locks
-        no memory (restore then reads into pageable memory). The buffers go with the first forward()."""
+        """A host buffer of `size` bytes locked with the driver for load_layer() and _own(), the older of two (its last
+        copy and keep()'s write of it done first), so a layer is packed while the layer before it goes to the device;
+        [size, buffer, the event of its copy, keep()'s Event] or None where the driver locks no memory. The buffers go
+        with the first forward()."""
         import torch
         from crit_plugins.memory import lock_host
         if any(entry[0] < size for entry in self._staging):   # a larger layer: new buffers
@@ -597,63 +485,12 @@ class GroupedExperts:
 
     def _drop_staging(self):
         from crit_plugins.memory import unlock_host
-        for _, tensor, event, written in self._staging:
-            written.wait()
-            event.synchronize()
-            unlock_host(tensor)
+        with lasting():   # the first forward() may be a captured one, which waits for no event itself
+            for _, tensor, event, written in self._staging:
+                written.wait()
+                event.synchronize()
+                unlock_host(tensor)
         self._staging = []
-
-    def keep(self, layer, key, facts=None):
-        """Write the layer's store, all its experts loaded, into the host's cache for `key` (restore's), with the
-        model's `facts` about it (JSON) beside it; a store the cache cannot take (no cache, the disk cache's cap or
-        free-space floor) is not kept and the next load packs it again. Returns whether it was kept."""
-        path = self._kept_path(key)
-        if path is None or layer not in self.layers:
-            self.kept[layer] = "no cache folder (the host's)" if path is None else "not loaded"
-            return False
-        packing = self._packing if self._packing is not None and self._packing["layer"] == layer else None
-        if packing is not None:   # packed on the plugin's thread (load_layer later): written once it is packed
-            store, format = self.layers[layer]["store"], self.layers[layer]["format"]
-        else:
-            store, format = self._own(layer)
-        host, written = self.layers[layer].pop("host", (None, None))
-        from crit_plugins import disk_cache
-        meta = path.with_suffix(".json")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        admitted, reason = disk_cache.admit(path, store.numel(), [meta])
-        if not admitted:
-            self.kept[layer] = reason
-            return False
-        described = json.dumps({"experts": store.shape[0], "bytes": store.shape[1], "format": format,
-                                "declared": self.declared.get(layer), "facts": facts or {}}, sort_keys=True)
-        # The bytes are written on a thread of their own (disk_cache.Writes), so the load goes on meanwhile: from the
-        # staging buffer the layer was packed into, which _stage() then gives out again once they are written (a copy
-        # of them, a MoE model's 40 stores of 432 MB, took its first start 10 s), or a host copy of a device's store.
-        if host is not None:
-            written.clear()
-        data = host if host is not None else store.cpu()
-
-        def write(temporary):
-            if packing is not None:
-                packing["thread"].join()
-                if packing["failure"] is not None:
-                    raise RuntimeError(f"not packed: {packing['failure']}")
-            data.numpy().tofile(temporary)
-            meta.write_text(described, encoding="utf-8")
-
-        def failed(error):
-            self.kept[layer] = f"not written: {error}"
-        if self._writes is None:
-            self._writes = disk_cache.Writes("grouped-experts-keep", WRITES_QUEUED)
-        self._writes.put(path, write, done=None if host is None else written.set, failed=failed)
-        self.kept[layer] = "kept"
-        return True
-
-    def kept_written(self):
-        """Waits until every store keep() queued is written (close() does too)."""
-        if self._writes is not None:
-            self._writes.close()
-            self._writes = None
 
     # -- device form ----------------------------------------------------------------------------------------------------
     def fuses(self, layer, hook, prompt=False):
@@ -666,56 +503,19 @@ class GroupedExperts:
             return False
         return hook == "gated_add" or (hook == "routes" and not prompt)
 
-    @property
-    def takes_routes(self):
-        """Whether forward() takes route= (the router's logits, routed in the experts' own launch where the call allows
-        it): crit's kernel with routes_in_layer, unless option fusion is off."""
-        return self.fusion and self.kernel is not None and hasattr(self.kernel, "routes_in_layer")
-
-    def forward(self, layer, x, ids, weights, prompt=None, rows=None, epilogue=None, route=None):
+    def forward(self, layer, x, ids, weights, prompt=None, rows=None, epilogue=None):
         """out [tokens][hidden] FP32: the routed SwiGLU block over the layer's loaded bundles. prompt: whether the rows
         are a prompt chunk's (experts:phases: the model calls decode rows and prompt rows apart), which
         prompt_arithmetic computes where it is set; rows: not read (an expert cache's per-row counts). epilogue: a
         hook fuses() took, ("gated_add", rows, activation, out_dtype): the block's rows finished in the combine's
         launch, out [tokens][hidden] out_dtype (crit_plugins.fused); ("routes", ...) the same arguments: a Routes
-        instead where the call runs as one (else the gated_add's rows). route (where takes_routes; ids and weights then
-        None): (logits, bias, rule, top, select), the router's logits [tokens][experts], its bias, its rule as
-        topk-routing's (softmax, before, renormalize, epsilon, floor, scaling, round) and a callable giving (ids,
-        weights) as the router slot's select() does: a decode call that runs the kernel's one-launch layer routes its
-        tokens there (the route launch's bits: the kernel core's route_row), any other call through select()."""
+        instead where the call runs as one (else the gated_add's rows)."""
         if self._packing is not None:
             self.settle()
-        if self._staging:   # the load is over: restore()'s buffers go
+        if self._staging:   # the load is over: its buffers go
             self._drop_staging()
         store, format = self._own(layer, x.device)
-        if route is not None:
-            ids, weights, route = self._routes(layer, x, store, format, bool(prompt), route)
-        return self.forward_bundles(layer, x, ids, weights, store, None, format, prompt=bool(prompt),
-                                    epilogue=epilogue, route=route)
-
-    def _routes(self, layer, x, store, format, prompt, route):
-        """(ids, weights, the kernel's route= or None) of forward's route: output buffers the one-launch layer writes
-        where the call runs it (routes_in_layer), else select()'s routes."""
-        import torch
-        logits, bias, rule, top, select = route
-        if self.takes_routes and x.is_cuda and not prompt:
-            format = self._named_format(layer, format)
-            hidden = x.shape[1]
-            inter = bundles.inter_of(format, hidden, store.shape[1], gated(self.activation))
-            found = bundles.layout(format, hidden, inter, gated(self.activation))
-            experts = store.shape[0]
-            a4 = self._a4(layer, store, None, found)
-            arithmetic = self._arithmetic(format, a4, hidden, inter, prompt)
-            tokens = x.shape[0]
-            if (logits.shape == (tokens, experts) and
-                    tokens <= self._step(top, hidden, inter, experts, a4, arithmetic, format) and
-                    self.kernel.routes_in_layer(self._workspace(tokens, top, experts, hidden, inter, x.device,
-                                                                arithmetic), arithmetic)):
-                ids = torch.empty(tokens, top, dtype=torch.int64, device=x.device)
-                weights = torch.empty(tokens, top, dtype=torch.float32, device=x.device)
-                return ids, weights, (logits, bias, rule, weights)
-        ids, weights = select()
-        return ids, weights, None
+        return self.forward_bundles(layer, x, ids, weights, store, None, format, prompt=bool(prompt), epilogue=epilogue)
 
     def _named_format(self, layer, format):
         """A store's bundle format: awq and gptq stand for the int4_zp:<group> bundles the layer's loads packed."""
@@ -727,19 +527,17 @@ class GroupedExperts:
             return entry["format"]
         return format
 
-    def forward_bundles(self, layer, x, ids, weights, store, slots, format, prompt=False, epilogue=None, route=None):
+    def forward_bundles(self, layer, x, ids, weights, store, slots, format, prompt=False, epilogue=None):
         """out [tokens][hidden] FP32: the routed SwiGLU block over a store [S][bundle_bytes] of `format` bundles, each
         expert in its slot (slots [experts] int32; None: expert e in slot e); routes to negative slots skipped. A long
         prompt chunk runs in parts (route_outputs' parts), each part's routes combined into its tokens' rows as it
         goes, so no call holds every route's row at once (a token's sum is over its own routes in route order: the
-        same bits whole or in parts). epilogue: forward's. route: route_outputs' (a call of one part)."""
+        same bits whole or in parts). epilogue: forward's."""
         import torch
         format = self._named_format(layer, format)
         tokens = ids.shape[0]
         step = self._part_tokens(layer, x, ids, store, slots, format, prompt)
         if tokens > step:
-            if route is not None:
-                raise ValueError("grouped-experts: a call in parts routes its tokens apart (forward's route)")
             out = add = None
             for t0 in range(0, tokens, step):
                 part = slice(t0, t0 + step)
@@ -753,7 +551,7 @@ class GroupedExperts:
                                      out_dtype=None if add is False else add[3])
                 out[part] = found
             return out
-        y = self.route_outputs(layer, x, ids, store, slots, format, prompt=prompt, route=route)
+        y = self.route_outputs(layer, x, ids, store, slots, format, prompt=prompt)
         add = self._add(epilogue)
         if add is not False and epilogue[0] == "routes" and y.is_cuda:
             return self._handed(y, ids, weights, slots, add)
@@ -818,11 +616,10 @@ class GroupedExperts:
             return "fp4-row"
         return "tensor"
 
-    def route_outputs(self, layer, x, ids, store, slots, format, prompt=False, route=None):
+    def route_outputs(self, layer, x, ids, store, slots, format, prompt=False):
         """Each route's unweighted output row, [tokens * top][hidden] FP32 (a workspace: valid until the next call of
         the shape); routes with id -1 or a negative slot keep the rows they had. prompt: a prompt chunk's rows
-        (prompt_arithmetic). route: the kernel's (logits, bias, rule, weights), ids and weights then its outputs
-        (forward's route, where _routes found the one-launch layer)."""
+        (prompt_arithmetic)."""
         import torch
         format = self._named_format(layer, format)
         if not bundles.known(format):
@@ -858,12 +655,9 @@ class GroupedExperts:
         ws = self._workspace(tokens, top, experts, hidden, inter, x.device, arithmetic, self._half(arithmetic, prompt))
         if self.kernel is not None and x.is_cuda:
             xb = x if x.dtype == torch.bfloat16 and x.is_contiguous() else x.to(torch.bfloat16).contiguous()
-            return self.kernel.route_outputs(xb, ids if route is not None else ids.contiguous(), store, slots,
+            return self.kernel.route_outputs(xb, ids.contiguous(), store, slots,
                                              bundles.kernel_layout(found, self.activation, self.caps), ws,
-                                             a4 and arithmetic not in ROW_SCALED, arithmetic,
-                                             **({} if route is None else {"route": route}))
-        if route is not None:
-            raise ValueError("grouped-experts: a call routes its tokens itself on crit's kernel alone")
+                                             a4 and arithmetic not in ROW_SCALED, arithmetic)
         if declared or arithmetic in ROW_SCALED:
             raise ValueError(f"grouped-experts: arithmetic {arithmetic} runs on crit's kernel {KERNEL}: CUDA "
                              f"activations, not {x.device}")
@@ -890,8 +684,8 @@ class GroupedExperts:
         """Whether a call over `store` runs the layer W4A4 (activations nvfp4 and nvfp4 bundles that carry their input
         scales) or W4A16. The first eager call over a (layer, store) reads the input scales of the bundles its slot table
         names: all of them carry theirs or none does, and a layer whose loads or packs declared its activations gets
-        bundles that match (a W4A4 layer's bundles packed without their scales would give zeros). Captures replay
-        what that eager call decided."""
+        bundles that match (a W4A4 layer's bundles packed without their scales would give zeros). A capture goes by what
+        that call found, or by the layer's declaration."""
         if self.activations != "nvfp4" or found["format"] != "nvfp4":
             return False
         key = (layer, store.data_ptr(), tuple(store.shape), str(store.device))
@@ -936,107 +730,70 @@ class GroupedExperts:
         return max(256, min(by_bytes, by_items) // 256 * 256)
 
     def _prompt_items(self, tokens, top, experts, hidden, inter, arithmetic):
-        """(width, tile) of a call's items: None, False (the kernel's width_for) but for an FP4 prompt-sized call
-        (8 routes an expert or more, an FP4 tensor-core arithmetic), whose items prompt_items picks: fp4-prompt
-        (32), fp4-tile (64 through the block tile), fp4-wide (128, on the experts it takes: _wide; others run
-        fp4-tile), or auto: the one the engine's sweep report on this device timed fastest at the call's tokens over
-        both passes (crit_kernels.select.fastest). Without a report of them all: fp4-wide from WIDE_ROUTES routes an
-        expert (on an RTX 5090, 2,048 x 512, 0.96-1.01x fp4-tile's time at 16, 0.90-0.93x at 64, 0.72-0.76x at 128),
-        else fp4-tile (0.73-0.99x fp4-prompt's from 128 to 8,192 tokens at 2,560 x 640 and 2,048 x 768)."""
-        if arithmetic not in FP4_MMA or tokens * top < 8 * experts:
+        """(width, tile) of a call's items: None, False (the kernel's width_for) but for an FP4 prompt-sized call, whose
+        items prompt_items picks (code/prompt_items.py's choose)."""
+        chosen, why = prompt_items.choose(
+            self.prompt_items, tokens, top, experts, hidden, inter, arithmetic,
+            prompt_items.takes_wide(self.kernel, lambda: self.layout("nvfp4", hidden, inter), hidden, inter, arithmetic),
+            self.device)
+        if chosen is None:
             return None, False
-        chosen, why = self.prompt_items, "the prompt_items option"
-        if chosen == "auto":
-            wide = self._wide(hidden, inter, arithmetic)
-            names = ["fp4-prompt", "fp4-tile"] + (["fp4-wide"] if wide else [])
-            chosen = "fp4-wide" if wide and tokens * top >= WIDE_ROUTES * experts else "fp4-tile"
-            why = "no sweep report of every structure on this device"
-            report = _report(self.device)
-            if report is not None:
-                from crit_kernels import select
-
-                def both(structure):
-                    passes = [select.times(report, structure, {"gate_up": g, "hidden": hidden, "inter": inter})
-                              for g in (1, 0)]
-                    return {r: passes[0][r] + passes[1][r] for r in set(passes[0]) & set(passes[1])}
-                found = select.fastest([(name, both(name)) for name in names], tokens, default=None)
-                if found is not None:
-                    chosen, why = found, "the sweep report's fastest at these tokens"
-        elif chosen == "fp4-wide" and not self._wide(hidden, inter, arithmetic):
-            chosen, why = "fp4-tile", "fp4-wide does not take these experts"
         self.items_chosen[(hidden, inter, tokens)] = {"structure": chosen, "by": why}
-        return PROMPT_WIDTHS[chosen]
-
-    def _wide(self, hidden, inter, arithmetic):
-        """Whether the kernel's fp4-wide items take a call: W4A4 at the experts' input scales, on bundles it reads
-        (grouped_experts.wide_fits, as wide_fits reads a kernel layout)."""
-        if arithmetic != "fp4" or not hasattr(self.kernel, "wide_fits") or hidden % 256 or inter % 256:
-            return False
-        parts = self.layout("nvfp4", hidden, inter)["components"]
-        return all(offset % 16 == 0 for offset, *_ in parts.values())
+        return prompt_items.WIDTHS[chosen]
 
     def _workspace(self, tokens, top, experts, hidden, inter, device, arithmetic=None, half=False):
-        """The kept workspace of a call's shape, made at its first call, its items as _prompt_items gives the call's
-        arithmetic. The key holds the items (width, tile) too: an FP4 prompt call's items (64-route tiles) and
-        another arithmetic's of the same shape (a W4A16 MTP layer beside W4A4 trunk layers) are other buffers, and a
-        call on a workspace made for other items reads and writes past them. A call outside a capture never runs in
-        a workspace a capture made: the capture's buffers live in the graph memory pool the engine's captures share,
-        theirs for the replays alone, and an eager call of a captured shape (a score of a bucket's tokens) reading and
-        writing them faulted on an RTX 5090 (an illegal address in fp4_inputs, the items' count read back as
-        28,949,309 at a 512-token score of a 512-token bucket's engine). Such a call runs in a kept prompt workspace's
-        leading rows where one fits, else in one of its own for that call alone (kept, it would hold step memory
-        past the step: Core's step arena)."""
+        """A call's workspace: the kept one of its shape and items; for a prompt-sized call else the leading rows of a
+        larger one with its items (a chunk and its MTP pass, a prompt graph and the longer ones, a part and the last
+        part share one); else a new one, kept. The items are as _prompt_items gives the call's arithmetic, and the
+        key holds them (width, tile): an FP4 prompt call's (64-route tiles) and another arithmetic's of the same shape
+        (a W4A16 MTP layer beside W4A4 trunk layers) are other buffers, and a call on a workspace made for other
+        items reads and writes past them. Its buffers are made in lasting() blocks, so a captured call's are any call's
+        to run in; the workspaces that captured graphs use stay for the plugin's life, and of the other
+        prompt-sized ones the last PROMPT_KEEP."""
         cuda = self.kernel is not None and str(device).startswith("cuda")
         items = self._prompt_items(tokens, top, experts, hidden, inter, arithmetic) if cuda else (None, False)
         items = (*items, bool(half and cuda))
         key = (tokens, top, experts, hidden, inter, str(device), items)
-        if key in self.captured and not capturing():
-            found = self._within(tokens, key, arithmetic) if tokens * top > 1024 else None
-            if found is None:
-                found = self._made(tokens, top, experts, hidden, inter, device, items, cuda)
-            return found
-        found = self.workspaces.get(key)
-        if found is None and tokens * top > 1024 and not capturing():
-            # A prompt-sized call of fewer tokens than a kept prompt workspace of its shape runs in that one's buffers
-            # (the leading rows; its items' capacity and width cover it), so a chunk and its MTP pass, or a part and the
-            # last part, keep one workspace rather than one each.
-            found = self._within(tokens, key, arithmetic)
+        kept, found = key, self.workspaces.get(key)
+        if found is None and tokens * top > PROMPT_ROUTES:
+            kept, found = self._within(key)
         if found is None:
-            found = self.workspaces[key] = self._made(tokens, top, experts, hidden, inter, device, items, cuda)
-            if tokens * top > 1024:
-                self.prompt_shapes.append(key)
-        if key not in self.captured and capturing():
-            self.captured.add(key)   # a graph replays into it: never dropped
-            if key in self.prompt_shapes:
-                self.prompt_shapes.remove(key)
-        while len(self.prompt_shapes) > PROMPT_KEEP:
-            self.workspaces.pop(self.prompt_shapes.pop(0), None)
+            kept, found = key, self._made(tokens, top, experts, hidden, inter, device, items, cuda)
+            self.workspaces[key] = found
+            if tokens * top > PROMPT_ROUTES:
+                self.passing.append(key)
+        if kept in self.passing and capturing():
+            self.passing.remove(kept)
+        while len(self.passing) > PROMPT_KEEP:
+            del self.workspaces[self.passing.pop(0)]
         return found
 
     def _made(self, tokens, top, experts, hidden, inter, device, items, cuda):
         """A new workspace of a call's shape and items."""
-        if cuda:
-            width, tile, half = items
-            return self.kernel.Workspace(tokens, top, experts, hidden, inter, device, width=width, tile=tile,
-                                         **({"half": True} if half else {}))
-        return _TorchWorkspace(tokens, top, hidden, device)
+        import torch
+        if not cuda:
+            with lasting():
+                return _TorchWorkspace(tokens, top, hidden, device)
 
-    def _within(self, tokens, key, arithmetic=None):
-        """A view of the smallest kept prompt workspace of key's shape with at least `tokens` tokens, or None."""
-        top, experts = key[1], key[2]
-        fits = sorted((k for k in self.prompt_shapes if k[1:] == key[1:] and k[0] >= tokens), key=lambda k: k[0])
-        for k in fits:
-            parent = self.workspaces.get(k)
-            if parent is None:
-                continue
+        def rows(name, count, width, dtype):   # an arithmetic's own come at its first call
+            with lasting():
+                return torch.zeros(count, width, dtype=dtype, device=device)
+        width, tile, half = items
+        with lasting():
+            return self.kernel.Workspace(tokens, top, experts, hidden, inter, device, width=width, tile=tile, rows=rows,
+                                         **({"half": True} if half else {}))
+
+    def _within(self, key):
+        """(The key, the leading rows as the call's workspace) of the smallest kept workspace with key's shape and items
+        for more tokens, or (None, None)."""
+        tokens, top, experts, width = *key[:3], key[-1][0]
+        for k in sorted(k for k in self.workspaces if k[0] > tokens and k[1:] == key[1:]):
+            parent = self.workspaces[k]
             if isinstance(parent, _TorchWorkspace):
-                return _TorchWorkspace.within(parent, tokens * top)
-            width, tile = self._prompt_items(tokens, top, experts, key[3], key[4], arithmetic)
-            width = width or self.kernel.width_for(tokens * top, experts)
-            if (width, tile) != (parent.width, getattr(parent, "tile", False)):
-                continue
-            return _KernelWithin(parent, tokens)
-        return None
+                return k, _TorchWorkspace.within(parent, tokens * top)
+            if parent.width == (width or self.kernel.width_for(tokens * top, experts)):
+                return k, _KernelWithin(parent, tokens)
+        return None, None
 
     def facts(self):
         """The plugin's work, each layer's included: {layer: {format, activations}} (nvfp4 or bf16 activations) for every
@@ -1062,13 +819,12 @@ class GroupedExperts:
                             "row_invariance": {"rows": True, "prompt_rows": True}}}
 
     def _half(self, arithmetic, prompt):
-        """Whether a call keeps its routes' rows in BF16 until the combine (prompt_routes): a prompt chunk's on the fp4 and fp8
-        arithmetics, where the engine asks its prompt rows row-exact or less (a decoded token's rows stay FP32, so the two
-        phases' bits part) and the kernel has them. Decided by the phase, never the chunk's length: a token's bits stay
-        its own."""
+        """Whether a call keeps its routes' rows in BF16 until the combine (prompt_routes): a prompt chunk's where
+        prompt_items.half_rows lets them (a decoded token's rows stay FP32, so the two phases' bits part) and the kernel
+        has them."""
         from crit_plugins.kernels import asks
-        return bool(prompt and self.prompt_routes == "auto" and self.speed and arithmetic in ("fp4", "fp8")
-                    and asks("prompt") in ("row-exact", "repeatable") and self.half_routes)
+        return bool(prompt and self.prompt_routes == "auto" and self.speed and self.half_routes
+                    and prompt_items.half_rows(arithmetic, asks("prompt")))
 
     def _halves(self):
         """Whether a layer the plugin has runs its prompt rows' routes in BF16 (_half)."""
@@ -1114,16 +870,17 @@ class GroupedExperts:
 
 
 class _KernelWithin:
-    """The kernel's Workspace for `tokens` tokens over the leading rows of a larger one's buffers: the same
-    items (capacity covers fewer routes at the same width), h, y, ones, the W4A4 operands sliced to its routes and the
-    one-launch layer's ints."""
+    """The kernel's Workspace for `tokens` tokens over the leading rows of a larger one's buffers: the items its routes
+    can fill (the launches' grids go by them), h, y, ones, the W4A4 operands sliced to its routes and the one-launch
+    layer's ints."""
 
     def __init__(self, parent, tokens):
         self.parent, self.tokens, self.top = parent, int(tokens), parent.top
         self.experts, self.routes = parent.experts, self.tokens * parent.top
-        self.width, self.capacity, self.tile = parent.width, parent.capacity, getattr(parent, "tile", False)
-        self.half = getattr(parent, "half", False)
-        self.item_slot, self.item_routes, self.item_count = parent.item_slot, parent.item_routes, parent.item_count
+        self.width, self.tile, self.half = parent.width, parent.tile, parent.half
+        self.capacity = -(-self.routes // self.width) + min(self.experts, self.routes)
+        self.item_slot, self.item_routes = parent.item_slot[:self.capacity], parent.item_routes[:self.capacity]
+        self.item_count = parent.item_count[:self.capacity + 2]   # all of them but at 128 routes an item
         self.h, self.y = parent.h[:self.routes], parent.y[:self.routes]
         self.ones = parent.ones[:self.routes] if parent.ones is not None else None
         self.hidden, self.inter, self.device = parent.hidden, parent.inter, parent.device
@@ -1165,35 +922,6 @@ class _TorchWorkspace:
         found = cls.__new__(cls)
         found.y = parent.y[:routes]
         return found
-
-
-PROMPT_ITEMS = ("auto", "fp4-prompt", "fp4-tile", "fp4-wide")
-PROMPT_WIDTHS = {"fp4-prompt": (32, False), "fp4-tile": (64, True), "fp4-wide": (128, False)}   # (width, tile)
-WIDE_ROUTES = 16   # routes an expert from which an untimed prompt call takes fp4-wide
-FP4_MMA = ("fp4", "fp4-row", "fp4-row2")   # the arithmetics on the FP4 tensor cores (prompt_items' structures)
-_REPORTS = {}
-
-
-def _report(device):
-    """The sweep report of grouped-experts beside the engine's tuning (crit kernels sweep writes <id>.json and
-    <id>.report.json side by side) where it was swept on this device's model, else None."""
-    from crit_plugins.kernels import tuning_file
-    path = tuning_file(KERNEL)
-    if path is None:
-        return None
-    if str(path) not in _REPORTS:
-        try:
-            _REPORTS[str(path)] = (json.loads(path.read_text(encoding="utf-8")),
-                                   json.loads(path.with_name(f"{KERNEL}.report.json").read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            _REPORTS[str(path)] = None
-    found = _REPORTS[str(path)]
-    if found is None:
-        return None
-    import torch
-    swept = found[0].get("device")
-    here = torch.cuda.get_device_name(device) if device is not None and torch.cuda.is_available() else None
-    return found[1] if swept in (None, here) else None
 
 
 def create(context, options, parts):

@@ -9,9 +9,8 @@ several in a tuple or list: every one stays at its address and the next run over
 prompt arithmetic its eager path runs over its plugins, and every plugin it calls provides prompts:<slot>
 (DEVICE_EXTENSIONS): its prompt form reads the batch's device tensors only and its padding writes nothing a sequence
 keeps. Pools stage the chunk's sequence into their fixed buffers before each replay (stage_prompt) and settle it
-after (commit_prompt). Each bucket is captured once at load (warm-ups of padding alone, rounds.warm_ups, which change
-no state, then the capture), in a graph memory pool of its own, and the memory the captures take is planned through the
-placement plugin (the entry "prompts:captures").
+after (commit_prompt). Each bucket is captured once at load (crit_plugins.graphs), the largest first, and the memory the
+captures take is planned through the placement plugin (the entry "prompts:captures").
 
 Core chooses the bucket by the chunk's length alone, never by a time: the smallest captured bucket that holds it. A
 replay computes the padded chunk, whose bits need not be the unpadded eager path's (below), so the length must decide
@@ -23,21 +22,17 @@ The output equals the eager prompt path's over the same padded batch exactly (th
 equals the unpadded eager path's where every plugin's prompt form is row-invariant (a row's result independent of the
 rows beside it and of the token count), which plugins promise per slot.
 """
-from .captures import capture_graph, capture_problems
+from .captures import capture_problems
 from .device import PromptBatch
-from .contracts import policy_slot
+from .contracts import called_slots
+from .graphs import Capturing
 from .manifest import PluginError
-from .memory import of as memory_of
-from .rounds import _method, capture_stream, warm_ups
+from .rounds import _method
 
 BUCKETS = (16, 64, 128, 512)
 # The buckets of a prefill chunk where the model leaves them to Core (buckets_of): each twice the one before and half a step
 # between from 512 up, so a long prompt's last chunk carries little padding.
 STEPS = (64, 128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096)
-# Replays of a captured bucket at load, of padding: the first uploads the graph to the device, so a request's first
-# chunk does not pay for it. Nothing is timed (the buckets' times were once; eight replays of every bucket then cost
-# seconds of a load).
-WARM_REPLAYS = 1
 PHASE = "prefill"
 IDENTITY = ("prompt-graphs",)
 # The slots only decoding calls: a prompt chunk's forward never does.
@@ -70,17 +65,15 @@ def prompt_problems(parts, uses=None):
     (the slots the model's prompt forward calls; by default every filled computing slot but the decoding ones) provides
     prompts:<slot>, and each of those plugins that has round_problems() (the reasons its configuration keeps it out of
     a captured graph) gives none."""
-    if uses is None:
-        uses = [slot for slot in parts.slots() if parts.plugin(slot) and slot != "model"
-                and not policy_slot(parts, slot) and slot not in DECODE_SLOTS]
-    return capture_problems(parts, uses, prompt_fact, "the prompt chunk", "prompt form")
+    return capture_problems(parts, called_slots(parts, uses, DECODE_SLOTS), prompt_fact, "the prompt chunk",
+                            "prompt form")
 
 
 class PromptGraphs:
     """Captured prompt chunks for a model plugin (the module's docstring). forward(batch) -> its output: the chunk's
     forward over a PromptBatch, capture-safe, its output at fixed addresses (the last real token's row, batch.last_t);
     buckets: the token counts captured; pools and extra_parts: the objects that stage and settle a chunk's sequence
-    (stage_prompt(batch) before, commit_prompt(batch) after each run) and put back what the warm-ups changed
+    (stage_prompt(batch) before, commit_prompt(batch) after each run) and put back what a capture's runs changed
     (reset_capture()); parts (the model factory's) and uses (the slots forward calls) check the selection's prompt facts
     (prompt_problems) and give the placement plugin the captures' memory. share_pool: the buckets share one graph memory pool, the engine's where Core's loader
     assembled the engine (its rounds capture into it too: crit_plugins.rounds' rule for the plugins holds), else
@@ -109,17 +102,11 @@ class PromptGraphs:
             after.setdefault(id(part), part)
         self.parts, self.next_parts = list(found.values()), list(after.values())
         self._checked = (parts, uses)
-        get = getattr(parts, "get", None) if parts is not None else None
-        self._placement = get("placement") if callable(get) else None
-        self._observer = getattr(parts, "observer", None) if parts is not None else None
-        self.slot_calls = {}  # bucket -> the slots its capture called (each replay counts as a call of each)
         self.problems = self._problems()
         self._record()
-        self.graphs = {}      # bucket -> (graph, its output)
-        self.captured_bytes, self._planned = 0, 0
-        self._engine_pool = getattr(getattr(parts, "context", None), "graphs", None)
-        self.share_pool = bool(share_pool) or (share_pool is None and self._engine_pool is not None)
-        self._pool = None
+        self.graphs = {}      # bucket -> its Captured (graph, output, the slots it calls, the bytes it took)
+        self.capturing = Capturing(self.device, "prompts", parts, called_slots(parts, uses, DECODE_SLOTS), share_pool,
+                                   PromptsRefused)
         self.counts = {"graph_chunks": 0, "eager_chunks": 0, "tokens": 0, "padding": 0}
 
     def _problems(self):
@@ -152,16 +139,15 @@ class PromptGraphs:
         if bucket is None:
             self.counts["eager_chunks"] += 1
             return None
-        graph, output = self.graphs[bucket]
+        found = self.graphs[bucket]
         self._stage(bucket, sequence, frontier, tokens, derive=False, before=before, after=after)   # the graph derives
-        graph.replay()
-        if self._observer is not None:
-            self._observer.replayed(self.slot_calls[bucket])
+        found.graph.replay()
+        self.capturing.replayed(found.slots)
         self._settle()
         self.counts["graph_chunks"] += 1
         self.counts["tokens"] += len(tokens)
         self.counts["padding"] += bucket - len(tokens)
-        return output
+        return found.output
 
     def run_eager(self, sequence, frontier, tokens, bucket, before=(), after=None):
         """The same padded chunk run eagerly (the plugins' calls the graph replays, made one by one): what run() gives
@@ -212,17 +198,14 @@ class PromptGraphs:
         self._record()
         if self.problems or self.device.type != "cuda":
             return []
-        for bucket in reversed(self.buckets):   # the longest first: the shorter ones fit the memory it took
+        for bucket in reversed(self.buckets):   # the largest pass first (crit_plugins.graphs)
             if bucket not in self.graphs:
                 self.capture(bucket)
         return sorted(self.graphs)
 
     def capture(self, bucket):
-        """Capture the chunk of `bucket` tokens: eager warm-ups of padding alone (rounds.warm_ups; no sequence staged:
-        they change no state), then the capture on the process's capture stream with no garbage collection inside it
-        (the batch's derive() and the forward), then WARM_REPLAYS replays of padding. The device memory it took is
-        planned through the placement plugin."""
-        torch = self.torch
+        """Capture the chunk of `bucket` tokens (crit_plugins.graphs.Capturing): the batch's derive() and the forward,
+        every run around the capture over padding alone, which changes no state."""
         self.problems = self._problems()
         if self.problems:
             raise PromptsRefused("the prompt chunk cannot be captured: " + "; ".join(self.problems))
@@ -230,59 +213,32 @@ class PromptGraphs:
             raise ValueError("CUDA graphs need a CUDA device")
         if bucket not in self.buckets:
             raise ValueError(f"{bucket} is none of the buckets {self.buckets}")
-        torch.cuda.synchronize(self.device)
-        allocated, reserved = torch.cuda.memory_allocated(self.device), torch.cuda.memory_reserved(self.device)
-        stream = capture_stream(self.device)
-        stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
+
+        def padding():
             self._reset()
-            for _ in range(warm_ups(bool(self.graphs))):   # warm-ups of padding alone, which change no state
-                self._stage(bucket, None, 0, [])
-                self.forward(self.batch)
-                stream.synchronize()
-            self._reset()
-            memory = memory_of(self.device)
-            if self.share_pool and self._pool is None:
-                self._pool = self._engine_pool or memory.pool("prompts", "every bucket")
-            pool = self._pool if self.share_pool else memory.pool("prompts", f"{bucket} tokens")
             self._stage(bucket, None, 0, [], derive=False)
 
-            def chunk():
-                for batch, _ in self._staged():
-                    batch.derive()
-                return self.forward(self.batch)
-            graph, output, self.slot_calls[bucket] = capture_graph(self.device, stream, pool, chunk, self._observer)
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-        torch.cuda.synchronize(self.device)
+        def chunk():
+            batches = [batch for batch, _ in self._staged()]
+            for batch in batches:
+                batch.derive()
+            output = self.forward(self.batch)
+            for batch in batches:
+                batch.release()
+            return output
+        found = self.graphs[bucket] = self.capturing.capture(f"{bucket} tokens", chunk, padding)
         self._reset()
-        self._stage(bucket, None, 0, [], derive=False)
-        for _ in range(WARM_REPLAYS):
-            graph.replay()
-        torch.cuda.synchronize(self.device)
-        grown = max(torch.cuda.memory_allocated(self.device) - allocated,
-                    torch.cuda.memory_reserved(self.device) - reserved, 0)
-        self.captured_bytes += grown
-        self.graphs[bucket] = (graph, output)
-        self._plan()
-        return graph
+        return found.graph
+
+    @property
+    def captured_bytes(self):
+        return self.capturing.bytes
 
     def _reset(self):
         for part in (*self.parts, *self.next_parts):
             reset = _method(part, "reset_capture")
             if reset is not None:
                 reset()
-
-    def _plan(self):
-        """The device memory the captures took so far, planned through the placement plugin (the entry
-        "prompts:captures"), so Core's loader counts it among the engine's planned bytes."""
-        if self._placement is None or self.captured_bytes <= self._planned:
-            return
-        grown = self.captured_bytes - self._planned
-        free = self.torch.cuda.mem_get_info(self.device)[0]
-        placed = self._placement.plan({"prompts:captures": grown}, {"device": free + grown, "host": 0})
-        if placed.get("prompts:captures") != "device":
-            raise PromptsRefused("the placement plugin put the captured prompt chunks' memory off the device")
-        self._planned = self.captured_bytes
 
 
 __all__ = ["BUCKETS", "buckets_of", "PromptGraphs", "PromptsRefused", "prompt_fact", "prompt_problems"]

@@ -37,3 +37,6 @@ crit models tiny MODEL --out TINY                              # a small random 
 crit models diff --model TINY --plugin ENGINE/plugins/ID       # the plugin's engine against the reference
 crit models cache add ENGINE/plugins/ID                        # kept: crit plugins add ID puts it into any engine
 ```
+
+`crit models list` names every model technique and finished model plugin, and `crit models random --seed N --out OUT`
+makes a small random checkpoint of sampled geometry (dense, routed or windowed), to check a plugin on shapes nobody chose.

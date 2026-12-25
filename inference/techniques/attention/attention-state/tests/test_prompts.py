@@ -16,7 +16,7 @@ class PromptStagingTests(PluginTestCase):
         pool.open("a")
         batch = PromptBatch(64, self.dev)
         free = pool.free_pages()
-        pool.stage_prompt(batch.fill(32, None, 0, []))          # a capture's warm-up: padding alone
+        pool.stage_prompt(batch.fill(32, None, 0, []))          # a capture's run: padding alone
         self.assertEqual(pool.free_pages(), free)
         self.assertEqual(set(pool.reserve(batch).tolist()), {pool.dump * pool.page})
         pool.stage_prompt(batch.fill(32, "a", 0, list(range(20))))

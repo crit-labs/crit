@@ -921,6 +921,7 @@ class DeviceRecurrenceTests(PluginTestCase):
         states = sys.modules[type(probe).__module__].device_states
         rig = Rig(torch, self.device(), 2, 6, 128, 128, tokens=200, seed=61, dtype=torch.bfloat16)
         if states.chunked_kind(rig.pool(probe), rig.geometry, probe.prompt) != "fla":
+            del probe, rig   # the skip's traceback would keep them past the test's close
             self.skipTest("fla's chunked kernel needs fla and CUDA")
         from triton.runtime.autotuner import Autotuner
         reached, run = {}, Autotuner.run

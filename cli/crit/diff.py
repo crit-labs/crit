@@ -19,6 +19,7 @@ points at (crit smoke's decode_matches_prefill names it)."""
 import json
 from pathlib import Path
 import random
+import sys
 
 # A place's gap is format-sized within FACTOR times the larger of the 16-bit baseline's and the declared-format
 # allowance's (where the checkpoint declares one), or FLOOR, whichever is larger: the rule is one factor over the
@@ -44,9 +45,8 @@ def reference_rows(model, ids, dtype, trust_remote_code=False, declared=False, d
     quantized as declared (declared_inputs); None where the checkpoint declares none. device: where the reference runs
     (TF32 off: FP32 is FP32 on a GPU too)."""
     import torch
-    from .models import generating_class
-    reference = generating_class(model, trust_remote_code).from_pretrained(str(model), dtype=dtype,
-                                                                  trust_remote_code=trust_remote_code).to(device)
+    from .models import reference_model
+    reference = reference_model(model, dtype, trust_remote_code).to(device)
     if declared and not declared_inputs(reference, model):
         return None
     matmul, cudnn = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
@@ -85,8 +85,8 @@ def declared_inputs(reference, model):
 
 
 def sequence(model, tokens, seed):
-    from crit_models.checkpoint import CheckpointView
-    vocab = CheckpointView(json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))).config.vocab_size
+    from crit_core.model import open_model
+    vocab = open_model(model).config().vocab_size
     rng = random.Random(seed)
     return [rng.randrange(3, min(vocab, 250)) for _ in range(tokens)]
 
@@ -131,6 +131,8 @@ def layer_diff(package, model, tokens=32, seed=0, trust_remote_code=False, devic
     reference_device: where the reference's FP32, BF16 and declared-format passes run."""
     import torch
     from crit_core.engine import load, read_configuration, selection
+    from .models import needs_folder
+    reference = needs_folder(model if reference is None else reference)
     ids = sequence(model, tokens, seed)
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     engine = load(package, model, device=device)
@@ -139,7 +141,6 @@ def layer_diff(package, model, tokens=32, seed=0, trust_remote_code=False, devic
         parts = engine.layer_parts()
     finally:
         engine.close()
-    reference = model if reference is None else reference
     at = reference_device
     found = compare(rows, reference_rows(reference, ids, torch.float32, trust_remote_code, device=at),
                     reference_rows(reference, ids, torch.bfloat16, trust_remote_code, device=at), parts,
@@ -183,7 +184,11 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    found = layer_diff(args.package, args.model, args.tokens, args.seed, args.trust_remote_code,
-                       reference_device=args.reference_device)
+    try:
+        found = layer_diff(args.package, args.model, args.tokens, args.seed, args.trust_remote_code,
+                           reference_device=args.reference_device)
+    except ValueError as exc:
+        print(f"crit diff: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(found, indent=2) if args.json else render(found))
     return 0

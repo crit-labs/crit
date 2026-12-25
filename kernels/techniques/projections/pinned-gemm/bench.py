@@ -155,7 +155,7 @@ class _Pinned:
 
 class LtDense(_Pinned):
     structure = "lt-dense"
-    formats = (("bf16", ("bf16:bf16", "bf16:fp32"), 16), ("f16", ("fp16:fp32",), 16))
+    formats = (("bf16", ("bf16:bf16", "bf16:fp32"), 16),)
 
 
 class LtFp8(_Pinned):

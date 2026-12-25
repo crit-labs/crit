@@ -13,16 +13,19 @@
     "workers": {
       "type": "int",
       "default": 8,
-      "min": 1
+      "min": 1,
+      "description": "host form: rows read from the file at once"
     },
     "cache_rows": {
       "type": "int",
       "default": 0,
-      "min": 0
+      "min": 0,
+      "description": "host form: rows read last that stay in host memory (0: none)"
     },
     "directory": {
       "type": "str",
-      "default": ""
+      "default": "",
+      "description": "the folder of the table files the plugin writes: the host form's table, and the tables `rows` encodes at load (empty: a temporary file, and crit's cache)"
     },
     "readers": {
       "type": "int",
@@ -86,6 +89,7 @@
     "rounds:embeddings",
     "packed:embeddings",
     "prompts:embeddings",
+    "captures:embeddings",
     "embeddings:gguf"
   ],
   "kernels": [

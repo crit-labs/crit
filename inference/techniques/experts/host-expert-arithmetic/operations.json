@@ -9,7 +9,7 @@
         "path": "inference/techniques/experts/host-expert-arithmetic/code/host_int.cpp",
         "symbol": "detail::int_rows_scalar, quantize_e2m1x2, quantize_int8, swiglu_declared"
       },
-      "verify": "on the target, run the kernel and dot_rows_int (Isa::scalar) on the same matrices and quantized activations: every output bit for bit, and the device quantizers and SwiGLU against quantize_e2m1x2, quantize_int8 and swiglu_declared bit for bit (tests/inference/host_int_cuda_tests.cu shows how). Any difference means a contracted FMA or another order: keep only a kernel that matches",
+      "verify": "on the target, run the kernel and dot_rows_int (Isa::scalar) on the same matrices and quantized activations: every output bit for bit, and the device quantizers and SwiGLU against quantize_e2m1x2, quantize_int8 and swiglu_declared bit for bit (kernels/techniques/experts/int-block-experts/tests/int_block_tests.cu shows how). Any difference means a contracted FMA or another order: keep only a kernel that matches",
       "invariance": "every output bit for bit equal to the CPU rows (dot_rows_int), decode rows and prompt GEMM alike, whatever tokens share a call"
     }
   ]

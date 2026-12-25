@@ -57,14 +57,14 @@
       "knobs": {
         "CHUNK": {"values": [0, 1024, 2048, 4096, 8192, 32768], "default": 0, "order": true,
                   "what": "values a pass step reads; the sums of squares accumulate CHUNK lanes (0: the row's block, its width rounded up to a power of two, in one pass up to 32,768 values, else 4,096 in two passes; a CHUNK at least the row's block: one pass)"},
-        "WARPS": {"values": [0, 4, 8, 16, 32], "default": 0, "order": true, "what": "warps a program (0: 16 in one pass, 8 in two)"},
-        "PDL": {"values": [0, 1, 2, 3], "default": 3, "what": "one-pass rows: programmatic dependent launch on sm_90 and newer (0: none; 1, 2, 3: wait for the kernel before, then let the next start after this program's loads, its stores, or its exit): speed only"}
+        "WARPS": {"values": [0, 4, 8, 16, 32], "default": 0, "order": true, "what": "warps a program (0: 16 in one pass, 8 in two)"}
       },
+      "retired_knobs": {"PDL": "every kernel lets the next launch in before its own wait (crit_kcore.load's gdc_relay): a tuning written with it still loads, the knob dropped"},
       "yardstick": {"library": "FlashInfer gemma_rmsnorm (gemma_fused_add_rmsnorm with a residual, on a BF16 copy of it), the weight in BF16"},
       "bench": "bench.py:LongRows"
     },
     "act-mul": {
-      "what": "activation products (silu_mul, gelu_mul, sigmoid_mul): BLOCK values of one row a program, elementwise; silu_gates (a low-rank mix's activation and gates from one row of its down product) a row a program, on the structure's PDL knob",
+      "what": "activation products (silu_mul, gelu_mul, sigmoid_mul): BLOCK values of one row a program, elementwise; silu_gates (a low-rank mix's activation and gates from one row of its down product) a row a program",
       "call": "silu_mul",
       "rows": [1, 1048576],
       "tune_rows": [1, 8, 64, 512, 4096],
@@ -72,13 +72,11 @@
       "exactness": "row-exact",
       "knobs": {
         "BLOCK": {"values": [256, 512, 1024, 2048, 4096], "default": 1024, "what": "values a program"},
-        "WARPS": {"values": [1, 2, 4, 8, 16], "default": 4, "what": "warps a program"},
-        "PDL": {"values": [0, 1, 2, 3], "default": 0, "what": "programmatic dependent launch on sm_90 and newer (0: none; 1, 2, 3: wait for the kernel before, then let the next start after this program's loads, its stores, or its exit): speed only"}
+        "WARPS": {"values": [1, 2, 4, 8, 16], "default": 4, "what": "warps a program"}
       },
-      "default_rows": [{"rows": [1, 8], "knobs": {"BLOCK": 512, "PDL": 1}},
-                       {"rows": [9, 32], "knobs": {"PDL": 1}},
-                       {"rows": [33, 96], "knobs": {"PDL": 3}},
-                       {"rows": [97, 1048576], "knobs": {"BLOCK": 2048, "WARPS": 8, "PDL": 2}}],
+      "retired_knobs": {"PDL": "every kernel lets the next launch in before its own wait (crit_kcore.load's gdc_relay): a tuning written with it still loads, the knob dropped"},
+      "default_rows": [{"rows": [1, 8], "knobs": {"BLOCK": 512}},
+                       {"rows": [97, 1048576], "knobs": {"BLOCK": 2048, "WARPS": 8}}],
       "yardstick": {"library": "FlashInfer silu_and_mul (its programmatic dependent launch on, as it runs by default)"},
       "bench": "bench.py:ActMul"
     },

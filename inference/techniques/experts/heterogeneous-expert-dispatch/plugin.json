@@ -22,7 +22,8 @@
     "device_slots": {
       "type": "int",
       "default": 64,
-      "min": 0
+      "min": 0,
+      "description": "host form: the most routes of a call the device computes; the others go to the host"
     },
     "resident": {
       "type": "int",

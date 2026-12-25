@@ -711,9 +711,6 @@ class ChunkedPrefillTests(unittest.TestCase):
         finally:
             sys.path.remove(str(code))
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Nvfp4CodecTests(unittest.TestCase):
     def test_codes_scales_ties_and_packing(self):
@@ -1225,3 +1222,7 @@ class TokenSamplingTests(unittest.TestCase):
                     lambda: m.select([float("nan")]), lambda: m.uniform(-1, 0), lambda: m.uniform(0, 0, 1 << 32)):
             with self.assertRaises(ValueError):
                 bad()
+
+
+if __name__ == "__main__":
+    unittest.main()

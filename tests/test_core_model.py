@@ -1324,6 +1324,17 @@ class SafetensorsHeaderTests(SafetensorsFixture):
             self.assertEqual(list(checkpoint.tensors), ["first", "later", "zero"])
             self.assertEqual([t.name for t in checkpoint.shards[0].tensors], ["later", "zero", "first"])
 
+    def test_a_header_crit_writes_reads_as_the_tensors_it_was_given(self):
+        rows = [("a", "BF16", (2, 3), 12), ("none", "F32", (0, 4), 0), ("scale", "F8_E4M3", (), 1)]
+        for metadata in (None, {"format": "pt", "crit": '{"layer": 3}'}):
+            with self.subTest(metadata=metadata):
+                path = self.root / "model.safetensors"
+                path.write_bytes(st.header(rows, metadata) + bytes(13))
+                shard, = st.inspect_model(path).shards
+                self.assertEqual([(t.name, t.dtype, tuple(t.shape), t.nbytes) for t in shard.tensors], rows)
+                self.assertEqual(dict(shard.metadata), metadata or {})
+                self.assertEqual(shard.tensors[0].data_begin % 8, 0)
+
     def test_truncated_huge_or_nonobject_headers_and_unsupported_containers(self):
         path = self.root / "model.safetensors"
         path.write_bytes(b"tiny")

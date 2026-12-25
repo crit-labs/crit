@@ -152,9 +152,7 @@ class StoredMatrices:
 
     def __init__(self, companion, projections, device):
         from ..template.checkpoint import Matrices
-        config = getattr(companion, "config", None) or {}
-        quant = config.get("quantization_config") or (getattr(companion, "text", None) or {}).get("quantization_config")
-        self.matrices = Matrices(companion.ck, projections, quant, device)
+        self.matrices = Matrices(companion.ck, projections, companion.source.quantization, device)
 
     def quantized(self, name):
         """Whether the matrix whose weight is `name` is stored in a format other than 16 bits. A matrix stored in a
@@ -503,10 +501,11 @@ class DFlashHead(FeatureCache):
                                           out_dtype=self.torch.float32)
 
     def _norm_rope_pair(self, q, k, q_weight, k_weight, eps, positions):
-        if not self.m.fused_norms:
+        pair = getattr(self.m.norms, "rms_norm_rope_pair", None)
+        if pair is None:
             return self._norm_rope(q, q_weight, eps, positions), self._norm_rope(k, k_weight, eps, positions)
-        return self.m.norms.rms_norm_rope_pair(q, k, q_weight, k_weight, eps, positions, self.freqs,
-                                               scale=self.rope_scale, out_dtype=self.torch.float32)
+        return pair(q, k, q_weight, k_weight, eps, positions, self.freqs, scale=self.rope_scale,
+                    out_dtype=self.torch.float32)
 
     def _conv(self, h, dynamic, base, group):
         if not self.fused_conv:

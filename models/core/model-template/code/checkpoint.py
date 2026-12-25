@@ -1,20 +1,18 @@
-"""The checkpoint a composed model reads: its safetensors headers, its tensors read one at a time onto a device, and
-its matrices as the projections and experts slots load them (stored as they are: bf16, fp8 per channel or tensor,
-mxfp8, nvfp4 with its scales decoded where the checkpoint compresses them), several matrices that read the same input
-stacked by output rows into one. A matrix only a drafter reads may be stored in a format the slots do not take (FP8 in
-blocks, as an NVFP4 checkpoint keeps its MTP layer's experts): it is re-encoded at load (crit_plugins.encodings), and
-the stored target verifies every draft."""
-import json
+"""The checkpoint a composed model reads: its tensors, which Core's description lists (crit_core.model.open_model: the
+one reader of a checkpoint's files and headers), read one at a time onto a device, and its matrices as the projections
+and experts slots load them (stored as they are: bf16, fp8 per channel or tensor, mxfp8, nvfp4 with its scales decoded
+where the checkpoint compresses them), several matrices that read the same input stacked by output rows into one. A
+matrix only a drafter reads may be stored in a format the slots do not take (FP8 in blocks, as an NVFP4 checkpoint
+keeps its MTP layer's experts): it is re-encoded at load (crit_plugins.encodings), and the stored target verifies every
+draft."""
 import os
 from pathlib import Path
 
+from crit_core.model.safetensors import torch_dtype
 
 BLOCK = 4096        # hold() reads whole blocks, as a direct read asks
 PIECE = 32 << 20    # in pieces of this many bytes, several at once
-# safetensors' dtype names as torch's
-DTYPES = {"F64": "float64", "F32": "float32", "F16": "float16", "BF16": "bfloat16", "F8_E4M3": "float8_e4m3fn",
-          "F8_E5M2": "float8_e5m2", "I64": "int64", "I32": "int32", "I16": "int16", "I8": "int8", "U8": "uint8",
-          "U16": "uint16", "U32": "uint32", "U64": "uint64", "BOOL": "bool"}
+HOST = 16 << 20     # a tensor for host memory is copied there up to this size, a larger one is a view of its file
 
 
 def _uncache(path):
@@ -41,65 +39,26 @@ def _host_buffer(size):
     return mmap.mmap(-1, size)
 
 
-def _read_hint(path):
-    """The names a prefetch hint keeps (Checkpoint._hint_path), or None where there is none that reads."""
-    try:
-        found = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
-    except (OSError, ValueError):
-        return None
-    return frozenset(found["read"]) if isinstance(found, dict) and isinstance(found.get("read"), list) else None
-
-
-def _write_hint(path, names):
-    """Keeps `names` as the hint at `path`, where it differs (written whole or not at all)."""
-    names = sorted(names)
-    if _read_hint(path) == frozenset(names):
-        return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps({"read": names}), encoding="utf-8")
-        temporary.replace(path)
-    except OSError:
-        pass
-
-
 class Checkpoint:
-    """The checkpoint's safetensors headers ({name: TensorInfo}) and its tensors read one at a time onto a device:
-    the shards its index names (model.safetensors.index.json: wherever it keeps them, a tensors/ subfolder too) and
-    the safetensors files beside it that the index does not list (a draft layer stored apart); without an index,
-    every safetensors file of the folder. `names`: the layout's rules for a checkpoint that names its tensors its own
-    way, [[pattern, replacement], ...] regular expressions applied in order to every name (re.sub), so the blocks
-    read it under the names they know; each tensor keeps its bytes where they are. A rule's third entry shifts the
-    number its first group matched (a layer's tensor the checkpoint keeps under the number before)."""
+    """A safetensors checkpoint's tensors, read one at a time onto a device: every one Core's description lists
+    (`headers`: {name: TensorInfo}), wherever the checkpoint keeps it (shards in a subfolder, a draft layer in a file
+    of its own). `names`: the layout's rules for a checkpoint that names its tensors its own way, [[pattern,
+    replacement], ...] regular expressions applied in order to every name (re.sub), so the blocks read it under the
+    names they know; each tensor keeps its bytes where they are. A rule's third entry shifts the number its first
+    group matched (a layer's tensor the checkpoint keeps under the number before). `reads`: the load's reader
+    (LoadContext.reads), which get() takes the tensors from; without one (a planner, a tool) the files' mappings."""
     crit_holds_nothing = True   # its index: host data alone, which unobserve and the census never walk (observe)
 
-    def __init__(self, model, names=None):
-        from safetensors import safe_open
-        from crit_core.model.safetensors import INDEX_NAME, inspect_model, inspect_safetensors
-        self.folder = model = Path(model)
-        self.headers, self.files = {}, {}
+    def __init__(self, model, names=None, reads=None):
+        from crit_core.model import open_model
+        source = open_model(model)
+        if source.format != "safetensors":
+            raise ValueError(f"model-template: no safetensors files in {model}")
+        self.folder, self.headers, self.reads = Path(model), dict(source.tensors), reads
+        self.files = {}   # {shard: its mapping}, opened at the first tensor read through it
         self._held, self._buffer, self._reads = {}, None, {}   # hold(): {name: its offset in the buffer}, shard reads
         self._ahead, self._spare = None, None   # hold_next()'s read in flight; a buffer of the checkpoint's not in use
         self._lent = False   # whether get() lends the tensors held (hold(lend=True))
-        # prefetch(): {name: its offset in the memory}, the memory, whether it is locked with the driver
-        self._fetched, self._prefetched, self._locked = {}, None, False
-        self._wanted, self._used, self._hint = frozenset(), set(), None   # prefetch()'s names, those read, its hint
-        listed = set()
-        if (model / INDEX_NAME).is_file():
-            found = inspect_model(model / INDEX_NAME, header_only=True, reuse=True)
-            self.headers.update(found.tensors)
-            listed = {shard.path for shard in found.shards}
-        for path in sorted(model.absolute().glob("*.safetensors")):
-            if path in listed:
-                continue
-            for tensor in inspect_safetensors(path, header_only=True, reuse=True).tensors:
-                if tensor.name in self.headers:
-                    raise ValueError(f"model-template: {tensor.name} is in {self.headers[tensor.name].shard.name} "
-                                     f"and in {path.name}")
-                self.headers[tensor.name] = tensor
-        if not self.headers:
-            raise ValueError(f"model-template: no safetensors files in {model}")
         self.stored_names = {}   # the names the rules changed: {the blocks' name: the checkpoint's}
         if names:
             from crit_models.names import renamed
@@ -109,8 +68,6 @@ class Checkpoint:
                 raise ValueError(f"model-template: {error}") from None
             self.stored_names = {new: old for new, old in found.items() if new != old}
             self.headers = {new: self.headers[old] for new, old in found.items()}
-        for path in sorted({str(info.shard) for info in self.headers.values()}):
-            self.files[path] = safe_open(path, "pt", device="cpu")
 
     def __contains__(self, name):
         return name in self.headers
@@ -157,103 +114,33 @@ class Checkpoint:
         return tuple(self.headers[name].shape)
 
     def get(self, name, device):
-        info = self.headers[name]
-        at = self._held.get(name)
-        if at is not None:   # held (hold()): its bytes copied out of the checkpoint's memory, which the next hold reuses
-            import torch       # (lent where hold() lends them: the memory itself, at its element alignment)
-            dtype = getattr(torch, DTYPES[info.dtype])
-            flat = torch.frombuffer(self._buffer, dtype=torch.uint8, count=info.nbytes, offset=at)
-            if not self._lent or at % dtype.itemsize:
-                flat = flat.clone()
-            return flat.view(dtype).reshape(tuple(info.shape)).to(device)
-        if name in self._wanted:   # a name prefetch() was asked for, read now: the next load's hint keeps it
-            self._used.add(name)
-        at = self._fetched.get(name)
-        if at is not None:   # prefetched (prefetch()): copied once more for the host, else straight to the device
-            import torch
-            dtype = getattr(torch, DTYPES[info.dtype])
-            flat = self._prefetched[at:at + info.nbytes]
-            if at % dtype.itemsize:   # a tensor off its element alignment in the file
-                flat = flat.clone()
-            flat = flat.view(dtype).reshape(tuple(info.shape))
-            if torch.device(device).type == "cpu":
-                return flat.clone()
-            return flat.to(device, non_blocking=self._locked)   # drop_prefetched waits for the copies
-        return self.files[str(info.shard)].get_tensor(self.stored_names.get(name, name)).to(device)
-
-    def prefetch(self, names, gap=1 << 20, budget=None):
-        """Reads the tensors `names` into host memory of the checkpoint's own at once, in pieces several at a time
-        (crit_plugins.files.read_into), and serves get() of them from it until drop_prefetched(). A model's trunk
-        (its attention, recurrences, norms, shared experts: every weight but the routed experts and the tables kept off
-        the device) is thousands of tensors read one at a time through the shards' mappings otherwise, a page a fault:
-        7 GB of a 35B MoE checkpoint's at about 0.5 GB/s. Tensors less than `gap` bytes apart in a shard are read as one
-        range, the bytes between them too. Each tensor keeps its file offset's alignment. The memory is locked with the
-        driver where there is a CUDA device (crit_plugins.memory.lock_host), so get() copies a tensor to the device
-        as one transfer: from pageable memory the copies took 7 s of the same load. budget: the most host bytes the
-        read may take; a read past it reads nothing, and get() reads the mappings as without prefetch (a host whose
-        memory an experts store is about to fill). Returns the bytes read."""
+        """The tensor `name` as stored, on `device`. It is the caller's own, but for a large one in host memory, a view
+        of its file, and what hold() lends."""
         import torch
-        from crit_plugins.files import read_into
-        from crit_plugins.memory import lock_host
-        self.drop_prefetched()
-        self._wanted, self._used = frozenset(names), set()
-        self._hint = self._hint_path(names)
-        hinted = _read_hint(self._hint)
-        if hinted is not None:   # the names an earlier load of the same tensors read: the rest stay where they are
-            names = [name for name in names if name in hinted]
-        spans = {}
+        info, device = self.headers[name], torch.device(device)
+        dtype = torch_dtype(info.dtype)   # None: one that safetensors alone can tell
+        at, host = self._held.get(name), device.type == "cpu"
+        if at is not None and dtype is not None:   # held (hold()): copied out of the memory the next hold reuses
+            flat = torch.frombuffer(self._buffer, dtype=torch.uint8, count=info.nbytes, offset=at)
+            if not self._lent or at % dtype.itemsize:   # (lent: that memory itself, at the dtype's alignment)
+                flat = flat.clone()
+        elif self.reads is None or dtype is None or host and info.nbytes > HOST:
+            return self._mapping(str(info.shard)).get_tensor(self.stored_names.get(name, name)).to(device)
+        else:
+            flat = self.reads.take(info.shard, info.data_begin, info.nbytes, host=host)
+        return flat.view(dtype).reshape(tuple(info.shape)).to(device)
+
+    def _mapping(self, shard):
+        if shard not in self.files:
+            from safetensors import safe_open
+            self.files[shard] = safe_open(shard, "pt", device="cpu")
+        return self.files[shard]
+
+    def spans(self, names):
+        """Where the tensors `names` lie, in their order, as LoadContext.reads expects them."""
         for name in names:
             info = self.headers[name]
-            if info.nbytes:
-                spans.setdefault(str(info.shard), []).append((info.data_begin, info.data_end, name))
-        plan, where, size = [], {}, 0
-        for path, found in sorted(spans.items()):
-            merged = []
-            for first, end, name in sorted(found):
-                if merged and first <= merged[-1][1] + gap:
-                    merged[-1][1] = max(merged[-1][1], end)
-                else:
-                    merged.append([first, end, []])
-                merged[-1][2].append((name, first))
-            for first, end, members in merged:
-                size = -(-size // 64) * 64 + first % 64   # the range at its file offset's alignment
-                plan.append((path, first, end - first, size))
-                where.update({name: size + begin - first for name, begin in members})
-                size += end - first
-        if budget is not None and size > budget:
-            self._wanted, self._hint = frozenset(), None   # nothing held: the next load's hint stays as it was
-            return 0
-        self._prefetched = torch.empty(size, dtype=torch.uint8)
-        read_into(plan, self._prefetched.numpy(), cached=False)   # held here: the page cache's copy is dropped
-        self._locked = lock_host(self._prefetched)
-        self._fetched = where
-        return sum(span[2] for span in plan)
-
-    def _hint_path(self, names):
-        """Where prefetch() keeps which of `names` a load read (crit's cache), under the tensors' identity: a matrix
-        the projections slot restores from its own cache (a kept re-encoding) is never read, so the next load does
-        not read its gigabytes either. A hint is only that: a name it leaves out is read from the shard's mapping
-        where it is asked for after all, and the hint then takes it again. None where crit's cache is unknown."""
-        try:
-            import hashlib
-            from crit_core import cache_home
-        except ImportError:
-            return None
-        h = hashlib.sha256(json.dumps([str(self.folder.resolve()), self.identity_of(sorted(names))]).encode())
-        return cache_home("model-template", "prefetch") / f"{h.hexdigest()[:32]}.json"
-
-    def drop_prefetched(self):
-        """Ends prefetch(): get() reads the shards' mappings again, and the memory goes (once the copies from it
-        are done). The names the load read are kept as the next load's hint (_hint_path)."""
-        if self._hint is not None and self._wanted:
-            _write_hint(self._hint, self._used)
-        self._wanted, self._used, self._hint = frozenset(), set(), None
-        if self._locked:
-            import torch
-            from crit_plugins.memory import unlock_host
-            torch.cuda.synchronize()
-            unlock_host(self._prefetched)
-        self._fetched, self._prefetched, self._locked = {}, None, False
+            yield str(info.shard), info.data_begin, info.nbytes
 
     def hold(self, prefix, lend=False):
         """Reads the bytes of every tensor named `prefix`... into memory of the checkpoint's own, past the OS's page
@@ -380,36 +267,31 @@ class Checkpoint:
             self._ahead["thread"].join()
             self._ahead = None
         self.release()
-        self.drop_prefetched()
         for reads in self._reads.values():
             reads.close()
         self._reads, self._buffer, self._spare = {}, None, None
         self.files.clear()
 
 
-def open_checkpoint(model, config, layout=None):
-    """(checkpoint, its Matrices class): the safetensors files (renamed by the layout's `names`), or a GGUF read under
-    the same names by the entry the layout's `gguf` gives its architecture (gguf.py)."""
-    from .gguf import GgufCheckpoint, GgufMatrices, is_gguf
+def open_checkpoint(model, config, layout=None, reads=None):
+    """(checkpoint, its Matrices class): the safetensors files (renamed by the layout's `names`, read by the load's
+    `reads`), or a GGUF read under the same names by the entry the layout's `gguf` gives its architecture (gguf.py)."""
+    from crit_core.model import open_model
     layout = layout or {}
-    if is_gguf(model):
+    if open_model(model).format == "gguf":
+        from .gguf import GgufCheckpoint, GgufMatrices
         return GgufCheckpoint(model, config, layout), GgufMatrices
-    return Checkpoint(model, layout.get("names")), Matrices
+    return Checkpoint(model, layout.get("names"), reads), Matrices
 
 
-def stop_tokens(model, config):
-    """The checkpoint's end tokens: generation_config.json's eos_token_id (a GGUF's as Core derives it), else
-    config.json's."""
-    from .gguf import generation_ends, is_gguf
-    model = Path(model)
-    generation = model / "generation_config.json"
-    eos = json.loads(generation.read_text(encoding="utf-8")).get("eos_token_id") if generation.is_file() else None
-    if eos is None and is_gguf(model):
-        eos = generation_ends(model)
+def stop_tokens(whole):
+    """The checkpoint's end tokens: generation_config.json's eos_token_id, else config.json's. whole: its config and
+    its description files (ComposedModel.whole)."""
+    eos = (whole.json("generation_config.json") or {}).get("eos_token_id")
     if eos is None:
         from crit_core.model.config import parse_model_config
-        return sorted(set(parse_model_config(config).eos_token_ids))   # the text section's, else the root's
-    return sorted(set(eos if isinstance(eos, list) else [eos])) if eos is not None else []
+        eos = list(parse_model_config(whole.config).eos_token_ids)   # the text section's, else the root's
+    return sorted(set(eos if isinstance(eos, list) else [eos]))
 
 
 class Matrices:
@@ -424,31 +306,26 @@ class Matrices:
     def has(self, base):
         return self.parts(self.ck.headers, base, self.quant) is not None
 
-    def _mx(self, p):
-        """Whether an FP8 matrix with block scales is MXFP8: one E8M0 exponent byte per 32 inputs of each row."""
-        return (p.scale_granularity == "block" and tuple(p.block or ()) == (1, 32)
-                and self.ck.headers[p.scales].dtype == "U8")
-
-    def format(self, base):
-        """The format name `base` loads as (bf16, fp8:channel, fp8:tensor, mxfp8, nvfp4), read from the headers
-        alone."""
+    def _matrix(self, base):
+        """How the checkpoint stores matrix `base` (Core's StoredMatrix, whose `format` names it), read from the
+        headers alone. KeyError where it stores none, ValueError for one no engine runs as it is stored."""
         p = self.parts(self.ck.headers, base, self.quant)
         if p is None:
             raise KeyError(f"model-template: no matrix {base} in the checkpoint")
-        if p.scheme == "plain":
-            return "bf16"
-        if p.scheme == "fp8":
-            return {"row": "fp8:channel", "tensor": "fp8:tensor"}.get(p.scale_granularity,
-                                                                         "mxfp8" if self._mx(p) else "fp8:block")
-        return p.scheme
+        if p.format is None:
+            raise ValueError(f"model-template: {base} is FP8 with E8M0 scales other than MXFP8's (one per 32 inputs of "
+                             "each row), which no engine runs as stored")
+        return p
+
+    def format(self, base):
+        """The format name `base` loads as (bf16, fp8:channel, fp8:tensor, fp8:block, mxfp8, nvfp4)."""
+        return self._matrix(base).format
 
     def stored(self, base, device=None, index=None):
         """(format, tensors) of matrix `base` as the projections slot's load takes them, on `device` (the model's
         by default); `index`: of a stack of matrices stored as one tensor ([experts][out][in]), matrix `index`."""
         torch, ck = self.torch, self.ck
-        p = self.parts(ck.headers, base, self.quant)
-        if p is None:
-            raise KeyError(f"model-template: no matrix {base} in the checkpoint")
+        p = self._matrix(base)
         device = self.device if device is None else device
         if index is None:
             get = lambda name: ck.get(name, device)  # noqa: E731
@@ -466,17 +343,17 @@ class Matrices:
                     cache[name] = ck.get(name, "cpu")
                 found = cache[name]
                 return (found[index] if found.dim() and found.shape[0] == stack[0] else found).contiguous().to(device)
-        if p.scheme == "plain":
-            return "bf16", {"weight": get(p.codes).to(torch.bfloat16)}
-        if p.scheme == "fp8":
-            if p.scale_granularity == "row":
-                return "fp8:channel", {"weight": get(p.codes), "scale": get(p.scales).float().reshape(-1)}
-            if p.scale_granularity == "tensor":
-                return "fp8:tensor", {"weight": get(p.codes), "scale": get(p.scales).float().reshape(())}
-            if self._mx(p):
-                return "mxfp8", {"weight": get(p.codes), "scale": get(p.scales)}
-            # FP8 in blocks (a multiplier per b0 x b1 block): the projections slot loads it as stored (fp8-block-rows)
-            return "fp8:block", {"weight": get(p.codes), "scale": get(p.scales).float(), "block": tuple(p.block)}
+        fmt = p.format
+        if fmt == "bf16":
+            return fmt, {"weight": get(p.codes).to(torch.bfloat16)}
+        if fmt == "fp8:channel":
+            return fmt, {"weight": get(p.codes), "scale": get(p.scales).float().reshape(-1)}
+        if fmt == "fp8:tensor":
+            return fmt, {"weight": get(p.codes), "scale": get(p.scales).float().reshape(())}
+        if fmt == "mxfp8":
+            return fmt, {"weight": get(p.codes), "scale": get(p.scales)}
+        if fmt == "fp8:block":   # a multiplier a block: the projections slot loads it as stored (fp8-block-rows)
+            return fmt, {"weight": get(p.codes), "scale": get(p.scales).float(), "block": tuple(p.block)}
         g = self._divisor(p, get)
         if p.scale_encoding == "csf":   # ModelOpt's compressed scales: E4M3 bytes again, as an uncompressed one stores
             from crit_core.model.schemes import CSF_EXCEPTIONS
@@ -489,7 +366,7 @@ class Matrices:
         if p.input_scale is not None:
             i = get(p.input_scale).float().reshape(())
             found["input_scale"] = i if p.input_divides else 1.0 / i
-        return "nvfp4", found
+        return fmt, found
 
     def _divisor(self, p, get):
         """An NVFP4 matrix's global scale as the projections slot takes it: the divisor of code * scale."""
@@ -654,7 +531,7 @@ class Matrices:
         key = self._key(bases, rows)
         if key is None:
             return None
-        shapes = [self.ck.shape(self.parts(self.ck.headers, b, self.quant).codes) for b in bases]
+        shapes = [self._matrix(b).shape for b in bases]
         if any(len(shape) != 2 or shape[1] != shapes[0][1] for shape in shapes):
             return None
         total = sum(shape[0] for shape in shapes)
@@ -678,7 +555,7 @@ class Matrices:
             return None
         names = []
         for base in bases:
-            p = self.parts(self.ck.headers, base, self.quant)
+            p = self._matrix(base)
             names += [n for n in (p.codes, p.scales, p.global_scale, p.global_denominator, p.input_scale) if n]
         return {"tensors": identity(names), "rows": rows}
 
@@ -700,10 +577,7 @@ class Matrices:
 
     def rows(self, base):
         """The output rows of matrix `base`."""
-        p = self.parts(self.ck.headers, base, self.quant)
-        if p is None:
-            raise KeyError(f"model-template: no matrix {base} in the checkpoint")
-        return p.shape[0]
+        return self._matrix(base).shape[0]
 
     def stacked_expert(self, gate_up, down, index, interleaved=False, device=None):
         """(format, gate_up, down) of expert `index` of experts stored as two stacks, gate_up [experts][2 * inter][in]

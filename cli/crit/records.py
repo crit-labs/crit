@@ -48,6 +48,17 @@ def verification_scope():
         _verification_cache.reset(token)
 
 
+def scope_cache(kind, key, make):
+    """What the running verification scope keeps of `kind` under `key`, made by make() when it is first asked for;
+    outside a scope a new one each time. For what cannot change within a scope, or only grow."""
+    cache = _verification_cache.get()
+    if cache is None:
+        return make()
+    if (kind, key) not in cache:
+        cache[kind, key] = make()
+    return cache[kind, key]
+
+
 _clock = threading.Lock()
 _latest = [None]
 

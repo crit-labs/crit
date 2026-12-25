@@ -126,7 +126,6 @@ class Host:
         self.pools = {}
         self.host_limit, self.device_limit = self.pool.host_limit, self.pool.device_limit
         self.engine = self.context = self.identity = None
-        self.facts = None  # the loaded engine's facts for Eval (crit_core.serving.engine_facts)
         self.limits = None  # the loaded engine's limits: the same candidate at other limits is built again
         self.configuration = None  # and its configuration: another one (an ablation's variant) is built again too
         self.blocked = False
@@ -184,7 +183,7 @@ class Host:
                 "engine_loads": self.loads, "active_requests": self.active,
                 **({"last_close": self.last_close} if self.last_close is not None else {}),
                 **({"start": self.start} if self.start is not None else {}),
-                "max_concurrent_requests": self.capacity, "engine_facts": self.facts,
+                "max_concurrent_requests": self.capacity, "engine_facts": engine_facts(self.engine),
                 **({"device_free_bytes": free} if free is not None else {}), **extra}})
 
     def detach(self):
@@ -204,7 +203,7 @@ class Host:
                     self.last_close = close_outcome(report, self.closes)
                 self.blocked = True
                 raise
-            self.engine = self.context = self.identity = self.facts = self.limits = self.configuration = None
+            self.engine = self.context = self.identity = self.limits = self.configuration = None
 
     def attach(self, spec):
         if self.blocked:
@@ -301,7 +300,6 @@ class Host:
                 self.detach()  # close the constructed engine and its context before rejecting
                 raise ValueError(problem)
         self.identity, self.limits, self.configuration = identity, spec.get("limits", {}), spec.get("configuration")
-        self.facts = engine_facts(self.engine)
         self.start = start_report(process, files, time.monotonic() - began - files, self.engine, not loaded,
                                   close_seconds, free_seconds)
         self.loads += 1

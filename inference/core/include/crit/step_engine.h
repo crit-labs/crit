@@ -47,7 +47,9 @@ struct StepRow {
 // token), the tokens produced, whether prefill is complete, for a decode row the drafts its round verified plus
 // one (0: not reported), and the prompt tokens the row holds in a prefill pass after the step (Progress::pass_tokens:
 // an engine that declares "prefill_pass_tokens" and "prefill_pass_steps" may work on a span of the prompt over
-// several steps and report its tokens consumed in the step that ends the pass). The tokens go to tokens[row * max_row_tokens ...]; with token log-probabilities, each token's
+// several steps and report its tokens consumed in the step that ends the pass; one that declares "decode_pass_steps"
+// may report no token for a decode row over that many steps in a row, and the tokens those passes computed together in
+// the step that ends them). The tokens go to tokens[row * max_row_tokens ...]; with token log-probabilities, each token's
 // into logprobs[row * max_row_tokens + i] and its alternatives into top_ids/top_logprobs[(row * max_row_tokens + i) *
 // max_top_logprobs ...], ranked as Core's TokenLogprob rows are.
 struct StepProgress {
@@ -56,9 +58,9 @@ struct StepProgress {
     std::uint32_t pass_tokens = 0;
 };
 // Core's CommitDecision for one row of the last step: the tokens Core kept (stops and the output limit trim them),
-// whether the request ends or was cancelled (or failed). Core runs one step at a time, so every step it ran is kept,
-// or its request ends and retire() drops the sequence. A model need not undo a step (a replayed prompt chunk's state
-// written in place, crit_plugins.prompt_graphs).
+// whether the request ends or was cancelled (or failed). Every step Core ran is kept, or its request ends and retire()
+// drops the sequence. A model need not undo a step (a replayed prompt chunk's state written in place,
+// crit_plugins.prompt_graphs).
 struct StepDecision {
     std::uint64_t session = 0;
     std::uint32_t accepted = 0;
@@ -104,8 +106,8 @@ struct StepRounds {
     const std::uint64_t* slot_session = nullptr;
     // [3], written by Core: rows and width of the last step's round, and 1 when it ran natively.
     std::uint32_t* last = nullptr;
-    // Optional [3], written by Core: native rounds run, the rows they ran, and how many of those rounds ran the
-    // log-probability form.
+    // Optional [4], written by Core: native rounds run, the rows they ran, how many of those rounds ran the
+    // log-probability form and how many Core launched ahead (`ahead`).
     std::uint64_t* runs = nullptr;
     // Optional, written by each log-probability round with its block (null: a request asking for log-probabilities
     // decodes through `step`): each slot's log-probability of the round's emitted tokens, [max_rows][widest + 1]
@@ -135,6 +137,26 @@ struct StepRounds {
     std::uint32_t max_buckets = 0;
     int (*launch_packed)(void* user, std::uint32_t rows, std::uint32_t width, std::uint32_t logprobs,
                          std::uint32_t bucket) = nullptr;
+    // Optional: the rounds number their results (null: Core takes a round's after `wait`). The results lie in two
+    // halves of host memory: the block and the log-probability buffers above are the first half's, and the second's lie
+    // half_bytes past them. A round writes its results into the half its number's parity names, and then its number,
+    // one more than the round's before (whoever launched that one), into the first of the half's own three words:
+    // number[0] in the first half. Core waits for the number, so it reads a round's results while the next round runs.
+    // The other two words are the round's times on the device's clock, in ns: how long the device stood still between
+    // the round before it and this one, and how long this one ran (0: not timed). running(user) says whether the
+    // rounds' stream has work left: 1 it has, 0 none, negative on a failure; Core asks while a number is overdue.
+    const std::uint64_t* number = nullptr;
+    std::uint64_t half_bytes = 0;
+    int (*running)(void* user) = nullptr;
+    // 1, for rounds that number their results: Core may launch the same rows' next round before the one it waits for
+    // ends, so that the device goes from one to the other. It does where the rows go on whatever the round gives them
+    // (each has more output left than the round has columns; one that meets a stop token has a round run for nothing,
+    // so the device has first stood still between each row's rounds for as long as one runs) and nothing else waits for
+    // the engine, at the widths as the engine wrote them last; never a packed round, rounds that are not timed, after a
+    // round with a constrained row, or with replay_exact. Every callback still runs with the device idle, the rows then
+    // up to one round past the tokens Core gave them: that round's are Core's next step. `commit` follows a native
+    // round only when it ran a constrained row: of a row that ends the engine hears by `retire`.
+    std::uint32_t ahead = 0;
 };
 
 // Every callback but release returns 0 on success; any other value fails the engine, with error()'s message. Optional
@@ -184,13 +206,14 @@ struct StepCallbacks {
 //   int crit_rounds_cuda_launch_packed(void* user, uint32_t rows, uint32_t width, uint32_t logprobs, uint32_t bucket)
 //                                                                            // a StepRounds::launch_packed
 //   int crit_rounds_cuda_wait(void* user)                                    // a StepRounds::wait
+//   int crit_rounds_cuda_running(void* user)                                 // a StepRounds::running
 //   void crit_rounds_cuda_close(void* user)
 //   int crit_rounds_cuda_error(char* out, int capacity)                      // the last failure's message
 // graphs[(rows - 1) * (max_width + 1) + width] is a plain round's CUgraphExec (0: none), logprob_graphs the same table
 // of the log-probability rounds (null: none; an engine whose rounds have one form gives its graphs twice), and stream a
 // CUstream, as a framework reports them (torch.cuda.CUDAGraph's raw_cuda_graph_exec(), torch.cuda.Stream's
-// cuda_stream). launch replays the form's graph on the stream; wait synchronizes the stream. open returns null when
-// the driver or a symbol is missing. crit_rounds_cuda_packed registers packed rounds (ragged verify):
+// cuda_stream). launch replays the form's graph on the stream; wait synchronizes the stream, running queries it. open
+// returns null when the driver or a symbol is missing. crit_rounds_cuda_packed registers packed rounds (ragged verify):
 // graphs[((rows - 1) * (max_width + 1) + width) * max_buckets + bucket] (0: none), logprob_graphs the same (null:
 // none); launch_packed replays one.
 

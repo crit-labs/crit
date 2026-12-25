@@ -39,10 +39,6 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("fp4_layer(Tensor ids, Tensor? slots, int experts, Tensor x, int top, Tensor store, int[] layout, "
           "Tensor! item_slot, Tensor! item_routes, Tensor! item_count, Tensor! codes, Tensor! scales, Tensor! h_codes, "
           "Tensor! h_scales, Tensor! y, Tensor! sync) -> ()");
-  ops.def("fp4_layer_routed(Tensor logits, Tensor? bias, int softmax, int before, int renormalize, float epsilon, "
-          "float floor, float scaling, int round, Tensor! ids, Tensor! weights, Tensor? slots, Tensor x, int top, "
-          "Tensor store, int[] layout, Tensor! item_slot, Tensor! item_routes, Tensor! item_count, Tensor! codes, "
-          "Tensor! scales, Tensor! h_codes, Tensor! h_scales, Tensor! y, Tensor! sync) -> ()");
   ops.def("fp4_rows(Tensor rows, int div, Tensor item_slot, Tensor item_routes, Tensor item_count, int terms, "
           "Tensor! codes, Tensor! scales, Tensor! rcp) -> ()");
   ops.def("fp4_gate_up_rows(Tensor codes, Tensor scales, Tensor rcp, int terms, Tensor store, int[] layout, "
@@ -68,7 +64,6 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("fp4_gate_up", torch::kCUDA, &fp4_gate_up);
   ops.impl("fp4_down", torch::kCUDA, &fp4_down);
   ops.impl("fp4_layer", torch::kCUDA, &fp4_layer);
-  ops.impl("fp4_layer_routed", torch::kCUDA, &fp4_layer_routed);
   ops.impl("fp4_rows", torch::kCUDA, &fp4_rows);
   ops.impl("fp4_gate_up_rows", torch::kCUDA, &fp4_gate_up_rows);
   ops.impl("fp4_down_rows", torch::kCUDA, &fp4_down_rows);

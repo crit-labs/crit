@@ -1,13 +1,13 @@
 # crit API
 
-`crit_api` is `crit serve`: it loads one sealed candidate engine, keeps it resident and answers
-HTTP requests until stopped. Any OpenAI client can use the engine, and the same engine also speaks
+`crit_api` is `crit serve`: it loads an engine (a run's sealed candidate, or an engine's route for the model a request
+names), keeps it resident and answers HTTP requests until stopped. Any OpenAI client can use the engine, and the same engine also speaks
 the Anthropic Messages, OpenAI Responses and `/api/chat` APIs. `crit run ... eval` measures every
 candidate through this server, so what Eval reports is what clients get. The full reference is
 [Serving](../docs/SERVING.md).
 
 ```sh
-python -m pip install -e .        # from the crit checkout
+python -m pip install -e inference/core/python -e models/core/python -e .        # from the crit checkout
 crit serve --workspace /path/to/runs
 # Serving RUN_ID/CANDIDATE_ID at http://127.0.0.1:8000/v1
 ```
@@ -35,8 +35,8 @@ reply = client.chat.completions.create(model="default", messages=[{"role": "user
 | Option | Purpose |
 | --- | --- |
 | `--run ID`, `--candidate ID` | Which run and candidate to serve (default: the only run, its selected candidate) |
-| `--models PATH` | Serve several named models from several runs on one server |
-| `--engine OWNER/NAME` | Serve a crit-hub engine `crit pull` installed ([Installed engines](../docs/SERVING.md#installed-engines)) |
+| `--engine ENGINE` | Serve an engine without a run, every model it has a route for: its folder, or `OWNER/NAME` in the engine store, where `crit pull` installs crit-hub's ([an engine of routes](../docs/SERVING.md#an-engine-of-routes)) |
+| `--models PATH` | Serve several runs and engines, named in a catalog, on one server ([several models](../docs/SERVING.md#several-models-on-one-server)) |
 | `--host`, `--port` | Listen address, default `127.0.0.1:8000` |
 | `--api-key KEY`, `--ssl-certfile PATH` | Require a bearer key; serve HTTPS |
 | `--idle-unload SECONDS` | Free the GPU when idle; the next request loads the engine again |

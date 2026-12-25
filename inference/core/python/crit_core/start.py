@@ -10,10 +10,13 @@ loader times each step of its load and counts what it added to those caches, and
      "plugins": {"<model plugin>": 22.0, "<sampler>": 6.1, ...},   # each plugin's import and factory
      "built": {"crit_kernels": 2, "triton": 14, "plugin_cache": 0},     # new entries in each cache, where it is known
      "carried": {"crit_kernels": 11, "triton": 98},     # new entries copied from the package's compiled kernels
-     "cold": True}                                      # the load built something: a later start reopens it
+     "cold": True,                                      # the load built something: a later start reopens it
+     "reads": {"taken": 521, "ahead": 519, "bytes": 458362908, "waited_s": 0.02},   # tensors the load took from files,
+                                                        # those there before it asked (crit_plugins.load_reads)
+     "prepared": {"<plugin>": {"found": 40}}}           # tensors kept across starts (crit_plugins.prepared)
 
 A start that builds nothing is warm; a warm start that still takes minutes rebuilds or recomputes something it could
-keep. COLD_FOLDERS names the caches; a folder that cannot be found is left out of `built`. An entry copied from the
+keep. cache_folders names the caches; a folder that cannot be found is left out of `built`. An entry copied from the
 compiled kernels the engine's package carries (crit_plugins.kernels.carried) is no build: `carried` counts those
 (only where there are some).
 """
@@ -23,20 +26,15 @@ from pathlib import Path
 
 # A warm start's budget: crit run serve --check and crit Eval say when a start that built nothing took longer.
 WARM_BUDGET_SECONDS = 30.0
-# The cache-home folder of the loads' kept check answers (crit_core.engine.kept_checks).
-LOAD_CHECKS = "load-checks"
 
 
 def cache_folders(plugin_cache=None):
     """name -> the folder of each cache a load may add to: crit's kernels (CRIT_KERNEL_CACHE, else the cache home's),
     Triton's (TRITON_CACHE_DIR, else ~/.triton/cache), torch's extensions (TORCH_EXTENSIONS_DIR, where set or torch's
-    builder is already imported), the load's kept check answers (crit_core.engine.LOAD_CHECKS: a load that writes
-    them ran the sizing requests every later start of the engine skips) and the plugin cache the load is given
-    (None: none)."""
+    builder is already imported) and the plugin cache the load is given (None: none)."""
     from crit_core import cache_home
     found = {"crit_kernels": Path(os.environ.get("CRIT_KERNEL_CACHE") or cache_home("kernels")),
-             "triton": Path(os.environ.get("TRITON_CACHE_DIR") or Path.home() / ".triton" / "cache"),
-             "load_checks": cache_home(LOAD_CHECKS)}
+             "triton": Path(os.environ.get("TRITON_CACHE_DIR") or Path.home() / ".triton" / "cache")}
     extensions = os.environ.get("TORCH_EXTENSIONS_DIR")
     if not extensions:
         try:
@@ -79,12 +77,14 @@ def _entries(folder, nested=False):
 class Start:
     """One load's clock and its caches' entries when it began. lap(name) ends a phase: the seconds since the last lap
     (or the start) are `name`'s; plugin(id, seconds) records one plugin's import and factory; report() is the start
-    as the module describes it."""
+    as the module describes it. load_checks: 1 once the load ran the checks and sizing requests that every later start
+    of the engine takes as done (crit_core.start_record), which counts as built."""
 
     def __init__(self, plugin_cache=None, clock=time.perf_counter):
         self.clock = clock
         self.began = self.last = clock()
         self.phases, self.plugins = {}, {}
+        self.load_checks = 0
         self.folders = cache_folders(plugin_cache)
         self.before = {name: _entries(folder, name in NESTED) for name, folder in self.folders.items()}
 
@@ -104,6 +104,7 @@ class Start:
             copied = {}
         new = {name: _entries(folder, name in NESTED) - self.before[name] for name, folder in self.folders.items()}
         built = {name: len(entries - copied.get(name, set())) for name, entries in new.items()}
+        built["load_checks"] = self.load_checks
         found = {name: len(entries & copied.get(name, set())) for name, entries in new.items()}
         return {"seconds": round(self.clock() - self.began, 3),
                 "phases": {name: round(seconds, 3) for name, seconds in self.phases.items()},

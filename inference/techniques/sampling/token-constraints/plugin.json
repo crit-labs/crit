@@ -9,7 +9,8 @@
   "provides": [
     "sampler:core-law",
     "sampler:constraints",
-    "rounds:sampler"
+    "rounds:sampler",
+    "captures:sampler"
   ],
   "devices": [
     "cuda",

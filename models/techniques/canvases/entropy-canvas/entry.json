@@ -1,0 +1,33 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "entropy-canvas",
+  "category": "canvases",
+  "summary": "A canvas of output tokens denoised together over several passes: the drawn tokens of lowest entropy kept within a bound, the others noise again, each pass conditioned on the expected embeddings of the one before",
+  "provides": {
+    "canvases": [
+      "entropy-canvas"
+    ]
+  },
+  "source": "entropy_canvas",
+  "needs_sources": [
+    "template",
+    "swiglu"
+  ],
+  "path": "models/techniques/canvases/entropy-canvas/README.md",
+  "code_path": "models/techniques/canvases/entropy-canvas/code",
+  "code_files": [
+    {
+      "path": "models/techniques/canvases/entropy-canvas/code/entropy_canvas.py",
+      "purpose": "The canvas rule (its noise, conditioning, acceptance and stop) and its registry (CANVASES)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "pre_norm.weight"
+    ],
+    "config": [],
+    "layout": [
+      "length"
+    ]
+  }
+}

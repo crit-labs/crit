@@ -98,11 +98,10 @@ def positions_of(torch, r, first, last, count):
 def matmul(model, x, matrix, prompt=False):
     """x [n][in] times a matrix the projections slot holds: FP32 [n][out]. prompt: a prompt chunk's rows, one prompt
     call however few (a short chunk's rows the bits of the same rows in a longer one); else a round's draft rows, in
-    decode calls up to the decode rows and one call past them (the drafter's own rows: their bits change no verified
-    token)."""
+    one call too: a decode call where the matrix takes them in one, else a prompt call (the drafter's own rows: their
+    bits change no verified token)."""
     rows, n = model.rows, x.shape[0]
-    groups = [(0, n, True)] if prompt or n > rows.decode_rows else rows.rows(n)
-    return rows.matmul(x.to(model.torch.bfloat16).contiguous(), matrix, groups).float()
+    return rows.matmul(x.to(model.torch.bfloat16).contiguous(), matrix, [(0, n, prompt or n > rows.most(matrix))]).float()
 
 
 def rotate(x, positions, freqs, scale):

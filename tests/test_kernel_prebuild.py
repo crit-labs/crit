@@ -181,7 +181,6 @@ class JobserverTests(unittest.TestCase):
             self.assertEqual(len(seen), 2)
             env = seen[0]
             self.assertNotIn("MAX_JOBS", env, "a ninja given -j does not join the jobserver")
-            self.assertEqual(env["CRIT_KERNEL_SPLIT"], "1", "the slots are files, not nvcc's threads")
             auth = env["MAKEFLAGS"].split("--jobserver-auth=fifo:")[1]
             self.assertEqual(Path(auth).parent, build.cache_root() / ".jobserver")
             self.assertTrue(env["PATH"].startswith(str(kernels._ninja_folder())))

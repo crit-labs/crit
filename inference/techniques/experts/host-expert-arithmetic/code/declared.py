@@ -57,14 +57,17 @@ _CONSTANTS = {}
 
 
 def _constant(name, values, dtype, device):
-    """A constant table on `device`, made once (a host-to-device copy cannot be captured in a CUDA graph)."""
+    """A constant table on `device`, made once."""
     torch = _torch()
     key = (name, str(dtype), str(torch.device(device) if device is not None else "cpu"))
     if key not in _CONSTANTS:
-        _CONSTANTS[key] = torch.tensor(values, dtype=dtype, device=device)
-        if device is not None:   # the process's, for every engine on the device (crit_plugins.lifetime)
+        def made():
+            return torch.tensor(values, dtype=dtype, device=device)
+        if device is None:
+            _CONSTANTS[key] = made()
+        else:   # the process's, for every engine on the device (crit_plugins.lifetime)
             from crit_plugins.memory import of
-            _CONSTANTS[key] = of(device).process("host-expert-arithmetic", f"{name}.{key[1]}", _CONSTANTS[key])
+            _CONSTANTS[key] = of(device).process("host-expert-arithmetic", f"{name}.{key[1]}", made)
     return _CONSTANTS[key]
 
 

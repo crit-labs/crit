@@ -186,6 +186,16 @@ class CloseTests(LifetimeCase):
         self.assertIn("plugin object model (Model) alive, held by module", report["message"])
         self.assertIs(self.memory.leaking, opened)
 
+    def test_a_returned_close_names_the_objects_alive_and_looks_for_no_holder(self):
+        # Finding what holds an object takes a second in a process with transformers loaded: only a leak pays for it.
+        opened = self.opened()
+        model = Model()
+        opened.watch({"model": model})
+        with mock.patch.object(lifetime, "held_by", side_effect=AssertionError("no leak to explain")):
+            report = self.close(opened)
+        self.assertTrue(report["returned"], report["message"])
+        self.assertEqual(report["objects"], [{"name": "model", "type": "Model"}])
+
     def test_a_scratch_a_plugin_made_for_itself_outlives_the_engine_and_the_reopen_refuses(self):
         # The 097f97e0 case (11-23): token-constraints made a scratch of its own, which no close closed: the
         # reopened engine found token-sampling/scratch still held.
@@ -237,23 +247,18 @@ class CloseTests(LifetimeCase):
         if torch is None:
             self.skipTest("torch is not installed")
         opened = self.opened()
-        # A plugin's constant table the process keeps for every engine, in a segment of its own, and the capture
-        # stream's cuBLAS workspaces in the process's pool: made by this engine's load, kept past its close.
+        # A plugin's constant table the process keeps for every engine, in a segment of its own: made by this engine's
+        # load, kept past its close.
         table = self.device.hold(torch.zeros(1024, dtype=torch.float32), 4096)
         self.memory.process("quantized-projections", "e2m1", table)
         at = table.untyped_storage().data_ptr()
-        workspaces = (9, 9)
-        self.memory.pool("captures", "matrix workspaces", workspaces, process=True)
-        workspace = self.device.hold(Graph(), 32 << 20)   # the workspace block itself
-        self.device.segs = [(at, at + (2 << 20), 4096, False, (0, 0)),
-                            (1 << 40, (1 << 40) + (32 << 20), 32 << 20, True, workspaces)]
+        self.device.segs = [(at, at + (2 << 20), 4096, False, (0, 0))]
         self.device.segmented = (2 << 20) - 4096   # the table's segment: torch reserves it whole
         report = self.close(opened)
         self.assertTrue(report["returned"], report["message"])
-        self.assertEqual(report["torch"]["excluded"]["by"],
-                         {"captures/matrix workspaces": 32 << 20, "quantized-projections/e2m1": 4096})
+        self.assertEqual(report["torch"]["excluded"]["by"], {"quantized-projections/e2m1": 4096})
         self.assertEqual(self.memory.report()["process"], ["quantized-projections/e2m1"])
-        del workspace, table
+        del table
 
     def test_a_hosts_device_lease_is_set_aside_by_its_bytes_and_counts_once_unlisted(self):
         # crit serve's model pool keeps a device lease's allocation past the engine that asked for it (the model's,

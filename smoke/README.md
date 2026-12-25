@@ -129,8 +129,8 @@ compare against the long prefill is followed by one against the same tokens pref
 `fault`, and the item names both comparisons. On an engine whose facts say `prefill_continuation` those tokens are
 prefilled in the decode's own chunking (the score request's debug option `prefill_continuation`: the prompt in its
 chunks, then each decoded token a one-token chunk), else as one prompt. A kernel whose rows follow their chunk's tiles
-rounds one prompt apart from one-token chunks, so without the decode's chunking a right engine read as `fault` (a
-`tile_rows` lever, 12-12).
+rounds one prompt apart from one-token chunks, so without the decode's chunking a right engine read as `fault`
+(measured with a `tile_rows` lever).
 
 In the exactness setting `relaxed` a `rounding` verdict passes the test instead, with the measured gap, the limit it
 is over and the suspect plugins in the item ("passed as rounding priced by crit Eval's drift budget in exactness
@@ -165,8 +165,9 @@ when it has neither fault's shape and keeps the top-1 limit:
   operands) chose another top-1 on 15 of 254 rows, over it, and failed; in FP32 it kept 10 and passed.
 
 The item then says how many prefixes passed as rounding and the widest one's measures. A prompt asked `row-exact` or
-higher, `strict`, and `--strict` keep the limit. `crit run ... serve --check` and `crit run ... ablate` pass the run's exactness setting; `crit smoke`
-takes `--exactness` and, without it or a stated label, judges by the levels the engine asks.
+higher, `strict`, and `--strict` keep the limit. `crit run ... serve --check` and `crit run ... ablate` pass the run's
+exactness setting; `crit smoke` takes `--exactness` and, without it or a stated label, judges by the levels the engine
+asks.
 
 An engine without the hook says so in the item, which stays a failure without a verdict. The attention plugin picks
 its reader from the rows it is given, so a one-token prompt chunk may still read the KV as a decode row does; at

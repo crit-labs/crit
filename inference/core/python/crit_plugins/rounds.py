@@ -29,7 +29,8 @@ Two drivers share that round:
              head.commit_round(view)
     count    count_round(view) on every part that has it: each adds its per-row counts into view.counters
     pack     the result block, rows of [n_emitted, n_matched, frontier, tokens (widest + 1), accepted, the engine's
-             counters], to pinned host memory
+             counters], and the log-probabilities to pinned host memory with the round's number
+             (crit_plugins.round_results)
 
 A round's parts are the model, the sampler, the drafter, the head, the verifier, every pool, the plugins of the slots
 the round uses (with parts: an experts plugin that caches) and the extra parts the model registers (extra_parts: a
@@ -52,16 +53,17 @@ inside verify from a TokenRing among its pools.
 
 Widths: a driver captures rounds at several widths (widths=, each in 0 .. widest) and a width policy (width_policy=)
 chooses each round's width from the rounds before it, inside the captured round: it writes the next round's width per
-row count into the driver's width table, which each round's pack copies to host memory with its block, so Core's
-native rounds read it before the next launch (crit_core.native.NativeRounds' widths) and a model's own launches ask
-width(rows). FixedWidth (the default) never changes it; StepWidth steps one captured width up after a round that kept
-every draft and one down after a round that kept fewer; RateWidth picks the width with the most tokens per unit of
-round time from each draft depth's acceptance rate and the rounds' measured times (calibrate()); LoadWidth makes that
-choice from each row's own acceptance, with round costs per context bucket corrected online from the rounds' device
-times (RoundClock), and gives each row a width of its own (row_widths()). The width changes
-which drafts are verified, never what a row emits: greedy rounds emit the target's own greedy tokens at any width, and
-a sampled round's rejection sampling keeps the target's law at any width chosen from the rounds before it (each
-position's draws are keyed by the position, and no draw a choice read is read again).
+row count into the driver's width table, which each round's pack copies to host memory with its block, so Core's native
+rounds read it before the next launch (crit_core.native.NativeRounds' widths; a round launched ahead of the one Core
+waits for runs at the width chosen by the round before that one) and a model's own launches ask width(rows). FixedWidth
+(the default) never changes it; StepWidth steps one captured width up after a round that kept every draft and one down
+after a round that kept fewer; RateWidth picks the width with the most tokens per unit of round time from each draft
+depth's acceptance rate and the rounds' measured times (calibrate()); LoadWidth makes that choice from each row's own
+acceptance, with round costs per context bucket corrected online from the rounds' device times (RoundClock), and gives
+each row a width of its own (row_widths()). The width changes which drafts are verified, never what a row emits: greedy
+rounds emit the target's own greedy tokens at any width, and a sampled round's rejection sampling keeps the target's law
+at any width chosen from the rounds before it (each position's draws are keyed by the position, and no draw a choice
+read is read again).
 
 A row may have a width of its own (bind's and start_row's width): the chain accept keeps at most that many of its
 drafts, so rows of several widths ride one round at the round's width, and a row at width 0, a request that does not
@@ -112,19 +114,23 @@ configured so that it cannot says why in round_problems(packed=True)), as does t
 round_problems(packed=True); else, and for a verifier that accepts on the device (trees keep their own packing), the
 driver runs rectangular rounds and names why (packed_refused, the facts' rounds.packed).
 """
-import gc
+from contextlib import contextmanager, nullcontext
 import inspect
 import os
 import sys
 import threading
 import time
-import warnings
 
 from .device import RoundBatch
-from .contracts import policy_slot
+from .contracts import called_slots
+from .extensions import core_extension
+from .graphs import Capturing
 from .manifest import PluginError
-from .memory import of as memory_of
+from .memory import lasting
+from .round_results import RoundResults
+from . import read_ahead
 
+CAPTURES = "CRIT_CAPTURES"                     # when an engine captures its rounds (captures())
 MODES = ("greedy", "sampled", "replay", "forced")
 FOLLOW = {None: 0, "replay": 1, "forced": 2}   # a row's own continuation inside a greedy or sampled round
 WARM_SECONDS = 0.5                             # rounds replayed before calibrate() times any (times_in_turn)
@@ -136,22 +142,6 @@ PACKED = ("rounds", "columns", "full_columns")  # the packed rounds' telemetry: 
 # facts under those names).
 HEAD = ("n_emitted", "n_matched", "frontier")
 
-_CAPTURE_STREAMS = {}   # device -> the one stream every round driver of the process captures on
-_WORKSPACE_POOLS = {}   # device -> the memory pool the capture stream's cuBLAS workspaces are made in, for the process
-
-
-def capture_stream(device):
-    """The stream round drivers capture their rounds on, one per device for the process: a stream's first matrix
-    multiply gives it cuBLAS workspaces of its own, which a new stream per capture would hold once per captured round."""
-    import torch
-    device = torch.device(device)
-    if device not in _CAPTURE_STREAMS:
-        _CAPTURE_STREAMS[device] = torch.cuda.Stream(device)
-    return _CAPTURE_STREAMS[device]
-
-
-FULL_COLLECTION_S = 30.0   # collect_before_capture: a full collection at most this often
-
 
 def captures():
     """When Rounds.native_rounds captures the graphs Core launches: "load" (default), before the engine opens, or
@@ -159,71 +149,12 @@ def captures():
     decode step runs through the model's step(), its rounds eager, one capture at a time between the engine's
     callbacks, and Core runs native rounds once all are captured. The engine is ready sooner by the captures' time
     (40 rounds of a 35B MoE engine: about 10 s) and decodes slower until they are done."""
-    found = os.environ.get("CRIT_CAPTURES", "load")
+    found = os.environ.get(CAPTURES, "load")
     if found not in ("load", "background"):
-        raise PluginError(f"CRIT_CAPTURES is load or background, not {found!r}")
+        raise PluginError(f"{CAPTURES} is load or background, not {found!r}")
     return found
-_FULL_COLLECTED = [None]
 
 
-def warm_ups(captured):
-    """The eager runs before a capture: two before a driver's first (what runs once at a first call, a kernel's
-    compile or a library's handle, then the caching allocator's blocks for every intermediate settled), one after
-    (each capture's own shapes once: a round's forms and row counts, a prompt bucket). A second run of each cost an
-    engine's load seconds (a MoE engine: about 5 s of its rounds' captures) and gave the capture nothing the first
-    did not."""
-    return 1 if captured else 2
-
-
-def collect_before_capture():
-    """The garbage collection before a capture (gc is off inside it: a collection there frees what dead cycles held,
-    pinned host memory among it, which breaks the next capture's flush of torch's host cache): a full collection
-    where none ran within FULL_COLLECTION_S, else the young generations only. A full one walks every object of the
-    process, about 150 ms beside an engine's load; a load captures dozens of graphs one after another, whose own
-    garbage (their warm-ups') is young. A dead cycle in the old generation, left between two captures, is collected
-    after them, never inside one."""
-    now = time.monotonic()
-    if _FULL_COLLECTED[0] is None or now - _FULL_COLLECTED[0] > FULL_COLLECTION_S:
-        gc.collect()
-        _FULL_COLLECTED[0] = time.monotonic()
-    else:
-        gc.collect(1)
-
-
-def capture_workspaces(stream):
-    """Give `stream` (the capture stream) fresh cuBLAS workspaces for the calling thread, made in a memory pool kept for
-    them for the process: called just before each capture on it (a round's, a prompt chunk's), after its warm-ups.
-
-    A captured graph keeps the address of the cuBLAS workspace its matrix products ran with (torch keeps one per handle,
-    a thread's, and stream, and its cuBLASLt products use it too), and torch frees every workspace of a stream when a
-    graph captured on that stream is destroyed (CUDAGraph.reset). Every capture shares the capture stream, so one
-    engine's graphs going (an engine closed in a process that keeps another) freed the workspace the other engine's
-    graphs still write: its memory went to other tensors, or back to the driver, and the next replay wrote there. Made
-    in this pool, a workspace a reset frees goes back to the pool, where nothing is made but the next capture's
-    workspaces (the same block again), so no graph's workspace is ever another tensor's memory, whichever graph goes
-    first. The stream's workspaces are dropped first the way a reset drops them, by resetting an empty capture on it:
-    torch's own clear (torch._C._cuda_clearCublasWorkspaces) frees every stream's, which graphs captured elsewhere may
-    hold."""
-    import torch
-    device = stream.device
-    pool = _WORKSPACE_POOLS.get(device)
-    if pool is None:
-        pool = _WORKSPACE_POOLS[device] = torch.cuda.MemPool()
-        memory_of(device).pool("captures", "matrix workspaces", pool.id, process=True)
-    empty = torch.cuda.CUDAGraph()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")   # torch warns that the capture is empty
-        with torch.cuda.stream(stream):
-            empty.capture_begin(capture_error_mode="thread_local")
-            empty.capture_end()
-    empty.reset()
-    operand, product = torch.zeros(2, 2, device=device), torch.empty(2, 2, device=device)
-    with torch.cuda.use_mem_pool(pool, device), torch.cuda.stream(stream):
-        torch.mm(operand, operand, out=product)   # allocates nothing but the workspace
-    return pool
-
-
-# The slots a round driver holds in a role of its own (their plugins, or the pools they made, are its parts already).
 # The slots whose plugins the round driver holds in roles of its own; beside them, every slot whose device form
 # returns a pool a round fact lives on (a recurrence's state pool: pool_slots).
 ROLE_SLOTS = ("model", "sampler", "drafter", "verifier", "kv_cache")
@@ -243,6 +174,10 @@ def pool_slots(parts):
 NONFINITE = "nonfinite"
 
 
+class _Stopped(BaseException):
+    """The engine closes: the captures still to come are left out (Rounds._native_later)."""
+
+
 class RoundsRefused(PluginError):
     """A selection whose plugins cannot run inside a captured round: the model decodes through step()."""
 
@@ -250,6 +185,15 @@ class RoundsRefused(PluginError):
 def round_fact(slot):
     """The fact a slot's plugin provides when its device form runs inside a captured round."""
     return {"drafter": "draft:device", "verifier": "verify:device"}.get(slot, "rounds:" + slot)
+
+
+def round_slots(parts, uses=None, drafts=True):
+    """The slots a round calls: those of the model's verify (`uses`, by default every filled computing slot), the
+    sampler and, where it drafts, the drafter."""
+    if parts is None:
+        return []
+    return list(dict.fromkeys(called_slots(parts, uses) + ["sampler"] + (
+        ["drafter"] if drafts and parts.plugin("drafter") else [])))
 
 
 def round_problems(parts, uses=None, drafts=True, packed=False):
@@ -260,10 +204,8 @@ def round_problems(parts, uses=None, drafts=True, packed=False):
     when none) gives none. A tree drafter needs its verifier's accept_device (verify:device) and the attention
     plugin's ancestor masks (attention:tree); a chain needs neither, Core's chain accept stands in. packed: also why
     the verify cannot run packed rows (packed_problems)."""
-    uses = _verify_slots(parts, uses)
-    wanted = list(dict.fromkeys(list(uses) + ["sampler"] + (["drafter"] if drafts and parts.plugin("drafter") else [])))
     problems = []
-    for slot in wanted:
+    for slot in round_slots(parts, uses, drafts):
         plugin = parts.plugin(slot)
         if plugin is None:
             problems.append(f"no plugin fills {slot}, which the round calls")
@@ -286,13 +228,6 @@ def round_problems(parts, uses=None, drafts=True, packed=False):
     return problems
 
 
-def _verify_slots(parts, uses):
-    """The slots the model's verify calls: `uses`, by default every filled computing slot."""
-    if uses is not None:
-        return list(uses)
-    return [slot for slot in parts.slots() if parts.plugin(slot) and slot != "model" and not policy_slot(parts, slot)]
-
-
 def packed_fact(slot):
     """The fact a slot's plugin provides when its device form verifies a packed round's rows (one per slot, as
     rounds:<slot>: an engine has each fact once)."""
@@ -304,7 +239,7 @@ def packed_problems(parts, uses=None):
     slot of `uses` (as round_problems') whose plugin provides no packed:<slot> (its device form is not known to read
     rows of their own column counts), or says why not as configured through round_problems(packed=True)."""
     problems = []
-    for slot in _verify_slots(parts, uses):
+    for slot in called_slots(parts, uses):
         plugin = parts.plugin(slot)
         if plugin is None or slot in ("sampler", "drafter", "verifier"):
             continue   # round_problems names a missing one; these run on the round's rectangular views
@@ -317,10 +252,11 @@ def packed_problems(parts, uses=None):
     return problems
 
 
-def _own_problems(parts, slot, plugin, packed=False):
+def _own_problems(parts, slot, plugin, packed=False, prompt=False):
     """The reasons the plugin filling `slot` gives (its optional round_problems(); packed: round_problems(packed=True)
-    where it takes the keyword, the reasons it cannot verify packed rows), asked of the plugin itself, past the
-    loader's counting proxy."""
+    where it takes the keyword, the reasons it cannot verify packed rows; prompt: round_problems(prompt=True) where it
+    takes the keyword, the reasons its prompt form cannot run inside a captured prompt chunk, else round_problems()),
+    asked of the plugin itself, past the loader's counting proxy."""
     from .observe import unwrap
     found = parts.get(slot) if callable(getattr(parts, "get", None)) else None
     ask = _method(unwrap(found) if found is not None else None, "round_problems")
@@ -328,7 +264,7 @@ def _own_problems(parts, slot, plugin, packed=False):
         return []
     if packed:
         return _reasons(ask(packed=True), plugin) if _takes(ask, "packed") else []
-    return _reasons(ask(), plugin)
+    return _reasons(ask(prompt=True) if prompt and _takes(ask, "prompt") else ask(), plugin)
 
 
 def _reasons(reasons, plugin):
@@ -771,7 +707,7 @@ class RoundClock:
         self.torch = torch
         self.stamps = torch.zeros(2, dtype=torch.int64, device=device)
         self.ms = torch.zeros(1, dtype=torch.float64, device=device)
-        self.module = _clock_module()
+        self.module = core_extension("crit_round_clock")
 
     @staticmethod
     def available(device):
@@ -779,69 +715,12 @@ class RoundClock:
             import torch
             if torch.device(device).type != "cuda" or getattr(torch.version, "hip", None):
                 return False   # another backend's timer is its own: no clock here
-            return _clock_module() is not None
+            return core_extension("crit_round_clock") is not None
         except Exception:   # noqa: BLE001 - no CUDA build here: no clock
             return False
 
     def stamp(self, index):
         self.module.stamp(self.stamps, self.ms, int(index))
-
-
-_BUILT = {}
-
-
-# Core's own CUDA extensions: name -> their sources beside this module, the kernels (.cu, the CUDA compiler) apart
-# from the torch module (.cpp, the host compiler: torch's extension headers through the CUDA compiler took a minute).
-CORE_EXTENSIONS = {"crit_round_clock": ("round_clock.cu", "round_clock_module.cpp"),
-                   "crit_round_steps": ("round_steps.cu", "round_steps_module.cpp")}
-
-
-def _core_extension(name):
-    """One of Core's own CUDA extensions (CORE_EXTENSIONS), built once a process, or None where it does not build."""
-    if name not in _BUILT:
-        from pathlib import Path
-        from .native import NativeUnavailable, extension
-        here = Path(__file__).resolve().parent
-        try:
-            _BUILT[name] = extension(name, [here / source for source in CORE_EXTENSIONS[name]])
-        except NativeUnavailable:
-            _BUILT[name] = None
-    return _BUILT[name]
-
-
-def core_extensions():
-    """Core's own CUDA extensions (CORE_EXTENSIONS) for this machine's device, built where they are not yet: {name:
-    built here (or found built), else False}. They are Core's, the same for every engine on the machine, so crit core
-    build builds them once an install; a load builds the ones it finds missing (build_core_extensions)."""
-    return {name: _core_extension(name) is not None for name in CORE_EXTENSIONS}
-
-
-def build_core_extensions():
-    """Builds Core's own CUDA extensions (CORE_EXTENSIONS) on a thread of their own, beside the kernels a first start
-    builds (crit_plugins.kernels.prebuild), so the first round does not wait for them; _core_extension then finds
-    them built. The thread and its compilers run at the lowest priority (Linux: a thread's own): the round needs
-    them once the weights are loaded, and the kernels the weights wait for have the CPU first. Returns the thread."""
-    import threading
-
-    def build():
-        if hasattr(os, "nice"):
-            try:
-                os.nice(19)
-            except OSError:
-                pass
-        for name in CORE_EXTENSIONS:
-            try:
-                _core_extension(name)
-            except Exception:  # noqa: BLE001 - the round that asks for it builds it again and says why
-                _BUILT.pop(name, None)
-    thread = threading.Thread(target=build, name="crit-core-extensions", daemon=True)
-    thread.start()
-    return thread
-
-
-def _clock_module():
-    """Core's round clock extension (round_clock.cu), or None where it does not build."""
-    return _core_extension("crit_round_clock")
 
 
 ROUND_STEPS = "CRIT_ROUND_STEPS"   # "0": a round's bookkeeping in torch's steps (an ablation's switch)
@@ -860,7 +739,8 @@ class RoundSteps:
 
     def __init__(self, rounds, module):
         self.rounds, self.module = rounds, module
-        self.judged = rounds.torch.zeros(rounds.rows, dtype=rounds.torch.long, device=rounds.device)
+        with lasting():   # the first round is made inside its capture
+            self.judged = rounds.torch.zeros(rounds.rows, dtype=rounds.torch.long, device=rounds.device)
         self._start = (tuple(getattr(rounds, name) for name in rounds.start),
                        tuple(rounds.start.values()))
 
@@ -874,13 +754,14 @@ class RoundSteps:
                 or getattr(rounds, "packed", False)):
             return None
         if rounds._round_steps is None:
-            module = _core_extension("crit_round_steps")
+            module = core_extension("crit_round_steps")
             rounds._round_steps = RoundSteps(rounds, module) if module is not None else False
         return rounds._round_steps or None
 
     def start(self, rows):
         """The round's start state (rounds.start) from the rows' state, their counters zeroed."""
-        self.module.start(rows, list(self._start[0]), list(self._start[1]), self.rounds.counters)
+        self.module.start(rows, list(self._start[0]), list(self._start[1]), self.rounds.counters,
+                          self.rounds.results.last)
 
     def end(self, view, logprobs, chain):
         """After the verify (and the verifier's own accept unless `chain`): the chain accept if `chain`, each row's
@@ -977,16 +858,16 @@ class SpeculativeRounds:
     counters (its info's round_counters). share_pool: the captured rounds share one CUDA graph memory pool: the
     engine's (Rounds, where Core's loader assembled the engine: its prompt chunks capture into it too), else one of
     the driver's own. Graphs never run at once, so each reuses the bytes of the others' temporaries and the pool
-    holds the largest round's, not their sum. It asks one thing of the plugins: a tensor made inside a capture that
-    anything reads later (another graph, the host after a replay) is kept for good, never dropped or replaced
-    (dropped, its bytes become another capture's temporaries). None (the default) shares where the engine has a
+    holds the largest round's, not their sum. What a plugin's call makes for its later calls lies outside it
+    (crit_plugins.memory.lasting). None (the default) shares where the engine has a
     pool; False gives each (rows, width, mode) round its own, which its two forms share (the module's docstring,
     Forms: a driver with logprobs or continuation captures both). widths:
     the widths rounds run at (each captured where rounds are captured; by default widest alone) and width_policy the
-    policy choosing each round's (FixedWidth by default; the module's docstring)."""
+    policy choosing each round's (FixedWidth by default; the module's docstring). parts and slots: the model
+    factory's parts and the slots a round calls, for the captures (crit_plugins.graphs.Capturing)."""
 
     def __init__(self, hooks, rows, widest, device, stops=4, continuation=0, logprobs=False, share_pool=None,
-                 counters=(), widths=None, width_policy=None, packed=False):
+                 counters=(), widths=None, width_policy=None, packed=False, parts=None, slots=()):
         import torch
         if rows < 1 or widest < 0 or stops < 0 or continuation < 0:
             raise ValueError("at least one row, and non-negative widths, stop and continuation counts")
@@ -1051,12 +932,12 @@ class SpeculativeRounds:
         self.block = torch.zeros(rows, self.words_at + 1 + len(self.counter_names), **long)
         pinned = self.device.type == "cuda"
         self.host_counts = torch.zeros(self.draft_counts.shape, dtype=torch.long, pin_memory=True) if pinned else None
-        self.host = torch.zeros(rows, self.block.shape[1], dtype=torch.long, pin_memory=pinned)
-        self.host_logprobs = (torch.zeros(rows, cols, dtype=torch.float32, pin_memory=pinned) if logprobs else None)
-        self.host_top_ids = torch.zeros(rows, cols, max(self.top, 1), dtype=torch.long, pin_memory=pinned) \
-            if self.top else None
-        self.host_top_logprobs = torch.zeros(rows, cols, max(self.top, 1), dtype=torch.float32, pin_memory=pinned) \
-            if self.top else None
+        # What read() and Core's native rounds take from a round.
+        self.results = RoundResults(torch, self.device, {
+            "block": (self.block.shape, torch.long),
+            **({"logprobs": (self.logprobs.shape, torch.float32)} if logprobs else {}),
+            **({"top_ids": (self.top_ids.shape, torch.long), "top_logprobs": (self.top_logprobs.shape, torch.float32)}
+               if self.top else {})})
         # The form of the last round packed (1: log-probabilities), which each round's pack copies to host memory with
         # its block from a constant of its own: adopt() reads it after a native round, whichever form Core launched.
         self.form_values = torch.arange(len(FORMS), **long)
@@ -1104,15 +985,14 @@ class SpeculativeRounds:
         self.round_ms = self.clock.ms if self.clock is not None else None
         # A round's key: (rows, width, mode, logprobs), logprobs its form (the module's docstring, Forms).
         self.graphs = {}
-        self.share_pool, self._pool, self._pools = share_pool, None, {}
-        self._engine_pool = None   # Rounds: the engine's graph pool (its factory parts' context), where it has one
-        self.captured_bytes, self.captured_bytes_by_form = 0, dict.fromkeys(FORMS, 0)
+        self.capturing = Capturing(self.device, "rounds", parts, slots, share_pool, RoundsRefused)
+        self.reads_ahead = 0   # the most tokens of a round that reads its weights ahead (Rounds._settle_read_ahead)
+        self.captured_bytes_by_form = dict.fromkeys(FORMS, 0)
         self.event = torch.cuda.Event() if pinned else None
         self.kept = {}         # key -> what the round's plugins set on its view (a truncation's view)
         self.launched = None   # the key of the round in flight
         self.last = None       # the key of the last round read or adopted, which a truncation applies to
         self._held, self._last_held = False, None   # a hold staged for the round in flight; the last round's
-        self._observer = None   # Rounds: the loader's call counter, which counts each replay (graph_calls)
         self.graph_calls = {}   # key -> the slots its capture called
         self._round_steps = None   # RoundSteps (False: its extension does not build here), made at the first round
 
@@ -1371,8 +1251,10 @@ class SpeculativeRounds:
         self._pack(rows, logprobs, steps, total)
         # What the plugins set on the view (a tree verifier's tree_path, a tree drafter's parents): a truncation's
         # commit reads them again. Tensors a captured round made live in its graph's pool, rewritten by each replay.
-        self.kept[(rows, width, mode, logprobs, total)] = {name: value for name, value in vars(view).items()
-                                                           if name != "batch" and fresh.get(name, fresh) is not value}
+        kept = {name: value for name, value in vars(view).items()
+                if name != "batch" and fresh.get(name, fresh) is not value}
+        self.kept[(rows, width, mode, logprobs, total)] = kept
+        return kept
 
     def _kept_view(self, rows, width, mode, logprobs, total=None):
         """The view of the last round of (rows, width, mode) in its form (and packed total) again, with what its
@@ -1573,117 +1455,90 @@ class SpeculativeRounds:
         else:
             self._block(rows)
             self._narrow()
-        # The copies to host memory last and together, after everything the round computes: in a captured round a
-        # copy to host memory stops the device until the host has served it (about 45 us on an RTX 5090 under WSL,
-        # and again before the next kernel), so one between the block and the next widths cost a second stop.
-        block = self.block[:rows]
-        self.host[:rows].copy_(block, non_blocking=True)
-        self.host_widths.copy_(self.next_widths, non_blocking=True)
-        if self.packed:   # the next rounds' buckets, and this round's total (adopt: the round Core launched)
-            self.host_buckets.copy_(self.next_buckets, non_blocking=True)
-            self.host_bucket_table.copy_(self.next_bucket_table, non_blocking=True)
-            self.round_total.fill_(-1 if total is None else int(total))
-            self.host_total.copy_(self.round_total, non_blocking=True)
-        if self.host_counts is not None:
-            self.host_counts.copy_(self.draft_counts, non_blocking=True)
-        self.host_form.copy_(self.form_values[int(bool(logprobs)):int(bool(logprobs)) + 1], non_blocking=True)
+        form = int(bool(logprobs))
+        results = {"block": self.block[:rows]}
         if logprobs and self.logprobs is not None:
-            self.host_logprobs[:rows].copy_(self.logprobs[:rows], non_blocking=True)
+            results["logprobs"] = self.logprobs[:rows]
             if self.top:
-                self.host_top_ids[:rows].copy_(self.top_ids[:rows], non_blocking=True)
-                self.host_top_logprobs[:rows].copy_(self.top_logprobs[:rows], non_blocking=True)
+                results.update(top_ids=self.top_ids[:rows], top_logprobs=self.top_logprobs[:rows])
+        beside = [(self.next_widths, self.host_widths), (self.form_values[form:form + 1], self.host_form)]
+        if self.host_counts is not None:
+            beside.append((self.draft_counts, self.host_counts))
+        if self.packed:   # the next rounds' buckets, and this round's total (adopt: the round Core launched)
+            self.round_total.fill_(-1 if total is None else int(total))
+            beside += [(self.next_buckets, self.host_buckets), (self.next_bucket_table, self.host_bucket_table),
+                       (self.round_total, self.host_total)]
+        # Last and together, after everything the round computes.
+        self.results.publish(results, beside)
 
     def capture(self, rows, width, mode, total=None):
         """Capture the round of (rows, width, mode) as a CUDA graph in each of the driver's forms (the module's
-        docstring, Forms; eager warm-ups first, every row held, so a bound sequence's state stays as it was:
-        warm_ups()), the
-        driver's buffers put back around each and the hooks' own by their reset_capture(). Each captured round gets
-        its own memory pool, which its forms share, unless share_pool. The device memory the captures took (their
-        warm-ups' lasting allocations, the pool, the capture stream's workspaces) is in self.captured_bytes, by form in
-        self.captured_bytes_by_form (a packed driver's packed rounds' also in self.packed_bytes). `total`: a packed
-        round of that many tokens (one of use_buckets' totals for (rows, width)). Returns the graphs, {logprobs: graph}
-        by form."""
+        docstring, Forms), in _to_capture's order: the one with log-probabilities is the larger. Every run around a
+        capture has every row held, and the driver's buffers and the hooks' own (their reset_capture()) are put back, so
+        a bound sequence's state stays as it was. The device memory the captures took is in self.captured_bytes, by
+        form in self.captured_bytes_by_form (a packed driver's packed rounds' also in self.packed_bytes). `total`: a
+        packed round of that many tokens (one of use_buckets' totals for (rows, width)). Returns the graphs,
+        {logprobs: graph} by form."""
         if self.device.type != "cuda":
             raise ValueError("CUDA graphs need a CUDA device")
         self._check(rows, width, mode)
         self._check_total(rows, width, total)
         self._refuse()
-        return {logprobs: self._capture(rows, width, mode, logprobs, total) for logprobs in self.forms}
+        forms = reversed(self.forms) if self.capturing.at_once else self.forms
+        return {logprobs: self._capture(rows, width, mode, logprobs, total) for logprobs in forms}
+
+    @property
+    def captured_bytes(self):
+        return self.capturing.bytes
 
     def _check_total(self, rows, width, total):
         if total is not None and (not self.packed or int(total) not in self.buckets.get((rows, width), ())):
             raise ValueError(f"no packed round of {rows} rows at width {width} holds {total} tokens: a packed driver's "
                              f"totals for it are {list(self.buckets.get((rows, width), ()))} (use_buckets)")
 
-    def _capture(self, rows, width, mode, logprobs, total=None):
-        torch = self.torch
+    @contextmanager
+    def _state_kept(self):
+        """Around rounds that keep nothing (a capture's, a warm one, a timed replay): gives held(), the driver's buffers
+        and the hooks' own (their reset_capture()) as the block found them, with every row held. The block leaves them as
+        it found them."""
         saved = {name: tensor.clone() for name, tensor in self._state().items()}
 
         def restore():
             for name, tensor in self._state().items():
                 tensor.copy_(saved[name])
             self._reset()
-        torch.cuda.synchronize(self.device)
-        allocated, reserved = torch.cuda.memory_allocated(self.device), torch.cuda.memory_reserved(self.device)
-        stream = capture_stream(self.device)
-        stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
-            for _ in range(warm_ups(bool(self.graphs or getattr(self, "packed_graphs", None)))):
-                restore()
-                self.hold.fill_(1)
-                self._round(rows, width, mode, logprobs, total)
-            stream.synchronize()
+
+        def held():
             restore()
-            graph = torch.cuda.CUDAGraph()
-            # One pool for every round (share_pool: the engine's where it has one), else one per (rows, width, mode)
-            # round for its two forms: they never run at once, and what one form's capture makes is read only right
-            # after its own replays (its kept view), never by the other's.
-            memory = memory_of(self.device)
-            if self.share_pool or (self.share_pool is None and self._engine_pool is not None):
-                if self._pool is None:
-                    self._pool = self._engine_pool or memory.pool("rounds", "every round")
-                pool = self._pool
-            else:
-                if (rows, width, mode) not in self._pools:
-                    self._pools[(rows, width, mode)] = memory.pool("rounds", f"{rows} rows, width {width}, {mode}")
-                pool = self._pools[(rows, width, mode)]
-            # No garbage collection while the round is captured: a collection there frees what dead cycles held (an
-            # engine closed before this one: its pinned result buffers), and pinned host memory freed while its
-            # stream captures leaves torch's host allocator a block it cannot settle, so the next capture's flush of
-            # the host cache fails with CUDA's invalid argument. Collected first, so nothing dead outlives the capture.
-            collecting = gc.isenabled()
-            collect_before_capture()
-            gc.disable()
-            observed = self._observer.snapshot() if self._observer is not None else None
-            try:
-                capture_workspaces(stream)
-                with memory.capturing(pool, graph), torch.cuda.graph(graph, pool=pool, stream=stream):
-                    self._round(rows, width, mode, logprobs, total)
-            finally:
-                if collecting:
-                    gc.enable()
-            key = (rows, width, mode, logprobs) if total is None else (rows, width, mode, logprobs, int(total))
-            self.graph_calls[key] = self._observer.called_since(observed) if observed is not None else []
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-        torch.cuda.synchronize(self.device)
-        restore()
-        grown = max(torch.cuda.memory_allocated(self.device) - allocated,
-                    torch.cuda.memory_reserved(self.device) - reserved, 0)
-        self.captured_bytes += grown
-        self.captured_bytes_by_form[FORMS[logprobs]] += grown
+            self.hold.fill_(1)
+        try:
+            yield held
+        finally:
+            restore()
+
+    def _capture(self, rows, width, mode, logprobs, total=None, ahead=None):
+        """Captures a round; ahead: whether it reads its weights ahead (default: where its tokens are few enough)."""
+        key = (rows, width, mode, logprobs) if total is None else (rows, width, mode, logprobs, int(total))
+        if ahead is None:
+            ahead = (rows * (width + 1) if total is None else total) <= self.reads_ahead
+        with self._state_kept() as held:
+            found = self.capturing.capture(f"{rows} rows, width {width}, {mode}",
+                                           lambda: self._round(rows, width, mode, logprobs, total), held, ahead)
+        self.graph_calls[key] = found.slots
+        self.captured_bytes_by_form[FORMS[logprobs]] += found.bytes
         if total is None:
-            self.graphs[key] = graph
+            self.graphs[key] = found.graph
         else:
-            self.packed_bytes = getattr(self, "packed_bytes", 0) + grown
-            self.packed_graphs[key] = graph
-        return graph
+            self.packed_bytes = getattr(self, "packed_bytes", 0) + found.bytes
+            self.packed_graphs[key] = found.graph
+        return found.graph
 
     def warm(self, mode, widths=None):
-        """Compile at load what a round without a graph runs: one eager round, every row held (the capture's
-        warm-ups), of each (rows, width) of `mode` the driver may launch but has not captured, in each of its forms
-        (the module's docstring, Forms), rows 1 .. self.rows at `widths` (default the driver's round widths). A model's step() that launches the bound rows' round itself
-        (a request Core's native rounds do not serve) then compiles nothing on a request. The driver's state is put
-        back after them, so a bound sequence's stays as it was. Returns the rounds run."""
+        """Compile at load what a round without a graph runs: one eager round, every row held, of each (rows, width) of
+        `mode` the driver may launch but has not captured, in each of its forms (the module's docstring, Forms), rows 1
+        .. self.rows at `widths` (default the driver's round widths). A model's step() that launches the bound rows'
+        round itself (a request Core's native rounds do not serve) then compiles nothing on a request. The driver's
+        state is put back after them, so a bound sequence's stays as it was. Returns the rounds run."""
         torch = self.torch
         if self.device.type != "cuda":
             return 0
@@ -1692,25 +1547,16 @@ class SpeculativeRounds:
                 for logprobs in self.forms if (rows, width, mode, logprobs) not in self.graphs]
         if not todo:
             return 0
-        saved = {name: tensor.clone() for name, tensor in self._state().items()}
-
-        def restore():
-            for name, tensor in self._state().items():
-                tensor.copy_(saved[name])
-            self._reset()
-        for rows, width, logprobs in todo:
-            self._check(rows, width, mode)
-            restore()
-            self.hold.fill_(1)
-            self._round(rows, width, mode, logprobs)
-        torch.cuda.synchronize(self.device)
-        restore()
-        # Nothing of theirs stays: the views their plugins set (a truncation reads only a real round's) and the last
-        # round's logits, then their intermediates back to the device, as the loader measures what the engine holds.
+        with self._state_kept() as held:
+            for rows, width, logprobs in todo:
+                self._check(rows, width, mode)
+                held()
+                self._round(rows, width, mode, logprobs)
+            torch.cuda.synchronize(self.device)
+        # Nothing of theirs stays: the views their plugins set (a truncation reads only a real round's), then their
+        # intermediates back to the device, as the loader measures what the engine holds.
         for rows, width, logprobs in todo:
             self.kept.pop((rows, width, mode, logprobs, None), None)
-        if getattr(self, "_logits", None) is not None:
-            self._logits = None
         torch.cuda.empty_cache()
         return len(todo)
 
@@ -1752,8 +1598,7 @@ class SpeculativeRounds:
         graph = self.graphs.get(key) if total is None else self.packed_graphs.get(key + (total,))
         if graph is not None:
             graph.replay()
-            if self._observer is not None:
-                self._observer.replayed(self.graph_calls[key if total is None else key + (total,)])
+            self.capturing.replayed(self.graph_calls[key if total is None else key + (total,)])
         else:
             self._round(*key, total)
         if self.event is not None:
@@ -1775,10 +1620,10 @@ class SpeculativeRounds:
             self._last_held = self.hold.clone()
             self.hold.zero_()
             self._held = False
-        block = self.host[:rows].tolist()
-        logprobs = self.host_logprobs[:rows].tolist() if scored and self.host_logprobs is not None else None
-        ids = self.host_top_ids[:rows, :, :self.top].tolist() if scored and self.top else None
-        values = self.host_top_logprobs[:rows, :, :self.top].tolist() if scored and self.top else None
+        results = {name: tensor[:rows].tolist() for name, tensor in self.results.newest().items()
+                   if scored or name == "block"}
+        block, logprobs = results["block"], results.get("logprobs")
+        ids, values = results.get("top_ids"), results.get("top_logprobs")
         out = []
         for row, entries in enumerate(block):
             count = entries[0]
@@ -1792,21 +1637,24 @@ class SpeculativeRounds:
             out.append(found)
         return out
 
-    def native_rounds(self, library, widths, mode="greedy", pending=False):
-        """Core's native decode rounds over this driver's captured graphs of `mode` (crit_core.native.NativeRounds):
-        a StepEngine model returns this from native_rounds(library), and Core then launches a decode step's round
-        itself, reads self.host and commits the tokens, with no Python in between; the block's accepted drafts and
-        counters go into the request's facts. widths[r - 1] is the width of the first round of r rows (None: r rows
-        go to the model's step()), which an adaptive width policy then chooses round by round among the driver's
-        widths (a start width must be one of them); every width a round may run needs its graph captured first
-        (_native_graphs). Launch rounds on the stream that was current here only. After a native round Core calls the
-        model's commit() only for rows it trims, ends or cancels; adopt(rows, width) before truncate()
-        then. Core launches each round in its log-probability form when a row's request asks for log-probabilities
-        or replays a continuation, else in its plain form (the module's docstring, Forms), each form's graph
-        captured. Rounds whose sampler masks (Rounds.masks) take constrained requests: Core stages each one's next
-        allowed set between rounds (stage_allowed), and commit() then follows every round that ran one. pending: the
-        graphs not captured yet are launched from no graph (Rounds.native_rounds' captures after the engine opened:
-        the rounds stay held until NativeRounds.reopen() gives them all)."""
+    def native_rounds(self, library, widths, mode="greedy", pending=False, ahead=False):
+        """Core's native decode rounds over this driver's captured graphs of `mode` (crit_core.native.NativeRounds): a
+        StepEngine model returns this from native_rounds(library), and Core then launches a decode step's round itself,
+        reads its results and commits the tokens, with no Python in between; the block's accepted drafts and counters go
+        into the request's facts. widths[r - 1] is the width of the first round of r rows (None: r rows go to the
+        model's step()), which an adaptive width policy then chooses round by round among the driver's widths (a start
+        width must be one of them); every width a round may run needs its graph captured first (_native_graphs). Launch
+        rounds on the stream that was current here only. After a native round Core calls the model's commit() only for
+        rows it trims, ends or cancels; adopt(rows, width) before truncate() then. Core launches each round in its
+        log-probability form when a row's request asks for log-probabilities or replays a continuation, else in its
+        plain form (the module's docstring, Forms), each form's graph captured. Rounds whose sampler masks
+        (Rounds.masks) take constrained requests: Core stages each one's next allowed set between rounds
+        (stage_allowed), and commit() then follows every round that ran one. pending: the graphs not captured yet are
+        launched from no graph (Rounds.native_rounds' captures after the engine opened: the rounds stay held until
+        NativeRounds.reopen() gives them all). ahead: Core may launch the rows' next round before the one it waits for
+        has ended (crit/step_engine.h's StepRounds::ahead), where the rounds number their results. The model then hears
+        of a native round's rows in commit() only after a round that ran a constrained row, and a row it retires may
+        stand up to one round past its last token."""
         from crit_core.native import NativeRounds
         graphs = {logprobs: {(rows, width): graph.raw_cuda_graph_exec()
                              for (rows, width, graph_mode, form), graph in self.graphs.items()
@@ -1823,11 +1671,14 @@ class SpeculativeRounds:
         self._native_mode = mode
         self._native_stream = self.torch.cuda.current_stream(self.device)
         stream = self._native_stream.cuda_stream
-        # The rounds' log-probabilities of their emitted tokens (logprobs=), which Core gives the requests that ask.
-        ranked = dict(logprobs=self.host_logprobs.data_ptr(), top=self.top,
-                      top_ids=self.host_top_ids.data_ptr() if self.top else 0,
-                      top_logprobs=self.host_top_logprobs.data_ptr() if self.top else 0) \
-            if self.logprobs is not None else {}
+        # The results' first half: the block, and the log-probabilities of the emitted tokens (logprobs=), which Core
+        # gives the requests that ask.
+        half = self.results.halves[0]
+        block, address = half["block"], {name: tensor.data_ptr() for name, tensor in half.items()}
+        ranked = dict(logprobs=address["logprobs"], top=self.top, top_ids=address.get("top_ids", 0),
+                      top_logprobs=address.get("top_logprobs", 0)) if self.logprobs is not None else {}
+        numbered = dict(number=self.results.words.data_ptr(), half_bytes=self.results.half_bytes, ahead=ahead) \
+            if self.results.numbered else {}
         # A packed driver's packed rounds (pack_rounds): Core launches the bucket each round's pack chose for its row
         # count (host_buckets: an index into the totals of (rows, width), -1 the rectangular round).
         packed = {}
@@ -1841,11 +1692,11 @@ class SpeculativeRounds:
                                                     in self.packed_graphs.items()
                                                     if graph_mode == mode and form == logprobs}
                                          for logprobs in self.forms})
-        return NativeRounds.cuda(library, stream, graphs[False], self.host.data_ptr(), self.host.shape[1],
-                                 self.host.element_size(), self.rows, self.widest, self.host_widths.data_ptr(),
+        return NativeRounds.cuda(library, stream, graphs[False], address["block"], block.shape[1], block.element_size(),
+                                 self.rows, self.widest, self.host_widths.data_ptr(),
                                  max([w for _, w in needed] or [0]), telemetry=self.words_at,
                                  counters=len(self.counter_names), logprob_graphs=graphs.get(True),
-                                 stage=self.stage_allowed if self.masks else None, **ranked, **packed)
+                                 stage=self.stage_allowed if self.masks else None, **ranked, **numbered, **packed)
 
     # Whether the rounds mask a constrained request's slot (Rounds.masks); an engine's own hooks do not.
     masks = False
@@ -1869,14 +1720,19 @@ class SpeculativeRounds:
                 needed.append((rows, w))
         return needed
 
+    def _to_capture(self, widths):
+        """_native_graphs' rounds in the order they are captured: the largest first, which leaves the plugins' buffers at
+        the size every later round fits, or the smallest first where a plugin is from an earlier crit
+        (crit_plugins.graphs)."""
+        rounds = self._native_graphs(widths)
+        return sorted(rounds, key=lambda r: (r[0] * (r[1] + 1), r), reverse=True) if self.capturing.at_once else rounds
+
     def calibrate(self, mode="greedy", repeats=3, trials=5):
-        """The time of every captured round of `mode` in its plain form, the one most rounds run (CUDA events around
-        `repeats` replays, the median of `trials` such spans taken in turn over the rounds on a device warmed by them
-        first, times_in_turn; every row held and the driver's state put back after),
-        [rows][widths] in ms (inf where no round is captured), fitted per row count as a + b x (width + 1) over the
-        widths captured (fitted_costs), and given to the width policy when it takes costs (set_costs). Returns the
-        fitted table. A policy choosing from raw times chose differently from one load to the next where two widths'
-        rates nearly tie, so an engine opened at another context decoded the same text at other widths."""
+        """The time of every captured round of `mode` in its plain form, the one most rounds run (_times), [rows][widths]
+        in ms (inf where no round is captured), fitted per row count as a + b x (width + 1) over the widths captured
+        (fitted_costs), and given to the width policy when it takes costs (set_costs). Returns the fitted table. A policy
+        choosing from raw times chose differently from one load to the next where two widths' rates nearly tie, so an
+        engine opened at another context decoded the same text at other widths."""
         torch = self.torch
         if self.device.type != "cuda":
             raise ValueError("calibrating times captured rounds: a CUDA device")
@@ -1884,7 +1740,8 @@ class SpeculativeRounds:
         # the package and replayed, so a reopen at another context decodes at the widths the package was measured at.
         from crit_plugins import decisions
         key = {"device": torch.cuda.get_device_name(self.device), "rows": self.rows, "widths": list(self.round_widths),
-               "mode": mode, "graphs": sorted([r, w] for (r, w, m, lp) in self.graphs if m == mode and not lp)}
+               "mode": mode, "graphs": sorted([r, w] for (r, w, m, lp) in self.graphs if m == mode and not lp),
+               **({"read_ahead": self.reads_ahead} if self.reads_ahead else {})}
         table = decisions.settle("rounds", f"width-costs:{mode}", key=key,
                                  measure=lambda: {"table": _recorded(self._time_rounds(mode, repeats, trials))},
                                  decide=lambda found: _recorded(fitted_costs(_timed(found["table"]),
@@ -1897,28 +1754,31 @@ class SpeculativeRounds:
 
     def _time_rounds(self, mode, repeats, trials):
         """The raw times of calibrate(): [rows][widths] in ms, inf where no round is captured."""
-        torch = self.torch
-        saved = {name: tensor.clone() for name, tensor in self._state().items()}
         table = [[float("inf")] * len(self.round_widths) for _ in range(self.rows)]
+        graphs = {(rows, width): graph for (rows, width, graph_mode, logprobs), graph in sorted(self.graphs.items())
+                  if graph_mode == mode and not logprobs and width in self.round_widths}
+        for (rows, width), ms in self._times(graphs, repeats, trials).items():
+            table[rows - 1][self.round_widths.index(width)] = ms
+        return table
+
+    def _times(self, graphs, repeats=3, trials=5):
+        """The device time of each of the rounds' `graphs` {key: graph} in ms: CUDA events around `repeats` replays, the
+        median of `trials` such spans taken in turn over the graphs (times_in_turn), with every row held."""
+        torch = self.torch
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        timed = {(rows, width): graph for (rows, width, graph_mode, logprobs), graph in sorted(self.graphs.items())
-                 if graph_mode == mode and not logprobs and width in self.round_widths}
 
         def span(key):
             start.record()
             for _ in range(repeats):
-                timed[key].replay()
+                graphs[key].replay()
             end.record()
             end.synchronize()
             return start.elapsed_time(end) / repeats
-        self.hold.fill_(1)
-        for (rows, width), found in times_in_turn(timed, span, trials).items():
-            table[rows - 1][self.round_widths.index(width)] = found
-        for name, tensor in self._state().items():
-            tensor.copy_(saved[name])
-        self._reset()
+        with self._state_kept() as held:
+            held()
+            found = times_in_turn(graphs, span, trials)
         torch.cuda.synchronize(self.device)
-        return table
+        return found
 
     def pack_rounds(self, mode, widths):
         """A packed driver's packed rounds for Core's native rounds over `widths` (native_rounds'), chosen from the
@@ -1970,30 +1830,13 @@ class SpeculativeRounds:
         if not graphs:
             return {}
         key = {"device": torch.cuda.get_device_name(self.device), "rows": self.rows, "widths": list(self.round_widths),
-               "mode": mode, "packed": [list(g) for g in graphs]}
+               "mode": mode, "packed": [list(g) for g in graphs],
+               **({"read_ahead": self.reads_ahead} if self.reads_ahead else {})}
 
         def measure():
-            saved = {name: tensor.clone() for name, tensor in self._state().items()}
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            found = []
-            for rows, width, total in graphs:
-                graph = self.packed_graphs[(rows, width, mode, False, total)]
-                self.hold.fill_(1)
-                graph.replay()
-                spans = []
-                for _ in range(max(1, trials)):
-                    start.record()
-                    for _ in range(repeats):
-                        graph.replay()
-                    end.record()
-                    end.synchronize()
-                    spans.append(start.elapsed_time(end) / repeats)
-                found.append([rows, width, total, sorted(spans)[len(spans) // 2]])
-            for name, tensor in self._state().items():
-                tensor.copy_(saved[name])
-            self._reset()
-            torch.cuda.synchronize(self.device)
-            return {"table": found}
+            times = self._times({(r, w, t): self.packed_graphs[(r, w, mode, False, t)] for r, w, t in graphs},
+                                repeats, trials)
+            return {"table": [[*of, ms] for of, ms in times.items()]}
         found = decisions.settle("rounds", f"packed-costs:{mode}", key=key, measure=measure,
                                  decide=lambda found: found["table"])
         return {(int(r), int(w), int(t)): float(ms) for r, w, t, ms in found}
@@ -2066,8 +1909,8 @@ class Rounds(SpeculativeRounds):
                                              *self._used(parts, uses)))
         super().__init__(None, rows, widest, device, stops=stops, continuation=continuation, logprobs=logprobs,
                          share_pool=share_pool, counters=counters, widths=widths, width_policy=width_policy,
-                         packed=packed)
-        self._engine_pool = getattr(getattr(parts, "context", None), "graphs", None)
+                         packed=packed, parts=parts, slots=round_slots(parts, uses, drafter is not None) + (
+                             ["verifier"] if verifier is not None else []))
         if drafter is not None and head is None:
             raise ValueError("a drafter drafts from the model's draft head (draft:head-device): give the head")
         self.model, self.sampler, self.drafter, self.verifier, self.head = model, sampler, drafter, verifier, head
@@ -2087,8 +1930,6 @@ class Rounds(SpeculativeRounds):
         self.batch = RoundBatch(rows, widest, device)
         self._checked = (parts, uses, drafter is not None)
         self.problems = self._problems()
-        self._placement = parts.get("placement") if parts is not None and callable(getattr(parts, "get", None)) else None
-        self._observer = getattr(parts, "observer", None) if parts is not None else None
         self._accepts = _method(verifier, "accept_device") is not None
         if self.packed:   # a part that cannot verify packed rows keeps the rounds rectangular, named in the facts
             self.packed_refused = self._packed_problems()
@@ -2098,7 +1939,6 @@ class Rounds(SpeculativeRounds):
         self.vocabulary = vocabulary
         self.bound = {}         # slot -> (sequence, capacity, session, params)
         self.native = None      # the NativeRounds this driver handed Core
-        self._planned = 0       # the captured bytes planned through the placement plugin so far
         for part, arguments in ((sampler, (rows, widest, vocabulary, self.device, self.top)),
                                 (drafter, (rows, widest, vocabulary, self.device))):
             reserve = _method(part, "reserve")
@@ -2120,10 +1960,8 @@ class Rounds(SpeculativeRounds):
         """The plugins of the slots the round uses that the driver holds in no role of its own."""
         if parts is None or not callable(getattr(parts, "get", None)):
             return []
-        if uses is None and callable(getattr(parts, "slots", None)):
-            uses = [slot for slot in parts.slots() if parts.plugin(slot) and not policy_slot(parts, slot)]
         roles = set(ROLE_SLOTS) | pool_slots(parts)
-        return [parts.get(slot) for slot in (uses or ()) if slot not in roles]
+        return [parts.get(slot) for slot in called_slots(parts, uses) if slot not in roles]
 
     @staticmethod
     def _counters(counters, parts):
@@ -2280,6 +2118,11 @@ class Rounds(SpeculativeRounds):
 
     # The round ------------------------------------------------------------------------------------------------------
 
+    def _round(self, rows, width, mode, logprobs, total=None):
+        kept = super()._round(rows, width, mode, logprobs, total)
+        self.batch.release()
+        return kept
+
     def _draft(self, view):
         if self.drafter is not None:
             self.drafter.draft(view, self.head, self.sampler)
@@ -2296,7 +2139,8 @@ class Rounds(SpeculativeRounds):
             view.batch = self.batch.fill(rows, width, view.frontier, inputs)
         else:   # a packed round: each row's first view.counts columns, view.total tokens (RoundBatch.fill_packed)
             view.batch = self.batch.fill_packed(rows, width, view.frontier, inputs, view.counts, view.total)
-        logits = self._logits = self.model.verify(view, view.batch)
+        logits = self.model.verify(view, view.batch)
+        self._logits = logits if view.logprobs is not None else None   # for _scored, which drops them
         if tuple(logits.shape[:2]) != (rows, width + 1) or logits.dim() != 3:
             raise ValueError(f"verify returns the logits of every column, [{rows}][{width + 1}][vocabulary] (a packed "
                              f"round's through RoundBatch.unpack), not {list(logits.shape)}")
@@ -2324,9 +2168,9 @@ class Rounds(SpeculativeRounds):
         otherwise the driver does: torch's FP32 log_softmax (a model's step and score arithmetic) in Core's tie
         order. Past n_emitted the values
         are of token 0 and Core reads none of them. A plain-form round (view.logprobs None) scores nothing."""
-        if view.logprobs is None or self._logits is None:
+        width, logits, self._logits = view.width, self._logits, None
+        if logits is None:
             return
-        width, logits = view.width, self._logits
         chosen = view.emitted[:, :width + 1].clamp(min=0)
         if view.tree_path is not None:
             index = view.tree_path[:, :width + 1].clamp(min=0)
@@ -2421,23 +2265,6 @@ class Rounds(SpeculativeRounds):
         if self.problems:
             raise RoundsRefused("the round cannot be captured: " + "; ".join(self.problems))
 
-    def capture(self, rows, width, mode, total=None):
-        graphs = super().capture(rows, width, mode, total)
-        self._plan()
-        return graphs
-
-    def _plan(self):
-        """The device memory the captures took so far, planned through the placement plugin (the entry
-        "rounds:captures"), so Core's loader counts it among the engine's planned bytes."""
-        if self._placement is None or self.captured_bytes <= self._planned:
-            return
-        grown = self.captured_bytes - self._planned
-        free = self.torch.cuda.mem_get_info(self.device)[0]
-        placed = self._placement.plan({"rounds:captures": grown}, {"device": free + grown, "host": 0})
-        if placed.get("rounds:captures") != "device":
-            raise RoundsRefused("the placement plugin put the captured rounds' memory off the device")
-        self._planned = self.captured_bytes
-
     def _check(self, rows, width, mode):
         super()._check(rows, width, mode)
         if mode == "sampled" and not self.sampled and width:
@@ -2445,13 +2272,14 @@ class Rounds(SpeculativeRounds):
 
     # Core's native rounds -------------------------------------------------------------------------------------------
 
-    def native_rounds(self, library, widths, mode="greedy"):
-        """Core's native rounds (SpeculativeRounds.native_rounds) over graphs captured here for every width named,
-        or None when the selection cannot run inside a captured round (self.problems) or the device is no GPU: the
-        model then decodes every row through step(), recorded as a fallback with the problems (record_plain_steps). With an adaptive width policy every width of the driver's is
-        captured for each row count given one, and a policy that weighs round times (RateWidth) gets the captured
-        rounds' times (calibrate()). Each round is captured in each of the driver's forms. Core opens them before any
-        request, so no slot is bound yet; bind() binds each session for Core from then on."""
+    def native_rounds(self, library, widths, mode="greedy", ahead=False):
+        """Core's native rounds (SpeculativeRounds.native_rounds, `ahead` as there) over graphs captured here for every
+        width named, or None when the selection cannot run inside a captured round (self.problems) or the device is no
+        GPU: the model then decodes every row through step(), recorded as a fallback with the problems
+        (record_plain_steps). With an adaptive width policy every width of the driver's is captured for each row count
+        given one, and a policy that weighs round times (RateWidth) gets the captured rounds' times (calibrate()). Each
+        round is captured in each of the driver's forms. Core opens them before any request, so no slot is bound yet;
+        bind() binds each session for Core from then on."""
         self.problems = self._problems()
         if self.device.type != "cuda":
             return None
@@ -2460,33 +2288,81 @@ class Rounds(SpeculativeRounds):
             record_plain_steps("rounds", self.problems)
             return None
         if captures() == "background" and not self.packed:
-            return self._native_later(library, widths, mode)
-        for rows, width in self._native_graphs(widths):
-            if any((rows, width, mode, logprobs) not in self.graphs for logprobs in self.forms):
-                self.capture(rows, width, mode)
+            return self._native_later(library, widths, mode, ahead)
+        self._settle_read_ahead(widths, mode)
+        for rows, width in self._to_capture(widths):
+            self._capture_native(rows, width, mode)
         if self.packed:
             self.pack_rounds(mode, widths)   # calibrates the rectangular rounds too
         elif _method(self.width_policy, "set_costs") is not None:
             self.calibrate(mode)   # a policy weighing the rounds' times gets them before the first round
         self.warmed = self.warm(mode)   # the rounds a model's step() may launch without a graph, compiled now
-        self.native = super().native_rounds(library, widths, mode)
+        self.native = super().native_rounds(library, widths, mode, ahead=ahead)
         if self.native is not None:   # Core launches them: the loader counts their runs as the captures' calls
             self.native.captured_slots = sorted({slot for key, slots in self.graph_calls.items() if key[2] == mode
                                                  for slot in slots})
         return self.native
 
+    def _capture_native(self, rows, width, mode):
+        """The graphs of (rows, width) that native rounds launch and that are not captured yet (capture)."""
+        self._check(rows, width, mode)
+        for logprobs in reversed(self.forms):
+            if (rows, width, mode, logprobs) not in self.graphs:
+                self._capture(rows, width, mode, logprobs)
+
+    def _settle_read_ahead(self, widths, mode, turn=nullcontext):
+        """Up to how many tokens (rows x (width + 1)) a round of `mode` reads its weights ahead of the products that
+        multiply by them (crit_plugins.read_ahead; the bits are the same), before the first round is captured: a
+        measured decision (read-ahead:<mode>). The more tokens a round verifies, the longer its products compute and the
+        less they wait for their matrices, so what reading ahead saves ends at some size. A search finds it: the largest
+        round first, then the middle one of those still open, each captured both ways and timed in turn. Reading ahead
+        has to save 1 % of a round. The rounds timed keep the graph of the faster way. turn(): what each round's
+        captures and timing run in."""
+        parts = self._checked[0]
+        rounds = sorted({rows * (width + 1): (rows, width) for rows, width in self._native_graphs(widths)}.items())
+        if parts is None or not rounds or not read_ahead.available(parts.facts("projections"), self.device):
+            return
+        if read_ahead.forced():
+            self.reads_ahead = rounds[-1][0]
+            return
+        from crit_plugins import decisions
+
+        def pays(tokens, ms, ms_read_ahead):
+            return ms_read_ahead < 0.99 * ms
+
+        def measure():
+            found, low, high = [], 0, len(rounds)   # reading ahead pays before `low` and does not from `high` on
+            at = high - 1
+            while low < high:
+                tokens, (rows, width) = rounds[at]
+                with turn():
+                    graphs = {way: self._capture(rows, width, mode, False, ahead=way) for way in (False, True)}
+                    times = self._times(graphs)
+                found.append([tokens, times[False], times[True]])
+                chosen = pays(*found[-1])
+                self.graphs[(rows, width, mode, False)] = graphs[chosen]
+                low, high = (at + 1, high) if chosen else (low, at)
+                at = (low + high) // 2
+            return {"rounds": found}
+        self.reads_ahead = decisions.settle(
+            "rounds", f"read-ahead:{mode}",
+            key={"device": self.torch.cuda.get_device_name(self.device), "mode": mode, "tokens": list(dict(rounds))},
+            measure=measure,
+            decide=lambda found: max((timed[0] for timed in found["rounds"] if pays(*timed)), default=0))
 
     # Captures of the model's own the rounds' thread runs after theirs, each under the guard (a prompt chunk's graph:
     # PromptGraphs.capture), where the model left them for later (captures() "background").
     later_work = ()
 
-    def _native_later(self, library, widths, mode):
+    def _native_later(self, library, widths, mode, ahead):
         """native_rounds() with its captures after the engine opened (captures() "background"): the rounds open held,
         with no graph, and a thread of their own captures each round once the step engine gives it its guard
         (NativeRounds.later: the engine's callbacks wait while one captures), then calibrates and warms as
         native_rounds() does, gives Core the graphs and releases the rounds. A capture that fails leaves them held:
-        every decode step then runs through step(), as without native rounds."""
-        self.native = SpeculativeRounds.native_rounds(self, library, widths, mode, pending=True)
+        every decode step then runs through step(), a fallback recorded as native_rounds()'s. An engine that closes meanwhile waits for
+        the capture that runs and leaves out the others."""
+        from .policy import carried, record_plain_steps
+        self.native = SpeculativeRounds.native_rounds(self, library, widths, mode, pending=True, ahead=ahead)
         if self.native is None:
             return None
         self.native.hold()
@@ -2504,31 +2380,33 @@ class Rounds(SpeculativeRounds):
                         print(f"crit: the load's work after the engine opened failed ({type(error).__name__}: "
                               f"{error})", file=sys.stderr, flush=True)
 
+        @carried   # a decision settles in the engine's policy, between the turns too
         def captured(guard):
             started = time.perf_counter()
+
+            @contextmanager
+            def turn():
+                with guard():
+                    if stopping.is_set():
+                        raise _Stopped
+                    yield
             try:
                 torch.cuda.set_device(torch.device(device).index or 0)   # this thread's device: the engine's
-                for rows, width in self._native_graphs(widths):
-                    if stopping.is_set():
-                        return
-                    with guard():
-                        if any((rows, width, mode, logprobs) not in self.graphs for logprobs in self.forms):
-                            self.capture(rows, width, mode)
+                self._settle_read_ahead(widths, mode, turn)
+                for rows, width in self._to_capture(widths):
+                    with turn():
+                        self._capture_native(rows, width, mode)
                 # The model's own captures left for later (prompt chunks), while the rounds are still held: Core
                 # launches no native round meanwhile, which a capture in global mode would break (each under the
                 # guard, as every step is)
                 for work in list(self.later_work):
-                    if stopping.is_set():
-                        return
                     try:
-                        with guard():
+                        with turn():
                             work()
                     except Exception as error:  # noqa: BLE001 - what it would have captured runs eager
                         print(f"crit: a capture after the engine opened failed ({type(error).__name__}: {error}); "
                               "what it would have captured runs eager", file=sys.stderr, flush=True)
-                with guard():
-                    if stopping.is_set():
-                        return
+                with turn():
                     if _method(self.width_policy, "set_costs") is not None:
                         self.calibrate(mode)
                     self.warmed = self.warm(mode)
@@ -2542,10 +2420,11 @@ class Rounds(SpeculativeRounds):
                 print(f"crit: native rounds ready, {len(self.graphs)} graphs and {len(self.later_work)} more captured "
                       f"after the engine opened in "
                       f"{time.perf_counter() - started:.1f} s", file=sys.stderr, flush=True)
+            except _Stopped:
+                pass
             except BaseException as error:  # noqa: BLE001 - the rounds stay held; step() serves every decode step
                 self.native_failed = f"{type(error).__name__}: {error}"
-                print(f"crit: the round captures after the engine opened failed ({self.native_failed}); decode steps "
-                      "run through step()", file=sys.stderr, flush=True)
+                record_plain_steps("rounds", [f"their capture after the engine opened failed: {self.native_failed}"])
 
         def later(guard, after=None):
             thread = threading.Thread(target=run, args=(guard, after), name="crit round captures", daemon=True)
@@ -2614,5 +2493,5 @@ class TokenRing:
 
 __all__ = ["CONTEXT_BUCKETS", "FORMS", "HEAD", "MODES", "WIDTH_POLICIES", "FixedWidth", "LoadWidth", "RateWidth",
            "RoundClock", "context_bucket", "RoundView", "Rounds", "RoundsRefused",
-           "SpeculativeRounds", "StepWidth", "TokenRing", "capture_stream", "capture_workspaces", "round_fact",
+           "SpeculativeRounds", "StepWidth", "TokenRing", "round_fact",
            "packed_fact", "packed_problems", "round_problems", "width_policy"]

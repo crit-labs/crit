@@ -138,11 +138,10 @@ def derive(view, kinds=KINDS, recorded=()):
                                       f"{lever.get('id')}: {(lever['yardstick'] or {}).get('detail') or 'own code'}"[:4000],
                                       kernel=lever.get("id"), architecture=architecture, gpu=gpu, evidence=relative))
     if "opportunity" in kinds:
-        for event in sorted(view.folder.glob("events/event-*.json")):
-            value = view.json(event.relative_to(view.folder).as_posix(), quiet=True) or {}
-            if value.get("event_type") != "run_stopped":
+        for event in view.events:
+            if event.get("event_type") != "run_stopped":
                 continue
-            for rank, row in enumerate((value.get("detail") or {}).get("opportunities") or [], 1):
+            for rank, row in enumerate((event.get("detail") or {}).get("opportunities") or [], 1):
                 summary = row if isinstance(row, str) else (row.get("summary") or row.get("title") or json.dumps(row)[:400])
                 found.append(item(run_id, "opportunity", "crit run stop", f"#{rank} {summary}"[:4000],
                                   architecture=architecture, gpu=gpu))

@@ -455,6 +455,10 @@ def sweep(kernel_id, *, model=None, shapes=None, structures=None, out=None, jobs
         unique, keys = [], set()
         fields = _fields(manifest["structures"][s])
         for shape in found:
+            missing = [f for f in fields if f not in shape]
+            if missing:
+                raise ValueError(f"{kernel_id}: {s} is tuned by {', '.join(fields)}; the shape {json.dumps(shape)} "
+                                 f"gives no {', '.join(missing)}")
             k = _key(shape, fields)
             if k not in keys:
                 keys.add(k)

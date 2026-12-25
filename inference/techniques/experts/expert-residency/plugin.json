@@ -13,20 +13,24 @@
     "slots": {
       "type": "int",
       "default": 64,
-      "min": 1
+      "min": 1,
+      "description": "experts the cache holds at once"
     },
     "expert_bytes": {
       "type": "int",
       "default": 1,
-      "min": 1
+      "min": 1,
+      "description": "bytes of one expert as encoded; slots times this is the capacity"
     },
     "revision": {
       "type": "str",
-      "default": "model"
+      "default": "model",
+      "description": "the model revision in every expert's key, so two revisions never share an entry"
     },
     "encoding": {
       "type": "str",
-      "default": "bundle"
+      "default": "bundle",
+      "description": "the encoding in every expert's key, so two encodings of one expert never share an entry"
     }
   },
   "sources": {

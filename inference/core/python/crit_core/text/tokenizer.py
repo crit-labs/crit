@@ -140,6 +140,8 @@ class Tokenizer:
 
     @classmethod
     def from_file(cls, path, *, special_tokens=None, split_special_tokens=False):
+        """The tokenizer of a tokenizer.json alone. Only the model template of crit 0.33 and earlier calls this, and the
+        engines built with it keep a copy."""
         return cls(Path(path).read_bytes(), special_tokens=special_tokens, split_special_tokens=split_special_tokens)
 
     @classmethod

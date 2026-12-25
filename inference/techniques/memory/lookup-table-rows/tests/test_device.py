@@ -238,18 +238,15 @@ class HostRowsTests(PluginTestCase):
                 else:
                     rows.open(self.table, 90, torch.uint8, "cuda")
                 ids = self.ids([1, 2, 3])
-                rows.lookup(ids)                       # buffers of this size, outside the capture
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    torch.cuda.synchronize()
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=stream):
-                        out = rows.lookup(ids)
-                        total = out.sum(1, dtype=torch.int64)
+
+                def looked_up():
+                    out = rows.lookup(ids)
+                    return out, out.sum(1, dtype=torch.int64)
+                graph, = self.assertCapturesAtOnce(looked_up)   # captures:embeddings
+                out, total = graph.output
                 for want in ([7, 300, 999], [0, 0, 512], [301, 302, 299]):
                     ids.copy_(torch.tensor(want))
-                    graph.replay()
+                    graph.graph.replay()
                     torch.cuda.synchronize()
                     self.assertTrue(torch.equal(out.cpu(), self.table[want]))
                     self.assertEqual(total.tolist(), self.table[want].sum(1, dtype=torch.int64).tolist())

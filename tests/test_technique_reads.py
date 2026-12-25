@@ -11,10 +11,11 @@ and derives the three lists:
   residual's anchor() and names()), from where its own spelling starts: after the part its caller gives (the block's
   prefix) or a layout field without a default gives. A layout field read with a default is spelled as that default,
   a layer's or an expert's number as N.
-- reads.config: each config.json key its code reads by name (model.setting(KEY), model.config.get(KEY), the layout's
-  `defaults` by key), a key inside a config entry it reads as ENTRY.KEY (rope_parameters.factor), inside an entry a
-  layout field names as *.KEY. What it reads through the parsed config's typed fields (config.moe, config.mla,
-  config.linear, config.sliding_window, ...) is the config reader's (crit_core.model.config, crit_models.config).
+- reads.config: each config.json key its code reads by name (model.setting(KEY), model.config.get(KEY), a companion
+  drafter's config and text, the layout's `defaults` by key), a key inside a config entry it reads as ENTRY.KEY
+  (rope_parameters.factor), inside an entry a layout field names as *.KEY. What it reads through the parsed config's
+  typed fields (config.moe, config.mla, config.linear, config.sliding_window, ...) is the config reader's
+  (crit_core.model.config, crit_models.config).
 - reads.layout: each layout field its code reads (its spec's and the layout's own), with those of its spec that a
   models-core helper it hands the spec to reads (kv_shape: head_dim, kv_heads), but the core's own fields of every
   block (block, prefix, kind).
@@ -544,8 +545,8 @@ class Reader:
         if isinstance(node, ast.Lambda):
             return self._func(node, scope, scope.cls)
         if isinstance(node, ast.Attribute):
-            if node.attr == "config":
-                return _v(("config",))
+            if node.attr == "config" or node.attr == "text" and getattr(node.value, "id", None) == "companion":
+                return _v(("config",))   # a companion's text: its config with the text section's keys over the root's
             if node.attr == "layout":
                 return _v(("layout",))
             found = set()

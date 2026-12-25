@@ -1,7 +1,7 @@
 // The prompt tile: projections of any number of activation rows whose every output has the decode tile's bits
 // (mma_rows.h, enqueue_prompt).
 //
-// An output's sum in the decode tile (decode_tile.cuh) is one chain of mma.m16n8k16 per split of K's steps, starting at
+// An output's sum in the decode tile (bf16_mma.cuh) is one chain of mma.m16n8k16 per split of K's steps, starting at
 // zero: for each step of the split, each sub-step q, each of its 8 MMAs, in that order, with every operand placed as
 // that tile places it (lane quad position tig holds the K values [step + 32 (SUBS tig + q), + 32), MMA s its values
 // 4s .. 4s + 3, matrix row n at A row n mod 16, the weights decoded by tile_parts.cuh's Row); the splits' chains are
@@ -12,7 +12,7 @@
 // bank conflicts).
 //
 // The splits of K run in `parts` CTAs a tile (grid z, knob PK): one part, a CTA runs every split itself, one after
-// another, adding each split's chain into a running total as the decode tile's last CTA adds the partial sums (no
+// another, adding each split's chain into a running total as the decode tile adds them from its shared memory (no
 // partial or counter buffers). More parts, part z takes the splits [z S / parts, (z + 1) S / parts): part 0 adds its
 // splits' chains in order (the prefix that starts at split 0, so the same additions) and stores that total, every
 // other part stores each of its splits' chains on its own (FP32 addition is not associative: a later run of splits
@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(PW * 32, 1) prompt_kernel(const Problem p) {
   const int live = min(kPromptGroups, (p.M - t0 + 7) / 8);
 
   // Sub-step u (step u / SUBS, sub-step u % SUBS) of the CTA's activation rows into buffer u % PS; zeros for a row
-  // past M or a sub-step past K, as act_frags gives them.
+  // past M or a sub-step past K, as read_run gives them.
   auto stage = [&](int u) {
     const int st = u / SUBS, q = u - st * SUBS;
     uint4* buffer = staged + (u % PS) * kBuffer;
@@ -115,12 +115,12 @@ __global__ void __launch_bounds__(PW * 32, 1) prompt_kernel(const Problem p) {
   auto load = [&](Row<WF>(&a)[PR], Row<WF>(&b)[PR], int st) {
 #pragma unroll
     for (int g = 0; g < PR; ++g) {
-      a[g].load(p, na[g], st * STEP, tig);
-      b[g].load(p, nb[g], st * STEP, tig);
+      a[g].template load<false>(p, na[g], st * STEP, tig);
+      b[g].template load<false>(p, nb[g], st * STEP, tig);
     }
   };
   if (u_lo < u_hi) load(wa, wb, u_lo / SUBS);   // the weights do not depend on the previous kernel: read them first
-  wait_prior();
+  griddep_start();
   if (u_lo < u_hi) stage(u_lo);
   if (PS == 3 && u_lo + 1 < u_hi) stage(u_lo + 1);
   for (int split = sp_lo; split < sp_hi; ++split) {
@@ -237,7 +237,7 @@ __global__ void __launch_bounds__(PW * 32, 1) prompt_kernel(const Problem p) {
       }
     }
     if constexpr (SPLIT) {
-      if (part == 0) {   // the decode tile's reduce: the first split's sum, then each later one added in order
+      if (part == 0) {   // the decode tile's additions: the first split's sum, then each later one added in order
 #pragma unroll
         for (int g = 0; g < PR; ++g)
 #pragma unroll
@@ -285,7 +285,7 @@ __global__ void __launch_bounds__(PW * 32, 1) prompt_kernel(const Problem p) {
   // c0, c1: a group's matrix row gid, columns 2 tig and 2 tig + 1; c2, c3: its row gid + 8.
 #pragma unroll
   for (int g = 0; g < PR; ++g) {
-    if (p.glu) {
+    if (p.epilogue == kGlu) {
 #pragma unroll
       for (int t = 0; t < kPromptGroups; ++t)
 #pragma unroll

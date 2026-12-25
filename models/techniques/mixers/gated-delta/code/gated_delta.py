@@ -2,8 +2,6 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `gated_delta`
 and composes the block gated-delta a layout names (README.md)."""
-from crit_plugins.quantized import carry
-
 from ..template.blocks import _tensor
 
 
@@ -38,7 +36,6 @@ class GatedDelta:
             self.qkvz = m.matrices.together([prefix + "in_proj_qkv", prefix + "in_proj_z"], "qkvz")
             self.ba = m.matrices.together([prefix + "in_proj_b", prefix + "in_proj_a"], "ba")
         self.out = m.matrices.load([prefix + "out_proj"], "linear_out")
-        self.reads = [*self.qkvz, *self.ba]
         self.conv = _tensor(m, prefix + "conv1d.weight")[:, 0].float().contiguous()
         self.rate = _tensor(m, prefix + "A_log").float().exp()
         self.dt_bias = _tensor(m, prefix + "dt_bias").float()
@@ -62,10 +59,6 @@ class GatedDelta:
         """(decay, beta) from the ba projection: the layer's work that reads h alone, which a decode step runs beside
         the qkvz projection and the convolution (Context.beside)."""
         torch, t, nk, nv = self.m.torch, h.shape[0], self.nk, self.nv
-        if not self.grouped and len(self.ba) == 1 and ctx.fuses(self.ba[0], "softplus_decay"):
-            # the decay and beta in the b|a product's own launch (crit_plugins.fused): softplus_decay's bits, one
-            # launch less
-            return ctx.mm(h, self.ba[0], epilogue=("softplus_decay", self.dt_bias, self.rate))
         ba = self._product(torch, h, self.ba, ctx)
         if self.grouped:   # per key head: its value heads' b, then a
             beta, a = torch.split(ba.view(t, nk, 2 * (nv // nk)), [nv // nk, nv // nk], dim=-1)
@@ -78,7 +71,7 @@ class GatedDelta:
         torch, m, t = self.m.torch, self.m, h.shape[0]
         nk, nv, dk, dv = self.nk, self.nv, self.dk, self.dv
         r = nv // nk
-        gates = ctx.beside(self.gates, h, ctx)
+        decay, beta = ctx.beside(self.gates, h, ctx)
         qkvz = self._product(torch, h, self.qkvz, ctx)
         if self.grouped:
             q, k, v, z = torch.split(qkvz.view(t, nk, 2 * dk + 2 * dv * r), [dk, dk, r * dv, r * dv], dim=-1)
@@ -90,11 +83,10 @@ class GatedDelta:
         mixed = m.recurrence.convolve(self.layer, qkv, self.conv, None, states, ctx.batch)
         q, k, v = torch.split(mixed, [nk * dk, nk * dk, nv * dv], dim=-1)
         q, k, v = q.reshape(t, nk, dk), k.reshape(t, nk, dk), v.reshape(t, nv, dv)   # value head h reads key head h // r
-        decay, beta = gates.join()
         out = m.recurrence.forward(self.layer, q, k, v, decay, beta, states, ctx.batch, m.geometry)
         gated = m.norms.gated_rms_norm(out.reshape(t, nv, dv), z.reshape(t, nv, dv), self.norm, m.eps,
-                                       activation=self.norm_gate, out_dtype=h.dtype, **ctx.quantize(self.out))
-        return ctx.mm(carry(gated, gated.reshape(t, -1)), self.out)   # a token's heads: one row of the projection
+                                       activation=self.norm_gate, out_dtype=h.dtype)
+        return ctx.mm(gated.reshape(t, -1), self.out)   # a token's heads: one row of the projection
 
 
 BLOCKS = {"gated-delta": GatedDelta}

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 
+from . import events
 from .records import digest, file_sha, now, read_json, record, safe_path, text, timestamp, write_json
 
 COST_JSON = "cost.json"
@@ -275,10 +276,9 @@ def spans(root, run, candidates, until):
     """Each candidate's build span from the run's events: previous seal (or run creation) to its seal, or open."""
     created = _when(run["created_at"], "run created_at")
     sealed = {}
-    for path in sorted(safe_path(root, "events").glob("event-*.json")):
-        event = read_json(path)
-        if event.get("event_type") == "candidate_sealed" and event.get("candidate_id"):
-            sealed.setdefault(event["candidate_id"], _when(event["recorded_at"], path.name))
+    for event in events.read(root):
+        if event["event_type"] == "candidate_sealed":
+            sealed.setdefault(event["candidate_id"], _when(event["recorded_at"], event["event_id"]))
     rows, start = [], created
     for candidate in sorted(candidates, key=lambda c: c["ordinal"]):
         end = sealed.get(candidate["candidate_id"])
@@ -304,11 +304,8 @@ def account(root, run, candidates, transcripts, agent=None, prices=None, until=N
     if not requests:
         raise ValueError("the transcripts hold no model requests")
     requests.sort(key=lambda r: r["at"])
-    stopped = None
-    for path in sorted(safe_path(root, "events").glob("event-*.json")):
-        event = read_json(path)
-        if event.get("event_type") == "run_stopped":
-            stopped = _when(event["recorded_at"], path.name)
+    stopped = next((_when(event["recorded_at"], event["event_id"]) for event in reversed(events.read(root))
+                    if event["event_type"] == "run_stopped"), None)
     close = (_when(until, "until") if until else stopped) or datetime.now(timezone.utc)
     created, rows, after_start = spans(root, run, candidates, close)
     buckets = {row["candidate_id"]: _empty() for row in rows}

@@ -1,7 +1,7 @@
 # Licensing and third-party notices
 
-Original crit source, including Core, Inference, Kernels integration code, Eval and the CLI,
-is offered under the [Apache License, Version 2.0](../LICENSE), SPDX identifier
+Original crit source, including Core, Inference, Kernels, Models, the CLI, the API and the MCP server, and crit Eval in
+its own repository, is offered under the [Apache License, Version 2.0](../LICENSE), SPDX identifier
 `Apache-2.0`. It permits commercial and noncommercial use, modification and
 distribution subject to its terms, including its copyright and patent grants.
 

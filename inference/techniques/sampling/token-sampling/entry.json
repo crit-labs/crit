@@ -24,7 +24,7 @@
     "engine_supplies": [
       "Target and draft logits as FP32 rows on the device, and the scratch rows",
       "Per-sequence Request from the request's resolved rules with merged, sorted bias ids, position set to the committed output count, and counts/prompt_seen built from the prompt and the outputs",
-      "The device round: commit as the first Forward kernel, drafting, verify writing logits, then the device greedy accept kernel",
+      "The device round: the history's commit first, drafting, verify writing logits, then the device's greedy accept",
       "Keeping greedy requests on their existing argmax path where bit identity matters"
     ],
     "preserve": [
@@ -72,7 +72,7 @@
     "output": "Selected tokens or verify predictions in device memory (-1 when nothing is selectable); optional dense law rows or SparseLaw pairs; optional log-probability rows (chosen value and ranked alternatives); each Params.position advanced by one per selection; commits advance Request.position and counts",
     "ownership": "The engine owns logits, Params, Requests and their arrays, scratch and outputs; kernels borrow them on the caller's stream until it reaches them",
     "failure": "Null pointers, an empty vocabulary, short strides, misaligned scratch or too many rows are rejected at launch; NaN and +inf logits are not filtered; on the full law FP32 values and weights can pick a neighbouring token when a draw lands within rounding of a boundary (open rows settled by the fast kernels within ~1e-7)",
-    "core_boundary": "The sampling rules and the draw are Core's (inference/core/src/sampling/README.md; crit/sampling.h: uniform, DrawPurpose); this entry is the device path of steps 2 to 5 and 7 to 12 plus speculative verification, and of Core's TokenLogprob values (log_softmax, top_logprobs). Engines report support through ModelInfo::sampling and read SamplingOptions in Model::open_request"
+    "core_boundary": "The sampling rules and the draw are Core's (inference/core/src/sampling/README.md; crit/sampling.h: uniform, DrawPurpose); this entry is the device path of steps 2 to 5 and 7 to 12 plus speculative verification, and of Core's TokenLogprob values (log_softmax, top_logprobs)."
   },
   "dependencies": [
     "CUDA runtime",

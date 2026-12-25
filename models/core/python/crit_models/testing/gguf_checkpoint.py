@@ -147,6 +147,7 @@ def write_gguf(folder, out, arch, quantize=True, dense=(), layout=None):
     matrices so: routers, small gates)."""
     import numpy as np
     import torch
+    from crit_core.model.config import text_section
     from safetensors.torch import load_file
     g = reader()
     layout = plugin_layout(arch) if layout is None else layout
@@ -155,7 +156,7 @@ def write_gguf(folder, out, arch, quantize=True, dense=(), layout=None):
     folder, out = Path(folder), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-    c = config.get("text_config") or config
+    c = text_section(config)
     size = functools.partial(g.config_size, c)
     hf = {}
     for shard in sorted(folder.glob("*.safetensors")):

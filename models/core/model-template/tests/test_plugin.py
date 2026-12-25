@@ -449,8 +449,8 @@ class DraftCacheTests(PluginTestCase):
 class SpanTests(PluginTestCase):
     def test_the_calibration_fits_a_steps_seconds_and_a_rows_bytes(self):
         # The fit is Core's prompt-step budget's first guess (crit_plugins.steps, tests/test_steps.py).
-        rows = template("rows")
-        costs = rows.fit({(16, 0): 0.001, (64, 0): 0.002, (64, 1000): 0.003}, {16: 16 << 20, 64: 64 << 20})
+        from crit_plugins.steps import fit
+        costs = fit({(16, 0): 0.001, (64, 0): 0.002, (64, 1000): 0.003}, {16: 16 << 20, 64: 64 << 20})
         self.assertEqual(costs["m"], float(f"{1 << 20:.4g}"))
         self.assertEqual(set(costs), {"c", "a", "b", "m"})
 
@@ -539,8 +539,9 @@ class PromptTierTests(PluginTestCase):
 
 class CheckpointTests(PluginTestCase):
     def test_the_index_names_the_shards_wherever_the_checkpoint_keeps_them(self):
-        # A checkpoint may keep its shards in a subfolder, which only its index names; a file beside the index that
-        # the index does not list (a draft layer stored apart) joins it, and a tensor two files hold is refused.
+        # The tensors are those of Core's description: a checkpoint may keep its shards in a subfolder, which only its
+        # index names; a file beside the index that the index does not list (a draft layer stored apart) joins it, and a
+        # tensor two files hold is refused.
         try:
             import torch
             from safetensors.torch import save_file
@@ -566,19 +567,22 @@ class CheckpointTests(PluginTestCase):
                              ((2, 3), 8.0, 20))
             ck.close()
             save_file({"a.weight": torch.zeros(1)}, str(root / "again.safetensors"))
-            with self.assertRaisesRegex(ValueError, "a.weight is in model-00001-of-00002.safetensors and in again"):
+            with self.assertRaisesRegex(ValueError, "'a.weight' is in model-00001-of-00002.safetensors and in again"):
                 checkpoint.Checkpoint(root)
 
-    def test_prefetched_tensors_are_the_mappings_tensors_read_at_once(self):
-        # A model's trunk is prefetched (prefetch): read in parallel pieces into memory of the checkpoint's own,
-        # neighbours read as one range. Every prefetched tensor is the one the shard's mapping gives, in dtype, shape
-        # and bits, a host copy is the caller's own, and drop_prefetched serves the mappings again.
+    def test_tensors_the_loads_reader_takes_are_the_mappings_tensors(self):
+        # An engine's checkpoint takes its tensors from the load's reader (LoadContext.reads), a planner's from the
+        # files' mappings: the same dtype, shape and bits, read ahead or as they are asked for. A copy is the caller's
+        # own; a large tensor in host memory stays its file's mapping.
         try:
             import torch
             from safetensors.torch import save_file
         except ImportError:
             self.skipTest("torch and safetensors")
+        import gc
         import tempfile
+        from unittest import mock
+        from crit_plugins.load_reads import LoadReads
         checkpoint = template("checkpoint")
         g = torch.Generator().manual_seed(7)
         with tempfile.TemporaryDirectory() as folder:
@@ -588,105 +592,31 @@ class CheckpointTests(PluginTestCase):
                      "b.weight": torch.randn(4097, generator=g).to(torch.float8_e4m3fn),
                      "c.global": torch.tensor(0.25), "d.weight": torch.randn(9000, generator=g)}
             second = {"e.words": torch.randint(-9, 9, (3, 1), generator=g, dtype=torch.int32),
-                      "f.weight": torch.randn(7, 3, generator=g, dtype=torch.float64)}
+                      "f.weight": torch.randn(7, 3, generator=g, dtype=torch.float64), "none": torch.empty(0, 3)}
             save_file(first, str(root / "model-00001-of-00002.safetensors"))
             save_file(second, str(root / "model-00002-of-00002.safetensors"))
-            ck = checkpoint.Checkpoint(root)
-            mapped = {name: ck.get(name, "cpu").clone() for name in ck.names()}
-            fetched = [n for n in ck.names() if n != "d.weight"]
-            from unittest import mock
-            self.enterContext(mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": str(root / "cache")}))
-            for gap in (0, 1 << 20):   # each tensor a range of its own, then the neighbours as one
-                read = ck.prefetch(fetched, gap=gap)
-                self.assertGreaterEqual(read, sum(ck.nbytes(n) for n in fetched))
-                self.assertEqual(sorted(ck._fetched), sorted(fetched))
-                for name, want in mapped.items():
-                    found = ck.get(name, "cpu")
-                    self.assertEqual((found.dtype, tuple(found.shape)), (want.dtype, tuple(want.shape)), name)
-                    self.assertEqual(found.view(-1).view(torch.uint8).tolist() if found.dim() else found.item(),
-                                     want.view(-1).view(torch.uint8).tolist() if want.dim() else want.item(), name)
-                ck.get("a.weight", "cpu").fill_(0)   # the caller's copy: the memory keeps its bytes
-                self.assertTrue(torch.equal(ck.get("a.weight", "cpu"), mapped["a.weight"]))
-                ck.drop_prefetched()
-                self.assertEqual((ck._fetched, ck._prefetched), ({}, None))
-            ck.close()
-            del mapped, found, want
-            import gc
-            gc.collect()
-
-    def test_a_prefetch_reads_what_the_load_before_it_read_and_the_rest_from_the_mappings(self):
-        # drop_prefetched keeps the names a load read of those prefetched (a matrix restored from the projections
-        # slot's own cache is never read); the next prefetch of the same tensors reads only those, and a name it
-        # left out is the mapping's tensor all the same, which the hint then takes again. A rewritten file is
-        # another checkpoint: its first prefetch reads everything.
-        try:
-            import torch
-            from safetensors.torch import save_file
-        except ImportError:
-            self.skipTest("torch and safetensors")
-        import tempfile
-        from unittest import mock
-        checkpoint = template("checkpoint")
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            self.enterContext(mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": str(root / "cache")}))
-            tensors = {f"{n}.weight": torch.full((64,), float(i)) for i, n in enumerate("abcd")}
-            save_file(tensors, str(root / "model.safetensors"))
-            names = sorted(tensors)
-            ck = checkpoint.Checkpoint(root)
-            ck.prefetch(names)
-            self.assertEqual(sorted(ck._fetched), names, "no hint yet: every name")
-            for name in ("a.weight", "c.weight"):
-                ck.get(name, "cpu")
-            ck.drop_prefetched()
-            ck.prefetch(names)
-            self.assertEqual(sorted(ck._fetched), ["a.weight", "c.weight"])
-            self.assertTrue(torch.equal(ck.get("b.weight", "cpu"), tensors["b.weight"]), "left out: the mapping's")
-            ck.get("a.weight", "cpu")
-            ck.drop_prefetched()
-            ck.prefetch(names)
-            self.assertEqual(sorted(ck._fetched), ["a.weight", "b.weight"])
-            ck.drop_prefetched()
-            ck.close()
-            import time
-            time.sleep(0.01)
-            save_file(tensors, str(root / "model.safetensors"))
-            os.utime(root / "model.safetensors", ns=(time.time_ns() + 10**9,) * 2)
-            again = checkpoint.Checkpoint(root)
-            again.prefetch(names)
-            self.assertEqual(sorted(again._fetched), names, "another file: no hint")
-            again.drop_prefetched()
-            again.close()
-
-    def test_a_prefetch_past_its_budget_reads_nothing_and_keeps_the_hint(self):
-        # A host an experts store is about to fill gives the trunk's read ahead a budget: a read that would take more
-        # reads nothing, every tensor is the mapping's, and the names the load before read stay the next one's hint.
-        try:
-            import torch
-            from safetensors.torch import save_file
-        except ImportError:
-            self.skipTest("torch and safetensors")
-        import tempfile
-        from unittest import mock
-        checkpoint = template("checkpoint")
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            self.enterContext(mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": str(root / "cache")}))
-            tensors = {f"{n}.weight": torch.full((64,), float(i)) for i, n in enumerate("abcd")}
-            save_file(tensors, str(root / "model.safetensors"))
-            names = sorted(tensors)
-            ck = checkpoint.Checkpoint(root)
-            ck.prefetch(names)
-            ck.get("a.weight", "cpu")
-            ck.drop_prefetched()
-            self.assertEqual(ck.prefetch(names, budget=0), 0)
-            self.assertEqual((ck._fetched, ck._prefetched), ({}, None))
-            self.assertTrue(torch.equal(ck.get("b.weight", "cpu"), tensors["b.weight"]), "the mapping's")
-            ck.drop_prefetched()
-            self.assertGreater(ck.prefetch(names, budget=1 << 30), 0)
-            self.assertEqual(sorted(ck._fetched), ["a.weight"], "the hint of the load before the skipped one")
-            ck.drop_prefetched()
-            ck.close()
+            mapped = checkpoint.Checkpoint(root, [["^c[.]", "renamed."]])
+            names = sorted(mapped.names())
+            bits = lambda tensor: tensor.reshape(-1).view(torch.uint8).tolist()  # noqa: E731
+            for ahead in (False, True):
+                reads = LoadReads("cpu")
+                ck = checkpoint.Checkpoint(root, [["^c[.]", "renamed."]], reads)
+                if ahead:
+                    reads.expect(ck.spans(names))
+                with mock.patch.object(checkpoint, "HOST", 9000):
+                    for name in names:
+                        want, found = mapped.get(name, "cpu"), ck.get(name, "cpu")
+                        self.assertEqual((found.dtype, tuple(found.shape), bits(found)),
+                                         (want.dtype, tuple(want.shape), bits(want)), name)
+                    self.assertEqual(list(ck.files), [str(root / "model-00001-of-00002.safetensors")], "d.weight alone")
+                    ck.get("a.weight", "cpu").fill_(0)
+                    self.assertEqual(bits(ck.get("a.weight", "cpu")), bits(mapped.get("a.weight", "cpu")))
+                self.assertEqual(reads.counts["taken"], len(names) - 2 + 2)   # neither d.weight nor the empty one
+                reads.finish()
+                ck.close()
+            mapped.close()
+            del want, found
+            gc.collect()   # the mappings end with their last tensor
 
     def test_held_tensors_are_the_mappings_tensors_read_past_the_page_cache(self):
         # A layer's experts are held before they are read one by one (hold): direct reads at a queue depth into
@@ -1063,110 +993,6 @@ class HostTablesTests(unittest.TestCase):
             self.assertEqual(placed["tables.ngram"], "host")
 
 
-class _Batch:
-    """A step's rows: `lengths`, each a decode row unless its index is in `prompts`."""
-
-    def __init__(self, lengths, prompts=()):
-        self.round, self.rows, self._prompts = False, len(lengths), set(prompts)
-        self.starts = [0]
-        for n in lengths:
-            self.starts.append(self.starts[-1] + n)
-        self.tokens = self.starts[-1]
-
-    def prompt_row(self, r):
-        return r in self._prompts
-
-
-class _Projections:
-    def facts(self):
-        return {"row_invariance": {"rows": 8}}
-
-
-class RowGroupTests(PluginTestCase):
-    def test_prompt_chunks_go_alone_and_decode_rows_in_calls_of_invariant_rows(self):
-        rows = template("rows")
-        groups = rows.RowGroups(_Projections())
-        self.assertEqual(groups.decode_rows, 8)
-        # ten decode rows, a prompt chunk of 5, two decode rows (StepLayout puts decode rows first; this mixes them)
-        found = groups.of(_Batch([1] * 10 + [5] + [1] * 2, prompts={10}))
-        self.assertEqual(found, [(0, 8, False), (8, 10, False), (10, 15, True), (15, 17, False)])
-        self.assertEqual(groups.rows(17), [(0, 8, False), (8, 16, False), (16, 17, False)])
-
-    def test_a_one_token_prompt_chunk_is_a_prompt_row_and_a_verify_window_decode_rows(self):
-        # A prompt-cache hit leaves a one-token remainder: a prefill row, multiplied alone with the prompt rows'
-        # arithmetic (it was a decode row by its length, and a repeated request diverged after ~30 tokens). A verify
-        # window outside a captured round is decode tokens, cut into calls of decode_rows as the round cuts its
-        # columns, not a prompt chunk.
-        groups = template("rows").RowGroups(_Projections())
-        self.assertEqual(groups.of(_Batch([1, 1, 1], prompts={1})), [(0, 1, False), (1, 2, True), (2, 3, False)])
-        self.assertEqual(groups.of(_Batch([1, 12, 3, 40], prompts={3})),
-                         [(0, 8, False), (8, 16, False), (16, 56, True)])
-
-    def test_a_steps_prompt_chunks_are_its_prefill_rows_however_short(self):
-        # The plugins read a row's phase from the batch: a 3-token chunk and a one-token row decode_via_prompt names
-        # (the model builds it a prefill row) are prompt rows, so a short chunk keeps the bits of the same rows in a
-        # longer one.
-        from crit_plugins import StepBatch
-        from crit_plugins.device import DECODE, PREFILL
-        groups = template("rows").RowGroups(_Projections())
-        batch = StepBatch.build([("a", 9, 1, DECODE), ("b", 0, 3, PREFILL), ("c", 4, 1, PREFILL), ("d", 0, 40, PREFILL)],
-                                "cpu")
-        self.assertEqual(batch.prompts, {1, 2, 3})
-        self.assertEqual(groups.of(batch), [(0, 1, False), (1, 4, True), (4, 5, True), (5, 45, True)])
-
-
-    def test_the_form_a_norm_is_asked_for_is_the_one_every_call_of_a_matrix_reads(self):
-        # The projections plugin says what a call of that many rows reads (activation_form); the norm before the
-        # product is asked for it only when the norms plugin writes it and all the step's calls of a matrix agree.
-        rows, blocks = template("rows"), template("blocks")
-
-        class Asked(_Projections):
-            def activation_form(self, matrix, count, prompt):
-                return matrix.get("prompt" if prompt else "decode")
-
-        groups = rows.RowGroups(Asked())
-        decode, mixed = [(0, 8, False), (8, 9, False)], [(0, 8, False), (8, 40, True)]
-        both, one = {"decode": "fp8_rows", "prompt": "fp8_rows"}, {"decode": "fp8_rows"}
-        self.assertEqual(groups.form([both], mixed, ("fp8_rows",)), "fp8_rows")
-        self.assertEqual(groups.form([one], decode, ("fp8_rows",)), "fp8_rows")
-        self.assertIsNone(groups.form([one], mixed, ("fp8_rows",)))        # its prompt rows read the rows as they are
-        self.assertEqual(groups.form([one, both], mixed, ("fp8_rows",)), "fp8_rows")   # the first matrix that reads one
-        self.assertIsNone(groups.form([both], decode, ()))                 # the norms plugin writes none
-        self.assertIsNone(groups.form([both], decode, ("nvfp4",)))
-        self.assertIsNone(rows.RowGroups(_Projections()).form([both], decode, ("fp8_rows",)))   # no activation_form
-
-        class Model:
-            quantize_forms = ("fp8_rows",)
-
-        class Batch:
-            positions_t, round = None, True
-
-        model = Model()
-        model.rows = groups
-        ctx = blocks.Context(model, Batch(), decode, None)
-        self.assertEqual(ctx.quantize(one), {"quantize": "fp8_rows"})
-        self.assertEqual(ctx.quantize({}), {})
-        self.assertEqual(ctx.quantize(), {})
-        model.quantize_forms = ()
-        self.assertEqual(blocks.Context(model, Batch(), decode, None).quantize(one), {})
-
-    def test_a_calls_rows_keep_what_they_carry(self):
-        import torch
-        from crit_plugins import quantized
-        seen = []
-
-        class Carried(_Projections):
-            def matmul(self, x, matrix, out_dtype=None, prompt=False):
-                seen.append((quantized.carried(x, "fp8_rows"), prompt))
-                return x
-
-        x = quantized.attach(torch.randn(12, 4), "fp8_rows", (torch.randn(12, 4), torch.rand(12)))
-        groups = template("rows").RowGroups(Carried())
-        groups.matmul(x, None, [(0, 8, False), (8, 12, True)])
-        self.assertEqual([(tuple(found[0].shape), prompt) for found, prompt in seen], [((8, 4), False), ((4, 4), True)])
-        self.assertTrue(torch.equal(seen[1][0][1], x.quantized["fp8_rows"][1][8:12]))
-
-
 class DevicePlanTests(PluginTestCase):
     def test_the_plan_prices_each_matrix_at_the_bytes_the_projections_slot_holds_it_in(self):
         # Gemma 4's NVFP4 checkpoint keeps attention and the head in BF16, which quality mode speed holds in FP8: the
@@ -1212,7 +1038,8 @@ class LogitTests(PluginTestCase):
         engine = object.__new__(model.ComposedModel)
         head = torch.randn(40, 8, generator=torch.Generator().manual_seed(1))
         engine.torch, engine.head, engine.vocabulary, engine.softcap = torch, head, 37, 30.0
-        engine.rows = SimpleNamespace(rows=lambda n: None, matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
+        engine.rows = SimpleNamespace(rows=lambda n: None)
+        engine.program = SimpleNamespace(matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
         h = torch.randn(5, 8, generator=torch.Generator().manual_seed(2)) * 40
         want = (h @ head.T).to(torch.bfloat16).float()[..., :37]
         got = engine._logits_rows(h)
@@ -1228,7 +1055,8 @@ class LogitTests(PluginTestCase):
         head = torch.randn(40, 8, generator=torch.Generator().manual_seed(1))
         engine.torch, engine.head, engine.vocabulary, engine.softcap = torch, head, 37, 20.0
         engine.logit_multiplier = 0.25
-        engine.rows = SimpleNamespace(rows=lambda n: None, matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
+        engine.rows = SimpleNamespace(rows=lambda n: None)
+        engine.program = SimpleNamespace(matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
         h = torch.randn(5, 8, generator=torch.Generator().manual_seed(2)) * 40
         want = (h @ head.T).to(torch.bfloat16).float()[..., :37] * 0.25
         self.assertTrue(torch.allclose(engine._logits_rows(h), torch.tanh(want / 20.0) * 20.0))
@@ -1244,7 +1072,8 @@ class LogitTests(PluginTestCase):
         head = torch.randn(40, 8, generator=torch.Generator().manual_seed(1))
         ids = [0, 3, 4, 36]
         engine.torch, engine.head, engine.draft_matrix, engine.vocabulary, engine.softcap = torch, head, head, 37, 30.0
-        engine.rows = SimpleNamespace(rows=lambda n: None, matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
+        engine.rows = SimpleNamespace(rows=lambda n: None)
+        engine.program = SimpleNamespace(matmul=lambda h, m, groups: (h @ m.T).to(torch.bfloat16))
         engine.head_shortlist = shortlist.Shortlist(torch, ids, head[ids], 37, "cpu")
         h = torch.randn(5, 8, generator=torch.Generator().manual_seed(2)) * 40
         full = torch.tanh((h @ head.T).to(torch.bfloat16).float()[..., :37] / 30.0) * 30.0
@@ -1301,7 +1130,10 @@ class LogitTests(PluginTestCase):
                 json.dump({"added_tokens_decoder": {"11": {"special": True}, "12": {"special": False}}}, f)
             with open(f"{folder}/generation_config.json", "w", encoding="utf-8") as f:
                 json.dump({"eos_token_id": [8, 9]}, f)
-            self.assertEqual(shortlist.special_ids(folder, {"eos_token_id": 1}), {1, 5, 8, 9, 11})
+            from types import SimpleNamespace
+            from crit_core.model import open_model
+            whole = SimpleNamespace(config={"eos_token_id": 1}, json=open_model(folder).json)
+            self.assertEqual(shortlist.special_ids(whole), {1, 5, 8, 9, 11})
 
     def test_a_scores_slice_of_logits_is_sized_by_its_bytes(self):
         # Two FP32 copies a logit at a slice's peak: 128 rows up to a 131,072-token vocabulary, 64 at 262,144.
@@ -1391,14 +1223,40 @@ class ExactnessTests(PluginTestCase):
         def module(rows):
             calls.append(rows.shape[1])
             return (rows * 2,)
-        block.module, h = module, torch.randn(5, 4)
+        block.module, h, ctx = module, torch.randn(5, 4), SimpleNamespace(compute=lambda fn, *rows: fn(*rows))
         for rows_alone, levels, shapes in ((True, ("row-exact", "exact"), [1] * 5), (False, ("repeatable",) * 2, [5])):
             with self.subTest(rows_alone=rows_alone):
                 calls.clear()
                 block.m = SimpleNamespace(torch=torch, rows_alone=rows_alone)
                 self.assertEqual(block.exactness(), dict(zip(("decode", "prompt"), levels)))
-                self.assertTrue(torch.equal(block.forward(h, None), (h.bfloat16() * 2).to(h.dtype)))
+                self.assertTrue(torch.equal(block.forward(h, ctx), (h.bfloat16() * 2).to(h.dtype)))
                 self.assertEqual(calls, shapes)
+
+
+class CancelledChunkTests(PluginTestCase):
+    def test_a_request_cancelled_while_its_captured_prompt_chunk_ran_ends_alone(self):
+        # The graph settled the sequence's state as it ran and Core keeps none of its rows: commit() raised, which
+        # ended the engine for every request. The sequence is closed and never kept for a later prompt.
+        from types import SimpleNamespace
+        model = template("model")
+        for cancelled in (True, False):
+            with self.subTest(cancelled=cancelled):
+                kept, retired, marked, accepted = [], [], [], []
+                pool = SimpleNamespace(keep=lambda handle, rows, kept=kept: kept.append(rows), length=lambda handle: 5)
+                engine = object.__new__(model.ComposedModel)
+                engine.pools, engine.kv_pools, engine.draft_pools, engine.pool = {}, [pool], [], pool
+                engine.state_pools = [SimpleNamespace(accept=lambda *given, accepted=accepted: accepted.append(given))]
+                engine.cache = SimpleNamespace(mark=lambda *given, marked=marked, **more: marked.append(given[1]),
+                                               retire=lambda handle, tokens=None, retired=retired, **more:
+                                               retired.append(tokens))
+                engine.replay, engine._trim = False, lambda: None
+                session = model.Session(1, SimpleNamespace(prompt=list(range(9)), output_tokens=4, replay=None))
+                session.phase, session.rows, session.graphed = model.PREFILL, 5, True
+                engine.commit([SimpleNamespace(session=session, accepted=0, terminal=False, cancelled=cancelled)])
+                self.assertEqual((session.done, kept, marked), (0, [0], []) if cancelled else (5, [5], [5]))
+                self.assertEqual(accepted, [])            # the graph settled the state itself
+                engine.retire(session, "cancelled")
+                self.assertEqual(retired, [None] if cancelled else [list(range(5))])
 
 
 class PredictionTests(PluginTestCase):

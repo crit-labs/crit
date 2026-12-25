@@ -8,6 +8,8 @@ from typing import Sequence
 
 import torch
 
+from crit_kcore.records import device_bytes
+
 from ._crit_aliases import module as _alias
 from ._ops import ops
 
@@ -18,15 +20,11 @@ _ROW_JOB = struct.Struct("<ii8i8i")      # RowJob: matrix, tokens, act_row[8], o
 _GEMM_JOB = struct.Struct("<iii")        # GemmJob: matrix, first, count
 
 
-def _device_bytes(packed: bytes, device) -> torch.Tensor:
-    return torch.frombuffer(bytearray(packed), dtype=torch.uint8).to(device)
-
-
 def matrix_table(matrices: Sequence, device=None) -> torch.Tensor:
     """One Matrix per (codes [rows, cols / 2] uint8, scales [rows, cols / 16] uint8 E4M3, post, int4) of CUDA tensors."""
     packed = b"".join(_MATRIX.pack(codes.data_ptr(), scales.data_ptr(), codes.size(0), codes.size(1) * 2, float(post),
                                    int(bool(int4))) for codes, scales, post, int4 in matrices)
-    table = _device_bytes(packed, device or matrices[0][0].device)
+    table = device_bytes(packed, device or matrices[0][0].device)
     # What the host knows of the matrices (codes pointer, rows, cols), for gemm_native's tensor maps.
     table.crit_host = torch.tensor([[codes.data_ptr(), codes.size(0), codes.size(1) * 2] for codes, _, _, _ in matrices],
                                    dtype=torch.int64)
@@ -41,12 +39,12 @@ def row_jobs(jobs: Sequence, device) -> torch.Tensor:
             raise ValueError("a decode job has 1 to 8 tokens, one output row each")
         pad = [0] * (8 - len(act_rows))
         packed += _ROW_JOB.pack(matrix, len(act_rows), *act_rows, *pad, *out_rows, *pad)
-    return _device_bytes(packed, device)
+    return device_bytes(packed, device)
 
 
 def gemm_jobs(jobs: Sequence, device) -> torch.Tensor:
     """Prompt jobs: (matrix, first activation row, count): out[first + i] = matrix applied to activation row first + i."""
-    return _device_bytes(b"".join(_GEMM_JOB.pack(m, first, count) for m, first, count in jobs), device)
+    return device_bytes(b"".join(_GEMM_JOB.pack(m, first, count) for m, first, count in jobs), device)
 
 
 def rows(table, jobs, max_rows, values, scales, block, out):

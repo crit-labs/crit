@@ -1,5 +1,5 @@
-// Core's round steps: the arguments of round_steps.cu's three launches and the functions that enqueue them, shared
-// by the kernels (round_steps.cu, the CUDA compiler) and the torch module (round_steps_module.cpp, the host compiler).
+// Core's round steps: the arguments of round_steps.cu's four launches and the functions that enqueue them, shared by
+// the kernels (round_steps.cu, the CUDA compiler) and the torch module (round_steps_module.cpp, the host compiler).
 #pragma once
 #include <cuda_runtime.h>
 
@@ -10,11 +10,16 @@ using i64 = int64_t;
 constexpr int kThreads = 256;
 constexpr int kMaxDepths = 64;   // drafts a round at most (the counts' shared sums)
 
+// What the rounds keep on the device from one to the next (crit_plugins.round_results): the number of the round
+// published last, when it ended and when the running one began (the device's clock, ns; 0: not timed).
+enum Last { kNumber, kEnded, kBegan, kLast };
+
 struct StartArgs {
   int rows, counter_cols;
   const i64* from[4];   // pending, frontier, allowance, out_count
   i64* to[4];           // their start copies
   i64* counters;        // [rows][counter_cols], zeroed
+  i64* last;            // its kBegan, written
 };
 
 struct EndArgs {
@@ -57,7 +62,23 @@ struct PackArgs {
   int32_t* next_widths;      // [slots]
 };
 
+struct PublishArgs {
+  static constexpr int kSpans = 12;
+  struct Span {
+    const int32_t* from;     // device memory
+    int32_t* to;             // host memory: the first half's place, for a span of the results
+    int words;
+  };
+  Span spans[kSpans];        // the round's results first
+  int count, results;        // the spans, and how many of them are results
+  i64 half_bytes;
+  i64* last;                 // read, then this round's
+  i64* arrived;              // the first half's own words, in host memory (kWords)
+  static constexpr int kWords = 3;   // the round's number, the ns the device stood still before it, the ns it ran
+};
+
 cudaError_t start(const StartArgs& a, cudaStream_t stream);
 cudaError_t end(const EndArgs& a, cudaStream_t stream);
 cudaError_t pack(const PackArgs& a, cudaStream_t stream);
+cudaError_t publish(const PublishArgs& a, cudaStream_t stream);
 }  // namespace crit_round_steps

@@ -56,6 +56,8 @@ LIFECYCLES = {"queued", "building", "built", "checking", "benchmarking", "comple
 # the model and the device, so it runs to the segment's deadline and bounds each request by the rates it measures.
 RUNNING = {"build": "building", "check": "checking", "benchmark": "benchmarking", "eval": "benchmarking"}
 UNCAPPED = {"eval"}
+# What an attempt runs under a process cap: a discovery is the run's own, the others a candidate's.
+OPERATIONS = {"discovery", "build", "check", "benchmark"}
 STOP_REASONS = {"satisfied", "search_exhausted", "blocked", "budget_exhausted", "cancelled", "interrupted"}
 METRICS = {"prefill_tps": "tokens/second", "decode_tps": "tokens/second", "request_ms": "milliseconds",
            "load_ms": "milliseconds", "peak_vram_bytes": "bytes", "peak_ram_bytes": "bytes",
@@ -493,7 +495,7 @@ def resource_limits(data):
     """A run is bounded by candidates on the candidate ladder, not minutes: budget_minutes is only a safety window."""
     limits = {"attempt_limit": number(data.get("attempt_limit", 64), "Attempt limit", 1, 1000, integer=True),
               # Eval at a long required context (curve, lower context, capacity) runs well past 10 minutes.
-              "process_seconds": {"discovery": 180, "build": 1800, "check": 3600, "benchmark": 1800, "agent": 10800}}
+              "process_seconds": {"discovery": 180, "build": 1800, "check": 3600, "benchmark": 1800}}
     return {"budget_minutes": number(data.get("budget_minutes", SAFETY_WINDOW_MINUTES), "Safety window", 1, SAFETY_WINDOW_MINUTES, integer=True),
             "candidate_budget": number(data.get("candidate_budget", DEFAULT_CANDIDATE_BUDGET), "Candidate budget", 1, 64, integer=True),
             **limits}
@@ -627,7 +629,7 @@ def validate_spec(value):
     validate_level(value["objectives"]["verification_level"])
     limits = value["resource_limits"]
     validate_limits(limits, "run")
-    keys(limits["process_seconds"], {"discovery", "build", "check", "benchmark", "agent"})
+    keys(limits["process_seconds"], OPERATIONS, {"agent"})   # "agent": the cap of a runner an earlier crit had
     for cap in limits["process_seconds"].values():
         number(cap, "process cap", 1, 10800, integer=True)
     return value
@@ -708,8 +710,8 @@ def attempt_process_cap(bounds, candidate_id, operation):
     alone bounds (UNCAPPED)."""
     if candidate_id is not None:
         ident(candidate_id, "candidate")
-    if (not isinstance(operation, str) or operation not in set(bounds["limits"]["process_seconds"]) | UNCAPPED
-            or (candidate_id is None) != (operation in {"agent", "discovery"})):
+    if (not isinstance(operation, str) or operation not in OPERATIONS | UNCAPPED
+            or (candidate_id is None) != (operation == "discovery")):
         raise ValueError("Invalid reservation operation/owner")
     return None if operation in UNCAPPED else bounds["limits"]["process_seconds"][operation]
 
@@ -759,10 +761,54 @@ def validate_attempt_result(root, run_id, reservation, value):
         raise ValueError("Logs require retained evidence references")
     for ref in value["logs"]:
         evidence(root, ref)
-    # Candidate failures feed the lifecycle's failure message. Agent/discovery results may omit it.
+    # Candidate failures feed the lifecycle's failure message. A discovery's result may omit it.
     if value["failure"] is not None or (reservation["candidate_id"] is not None and value["outcome"] != "completed"):
         text(value["failure"], "failure", 8000)
     return value
+
+
+def attempt_path(reservation):
+    """An attempt's folder in the run: under its candidate, or, for the run's own (a discovery), under its segment."""
+    owner = (f"candidates/{reservation['candidate_id']}" if reservation["candidate_id"]
+             else f"segments/{reservation['segment_id']}")
+    return f"{owner}/attempts/{reservation['attempt_id']}"
+
+
+def attempts(root, run):
+    """Every attempt of the run with its result, None until it is settled: [(reservation, result)], each owner's in
+    order, checked against its segment, which holds no more of them than its cap."""
+    records, found = _Records(root, None), []
+    for owner in ("candidates/candidate-*", "segments/segment-*"):
+        for path in sorted(Path(root).glob(owner + "/attempts/attempt-*/reservation.json")):
+            relative = path.relative_to(root).as_posix()
+            value = validate_attempt_reservation(root, run, read_json(safe_path(root, relative)))
+            if relative != attempt_path(value) + "/reservation.json":
+                raise ValueError("Reservation owner/path mismatch")
+            found.append((value, _result(records, root, run, path.parent, value)))
+    for segment_id in {value["segment_id"] for value, _ in found}:
+        taken = sum(value["segment_id"] == segment_id for value, _ in found)
+        if taken > segment(root, run, segment_id)["limits"]["attempt_limit"]:
+            raise ValueError("Retained attempts exceed their authorized segment cap")
+    return found
+
+
+def _result(records, root, run, folder, reservation):
+    """The result of the attempt in `folder`, None until it is settled. An attempt that ended without proof that its
+    processes were gone (cleanup_settled false) is settled again once they are: its cleanup.json says so."""
+    path, later = safe_path(folder, "result.json"), safe_path(folder, "cleanup.json")
+    if not records.exists(path):
+        return None
+    result = validate_attempt_result(root, run["run_id"], reservation, records.read(path))
+    if not records.exists(later):
+        return result
+    cleanup = records.read(later)
+    owner = ("segment_id", "candidate_id", "attempt_id")
+    header(cleanup, "attempt_cleanup", run["run_id"], {*owner, "settled_at"})
+    if result["cleanup_settled"] or any(cleanup[key] != result[key] for key in owner):
+        raise ValueError("Attempt cleanup owner mismatch")
+    if timestamp(cleanup["settled_at"], "settled_at") < timestamp(result["ended_at"], "ended_at") - CLOCK_SLACK:
+        raise ValueError("Attempt cleanup settled before the attempt ended")
+    return result | {"cleanup_settled": True}
 
 
 class _Records:
@@ -949,12 +995,11 @@ def _attempts(records, root, run, folder, candidate, bounds, resolved, created, 
         attempt_view = {"attempt_id": attempt.name, "operation": reservation["operation"], "deadline_at": reservation["deadline_at"],
                         "reservation": f"candidates/{candidate_id}/attempts/{attempt.name}/reservation.json", "outcome": None}
         attempts.append(attempt_view)
-        result_path = safe_path(attempt, "result.json")
-        if not records.exists(result_path):
+        result = _result(records, root, run, attempt, reservation)
+        if result is None:
             unresolved = True
             lifecycle = RUNNING[reservation["operation"]]
             continue
-        result = validate_attempt_result(root, run["run_id"], reservation, records.read(result_path))
         attempt_view.update(outcome=result["outcome"], cleanup_settled=result["cleanup_settled"], ended_at=result["ended_at"], logs=result["logs"])
         unresolved |= not result["cleanup_settled"]
         if result["outcome"] != "completed":
@@ -1146,7 +1191,7 @@ def exploratory_reason(item):
 
 def ineligibility(run, candidate):
     """Why a candidate (its view from RunStore.get) is not eligible, one entry per blocker, so seal and select can
-    say what to fix. Derived when asked and never stored, so telemetry keeps the projection earlier runs retain."""
+    say what to fix."""
     if candidate["eligible"]:
         return []
     if not candidate.get("sealed"):
@@ -1184,39 +1229,3 @@ def evaluated_candidates(root):
         if value.get("operation") == "eval":
             found.setdefault(path.parents[2].name, value.get("segment_id"))
     return found
-
-
-def read_candidates(root, run):
-    candidates, errors = [], []
-    folders = sorted(safe_path(root, "candidates").glob("candidate-*"))
-    if len(folders) > MAX_CANDIDATES:
-        errors.append({"file": "candidates", "error": "Candidate limit exceeded"})
-        return [], errors
-    for folder in folders:
-        try:
-            actual = candidate_projection(root, run, folder.name)
-            stored = read_json(safe_path(folder, "telemetry.json"))
-            revision = stored.pop("revision", None)
-            number(revision, "telemetry revision", 1, 2 ** 31, integer=True)
-            if digest(stored) != digest(actual):
-                raise ValueError("Telemetry differs from retained records; coordinator refresh required")
-            seal_path = safe_path(folder, "seal.json")
-            sealed = seal_path.exists()
-            if sealed:
-                seal = read_json(seal_path)
-                header(seal, "candidate_seal", run["run_id"], {"candidate_id", "sealed_at", "telemetry_revision", "files"})
-                number(seal["telemetry_revision"], "seal revision", 1, 2 ** 31, integer=True)
-                timestamp(seal["sealed_at"], "sealed_at")
-                if seal["candidate_id"] != folder.name or seal["telemetry_revision"] != revision or not (folder / "outcome.json").is_file():
-                    raise ValueError("Seal identity/revision mismatch")
-                verify_inventory(folder, seal["files"], {"seal.json"})
-            actual.update(revision=revision, sealed=sealed)
-            if not sealed:
-                actual["eligible"] = actual["target_satisfied"] = False
-                for series in actual["series"]:
-                    series["qualification"] = "exploratory"
-                    series["target_met"] = False
-            candidates.append(actual)
-        except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError) as exc:
-            errors.append({"file": "candidates/" + folder.name, "error": str(exc)})
-    return candidates, errors

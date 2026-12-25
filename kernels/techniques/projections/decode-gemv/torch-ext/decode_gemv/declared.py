@@ -8,6 +8,8 @@ from typing import Sequence
 
 import torch
 
+from crit_kcore.records import device_bytes
+
 from ._ops import ops
 
 _INT_MATRIX = struct.Struct("<QQiifi")
@@ -15,16 +17,12 @@ _FP8_MATRIX = struct.Struct("<QQiiiifii4x")   # ..., scale_e8m0, order, padding
 _ROW_JOB = struct.Struct("<ii8i8i")
 
 
-def _device_bytes(packed: bytes, device) -> torch.Tensor:
-    return torch.frombuffer(bytearray(packed), dtype=torch.uint8).to(device)
-
-
 def int_block_table(matrices: Sequence, device=None) -> torch.Tensor:
     """One record per (codes [rows, cols / 2] uint8, scales [rows, cols / 16] uint8 E4M3, post, int4) of CUDA tensors
     (int-block-experts' matrix_table). The table holds the tensors' pointers: keep them alive while it is used."""
     packed = b"".join(_INT_MATRIX.pack(codes.data_ptr(), scales.data_ptr(), codes.size(0), codes.size(1) * 2,
                                        float(post), int(bool(int4))) for codes, scales, post, int4 in matrices)
-    return _device_bytes(packed, device or matrices[0][0].device)
+    return device_bytes(packed, device or matrices[0][0].device)
 
 
 def fp8_block_table(matrices: Sequence, device=None) -> torch.Tensor:
@@ -39,7 +37,7 @@ def fp8_block_table(matrices: Sequence, device=None) -> torch.Tensor:
             raise ValueError("scales are fp32 or uint8 E8M0")
         packed += _FP8_MATRIX.pack(codes.data_ptr(), scales.data_ptr(), codes.size(0), codes.size(1), int(scale_rows),
                                    int(scale_k), float(post), int(scales.dtype == torch.uint8), order)
-    return _device_bytes(packed, device or matrices[0][0].device)
+    return device_bytes(packed, device or matrices[0][0].device)
 
 
 def row_jobs(jobs: Sequence, device) -> torch.Tensor:
@@ -50,7 +48,7 @@ def row_jobs(jobs: Sequence, device) -> torch.Tensor:
             raise ValueError("a decode job has 1 to 8 tokens, one output row each")
         pad = [0] * (8 - len(act_rows))
         packed += _ROW_JOB.pack(matrix, len(act_rows), *act_rows, *pad, *out_rows, *pad)
-    return _device_bytes(packed, device)
+    return device_bytes(packed, device)
 
 
 def rows_int_block(table, jobs, max_rows, values, scales, block, out):

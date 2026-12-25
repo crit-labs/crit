@@ -10,20 +10,11 @@ import triton
 import triton.language as tl
 
 from crit_kcore import epilogue   # the kernel core's sigmoid and activations (kernels/core)
-from crit_kcore.load import HAS_GDC, gdc_launch_dependents, gdc_wait   # noqa: F401 - HAS_GDC: the package reads it here
+from crit_kcore.load import HAS_GDC, gdc_relay   # noqa: F401 - HAS_GDC: the package reads it here
 
 # NORM: 0 none, 1 RMS (mean of squares), 2 L2 (sum of squares). GATE: 0 none, 1 silu, 2 sigmoid.
 # ROPE: 0 none, 1 half (pairs j, j + R / 2), 2 interleaved (pairs 2j, 2j + 1). ACT: 0 silu, 1 gelu, 2 gelu_tanh,
 # 3 sigmoid, 4 none (the gate itself): crit_kcore.epilogue's act codes.
-
-
-@triton.jit
-def _dependent(PDL: tl.constexpr):
-    """A programmatic dependent's start (PDL 1, the launch's launch_pdl): wait for the kernel before it in the stream
-    (its writes visible), then let the next kernel start its programs, which wait the same way. Speed only."""
-    if PDL != 0:
-        gdc_wait()
-        gdc_launch_dependents()
 
 
 @triton.jit
@@ -179,8 +170,8 @@ def rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, groups
                 NORM: tl.constexpr, HAS_RES: tl.constexpr, HAS_W: tl.constexpr, GROUPED: tl.constexpr,
                 GATE: tl.constexpr, ROPE: tl.constexpr, TABLE: tl.constexpr, IN_PLACE: tl.constexpr,
                 HAS_XW: tl.constexpr, HB: tl.constexpr, BD: tl.constexpr, PDL: tl.constexpr = 0):
-    """Every row of one tensor (_rows_body). PDL: a programmatic dependent (_dependent)."""
-    _dependent(PDL)
+    """Every row of one tensor (_rows_body). PDL: a programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     _rows_body(tl.program_id(0), x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, groups, swg, y_ptr, sya,
                syb, pos_ptr, f_ptr, sf, n_table, n_rows, B, n_blocks, D, R, eps, offset, scale, xw_ptr, sxwa, sxwb,
                NORM, HAS_RES, HAS_W, GROUPED, GATE, ROPE, TABLE, IN_PLACE, HAS_XW, HB, BD, 0)
@@ -230,8 +221,8 @@ def routed_rows_kernel(y_ptr, ids_ptr, rw_ptr, sl_ptr, experts, rows_ptr, srows,
     stores them) instead of rows it loads: row r = a * B + b is token a's row (B rows a token: a token's streams, its
     row added into each), the rest rows_kernel's (_rows_finish) on the same HB rows of BD, so every value has the bits
     of the combine and then rows_kernel. NORM 0 without a residual: the rows themselves (o: [tokens][D], B 1). PDL: a
-    programmatic dependent (_dependent)."""
-    _dependent(PDL)
+    programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     a_rows, b, rm, w_rows, d, dm, m = _rows_at(tl.program_id(0), n_rows, B, 1, D, groups, swg, GROUPED, 0, HB, BD, 0)
     x = _routed(a_rows, rm, d, dm, m, y_ptr, ids_ptr, rw_ptr, sl_ptr, experts, rows_ptr, srows, g_ptr, sg, D, TOP,
                 HAS_SLOTS, HAS_ROWS, HAS_GATE, ACT, XD, HB, BD)
@@ -251,8 +242,8 @@ def token_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, 
     rows_kernel runs them in (_rows_body on the same HB rows of BD, each row at its place, the other tokens' rows
     masked: the same bits), then the token's rows as stored (y BF16, a token's rows contiguous) through the FP8 row
     quantizer: values q[t * sq + i] (_store_fp8) and the scale s[t]. PDL: a programmatic dependent
-    (_dependent)."""
-    _dependent(PDL)
+    (gdc_relay)."""
+    gdc_relay(PDL)
     t = tl.program_id(0)
     low = t * G
     high = low + G
@@ -278,8 +269,8 @@ def token_codes_kernel(x_ptr, sxa, r_ptr, sra, srb, w_ptr, swg, D, eps, offset, 
     the streams as stored, the token's normed rows as E4M3 codes q[t * sq + i] by the scale s[t], and each stream's
     factor f[t * G + g] (one over its root mean square), from which stream_sum_kernel makes the normed values again
     (NORMED). The sums run over the same HB rows of BD values, the values round as stored rows do: the same bits. The
-    streams are read twice, the second time just stored. PDL: a programmatic dependent (_dependent)."""
-    _dependent(PDL)
+    streams are read twice, the second time just stored. PDL: a programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     t = tl.program_id(0)
     low = t * G
     high = low + G
@@ -334,8 +325,8 @@ def pair_kernel(x_ptr, sxa, sxb, w_ptr, groups, swg, y_ptr, sya, syb, B, n_block
                 HB: tl.constexpr, BD: tl.constexpr, PDL: tl.constexpr = 0):
     """Two head tensors of the same tokens (queries and keys) in one launch: the first tokens * n_blocks programs the
     first tensor's heads, the rest the second's, each the body rope rows run (_rows_body), its own weight. PDL: a
-    programmatic dependent (_dependent)."""
-    _dependent(PDL)
+    programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     pid = tl.program_id(0)
     first = tokens * n_blocks
     if pid < first:
@@ -354,8 +345,8 @@ def softplus_decay_kernel(x_ptr, sxa, b_ptr, rate_ptr, g_ptr, sga, y_ptr, sya, b
     """y[t][i] = -rate[i] * softplus(x[t][i] + bias[i]) (softplus(v) = v past 20, log1p(exp(v)) below), and with a
     gate beta[t][i] = sigmoid(g[t][i]), BLOCK values of one row a program; FP32 inside, with the CUDA math library's
     exp and log1p and an IEEE division (the values torch's own softplus and sigmoid give on CUDA). PDL: a programmatic
-    dependent (_dependent)."""
-    _dependent(PDL)
+    dependent (gdc_relay)."""
+    gdc_relay(PDL)
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
     i = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
@@ -375,15 +366,14 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
                      CHUNK: tl.constexpr, ONE_PASS: tl.constexpr = False, PDL: tl.constexpr = 0):
     """One row wider than one block per program: ONE_PASS (CHUNK at least the row's width), the row held in registers
     and read once, its sum of squares one reduction over CHUNK lanes; else two passes of CHUNK values: the sums of
-    squares (adding the residual and storing it), then the normalized row. A fixed order whatever the row count. PDL
-    as act_mul_kernel's (programmatic dependent launch: speed only)."""
+    squares (adding the residual and storing it), then the normalized row. A fixed order whatever the row count. PDL: a
+    programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     r = tl.program_id(0)
     a = (r // B).to(tl.int64)
     b = (r % B).to(tl.int64)
     x_row = x_ptr + a * sxa + b * sxb
     r_row = r_ptr + a * sra + b * srb
-    if PDL != 0:
-        gdc_wait()
     if ONE_PASS:
         d = tl.arange(0, CHUNK)
         dm = d < D
@@ -392,8 +382,6 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
             s = (tl.load(r_row + d, mask=dm, other=0.0).to(tl.float32) + x).to(r_ptr.dtype.element_ty)
             tl.store(r_row + d, s, mask=dm)
             x = s.to(tl.float32)
-        if PDL == 1:
-            gdc_launch_dependents()
         if NORM == 1:
             inv = tl.math.rsqrt(tl.sum(x * x, axis=0) / D + eps)
         elif NORM == 2:
@@ -410,8 +398,6 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
             else:
                 y = y * epilogue.sigmoid(g)
         tl.store(y_ptr + a * sya + b * syb + d, y.to(y_ptr.dtype.element_ty), mask=dm)
-        if PDL == 2:
-            gdc_launch_dependents()
         return
     acc = tl.zeros([CHUNK], dtype=tl.float32)
     for start in range(0, D, CHUNK):
@@ -456,20 +442,16 @@ def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B,
                    ACT: tl.constexpr, INTERLEAVED: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0,
                    QUANT: tl.constexpr = False):
     """y[row][i] = act(g[row][i]) * u[row][i] for BLOCK columns of one row a program; INTERLEAVED: g and u alternate
-    in one row of x (g_ptr), read as pairs. PDL (launched with programmatic dependent launch): 0 none; 1, 2, 3 wait
-    for the kernel before (griddepcontrol.wait: its writes visible) before any load, so the program's start overlaps
-    its end, and let the kernel after start once this program has loaded its inputs (1), stored its outputs (2), or
-    when it exits (3). Speed only: the values computed are the same. QUANT (a row one program, y BF16): the row
-    also as the projections' FP8 row quantizer gives it, values q[row * sq + i] (each E4M3 value in BF16) and the
-    scale s[row]."""
+    in one row of x (g_ptr), read as pairs. QUANT (a row one program, y BF16): the row also as the projections' FP8
+    row quantizer gives it, values q[row * sq + i] (each E4M3 value in BF16) and the scale s[row]. PDL: a programmatic
+    dependent (gdc_relay)."""
+    gdc_relay(PDL)
     pid = tl.program_id(0)
     row = pid // n_blocks
     a = (row // B).to(tl.int64)
     b = (row % B).to(tl.int64)
     i = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
     m = i < N
-    if PDL != 0:
-        gdc_wait()
     if INTERLEAVED:
         pair = tl.arange(0, 2)
         both = tl.load(g_ptr + a * sga + b * sgb + (2 * i)[:, None] + pair[None, :], mask=m[:, None],
@@ -478,16 +460,12 @@ def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B,
     else:
         g = tl.load(g_ptr + a * sga + b * sgb + i, mask=m, other=0.0).to(tl.float32)
         u = tl.load(u_ptr + a * sua + b * sub + i, mask=m, other=0.0).to(tl.float32)
-    if PDL == 1:
-        gdc_launch_dependents()
     y = epilogue.act_mul(g, u, ACT)
     tl.store(y_ptr + a * sya + b * syb + i, y.to(y_ptr.dtype.element_ty), mask=m)
     if QUANT:
         v, sc = _fp8_row(tl.where(m, y.to(tl.bfloat16).to(tl.float32), 0.0))
         _store_fp8(q_ptr, row.to(tl.int64) * sq + i, v, m)
         tl.store(s_ptr + row, sc)
-    if PDL == 2:
-        gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=[])
@@ -496,17 +474,14 @@ def silu_gates_kernel(x_ptr, sx, y_ptr, sy, w_ptr, sw, N, R, inverse, scale, q_p
     """One row of x (N values, BLOCK at least N) a program, d = x * inverse in FP32 (torch's divide of a CUDA tensor by
     a number: times the FP32 reciprocal): y[row][i] = sigmoid(d[i]) * d[i] for the first R values, w[row][j] = sigmoid(d[R + j]) * scale in FP32
     for the rest (HAS_W): act_mul_kernel's arithmetic for both, so each output has the bits of torch's divide and
-    then sigmoid_mul. PDL as act_mul_kernel's. QUANT (y BF16): y's row also as the projections' FP8 row quantizer
-    gives it, values q[row * sq + i] and the scale s[row]."""
+    then sigmoid_mul. QUANT (y BF16): y's row also as the projections' FP8 row quantizer gives it, values
+    q[row * sq + i] and the scale s[row]. PDL: a programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     row = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, BLOCK)
     m = i < N
     low = i < R
-    if PDL != 0:
-        gdc_wait()
     x = tl.load(x_ptr + row * sx + i, mask=m, other=0.0).to(tl.float32)
-    if PDL == 1:
-        gdc_launch_dependents()
     gate, d = epilogue.silu_gates(x, inverse)
     y = gate * d
     tl.store(y_ptr + row * sy + i, y.to(y_ptr.dtype.element_ty), mask=low)
@@ -516,8 +491,6 @@ def silu_gates_kernel(x_ptr, sx, y_ptr, sy, w_ptr, sw, N, R, inverse, scale, q_p
         v, sc = _fp8_row(tl.where(low, y.to(tl.bfloat16).to(tl.float32), 0.0))
         _store_fp8(q_ptr, row * sq + i, v, low)
         tl.store(s_ptr + row, sc)
-    if PDL == 2:
-        gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=[])
@@ -530,8 +503,8 @@ def stream_sum_kernel(x_ptr, sxt, sxs, g_ptr, sgt, sgs, sgd, y_ptr, syt, S, D, n
     program, y BF16): the row also as the projections' FP8 row quantizer gives it, values q[t * sq + d] (each E4M3
     value in BF16) and the scale s[t]. NORMED: x holds the streams before their norm, normed here from
     token_codes_kernel's factors f[t * S + s] (2: times offset + weight w[s * swg + d]), the rows it leaves unwritten.
-    PDL: a programmatic dependent (_dependent)."""
-    _dependent(PDL)
+    PDL: a programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
     d = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
@@ -561,8 +534,8 @@ def gated_add_kernel(x_ptr, sx, y_ptr, sy, g_ptr, sg, o_ptr, so, D, n_blocks,
     the kernel core's gated_add (crit_kcore.epilogue), which an experts kernel's combine computes too (grouped-experts'
     combine_add: crit_plugins.fused's gated_add hook). The sigmoid (ACT 3) is torch's on CUDA, bit for bit: the CUDA
     math library's exp and an IEEE division (softplus_decay_kernel's gate), not the kernel core's sigmoid, so a gate's
-    logits fused here keep torch.sigmoid's bits. PDL: a programmatic dependent (_dependent)."""
-    _dependent(PDL)
+    logits fused here keep torch.sigmoid's bits. PDL: a programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
     d = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
@@ -580,8 +553,8 @@ def gated_add_kernel(x_ptr, sx, y_ptr, sy, g_ptr, sg, o_ptr, so, D, n_blocks,
 def stream_add_kernel(h_ptr, sht, shs, x_ptr, sxt, w_ptr, swt, sws, S, D, n_blocks,
                       HAS_W: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0):
     """h[t][s][d] += w[t][s] * x[t][d] for every stream s (w 1 without weights), in place, BLOCK values of one token a
-    program; FP32 inside, stored in h's dtype. PDL: a programmatic dependent (_dependent)."""
-    _dependent(PDL)
+    program; FP32 inside, stored in h's dtype. PDL: a programmatic dependent (gdc_relay)."""
+    gdc_relay(PDL)
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
     d = (pid % n_blocks) * BLOCK + tl.arange(0, BLOCK)
@@ -617,8 +590,8 @@ def rows_quant_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, w_ptr, q_ptr, sq, s_ptr,
                       BD: tl.constexpr, PDL: tl.constexpr = 0):
     """rms_norm's rows (_rows_body without rope, gates or groups: the same loads, sums and products in the same
     layout, so the same bits) quantized for a projection: codes row r at q[r * sq], scales at s. PDL: a programmatic
-    dependent (_dependent)."""
-    _dependent(PDL)
+    dependent (gdc_relay)."""
+    gdc_relay(PDL)
     pid = tl.program_id(0)
     r = pid * HB + tl.arange(0, HB)
     rm = r < n_rows

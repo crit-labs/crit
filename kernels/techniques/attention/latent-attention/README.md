@@ -113,33 +113,28 @@ FlashInfer's MLA wrapper with causal prompt rows on the same cache (the two agre
 | 128 | 2,048 x 0 | 5.47 ms (107 TFLOPS) | 4.78 ms (122) |
 | 128 | 1,024 x 7,168 | 20.7 ms | 19.0 ms |
 
-Read through `attend(fused=True)` as windows of 64 columns (the tokens' decode bits) the same chunks take, at 128
-heads: 0.93 ms (512 x 0), 9.9 ms (2,048 x 0), 26.1 ms (1,024 x 7,168), against `prefill`'s 0.47, 6.0 and 23.2 ms on the
-same day; at 16 heads 0.19, 1.82 and 4.55 ms against 0.10, 0.87 and 3.52: 1.1 to 2.1 times `prefill`'s time, the most
-on short contexts, where a tile's 42 (or 128) partitions hold a piece or two each. A verify window of 64 columns at
-8,192 positions and 128 heads takes 2.11 ms fused and 2.19 ms split (with its 675 MB of partials); at 16 columns 1.06
-against 0.56 ms, at one column 1.06 ms against 45 us. A later run (the `fused` and `prompt` benches, rank 512, a rotary
-width of 64, 8,192 cached positions, median of 20 after 5 warmups) measured the strict reader at 1.27 to 1.37 times
-`prefill`'s time at 16 heads (2,048 tokens: 7.93 against 5.88 ms over BF16 pages, 9.90 against 7.23 ms over E4M3) and
-1.10 to 1.21 times at 128 heads (2,048 tokens: 48.7 against 43.4 ms, 63.4 against 52.8 ms), every token checked
-equal to the same position decoded alone.
-
 That is 0.78 to 0.92 times FlashInfer. Both run the absorbed form, about 1,090 multiply-adds a head and position;
 engines that expand the latents into per-head keys and values for prompts (192-wide keys, 128-wide values) do about
 a third of that arithmetic but expand and hold the expansion first.
 
+Read through `attend(fused=True)` as windows of 64 columns (the tokens' decode bits), a chunk takes 1.1 to 2.1 times
+`prefill`'s time, the most on short contexts, where a tile's partitions hold a piece or two each: at 8,192 cached
+positions 1.27 to 1.37 times at 16 heads (2,048 tokens: 7.93 against 5.88 ms over BF16 pages) and 1.10 to 1.21 at 128
+(48.7 against 43.4 ms). A verify window of 64 columns at 8,192 positions and 128 heads takes 2.11 ms fused and 2.19 ms
+split (with its 675 MB of partials); at 16 columns 1.06 against 0.56 ms, at one column 1.06 ms against 45 us.
+
 ## How it was checked
 
-`tests/test_latent_attention.py` on an RTX 5090: four geometries (rank 512 with 16 and 128 heads, rank 256 with 8,
-rank 128 with 20 heads and a rotary width of 32) over shuffled pages and rows of 1 to 517 positions, with and without
-sinks, against the float64 reference, outputs and log-sum-exps; an E4M3 cache against the reference over its stored
-values (codes times scales), its tokens alone and in a window bit for bit; every token alone, inside its verify window and
+`tests/test_latent_attention.py` on an RTX 5090: four geometries (rank 512 with 16 and 128 heads, rank 256 with 8, rank
+128 with 20 heads and a rotary width of 32) over shuffled pages and rows of 1 to 517 positions, with and without sinks,
+against the float64 reference, outputs and log-sum-exps; an E4M3 cache against the reference over its stored values
+(codes times scales), its tokens alone and in a window bit for bit; every token alone, inside its verify window and
 beside other rows bit for bit; the speed knobs bit for bit; one CUDA graph replayed at five lengths; the inputs it
-refuses; prompt chunks at three geometries and three positions against the float64 reference, with and without
-sinks, over an E4M3 cache, a token's bits the same at five chunk lengths, and one CUDA graph replayed at three device
-positions; the fused launch against the split one bit for bit (outputs and log-sum-exps, rows of several lengths,
-sinks, an E4M3 cache), a prompt chunk read through it as windows against its tokens decoded alone, and the automatic
-choice. The kernel gates (nonfinite, repeat, edges) on both structures at 16 and 128 heads over both cache kinds.
+refuses; prompt chunks at three geometries and three positions against the float64 reference, with and without sinks,
+over an E4M3 cache, a token's bits the same at five chunk lengths, and one CUDA graph replayed at three device
+positions; the fused launch against the split one bit for bit (outputs and log-sum-exps, rows of several lengths, sinks,
+an E4M3 cache), a prompt chunk read through it as windows against its tokens decoded alone, and the automatic choice.
+The kernel gates (nonfinite, repeat, edges) on both structures at 16 and 128 heads over both cache kinds.
 
 ## Yardstick
 

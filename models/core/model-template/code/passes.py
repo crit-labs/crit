@@ -32,6 +32,7 @@ comes back to the span's first chunk it finds its own window before it, written 
 positions.
 """
 import time
+from dataclasses import replace
 
 from crit_core.batch import PREFILL
 from crit_plugins import StepBatch
@@ -144,13 +145,13 @@ class States:
 
 
 class Chunk:
-    """One chunk of a pass: its first position, its ids, its windows of ids and what the blocks of its forward
-    compute once (Context.shared)."""
-    __slots__ = ("index", "first", "count", "ids", "windows", "shared")
+    """One chunk of a pass: its first position, its ids, its windows of ids, its tokens as a batch and what the blocks
+    of its forward compute once (Context.shared)."""
+    __slots__ = ("index", "first", "count", "ids", "windows", "batch", "shared")
 
     def __init__(self, index, first, count):
         self.index, self.first, self.count = index, first, count
-        self.ids = self.windows = None
+        self.ids = self.windows = self.batch = None
         self.shared = {}
 
 
@@ -186,6 +187,7 @@ class Pass:
         for chunk in self.chunks:
             ids = tokens[chunk.first:chunk.first + chunk.count]
             chunk.ids = torch.tensor(ids, dtype=torch.int64, device=m.device)
+            chunk.batch = StepBatch.build([(sequence, chunk.first, chunk.count, PREFILL)], m.device)
             if m.window_tokens:
                 chunk.windows = m._windows([(tokens[max(0, chunk.first - m.window_tokens):chunk.first], ids)])
 
@@ -194,11 +196,11 @@ class Pass:
         return self.layer >= len(self.m.decoder)
 
     def _context(self, chunk):
-        """The chunk's context for the layer under way: a batch of its own, as a step's is (a pool plans a batch
-        once: its readers at a reserve, its states' rows at the batch's first use), the slots of the pools that
-        layer's blocks write, and what the chunk's blocks share."""
+        """The chunk's context for the layer under way: the chunk's tokens as a batch of its own, as a step's is (a pool
+        plans a batch once: its readers at a reserve, its states' rows at the batch's first use), the slots of the
+        pools that layer's blocks write, and what the chunk's blocks share."""
         m = self.m
-        batch = StepBatch.build([(self.sequence, chunk.first, chunk.count, PREFILL)], m.device)
+        batch = replace(chunk.batch, shared={})
         ctx = Context(m, batch, m.rows.of(batch), m._reserve(batch, m.layer_pools[self.layer]),
                       ids=chunk.ids, windows=chunk.windows)
         ctx.shared = chunk.shared
@@ -223,12 +225,12 @@ class Pass:
                 chunk = self.chunks[self.chunk]
                 ctx = self._context(chunk)
                 state = (states.get(chunk.index) if self.layer
-                         else residual.begin(m, layers, m.embedded(chunk.ids), ctx))
-                state = residual.advance(m, layers, self.layer, state, ctx)
+                         else ctx.run(residual.begin, m, layers, m.embedded(chunk.ids), ctx))
+                state = ctx.run(residual.advance, m, layers, self.layer, state, ctx)
                 for pool in m.layer_states[self.layer]:
                     pool.accept(self.sequence, chunk.count)
                 if last:
-                    h, feature = residual.end(m, layers, state, ctx)
+                    h, feature = ctx.run(residual.end, m, layers, state, ctx)
                     states.drop(chunk.index)
                     finish(chunk, h, feature)
                     del h, feature

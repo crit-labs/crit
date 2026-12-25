@@ -1,0 +1,589 @@
+{
+ "schema": "crit-kernel-tuning-v1",
+ "kernel": "fixed-tile-gemm",
+ "capability": "12.0",
+ "sweeps": [
+  {
+   "capability": "12.0",
+   "date": "2026-12-22",
+   "device": "NVIDIA GeForce RTX 5090",
+   "source": "b695449542aeca0e2d41060a61df0fd882e9a5d2c2bbe6a940386481e40bb137"
+  }
+ ],
+ "structures": {
+  "cuda-mm": {
+   "configs": [
+    {
+     "TM": 128,
+     "TN": 128,
+     "WM": 2,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 3,
+     "GROUP": 8,
+     "EPI": 1
+    },
+    {
+     "TM": 16,
+     "TN": 64,
+     "WM": 1,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 0
+    },
+    {
+     "TM": 16,
+     "TN": 64,
+     "WM": 1,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 1
+    },
+    {
+     "TM": 32,
+     "TN": 64,
+     "WM": 2,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 0
+    },
+    {
+     "TM": 128,
+     "TN": 64,
+     "WM": 2,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 0
+    }
+   ],
+   "table": [
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      1,
+      16
+     ],
+     "config": 1,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      17,
+      32
+     ],
+     "config": 2,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      33,
+      512
+     ],
+     "config": 1,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      513,
+      2048
+     ],
+     "config": 3,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      2049,
+      1048576
+     ],
+     "config": 4,
+     "sweep": 0
+    }
+   ],
+   "report": [
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 16,
+     "tuned_us": 11.52,
+     "config": {
+      "BK": 128,
+      "EPI": 0,
+      "GROUP": 8,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 66.848,
+     "speedup": 5.803,
+     "tuned_GBs": 70.8,
+     "library_us": 6.176,
+     "library_timed": "graph",
+     "paired_us": 11.84,
+     "vs_library": 0.522,
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 32,
+     "tuned_us": 11.584,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 66.88,
+     "speedup": 5.773,
+     "tuned_GBs": 78.5,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 64,
+     "tuned_us": 11.584,
+     "config": {
+      "BK": 128,
+      "EPI": 0,
+      "GROUP": 8,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 66.944,
+     "speedup": 5.779,
+     "tuned_GBs": 94.8,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 128,
+     "tuned_us": 11.584,
+     "config": {
+      "BK": 128,
+      "EPI": 0,
+      "GROUP": 8,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 68.576,
+     "speedup": 5.92,
+     "tuned_GBs": 127.3,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 512,
+     "tuned_us": 12.256,
+     "config": {
+      "BK": 128,
+      "EPI": 0,
+      "GROUP": 8,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 68.544,
+     "speedup": 5.593,
+     "tuned_GBs": 304.8,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 2048,
+     "tuned_us": 20.448,
+     "config": {
+      "BK": 128,
+      "EPI": 0,
+      "GROUP": 8,
+      "STAGES": 4,
+      "TM": 32,
+      "TN": 64,
+      "WM": 2,
+      "WN": 4
+     },
+     "default_us": 68.512,
+     "speedup": 3.351,
+     "tuned_GBs": 625.0,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 8192,
+     "tuned_us": 44.064,
+     "config": {
+      "BK": 128,
+      "EPI": 0,
+      "GROUP": 8,
+      "STAGES": 4,
+      "TM": 128,
+      "TN": 64,
+      "WM": 2,
+      "WN": 4
+     },
+     "default_us": 70.944,
+     "speedup": 1.61,
+     "tuned_GBs": 1111.0,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    }
+   ]
+  },
+  "cuda-mm-split": {
+   "configs": [
+    {
+     "TM": 128,
+     "TN": 128,
+     "WM": 2,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 3,
+     "GROUP": 8,
+     "EPI": 1,
+     "SPLIT": 0
+    },
+    {
+     "TM": 16,
+     "TN": 64,
+     "WM": 1,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 1,
+     "SPLIT": 4
+    },
+    {
+     "TM": 32,
+     "TN": 64,
+     "WM": 1,
+     "WN": 4,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 1,
+     "SPLIT": 4
+    },
+    {
+     "TM": 128,
+     "TN": 64,
+     "WM": 4,
+     "WN": 2,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 1,
+     "SPLIT": 4
+    },
+    {
+     "TM": 128,
+     "TN": 64,
+     "WM": 4,
+     "WN": 2,
+     "BK": 128,
+     "STAGES": 4,
+     "GROUP": 8,
+     "EPI": 1,
+     "SPLIT": 1
+    }
+   ],
+   "table": [
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      1,
+      128
+     ],
+     "config": 1,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      129,
+      512
+     ],
+     "config": 2,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      513,
+      2048
+     ],
+     "config": 3,
+     "sweep": 0
+    },
+    {
+     "key": {
+      "K": 2816,
+      "N": 128
+     },
+     "rows": [
+      2049,
+      1048576
+     ],
+     "config": 4,
+     "sweep": 0
+    }
+   ],
+   "report": [
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 16,
+     "tuned_us": 7.488,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "SPLIT": 4,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 38.144,
+     "speedup": 5.094,
+     "tuned_GBs": 108.9,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 32,
+     "tuned_us": 7.456,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "SPLIT": 4,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 38.08,
+     "speedup": 5.107,
+     "tuned_GBs": 122.0,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 64,
+     "tuned_us": 8.192,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "SPLIT": 4,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 38.144,
+     "speedup": 4.656,
+     "tuned_GBs": 134.0,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 128,
+     "tuned_us": 9.088,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "SPLIT": 4,
+      "STAGES": 4,
+      "TM": 16,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 39.872,
+     "speedup": 4.387,
+     "tuned_GBs": 162.3,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 512,
+     "tuned_us": 9.472,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "SPLIT": 4,
+      "STAGES": 4,
+      "TM": 32,
+      "TN": 64,
+      "WM": 1,
+      "WN": 4
+     },
+     "default_us": 40.16,
+     "speedup": 4.24,
+     "tuned_GBs": 394.4,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 2048,
+     "tuned_us": 17.504,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "SPLIT": 4,
+      "STAGES": 4,
+      "TM": 128,
+      "TN": 64,
+      "WM": 4,
+      "WN": 2
+     },
+     "default_us": 42.208,
+     "speedup": 2.411,
+     "tuned_GBs": 730.1,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    },
+    {
+     "shape": {
+      "N": 128,
+      "K": 2816
+     },
+     "rows": 8192,
+     "tuned_us": 43.968,
+     "config": {
+      "BK": 128,
+      "EPI": 1,
+      "GROUP": 8,
+      "SPLIT": 1,
+      "STAGES": 4,
+      "TM": 128,
+      "TN": 64,
+      "WM": 4,
+      "WN": 2
+     },
+     "default_us": 48.224,
+     "speedup": 1.097,
+     "tuned_GBs": 1113.4,
+     "library_us": null,
+     "library_note": "AcceleratorError: CUDA error: an illegal memory access was encountered",
+     "sweep": 0
+    }
+   ]
+  }
+ }
+}

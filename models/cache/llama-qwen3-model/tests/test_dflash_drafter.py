@@ -19,7 +19,7 @@ at the drafter's taps are transformers' hidden states there (taps:hidden-states)
 slot's matrices, its cache of the prompt, its block attention) drafts the official drafter's tokens from the official
 taps, in both layouts. On a GPU (drafting runs in Core's captured rounds) an engine drafting from it replies the plain
 greedy tokens. The official package is not one of crit's dependencies: where it cannot be imported the tests that
-compare with it skip, naming it."""
+compare with it skip, naming it, and the others draft from random tensors of the published names (parameters())."""
 import json
 from pathlib import Path
 import re
@@ -74,12 +74,40 @@ SPELLING = [["^layers\\.", "draft.blocks."], ["^fc\\.", "draft.fuse."], ["^candi
 NAMES = [["^draft\\.blocks\\.", "layers."], ["^draft\\.fuse\\.", "fc."], ["^draft\\.select\\.", "candidate_selector."],
          ["^draft\\.", ""]]
 PROMPT = 20   # longer than the sliding windows
+REFERENCES = ("the publishers' dflash package (the official implementation) and DSpine's plain-torch references "
+              "(dspine_ref_utils)")
 
 
-def randomize(model, seed):
+def parameters(fmt):
+    """[(name, tensor)] of a drafter's parameters as the official package names them, for where it is not installed."""
+    c = FORMATS[fmt]
+    own, hidden, inner, vocab = c["dflash_config"], c["hidden_size"], c["intermediate_size"], c["vocab_size"]
+    q, kv = (c[n] * c["head_dim"] for n in ("num_attention_heads", "num_key_value_heads"))
+    shapes = {"fc.weight": (hidden, hidden * len(own["target_layer_ids"])), "hidden_norm.weight": (hidden,),
+              "norm.weight": (hidden,)}
+    layer = {"input_layernorm.weight": (hidden,), "post_attention_layernorm.weight": (hidden,),
+             "self_attn.q_proj.weight": (q, hidden), "self_attn.k_proj.weight": (kv, hidden),
+             "self_attn.v_proj.weight": (kv, hidden), "self_attn.o_proj.weight": (hidden, q),
+             "self_attn.q_norm.weight": (c["head_dim"],), "self_attn.k_norm.weight": (c["head_dim"],),
+             "mlp.gate_proj.weight": (inner, hidden), "mlp.up_proj.weight": (inner, hidden),
+             "mlp.down_proj.weight": (hidden, inner)}
+    if fmt == "dflash2":
+        taps, groups, rank = own["conv_kernel_size"], hidden // own["conv_group_size"], own["selector_rank"]
+        for part in ("attention_conv", "mlp_conv"):
+            layer[f"{part}.base_kernel"] = (2, taps, hidden)
+            layer[f"{part}.kernel_projection.weight"] = (2 * taps * groups, hidden)
+        shapes["candidate_selector.hidden_projection.weight"] = (rank, hidden)
+        for side in ("predecessor", "successor"):
+            shapes[f"candidate_selector.{side}_codebook.weight"] = (vocab, rank)
+    for i in range(c["num_hidden_layers"]):
+        shapes.update({f"layers.{i}.{name}": shape for name, shape in layer.items()})
+    return [(name, torch.zeros(shape)) for name, shape in shapes.items()]
+
+
+def randomize(named, seed):
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
-        for name, parameter in model.named_parameters():
+        for name, parameter in named:
             if "norm" in name and name.endswith(".weight"):
                 parameter.copy_(1.0 + torch.randn(parameter.shape, generator=g) * 0.1)
             elif name.endswith("base_kernel"):
@@ -92,36 +120,40 @@ def randomize(model, seed):
 
 
 def drafter(fmt, root, seed=7):
-    """(the official drafter in FP32, its folder) under root/fmt, written as the publisher writes it: config.json, BF16
-    model.safetensors (the selector's codebooks without a .weight suffix)."""
+    """(the official drafter in FP32, or None where its package is not installed; its folder) under root/fmt, written as
+    the publisher writes it: config.json, BF16 model.safetensors (the selector's codebooks without a .weight suffix)."""
     from safetensors.torch import save_file
-    config = transformers.Qwen3Config(**{k: v for k, v in FORMATS[fmt].items() if k != "block_size"})
-    model = (official.DFlash2DraftModel if fmt == "dflash2" else official.DFlashDraftModel)(config)
-    randomize(model, seed)
+    model = None
+    if official is not None:
+        config = transformers.Qwen3Config(**{k: v for k, v in FORMATS[fmt].items() if k != "block_size"})
+        model = (official.DFlash2DraftModel if fmt == "dflash2" else official.DFlashDraftModel)(config)
+    named = parameters(fmt) if model is None else model.named_parameters()
+    randomize(named, seed)
     folder = root / fmt
     folder.mkdir(parents=True)
     tensors = {re.sub(r"(_codebook)\.weight$", r"\1", name): tensor.to(torch.bfloat16).contiguous()
-               for name, tensor in model.state_dict().items()}
+               for name, tensor in (named if model is None else model.state_dict().items())}
     if fmt == "dspine":   # the code bridge beside the DFlash layers, its versions 1 and its terminal projection zero
-        model.block_size = FORMATS[fmt]["block_size"]
         g = torch.Generator().manual_seed(seed + 1)
         hidden, layers, vocab = COMMON["hidden_size"], COMMON["num_hidden_layers"], COMMON["vocab_size"]
 
         def rnd(*shape):
             return (torch.randn(*shape, generator=g) * shape[-1] ** -0.5).to(torch.bfloat16)
-        model.bridge = {"codebook": rnd(vocab, CODE) * 4, "early_read_weights": rnd(layers - 1, CODE, hidden),
-                        "read_weight": rnd(CODE, hidden), "feature_write_weights": rnd(layers, hidden, RANK) * 3,
-                        "gate.weight": rnd(RANK, CODE), "gate.bias": rnd(RANK) * 0.1,
-                        "predecessor_gate.weight": rnd(RANK, CODE), "prev.weight": rnd(RANK, CODE),
-                        "out.weight": torch.zeros(CODE, RANK, dtype=torch.bfloat16)}
-        tensors.update({f"selected_prefix_bridge.{name}": t.contiguous() for name, t in model.bridge.items()})
+        bridge = {"codebook": rnd(vocab, CODE) * 4, "early_read_weights": rnd(layers - 1, CODE, hidden),
+                  "read_weight": rnd(CODE, hidden), "feature_write_weights": rnd(layers, hidden, RANK) * 3,
+                  "gate.weight": rnd(RANK, CODE), "gate.bias": rnd(RANK) * 0.1,
+                  "predecessor_gate.weight": rnd(RANK, CODE), "prev.weight": rnd(RANK, CODE),
+                  "out.weight": torch.zeros(CODE, RANK, dtype=torch.bfloat16)}
+        if model is not None:
+            model.block_size, model.bridge = FORMATS[fmt]["block_size"], bridge
+        tensors.update({f"selected_prefix_bridge.{name}": t.contiguous() for name, t in bridge.items()})
         one = torch.ones((), dtype=torch.int64)
         tensors.update({"selected_prefix_bridge.independent_write_version": one,
                         "selected_prefix_bridge.terminal_disabled_version": one.clone(),
                         "draft_block_causal_version": one.clone(), "last_write_refine_version": one.clone()})
     save_file(tensors, str(folder / "model.safetensors"), metadata={"format": "pt"})
     (folder / "config.json").write_text(json.dumps(FORMATS[fmt] | {"model_type": "qwen3"}), encoding="utf-8")
-    return model.float().eval(), folder
+    return None if model is None else model.float().eval(), folder
 
 
 def respell(folder, out):
@@ -228,8 +260,7 @@ def companion(folder, names=None):
 
 
 @unittest.skipIf(torch is None or transformers is None or official is None or spine_reference is None,
-                 "torch, transformers, the publishers' dflash package (the official implementation) and DSpine's "
-                 "plain-torch references (dspine_ref_utils)")
+                 "torch, transformers, " + REFERENCES)
 class HostReferenceTests(unittest.TestCase):
     """The technique's arithmetic over FP32 host products against the official drafters."""
 
@@ -239,7 +270,7 @@ class HostReferenceTests(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         torch.manual_seed(0)
         cls.target = transformers.Qwen3ForCausalLM(transformers.Qwen3Config(**TARGET)).eval()
-        randomize(cls.target, 5)
+        randomize(cls.target.named_parameters(), 5)
         cls.drafters = {fmt: drafter(fmt, cls.root) for fmt in FORMATS}
         g = torch.Generator().manual_seed(3)
         cls.ids = torch.randint(5, 256, (PROMPT,), generator=g).tolist()
@@ -337,9 +368,6 @@ class EngineTests(t.Engines):
 
     @classmethod
     def checkpoint(cls, root):
-        if official is None or spine_reference is None:
-            raise unittest.SkipTest("the publishers' dflash package (the official implementation) and DSpine's "
-                                    "plain-torch references (dspine_ref_utils)")
         path = cls.save(transformers.Qwen3ForCausalLM(transformers.Qwen3Config(**TARGET)), root)
         with torch.no_grad():   # the reference's first device pass now: what it keeps (its library's workspaces) is
             cls.reference(torch.tensor([[3, 4, 5]], device=cls.device))   # then not counted against an engine's close
@@ -389,6 +417,7 @@ class EngineTests(t.Engines):
                 engine.close()
                 self.engines.remove(engine)
 
+    @unittest.skipIf(official is None or spine_reference is None, REFERENCES)
     def test_the_device_head_drafts_the_official_drafters_tokens(self):
         from types import SimpleNamespace
         anchor = 17

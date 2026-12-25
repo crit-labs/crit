@@ -14,7 +14,7 @@ readiness to wait for. See [current contracts](../../contracts/README.md).
 | --- | --- |
 | [engine.cpp](engine.cpp) | Construction and model declaration checks, shutdown, request completion |
 | [submit.cpp](submit.cpp) | Request option checks, storage accounting, `Engine::submit` and `submit_score` |
-| [admission.cpp](admission.cpp) | Admission, first in, first out |
+| [admission.cpp](admission.cpp) | Admission, by [priority](#request-priority), the oldest first among equals |
 | [batches.cpp](batches.cpp) | Step groups (decode, prefill, mixed token work), group publication |
 | [worker.cpp](worker.cpp) | The worker loop, retirement, engine failure |
 | [scoring.cpp](scoring.cpp) | Scoring, query scoring and the scoring barrier |
@@ -111,6 +111,17 @@ pass the row held. Core schedules, cancels and retires such a request as any
 other between its steps, and a row that passes more steps than declared, or
 consumes nothing without reporting a pass, breaks the progress contract. What
 a pass is made of (layers, weights, where they live) is the model's alone.
+
+**Decode passes.** A model that computes several output tokens together over
+several steps (a canvas of tokens denoised pass by pass) declares
+`ModelInfo::decode_pass_steps`, the most steps in a row a decode row takes
+without producing a token; the step that ends the passes reports the tokens
+together, at most the step's output grant. Every pass is a step of its own, so
+the requests' prompts and passes share steps and a cancel settles between two
+passes. A row that takes more steps without a token breaks the progress
+contract, as every such step does where the model declares none (the default,
+zero). The request's facts list the steps each round of tokens took (`passes`),
+and none of its tokens count as accepted drafts.
 
 ## Request release
 
@@ -343,7 +354,7 @@ Core's loader is what constructs one, over an assembly whose model plugin it che
 
 | Model method | Called with | Returns |
 | --- | --- | --- |
-| `info()` | | Facts plus Core's settings: `vocabulary` and `context` (required), `max_concurrency` (2 or more), `max_pending`, `max_batch_tokens` (mixed batches; 0 separates prefill and decode steps), `prefill_chunk`, `prefill_work_quantum` (prompt work granted in its multiples: the prefill chunk keeps a prompt's chunk boundaries whatever shares its steps, which a model whose chunked kernels give other bits at other boundaries declares), `prefill_pass_tokens` and `prefill_pass_steps` ([prefill passes](#model-progress): the most prompt tokens a request holds in a pass, and the most steps in a row its prefill takes without consuming a prompt token), `replay_exact` ([preemption by replay](#preemption-by-replay)), `batch_policy`, `max_row_tokens` (most tokens a row reports), `sampling`, `token_logprobs`, `max_top_logprobs`, `scoring`, `score_paths` |
+| `info()` | | Facts plus Core's settings: `vocabulary` and `context` (required), `max_concurrency` (2 or more), `max_pending`, `max_batch_tokens` (mixed batches; 0 separates prefill and decode steps), `prefill_chunk`, `prefill_work_quantum` (prompt work granted in its multiples: the prefill chunk keeps a prompt's chunk boundaries whatever shares its steps, which a model whose chunked kernels give other bits at other boundaries declares), `prefill_pass_tokens` and `prefill_pass_steps` ([prefill passes](#model-progress): the most prompt tokens a request holds in a pass, and the most steps in a row its prefill takes without consuming a prompt token), `decode_pass_steps` ([decode passes](#model-progress): the most steps in a row a decode row takes without producing a token), `replay_exact` ([preemption by replay](#preemption-by-replay)), `batch_policy`, `max_row_tokens` (most tokens a row reports), `sampling`, `token_logprobs`, `max_top_logprobs`, `scoring`, `score_paths` |
 | `open(request)` | `StepRequest`: key, prompt, output limit, set sampling fields, effective stop tokens, `logprobs`, `replay`, `plain`, `decode_via_prompt`, `prediction` (the tokens of the reply the request predicts, None without one: drafts for a drafter that takes them, never part of the request's result) | A session object |
 | `step(rows)` | One `StepRow` per scheduled request: session, prefill grant, output allowance, token work, prefill complete, and a constrained request's `allowed` | One `StepResult` per row: prompt tokens consumed, tokens produced, prefill complete, reused prefix, token work, log-probability rows, for a decode row the drafts its round verified (`drafted`), and the prompt tokens the row holds in a prefill pass after the step (`pass_tokens`) |
 | `commit(decisions)` | Core's `StepDecision` per row of the last step (tokens kept, terminal, cancelled) | |
@@ -392,27 +403,41 @@ aggregate grows with the requests in flight, the peak equals the clients and bat
 
 #### Native decode rounds
 
-A model plugin's decode step is mostly host work around a few graph launches: reading the round's
-block, building results, Core's commit callback, the next launch. While the interpreter does that
-work the GPU idles. With `StepRounds` (`crit_engine_open_steps_rounds(configuration, callbacks, rounds)`;
-`crit_core.native.NativeRounds` from a model's `native_rounds(library)`), Core runs a decode step
-itself whenever all its rows are decode rows of sessions the engine bound to slots 0 .. rows - 1 and the
-engine gives that row count a width. Core then launches the engine's round (`launch(rows, width, logprobs)`,
-a captured graph that drafts, verifies, accepts on the device and copies its block to host memory), waits
-(`wait`), and reads each row's tokens from the block (count, matched drafts, frontier, tokens, and from
-entry `telemetry`, when the engine names one, the row's telemetry words: accepted drafts, routed expert
-reads and expert cache hits, which go into the request's facts). A round has two forms: Core launches its
-log-probability form (`logprobs` 1: it writes the rounds' log-probability buffers, which Core gives the
-requests that ask, and runs rows that follow a continuation of their own) when a row's request asks for
-log-probabilities or replays a continuation, else its plain form, which costs less; `runs` counts the rounds
-of each. It also skips the engine's `commit` unless a decision trims, ends or cancels a row (`last`
-names the round then). Every other step (prompt chunks, a row outside the slots, a constrained request where the
-rounds do not mask, one asking for more alternatives than the rounds rank) goes to `step()` as before, and the engine binds and unbinds slots in its own
-`step`, `commit` and `retire`. Core reads a row count's width (`widths`, the engine's own array) before
-each round, so the engine may change it between steps: a draft-width policy whose captured round copies
-the next round's widths into that array chooses each round's width with no host code in between. Every
-width stays within `widest`, the widest round, which Core checks the engine's grants against when it
-opens; a row count without a width at open stays on `step()`.
+A model plugin's decode step is mostly host work around a few graph launches: reading the round's block, building
+results, Core's commit callback, the next launch. While the interpreter does that work the GPU idles. With `StepRounds`
+(`crit_engine_open_steps_rounds(configuration, callbacks, rounds)`; `crit_core.native.NativeRounds` from a model's
+`native_rounds(library)`), Core runs a decode step itself whenever all its rows are decode rows of sessions the engine
+bound to slots 0 .. rows - 1 and the engine gives that row count a width. Core then launches the engine's round
+(`launch(rows, width, logprobs)`, a captured graph that drafts, verifies, accepts on the device and copies its block to
+host memory), waits (`wait`), and reads each row's tokens from the block (count, matched drafts, frontier, tokens, and
+from entry `telemetry`, when the engine names one, the row's telemetry words: accepted drafts, routed expert reads and
+expert cache hits, which go into the request's facts). A round has two forms: Core launches its log-probability form
+(`logprobs` 1: it writes the rounds' log-probability buffers, which Core gives the requests that ask, and runs rows that
+follow a continuation of their own) when a row's request asks for log-probabilities or replays a continuation, else its
+plain form, which costs less; `runs` counts the rounds of each and those launched ahead. It also skips the engine's
+`commit` unless a decision trims, ends or cancels a row (`last` names the round then). Every other step (prompt chunks,
+a row outside the slots, a constrained request where the rounds do not mask, one asking for more alternatives than the
+rounds rank) goes to `step()` as before, and the engine binds and unbinds slots in its own `step`, `commit` and
+`retire`. Core reads a row count's width (`widths`, the engine's own array) before each round, so the engine may change
+it between steps: a draft-width policy whose captured round copies the next round's widths into that array chooses each
+round's width with no host code in between. Every width stays within `widest`, the widest round, which Core checks the
+engine's grants against when it opens; a row count without a width at open stays on `step()`.
+
+**Rounds launched ahead.** From the end of one round to the launch of the next the device waits for Core, which sees the
+end, reads the block, publishes the tokens and decides about every row. Rounds that number their results spare it that
+wait. Each writes its block and log-probabilities into one of two halves of host memory by turns, then its number beside
+them (`StepRounds::number`, `half_bytes`; [round_results.py](../../python/crit_plugins/round_results.py)), so Core reads
+one round's results while the next one runs. With `ahead` Core launches the rows' next round when an eighth of the one
+it waits for is left, and the device goes from graph to graph. It does so only where that round is the next group
+whatever the rows are given: every row has more output left than the round has columns, every open request is one of the
+rows, none has come, been cancelled or stopped, none is constrained, and admission does not replay (`replay_exact`). The
+round runs at the widths that the round before the one still running chose. A row that meets a stop token has one round
+run for nothing, and its end waits for it. Core therefore begins only once the device has stood still between a
+request's rounds for as long as one of them runs, so a short reply never loses more than waiting has cost it. Each round
+writes both times beside its number, read from the device's clock: the longest part of a pause, the start of the next
+graph on the device, the host does not see. No callback runs while a round is in flight: `retire` and `step` wait for
+it. The engine hears of a native round in `commit` only where it ran a constrained row; a row that ends it learns of by
+`retire`, the row's state then up to one round past its last token.
 
 Rounds that mask (`StepRounds::masks`; `NativeRounds(stage=...)`, which the round driver passes when its
 sampler has `stage_mask`, token-constraints' `rounds:sampler`) run constrained requests too. A round masks
@@ -434,20 +459,20 @@ within 10% of an unconstrained width-0 request's speed is a GPU measurement stil
 
 `crit_rounds_cuda_*` (exported by `crit_core_steps`, `NativeRounds.cuda`) is the launcher over captured
 CUDA graphs. It loads the CUDA driver API at run time, so Core still builds without a CUDA toolkit, and
-it replays a framework's graph executable (`torch.cuda.CUDAGraph.raw_cuda_graph_exec()`) on its
-stream. Core's round driver ([crit_plugins.rounds](../../python/crit_plugins/rounds.py)) builds it from
-the rounds a model plugin captured: `Rounds` composes the library's device forms (the drafter's
-`draft:device`, the model's verify over a `RoundBatch`, the sampler's `rounds:sampler` predictions, each
-pool's `commit_round`) into one captured round per (rows, width, mode) and form, and `SpeculativeRounds` runs the same
-round over an engine's own hooks. The [step engine check](../../../../tests/core/step_engine_check.py) runs a toy
-model whose round is a host callback: the oracle's tokens, no `step()` for decode rows, a commit only for rows
-that end, a row count without a width decoded through `step()`, settings that cannot hold the rounds refused at
-open, constrained requests in rounds that mask with `step()`'s tokens (a set staged before every round, after a
-move too, and a round's token outside it failing its request alone), each round's form from its requests (plain for plain requests, the log-probability form's values for a
-request asking and a replay's continuation, a plain request beside them decoding its own tokens), and each
-request's facts from the block's words (accepted drafts, the engine's `round_counters`) with the model's merged in
-round by round.
-[test_python_rounds.py](../../../../tests/test_python_rounds.py) (`NativeRoundTests`, CUDA) serves
-`SpeculativeRounds` over captured graphs through Core, and [test_core_rounds.py](../../../../tests/test_core_rounds.py)
-the composed `Rounds`: no `step()` call for decode, the same tokens as the engine's own Python rounds and
-plain greedy decoding, and every round in the request's facts.
+it replays a framework's graph executable (`torch.cuda.CUDAGraph.raw_cuda_graph_exec()`) on its stream. Core's round
+driver ([crit_plugins.rounds](../../python/crit_plugins/rounds.py)) builds it from the rounds a model plugin captured:
+`Rounds` composes the library's device forms (the drafter's `draft:device`, the model's verify over a `RoundBatch`, the
+sampler's `rounds:sampler` predictions, each pool's `commit_round`) into one captured round per (rows, width, mode) and
+form, and `SpeculativeRounds` runs the same round over an engine's own hooks. The [step engine
+check](../../../../tests/core/step_engine_check.py) runs a toy model whose round is a host callback: the oracle's
+tokens, no `step()` for decode rows, a commit only for rows that end, a row count without a width decoded through
+`step()`, settings that cannot hold the rounds refused at open, rounds launched ahead with every token of the oracle's
+(requests that come, end and stop meanwhile), constrained requests in rounds that mask with `step()`'s tokens (a set
+staged before every round, after a move too, and a round's token outside it failing its request alone), each round's
+form from its requests (plain for plain requests, the log-probability form's values for a request asking and a replay's
+continuation, a plain request beside them decoding its own tokens), and each request's facts from the block's words
+(accepted drafts, the engine's `round_counters`) with the model's merged in round by round.
+[test_python_rounds.py](../../../../tests/test_python_rounds.py) (`NativeRoundTests`, CUDA) serves `SpeculativeRounds`
+over captured graphs through Core, and [test_core_rounds.py](../../../../tests/test_core_rounds.py) the composed
+`Rounds`: no `step()` call for decode, the same tokens as the engine's own Python rounds and plain greedy decoding, and
+every round in the request's facts.

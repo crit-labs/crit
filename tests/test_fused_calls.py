@@ -40,25 +40,6 @@ class FusedCallsTests(unittest.TestCase):
         self.assertEqual(hook_name(("stream_sum", 4)), "stream_sum")
         self.assertEqual(HOOKS["act_mul"][0], "epilogue")
 
-    def test_a_product_over_row_groups_cuts_only_an_epilogues_row_arguments(self):
-        # softplus_decay's bias and rate are one value a column: whole in every group's call, even where the
-        # columns are as many as the rows (32 value heads, 32 rows)
-        import torch
-        sys.path.insert(0, str(ROOT / "models" / "core" / "model-template" / "code"))
-        try:
-            import rows as model_rows
-        finally:
-            sys.path.pop(0)
-        from crit_plugins.fused import HOOKS, ROW_ARGUMENTS
-        self.assertTrue(set(ROW_ARGUMENTS) <= set(HOOKS))
-        bias, rate, streams = torch.arange(32.0), torch.arange(32.0) + 1, torch.zeros(32, 4, 8)
-        hook = model_rows._cut({"epilogue": ("softplus_decay", bias, rate)}, 32, 16, 32)
-        self.assertIs(hook["epilogue"][1], bias)
-        self.assertIs(hook["epilogue"][2], rate)
-        cut = model_rows._cut({"epilogue": ("stream_sum", streams, "sigmoid", 0.25)}, 32, 16, 32)["epilogue"]
-        self.assertEqual((tuple(cut[1].shape), cut[2:]), ((16, 4, 8), ("sigmoid", 0.25)))
-        self.assertEqual(model_rows._cut({"prologue": "silu_mul"}, 32, 0, 16), {"prologue": "silu_mul"})
-
 
 if __name__ == "__main__":
     unittest.main()

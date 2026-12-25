@@ -239,7 +239,7 @@ class GatedDeltaProduct:
             counts(n)
         elif n != 1:
             raise ValueError(f"nemochonk: a GDP token takes {n} delta-rule updates, which the recurrence plugin "
-                             f"{type(m.recurrence).__name__} does not count (householder-recurrence does)")
+                             f"{type(m.parts['recurrence']).__name__} does not count (householder-recurrence does)")
         return heads, dk, dv, heads * dk + heads * n * (dk + dv), kernel, heads
 
     @staticmethod
@@ -263,7 +263,6 @@ class GatedDeltaProduct:
             raise ValueError(f"nemochonk: {prefix}'s projections have {rows} rows, the GDP takes {sum(self.widths)}")
         self.proj = m.matrices.load(names, "gdp_in")
         self.out = m.matrices.load([prefix + "wo"], "linear_out")
-        self.reads = [self.proj]
         self.conv = torch.cat([_tensor(m, prefix + f"{x}_conv1d.weight").float().reshape(w, -1)
                                for x, w in zip("qkv", self.widths[:3])]).contiguous()
         if self.conv.shape[1] != self.kernel:
@@ -352,7 +351,6 @@ class SparseMQA(IndexedAttention):
                              _tensor(m, ip + "q_input_norm.bias").float())
         self.k_norm = (_tensor(m, ip + "k_norm.weight").float(), _tensor(m, ip + "k_norm.bias").float())
         self.index_eps = float(m.setting("indexer_norm_eps") or 1e-6)
-        self.reads = [self.qkv, self.index_k, self.index_w]
         self.index = "index" if self.pool == "kv" else f"{self.pool}-index"
         # a score: sum_h w_h relu(q_h . k) / sqrt(dim * heads); the kernel's scale is 1 / sqrt(dim), the head weights
         # carry 1 / sqrt(heads)
@@ -487,13 +485,11 @@ class ClampedMLP:
         self.layer = layer
         at = prefix + (spec.get("at", "ffn.ffn.") if at is None else at)
         self.up = self.down = None
-        self.reads = []
         self.scale = float(m.setting("activation_tanh_clamp_scale"))
         if not m.matrices.has(at + "w1"):
             return
         self.up = m.matrices.load([at + "w1"], "up")
         self.down = m.matrices.load([at + "w2"], "down")
-        self.reads = [self.up]
 
     def forward(self, h, ctx):
         if self.up is None:
@@ -515,7 +511,6 @@ class ShortcutMoE(MoE):
         self.latent_out = m.matrices.load([prefix + "routed_expert_up_proj"], "latent_out")
         self.expert_norm = _tensor(m, prefix + "routed_expert_norm.weight").float()
         self.shared_mlp = ClampedMLP(m, layer, prefix, spec, at="shared_experts.")
-        self.reads = list(self.shared_mlp.reads)
 
     def _load_experts(self, device):
         """Every routed expert's up and down matrices (relu^2: no gate) into the experts slot, as stored."""
@@ -541,7 +536,7 @@ class ShortcutMoE(MoE):
         routed = m.norms.rms_norm(routed.to(h.dtype), self.expert_norm, m.eps)
         routed = ctx.mm(routed, self.latent_out)
         shared = self.shared_mlp.forward(h, ctx)
-        return routed.float() + shared.float()
+        return m.norms.gated_add(routed, shared, out_dtype=torch.float32)
 
 
 class Nothing:
@@ -552,7 +547,6 @@ class Nothing:
 
     def __init__(self, model, layer, prefix, spec):
         self.layer = layer
-        self.reads = []
 
     def forward(self, h, ctx):
         raise RuntimeError(f"nemochonk: sublayer {self.layer} has no such block")

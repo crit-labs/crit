@@ -17,6 +17,7 @@
     "rounds:experts",
     "packed:experts",
     "prompts:experts",
+    "captures:experts",
     "experts:activations"
   ],
   "test_with": [

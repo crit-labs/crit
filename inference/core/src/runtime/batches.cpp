@@ -18,6 +18,21 @@ WorkItem Engine::Impl::work(const Lane& lane) const {
     return {lane.key,lane.session.get(),{
         std::min(profile.prefill_chunk,std::uint32_t(lane.request->prompt.size())-lane.frontier),output,lane.prefilled}};
 }
+void Engine::Impl::run_group(std::span<const WorkItem> items) {
+    const bool decodes=std::all_of(items.begin(),items.end(),
+                                   [](const auto& item){return item.budget.prefill_complete;});
+    decoding=decodes ? items.size() : 0;
+    if(profile.max_batch_tokens) publish_group(items,model->execute(items));
+    else if(decodes) publish_group(items,model->decode(items));
+    else publish_group(items,{model->prefill(items.front())});
+}
+bool Engine::Impl::repeats() {
+    const auto open=std::size_t(std::count_if(lanes.begin(),lanes.end(),
+                                              [](const auto& lane){return bool(lane.request);}));
+    std::lock_guard lock(wakeup->mutex);
+    // A request that waits while a lane is free is offered to the model at every turn.
+    return decoding==open && !wakeup->changed && !stopping && (waiting.empty() || open==lanes.size());
+}
 void Engine::Impl::publish_group(std::span<const WorkItem> items, std::vector<RowProgress> rows) {
     if(items.size()!=rows.size()) throw std::runtime_error("decode row membership count mismatch");
     struct Staged {
@@ -84,8 +99,9 @@ void Engine::Impl::publish_group(std::span<const WorkItem> items, std::vector<Ro
         auto& copied=request.staging;
         copied.clear();
         if(d.accepted) copied.assign(p.tokens.begin(),p.tokens.begin()+d.accepted);
-        // The pass the row holds after this step, and its steps in a row without a consumed prompt token.
-        const detail::Pass pass{p.pass_tokens,p.prompt_tokens || !p.pass_tokens ? 0 : lane.pass.steps+1};
+        // The pass the row holds after this step, and its steps in a row without a prompt token or an output token.
+        const bool passing=!p.prompt_tokens && p.tokens.empty() && (p.pass_tokens || item.budget.prefill_complete);
+        const detail::Pass pass{p.pass_tokens,passing ? lane.pass.steps+1 : 0};
         staged.push_back({&lane,copied,lane.frontier+p.prompt_tokens,p.reused_prompt_tokens,p.prefill_complete,d.finish,before,pass});
         decisions.push_back({item.key,item.session,d.accepted,d.terminal,cancelled || lane.terminal});
     }
@@ -112,7 +128,18 @@ void Engine::Impl::publish_group(std::span<const WorkItem> items, std::vector<Ro
     }
     for(std::size_t i=0;i<staged.size();++i) if(decisions[i].terminal) retire(*staged[i].lane,staged[i].finish);
 }
+bool Engine::Impl::step_begun() {
+    std::vector<WorkItem> items;
+    for(const auto& lane:lanes) if(lane.request && model->begun(*lane.session)) {
+        items.push_back(work(lane));
+        if(profile.max_batch_tokens) items.back().budget.token_work=declaration.decode_token_work;
+    }
+    if(items.empty()) return false;
+    run_group(items); prefer_decode=false;
+    return true;
+}
 bool Engine::Impl::step() {
+    if(step_begun()) return true;
     if(profile.max_batch_tokens) return step_mixed();
     std::vector<WorkItem> decode;
     std::size_t prefill = lanes.size();
@@ -123,11 +150,11 @@ bool Engine::Impl::step() {
         else if(prefill==lanes.size()) prefill=i;
     }
     if(!decode.empty() && (prefer_decode || prefill==lanes.size())) {
-        publish_group(decode,model->decode(decode)); prefer_decode=false; return true;
+        run_group(decode); prefer_decode=false; return true;
     }
     if(prefill!=lanes.size()) {
-        auto item=work(lanes[prefill]);
-        publish_group(std::span<const WorkItem>(&item,1),{model->prefill(item)});
+        const auto item=work(lanes[prefill]);
+        run_group({&item,1});
         prefill_cursor=(prefill+1)%lanes.size(); prefer_decode=true; return true;
     }
     return false;
@@ -199,7 +226,7 @@ bool Engine::Impl::step_mixed() {
         item.budget.prefill_tokens=std::min(item.budget.prefill_tokens,item.budget.token_work);
         lanes[item.key.lane].prefill_wait_steps=0;
     }
-    publish_group(items,model->execute(items));
+    run_group(items);
     return true;
 }
 }

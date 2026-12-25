@@ -20,10 +20,22 @@ except ImportError:   # an older Triton: kernels launch without it (their PDL 0)
         pass
 
 
+@triton.jit
+def gdc_relay(PDL: tl.constexpr):
+    """The start of a small kernel, one that loads nothing before its wait, as a programmatic dependent (PDL 1, launched
+    with launch_pdl; PDL 0: nothing): it lets the next kernel start its programs, then waits for the kernel before it
+    (its writes visible). A product behind a chain of such kernels so loads its first weights while they run. A kernel
+    that loads ahead of its wait waits first (gdc_wait, then gdc_launch_dependents), or the next one's loads queue with
+    its own. Speed only."""
+    if PDL != 0:
+        gdc_launch_dependents()
+        gdc_wait()
+
+
 def switch_on(name):
     """An ablation's switch: on unless the environment variable `name` is "0", read at each call so one process can
     capture a round each way (the CUDA launches read it too, load.cuh's switch_on). CRIT_PDL: programmatic launches;
-    CRIT_FOLD: a split product's parts added in its own launch (mma-rows, decode-gemv); CRIT_MERGE: two launches' work
+    CRIT_FOLD: a split product's parts added in its own launch (decode-gemv); CRIT_MERGE: two launches' work
     merged into one (grouped-experts' plan beside its inputs); CRIT_PERSISTENT: a persistent launch's tasks
     (tasks.cuh) in place of the launches they replace (grouped-experts' FP4 layer)."""
     return os.environ.get(name, "1") != "0"

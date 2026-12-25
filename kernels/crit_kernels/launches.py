@@ -2,8 +2,8 @@
 as a trace shows them, so a sweep starts where the engine spends its time and skips a kernel that launches nothing.
 
 A trace (crit eval kernels, crit run ... profile, crit profile) names each launch by its demangled name. A name is read
-without its return type, its template arguments and anonymous namespaces (crit::kernels::mma_rows::(anonymous namespace)::mma_kernel<2, 0>
-is crit::kernels::mma_rows::mma_kernel). An entry of `launches` ending in "::" takes every name under that
+without its return type, its template arguments and anonymous namespaces (crit::kernels::mma_rows::(anonymous namespace)::row_kernel<2, 1>
+is crit::kernels::mma_rows::row_kernel). An entry of `launches` ending in "::" takes every name under that
 namespace; any other entry is a name as written (a Triton kernel's function, a CUDA kernel outside crit's
 namespaces). A name two kernels declare is ambiguous, and a name none declares is a library's or a plugin's own.
 A kernel.json's `launch_families` ({entry of launches: profile family}) files one launch under a family other than

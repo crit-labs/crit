@@ -38,7 +38,8 @@
     "draft:head",
     "draft:head-device",
     "taps:hidden-states",
-    "draft:head-tree"
+    "draft:head-tree",
+    "captures:model"
   ],
   "devices": [
     "cuda",

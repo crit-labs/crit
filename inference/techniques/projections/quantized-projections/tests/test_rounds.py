@@ -1,6 +1,7 @@
-"""rounds:projections at real widths: every decode arithmetic captured in a CUDA graph and replayed on new inputs gives
-the eager bits, and a row of a k-row call (k 1..8) is the row alone, on crit's kernels (built on this GPU) and on the
-fallbacks alike."""
+"""rounds:projections at real widths: every decode arithmetic captured in a CUDA graph (in one run, none before it) and
+replayed on new inputs gives the eager bits, and a row of a k-row call (k 1..8) is the row alone, on crit's kernels
+(built on this GPU) and on the fallbacks alike."""
+import functools
 import unittest
 
 from crit_plugins.testing import PluginTestCase
@@ -41,29 +42,23 @@ class RoundTests(PluginTestCase):
     def check(self, plugin, m, k):
         torch = self.torch
         x = torch.randn(8, k, generator=self.g).cuda().to(torch.bfloat16)
+        static = {rows: x[:rows].clone() for rows in (8, 3, 1)}
+        graphs = self.assertCapturesAtOnce(*[
+            functools.partial(plugin.matmul, rows, m, torch.float32, prompt=long_call(rows, plugin))
+            for rows in static.values()])
         alone = [plugin.matmul(x[r:r + 1].clone(), m, torch.float32,
                                prompt=long_call(x[r:r + 1].clone(), plugin))[0] for r in range(8)]
         for rows in range(1, 9):
             batch = plugin.matmul(x[:rows], m, torch.float32, prompt=long_call(x[:rows], plugin))
             for r in range(rows):
                 self.assertTrue(torch.equal(batch[r], alone[r]), (m.format, m.decode, rows, r))
-        for rows in (1, 3, 8):
-            static = x[:rows].clone()
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                plugin.matmul(static, m, torch.float32,
-                              prompt=long_call(static, plugin))   # the round's eager run before its capture
-            torch.cuda.current_stream().wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                captured = plugin.matmul(static, m, torch.float32, prompt=long_call(static, plugin))
+        for rows, graph in zip(static, graphs):
             fresh = torch.randn(rows, k, generator=self.g).cuda().to(torch.bfloat16)
-            static.copy_(fresh)
-            graph.replay()
+            static[rows].copy_(fresh)
+            graph.graph.replay()
             torch.cuda.synchronize()
-            self.assertTrue(torch.equal(captured, plugin.matmul(fresh, m, torch.float32,
-                                                                prompt=long_call(fresh, plugin))), (m.format, m.decode, rows))
+            self.assertTrue(torch.equal(graph.output, plugin.matmul(fresh, m, torch.float32, prompt=long_call(fresh, plugin))),
+                            (m.format, m.decode, rows))
 
     def test_every_decode_arithmetic_captures_and_keeps_rows_at_real_widths(self):
         cases = [("bf16", {}), ("fp8:channel", {}), ("fp8:channel", {"decode_activations": "bf16"}), ("mxfp8", {}),
@@ -76,7 +71,7 @@ class RoundTests(PluginTestCase):
                     self.check(plugin, plugin.load(self.stored(format, n, k), format), k)
         self.assertIn("rounds:projections", self.registry()["quantized-projections"]["provides"])
 
-    def test_triton_kernels_are_compiled_at_load_and_a_first_call_inside_a_capture_names_the_warm_up(self):
+    def test_the_triton_gemv_is_tuned_at_load_and_a_first_call_inside_a_capture_names_the_warm_up(self):
         torch = self.torch
         plugin = self.assemble(options={"activations": "bf16", "gemv": "triton"}, context=OnCuda())["projections"]
         m = plugin.load(self.stored("nvfp4", 96, 256), "nvfp4")
@@ -90,14 +85,14 @@ class RoundTests(PluginTestCase):
         from crit_plugins.assemble import load_module
         nvfp4 = importlib.import_module(load_module(self.registry()["quantized-projections"]).device_matrices.__package__
                                         + ".device_nvfp4")
-        warm = set(nvfp4._WARM)
-        nvfp4._WARM.clear()   # as if the load had not warmed it
+        tuned = set(nvfp4._TUNED)
+        nvfp4._TUNED.clear()   # as if the load had not run it
         try:
             with self.assertRaisesRegex(RuntimeError, "run the step once eagerly before capturing it"):
                 with torch.cuda.graph(torch.cuda.CUDAGraph()):
                     plugin.matmul(static, m, prompt=long_call(static, plugin))
         finally:
-            nvfp4._WARM.update(warm)
+            nvfp4._TUNED.update(tuned)
 
 
 if __name__ == "__main__":

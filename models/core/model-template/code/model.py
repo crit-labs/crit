@@ -1,5 +1,6 @@
 """A model plugin composed from blocks (models/techniques, blocks.library()) by a layout (a model plugin's layout.json: models/cache/*/, or
-an engine's own), on the serving contracts every model plugin keeps (rows.py), as Core's step model.
+an engine's own), on the serving contracts every model plugin keeps (crit_plugins.row_groups, crit_plugins.steps), as
+Core's step model.
 
 The layout names a block for each layer kind of the config (layer_types: full_attention, sliding_attention,
 linear_attention) and the FFN of each layer (`auto`: moe on the layers the config routes experts in,
@@ -14,27 +15,30 @@ rounds mask, Core staging its allowed set between rounds); replays, other constr
 run through step(); fixed-text scores run the prompt path in the same spans; Core's prompt cache keeps
 ended requests' sequences in the pools. Every tensor kept on the device is planned through the placement plugin
 first, the experts excepted where the experts plugin places them itself (experts:offload)."""
+import contextlib
 import math
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from crit_core.batch import DECODE, DEFERRED, PREFILL, READY, PageReservations, StepLayout, UsePages, step_item
 from crit_core.native import Scores, StepResult
 from crit_plugins import StepBatch
 from crit_plugins.device import RoundBatch, free_device_bytes
 from crit_plugins.host import memory_bytes
+from crit_plugins.program import Program
 from crit_plugins.prompt_cache import PromptCache
 from crit_plugins.ranking import top_ranked
 
 from . import residual
-from .blocks import Context, input_blocks
+from .blocks import Context, canvas_blocks, input_blocks
 from .checkpoint import Matrices, open_checkpoint, stop_tokens
 from .passes import Pass
 from .shape import PAGE, Shape
 from crit_plugins.steps import CHUNK, CHUNK_TIMED, CONTRACT, GRACE, QUANTUM, StepBudget, repeated
-from .rows import RowGroups
 from . import shortlist as shortlists
 
+BLOCK_SLOTS = ("projections", "norms", "attention", "recurrence", "router", "experts")   # what a step's blocks call
 CORE_SAMPLING = ("temperature", "top_p", "top_k", "min_p", "seed")
 CONTINUATION = 8192   # replayed tokens a round slot holds
 STOPS = 8             # stop ids a row in a round slot holds
@@ -46,9 +50,6 @@ SCORE_SLICE = 128     # rows of logits a score holds at once at most (FP32 [rows
 # two copies a slice measured at its peak, 8 bytes a logit; 128 rows of a 131,072-token vocabulary.
 SCORE_BYTES = 128 << 20
 FILL = 8192           # positions of zero KV a calibration writes at once
-# Host memory a load leaves free beside an experts store it fills while the trunk is read ahead (Checkpoint.prefetch's
-# budget): the layers' expert reads (two layers' worth), the engine's own memory and the OS's.
-PREFETCH_RESERVE = 8 << 30
 PASS = "pass"         # a session's phase in a step of a pass that did not end it (passes.py)
 
 
@@ -85,11 +86,38 @@ class Session:
         self.constrained = False
         self.passing = None    # the pass its prompt is in (passes.py): a span run layer by layer over several steps
         self.settled = False   # its last step ended a pass: its pools took the span's state as its layers ran
-        self.broken = False    # a pass it did not finish moved its pools past its rows: its sequence is not kept
+        self.broken = False    # its pools stand past its rows (a pass or a captured chunk cut off): it is not kept
         # Its images as the model's prepare() made them (the layout's `images` block), and their rows once its first
         # prompt chunk computed them: (prompt positions, rows). Their placeholder tokens say nothing of the image, so
         # such a request neither resumes a kept prompt nor is kept.
         self.images, self.soft = getattr(request, "inputs", None) or None, None
+
+
+class Scored:
+    """A fixed text's scores as its rows of logits come, in the text's order: each scored token's log-probability, the
+    argmax, the `top_k` most likely tokens and the log-probabilities `queries` ask (one list of ids a target)."""
+
+    def __init__(self, queries, top_k):
+        self.queries, self.top_k = queries, top_k
+        self.target, self.argmax, self.top, self.query = [], [], [], [] if queries else None
+
+    def add(self, logits, tokens):
+        """Rows of logits [rows][vocabulary] and the token each scores."""
+        import torch
+        logp = torch.log_softmax(logits, -1)
+        wanted = torch.tensor(tokens, dtype=torch.int64, device=logits.device)
+        if self.queries:
+            for r, row in enumerate(self.queries[len(self.target):len(self.target) + len(tokens)]):
+                self.query.append(logp[r, torch.tensor(row, dtype=torch.int64, device=logits.device)].tolist()
+                                  if row else [])
+        self.target.extend(logp.gather(1, wanted[:, None])[:, 0].tolist())
+        self.argmax.extend(logp.argmax(-1).tolist())
+        if self.top_k:   # Core's order (equal values: the lower id first), without sorting the vocabulary
+            ranked, order = top_ranked(logp, self.top_k)
+            self.top.extend(list(zip(o, v)) for o, v in zip(order.tolist(), ranked.tolist()))
+
+    def scores(self):
+        return Scores(self.target, self.query, self.argmax, self.top or None)
 
 
 class _MtpRows:
@@ -221,7 +249,7 @@ class MtpHead:
         base = view.frontier[:rows] - count
         # the previous round's tokens, which the round's advance rewrites only after the catch-up read them
         batch = self.catch.fill(rows, self.widest, base, view.catch_up_tokens[:rows], fresh=True)
-        out, feature = self.m._mtp(batch.tokens_t, self.features[:rows].reshape(rows * cols, w), batch)
+        out, feature = self._pass(batch, self.features[:rows].reshape(rows * cols, w))
         last = (count - 1).clamp(min=0)
         _gather_rows(self.torch, self.hidden[:rows], feature.view(rows, cols, w), last)
         _gather_rows(self.torch, self.out[:rows], out.view(rows, cols, -1), last)
@@ -234,8 +262,14 @@ class MtpHead:
             # depth 1 reads the frontier itself as its positions (no add): the round's advance moves it only later
             frontier = view.frontier[:rows] if depth == 1 else view.frontier[:rows] + (depth - 1)
             batch = self.chain.fill(rows, 0, frontier, tokens[:rows, None], fresh=True)
-            self.out[:rows], self.hidden[:rows] = self.m._mtp(batch.tokens_t, self.hidden[:rows], batch)
+            self.out[:rows], self.hidden[:rows] = self._pass(batch, self.hidden[:rows])
         return self.m._logits_rows(self.out[:rows], draft=True)
+
+    def _pass(self, batch, hidden):
+        """The MTP layer over a batch, which is done with the call."""
+        found = self.m._mtp(batch.tokens_t, hidden, batch)
+        batch.release()
+        return found
 
     def _tree_logits(self, depth, tokens, view, parents):
         """[rows][F][vocabulary]: the logits after each frontier entry (tokens [rows][F], parents [rows][F] its parent
@@ -268,7 +302,7 @@ class MtpHead:
         self.tree_parents[:rows * n].view(rows, n).copy_(self.tree_parent[:rows, :n])
         batch.tree_positions_t, batch.tree_parents_t = self.tree_positions[:rows * n], self.tree_parents[:rows * n]
         try:
-            out, feature = self.m._mtp(batch.tokens_t, self.tree_input[:rows, :n].reshape(rows * n, self.width), batch)
+            out, feature = self._pass(batch, self.tree_input[:rows, :n].reshape(rows * n, self.width))
         finally:
             batch.tree_positions_t = batch.tree_parents_t = None
         self.tree_feature[:rows, :n] = feature.view(rows, n, self.width)
@@ -329,39 +363,33 @@ def _host_available():
 
 
 class ComposedModel(Shape):
+    canvas = None                             # the canvas rule of a model that decodes canvases (canvas.py)
     head_shortlist = draft_shortlist = None   # the heads' vocabulary shortlists (head_vocab, draft_vocab): none
     logit_multiplier = 1.0                     # the layout's logit_multiplier: the family's fixed factor on its logits
     shortlist_facts = {}
 
     def __init__(self, context, options, parts, layout, blocks=None, folder=None, residuals=None):
         import torch
-        from crit_core.model import parse_model_config
+        from crit_core.model import open_model, parse_model_config
         self.torch, self.parts = torch, parts
         self.folder = folder   # the plugin's folder, whose plugin.json declares the kernels its blocks load
         self.placed = {}       # where the placement plugin put each planned group (a block's lookup table)
         self._ropes = {}       # rotary tables of other head widths than the model's (rope_of)
         from crit_models.config import architecture
         config = architecture(parse_model_config(context.config))
-        self.quant = context.config.get("quantization_config") or config.get("quantization_config") or {}
+        # What the blocks read of the whole checkpoint beside the decoder's tensors (`ck`): its config's root, and its
+        # description files, each as an object (json(name): None where it has none; a GGUF's as Core derives them).
+        described = open_model(context.model)
+        self.whole = SimpleNamespace(config=context.config, json=described.json)
         self.device = torch.device(str(getattr(context, "device", None) or "cuda"))
-        self.proj, self.attention, self.sampler = parts["projections"], parts["attention"], parts["sampler"]
-        self.norms, self.embeddings = parts["norms"], parts["embeddings"]
-        self.recurrence, self.router, self.experts = parts.get("recurrence"), parts.get("router"), parts.get("experts")
-        self.drafter = parts.get("drafter")
-        self.fused_norms = "norms:fused" in parts.facts("norms")
-        # The projections' activation forms the norms plugin's row functions also write (crit_plugins.quantized)
-        self.quantize_forms = tuple(getattr(self.norms, "quantize", ()) or ())
-        # The element-wise calls the projections may do in their own launch, which the blocks ask Context.fuses about
-        from crit_plugins.fused import attention_fusable, experts_fusable, fusable
-        self.fusable = fusable(self.norms, parts.facts("projections"))
-        # ... the experts' epilogues the experts plugin may do in its combine (Context.experts_fuse)
-        self.experts_fusable = experts_fusable(self.norms, parts.facts("experts")) if self.experts is not None else ()
-        # ... and the attention's epilogues the attention plugin may do in its last launch (Context.attention_fuses)
-        self.attention_fusable = attention_fusable(self.norms, parts.facts("attention"))
-        # Whether a block's independent work may run on a second stream (crit_plugins.branches, Context.beside)
-        from crit_plugins.branches import usable
-        self.branches = (bool(options["branches"]) and self.device.type == "cuda"
-                         and usable(parts, ("projections", "norms")))
+        self.sampler, self.embeddings, self.drafter = parts["sampler"], parts["embeddings"], parts.get("drafter")
+        # The step program (crit_plugins.program) over the slots the blocks call, and those slots' plugins as they call
+        # them: Core launches what a block calls inside a run
+        self.program = Program({slot: parts.get(slot) for slot in BLOCK_SLOTS}, parts.facts, self.device,
+                               beside=bool(options["branches"]))
+        self.proj, self.norms, self.attention, self.recurrence, self.router, self.experts = (
+            self.program.faces.get(slot) for slot in BLOCK_SLOTS)
+        self.rows = self.program.rows
         from crit_plugins.kernels import exactness as asked_exactness, quality_mode
         self.speed = quality_mode() == "speed"
         # The blocks' strict paths (blocks.py: exactness): each row computed on its own, as a decode row is, where the
@@ -380,14 +408,13 @@ class ComposedModel(Shape):
         self.offload = "experts:offload" in parts.facts("experts")
         # an experts plugin that computes decode rows and prompt rows apart (its prompt arithmetic may differ)
         self.phased_experts = "experts:phases" in parts.facts("experts")
-        self.rows = RowGroups(self.proj)
         # The checkpoint's headers and tensors: the model folder's (its safetensors files, or a GGUF read under the same
         # names), or one the context hands over (a planner reading a checkpoint manifest, tests/support/dry_plan.py,
         # has headers and no weights).
-        handed = getattr(context, "checkpoint", None)
+        handed, reads = getattr(context, "checkpoint", None), getattr(context, "reads", None)
         ck, matrices = (handed, Matrices) if handed is not None else open_checkpoint(context.model, context.config,
-                                                                                      layout)
-        self.matrices = matrices(ck, self.proj, self.quant, self.device)
+                                                                                      layout, reads)
+        self.matrices = matrices(ck, self.proj, described.quantization, self.device)
         # A GGUF's experts as stored where the experts plugin computes them so (experts:gguf), else their values
         self.matrices.stored_experts = "experts:gguf" in parts.facts("experts")
         # The model before its weights (shape.py): layer kinds, residual, draft layer, decoder prefix, KV pools. The
@@ -398,10 +425,7 @@ class ComposedModel(Shape):
                        drafter=self.drafter is not None, facts=parts.facts)
         prefix = self.prefix
         # The rows a request's images take in its prompt (the layout's `images`: an input block, blocks.inputs()),
-        # where this checkpoint carries what the block reads; images_reason: why it takes none. The block reads the
-        # whole checkpoint: its config's root and its folder.
-        from types import SimpleNamespace
-        self.whole = SimpleNamespace(config=context.config, folder=context.model)
+        # where this checkpoint carries what the block reads; images_reason: why it takes none.
         self.images, self.images_reason = None, "the layout names no images block"
         image_spec, image_block = layout.get("images"), None
         if image_spec is not None:
@@ -488,6 +512,11 @@ class ComposedModel(Shape):
         self.expert_slots = len(slot_of)
         self._slots_needed()
 
+        # The rule a canvas of output tokens is written by, where the layout decodes canvases (canvas.py: blocks
+        # .canvas_blocks()): its weights beside the decoder's layers load with them
+        canvas_spec = layout.get("canvas")
+        canvas_block = canvas_blocks()[canvas_spec["block"]] if canvas_spec is not None else None
+
         # -- names -----------------------------------------------------------------------------------------------------
         # The output head: lm_head at the root, else beside the decoder under a leading part of its prefix (the
         # checkpoint view's rule); none stored: tied to the embeddings
@@ -504,6 +533,8 @@ class ComposedModel(Shape):
         if self.mtp:
             experts_prefixes.append(self._draft_experts())
         outside = set(self.residual.names(prefix))
+        if canvas_block is not None:
+            outside |= {n for n in ck.names() if n.startswith(prefix + canvas_spec["prefix"])}
         tables = {}   # the lookup tables the layout's blocks read rows of: plan name -> (bytes, tensor prefix)
         for i in range(self.layers):
             for spec in self._before(i):
@@ -622,21 +653,16 @@ class ComposedModel(Shape):
             raise ValueError("model-template keeps every weight, the KV and the states on the device (routed experts "
                              "off it through an experts plugin that places them: expert-offload)")
 
-        # -- the weights read once, at once (Checkpoint.prefetch): every kept tensor but the routed experts (their
-        # block reads them, or restores its packed store) and the token embeddings a placement reads in place
-        # An experts plugin that fills host memory with its store during the loads (expert-offload's ram tier, host_fill)
-        # leaves the trunk read ahead only the memory its store and PREFETCH_RESERVE do not take: a 66 GB store filled
-        # beside 3.6 GB of trunk read ahead and two layers of experts held left 1 GB of an 80 GB host free.
-        prefetch = getattr(ck, "prefetch", None)
-        if prefetch is not None:
-            fill = int(getattr(self.experts, "host_fill", 0) or 0) if self.offload else 0
-            budget = None
-            if fill:
-                from crit_plugins.host import memory_bytes
-                budget = int(memory_bytes()["available"]) - fill - PREFETCH_RESERVE
-            prefetch([n for n in kept if not n.startswith(tuple(experts_prefixes))
-                      and not (self.embed_plan.startswith("tables.") and n == embed_name)], budget=budget)
-        # the trunk is read: an experts store reopened from its file is read in from here, beside the loads below
+        # -- the weights, read ahead of the loads below (LoadContext.reads): what the engine's last start took, or at a
+        # first one every kept tensor but the routed experts (their block reads them, or restores its packed store)
+        # and the token embeddings a placement reads in place
+        if reads is not None:
+            if self.draft_companion is not None:
+                self.draft_companion.ck.reads = reads
+            if callable(getattr(ck, "spans", None)):
+                reads.expect(self._trunk(ck, kept, tuple(experts_prefixes),
+                                         {embed_name} if self.embed_plan.startswith("tables.") else ()))
+        # an experts store reopened from its file is read in from here, beside the loads below
         read_ahead = getattr(self.experts, "read_ahead", None) if self.offload else None
         if callable(read_ahead):
             read_ahead()
@@ -661,7 +687,6 @@ class ComposedModel(Shape):
                         None) if linear else None
         self.geometry = geometry(self) if geometry else None
         self.decoder = []
-        self.experts_ahead = self._restore_ahead()
         for i, kind in enumerate(self.kinds):
             p = self.layer_prefix(i)
             before = [self._block(spec["block"])(self, i, p + spec.get("prefix", ""), spec) for spec in self._before(i)]
@@ -672,6 +697,8 @@ class ComposedModel(Shape):
         self._check_router()
         if image_block is not None:
             self.images = image_block(self, image_spec)
+        if canvas_block is not None:
+            self.canvas = canvas_block(self, prefix + canvas_spec["prefix"], canvas_spec)
 
         # -- the MTP layer (draft-only: its matrices may be re-encoded, the stored target verifies every draft) ----------
         self.mtp_layer, self.draft_matrix = None, self.head
@@ -685,7 +712,7 @@ class ComposedModel(Shape):
         if settle is not None:   # the last layer's experts, packed on the experts plugin's thread (moe: later)
             settle()
         self.draft_bytes = self._draft_bytes(tied, embed_name) if self.mtp else 0
-        self.head_shortlist, self.draft_shortlist = self._shortlists(context, head_name)
+        self.head_shortlist, self.draft_shortlist = self._shortlists(head_name)
         # A drafter technique's head (feature_head: it reads the prompts' feature rows, the residual's tapped rows
         # then the final-normed row): its weights and the head folded through ours, while the checkpoint is open
         self.feature_head = None
@@ -695,21 +722,21 @@ class ComposedModel(Shape):
                                                       lambda c: c.get(head_name + ".weight", "cpu")[:self.vocabulary])
             self.draft_bytes = self.draft_block.weight_bytes(ck, self.vocabulary)
 
-        if prefetch is not None:
-            ck.drop_prefetched()
+        if reads is not None:   # every weight is loaded: nothing is read beside what is made and measured from here
+            reads.finish()
         drop_holds = getattr(ck, "drop_holds", None)
         if drop_holds is not None:   # the layers are loaded: the memory their experts were read into goes now
             drop_holds()
 
         # -- the pools -------------------------------------------------------------------------------------------------
         kv = parts["kv_cache"]
-        self.pools = {}
+        made_pools = self.made_pools = {}   # as the plugins made them, for Core's rounds, prompt graphs and prompt cache
         for spec in self.planned_pools():   # the KV pools Shape resolved, which the plugin's resolve() priced
             window = spec["sliding"]
             extra = dict(sliding=window, span=self.chunk + self.width + 1, positions=self.kv_tokens) if window else {}
             if spec["value_dim"] is not None:
                 extra["value_dim"] = spec["value_dim"]
-            made = self.pools[spec["key"]] = kv.pool(spec["layers"], spec["kv_heads"], spec["head_dim"],
+            made = made_pools[spec["key"]] = kv.pool(spec["layers"], spec["kv_heads"], spec["head_dim"],
                                                      spec["tokens"], self.device, spec["dtype"], page=self.page, **extra)
             if spec["kind"] == "kv" and self.kv_scales:
                 for i in spec["layers"]:
@@ -717,7 +744,7 @@ class ComposedModel(Shape):
         if linear:
             heads, keys, values, conv, kernel, key_heads = self.state_shape()
             # (rows: the rounds' slots, which a commit that keeps a state per slot sizes itself by)
-            self.pools["states"] = self.recurrence.pool(linear, heads, keys, values, self.device, self.sequences,
+            made_pools["states"] = self.recurrence.pool(linear, heads, keys, values, self.device, self.sequences,
                                                         widest=self.width, conv=(conv, kernel),
                                                         key_heads=key_heads, rows=self.concurrency)
             if hasattr(self.recurrence, "spans"):   # a span past its exact_rows rounds by the prompt's chunking
@@ -727,31 +754,32 @@ class ComposedModel(Shape):
                 if self.recurrence is None:
                     raise ValueError(f"model-template: the selection leaves recurrence empty, which keeps the "
                                      f"convolution window {d['key']}")
-                self.pools[d["key"]] = self.recurrence.pool(
+                made_pools[d["key"]] = self.recurrence.pool(
                     d["layers"], 1, 1, 1, self.device, self.sequences, widest=self.width,
                     conv=(d["channels"], d["kernel"], d.get("dilation", 1)), rows=self.concurrency)
         # The pools by what follows them: the draft layer's (a row behind the target's: written from the token after),
         # the state pools (a sequence's recurrent state and convolution windows), and the rest, KV and keys a position.
         windows_declared = {d["key"] for d in declared if d["kind"] == "window"}
-        self.draft_keys = [k for k in self.pools if k == "mtp" or (isinstance(k, str) and k.startswith("mtp-"))]
-        self.state_keys = [k for k in self.pools if k == "states" or k in windows_declared]
+        self.draft_keys = [k for k in made_pools if k == "mtp" or (isinstance(k, str) and k.startswith("mtp-"))]
+        self.state_keys = [k for k in made_pools if k == "states" or k in windows_declared]
         aside = set(self.draft_keys) | set(self.state_keys)
-        self.kv_keys = [k for k in self.pools if k not in aside]
+        self.kv_keys = [k for k in made_pools if k not in aside]
         # The pool a kept sequence's length is read from and the prompt cache is priced against: a full one where any
         # holds every position (a sliding window's ring holds at most its ring of a sequence).
-        self.pool = self.pools.get("kv") or next((self.pools[k] for k in self.kv_keys
-                                                  if not getattr(self.pools[k], "sliding", 0)), self.pools[self.kv_keys[0]])
-        self.kv_pools = [self.pools[k] for k in self.kv_keys]
-        self.state_pools = [self.pools[k] for k in self.state_keys]
-        self.draft_pools = [self.pools[k] for k in self.draft_keys]
+        self.pool = made_pools.get("kv") or next((made_pools[k] for k in self.kv_keys
+                                                  if not getattr(made_pools[k], "sliding", 0)), made_pools[self.kv_keys[0]])
+        self.kv_pools = [made_pools[k] for k in self.kv_keys]
+        self.state_pools = [made_pools[k] for k in self.state_keys]
+        self.draft_pools = [made_pools[k] for k in self.draft_keys]
         self.states = self.state_pools[0] if self.state_pools else None
+        self.pools = {key: self.program.face("pool", pool) for key, pool in made_pools.items()}   # as the blocks call them
         pages = -(-self.kv_tokens // self.page)
         # Admission: every request's prompt, output and a round's verify rows reserved as it opens (a running request is
         # never preempted), or with option admission replay on actual use, Core preempting and replaying a request the
         # pages run short for (UsePages; pressure, held)
         self.reservations = (UsePages(pages, self.page, self.context, step_rows=self.width + 1) if self.replay else
                              PageReservations(pages, self.page, self.context, verify_rows=self.width + 1))
-        self.stops = stop_tokens(context.model, context.config)
+        self.stops = stop_tokens(self.whole)
         self.handles = 0
         if self.offload:
             self.experts.open()
@@ -761,7 +789,7 @@ class ComposedModel(Shape):
         # runs the layer) and the state pools that follow it (they accept each chunk as it ran).
         self.layer_pools = [[key for key in (getattr(layer.mixer, "pool", None), getattr(layer.mixer, "index", None))
                              if key in self.kv_keys] for layer in self.decoder]
-        self.layer_states = [[self.pools[key] for key in dict.fromkeys(
+        self.layer_states = [[made_pools[key] for key in dict.fromkeys(
             [getattr(layer.mixer, "pool", None)] + [getattr(block, "pool", None) for block in layer.before]
             + list(getattr(layer.mixer, "windows", ())))
             if key in self.state_keys] for layer in self.decoder]
@@ -810,9 +838,10 @@ class ComposedModel(Shape):
                                     ("experts", self.experts)) if part is not None]
         self.uses = uses
         self.rounds, self.slots, self.draft_head, self.ring = None, [], None, None
+        self.trees = False
         if options["rounds"]:
             from crit_plugins.rounds import Rounds, TokenRing, width_policy
-            pools = list(self.pools.values())
+            pools = list(self.made_pools.values())
             if self.window_tokens > 1:   # each round slot's last ids, which a verify's windows start from
                 self.ring = TokenRing(self.concurrency, self.window_tokens - 1, self.device)
                 pools.append(self.ring)
@@ -821,6 +850,9 @@ class ComposedModel(Shape):
                 self.trees = self.drafter is not None and "draft:tree" in parts.facts("drafter")
                 if self.trees:
                     self._check_trees(parts)
+                    # each verify node's rotary position and parent column (_tree_batch), made before any capture
+                    self.tree_rows = self.torch.zeros(2, self.concurrency * (self.width + 1), dtype=self.torch.int64,
+                                                      device=self.device)
                 self.draft_head = self.feature_head or MtpHead(self, self.concurrency, self.width, trees=self.trees)
                 widths = sorted({int(w) for w in str(options["widths"]).split(",") if w.strip()} | {self.width})
                 drafting = dict(drafter=self.drafter, head=self.draft_head, widths=widths,
@@ -858,7 +890,7 @@ class ComposedModel(Shape):
             # The batch carries the ids before a chunk for the blocks that read token windows (its history).
             self.prompts = PromptGraphs(self._prompt_forward, device=self.device, buckets=buckets, parts=parts,
                                         uses=uses, history=max(self.window_tokens - 1, 0),
-                                        pools=[p for k, p in self.pools.items() if k not in self.draft_keys],
+                                        pools=[p for k, p in self.made_pools.items() if k not in self.draft_keys],
                                         next_pools=self.draft_pools if self.chunk_drafts else None)
             if not self.prompts.problems:
                 from crit_plugins.rounds import captures
@@ -957,7 +989,8 @@ class ComposedModel(Shape):
         return found
 
     def kernel(self, name):
-        """crit's kernel `name` for a block, built for this machine, or None (the block then runs its torch form):
+        """crit's kernel `name` for a block, built for this machine, its functions the step program's to launch (a
+        crit_plugins.program Face), or None (the block then runs its torch form):
         the model plugin's plugin.json declares it, else the models core's (the kernels its techniques load). A kernel
         no folder declares is the plugin's error (PluginError); one that fails to load here is the declared torch
         form, recorded as a fallback with the error (crit_plugins.kernels.record_fallback), so the engine's facts say
@@ -970,7 +1003,7 @@ class ComposedModel(Shape):
         folders = [folder for folder in (self.folder, core_folder()) if folder is not None]
         for folder in folders:
             try:
-                return load_kernel(name, folder=folder)
+                return self.program.face(name, load_kernel(name, folder=folder))
             except (PluginError, FileNotFoundError):   # not declared there: the next folder's declaration
                 continue
             except Exception as error:  # noqa: BLE001 - the declared torch form, recorded with the error's cause
@@ -995,22 +1028,6 @@ class ComposedModel(Shape):
                     else spec.get("dense", "swiglu"))
         made = self._block(name)
         return made, p if getattr(made, "at_layer", False) else p + spec.get("prefix", "mlp."), spec
-
-    def _restore_ahead(self):
-        """Hand an experts plugin that reads its kept stores ahead (restore_ahead: grouped-experts) every decoder
-        layer's store key, in the order the layers load, so the stores cross to the device while the trunk loads."""
-        ahead = getattr(self.experts, "restore_ahead", None)
-        if ahead is None or self.offload:
-            return 0
-        items, seen = [], set()
-        for i in range(len(self.kinds)):
-            made, prefix, spec = self._ffn_block(i, self.layer_prefix(i))
-            plan = getattr(made, "ahead", None)
-            found = plan(self, i, prefix, spec) if callable(plan) else None
-            if found is not None and found[0] not in seen:
-                seen.add(found[0])
-                items.append(found)
-        return ahead(items) if items else 0
 
     def experts_prefix(self, layer):
         """The prefix of decoder layer `layer`'s routed experts in the checkpoint, or None where it is no routed layer
@@ -1130,6 +1147,20 @@ class ComposedModel(Shape):
         moved from host memory to a file most of the speed (a 21.5 GB n-gram table held in host memory left its
         model's 66 GB of experts the disk tier: about 5 instead of 127 tok/s)."""
         return bool(getattr(self, "offload", False)) and bool(getattr(self.parts["embeddings"], "reads_files", False))
+
+    def _trunk(self, ck, names, experts, apart):
+        """The spans (Checkpoint.spans) of the tensors `names` that are neither of the prefixes `experts` nor in
+        `apart`, in the order the loads ask for them: what is of no layer, then layer by layer, each as its files hold
+        it."""
+        base, layers = f"{self.prefix}layers.", {}
+        for layer, source in enumerate(self.sources):
+            layers.setdefault(str(source), layer)
+
+        def place(name):
+            info = ck.headers[name]
+            layer = layers.get(name[len(base):].partition(".")[0], len(layers)) if name.startswith(base) else -1
+            return layer, str(info.shard), info.data_begin
+        yield from ck.spans(sorted((n for n in names if not n.startswith(experts) and n not in apart), key=place))
 
     def _place_groups(self, tensors, free):
         """Where each planned group lives: the placement plugin's plan, with every lookup table (a `tables.` group)
@@ -1418,11 +1449,12 @@ class ComposedModel(Shape):
         self._passed(made)
         ends = s.done + made.tokens == len(s.prompt)
         logprobs = None
-        if ends:
+        if ends and self.canvas is None:
             (token, logprobs), = self._emit([(s, row.allowed)], self._logits_rows(head))
             s.produced = [token]
             if self.draft_head is not None:
                 s.last_hidden = feature.clone()   # the seed's feature: the prompt's last row
+        if ends:
             self.step_plan.release(self.device)   # a prompt ended: its temporaries leave room
         return StepResult(made.tokens + reused, s.produced, ends, reused, 0, logprobs)
 
@@ -1647,8 +1679,8 @@ class ComposedModel(Shape):
         draft layer's and a drafter's rows are drafts, which the target's verify rows decide."""
         from crit_plugins.exactness import LEVELS, PHASES
         found = dict.fromkeys(PHASES)
-        blocks = [self.residual, self.images] + [block for layer in self.decoder
-                                                 for block in (layer.mixer, layer.ffn, *layer.before)]
+        blocks = [self.residual, self.images, self.canvas] + [
+            block for layer in self.decoder for block in (layer.mixer, layer.ffn, *layer.before)]
         for block in {id(b): b for b in blocks if b is not None}.values():
             stated = getattr(block, "exactness", None)
             for phase, level in (stated() if callable(stated) else {}).items():
@@ -1669,11 +1701,11 @@ class ComposedModel(Shape):
     def native_rounds(self, library):
         if self.rounds is None:
             return None
-        return self.rounds.native_rounds(library, [self.width] * self.rounds.rows, mode="sampled")
+        return self.rounds.native_rounds(library, [self.width] * self.rounds.rows, mode="sampled", ahead=True)
 
     # -- the arithmetic --------------------------------------------------------------------------------------------------
-    def _norm(self, x, weight, residual=None, **quantize):
-        return self.norms.rms_norm(x, weight, self.eps, offset=self.norm_offset, residual=residual, **quantize)
+    def _norm(self, x, weight, residual=None):
+        return self.norms.rms_norm(x, weight, self.eps, offset=self.norm_offset, residual=residual)
 
     def _reserve(self, batch, pools):
         return {key: self.pools[key].reserve(batch) for key in pools}
@@ -1716,7 +1748,7 @@ class ComposedModel(Shape):
                                             self.window_tokens).reshape(-1, self.window_tokens)
         ctx = Context(self, batch, self.rows.of(batch),
                       self._reserve(batch, self.kv_keys), ids=ids, windows=windows)
-        h, found = residual.forward(self, self.decoder, x, ctx)
+        h, found = ctx.run(residual.forward, self, self.decoder, x, ctx)
         return (h, found) if feature else h
 
     def layer_rows(self, ids):
@@ -1798,16 +1830,15 @@ class ComposedModel(Shape):
             return feature
         return feature, self.feature_head.cache_rows(feature, batch.positions_t, prompt=True)
 
-    def _mtp_input(self, tokens, feature, ctx):
-        return self.residual.draft_input(self.mtp_layer["res"], self.embed.lookup(tokens), feature, ctx)
-
     def _mtp(self, tokens, feature, batch):
         """The MTP layer over a round batch (catch-up columns or a chain step) from the target's feature rows (or its
         own, a chain's): (out, feature), the rows the draft head reads and the next step's feature."""
-        b = self.mtp_layer
         ctx = Context(self, batch, self.rows.rows(tokens.shape[0]), self._reserve(batch, self.draft_keys))
-        x = self._mtp_input(tokens, feature, ctx)
-        return self.residual.draft_forward(b["res"], b["layer"], x, ctx)
+        return ctx.run(self._mtp_forward, self.embed.lookup(tokens), feature, ctx)
+
+    def _mtp_forward(self, embedded, feature, ctx):
+        b, residual = self.mtp_layer, self.residual
+        return residual.draft_forward(b["res"], b["layer"], residual.draft_input(b["res"], embedded, feature, ctx), ctx)
 
     def _mtp_prompt(self, rows, hidden):
         """The MTP pool's keys and values of prompt positions (`rows`: (session, first position, count, first row of
@@ -1828,9 +1859,12 @@ class ComposedModel(Shape):
         """The MTP pool's rows of the batch's positions from the tokens after them and the target's feature rows there
         (_mtp_prompt's; a captured chunk's, whose batch is PromptGraphs' `next`)."""
         ctx = Context(self, batch, self.rows.of(batch), self._reserve(batch, self.draft_keys))
-        x = self._mtp_input(tokens, feature, ctx)
-        b = self.mtp_layer
-        b["layer"].mixer.write(self.residual.draft_keys(b["res"], x, ctx), ctx)
+        ctx.run(self._mtp_keys, self.embed.lookup(tokens), feature, ctx)
+
+    def _mtp_keys(self, embedded, feature, ctx):
+        b, residual = self.mtp_layer, self.residual
+        x = residual.draft_input(b["res"], embedded, feature, ctx)
+        b["layer"].mixer.write(residual.draft_keys(b["res"], x, ctx), ctx)
 
     def _shortlists_asked(self, options, asked):
         """{option: rows} of the shortlists the options ask (head_vocab, draft_vocab; 0 asks none). head_vocab drops
@@ -1847,7 +1881,7 @@ class ComposedModel(Shape):
                              "engine has none (no MTP layer, no drafter technique): set draft_vocab 0")
         return found
 
-    def _shortlists(self, context, head_name):
+    def _shortlists(self, head_name):
         """(head shortlist, draft shortlist) as shortlist.Shortlist or None: the asked rows of the head gathered
         once in its stored format and loaded through the projections slot, the head's role for the target's (its
         encoding) and the draft head's (shared: the target's encoding; fp8, nvfp4: re-encoded draft-only)."""
@@ -1859,10 +1893,7 @@ class ComposedModel(Shape):
         if source and not Path(source).is_absolute() and self.folder is not None and (Path(self.folder) / source).is_file():
             source = str(Path(self.folder) / source)   # a count file kept beside the engine's plugin
         counts = shortlists.read_counts(source, self.vocabulary) if source else None
-        model = getattr(context, "model", None)
-        required = shortlists.special_ids(model, context.config)
-        if model is not None:
-            required |= set(stop_tokens(model, context.config))
+        required = shortlists.special_ids(self.whole) | set(stop_tokens(self.whole))
         made = {}
         for key, size in asked.items():
             ids = shortlists.shortlist_rows(self.vocabulary, size, counts, required)
@@ -1898,8 +1929,8 @@ class ComposedModel(Shape):
         techniques ask it: over the draft shortlist where option draft_vocab gives one (-inf off it)."""
         groups = self.rows.rows(h.shape[0])
         if self.draft_shortlist is not None:
-            return self.draft_shortlist.scatter(self.rows.matmul(h, self.draft_shortlist.matrix, groups))
-        return self.rows.matmul(h, self.head, groups).float()[..., :self.vocabulary]
+            return self.draft_shortlist.scatter(self.program.matmul(h, self.draft_shortlist.matrix, groups))
+        return self.program.matmul(h, self.head, groups).float()[..., :self.vocabulary]
 
     def _logits_rows(self, h, draft=False, full=False):
         """FP32 logits of rows h, each multiplied as a decode row is; a draft head of row slices gives the slices'
@@ -1911,9 +1942,9 @@ class ComposedModel(Shape):
         if short is not None:
             matrix = short.matrix
         if isinstance(matrix, list):
-            logits = self.torch.cat([self.rows.matmul(h, m, groups) for m in matrix], dim=-1).float()
+            logits = self.torch.cat([self.program.matmul(h, m, groups) for m in matrix], dim=-1).float()
         else:
-            logits = self.rows.matmul(h, matrix, groups).float()
+            logits = self.program.matmul(h, matrix, groups).float()
         if short is None and logits.shape[-1] > self.vocabulary:
             logits = logits[..., :self.vocabulary]
         if self.logit_multiplier != 1.0:   # the family's fixed factor, ahead of its cap
@@ -1952,12 +1983,8 @@ class ComposedModel(Shape):
     def _tree_batch(self, view, batch):
         """A tree round's verify batch: each node's rotary position (frontier + its depth) and its parent column, which
         the attention blocks read (blocks.Context: tree_positions_t, tree_parents_t); its KV at frontier + column."""
-        torch, rows, cols = self.torch, view.rows, view.width + 1
-        if getattr(self, "_tree_rows", None) is None:
-            n = self.concurrency * (self.width + 1)
-            self._tree_rows = (torch.zeros(n, dtype=torch.int64, device=self.device),
-                               torch.zeros(n, dtype=torch.int64, device=self.device))
-        positions, parents = self._tree_rows
+        rows, cols = view.rows, view.width + 1
+        positions, parents = self.tree_rows
         positions[:rows * cols].view(rows, cols).copy_(view.frontier[:rows, None] + view.tree_depths[:rows, :cols])
         parents[:rows * cols].view(rows, cols)[:, 0] = -1
         if cols > 1:
@@ -1972,7 +1999,7 @@ class ComposedModel(Shape):
         reach the driver and the head as [rows][width + 1] (RoundBatch.unpack: zero at the columns it did not pack,
         which the driver cuts and no catch-up reads)."""
         batch.tree_positions_t = batch.tree_parents_t = None
-        if getattr(self, "trees", False) and getattr(view, "tree_parents", None) is not None:
+        if self.trees and getattr(view, "tree_parents", None) is not None:
             self._tree_batch(view, batch)
         if self.draft_head is None:
             h = self._hidden(batch.tokens_t, batch)
@@ -2093,12 +2120,11 @@ class ComposedModel(Shape):
             for i in bound:
                 s = rows[i].session
                 row = found[s.slot]
-                s.phase, s.produced, s.rows = "round", row["tokens"], 0
                 logprobs = None
                 if s.request.logprobs is not None:
                     asked = int(s.request.logprobs)
                     logprobs = [(value, top[:asked]) for value, top in zip(row["logprobs"], row["top"])]
-                results[i] = StepResult(0, s.produced, True, logprobs=logprobs, drafted=width)
+                results[i] = StepResult(0, row["tokens"], True, logprobs=logprobs, drafted=width)
         rest = [i for i, row in enumerate(rows) if row.session.slot is None]
         passing = [i for i in rest if self._passing(rows[i])]
         rest = [i for i in rest if i not in passing]
@@ -2117,6 +2143,7 @@ class ComposedModel(Shape):
         packed, ids, logit_rows, placed, prompts, graphed, tails, history = [], [], [], [], [], [], [], []
         image_rows = []   # (the step's tokens, their rows) of the prompt chunks' image rows
         heads = {}   # a captured chunk's head rows where it returns the streams beside them (chunk_streams)
+        emits = self.canvas is None   # a prompt's last row gives the reply's first token, but where a canvas does
         mtp = self.pools.get("mtp")
         marking = self.cache is not None and mtp is not None
         # A request that asks decode_via_prompt (a debug option: crit smoke tells a decode gap's rounding from a fault
@@ -2145,7 +2172,7 @@ class ComposedModel(Shape):
                         count = min(s.done + len(inputs), len(s.prompt) - 1) - s.done
                         if count > 0:
                             self.feature_head.keep(s, s.done, count, drafted)
-                        hidden = found[len(inputs) - 1:len(inputs)].clone() if placement.logits else None
+                        hidden = found[len(inputs) - 1:len(inputs)].clone() if emits and placement.logits else None
                     elif self.chunk_drafts:   # the draft layer's rows are written: the last row, for the logits
                         hidden = found[len(inputs) - 1:len(inputs)].clone()
                     else:
@@ -2157,7 +2184,7 @@ class ComposedModel(Shape):
                     if marking:
                         s.tail = _kept_tail(s, hidden[-1])
                     graphed.append((placement, s, hidden, inputs))
-                    placed.append((placement, s, bool(placement.logits)))
+                    placed.append((placement, s, emits and bool(placement.logits)))
                     continue
             if placement.phase == PREFILL:
                 count = min(s.done + len(inputs), len(s.prompt) - 1) - s.done
@@ -2176,9 +2203,9 @@ class ComposedModel(Shape):
             ids += inputs
             if marking and placement.phase == PREFILL:
                 tails.append((s, len(ids) - 1))
-            if placement.logits:
+            if emits and placement.logits:
                 logit_rows.append(len(ids) - 1)
-            placed.append((placement, s, bool(placement.logits)))
+            placed.append((placement, s, emits and bool(placement.logits)))
         eager_logits, hidden = None, None   # hidden: the eager rows' draft features (the head reads `head_rows`)
         if packed:
             batch = StepBatch.build(packed, self.device)
@@ -2219,7 +2246,7 @@ class ComposedModel(Shape):
                 self.feature_head.prompt([(s, s.done, count, 0)], h)
         logits = torch.cat(rows_logits) if rows_logits else None
         emitted = iter(self._emit([(s, rows[placement.item].allowed) for placement, s, has in placed if has], logits))
-        if any(placement.phase == PREFILL and has for placement, _, has in placed):
+        if any(placement.phase == PREFILL and placement.logits for placement, _, _ in placed):
             self.step_plan.release(self.device)   # a prompt ended: its temporaries leave room
         results = [None] * len(rows)
         for placement, s, has in placed:
@@ -2231,7 +2258,7 @@ class ComposedModel(Shape):
                     s.last_hidden = last_hidden[id(s)].clone()   # the seed's feature: the prompt's last row
             reused, s.reused = (s.reused, 0) if placement.phase == PREFILL else (0, s.reused)
             results[placement.item] = StepResult(placement.rows + reused if placement.phase == PREFILL else 0,
-                                                 s.produced, has, reused, placement.rows, logprobs)
+                                                 s.produced, bool(placement.logits), reused, placement.rows, logprobs)
         return results
 
     def _emit(self, sampled, logits):
@@ -2269,17 +2296,12 @@ class ComposedModel(Shape):
                 and (self.draft_head is None or s.last_hidden is not None))
 
     def commit(self, decisions):
-        rounds = self.rounds
-        native = rounds.native if rounds is not None else None
         mtp = self.pools.get("mtp")
-        trims = {}
         for d in decisions:
             s = d.session
-            if s.slot is not None:
-                if not (d.terminal or d.cancelled):
-                    trims[s.slot] = d.accepted
-                continue
-            if s.phase is None:
+            # A round has settled its rows' state itself: Core takes every token of a row that goes on, and retires one
+            # that ends.
+            if s.slot is not None or s.phase is None:
                 continue
             if s.phase == PASS:   # a step inside a pass: its pools follow the pass, and nothing counts before its end
                 s.phase = None
@@ -2291,10 +2313,9 @@ class ComposedModel(Shape):
                 if d.accepted:
                     s.pending = s.produced[d.accepted - 1]
                     s.outputs += s.produced[:d.accepted]
-            if s.graphed:
-                if not kept:
-                    raise RuntimeError("model-template: a captured prompt chunk settled its state, and Core discarded it")
-            elif s.settled:   # a pass: its state pools accepted each chunk as its layers ran
+            # A captured chunk and a pass settled their state pools as they ran: where the request was cancelled
+            # meanwhile, its pools stand past the rows it committed, and its retirement keeps nothing of it.
+            if s.graphed or s.settled:
                 s.broken = s.broken or not kept
             else:
                 for states in self.state_pools:
@@ -2310,18 +2331,6 @@ class ComposedModel(Shape):
             s.phase, s.produced = None, []
             if completed and kept and d.accepted and not d.terminal and self._roundable(s):
                 self._bind(s)
-        if trims:
-            ran_natively = native is not None and native.last is not None and native.last[2]
-            if ran_natively:
-                rounds.adopt(*native.last[:2])
-                # The round's block in host memory, not the device's counts: Core commits after every round that ran
-                # a constrained row, and this then reads no device memory.
-                emitted = [len(native.emitted(slot)) for slot in range(len(self.slots))]
-            else:
-                emitted = [len(s.produced) for s in self.slots]
-            keep = [min(count, trims.get(slot, count)) for slot, count in enumerate(emitted)]
-            if keep != emitted:
-                rounds.truncate(keep)
 
     def _bind(self, s):
         s.slot = len(self.slots)
@@ -2440,6 +2449,23 @@ class ComposedModel(Shape):
         whatever the slice (decode rows' arithmetic)."""
         return max(1, min(SCORE_SLICE, SCORE_BYTES // (2 * 4 * max(1, int(self.vocabulary)))))
 
+    @contextlib.contextmanager
+    def _scored(self, tokens):
+        """A sequence of its own in the target's pools for a score of `tokens` tokens, closed when it is done."""
+        sequence = ("score", self.handles)
+        if self.cache is not None:   # the prompt cache makes room: the score's pages and its state
+            self._trim(tokens)
+            self._state()
+        pools = [pool for key, pool in self.pools.items() if key not in self.draft_keys]
+        for pool in pools:
+            pool.open(sequence)
+        try:
+            yield sequence
+        finally:
+            for pool in pools:
+                pool.close(sequence)
+            self.step_plan.release(self.device)
+
     def score(self, ids, first_target, path="", queries=None, top_k=0):
         """A fixed text's scores through the prompt path, in the prompt's spans, each chunk's KV and recurrent state
         kept for the next; the logits of the scored rows score_slice() at a time. Path "decode" chunks the text as a
@@ -2447,38 +2473,18 @@ class ComposedModel(Shape):
         spans, its last chunk ending at first_target, then every later token a one-token chunk (crit smoke compares
         a decode's rows with the same tokens prefilled in the decode's own chunking: info's prefill_continuation)."""
         torch = self.torch
-        sequence = ("score", self.handles)
         wanted = range(first_target - 1, len(ids) - 1)
-        target, argmax, top, query = [], [], [], [] if queries else None
-        if self.cache is not None:   # the prompt cache makes room: the score's pages and its state
-            self._trim(len(ids))
-            self._state()
-        for key, pool in self.pools.items():
-            if key not in self.draft_keys:
-                pool.open(sequence)
-
+        found = Scored(queries, top_k)
         slice_rows = self.score_slice()
 
         def rows(start, end, h):
             """The scores of the scored positions among [start, end), from their head rows h."""
             for lo in range(max(start, wanted.start), end, slice_rows):
                 hi = min(lo + slice_rows, end)
-                logp = torch.log_softmax(self._logits_rows(h[lo - start:hi - start], full=True), -1)
-                nxt = torch.tensor(ids[lo + 1:hi + 1], dtype=torch.int64, device=self.device)
-                target.extend(logp.gather(1, nxt[:, None])[:, 0].tolist())
-                argmax.extend(logp.argmax(-1).tolist())
-                if top_k:   # Core's order (equal values: the lower id first), without sorting the vocabulary
-                    ranked, order = top_ranked(logp, top_k)
-                    top.extend(list(zip(o, v)) for o, v in zip(order.tolist(), ranked.tolist()))
-                if queries:
-                    for r in range(lo, hi):
-                        row = queries[r - wanted.start]
-                        query.append(logp[r - lo, torch.tensor(row, dtype=torch.int64, device=self.device)]
-                                     .tolist() if row else [])
-                del logp
+                found.add(self._logits_rows(h[lo - start:hi - start], full=True), ids[lo + 1:hi + 1])
 
         split = first_target if path == "decode" else len(ids)   # one-token chunks from here
-        try:
+        with self._scored(len(ids)) as sequence:
             start = 0
             while start < wanted.stop:   # the last token predicts nothing scored
                 limit = min(wanted.stop, split) if start < split else start + 1
@@ -2506,12 +2512,7 @@ class ComposedModel(Shape):
                     pool.keep(sequence, end)
                 rows(start, end, h)
                 start = end
-        finally:
-            for key, pool in self.pools.items():
-                if key not in self.draft_keys:
-                    pool.close(sequence)
-            self.step_plan.release(self.device)
-        return Scores(target, query, argmax, top or None)
+        return found.scores()
 
     def close(self):
         if self.cache is not None:   # the prompt cache leaves the device's givers

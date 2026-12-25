@@ -16,15 +16,17 @@ GPU: the route's package with the source's version, Core's check against the rou
 whose upgrade was tried and did not qualify is `declined` until the source has new evidence.
 
 crit engine upgrade --run turns an offer into a candidate of the route's run (upgrade_plan: the plan, with the source's
-evidence copied into the run and cited as measured:), and crit engine upgrade --finish moves the route once that
-candidate is selected, or records that it did not qualify. Each step is a line of the engine's upgrades/ log.
+evidence copied into the run and cited as measured:; upgrade_proposal), and crit engine upgrade --finish moves the route
+once that candidate is selected, or records that it did not qualify. An upgrade has an id, which its lines in the
+engine's upgrades/ log and its plan in the run carry: its candidates are those built from that plan (candidates), and
+where it stands follows from the newest of them (standing).
 """
 import json
 from pathlib import Path
 import shutil
 import tempfile
 
-from crit.records import digest, now, read_json, write_json
+from crit.records import digest, now, read_json
 
 from .routes import CONFIGURATION, plugin_versions, route_folder_name
 
@@ -137,14 +139,61 @@ def log(engine, route, entry):
     return entry
 
 
+def upgrades(engine, route):
+    """The upgrades of `route`, oldest first, as the engine's log tells them: the line that started each, with
+    `finished`, the line that closed it, or None."""
+    def closes(row, upgrade):
+        if "upgrade_id" in row or "upgrade_id" in upgrade:
+            return row.get("upgrade_id") == upgrade.get("upgrade_id")
+        # Lines of an earlier crit name no upgrade: its run and candidate, None where it had none yet, tell it.
+        return row["run_id"] == upgrade["run_id"] and upgrade["candidate_id"] in (None, row["candidate_id"])
+    found = []
+    for row in history(engine, route):
+        if row["record"] == "upgrade_started":
+            found.append({**row, "finished": None})
+        else:
+            closed = next((upgrade for upgrade in reversed(found) if closes(row, upgrade)), {})
+            closed["finished"] = row
+    return found
+
+
+def candidates(at, upgrade):
+    """The candidates made for an upgrade in its run (`at`, crit.run.state.RunState), oldest first: those built from
+    the plan that names it, which a draft's fix shares. The plan of an upgrade that an earlier crit started is the one
+    its line names, or, recorded by hand after crit run had refused the upgrade's own, any that names the route."""
+    def names_it(plan):
+        if "upgrade_id" in upgrade:
+            return plan.get("upgrade_id") == upgrade["upgrade_id"]
+        if upgrade["plan_id"]:
+            return plan["plan_id"] == upgrade["plan_id"]
+        return plan.get("upgrade") == upgrade["route"] and "upgrade_id" not in plan
+    return sorted(cid for plan in at.plans if names_it(plan) for cid in plan["candidate_ids"])
+
+
+def standing(at, upgrade):
+    """(state, candidate): where an upgrade stands in its run, by the newest candidate made for it. `planned`: none
+    yet; `open`: not sealed; `eligible`: qualified, not selected; `selected`; `draft`: sealed before it stood on the
+    candidate ladder, and its plan still takes the fix; `not_qualified`."""
+    candidate = (candidates(at, upgrade) or [None])[-1]
+    if candidate is None:
+        return "planned", None
+    row = at.candidate(candidate)
+    if row["state"] != "sealed":
+        return "open", candidate
+    found = next((c for c in at.candidates if c["candidate_id"] == candidate), None)
+    if found is None:
+        raise ValueError(f"{upgrade['run_id']}'s {candidate} does not verify: {at.errors}")
+    if found["eligible"]:
+        return "selected" if at.standing["selected_candidate_id"] == candidate else "eligible", candidate
+    if not row["on_ladder"] and row["plan_id"] in {plan["plan_id"] for plan in at.ready}:
+        return "draft", candidate
+    return "not_qualified", candidate
+
+
 def declined(engine, route):
     """{(part, version): evidence digest} of the upgrades of `route` that were tried and did not qualify."""
-    out = {}
-    for row in history(engine, route):
-        if row.get("record") == "upgrade_finished" and row.get("outcome") == "not_qualified":
-            for plugin in row.get("plugins") or []:
-                out[(plugin["plugin"], plugin["version"])] = plugin["evidence_sha256"]
-    return out
+    return {(plugin["plugin"], plugin["version"]): plugin["evidence_sha256"] for upgrade in upgrades(engine, route)
+            if (upgrade["finished"] or {}).get("outcome") == "not_qualified" for plugin in upgrade["plugins"]}
 
 
 def fits(engine, route, source, parts, probe):
@@ -209,7 +258,7 @@ def copy_evidence(rows, folder):
     return copies
 
 
-def upgrade_plan(root, run, parent, route, replaced, offers_by_part, copies, library):
+def upgrade_plan(root, run, parent, route, upgrade_id, replaced, offers_by_part, copies, library):
     """The plan of a route upgrade candidate in the route's run (docs/RUN_RECORDS.md#plan): its parent is the route's
     candidate, each swapped plugin a lever whose change cites the source's ablation of it as measured: (its effect in
     the source's engine) and is otherwise an estimate of no change, and the forecast the parent's newest Eval moved by
@@ -261,7 +310,7 @@ def upgrade_plan(root, run, parent, route, replaced, offers_by_part, copies, lib
         unknown.append(f"{parent} has no completed Eval to forecast from" if parent else
                        f"route {route} came from a package, so its run has no Eval of it to forecast from")
     sources = sorted({row["from"] for row in replaced})
-    plan = {"parent_candidate_id": parent, "decision": "build", "upgrade": route,
+    plan = {"parent_candidate_id": parent, "decision": "build", "upgrade": route, "upgrade_id": upgrade_id,
             "needed": {name: {"needed": True, "evidence": f"route upgrade: {', '.join(sources)} measured "
                                                           "these plugins in its own engine"}
                        for name in ("decode", "prefill")},
@@ -287,7 +336,18 @@ def upgrade_plan(root, run, parent, route, replaced, offers_by_part, copies, lib
     return plan, unknown
 
 
-def write_plan(folder, plan):
-    path = Path(folder).parent / f"{Path(folder).name}.plan.json"
-    write_json(path, plan)
-    return path
+def upgrade_proposal(root, parent, route, replaced, plan, configuration):
+    """The proposal of a route upgrade's candidate (docs/RUN_RECORDS.md#inputs-proposal-and-package), built from `plan`
+    once that is recorded (its plan_id): the swap builds every lever, and the weights are treated as the route's own
+    candidate, the run's `parent`, treats them."""
+    weights = read_json(root / "candidates" / parent / "candidate.json").get("weights") if parent else None
+    return {"label": f"{route} route upgrade: " + ", ".join(f"{row['plugin']} from {row['from']}" for row in replaced),
+            "rationale": "The route takes plugin versions that another route of the engine carries (crit engine "
+                         "upgrade): " + "; ".join(f"{row['plugin']} from route {row['from']} ({row['state']})"
+                                                  for row in replaced),
+            "strategy": "route upgrade", "configuration": configuration,
+            "store_decisions": {row["plugin"].split("/", 1)[-1]:
+                                {"status": "inherited", "reason": f"as route {row['from']} carries it ({row['state']})"}
+                                for row in replaced},
+            "lever_fates": {lever["id"]: {"fate": "built"} for lever in plan["levers"]},
+            **({"weights": weights} if weights else {}), "parent_candidate_id": parent}

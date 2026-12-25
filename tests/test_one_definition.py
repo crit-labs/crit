@@ -1,5 +1,5 @@
 """Each calculation Core owns has one definition: a static check that no second copy of it comes back (the "Core owns
-it" pass, wsl-evidence CORE-OWNS.md). Every rule here names the one definition and the pattern a copy would take;
+it" pass). Every rule here names the one definition and the pattern a copy would take;
 the scan reads crit's Python and CUDA sources (case studies and the scanned definition itself aside)."""
 import ast
 import json
@@ -41,6 +41,29 @@ def functions(path, names):
     return found
 
 
+# Where a part of crit would read a checkpoint's files with a rule of its own instead of asking Core's description of
+# it (crit_core.model.open_model): it finds the layouts it was written for alone. What a write does is left out.
+CHECKPOINT_READS = {
+    "its weight files": r"\b(?:safe_open|load_file|inspect_(?:model|safetensors|gguf|gguf_model))\(|INDEX_NAME"
+                        r"|\.safetensors\.index\.json|glob\(f?[\"'][^\"']*\.(?:safetensors|gguf)\b",
+    "its description files": r"/ *[\"'](?:config|generation_config|hf_quant_config|adapter_config|tokenizer"
+                             r"|tokenizer_config|(?:pre)?processor_config)\.json[\"'](?!\)\.write_)",
+    "its config's text section": r"get\([\"'](?:text_config|llm_config)[\"']",
+    "its quantization": r"(?:get\(|\[)[\"']quantization_config[\"']"}
+CHECKPOINT_READERS = {   # the files that do, each with its reason (Core's own readers, crit_core/model, aside)
+    "cli/crit/fit.py": "fetches a repository's header files into a folder, which open_model then describes",
+    "cli/crit/preflight/cut.py": "writes a cut's index, and its config's quantization with the layers renumbered",
+    "cli/crit/run/recon.py": "digests the config file of a drafter, and reports the config's keys as they stand",
+    "inference/core/python/crit_plugins/prepared.py": "reads the files it wrote itself, with Core's header reader",
+    "inference/techniques/memory/model-import-audit/code/example.py": "calls the audit",
+    "inference/techniques/memory/model-import-audit/code/implementation.py": "a strict audit of the files themselves",
+    "models/core/model-template/code/checkpoint.py": "reads the tensors of the files the description names",
+    "models/core/model-template/code/companion.py": "whether a folder is a draft model's at all",
+    "models/core/model-template/code/fallback.py": "transformers reads the checkpoint's folder itself",
+    "models/core/python/crit_models/testing/__init__.py": "writes a test checkpoint in another layout",
+    "models/core/python/crit_models/testing/gguf_checkpoint.py": "writes a test checkpoint as a GGUF"}
+
+
 class OneDefinitionTests(unittest.TestCase):
     def assertNoCopies(self, pattern, globs, allowed=(), why=""):
         rule = re.compile(pattern, re.M)
@@ -56,6 +79,27 @@ class OneDefinitionTests(unittest.TestCase):
                             ("inference/core/python/crit_plugins/exactness.py",), "crit_plugins.exactness")
         self.assertNoCopies(r"^(GRACE|CANCEL_GRACE_SECONDS)\s*=\s*\d", ["**/*.py"],
                             ("inference/core/python/crit_plugins/steps.py",), "crit_plugins.steps.GRACE")
+
+    def test_a_checkpoint_has_one_reader(self):
+        found = {}
+        for path in files(*(f"{folder}/**/*.py" for folder in ("api", "cli", "inference", "kernels", "mcp", "models"))):
+            name, source = rel(path), text(path)
+            if "/tests/" not in name and not name.startswith("inference/core/python/crit_core/model/"):
+                found[name] = [f"{name}:{source[:hit.start()].count(chr(10)) + 1} reads {what}"
+                               for what, pattern in CHECKPOINT_READS.items() for hit in re.finditer(pattern, source)]
+        self.assertEqual([hit for name, hits in found.items() if name not in CHECKPOINT_READERS for hit in hits], [],
+                         "crit_core.model describes a checkpoint: open_model(path), text_section(config)")
+        self.assertEqual([name for name in CHECKPOINT_READERS if not found.get(name)], [], "read nothing themselves")
+
+    def test_what_a_served_engines_host_starts_with_has_one_home(self):
+        home = "api/crit_api/residency.py"
+        self.assertNoCopies(r"CRIT_CAPTURES\b|CRIT_PLUGIN_CACHE\b|CRIT_KEPT_FILES\b", ["api/**/*.py", "cli/**/*.py"],
+                            (home,), "crit_api.residency.host_environment says how a served engine loads")
+        # A command that serves an engine hands its host its variables (ServedEngine's), and sets none of its own
+        # process's for the host to inherit. Eval's reference sets its allocator's, and puts them back for the host.
+        self.assertNoCopies(r"environ(\[[^\]]+\]\s*=[^=]|\.(update|setdefault)\()",
+                            ["api/**/*.py", "cli/crit/run/*.py", "cli/crit/preflight/*.py", "cli/crit/pull/*.py"],
+                            ("cli/crit/run/evaluation.py",), "ServedEngine(variables=)")
 
     def test_headrooms_and_what_fits_are_cores(self):
         memory = "inference/core/python/crit_plugins/memory.py"

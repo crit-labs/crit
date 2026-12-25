@@ -26,7 +26,7 @@ window and writes neither: its stash says what it would add, and a commit picks 
 - captured prompt chunks (crit_plugins.device.PromptBatch, prompts:recurrence): stage_prompt(batch) puts the chunk's
   sequence and length in fixed device rows before each replay; the chunk continues the live state and window in place
   (its real tokens only; the padding takes no step and outputs zeros) and commit_prompt(batch) settles it after, with
-  no accept. Padding alone (a capture's warm-ups) changes no sequence.
+  no accept. Padding alone (a capture's runs) changes no sequence.
 - the prompt cache's host and disk tiers (crit_plugins.prompt_tiers.PromptTiers): tier_views(sequence) gives a
   sequence's committed state and windows as device views (a flush first; in the chunk form the boundary and the
   chunk's held tokens), which the tiers copy out of a kept place and into an opened sequence of a pool of the same

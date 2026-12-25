@@ -1,7 +1,9 @@
+# expert-directory
+
 A device expert cache's directory on the device: the plan of one routed layer over a step's routes and the fills that
-copy the bundles it admits into the cache's slots. crit's device-expert-cache plugin (`inference/device-expert-cache`)
-loads it for its device form, and expert-offload through the same code. Where it does not build, the plugin's torch
-ops plan and fill by the same rule (capture-safe, slower).
+copy the bundles it admits into the cache's slots. crit's device-expert-cache plugin
+(`inference/techniques/experts/device-expert-cache`) loads it for its device form, and expert-offload through the same
+code. Where it does not build, the plugin's torch ops plan and fill by the same rule (capture-safe, slower).
 
 - **The host twin's decisions**: a plan's slot table, copies, counters and failure bits are those of
   `device_cache.LayerDirectory`, plan for plan. device-expert-cache's tests (`tests/test_device.py`) check the clock,
@@ -72,17 +74,10 @@ configuration's slots checked byte for byte first. us a call (GB/s):
   saturates. A copy-engine fill: the plan decides the copies on the device, so a host-issued cudaMemcpyAsync cannot
   know their addresses inside a captured round without a host synchronization, and it is no faster at the sizes a
   decode plan copies.
-- **What could free the GPU while the link works** (not built here, for the plugins): the copies of a ranked plan
-  sit in series between the plan and the layer's experts. Their hit experts need nothing from the fill: grouped-
-  experts' route_outputs leaves routes with a negative slot as they were and combine is a pass of its own, so a
-  layer could run its hits on the main branch beside the fill (at 4 to 8 blocks), then its misses, then combine,
-  every route's bits unchanged. On Flash-Next's decode trace the experts' passes are about 71 us a layer against
-  425 us of fill, so this hides at most the hits' share of those 71 us a layer, about 5% of a decode round, less
-  the second pass's launches; a prefetch of likely misses pays only where the link is idle, beside the round's
-  attention and dense projections.
-
-`bench_fill.py` and `bench_beside.py` in the evidence (wsl-evidence/2026-11-25-improve-crits-weakest-kernels/
-1-expert-fill) reproduce these tables.
+- **What could free the GPU while the link works** (not built): a layer could run its hit experts beside the fill (at 4
+  to 8 blocks), then its misses, then combine, every route's bits unchanged. On Flash-Next's decode trace that hides at
+  most the hits' share of 71 us a layer beside 425 us of fill, about 5% of a decode round. A prefetch of likely misses
+  pays only where the link is idle, beside the round's attention and dense projections.
 
 ## Tests
 

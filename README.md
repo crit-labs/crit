@@ -32,9 +32,9 @@
 > Combines a runtime foundation, reusable techniques as plugins, its own kernels built and tuned for your GPU
 > and physics-based evaluation. 
 >
-> In our latest case study, a coding agent built an engine for Qwen4-35B-A3B on one RTX 5090 in 8h 19m that reaches
-> 442.1 tok/s sampled decode, 9,824 tok/s prefill and a 161 ms first token with 200,000 tokens of context, certified by
-> Eval.
+> In our latest case study, a coding agent added Qwen4-35B-A3B to an engine that already served Muse Glimmer 1.5 30B, on
+> one RTX 5090, and had it certified by Eval after 4h 57m. It reaches 466.4 tok/s sampled decode, 12,426 tok/s prefill
+> and a 133 ms first token with 200,000 tokens of context.
 
 ---
 
@@ -48,6 +48,12 @@ Use github.com/crit-labs/crit to build an optimized inference engine for <huggin
 ```bash
 Use github.com/crit-labs/crit to optimize my own inference engine in <engine_reference>.
 ```
+
+```bash
+Use github.com/crit-labs/crit to build <huggingface_url> onto my crit engine <engine>.
+```
+
+The last one adds a model to an engine you already have: [one engine, many models](#one-engine-many-models).
 
 ---
 
@@ -75,11 +81,57 @@ Use github.com/crit-labs/crit to optimize my own inference engine in <engine_ref
 
 ---
 
+## One engine, many models
+
+**An engine can serve more than one model.** Each model it serves is a **route**: its own plugins, kernel tuning and
+settings, the exact files its run measured. `crit serve` reads the `model` a request names and answers with that
+model's route, so engines built one by one run behind one address.
+
+```mermaid
+flowchart LR
+    request["<b>Request</b><br/><small>model: qwen4-35b</small>"] --> serve["<b>crit serve</b><br/><small>--engine you/my-engine</small>"]
+    subgraph engine ["you/my-engine"]
+        direction TB
+        glimmer["<b>Route</b> muse-glimmer-30b<br/><small>its plugins, tuning, settings</small>"]
+        qwen["<b>Route</b> qwen4-35b<br/><small>its plugins, tuning, settings</small>"]
+    end
+    serve -. "not named" .-> glimmer
+    serve == "named: loaded and served" ==> qwen
+```
+
+| You want to… | Do this |
+| --- | --- |
+| Build a new model onto an engine you have | Tell your agent: `Use github.com/crit-labs/crit to build <huggingface_url> onto my crit engine <engine>.` The run starts from that engine's plugins, tuning and decisions instead of from zero (`crit run create --onto`) and its result joins the engine |
+| Combine engines you built separately | `crit engine add you/my-engine --workspace RUNS --run RUN`, once per finished run. The first one creates the engine |
+| Bring in an engine from another folder or from crit-hub | `crit engine export OTHER MODEL OUT`, then `crit engine add you/my-engine --package OUT --model CHECKPOINT --context TOKENS` |
+| Serve engines side by side without merging them | List them in a [catalog](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#several-models-on-one-server): `crit serve --models models.json` |
+
+```bash
+crit engine show you/my-engine            # its routes, and where each one came from
+crit serve --engine you/my-engine         # every route, behind one address
+```
+
+- **Adding a model never changes the others.** Every route pins its files by hash, so the speed and quality you
+  measured for one model still hold after you add the next.
+- **One model is loaded at a time.** A request for another model waits while `crit serve` switches: 14 to 15 s between
+  two 30B-class models on an RTX 5090. Routing saves you from running a server per model; it does not run two models at once.
+- **No silent stand-ins.** With several routes, a request for a model the engine has no route for gets a 404 that lists
+  the routes, never another model's answer.
+- **A model can have several routes,** such as `MODEL:fast` and `MODEL:exact`, and a version per GPU.
+- **Improvements travel.** When a newer route tunes a plugin an older one shares, `crit engine status --fit` says so, and
+  the older route can take it once it is measured there.
+
+In the [engine of routes case study](#case-studies), Qwen4-35B-A3B built onto a Muse Glimmer engine came out faster than the
+Qwen4 engine built from zero. The details: [an engine of routes](https://github.com/crit-labs/crit/blob/main/docs/PLUGINS.md#an-engine-of-routes) and
+[serving one](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#an-engine-of-routes).
+
+---
+
 ## Case Studies
 
 > [!NOTE]
-> The engines of these case studies are plugin packages built with `crit`'s plugin architecture, on `crit`'s main after
-> 0.18.0, and are on [`crit-hub`](https://github.com/crit-labs/crit-hub) as
+> The engines of these case studies are plugin packages built with `crit`'s plugin architecture, with `crit` versions
+> from 0.18 to 0.33. All but the engine of routes are on [`crit-hub`](https://github.com/crit-labs/crit-hub) as
 > [`crit-labs/mtp5-nvfp4-drafts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp5-nvfp4-drafts),
 > [`crit-labs/mtp3-exact-prompt-rows`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/mtp3-exact-prompt-rows),
 > [`crit-labs/block-drafter-fp4-experts`](https://github.com/crit-labs/crit-hub/tree/main/engines/crit-labs/block-drafter-fp4-experts),
@@ -102,8 +154,8 @@ We gave `Claude Opus 5.5` a target LLM along with the `crit` repository and let 
 | **Larger than VRAM** | Qwen3.8-Flash-Next's 117 GB checkpoint on the 32 GB GPU: 127.3 tok/s sampled decode at 200,000 tokens, its 66 GB of routed experts in host memory behind a device cache, misses over PCIe 4.0 at 94% of the link's rate, from crit's library plugins |
 | **A holdout** | Nemotron 3.5 Super VL 120B, an architecture crit had never seen (Mamba-2, relu² latent experts): the agent wrote its model plugin and kernel support into crit's library and reached 43.0 tok/s sampled decode at 200,000 tokens, certified |
 | **Fits VRAM, built for speed** | Qwen4-35B-A3B NVFP4 with exactness relaxed: 442.1 tok/s sampled decode, 9,824 tok/s prefill and a 161 ms first token (51 ms on a chat prompt) at 200,000 tokens, certified after 8h 19m and five candidates; 2,048-token prompt chunks captured as CUDA graphs and draft widths chosen by rate carried it |
-| **Against llama.cpp** | The same Qwen4-35B-A3B NVFP4 checkpoint on the same GPU, measured by the same crit Eval run: crit decodes 1.89x faster sampled and 1.77x greedy than llama.cpp at its best setting (MTP drafts of 2), reaches a chat prompt's first token in 51 ms against 213, and uses 45% less energy a token; llama.cpp, with Q8_0 where crit runs FP8, stays closer to BF16 (58% of the drift budget against 79%, both pass) |
-| **A second holdout** | NemoChonk-Nano-95B-A7B-Preview, with no transformers class (wide residual streams, DeltaProduct mixers, 512 latent experts): the agent ported it and wrote its model plugin: 85.5 tok/s sampled decode at 200,000 tokens, its experts in host memory, in 4h 23m; sealed built, measured in process, since Eval has no path for it yet |
+| **Against llama.cpp** | The same Qwen4-35B-A3B NVFP4 checkpoint on the same GPU, measured by the same crit Eval run: crit decodes 1.89x faster than llama.cpp at its best setting (MTP drafts of 2), reaches a chat prompt's first token in 51 ms against 213, and uses 45% less energy a token; llama.cpp, with Q8_0 where crit runs FP8, stays closer to BF16 (58% of the drift budget against 79%, both pass) |
+| **A second holdout** | NemoChonk-Nano-95B-A7B-Preview, with no transformers class (wide residual streams, DeltaProduct mixers, 512 latent experts): the agent ported it and wrote its model plugin: 85.5 tok/s sampled decode at 200,000 tokens, its experts in host memory, in 4h 23m; sealed as built, not certified, since Eval could not score a model without a transformers class at the time |
 | **A companion drafter** | Muse Glimmer 1.5 30B NVFP4 with Meta's DFlash 2 drafter: 376.1 tok/s sampled decode, 8,113 tok/s prefill and a 207 ms first token at 200,000 tokens, certified; amending the same run from strict to relaxed exactness added 34% to decode and 45% to prefill over its strict engine |
 | **An engine of routes** | Qwen4-35B-A3B built onto the Muse Glimmer engine as its second route, starting from Glimmer's plugins, tables and decisions: 466.4 tok/s sampled decode, 12,426 tok/s prefill and a 133.4 ms first token at 200,000 tokens with 8-bit KV pages, first certified in 4h 57m; +6% decode, +28% prefill and +58% held-out decode over the Qwen4 engine built from crit alone, its first qualifying candidate in about half the hours |
 | **Next** | Gemma 4 31B (dense) |
@@ -154,8 +206,6 @@ output head, and runs prompt rows on the decode kernels' 16-bit arithmetic.
 | Sampled decode | **199.5 tok/s** | 177.2 tok/s |
 | Prefill | **7,552 tok/s** | 2,371 tok/s |
 | TTFT | **204 ms** | 423 ms |
-| Decode at 200,000 tokens of context | 110 tok/s | **114 tok/s** |
-| Four clients together | 250 tok/s | **310 tok/s** |
 | Perplexity vs reference | +0.8% | **+0.6%** |
 | Mean KL divergence, worst path | 0.087 | **0.018** |
 | Share of its mode's drift budget | 44% | 37% |
@@ -166,8 +216,7 @@ output head, and runs prompt rows on the decode kernels' 16-bit arithmetic.
   a prompt row exactly like a decode row, on 16-bit arithmetic. `speed` reaches 43% of its 17,577 tok/s ceiling,
   `preserve` 47% of 5,018 tok/s.
 - **Decode is close.** Both read the same stored 4-bit and 8-bit weights. `speed` is 13% faster because it drafts
-  5 tokens a round from NVFP4 copies; `preserve` measured widths 2, 4 and 5 and kept 3, which comes out ahead at
-  200,000 tokens and with four clients.
+  5 tokens a round from NVFP4 copies; `preserve` measured widths 2, 4 and 5 and kept 3.
 - **Quality follows the mode.** Both stay within 1% of the checkpoint's perplexity; `preserve` drifts a fifth as far
   by KL divergence.
 - **Pick** `preserve` when answers must stay close to the checkpoint, `speed` when speed matters more, as with agents
@@ -255,13 +304,12 @@ picked a 2,048-token ubatch and MTP drafts of 2.
 llama.cpp was ready in 12 minutes; the crit engine took 8h 19m of autonomous agent work.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-crit-vs-llamacpp.svg" width="720" alt="Decode of crit and llama.cpp on the same Qwen4-35B-A3B NVFP4 checkpoint and RTX 5090, measured by the same crit Eval run: sampled 440 against 233 tok/s, greedy 411 against 233, sampled at 32K context 407 against 212, at 200K 380 against 184" />
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-crit-vs-llamacpp.svg" width="720" alt="Decode of crit and llama.cpp on the same Qwen4-35B-A3B NVFP4 checkpoint and RTX 5090, measured by the same crit Eval run: 440 against 233 tok/s, at 32K context 407 against 212, at 200K 380 against 184" />
 </p>
 
 | KPI | crit | llama.cpp + MTP (2) | crit vs llama.cpp |
 | --- | ---: | ---: | --- |
 | Sampled decode | 439.8 tok/s | 232.8 tok/s | 1.89x |
-| Greedy decode | 410.8 tok/s | 232.7 tok/s | 1.77x |
 | Prefill | 9,680 tok/s | 7,587 tok/s | 1.28x |
 | TTFT, geometric mean | 161 ms | 370 ms | 2.3x lower |
 | TTFT, chat (98 tokens) | 51 ms | 213 ms | 4.2x lower |
@@ -270,15 +318,6 @@ llama.cpp was ready in 12 minutes; the crit engine took 8h 19m of autonomous age
 | Held-out languages (sampled) | 209 tok/s | 164 tok/s | 1.27x |
 | Energy per output token | 0.51 J | 0.93 J | 45% less |
 | Build time | 8h 19m | 12 min | |
-
-| Greedy decode by case | crit | llama.cpp + MTP (2) |
-| --- | ---: | ---: |
-| chat | 301 | 216 |
-| code | 419 | 247 |
-| math | 485 | 244 |
-| tool-call | 418 | 227 |
-| long-summary | 297 | 239 |
-| agent-long | 634 | 225 |
 
 - **Decode:** crit's MTP layer drafts up to five tokens at widths chosen by rate and accepts 3.7 tokens a round, with
   drafted greedy replies equal to plain greedy decoding; llama.cpp accepts 57% to 85% of its drafts of two.
@@ -291,15 +330,15 @@ llama.cpp was ready in 12 minutes; the crit engine took 8h 19m of autonomous age
   budget and crit at 79%. llama.cpp's scores come from a small libllama program at the server's settings (llama-server
   has no fixed-text score call): development evidence, not a certified gate.
 - **Noise:** crit's figures are a clean rerun on a quiet host (439.8 tok/s sampled, 442.1 certified; a disturbed first
-  run measured 385.7). Sampled decode is one repetition of six cases and moves with the sampled tokens; greedy repeats
-  within 1%. Held-out prompts are cut anew each run, so that row is noisier still (crit's first run: 280 tok/s).
+  run measured 385.7). Sampled decode is one repetition of six cases and moves with the sampled tokens. Held-out
+  prompts are cut anew each run, so that row is noisier still (crit's first run: 280 tok/s).
 - **Not measured for llama.cpp:** concurrency and the lower-context gate (one server slot), follow-up turns (its prompt
   cache is off so every request times a full prefill), and drafts per round, so Eval's headroom lines price it at one
   token a pass.
 
 Measured with `crit-eval` at `3c2b5e6` (`crit-eval-v0.10.0`, whose sampling check skips llama-server's refused
 `logprobs` with tools and streaming). Decode is sampled at the model's own settings (temperature 1.0, top_p 0.95,
-top_k 20) unless marked greedy, the geometric mean over Eval's speed cases.
+top_k 20), the geometric mean over Eval's speed cases.
 
 </details>
 
@@ -395,12 +434,11 @@ tensor-core scans.
 Measured with `crit-eval` (`crit-eval-v0.6.0`) at 200,000 tokens of context. Decode is sampled at the model's own
 settings (temperature 1.0, top-p 0.95, top-k 20), the geometric mean over Eval's speed cases.
 
-- **Long context:** decode runs at 172 tok/s at 32K tokens and 110 tok/s at 200,000; a prompt that fills all
-  200,000 tokens gets its first token after 100 s. On held-out prompts in 10 languages it decodes at 135 tok/s.
+- **Long context:** a prompt that fills all 200,000 tokens gets its first token after 100 s. This version of Eval timed
+  decode at long context, on held-out prompts and with several clients greedily, which is no speed, so those figures
+  are left out here and on crit-hub.
 - **Quality:** the worst path uses 44% of the `speed` drift budget, and drafting never changes the output: greedy
   replies are token for token what plain greedy decoding produces.
-- **Concurrency:** four clients together reach 250 tok/s. Each row runs its full 5-token draft chain, so that is
-  less than the 325 tok/s of candidate 2, which drafted 3.
 - **What is left:** a verify pass takes 42.9 ms against the 13.8 ms its weight reads need. The NVFP4 prompt GEMMs
   run at about 40% of the GPU's FP4 rate on every GEMM structure `crit` offers, and the long-context prompt reader
   takes 100 s at 200,000 tokens against a 26 s floor.
@@ -779,7 +817,7 @@ exactness `relaxed`, from RadixArk's NVFP4 checkpoint (revision `b5e5f103`): 256
 streams. Everything fits on the device. The trunk runs FP8 (W8A8), the head NVFP4, the experts W4A4, the KV cache FP8;
 the MTP layer drafts at widths chosen by rate (1 to 5) and accepts 3.72 tokens a round; prompts run in 2,048-token
 chunks captured as CUDA graphs. The agent started from crit's main after the 0.28 release with the library's
-`qwen4-moe-model`.
+model plugin for Qwen4 (`qwen4-exp-model` today).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-qwen4-speed.svg" width="720" alt="Qwen4-35B-A3B: sampled decode and prefill of each Eval-measured candidate: decode from 400.0 to 442.1 tok/s, prefill from 4,754 to 9,824" />
@@ -877,8 +915,8 @@ the `speed` quality mode, from sojufx's NVFP4 repack of Mistral's checkpoint (re
 three wide residual streams, gated DeltaProduct mixers with three Householder updates a token, 8 sparse MQA sublayers
 whose DSA indexer picks 2,048 positions, latent shortcut MoE layers with 512 experts (10 a token), clamped relu² MLPs
 and a 3-deep MTP layer. crit had none of it and no transformers class existed: the agent ported the model to
-transformers to have a reference, then wrote `nemochonk-model` and `householder-recurrence` as the engine's own plugins
-over crit's library (model-template, expert-offload, quantized-projections, greedy-head-drafter). The 51 GB of NVFP4
+transformers to have a reference, then wrote `nemochonk-model` and `householder-recurrence`, both in crit's library
+since, over crit's library (model-template, expert-offload, quantized-projections, greedy-head-drafter). The 51 GB of NVFP4
 experts live in host memory behind a device cache of about 41% of them; a miss is computed on the CPU or copied over
 the link. The trunk runs FP8, the KV cache FP8.
 
@@ -904,8 +942,10 @@ the link. The trunk runs FP8, the KV cache FP8.
   agent ported the model and wrote the first plugin pieces before it created the run), five candidates, $65 at API list
   prices. Open track.
 
-Not certified by `crit-eval`: Eval scores its fixed texts through a transformers class and there is none for
-`nemochonk`, so no candidate could be certified and candidate 5 is sealed `built`. Its decode comes from crit Eval's
+Not certified by `crit-eval`: Eval scores its fixed texts through a transformers class and there was none for
+`nemochonk`, so no candidate could be certified and candidate 5 is sealed `built`. Since `crit-eval` 0.10.3 the
+reference can run the modeling code a checkpoint ships (`trust_remote_code`), so a NemoChonk engine built today can be
+certified; this one has not been measured again. Its decode comes from crit Eval's
 speed part against the served engine; its other figures from serve --check, crit smoke and measurement in process at
 batch 1 against the agent's transformers port.
 
@@ -921,7 +961,7 @@ batch 1 against the agent's transformers port.
 - **Drafts:** the engine's first drafts are accepted exactly where the port's MTP layer predicts the next token in
   183 of 191 rounds (the other 8 within 1.5 logits of a tie); serve --check accepted 986 drafts over 1,058 rounds
 - **What is left:** a wider drafter pays only once a verify row's expert misses cost less (a larger device cache, or
-  verify rows that share routes); Eval needs a path for a model without a transformers class
+  verify rows that share routes)
 
 </details>
 
@@ -1127,28 +1167,11 @@ generality against candidate 12 among them.
   prices and 12 candidates, the first qualifying one (candidate 12) after 4.88 hours and $19.33. The Qwen4 run of the
   case study above, from crit alone, reached its first qualifying candidate after 9.37 hours and $25.11 (10
   candidates) and ran 27.4 hours and $81.96 in all.
-- **KV pages:** the run's first qualifying candidate (12) served 16-bit KV pages (24,336 bytes a token, 4.5 GiB at
-  200,000 tokens), after fp8:row pages failed crit smoke's decode-matches-prefill check. The cause was not the pages:
-  Glimmer's route pinned 1,024-token prompt chunks, and the recurrence split prompts at a fixed 512 rows, so a long
-  prompt ran one summation order and its prefix another; fp8 rounding then pushed that difference past the check's
-  limit. crit now runs every prompt span through one path, and a relaxed speed engine keeps its KV in 8 bits. The
-  release check built candidate 14 from candidate 12 with fp8:row pages, the recurrence at its default and 64 sparse
-  partitions: crit smoke passed 12 of 12, and its certified Eval measured sampled decode 6.3% below candidate 12's
-  498.0 tok/s (greedy decode 7.4% above it), prefill +0.9%, TTFT and long-context decode within the noise and held-out
-  decode +4.0%, with 63% of the drift budget used against 79%. It took about 40 minutes of GPU time, outside the run's
-  hours above.
-
-**What the build fixed in crit.** The run logged its toolkit problems as it went (`crit run feedback`); twelve are
-fixed, each with a test that failed first ([CHANGELOG](CHANGELOG.md)): `crit run eval --baseline` raised a TypeError; `crit run next`
-kept naming a plan the run had moved past; `crit engine add` wrote absolute paths into routes and left the run's
-compiled kernels out; the reference's refusal did not name the transformers version Qwen4 needs; the preflight's
-automatic head precision disagreed with stored prompt activations; a decisions record measured on another engine was
-reused; a route's drafter pointed into an old session folder; a kernel sweep configuration that broke the device
-ended the whole sweep; paged-kv-attention's sweep timed every runtime value with every compiled configuration (7,070
-configurations in 300 builds, now 718 in 38 first), and its sparse structure was never tuned at prompt-chunk row
-counts; and the recurrence split described above. Two need the GPU before they can be fixed at their cause: a tile
-configuration of fp8-block-rows' staged GEMM that faults the device, and draft widths chosen by rate over 1 to 3
-faulting at load on the candidate with those tables.
+- **KV pages:** the run's first qualifying candidate (12) served 16-bit KV pages. The release check built candidate 14
+  from it with `fp8:row` pages, the recurrence at its default and 64 sparse partitions: crit smoke passed 12 of 12, and
+  its certified Eval measured sampled decode 6.3% below candidate 12's 498.0 tok/s, prefill +0.9%, TTFT and long-context
+  decode within the noise and held-out decode +4.0%, with 63% of the drift budget used against 79%. It took about 40
+  minutes of GPU time, outside the run's hours above.
 
 **Feeding improvements back.** A later route often improves a plugin an older route shares, so each model an engine
 gains can make its other routes better ([feeding an improvement back](docs/PLUGINS.md#feeding-an-improvement-back)).
@@ -1156,16 +1179,11 @@ On a copy of the grown engine, `crit engine status --fit` offers Glimmer's route
 `speculation` and `_sources/experts`, both measured (by candidate 12's certified Eval) and both fitting Glimmer's
 checkpoint and the GPU. `crit engine upgrade --from qwen4-35b-a3b@NVFP4 --plugin plugins/speculation` writes Glimmer's
 upgraded package and says what it costs to measure again: the route's Evals and serving check and the swapped
-plugin's tests; the other eleven plugins' tests still hold. That test found the last gap: a route pulled from crit-hub
-has no run of its own, and `crit run create --onto` started such a model's run from the engine's newest route. It now
-starts from the model's own route, so the upgrade becomes a candidate there. The release check measured it: the
-candidate qualified with every gate passed, at 367.1 tok/s sampled decode, 7,949 tok/s prefill and a 213 ms first
+plugin's tests; the other eleven plugins' tests still hold. The release check measured it as a candidate of the model's
+own route: it qualified with every gate passed, at 367.1 tok/s sampled decode, 7,949 tok/s prefill and a 213 ms first
 token against the route's own 376.1, 8,113 and 207 ms. Qwen4's speculation plugin, with its rate width policy, does not
-pay on Glimmer's DFlash drafter, so Glimmer's route keeps its original pins. `crit engine upgrade --finish` moved a
-copy of the engine onto the candidate once it was selected, to check the path end to end. The check also fixed three
-gaps on that path: the upgrade's candidate now takes the certified Eval whatever its rung (as a pulled route's first
-candidate it could take none), `--finish` finds a candidate whose plan was recorded by hand, and `crit engine add
---replace` finds a route that was added under `--as`.
+pay on Glimmer's DFlash drafter, so Glimmer's route keeps its original pins. An upgrade that does pay joins the engine
+with `crit engine upgrade --finish`.
 
 </details>
 
@@ -1197,6 +1215,8 @@ flowchart LR
 > Every step is recorded through the [CLI](https://github.com/crit-labs/crit/blob/main/cli/README.md): each candidate freezes its source by hash,
 > each measurement points at that exact package, and the run's cost is counted from the agent's own
 > transcripts ([run records](https://github.com/crit-labs/crit/blob/main/docs/RUN_RECORDS.md)).
+
+A finished engine can take on more models later, each built the same way: [one engine, many models](#one-engine-many-models).
 
 ---
 
@@ -1275,18 +1295,19 @@ All entries are in the [full guide](https://github.com/crit-labs/crit/blob/main/
 
 **`crit` ships its own GPU kernels, built and tuned on your machine for your GPU and model.**
 
-`crit`'s kernels cover the operations that decide an engine's speed: projections, attention, recurrent scans, experts
-and norms. Each one is a template built from a shared kernel core; `crit kernels sweep` tunes its knobs on the
+`crit`'s kernels cover the operations that decide an engine's speed: projections, attention, recurrent scans, experts,
+norms and sampling. Each one is a template built from a shared kernel core; `crit kernels sweep` tunes its knobs on the
 model's own shapes, checks every configuration against an FP64 reference and times it against the best library.
 Nothing is downloaded or shipped prebuilt. Wherever one of these kernels covers an operation, your agent uses it.
 
 | Family | Kernels |
 | --- | --- |
-| Projections | [decode-gemv](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/decode-gemv/README.md), [mma-rows](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/mma-rows/README.md), [pinned-gemm](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/pinned-gemm/README.md), [fixed-tile-gemm](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/fixed-tile-gemm/README.md), [fp8-block-rows](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/fp8-block-rows/README.md) |
-| Attention | [paged-kv-attention](https://github.com/crit-labs/crit/blob/main/kernels/techniques/attention/paged-kv-attention/README.md) |
+| Projections | [decode-gemv](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/decode-gemv/README.md), [mma-rows](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/mma-rows/README.md), [pinned-gemm](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/pinned-gemm/README.md), [fixed-tile-gemm](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/fixed-tile-gemm/README.md), [fp8-block-rows](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/fp8-block-rows/README.md), [gguf-rows](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/gguf-rows/README.md), [exl3-rows](https://github.com/crit-labs/crit/blob/main/kernels/techniques/projections/exl3-rows/README.md) |
+| Attention | [paged-kv-attention](https://github.com/crit-labs/crit/blob/main/kernels/techniques/attention/paged-kv-attention/README.md), [latent-attention](https://github.com/crit-labs/crit/blob/main/kernels/techniques/attention/latent-attention/README.md), [sparse-indexer](https://github.com/crit-labs/crit/blob/main/kernels/techniques/attention/sparse-indexer/README.md) |
 | Recurrence | [recurrent-scans](https://github.com/crit-labs/crit/blob/main/kernels/techniques/recurrence/recurrent-scans/README.md) |
-| Experts | [grouped-experts](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/grouped-experts/README.md), [int-block-experts](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/int-block-experts/README.md), [topk-routing](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/topk-routing/README.md) |
+| Experts | [grouped-experts](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/grouped-experts/README.md), [int-block-experts](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/int-block-experts/README.md), [topk-routing](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/topk-routing/README.md), [expert-directory](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/expert-directory/README.md), [cpu-routes](https://github.com/crit-labs/crit/blob/main/kernels/techniques/experts/cpu-routes/README.md) |
 | Norms | [fused-norms](https://github.com/crit-labs/crit/blob/main/kernels/techniques/norms/fused-norms/README.md), [row-ops](https://github.com/crit-labs/crit/blob/main/kernels/techniques/norms/row-ops/README.md) |
+| Sampling | [token-sampling](https://github.com/crit-labs/crit/blob/main/kernels/techniques/sampling/token-sampling/README.md) |
 
 **Every kernel has the same layout:**
 
@@ -1343,10 +1364,15 @@ It is checked on a tiny random checkpoint against the architecture's reference (
 | --- | --- |
 | [llama-qwen3-model](https://github.com/crit-labs/crit/blob/main/models/cache/llama-qwen3-model/README.md) | Llama, Qwen2, Qwen3 and their mixtures of experts |
 | [qwen3-5-model](https://github.com/crit-labs/crit/blob/main/models/cache/qwen3-5-model/README.md) | Qwen3-Next, Qwen3.5 dense and MoE (Qwen3.8-27B) |
-| [qwen4-exp-model](https://github.com/crit-labs/crit/blob/main/models/cache/qwen4-exp-model/README.md) | Qwen4-Exp (Qwen3.8-Flash-Next) |
+| [qwen4-exp-model](https://github.com/crit-labs/crit/blob/main/models/cache/qwen4-exp-model/README.md) | Qwen4-Exp and Qwen4-MoE (Qwen3.8-Flash-Next, Qwen4-35B-A3B) |
 | [deepseek-v3-model](https://github.com/crit-labs/crit/blob/main/models/cache/deepseek-v3-model/README.md) | DeepSeek V3 |
 | [gemma4-model](https://github.com/crit-labs/crit/blob/main/models/cache/gemma4-model/README.md) | Gemma 4 |
+| [diffusion-gemma-model](https://github.com/crit-labs/crit/blob/main/models/cache/diffusion-gemma-model/README.md) | DiffusionGemma (text; replies denoised a canvas at a time) |
 | [inkling2-loop-model](https://github.com/crit-labs/crit/blob/main/models/cache/inkling2-loop-model/README.md) | Inkling 2 loop |
+| [muse-glimmer-model](https://github.com/crit-labs/crit/blob/main/models/cache/muse-glimmer-model/README.md) | Muse Glimmer (Muse Glimmer 1.5 30B) |
+| [nemotron-h-model](https://github.com/crit-labs/crit/blob/main/models/cache/nemotron-h-model/README.md) | Nemotron-H (Nemotron 3.5 Super VL, its text path) |
+| [nemochonk-model](https://github.com/crit-labs/crit/blob/main/models/cache/nemochonk-model/README.md) | NemoChonk (NemoChonk-Nano-95B-A7B) |
+| [glm5-next-model](https://github.com/crit-labs/crit/blob/main/models/cache/glm5-next-model/README.md) | GLM-5 Next (GLM-5.3-Flash) |
 
 | Layer | What it holds |
 | --- | --- |
@@ -1391,8 +1417,9 @@ It is checked on a tiny random checkpoint against the architecture's reference (
 
 <br />
 
-`crit serve` loads a sealed candidate, keeps it resident and answers OpenAI-compatible
-chat requests, including streaming, tool calls, stop strings and structured output. The same engine
+`crit serve` loads a run's sealed candidate or an engine's route, keeps it resident and answers OpenAI-compatible
+chat requests, including streaming, tool calls, stop strings and structured output. An engine of
+[several models](#one-engine-many-models) picks the route by the request's `model`. The same engine
 also speaks the [Anthropic Messages, OpenAI Responses and `/api/chat` APIs](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#other-api-dialects),
 so Claude Code, Codex and local chat UIs need only a base URL, and `GET /metrics` serves
 [Prometheus metrics](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#metrics). Eval measures every candidate through this same
@@ -1410,9 +1437,12 @@ server, so the numbers you read are the numbers you get. Engines implement the
 
 One `crit` command drives everything: `crit run` keeps the run's records (plans, candidates,
 measurements, ablations, selection, cost), `crit eval` runs the common suite, `crit smoke` checks a served
-engine in minutes, `crit plugins` checks and tests an engine's plugins, `crit serve` serves an engine,
-`crit pull` installs a crit-hub engine, `crit bench` and `crit hub report` measure it on your machine and add the
-result to its card, and `crit kernels` and `crit inference` reach the other parts. Records are written only
+engine in minutes, `crit plugins` checks and tests an engine's plugins, and `crit serve` serves an engine.
+`crit engine` adds models to an engine and keeps their plugins up to date, `crit fit` says what a checkpoint can reach
+on your GPU before you build anything, and `crit runs` compares runs. `crit pull` installs a crit-hub engine, and
+`crit bench` and `crit hub report` measure it on your machine and add the result to its card. `crit diff` and
+`crit profile` show where an engine leaves its reference and where a token's time goes. `crit models`, `crit kernels`
+and `crit inference` reach the other parts, and `crit core build` builds Core's runtime. Records are written only
 through it, so each plan, candidate, Eval and seal is checked as it is recorded.
 
 </details>
@@ -1438,6 +1468,7 @@ claude mcp add crit -- crit mcp --root /path/to/runs
 | `crit_run_*` | A run's records: next, create, plan, candidate, build, package, eval, serve, seal, ... |
 | `crit_eval_*` | crit Eval: probe, prepare, reference, run, status, kernels, workbench, ab, ... |
 | `crit_kernels_*` | List, build and sweep crit's kernels; scaffold a workbench |
+| `crit_models_*` | Inspect a checkpoint, make tiny test checkpoints, diff and keep a model plugin |
 | `crit_inference_*` | The Inference techniques |
 | `crit_pull`, `crit_serve`, `crit_serve_status` | Install a crit-hub engine, serve it, check a running server |
 | `crit_job_*`, `crit_jobs` | Wait on, read and stop the commands' jobs |
@@ -1467,6 +1498,7 @@ Use them as jump-off point for further optimization.
 `crit pull OWNER/NAME` installs one: it checks the card's requirements against your GPU and CUDA,
 fetches the source at its pinned commit, builds it, fetches and checks the checkpoint, and then
 `crit serve --engine OWNER/NAME` serves it ([Installed engines](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#installed-engines)).
+An installed engine is an engine of routes like your own, so it can [take on more models](#one-engine-many-models).
 `crit bench` measures it on your machine beside its card's numbers, and `crit hub report` adds your result to the
 card for a pull request ([Benchmark your machine](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#benchmark-your-machine)).
 
@@ -1493,16 +1525,10 @@ card for a pull request ([Benchmark your machine](https://github.com/crit-labs/c
 
 ## Documentation
 
-| To… | Read |
-| --- | --- |
-| Build and compare engines | [Building engines](https://github.com/crit-labs/crit/blob/main/docs/BUILDING_ENGINES.md) · [Agent instructions](https://github.com/crit-labs/crit/blob/main/AGENTS.md) · [Run records](https://github.com/crit-labs/crit/blob/main/docs/RUN_RECORDS.md) |
-| Integrate the native runtime | [Core](https://github.com/crit-labs/crit/blob/main/inference/core/README.md) · [Contracts](https://github.com/crit-labs/crit/blob/main/inference/core/contracts/README.md) · [Plugin engine walkthrough](https://github.com/crit-labs/crit/blob/main/inference/starters/plugin-engine/README.md) |
-| Choose or adapt a technique | [Inference](https://github.com/crit-labs/crit/blob/main/inference/README.md) |
-| Build an engine from plugins and measure each one | [Plugins](https://github.com/crit-labs/crit/blob/main/docs/PLUGINS.md) · [Smoke tests](https://github.com/crit-labs/crit/blob/main/smoke/README.md) |
-| Take or build a model plugin | [Models](https://github.com/crit-labs/crit/blob/main/models/README.md) · [Build a new one](https://github.com/crit-labs/crit/blob/main/models/core/model-template/README.md#a-new-model-plugin) |
-| Find and adapt kernels | [Kernels](https://github.com/crit-labs/crit/blob/main/kernels/README.md) |
-| Compare speed, quality and speculative output | [Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md) |
-| Serve an engine through the OpenAI, Anthropic or `/api/chat` API | [API](https://github.com/crit-labs/crit/blob/main/api/README.md) · [Serving](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md) · [Core's resident adapter](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md#cores-resident-adapter) |
-| Find a `crit` command | [CLI](https://github.com/crit-labs/crit/blob/main/cli/README.md) |
-| Change `crit` or run its tests | [What belongs in crit](https://github.com/crit-labs/crit/blob/main/docs/CONTRIBUTION_CRITERIA.md) · [Contributing](https://github.com/crit-labs/crit/blob/main/docs/CONTRIBUTING.md) · [Licensing](https://github.com/crit-labs/crit/blob/main/docs/LICENSES.md) |
-| See release history | [Changelog](https://github.com/crit-labs/crit/blob/main/CHANGELOG.md) |
+[crit's documentation](https://github.com/crit-labs/crit/blob/main/docs/README.md) says how the parts fit together and where each guide is. The ones to
+start with:
+
+- [Agent instructions](https://github.com/crit-labs/crit/blob/main/AGENTS.md): how an agent builds an engine, step by step.
+- [Serving](https://github.com/crit-labs/crit/blob/main/docs/SERVING.md): how to run an engine and connect a client.
+- [Plugins](https://github.com/crit-labs/crit/blob/main/docs/PLUGINS.md): what an engine is made of.
+- [Changelog](https://github.com/crit-labs/crit/blob/main/CHANGELOG.md): what changed in each release.

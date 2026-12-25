@@ -9,6 +9,7 @@ several model families share; a package whose model writes another one supplies 
 `crit_core.serving.ResidentChat.reasoning_format`, so crit carries no model-specific syntax.
 
 - "think-tags": <think>REASONING</think>REPLY.
+- "thought-channel": <|channel>thought REASONING<channel|>REPLY, the channel's name dropped.
 
 A template whose reply is a run of headed messages (each opened by a header naming its recipient or channel, the
 reasoning one of them) states the literal headers and separators of the other messages as `headers`: the reply text
@@ -47,6 +48,7 @@ class ReasoningFormat(NamedTuple):
 REASONING_FORMATS = {
     "think-tags": ReasoningFormat("<think>", "</think>"),
     "think-brackets": ReasoningFormat("[THINK]", "[/THINK]"),   # bracketed markers, usually special tokens
+    "thought-channel": ReasoningFormat("<|channel>", "<channel|>", label="thought"),
 }
 
 

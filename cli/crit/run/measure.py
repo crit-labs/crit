@@ -28,7 +28,8 @@ import time
 from crit.pull.requirements import nvidia_smi
 
 from .attempt import Attempt, packaged, remaining, unsealed
-from .records import ALL_METRICS, digest, inputs, load_run, now, read_json, safe_path, series_gates
+from .records import (ALL_METRICS, candidate_projection, digest, inputs, load_run, now, read_json, safe_path,
+                      series_gates)
 
 # A served engine that declares it takes crit.prompt_cache false (crit_core.serving.PROMPT_CACHE_CAPABILITY).
 PROMPT_CACHE_CAPABILITY = "chat-prompt-cache-v1"
@@ -134,8 +135,8 @@ def unqualified(root, run, candidate_id):
     headroom. `missing` is what publishing the checks puts right: a case with no check of a required gate, or whose
     latest passed one is only reported where the run requires artifact_verified evidence. This measurement's own free
     memory is judged once it is recorded."""
+    measured = candidate_projection(root, run, candidate_id)["series"]
     folder = safe_path(root, f"candidates/{candidate_id}")
-    telemetry = read_json(folder / "telemetry.json")
     checks = [read_json(path) for path in sorted((folder / "checks").glob("check-*.json"))]
     found = {"lasting": [], "missing": [], "failed": set()}
     for gate in run["spec"]["correctness"]["required_gates"]:
@@ -148,7 +149,7 @@ def unqualified(root, run, candidate_id):
                              if not any(check["case_id"] == case["case_id"] for check in own)]
     # The run's memory rule as a series judges it: resources fails below either headroom (series_gates).
     found["lasting"] += [f"{series['benchmark_id']} ({series['case_id']}) failed resources: its free memory is below "
-                         "the run's headroom or unmeasured" for series in telemetry["series"]
+                         "the run's headroom or unmeasured" for series in measured
                          if series_gates(run, [], series["metrics"])["resources"] == "failed"]
     if run["spec"]["objectives"]["verification_level"] != "reported":
         for case in run["spec"]["cases"]:

@@ -17,17 +17,18 @@ Don't use it when every expert fits on the device, or when the probed lane and a
 
 ## How it works
 
-**The pool.** The tier runs on the host's worker pool, which is Core's ([`crit_plugins.host`](../../../core/python/crit_plugins/host/__init__.py),
+**The pool.** The tier runs on the host's worker pool, which is Core's
+([`crit_plugins.host`](../../../core/python/crit_plugins/host/__init__.py),
 [`pool.h`](../../../core/python/crit_plugins/host/pool.h)): one a process, one worker per physical core minus the first,
 which is the caller's (the host's service thread, which answers the device's doorbells), pinned on Linux to the first
 hardware thread of each core. A layer is one flat batch: a task is a row range of one expert, claimed with one
-compare-and-swap of a word that carries the batch's epoch, so a worker still leaving an earlier batch claims nothing
-of the next. The caller drains too. An idle worker spins (with a pause hint) as long as the recent gaps between
-batches, 1.5 times the longest of the last 16, at least 100 us and at most 3 ms (measured on one machine), then
-sleeps until the next batch: awake through a decode step's layers, a millisecond or so apart, asleep between steps. A
-batch published to sleeping workers pays one wake-up, tens to hundreds of microseconds under a loaded or virtualized
-OS (the pool counts them). The workers' cores are those of the process's CPU set: give each engine process its own
-cores (taskset, cgroups) so processes never share one.
+compare-and-swap of a word that carries the batch's epoch, so a worker still leaving an earlier batch claims nothing of
+the next. The caller drains too. An idle worker spins (with a pause hint) as long as the recent gaps between batches,
+1.5 times the longest of the last 16, at least 100 us and at most 3 ms (measured on one machine), then sleeps until the
+next batch: awake through a decode step's layers, a millisecond or so apart, asleep between steps. A batch published to
+sleeping workers pays one wake-up, tens to hundreds of microseconds under a loaded or virtualized OS (the pool counts
+them). The workers' cores are those of the process's CPU set: give each engine process its own cores (taskset, cgroups)
+so processes never share one.
 
 **A layer.** `HostExpertTier::compute` groups the layer's CPU routes by expert (up to 8 tokens a chunk) and runs two
 pooled phases: gate/up rows for each chunk (`dot_rows_int`, every expert row read once for all of its tokens), a task
@@ -42,14 +43,13 @@ Outputs are per route and unweighted: the device multiplies by the routing weigh
 ([async-expert-contributions](../async-expert-contributions/README.md)), so the order of a token's sum never depends
 on the split. Any pool size, ISA or store layout gives the same bits.
 
-**The handoff.** The device posts a layer's CPU routes into a slot of one of the host's handoffs (Core's,
-[the handoffs' protocol](../../../core/python/crit_plugins/host/README.md)) laid out as `input_layout(hidden, routes, tokens)`: a
-header {count, tokens, route capacity, token capacity}, each route's expert key and token, the tokens' FP32 rows,
-room for the output rows; the handoff's handler is
-`crit_tier_serve` (tier_capi.cpp), which calls `serve_inputs` ([heterogeneous-expert-dispatch](../heterogeneous-expert-dispatch/README.md)'s
-CUDA form wires it). Join with the poll kernel where
-`measure_joins()` says so (on one RTX 5090 under WSL2 a stream wait cost 50-60 µs more per join than the 2.8 µs poll,
-about 5 ms a round at 48 layers), and post before the device's own expert work so the two overlap.
+**The handoff.** The device posts a layer's CPU routes into a slot of one of the host's handoffs (Core's, [the handoffs'
+protocol](../../../core/python/crit_plugins/host/README.md)) laid out as `input_layout(hidden, routes, tokens)`: a
+header {count, tokens, route capacity, token capacity}, each route's expert key and token, the tokens' FP32 rows, room
+for the output rows; the handoff's handler is `crit_tier_serve` (tier_capi.cpp), which calls `serve_inputs`
+([heterogeneous-expert-dispatch](../heterogeneous-expert-dispatch/README.md)'s CUDA form wires it). Join with the poll
+kernel where `measure_joins()` says so (on one RTX 5090 under WSL2 a stream wait cost 50-60 µs more per join than the
+2.8 µs poll, about 5 ms a round at 48 layers), and post before the device's own expert work so the two overlap.
 
 **The split.** Which misses go to the CPU is the device expert cache's admission (`set_admission` with a quota by miss
 count from `split.py`): give `split.py` this tier's measured layer times (`stats()`) and the link's, both measured
@@ -69,14 +69,14 @@ On the CPU (`devices: ["cpu"]`) the experts slot's device form runs this tier: `
 format)` packs a stored `nvfp4` or `int4` expert (`{weight, scale, global_scale, input_scale}` by matrix) as a bundle in
 the experts slot's layout (`bundles.py`, the experts plugin's layout() for these formats) and adds it to the tier's
 table; `forward(layer, x, ids, weights)` computes every routed (id >= 0) route's unweighted row and sums each token's
-routes in route order by FMAs (host-expert-arithmetic's combine, the device experts' declared combine). NVFP4 runs
-W4A4 (inputs E2M1 x 2 at the gate/up input_scale, the intermediate at the down's, post 0.25 / global per row), INT4
-W4A8 (INT8 per 32). It provides `experts:bundles`: `layout`, `pack` and `forward_bundles` over a CPU uint8 store
-[S][bundle_bytes] and a slot table, read in place. The native tier (`cpu_tier.py`: host-expert-arithmetic's
-`native.py` builds `tier_capi.cpp`, the tier and the host rows into one library at load; ctypes calls it) runs where it
-builds; elsewhere, or with `native: off`, the same order runs in torch (host-expert-arithmetic's `declared.py`), with the
-same bits. A token's result never depends on the rows beside it. Its facts name the path (`cpu_expert_rows`), its
-telemetry the tier's counters.
+routes in route order by FMAs (host-expert-arithmetic's combine, the device experts' declared combine). NVFP4 runs W4A4
+(inputs E2M1 x 2 at the gate/up input_scale, the intermediate at the down's, post 0.25 / global per row), INT4 W4A8
+(INT8 per 32). It provides `experts:bundles`: `layout`, `pack` and `forward_bundles` over a CPU uint8 store
+[S][bundle_bytes] and a slot table, read in place. The native tier (`cpu_tier.py`: host-expert-arithmetic's `native.py`
+builds `tier_capi.cpp`, the tier and the host rows into one library at load; ctypes calls it) runs where it builds;
+elsewhere, or with `native: off`, the same order runs in torch (host-expert-arithmetic's `declared.py`), with the same
+bits. A token's result never depends on the rows beside it. Its facts name the path (`cpu_expert_rows`), its telemetry
+the tier's counters.
 
 ## What the code supplies
 
@@ -151,19 +151,13 @@ capacity and the expert's composition, as long as the device declares the same.
 ## Costs and validation
 
 For scale only: on one Ryzen 5 9600 (6 threads, WSL2, AVX-512 VNNI) a layer of 6 experts of 2.76 MB (hidden 2560, inter
-640) took 0.58-0.62, 0.72-0.77 and 0.89 ms at 1, 2 and 3 tokens an expert, 28-30, 23-24 and 20 GB/s of experts (the
-interleaved store, quantized inputs), against about 0.11 ms an expert over a 24.5 GB/s link. Bundles read in place
-(the rows layout) with FP32 inputs reached 146-154 µs an expert at 3-4 experts and one token on a machine busy with
-other work, before the quantizer, the SwiGLU and the scale lookups ran on AVX-512; with them, 115 us a missed
-expert inside expert-offload's bench (about 1.5 missed experts a layer of a 49-layer model, 137 before). Time the
-tier where it serves, and alone: anything else that reads host memory or takes its cores slows it. The quantizers find a block's codes by a
-binary search over the E4M3 values and the E2M1 midpoints, the codes crit::nvfp4's linear searches give.
+640) takes 0.58-0.62, 0.72-0.77 and 0.89 ms at 1, 2 and 3 tokens an expert (the interleaved store, quantized inputs),
+against about 0.11 ms an expert over a 24.5 GB/s link. Bundles read in place with FP32 inputs take 115 us a missed
+expert inside expert-offload's bench (about 1.5 missed experts a layer of a 49-layer model). Time the tier where it
+serves, and alone: anything else that reads host memory or takes its cores slows it.
 
-`crit_host_expert_tier_tests` prints its own rates, and checks a layer's routes against a serial computation bit for
-bit for pools of 0, 2 and 5 workers, scalar and the fastest ISA, both store layouts and both intermediate formats, per-row
-posts with FP32 inputs over 36 configurations, the payload, and `N` pools started and stopped (argument, default
-300; 3,000 ran 253,500 batches, 183,170 of them published to sleeping workers) with every task run once in its own batch.
-The plugin's tests check the device form against the torch declared order and the dense FP64 block, the native tier
-against the torch path, a token alone against its batched bits and a store read in place against loaded experts. On an
-RTX 5090 the native tier gave the int-block-experts device kernels' bits at hidden 2560 / inter 640 for 1, 3 and 8 tokens,
-on random experts and on real NVFP4 checkpoint experts.
+`crit_host_expert_tier_tests` prints its own rates, and checks a layer's routes against a serial computation bit for bit
+for several pool sizes, ISAs, store layouts and intermediate formats, and `N` pools started and stopped (argument,
+default 300) with every task run once in its own batch. The plugin's tests check the device form against the torch
+declared order and the dense FP64 block, the native tier against the torch path, a token alone against its batched bits
+and a store read in place against loaded experts.

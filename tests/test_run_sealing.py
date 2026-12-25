@@ -9,7 +9,7 @@ from unittest.mock import patch
 from support.runs import ROOT, RunFixture
 from crit import records
 from crit.records import inventory
-from crit.run import store as run_store
+from crit.run import events, store as run_store
 
 
 class SealRecoveryTests(RunFixture, unittest.TestCase):
@@ -32,36 +32,51 @@ class SealRecoveryTests(RunFixture, unittest.TestCase):
 
     def test_retry_after_outcome_publication_keeps_the_original_outcome(self):
         candidate_id, folder = self.prepare()
-        with patch.object(self.store, "_refresh", side_effect=OSError("projection failed")):
-            with self.assertRaisesRegex(OSError, "projection failed"):
+        with patch.object(events, "append", side_effect=OSError("event write failed")):
+            with self.assertRaisesRegex(OSError, "event write failed"):
                 self.store.seal(self.run_id, candidate_id, "built")
+        # The candidate is closing until its seal is there: next names the seal, and nothing else starts on it.
+        found = self.store.next(self.run_id)
+        row = found["state"]["candidates"][0]
+        self.assertEqual((found["step"], row["state"], row["allowed"]), ("seal", "closing", ["seal"]))
+        self.assertIn(f"seal --candidate {candidate_id} --lifecycle built", found["command"])
         self.assert_retry(candidate_id, folder)
+
+    def test_a_seal_that_ended_early_is_finished_without_its_failure_again(self):
+        candidate_id = self.candidate()["candidate_id"]
+        with patch.object(events, "append", side_effect=OSError("event write failed")):
+            with self.assertRaises(OSError):
+                self.store.seal(self.run_id, candidate_id, "cancelled", {"message": "given up"})
+        with self.assertRaisesRegex(ValueError, "different lifecycle/failure"):
+            self.store.seal(self.run_id, candidate_id, "cancelled", {"message": "another reason"})
+        self.store.seal(self.run_id, candidate_id, "cancelled")
+        self.assertEqual(self.store.get(self.run_id)["candidates"][0]["failure"], {"message": "given up"})
 
     def test_retry_after_failed_seal_write(self):
         candidate_id, folder = self.prepare()
-        write = run_store.write_json
+        write = events.write_json
 
         def fail_seal(path, *args, **kwargs):
             if path.name == "seal.json":
                 raise OSError("seal write failed")
             return write(path, *args, **kwargs)
 
-        with patch.object(run_store, "write_json", side_effect=fail_seal):
+        with patch.object(events, "write_json", side_effect=fail_seal):
             with self.assertRaisesRegex(OSError, "seal write failed"):
                 self.store.seal(self.run_id, candidate_id, "built")
         self.assert_retry(candidate_id, folder)
 
     def test_retry_after_seal_publication_never_rewrites_candidate_files(self):
         candidate_id, folder = self.prepare()
-        state = self.store._state
+        append = events.append
 
-        def fail_state(root, **changes):
+        def fail_event(*args, **kwargs):
             if (folder / "seal.json").exists():
-                raise OSError("state update failed")
-            return state(root, **changes)
+                raise OSError("event write failed")
+            return append(*args, **kwargs)
 
-        with patch.object(self.store, "_state", side_effect=fail_state):
-            with self.assertRaisesRegex(OSError, "state update failed"):
+        with patch.object(events, "append", side_effect=fail_event):
+            with self.assertRaisesRegex(OSError, "event write failed"):
                 self.store.seal(self.run_id, candidate_id, "built")
         retained = inventory(folder)
         self.assert_retry(candidate_id, folder)

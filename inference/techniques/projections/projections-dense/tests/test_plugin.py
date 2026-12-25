@@ -1,4 +1,4 @@
-from crit_plugins.testing import PluginTestCase
+from crit_plugins.testing import PluginTestCase, path_calls
 
 
 class DenseProjectionsTests(PluginTestCase):
@@ -18,6 +18,18 @@ class DenseProjectionsTests(PluginTestCase):
             found = p.matmul(x[:rows], m, torch.float32, prompt=rows > 8)   # 11 rows: a prompt chunk
             self.assertEqual(found.dtype, torch.float32)
             self.assertClose(found.tolist(), (x[:rows].float() @ m.float().t()).tolist(), atol=1e-5, rtol=1e-5)
+
+    def test_calls_are_captured_at_once(self):
+        # captures:projections: a prompt chunk's GEMM and a decode row a call, in either dtype, none run before
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        import torch
+        p = self.assemble()["projections"]
+        m = p.load({"weight": torch.randn(24, 64, device="cuda")}, "bf16")
+        x = torch.randn(64, 64, device="cuda").to(torch.bfloat16)
+        self.assertCapturesAtOnce(*[
+            lambda rows=rows, dtype=dtype: p.matmul(x[:rows], m, dtype, prompt=rows > 8)
+            for rows in (64, 16, 3, 1) for dtype in (None, torch.float32)])
 
     def test_it_says_it_re_encodes_no_draft_matrix_and_refuses_one(self):
         # Its facts name no projections:draft-<encoding>, so a model plugin's draft-precision auto keeps a drafter's
@@ -42,24 +54,11 @@ class DenseProjectionsTests(PluginTestCase):
         # Routing conformance: decode tokens one row a call (each its own bits) at every step of the grid, verify
         # windows past the decode rows too; a prompt chunk one GEMM of its rows (row_invariance prompt_rows false:
         # its kernel may follow the chunk's length).
-        from contextlib import contextmanager
-        from unittest import mock
         import torch
         p = self.assemble()["projections"]
         m = p.load({"weight": torch.zeros(8, 32)}, "bf16")
-        linear = torch.nn.functional.linear
-
-        @contextmanager
-        def record():
-            calls = []
-
-            def recorded(x, w, *args, **kwargs):
-                calls.append(("one row" if x.shape[0] == 1 else "a GEMM of rows", x.shape[0]))
-                return linear(x, w, *args, **kwargs)
-            with mock.patch("torch.nn.functional.linear", recorded):
-                yield calls
-        found = self.assertProjectionsRouteByPhase(p, m, 32, record)
-        self.assertEqual(list(found["decode"]), [("one row",)])
+        found = self.assertProjectionsRouteByPhase(p, m, 32, path_calls(p))
+        self.assertEqual(list(found["decode"]), [("rows",)])
 
     def test_its_prompt_path_follows_the_level_asked_and_keeps_the_level_it_states(self):
         # auto: one GEMM a prompt chunk (repeatable) unless the engine asks exact prompt rows, then one row a call as
@@ -77,6 +76,9 @@ class DenseProjectionsTests(PluginTestCase):
         kernels.use_exactness(None)
         self.assertEqual(found["gemm"].exactness(), {"decode": "row-exact", "prompt": "repeatable"})
         self.assertEqual(found["rows"].exactness(), {"decode": "row-exact", "prompt": "exact"})
+        weight = torch.randn(24, 64, generator=torch.Generator().manual_seed(1)).to(self.device())
+        for p in found.values():
+            self.assertPathsCompute(p.paths, p.load({"weight": weight}, "bf16"), 64)
         self.assertEqual(found["rows"].facts()["row_invariance"], {"rows": 8, "prompt_rows": True,
                                                                      "prompt_exact": True})
         self.assertEqual(self.assemble(options={"prompt": "rows"})["projections"].prompt, "rows")

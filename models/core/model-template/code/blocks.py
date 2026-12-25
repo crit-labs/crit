@@ -8,9 +8,14 @@ state lives in ("kv", ("kv", window), "states"), and `forward(h, ctx)`; an FFN b
 through ctx.mm (RowGroups: exact rows), every norm, rotary position and gated product through the norms slot, so a row's
 bits never depend on the rows beside it.
 
-A block may name the matrices that multiply its input rows as `reads` (a list): the residual that makes those rows
-then asks its norms call to write them also as those matrices' activations (`**ctx.quantize(*block.reads)`), and
-the block does the same for the rows it makes for a matrix of its own, so the products launch no quantizing pre-pass.
+A block says what it computes, one call of a slot after another, and nothing of how: which calls share a launch, which
+rows a norm also writes quantized and what runs on a second stream is Core's (the step program, crit_plugins.program),
+the same bits whatever it decides. The rows a call gives in a run (ctx.run) that a graph keeps are Values
+(crit_plugins.values), used as the tensors they stand for, which a run outside a capture gives: their views, shapes and
+dtypes cost nothing, and an operation of torch's on them ends what the calls before it may be joined with, so a block
+leaves arithmetic to the slots' functions where they have it. A tensor of the block's own is not indexed by one
+(torch.take, index_select). Code that wants tensors and nothing else (another library's module, a kernel of the block's
+own) runs through ctx.compute; the kernels model.kernel() gives do by themselves.
 
 A block reads what varies between checkpoints from the checkpoint and its config (biases, query/key norms, the
 recurrence's projection layout, shared experts, the router's rule) and what a family fixes from the layout (the norm
@@ -56,9 +61,6 @@ class Context:
         # (solospec-drafter's draft pass), added to those matrices' products; None for every target pass
         self.lora = getattr(batch, "lora", None)
         self.residual = None   # the stream a layer's FFN output is added to (a residual that gives it: sandwich)
-        # Whether the call the FFN's output goes to next takes an experts block's routes uncombined (crit_plugins.fused's
-        # Routes): set by a residual around the FFN it adds that way (streams: the next stream_add_norm)
-        self.takes_routes = False
         # A draft tree's rows (a tree verify, the MTP head's own tree): each node's rotary position and its parent
         # column, which attention reads as ancestor masks; else the batch's positions and no tree
         tree = getattr(batch, "tree_positions_t", None)
@@ -66,11 +68,14 @@ class Context:
         self.parents = getattr(batch, "tree_parents_t", None)
         self.prompt = bool(getattr(batch, "prompt", False)) or (not batch.round and any(p for _, _, p in groups))
 
-    def mm(self, x, matrix, out_dtype=None, **hook):
-        """The product of rows x and matrix over the step's row groups; hook: prologue=NAME or epilogue=(NAME, *args)
-        where fuses(matrix, NAME) said yes (crit_plugins.fused). A matrix the batch adapts (lora) adds its low-rank
-        term x A B, in FP32 where the product's dtype is not the adapter's."""
-        y = self.model.rows.matmul(x, matrix, self.groups, out_dtype, **hook)
+    def run(self, fn, *args):
+        """fn(*args), the model's code over its blocks, as a run of the step program (crit_plugins.program)."""
+        return self.model.program.run(fn, *args, prompt=self.prompt)
+
+    def mm(self, x, matrix, out_dtype=None):
+        """The product of rows x and matrix over the step's row groups. A matrix the batch adapts (lora) adds its
+        low-rank term x A B, in FP32 where the product's dtype is not the adapter's."""
+        y = self.model.program.matmul(x, matrix, self.groups, out_dtype)
         found = None if self.lora is None else self.lora.get(id(matrix))
         if found is not None:
             a, b = found
@@ -78,75 +83,22 @@ class Context:
             y = self.model.torch.addmm(y, low, b) if y.dtype == b.dtype else (y.float() + (low @ b).float()).to(y.dtype)
         return y
 
-    def beside(self, fn, *args):
-        """fn(*args) as a branch (crit_plugins.branches): on a second stream beside what the step queues next, where
-        the model takes branches and this is a decode step; in line otherwise. join() on the result waits for it and
-        returns fn's result. fn may call only the projections (ctx.mm) and the norms slots, which provide their lanes
-        facts where the model takes branches."""
-        from crit_plugins.branches import Branch, InLine
-        if self.model.branches and not self.prompt:
-            return Branch(self.model.torch, self.model.device, fn, *args)
-        return InLine(fn, *args)
-
-    def fuses(self, matrix, hook):
-        """Whether this step's product with `matrix` does the hook's element-wise work in its own launch (a fused
-        call, crit_plugins.fused): the norms plugin lists the hook as fusable and every group's call takes it. The
-        fused call gives the separate calls' bits, so a block that asks here computes the same rows either way."""
-        from crit_plugins.fused import hook_name
-        if hook_name(hook) not in self.model.fusable or (self.lora is not None and id(matrix) in self.lora):
-            return False   # an adapted matrix's hook runs apart: its low-rank term reads the hook's own rows
-        key = ("fuses", hook, id(matrix))
-        if key not in self.shared:
-            self.shared[key] = self.model.rows.fuses(matrix, hook, self.groups)
-        return self.shared[key]
-
-    def experts_fuse(self, layer, hook):
-        """Whether this step's call of the experts slot over `layer` (its slot id) finishes the block's rows with the
-        hook's element-wise work in its own last launch (crit_plugins.fused's EXPERT_HOOKS): the norms plugin lists
-        the hook as fusable and the experts plugin takes it for this step's rows. The same bits either way."""
-        if hook not in self.model.experts_fusable:
-            return False
-        key = ("experts_fuse", hook, layer)
-        if key not in self.shared:
-            self.shared[key] = bool(self.model.experts.fuses(layer, hook, self.prompt))
-        return self.shared[key]
-
-    def attention_fuses(self, hook):
-        """Whether this step's attention calls finish their output with the hook's element-wise work in their own last
-        launch (crit_plugins.fused's ATTENTION_HOOKS): the norms plugin lists the hook as fusable and the attention
-        plugin takes it for this step's phase. The same bits either way."""
-        if hook not in getattr(self.model, "attention_fusable", ()):
-            return False
-        key = ("attention_fuses", hook)
-        if key not in self.shared:
-            self.shared[key] = bool(self.model.attention.fuses(hook, self.prompt))
-        return self.shared[key]
-
-    def quantize(self, *matrices):
-        """The keyword a norms call takes to write its rows also in the form these matrices multiply them in
-        ({"quantize": form}: the call's rows then carry it and ctx.mm launches no quantizing pre-pass,
-        crit_plugins.quantized), or {} where no matrix of them reads one or the norms plugin writes none. The rows
-        and the products have the same bits either way."""
-        forms = self.model.quantize_forms
-        if not forms or not matrices:
-            return {}
-        key = ("quantize", *map(id, matrices))
-        if key not in self.shared:
-            form = self.model.rows.form(matrices, self.groups, forms)
-            self.shared[key] = {"quantize": form} if form else {}
-        return self.shared[key]
-
     def mm_each(self, x, matrix, out_dtype=None):
         """The matmul of x [tokens][n][in], n rows a token (its residual streams): [tokens][n][out], a prompt chunk's
         rows in one prompt call and one-token rows in calls of at most the invariant rows, as mm's."""
         tokens, n = x.shape[0], x.shape[1]
-        step, groups = self.model.rows.decode_rows, []
-        for first, end, prompt in self.groups:
-            if prompt:
-                groups.append((first * n, end * n, True))
-            else:
-                groups += [(at, min(at + step, end * n), False) for at in range(first * n, end * n, step)]
-        return self.model.rows.matmul(x.reshape(tokens * n, -1), matrix, groups, out_dtype).view(tokens, n, -1)
+        program = self.model.program
+        return program.matmul(x.reshape(tokens * n, -1), matrix, program.rows.each(self.groups, n),
+                              out_dtype).view(tokens, n, -1)
+
+    def compute(self, fn, *args):
+        """fn(*args) with the tensors of the rows among the arguments, after every call recorded before it."""
+        return self.model.program.compute(fn, args, {}, writes=True)
+
+    def beside(self, fn, *args):
+        """fn(*args), work that reads nothing the step computes after it: on a second stream beside what follows, where
+        the engine takes branches and this is a decode step (Program.beside). fn calls only ctx.mm and the norms."""
+        return self.model.program.beside(fn, *args)
 
 
 def row_sum(x):
@@ -160,6 +112,13 @@ def row_sum(x):
         pairs = x[..., 0:n - n % 2:2] + x[..., 1:n:2]
         x = torch.cat([pairs, x[..., n - 1:]], dim=-1) if n % 2 else pairs
     return x[..., 0]
+
+
+def scaled(x, factor):
+    """x times a number or an FP32 tensor, each product computed in FP32 and rounded once to x's dtype: the bits of
+    (x.float() * factor).to(x.dtype) in one operation."""
+    import torch
+    return torch.mul(x, factor, out=torch.empty_like(x))
 
 
 def sigmoid(x):
@@ -237,7 +196,7 @@ def _mounted():
 
 def _registered(kind, found):
     """`found` with every {name: class} the mounted techniques give under `kind` (BLOCKS, RESIDUALS, DRAFTERS,
-    INPUTS); a name two techniques give is refused."""
+    INPUTS, CANVASES); a name two techniques give is refused."""
     import importlib
     for where, key in _mounted():
         module = importlib.import_module(f"{where}.{key}.{key}")
@@ -252,6 +211,12 @@ def input_blocks():
     """{name: class} of the input blocks the mounted techniques give (INPUTS): what a layout's `images` names, the
     rows a request's images take in its prompt (models/techniques/inputs)."""
     return _registered("INPUTS", {})
+
+
+def canvas_blocks():
+    """{name: class} of the canvas rules the mounted techniques give (CANVASES): what a layout's `canvas` names, how a
+    canvas of output tokens computed together is started, read and settled (canvas.py; models/techniques/canvases)."""
+    return _registered("CANVASES", {})
 
 
 def library():

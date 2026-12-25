@@ -161,4 +161,13 @@ def policy_slot(parts, slot):
     return Contracts.of(registry).is_policy(slot) if registry is not None else slot in POLICY_SLOTS
 
 
-__all__ = ["Contracts", "MANIFEST", "policy_slot"]
+def called_slots(parts, uses=None, without=()):
+    """The slots a model's pass calls: `uses` where the model names them, else every filled slot that computes, but for
+    the model's own and those in `without`; none without the engine's parts."""
+    if uses is not None or parts is None:
+        return list(uses or ())
+    return [slot for slot in parts.slots() if parts.plugin(slot) and slot not in ("model", *without)
+            and not policy_slot(parts, slot)]
+
+
+__all__ = ["Contracts", "MANIFEST", "called_slots", "policy_slot"]

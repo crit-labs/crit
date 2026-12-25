@@ -13,8 +13,10 @@
 namespace {
 using crit_round_steps::EndArgs;
 using crit_round_steps::i64;
+using crit_round_steps::kLast;
 using crit_round_steps::kMaxDepths;
 using crit_round_steps::PackArgs;
+using crit_round_steps::PublishArgs;
 using crit_round_steps::StartArgs;
 
 const i64* in(const torch::Tensor& t) { return t.data_ptr<i64>(); }
@@ -25,8 +27,9 @@ void check(const torch::Tensor& t, const char* name) {
               ": int64, contiguous, on the device");
 }
 
-// The round's start: from[k][:rows] into to[k][:rows], counters[:rows] zeroed.
-void start(int64_t rows, std::vector<torch::Tensor> from, std::vector<torch::Tensor> to, torch::Tensor counters) {
+// The round's start: from[k][:rows] into to[k][:rows], counters[:rows] zeroed, the time in `last`.
+void start(int64_t rows, std::vector<torch::Tensor> from, std::vector<torch::Tensor> to, torch::Tensor counters,
+           torch::Tensor last) {
   TORCH_CHECK(from.size() == 4 && to.size() == 4, "start: four states and their start copies");
   StartArgs a{};
   a.rows = (int)rows;
@@ -39,6 +42,9 @@ void start(int64_t rows, std::vector<torch::Tensor> from, std::vector<torch::Ten
   check(counters, "counters");
   a.counter_cols = (int)counters.size(1);
   a.counters = out(counters);
+  check(last, "last");
+  TORCH_CHECK(last.numel() == kLast, "last: ", (int)kLast, " words");
+  a.last = out(last);
   const c10::cuda::CUDAGuard guard(counters.device());
   C10_CUDA_CHECK(crit_round_steps::start(a, at::cuda::getCurrentCUDAStream()));
 }
@@ -121,10 +127,37 @@ void pack(int64_t rows, int64_t head, int64_t words_at, int64_t counter_count, t
   const c10::cuda::CUDAGuard guard(block.device());
   C10_CUDA_CHECK(crit_round_steps::pack(a, at::cuda::getCurrentCUDAStream()));
 }
+
+// The round's results published: from[k] into to[k] (pinned host memory), the first `results` of them in the half that
+// the round's number names, half_bytes past the first half's place for an odd one; arrived: the first half's words.
+void publish(torch::Tensor last, torch::Tensor arrived, int64_t half_bytes, int64_t results,
+             std::vector<torch::Tensor> from, std::vector<torch::Tensor> to) {
+  check(last, "last");
+  TORCH_CHECK(from.size() == to.size() && from.size() <= PublishArgs::kSpans && results <= (int64_t)from.size() &&
+                  half_bytes % 8 == 0 && last.numel() == kLast && arrived.is_cpu() && arrived.is_contiguous() &&
+                  arrived.scalar_type() == torch::kInt64 && arrived.numel() == PublishArgs::kWords,
+              "publish: at most ", PublishArgs::kSpans, " spans, their targets and the first half's words");
+  PublishArgs a{};
+  a.count = (int)from.size();
+  a.results = (int)results;
+  a.half_bytes = half_bytes;
+  a.last = out(last);
+  a.arrived = arrived.data_ptr<i64>();
+  for (int s = 0; s < a.count; ++s) {
+    TORCH_CHECK(from[s].is_cuda() && from[s].is_contiguous() && to[s].is_cpu() && to[s].is_contiguous() &&
+                    from[s].nbytes() == to[s].nbytes() && from[s].nbytes() % 4 == 0,
+                "publish: contiguous device memory into host memory of its size");
+    a.spans[s] = {static_cast<const int32_t*>(from[s].data_ptr()), static_cast<int32_t*>(to[s].data_ptr()),
+                  (int)(from[s].nbytes() / 4)};
+  }
+  const c10::cuda::CUDAGuard guard(last.device());
+  C10_CUDA_CHECK(crit_round_steps::publish(a, at::cuda::getCurrentCUDAStream()));
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("start", &start, "the round's start state and its counters zeroed, in one launch");
   m.def("end", &end, "the round's chain accept, advance, acceptance counts and judged rows, in one launch");
   m.def("pack", &pack, "the round's readback block and next widths, in one launch");
+  m.def("publish", &publish, "the round's results in host memory with the round's number, in one launch");
 }

@@ -17,6 +17,7 @@ class Attention:
     `value_norm: true` norms each value head (an RMSNorm without a weight). A layer that stores no v_proj takes its
     values from the key projection's rows, before the keys' norm and rotation."""
     trees = True   # it reads a draft tree's ancestor masks (the models core's tree verify)
+    spans = True   # its rows of a span (StepBatch.span) all see each other (the models core's canvases)
 
     def __init__(self, model, layer, prefix, spec):
         m = self.m = model
@@ -39,7 +40,6 @@ class Attention:
                              f"takes {width} ({self.heads} heads of {self.head_dim}" + (", query and gate" if self.gate
                                                                                          else "") + ")")
         self.qkv = m.matrices.load(names, "qkv")
-        self.reads = [self.qkv]
         self.qkv_bias = m.matrices.bias(names)
         out = prefix + spec.get("output", "o_proj")
         self.o, self.o_bias = m.matrices.load([out], "o"), m.matrices.bias([out])
@@ -85,21 +85,12 @@ class Attention:
         v = k if self.shared_values else qkv[:, width + kv:].reshape(t, self.kv_heads, self.head_dim)
         norms, rope = m.norms, self.rope
         if self.value_norm is not None:
-            v = norms.rms_norm(v.contiguous(), self.value_norm, m.eps)
-        elif self.shared_values:
-            v = v.clone()   # the keys are normed and rotated next: the values keep the projection's rows
+            v = norms.rms_norm(v, self.value_norm, m.eps)
         if self.q_norm is not None:
-            if m.fused_norms:
-                q, k = norms.rms_norm_rope_pair(q, k, self.q_norm, self.k_norm, m.eps, positions, rope.freqs,
-                                                offset=m.norm_offset, scale=rope.scale)
-            else:
-                q = norms.rms_norm_rope(q, self.q_norm, m.eps, positions, rope.freqs, offset=m.norm_offset,
-                                        scale=rope.scale)
-                k = norms.rms_norm_rope(k, self.k_norm, m.eps, positions, rope.freqs, offset=m.norm_offset,
-                                        scale=rope.scale)
+            q, k = (norms.rms_norm_rope(x, weight, m.eps, positions, rope.freqs, offset=m.norm_offset, scale=rope.scale)
+                    for x, weight in ((q, self.q_norm), (k, self.k_norm)))
         else:
-            q = norms.rope(q.contiguous(), positions, rope.freqs, scale=rope.scale)
-            k = norms.rope(k.contiguous(), positions, rope.freqs, scale=rope.scale)
+            q, k = (norms.rope(x, positions, rope.freqs, scale=rope.scale) for x in (q, k))
         return q, k, v, gate   # v: the projection's columns where nothing normed it (the pool writes any strides)
 
     def attend(self, q, gate, pool, batch, ctx, t, dtype, **extra):
@@ -109,14 +100,8 @@ class Attention:
             extra["parents"] = ctx.parents
         if self.sinks is not None:
             extra["sinks"] = self.sinks
-        # each head's output times sigmoid(its gate): in the attention's last launch where it takes the epilogue (the
-        # output is then already in the rows' dtype), else the norms' call
-        fused = getattr(ctx, "attention_fuses", None)
-        fused = gate is not None and q.dtype == dtype and fused is not None and fused("sigmoid_mul")
-        if fused:
-            extra["epilogue"] = ("sigmoid_mul", gate)
         a = self.m.attention.forward(self.layer, q, pool, batch, scale=self.scale, **extra)
-        if gate is not None and not fused:
+        if gate is not None:
             a = self.m.norms.sigmoid_mul(a, gate, out_dtype=dtype)
         y = ctx.mm(a.reshape(t, -1).to(dtype), self.o)
         if self.o_bias is not None:
@@ -130,7 +115,23 @@ class Attention:
         self.m.pools[self.pool].write(self.layer, ctx.slots[self.pool], k, v)
         return q, gate
 
+    def _span(self, h, ctx):
+        """Rows whose tokens all see each other (StepBatch.span): attended beside the pool's rows, never written."""
+        m = self.m
+        if "attention:span" not in m.parts.facts("attention"):
+            raise ValueError(f"model-template: layer {self.layer} attends a span and the attention plugin does not "
+                             "provide attention:span")
+        if self.sinks is not None or self.gate:
+            raise ValueError("model-template: a span's attention has no sinks or output gate")
+        q, k, v, _ = self.qkv_rows(h, ctx)
+        a = m.attention.forward_span(self.layer, q, k, v, m.pools[self.pool], ctx.batch, scale=self.scale,
+                                     sliding=self.window)
+        y = ctx.mm(a.reshape(h.shape[0], -1).to(h.dtype), self.o)
+        return y if self.o_bias is None else (y.float() + self.o_bias).to(h.dtype)
+
     def forward(self, h, ctx):
+        if getattr(ctx.batch, "span", False):
+            return self._span(h, ctx)
         q, gate = self.write(h, ctx)
         return self.attend(q, gate, self.m.pools[self.pool], ctx.batch, ctx, h.shape[0], h.dtype)
 

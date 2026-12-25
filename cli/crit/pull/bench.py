@@ -50,6 +50,7 @@ class InstalledEngines:
             engine = RoutedEngine(self.folder, reference=self.engine, route=self.route)
             log(f"crit bench: loading {self.engine}'s route for {self.route} at {self.kv_tokens:,} tokens of context")
             engine.open()
+            engine.warmed()   # Eval measures the engine a user's later requests meet
             server = Server(("127.0.0.1", 0), Api(engine))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.current = (engine, server)

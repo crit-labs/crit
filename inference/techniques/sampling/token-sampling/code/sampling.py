@@ -28,38 +28,18 @@ seed, while the draft lands more often than an independent draw from q would (at
 """
 import math
 
-_WORD = 0xFFFFFFFF
-SAMPLE, DRAFT, ACCEPT, RESIDUAL, BLOCK, RACE = 0, 1, 2, 3, 4, 5   # crit::core::DrawPurpose
+from crit_core.draws import ACCEPT, BLOCK, DRAFT, RACE, RESIDUAL, SAMPLE, WORD, philox4x32, uniform  # noqa: F401
+
 DRAWS = ("inverse", "race")   # the draw rules: Core's inverse-CDF walk (step 12) and the exponential race
-
-
-def philox4x32(seed, position, stream=0, purpose=SAMPLE):
-    """Core's Philox4x32-10 block (crit/sampling.h): key = seed, counter = (position, stream, purpose)."""
-    if not (0 <= seed < 1 << 64 and 0 <= position < 1 << 64 and 0 <= stream <= _WORD and 0 <= purpose <= _WORD):
-        raise ValueError("seed and position are unsigned 64-bit, stream and purpose unsigned 32-bit")
-    c0, c1, c2, c3 = position & _WORD, position >> 32, stream, purpose
-    k0, k1 = seed & _WORD, seed >> 32
-    for round_ in range(10):
-        if round_:
-            k0, k1 = (k0 + 0x9E3779B9) & _WORD, (k1 + 0xBB67AE85) & _WORD
-        p0, p1 = 0xD2511F53 * c0, 0xCD9E8D57 * c2
-        c0, c1, c2, c3 = (p1 >> 32) ^ c1 ^ k0, p1 & _WORD, (p0 >> 32) ^ c3 ^ k1, p0 & _WORD
-    return c0, c1, c2, c3
-
-
-def uniform(seed, position, stream=0, purpose=SAMPLE):
-    """Core's draw in [0, 1) with 53 random bits (bit-identical to crit::core::uniform)."""
-    word = philox4x32(seed, position, stream, purpose)
-    return ((word[0] << 32 | word[1]) >> 11) * 2.0 ** -53
 
 
 def race_uniform(seed, position, stream, token):
     """The race's uniform of `token` at `position` (crit::core::race_uniform): Philox4x32-10 with key = seed and
     counter = (position low, position high + token, stream, RACE), 53 bits as uniform()."""
-    if not 0 <= token <= _WORD:
+    if not 0 <= token <= WORD:
         raise ValueError("a token id is unsigned 32-bit")
-    high = ((position >> 32) + token) & _WORD
-    return uniform(seed, (position & _WORD) | (high << 32), stream, RACE)
+    high = ((position >> 32) + token) & WORD
+    return uniform(seed, (position & WORD) | (high << 32), stream, RACE)
 
 
 def race_score(seed, position, stream, token, weight):

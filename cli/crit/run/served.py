@@ -4,7 +4,6 @@ behind its chat API. One engine is served at a time, and the reservation's deadl
 in flight.
 """
 from contextlib import contextmanager
-import os
 import threading
 import time
 
@@ -22,44 +21,16 @@ SERVED = (JSON_CAPABILITY, RESIDENT_CAPABILITY, STREAM_CAPABILITY)
 QUALITY = (SCORE_CAPABILITY, LOGPROBS_CAPABILITY)
 
 
-def run_cache(root):
-    """The run's folder for files its engines' plugins can build again (crit_core.engine.PLUGIN_CACHE, read by the
-    engine's host process, which inherits this one's environment): .plugin-cache in the run's folder, outside its
-    records and its work, so a candidate's later loads reopen what its first one built (an expert store of tens of
-    gigabytes takes minutes to build from the checkpoint). crit run stop removes it. A value the environment holds
-    already is the user's and stays, an empty one for no cache."""
-    from crit_core.engine import PLUGIN_CACHE
-    if os.environ.get(PLUGIN_CACHE) in (None, run_cache.given):
-        os.environ[PLUGIN_CACHE] = run_cache.given = str(root / ".plugin-cache")
-
-
-run_cache.given = None
-
-
-@contextmanager
-def environment(values):
-    """The block run with `values` in this process's environment, which the engine's host process inherits as it
-    starts, and the environment as it was after it."""
-    before = {key: os.environ.get(key) for key in values}
-    os.environ.update(values)
-    try:
-        yield
-    finally:
-        for key, value in before.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-
-
-# The most Served waits for an engine's captures and warm requests after it opened (Served.warmed).
-WARMING_SECONDS = 600.0
-
-
 class Served:
     """The candidate served through crit serve. `name` names the measurement in its deadline's message, and `log`
-    receives a line when an engine loads and stops; `timeout` bounds each request. `variables`: crit's own
-    environment variables for the engine's host process (crit run profile: the kernel tracer).
+    receives a line when an engine loads and stops; `timeout` bounds each request.
+
+    The engine loads as crit serve loads it for a user (crit_api.residency.host_environment, the one place that says
+    how), and every measurement waits until it has captured its rounds (ServedEngine.warmed). Two things are the run's:
+    its cache folder for files plugins can build again, .plugin-cache in the run's folder, outside its records and its
+    work, so a candidate's later loads reopen what its first one built (an expert store of tens of gigabytes takes
+    minutes; crit run stop removes the folder); and `variables`, crit's own environment variables for the engine's
+    host process (crit run profile: the kernel tracer).
 
     One engine, one process (crit serve --one-process, ResidentRuntime one_process) is the default wherever crit run
     reloads engines (serve --check's reopens, ablate's variants, the preflight's reopens, Eval's lower context): each
@@ -138,8 +109,7 @@ class Served:
             self.log(f"crit serve: reloading {self.candidate_id} at {tokens:,} tokens of context "
                      + ("in a fresh host (one engine, one process)" if self.one_process else "in the same host"))
             try:
-                with environment(self.variables):   # a fresh host starts as the engine reloads
-                    engine.reopen(None if tokens == self.kv_tokens else tokens, configuration=configuration)
+                engine.reopen(None if tokens == self.kv_tokens else tokens, configuration=configuration)
             except BaseException:
                 self.closed(engine, tokens)   # a close that kept its memory refuses the reload: said here first
                 self.stop()
@@ -149,18 +119,17 @@ class Served:
             self.warmed(engine)
             return engine, server.api, server.server_address[1]
         self.stop()  # an engine that failed to open
-        run_cache(self.store.directory(self.run_id))
         engine = ServedEngine(self.store.root, self.run_id, self.candidate_id, project=self.store.project,
                               timeout=self.timeout, attempt=self.attempt,
                               kv_tokens=None if tokens == self.kv_tokens else tokens, configuration=configuration,
-                              one_process=self.one_process)
+                              one_process=self.one_process, variables=self.variables,
+                              plugin_cache=self.store.directory(self.run_id) / ".plugin-cache")
         with self.lock:
             if self.expired:
                 raise Expired(f"{self.name} passed its reserved deadline")
             self.current = (engine, None)
         self.log(f"crit serve: loading {self.candidate_id} at {tokens:,} tokens of context")
-        with environment(self.variables):   # the host process starts as the engine loads
-            engine.open()
+        engine.open()
         self.started(engine)
         self.warmed(engine)
         api = Api(engine)
@@ -170,26 +139,11 @@ class Served:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return engine, api, server.server_address[1]
 
-    def warmed(self, engine, seconds=WARMING_SECONDS, poll=.5):
-        """Wait while the engine runs what its load left for after it opened (its telemetry's load.warming: the
-        round captures and warm requests of an engine that captures in the background, crit serve's way), at most
-        `seconds`: the measurement's requests then find the engine as a served engine's first requests do, after
-        them, and a reopen counts what they compiled as the load's (crit_core.engine). An engine that captured in its
-        load returns at once, and so does one that cannot report (three reports in a row that say nothing)."""
-        until, silent = time.monotonic() + seconds, 0
-        while True:
-            try:
-                found = engine.telemetry()
-            except Exception:   # noqa: BLE001 - an engine that cannot report is not waited for
-                return
-            silent = silent + 1 if not isinstance(found, dict) else 0
-            if silent >= 3 or (silent == 0 and not (found.get("load") or {}).get("warming")):
-                return
-            if time.monotonic() > until:
-                self.log(f"crit serve: the engine still captures its rounds {seconds:.0f} s after it opened; "
-                         "measuring anyway")
-                return
-            time.sleep(poll)
+    def warmed(self, engine):
+        """Wait for what the engine's load left for after it opened (ServedEngine.warmed), before the measurement's
+        first request and before a reopen counts what the load compiled."""
+        if not engine.warmed():
+            self.log("crit serve: the engine still captures its rounds long after it opened; measuring anyway")
 
     def started(self, engine):
         """Keep the start of the load just served (its status's `start`; an external engine reports none)."""
@@ -272,10 +226,11 @@ class Reopening:
 
 
 def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None, ready=None, stop=None, check=False,
-          data=None, smoke=True, plugin_tests=True):
+          data=None, smoke=True, plugin_tests=True, variables=None):
     """crit run serve: the packaged candidate, not yet sealed, served through crit serve under a check attempt until
     Ctrl+C, `stop` (a threading.Event) or the reservation's deadline, for the checks a candidate passes before it is
-    sealed (streaming, stop strings, tool calls, cancellation, Ctrl+C). `ready(port)` runs once the API listens.
+    sealed (streaming, stop strings, tool calls, cancellation, Ctrl+C). `ready(served, port)` runs once the API
+    listens, with the Served behind it. `variables`: crit's own for the engine's host process (the preflight's ballast).
     With `check`, crit first runs the package's plugin tests (crit plugins test, cached by files and environment;
     `plugin_tests` False leaves them out), then the standard serving checks (crit.run.checks.serve_checks), stops the
     engine, keeps their report as candidates/ID/logs/serve-check-ATTEMPT.json and records a functional check per case:
@@ -306,24 +261,23 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
     external = candidate_spec(folder) is not None
     with attempt.running() as log:
         tested = _plugin_tests(folder, log) if check and plugin_tests and not external else []
+        variables = dict(variables or {})
+        if check and not external:
+            # Every host the check starts probes its Core steps (a warm start's and a reload's too): the full-context
+            # check reads the probe of the host it serves on, and a check whose first start was cold serves on the
+            # second.
+            from crit_core.native import STEP_PROBE
+            variables[STEP_PROBE] = "1"
         # With --check crit serve's own bound on a request is the attempt's deadline, as for Eval: the full-context
         # check's prefill can outlast any fixed one, and each check bounds its own requests (checks.CHECK_SECONDS).
-        # The engine loads as crit serve loads it (crit_api.cli.captures): ready before its round captures, which
-        # Served waits for before any request (Served.warmed), its first request's check answers kept for its later
-        # starts (crit_core.engine.kept_checks). Loaded with the captures in the load (Eval's way), every start ran
-        # all its warm requests again, and start_time judged a start no served engine makes: 47 s for an engine crit
-        # serve starts in 25.
-        served = serving(store, run_id, candidate_id, attempt, kv_tokens, log, "crit run serve",
-                         environment={"CRIT_CAPTURES": os.environ.get("CRIT_CAPTURES") or "background"},
+        served = serving(store, run_id, candidate_id, attempt, kv_tokens, log, "crit run serve", variables=variables,
                          **({"timeout": min(86400, max(1.0, remaining(attempt.deadline_at)))} if check else {}),
                          address=(host, port))
-        # Every host the check starts probes its Core steps (a warm start's and a reload's too): the full-context
-        # check reads the probe of the host it serves on, and a check whose first start was cold serves on the second.
-        with served.until(attempt.deadline_at), _probed(check and not external):
+        with served.until(attempt.deadline_at):
             engine, _, bound = served.open()
             log(f"Serving {run_id}/{candidate_id} (not sealed, {attempt.id}) at http://{host}:{bound}/v1; Ctrl+C stops")
             if ready is not None:
-                ready(bound)
+                ready(served, bound)
             if check and not external and served.starts and served.starts[-1].get("cold"):
                 # The first start built kernels or plugin files: one more in a fresh host is the warm start every
                 # later one is, which the check judges (checks.start_item).
@@ -451,24 +405,6 @@ def _close_check(served, engine, log):
                 "detail": f"closing the engine failed: {type(error).__name__}: {error}"[:2000]}
     served.closed(engine)
     return close_item(served.closes, log)
-
-
-@contextmanager
-def _probed(on):
-    """With `on`, the engine host started in the block probes its Core steps (crit_core.native.STEP_PROBE): the host
-    process inherits the environment it starts with."""
-    from crit_core.native import STEP_PROBE
-    before = os.environ.get(STEP_PROBE)
-    if on:
-        os.environ[STEP_PROBE] = "1"
-    try:
-        yield
-    finally:
-        if on:
-            if before is None:
-                os.environ.pop(STEP_PROBE, None)
-            else:
-                os.environ[STEP_PROBE] = before
 
 
 def _plugin_tests(folder, log):

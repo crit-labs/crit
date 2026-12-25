@@ -7,11 +7,12 @@ seconds_per_token for each token a row of it emits, if it names one. A row's all
 goes to the sampler with the row's params. With prompt_cache it keeps that many ended requests' sequences in Core's
 prompt cache (crit_plugins.prompt_cache): a request that allows it and begins as one of them did prefills only the
 rest, and reports the prefix it reused."""
-import json
 from pathlib import Path
 import time
 
 from crit_core.batch import DECODE, PREFILL, StepLayout, step_item
+from crit_core.model import open_model
+from crit_core.model.config import text_section
 from crit_core.native import Scores, StepResult
 from crit_plugins import StepBatch
 from crit_plugins.prompt_cache import PromptCache
@@ -49,13 +50,12 @@ class ToyModel:
         self.drafts = parts.get("drafter") is not None
         self.width = int(getattr(parts.get("drafter"), "tokens_per_round", 2)) if self.drafts else 1
         self.per_token = float(getattr(parts["attention"], "seconds_per_token", 0.0))
-        config = getattr(context, "config", None) or {}
-        text = config.get("text_config") or {}
-        self.vocabulary = int(text.get("vocab_size") or config.get("vocab_size") or options["vocabulary"])
+        config = text_section(getattr(context, "config", None) or {})
+        self.vocabulary = int(config.get("vocab_size") or options["vocabulary"])
         self.context = int(getattr(context, "context_tokens", None) or options["context"])
         model = getattr(context, "model", None)
-        generation = Path(model) / "generation_config.json" if isinstance(model, (str, Path)) else None
-        eos = json.loads(generation.read_text(encoding="utf-8")).get("eos_token_id") if generation and generation.is_file() else []
+        generation = open_model(model).json("generation_config.json") if isinstance(model, (str, Path)) else None
+        eos = (generation or {}).get("eos_token_id")
         self.stops = sorted(set(eos if isinstance(eos, list) else [eos])) if eos is not None else []
         if self.skip != "placement":
             parts["placement"].plan({"toy.table": 4 * self.vocabulary}, {"device": 1 << 40, "host": 1 << 40})

@@ -1,5 +1,5 @@
 """The slow-but-correct fallback: a stateless block crit has no technique for, run through the checkpoint's own
-transformers module inside a crit engine (evidence: fallback-design.md).
+transformers module inside a crit engine.
 
 A layout names it like any block: "ffn": {"block": "transformers"} for every FFN, or {"block": "auto", "routed":
 "transformers"} for the routed layers alone; spec "module" names the module of the decoder layer it runs (default
@@ -100,6 +100,9 @@ class TransformersBlock:
         return {"decode": "repeatable", "prompt": "repeatable"}
 
     def forward(self, h, ctx):
+        return ctx.compute(self._rows, h)
+
+    def _rows(self, h):
         torch = self.m.torch
         rows = h.to(torch.bfloat16)
         with torch.no_grad():

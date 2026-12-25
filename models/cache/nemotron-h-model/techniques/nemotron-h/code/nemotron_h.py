@@ -177,8 +177,7 @@ class NopeAttention(Attention):
         k = qkv[:, width:width + kv].reshape(t, self.kv_heads, self.head_dim)
         v = qkv[:, width + kv:].reshape(t, self.kv_heads, self.head_dim)
         if self.q_norm is not None:
-            q = m.norms.rms_norm(q.contiguous(), self.q_norm, m.eps)
-            k = m.norms.rms_norm(k.contiguous(), self.k_norm, m.eps)
+            q, k = m.norms.rms_norm(q, self.q_norm, m.eps), m.norms.rms_norm(k, self.k_norm, m.eps)
         return q.contiguous(), k.contiguous(), v.contiguous(), None
 
 
@@ -227,7 +226,7 @@ class LatentMoE(MoE):
 
     def forward(self, h, ctx):
         torch, m = self.m.torch, self.m
-        ids, weights = m.router.select(ctx.mm(h, self.router).float(), self.top, bias=self.bias)
+        ids, weights = m.router.select(ctx.mm(h, self.router), self.top, bias=self.bias)
         if self.latent_in is None:
             out = self.routed(h, ids, weights, ctx).to(h.dtype)
         else:
@@ -238,7 +237,7 @@ class LatentMoE(MoE):
             return out
         up = torch.relu(ctx.mm(h, self.shared_up).float())
         shared = ctx.mm((up * up).to(h.dtype), self.shared_down)
-        return (out.float() + shared.float()).to(h.dtype)
+        return m.norms.gated_add(out, shared, out_dtype=h.dtype)
 
 
 class Nothing:

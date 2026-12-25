@@ -40,7 +40,6 @@ each written at p % R and p % R + R so any window reads as one span); a prompt's
 (prompt), into the session, and copied into the slot it decodes in (seed_session)."""
 import json
 from collections.abc import Mapping
-from pathlib import Path
 
 from ..template import draft_cache
 from ..template.draft_cache import FeatureCache, columns, ring, spots, span   # noqa: F401 - the ring's helpers
@@ -72,10 +71,7 @@ def config_of(model, spec):
     if not key:
         raise ValueError("model-template: a block drafter's layout entry names the model config's key that holds the "
                          "drafter's config (draft.config)")
-    found = model.setting(key) or (getattr(model.config, "raw", None) or {}).get(key)
-    folder = getattr(model.ck, "folder", None)
-    if not found and folder is not None and (Path(folder) / "config.json").is_file():   # a multimodal config's root
-        found = json.loads((Path(folder) / "config.json").read_text(encoding="utf-8")).get(key)
+    found = model.setting(key)   # the text section's, else the root's
     if isinstance(found, str):
         found = json.loads(found)
     if isinstance(found, Mapping):

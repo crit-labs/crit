@@ -322,15 +322,8 @@ class RoundSamplerTests(PluginTestCase):
                 v = view(torch, rows, width, "greedy", "cuda", logprobs=top)
                 logits = torch.zeros(rows, width + 1, vocab, device="cuda")
                 tokens = torch.zeros(rows, width + 1, dtype=torch.int64, device="cuda")
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    for _ in range(2):   # the driver's warm-ups
-                        s.logprobs_device(v, logits, tokens)
-                torch.cuda.current_stream().wait_stream(stream)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    s.logprobs_device(v, logits, tokens)
+                captured, = self.assertCapturesAtOnce(lambda: s.logprobs_device(v, logits, tokens))   # captures:sampler
+                graph = captured.graph
                 for trial in range(2):
                     # A model's rows: a long unlikely tail and a few likely tokens, two of them tied.
                     logits.copy_(torch.randn(rows, width + 1, vocab, device="cuda", generator=g) * 2 - 4)
@@ -374,15 +367,9 @@ class RoundSamplerTests(PluginTestCase):
                     v.drafts[:, depth] = s.draft_device(v, draft_logits[depth], depth)
                 s.predictions_device(v, target, v.draft_laws)
 
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                round_()
-                round_()
-            torch.cuda.current_stream().wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                round_()
+                return v.drafts, v.predictions
+            captured, = self.assertCapturesAtOnce(round_)   # captures:sampler
+            graph = captured.graph
             for trial in range(3):
                 for slot, rule in enumerate(RULES):
                     s.stage(slot, RULES[(slot + trial) % len(RULES)])

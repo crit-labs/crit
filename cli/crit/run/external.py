@@ -220,16 +220,15 @@ class External(Served):
     deadline, stop() stops its whole process tree."""
 
     def __init__(self, store, run_id, candidate_id, attempt, kv_tokens, log, name, timeout=600,
-                 address=("127.0.0.1", 0), environment=None):
+                 address=("127.0.0.1", 0), variables=None):
         super().__init__(store, run_id, candidate_id, getattr(attempt, "id", attempt), kv_tokens, log, name, timeout,
-                         address)
+                         address, variables)
         root = store.directory(run_id)
         self.folder = safe_path(root, f"candidates/{candidate_id}")
         self.package = self.folder / "package"
         self.spec = spec_of(read_json(self.package / "configuration.json"))
         self.model_path = load_run(root)["spec"]["model_path"]
         self.server = f"external {run_id}/{candidate_id}"
-        self.environment = dict(environment or {})   # crit's own variables for the engine (kernels: the tracer)
         self.output = self.folder / "logs" / f"engine-{self.attempt}.log"
         if hasattr(attempt, "evidence"):
             attempt.evidence.append(self.output)
@@ -274,7 +273,7 @@ class External(Served):
         self.log(f"external engine: starting {self.candidate_id} at {tokens:,} tokens of context"
                  + (f" ({shown})" if shown else "") + f" on port {self.port}")
         try:
-            tree = ProcessTree(argv, cwd, stream, env=dict(os.environ, **env, **self.environment))
+            tree = ProcessTree(argv, cwd, stream, env={**os.environ, **env, **self.variables})
         except BaseException:
             stream.close()
             raise
@@ -347,13 +346,13 @@ def tail(path, size=2000):
 
 
 def serving(store, run_id, candidate_id, attempt, kv_tokens, log, name, timeout=600, address=("127.0.0.1", 0),
-            environment=None):
+            variables=None):
     """The candidate served under `attempt` (attempt.Attempt): through crit serve for a plugin package, from its launch
-    command for an external candidate. `environment`: crit's own variables for the engine's processes."""
+    command for an external candidate. `variables`: crit's own environment variables for the engine's processes."""
     folder = safe_path(store.directory(run_id), f"candidates/{candidate_id}")
     if candidate_spec(folder) is None:
-        return Served(store, run_id, candidate_id, attempt.id, kv_tokens, log, name, timeout, address, environment)
-    served = External(store, run_id, candidate_id, attempt, kv_tokens, log, name, timeout, address, environment)
+        return Served(store, run_id, candidate_id, attempt.id, kv_tokens, log, name, timeout, address, variables)
+    served = External(store, run_id, candidate_id, attempt, kv_tokens, log, name, timeout, address, variables)
     served.deadline_at = attempt.deadline_at
     return served
 
@@ -393,11 +392,11 @@ def kernels(store, run_id, candidate_id, seconds=None, nvcc=None):
             from crit_eval.limits.kernels import analyze, build, read_traces
             with tempfile.TemporaryDirectory() as directory:
                 library = build(toolkit, directory)
-                environment = {"CUDA_INJECTION64_PATH": str(library), "CRIT_KTRACE_DIR": directory,
-                               "CRIT_KTRACE_BACKEND": "cuda"}
+                tracer = {"CUDA_INJECTION64_PATH": str(library), "CRIT_KTRACE_DIR": directory,
+                          "CRIT_KTRACE_BACKEND": "cuda"}
                 served = serving(store, run_id, candidate_id, attempt, run["spec"]["hardware_constraints"]["kv_tokens"],
                                  log, "The trace", timeout=min(86400, max(1.0, remaining(attempt.deadline_at))),
-                                 environment=environment)
+                                 variables=tracer)
                 # Marks on the tracer's own clock (CUPTI's, which its kernel records carry), read in this process
                 # through the library the engine loads: the host's realtime clock drifts from it by milliseconds.
                 now, clock = _tracer_clock(library)

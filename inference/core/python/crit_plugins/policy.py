@@ -119,8 +119,8 @@ def carried(function):
 
 
 # The paths a round driver can take through the model's step() instead of a captured graph: decode rounds
-# (crit_plugins.rounds) and prompt chunks (crit_plugins.prompt_graphs).
-PLAIN_PATHS = ("rounds", "prompts")
+# (crit_plugins.rounds), prompt chunks (crit_plugins.prompt_graphs) and the passes of a model that decodes canvases.
+PLAIN_PATHS = ("rounds", "prompts", "canvases")
 _told = set()   # the paths whose plain steps were reported on stderr
 
 

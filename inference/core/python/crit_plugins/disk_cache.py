@@ -192,15 +192,15 @@ atexit.register(flush_touches)
 
 
 class Writes:
-    """Kept files written on a thread of their own, one after another, so a load goes on while they are written (a
-    MoE model's expert stores and re-encoded trunk matrices were seconds of its first start, written on the loading
-    thread). put(path, write) queues write(temporary), which fills `path`'s temporary file (and the files beside it
-    that admit() took), and the temporary then replaces `path`: a reader finds the file whole or not at all. A write
-    that fails leaves no temporary, and the file is forgotten (forget). put() waits while `queued` writes are pending
-    (each holds its bytes in memory). Each file's write-back starts once it is written, and once nothing is queued
-    the files written are synced and dropped from the OS's page cache (where it takes such advice): a first start's
-    19 GiB of kept files stayed in host memory beside the engine that read them. wait() returns once every write put
-    is done; close() ends the thread after them, as the interpreter's exit does."""
+    """Kept files written on a thread of their own, one after another, so a load goes on while they are written (a MoE
+    model's expert stores and re-encoded trunk matrices were seconds of its first start, written on the loading thread).
+    put(path, write) queues write(temporary), which fills `path`'s temporary file (and the files beside it that admit()
+    took), and the temporary then replaces `path`: a reader finds the file whole or not at all. A write that fails
+    leaves no temporary, and the file is forgotten (forget). put() waits while `queued` writes are pending (each holds
+    its bytes in memory; 0: it never waits). Each file's write-back starts once it is written, and once nothing is
+    queued the files written are synced and dropped from the OS's page cache (where it takes such advice): a first
+    start's 19 GiB of kept files stayed in host memory beside the engine that read them. wait() returns once every write
+    put is done; close() ends the thread after them, as the interpreter's exit does."""
 
     def __init__(self, name, queued=3):
         self.name, self.queued = name, int(queued)

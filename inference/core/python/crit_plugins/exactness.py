@@ -109,6 +109,13 @@ def keeps(phase, level, asked):
     return phase_rank(phase, level) >= phase_rank(phase, asked)
 
 
+def lowest(stated):
+    """The lowest level per phase that any of `stated` ({phase: level or None} each) names; None for a phase none
+    does."""
+    found = {phase: [levels[phase] for levels in stated if levels.get(phase) is not None] for phase in PHASES}
+    return {phase: min(levels, key=LEVELS.index) if levels else None for phase, levels in found.items()}
+
+
 def check_mode(mode):
     """The quality mode, or ValueError where it is not one of QUALITY_MODES."""
     if mode not in QUALITY_MODES:
@@ -166,4 +173,4 @@ def short_of(levels, name):
 
 __all__ = ["COMPUTES_NO_ROWS", "DEFAULT_EXACTNESS", "DEFAULT_QUALITY_MODE", "EXACTNESS_SETTINGS", "LEVELS", "PHASES",
            "QUALITY_MODES", "SETTING_LEVELS", "UNRECORDED_EXACTNESS", "check_mode", "check_setting", "computes_rows", "keeps", "label",
-           "phase_rank", "rank", "setting", "short_of", "unstated"]
+           "lowest", "phase_rank", "rank", "setting", "short_of", "unstated"]

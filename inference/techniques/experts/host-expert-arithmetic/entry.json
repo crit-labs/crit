@@ -1,7 +1,7 @@
 {
   "id": "host-expert-arithmetic",
   "category": "experts",
-  "summary": "Block-scaled expert rows (NVFP4, MXFP4, MXFP8, MXINT8, INT4 or an engine's own format) on any CPU in a declared operation order that a CUDA, HIP or Metal kernel reproduces bit for bit; and integer block rows (4-bit weights against per-block quantized activations) exact on every processor at integer speed",
+  "summary": "Block-scaled expert rows (NVFP4, MXFP4, MXFP8, MXINT8, INT4 or an engine's own format) on any CPU in a declared operation order that a device kernel written to it reproduces bit for bit; and integer block rows (4-bit weights against per-block quantized activations) exact on every processor at integer speed",
   "implementation_status": "native_source",
   "implementation_scope": "C++20 scalar oracle; a portable vector path any compiler vectorizes for its CPU (Arm, x86, RISC-V), compiled again with AVX2 and AVX-512 on x86; hand-written AVX2 and AVX-512F paths for NVFP4; 4- or 8-bit codes, 16 or 32 per block, any element table, E4M3 and E8M0 scale decoders and a scale hook; 1-8 tokens per call; exact Python FP32 reference for NVFP4. Expert composition, activations, threading and the CPU share remain engine supplied.",
   "agent_guidance": {
@@ -14,13 +14,12 @@
       "Scalar oracle, a portable compiler-vectorized path for every CPU and format, and AVX2 / AVX-512F paths for NVFP4, all bitwise equal, chosen by run-time CPU feature detection",
       "Row interleaving that keeps every row's arithmetic and any thread split bit-identical",
       "E4M3 and E8M0 scale decoders and a hook for checkpoint-specific scale encodings",
-      "dot_row_halving_format and dot_row_block_format<lanes, bits, block> for CUDA and HIP from one header, with explicit rounding intrinsics and a matching shuffle tree; the same functions in Metal",
       "Exact Python FP32 reference using crit's NVFP4 codec",
-      "Integer block rows (host_int.h): 4-bit weights against activations quantized per block (E2M1 x 2 or INT8), exact block sums on any processor and one declared FP32 step, so the CPU rows (AVX-512 VNNI, AVX2), the device rows and crit's kernel int-block-experts gives the same bits at integer speed; declared quantizers, exp, SiLU and SwiGLU; an interleaved host layout for the CPU"
+      "Integer block rows (host_int.h): 4-bit weights against activations quantized per block (E2M1 x 2 or INT8), exact block sums on any processor and one declared FP32 step, so the CPU rows (AVX-512 VNNI, AVX2), the torch rows and crit's kernel int-block-experts give the same bits at integer speed; declared quantizers, exp, SiLU and SwiGLU; an interleaved host layout for the CPU"
     ],
     "engine_supplies": [
       "Expert composition (projections, activation, routing weight) with activations that match bitwise on both processors",
-      "A device kernel declaring the same order, checked against the oracle on the target device (the HIP and Metal versions are not run in crit's tests)",
+      "A device kernel declaring the same order, checked against the oracle on the target device (crit's int-block-experts for the integer block rows)",
       "Its scale decoder and the post factor exactly as the device applies them",
       "Worker threads and a CPU share chosen by measured dispatch on the target machine"
     ],
@@ -33,7 +32,7 @@
     "adapt": [
       "Row interleaving, threading, token batch and scale caching",
       "Hand-written paths for other ISAs or formats that match the oracle bitwise",
-      "Additional declared orders added to oracle, portable path, SIMD paths, device functions and fixtures together"
+      "Additional declared orders added to oracle, portable path, SIMD paths, device kernel and fixtures together"
     ]
   },
   "path": "inference/techniques/experts/host-expert-arithmetic/README.md",

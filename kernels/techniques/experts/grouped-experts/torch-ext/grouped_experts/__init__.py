@@ -33,9 +33,7 @@ bundles with or without input scales): the same FP4 MMAs at a scale of each rout
 An "fp4" call of at most LAYER_ROUTES routes in decode items runs its plan, operands, gate/up and down rows as one
 persistent launch (fp4_layer: tasks taken by the device's resident blocks, a row tile waiting only on what it reads),
 the same bits as the three launches it replaces, unless CRIT_PERSISTENT is "0" (the kernel core's switch, read at each
-call). Such a call may route its tokens itself (route_outputs' route=, where routes_in_layer): every block computes the
-call's top-k from the router's logits by topk-routing's rule (the kernel core's route_row: the same ids and weights bit
-for bit) and block 0 writes ids and weights out for the combine, so no route launch runs before it.
+call).
 """
 import math
 import os
@@ -47,7 +45,7 @@ from ._ops import ops
 
 __all__ = ["ACTIVATIONS", "ARITHMETICS", "COMBINE_ADDS", "caps_layout", "FORMATS", "LAYER_ROUTES", "MAX_EXPERTS",
            "MAX_ITEMS", "SMALL_PLAN", "Workspace", "combine", "forward", "fp4_available", "fp8_available",
-           "quantize_e2m1x2", "route_outputs", "routes_in_layer", "runs_layer", "width_for"]
+           "quantize_e2m1x2", "route_outputs", "runs_layer", "width_for"]
 
 FORMATS = {"bf16": 0, "fp8:channel": 1, "fp8:block": 2, "nvfp4": 3, "int4": 4, "mxfp4": 5, "int4_zp": 6, "mxfp8": 7}
 _FORMAT_NAMES = {code: name for name, code in FORMATS.items()}   # kernel.json's formats, which a build compiles
@@ -128,8 +126,11 @@ class Workspace:
         self.y = self._rows("y", routes, hidden, torch.bfloat16 if half else torch.float32)
         self.ones = torch.ones(routes, **ints) if routes > SMALL_PLAN and experts > COUNT_EXPERTS else None
         self.hidden, self.inter, self.device, self._declared, self.xa = hidden, inter, device, None, None
-        self._fp4 = self._fp8 = self._sync = None
+        self._fp4 = self._fp8 = None
         self._fp4_rows = {}
+        # Every layer launch reads these and leaves them zero, so they are made here: a first launch may be a captured
+        # one, and what is made in a capture lies where other graphs write.
+        self._sync = torch.zeros(LAYER_SYNC, **ints)
 
     def declared(self, layout):
         """The declared arithmetic's buffers (made at its first call): quantized inputs and intermediate, gate/up rows."""
@@ -155,10 +156,7 @@ class Workspace:
         return self._fp4
 
     def layer_sync(self):
-        """The layer launch's ints (made zero at its first call; every launch leaves them zero): the workspace's own,
-        never shared rows."""
-        if self._sync is None:
-            self._sync = torch.zeros(LAYER_SYNC, dtype=torch.int32, device=self.device)
+        """The layer launch's ints, zero between calls: the workspace's own, never shared rows."""
         return self._sync
 
     def fp4_rows(self, terms):
@@ -192,12 +190,6 @@ def runs_layer(ws):
     return (hasattr(ws, "layer_sync") and ws.width == 8 and not getattr(ws, "tile", False) and
             not getattr(ws, "half", False) and
             ws.routes <= LAYER_ROUTES and os.environ.get("CRIT_PERSISTENT", "1") != "0")
-
-
-def routes_in_layer(ws, arithmetic):
-    """Whether a call on ws at `arithmetic` routes its tokens in its own launch (route_outputs' route=): an "fp4" call
-    that runs as one launch (runs_layer)."""
-    return arithmetic == "fp4" and runs_layer(ws)
 
 
 def _flat(ids, ws):
@@ -253,39 +245,32 @@ def _plan(ids, slots, ws):
 
 ARITHMETICS = ("tensor", "declared", "fp4", "fp4-row", "fp4-row2", "fp8")
 ROW_TERMS = {"fp4-row": 1, "fp4-row2": 2}   # FP4 at each route's own scale: its operands' terms
-_probed = {}
 
 
-def _probe(kind, device):
-    device = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
-    key = (kind, str(device))
-    if key not in _probed:
-        with torch.cuda.device(device):
-            _probed[key] = bool(ops.fp4_available() if kind == "fp4" else ops.fp8_available())
-    return _probed[key]
+def _on(device):
+    return torch.cuda.device(torch.cuda.current_device() if device is None else device)
 
 
 def fp4_available(device=None):
     """Whether this build multiplies on the device's block-scaled FP4 tensor cores (arithmetic "fp4": its code for
     the device has mma.sync kind::mxf4nvf4, the sm_120 family's specific targets)."""
-    return _probe("fp4", device)
+    with _on(device):
+        return bool(ops.fp4_available())
 
 
 def fp8_available(device=None):
     """Whether this build multiplies on the device's E4M3 tensor cores (arithmetic "fp8": 8.9 on)."""
-    return _probe("fp8", device)
+    with _on(device):
+        return bool(ops.fp8_available())
 
 
-def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor", route=None):
+def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor"):
     """Each planned route's unweighted output row, y [tokens * top][hidden] FP32 (ws.y; rows of skipped routes keep
     what they held). x [tokens][hidden] BF16 contiguous; ids [tokens][top]; store uint8 [slots][bytes]; slots int32
     [experts] or None (expert e in slot e); a4: nvfp4 W4A4 at the bundles' input scales. arithmetic: "tensor" (BF16
     tensor cores, every format), "declared" (crit's integer block order, the CPU tier's bits: nvfp4 W4A4, int4 W4A8)
     "fp4" (nvfp4 W4A4 on the FP4 tensor cores, a4 implied) or "fp8" (fp8 W8A8 on the E4M3 tensor cores): see the
-    module's docstring. route=(logits, bias, rule, weights): the call routes its tokens itself, where
-    routes_in_layer(ws, arithmetic): logits [tokens][experts] FP32, BF16 or FP16 rows (the router's), bias [experts] FP32
-    or None, rule topk-routing's (softmax, before, renormalize, epsilon, floor, scaling, round), and ids and weights
-    [tokens][top] (int64, FP32) its outputs, written as topk-routing's route() writes them."""
+    module's docstring."""
     if ids.shape != (ws.tokens, ws.top):
         raise ValueError(f"the workspace takes ids [{ws.tokens}][{ws.top}], not {list(ids.shape)}")
     if arithmetic not in ARITHMETICS:
@@ -306,17 +291,6 @@ def route_outputs(x, ids, store, slots, layout, ws, a4=False, arithmetic="tensor
     if ws.width == WIDE and not (arithmetic == "fp4" and wide_fits(layout)):
         raise ValueError("items of 128 routes run the fp4 arithmetic on bundles wide_fits takes")
     run = ops_for(_FORMAT_NAMES.get(int(layout[0]), str(layout[0])))   # a build that compiled the format
-    if route is not None:
-        if not routes_in_layer(ws, arithmetic):
-            raise ValueError("a call routes its tokens itself in the one-launch layer only (routes_in_layer)")
-        logits, bias, rule, weights = route
-        softmax, before, renormalize, epsilon, floor, scaling, round_to = rule
-        f = ws.fp4()
-        run.fp4_layer_routed(logits, bias, int(softmax), int(before), int(renormalize), float(epsilon), float(floor),
-                             float(scaling), int(round_to), ids, weights, slots, x, ws.top, store, list(layout),
-                             ws.item_slot, ws.item_routes, ws.item_count, f["x"], f["xs"], f["h"], f["hs"], ws.y,
-                             ws.layer_sync())
-        return ws.y
     if arithmetic == "fp4" and runs_layer(ws):
         f = ws.fp4()
         run.fp4_layer(_flat(ids, ws), slots, ws.experts, x, ws.top, store, list(layout), ws.item_slot, ws.item_routes,

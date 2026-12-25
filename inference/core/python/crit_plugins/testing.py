@@ -109,17 +109,56 @@ def routing_grid(window=16, widest=64):
 
 
 def long_call(x, projections):
-    """The phase of a projections test's call of x's rows written against the slot's old size rule: a prompt chunk
-    past invariant_rows(projections) rows, decode rows within them. The slot takes the phase as data (matmul's
-    required `prompt`); a test that means a phase of its own passes it."""
+    """The phase of a projections test's call of x's rows written against the slot's old size rule: a prompt chunk past
+    16 rows (or the rows every matrix's decode call takes, where fewer), decode rows within them. The slot takes the
+    phase as data (matmul's required `prompt`); a test that means a phase of its own passes it."""
     from .device import invariant_rows
-    return x.shape[0] > invariant_rows(projections)
+    return x.shape[0] > min(16, invariant_rows(projections))
+
+
+def path_calls(holder):
+    """assertProjectionsRouteByPhase's `record` for a matrix, or a plugin whose matrices share them, that lists its
+    `paths` (crit_plugins.arithmetic): each run of one of them, by its kernel's name in the facts."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def record():
+        calls, paths = [], holder.paths
+
+        def recorded(path):
+            def run(x, *given, **hook):
+                calls.append((path.kernel, x.shape[0]))
+                return path.run(x, *given, **hook)
+            return path._replace(run=run)
+        holder.paths = {phase: tuple(map(recorded, found)) for phase, found in paths.items()}
+        try:
+            yield calls
+        finally:
+            holder.paths = paths
+    return record
 
 
 def long_route_call(ids, experts):
     """The phase of an experts test's call of ids's tokens written against an experts plugin's old size rule: a prompt
     chunk past its max_tokens tokens, decode rows within them (forward's required `prompt`)."""
     return ids.shape[0] > int(experts.options["max_tokens"])
+
+
+class _AtOnce:
+    """An engine's parts whose every plugin provides captures:<slot> (assertCapturesAtOnce)."""
+
+    @staticmethod
+    def facts(slot):
+        return (f"captures:{slot}",)
+
+
+def _tensors(output):
+    """Copies of the tensors a pass returned, in order (a tensor, or tuples, lists and dicts of them; None left out)."""
+    if isinstance(output, dict):
+        output = list(output.values())
+    if isinstance(output, (list, tuple)):
+        return [tensor for part in output for tensor in _tensors(part)]
+    return [] if output is None else [output.clone()]
 
 
 class PluginTestCase(unittest.TestCase):
@@ -233,6 +272,37 @@ class PluginTestCase(unittest.TestCase):
             return "cpu"
         self.skipTest(f"{self.plugin_id()} runs on {', '.join(devices)}, none of which this machine has")
 
+    def cache_folder(self):
+        """A folder of the test's own for the files plugins keep, with a ledger of its own (crit_plugins.disk_cache) and
+        no floor of free disk space. It goes with the test."""
+        import tempfile
+        from unittest import mock
+        from . import disk_cache
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        ledger = mock.patch.dict(os.environ, {disk_cache.LEDGER_ENV: str(Path(folder.name) / "ledger.json"),
+                                              disk_cache.FLOOR_ENV: "0"})
+        ledger.start()
+        self.addCleanup(ledger.stop)
+        self.addCleanup(disk_cache.flush_touches)   # before the ledger's folder goes
+        return Path(folder.name) / "cache"
+
+    def started(self, cache=None, after=None):
+        """What an engine's start gives a plugin that keeps files, as its factory's context (crit_core.engine's
+        LoadContext): the `cache` folder (None: none), the load's reader, which follows the order the start `after` took
+        its files in, and the store of prepared tensors. Both end with the test."""
+        from types import SimpleNamespace
+        from .load_reads import LoadReads
+        from .prepared import Prepared
+        device = self.device()
+        reads = LoadReads(device, device_memory(device))
+        self.addCleanup(reads.finish)
+        if after is not None:
+            reads.follow(after.reads.order())
+        prepared = Prepared(cache, reads)
+        self.addCleanup(prepared.close)
+        return SimpleNamespace(cache=cache, device=device, reads=reads, prepared=prepared)
+
     def assertNoCompileAfter(self, function, *args, **kwargs):
         """function(*args, **kwargs), failing when it compiles a kernel or builds an extension (compiles()): a plugin
         compiles every kernel it calls at load (or at the warm-up its model runs at load), never on a request.
@@ -242,6 +312,37 @@ class PluginTestCase(unittest.TestCase):
         if found:
             self.fail("compiled after load: " + "; ".join(found))
         return result
+
+    def assertCapturesAtOnce(self, *passes, ready=lambda: None):
+        """The fact captures:<slot> (crit_plugins.graphs): each of `passes`, calls of the plugin over tensors made
+        before them, the largest first and none of them run before, is captured in one run of its Python into one graph
+        memory and leaves nothing there but what it returns; then each graph's replay gives an eager run's bits,
+        whichever graph replayed before it. ready() puts the plugin's state back before every run. Give a plugin that
+        nothing has called yet, else a buffer an earlier call made hides one that a captured call makes. Returns the
+        graphs."""
+        import torch
+        from .graphs import Capturing
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA graphs")
+        capturing, runs = Capturing(torch.device("cuda"), "test", _AtOnce(), share_pool=True), []
+
+        def counted(index):
+            runs.append((index, torch.cuda.is_current_stream_capturing()))
+            return passes[index]()
+        found = [capturing.capture(f"call {i}", functools.partial(counted, i), ready) for i in range(len(passes))]
+        self.assertEqual(capturing.raised, {}, "a call raised inside its capture: it ran eagerly and was captured again")
+        self.assertEqual(runs, [(i, True) for i in range(len(passes))], "each call is captured in one run")
+        given = []
+        for _ in range(2):   # each graph after every other
+            for graph in found:
+                ready()
+                graph.graph.replay()
+                given.append(_tensors(graph.output))
+        for index, tensors in enumerate(given):
+            ready()
+            for a, b in zip(tensors, _tensors(passes[index % len(passes)]()), strict=True):
+                self.assertTrue(torch.equal(a, b), f"call {index % len(passes)}: a replay's bits are not an eager run's")
+        return found
 
     def assertImplements(self, assembly=None):
         """The plugin's object in each slot it fills has the slot's interface methods (crit_plugins.slots), and a
@@ -380,20 +481,21 @@ class PluginTestCase(unittest.TestCase):
 
     def assertProjectionsRouteByPhase(self, plugin, matrix, width, record, device="cpu"):
         """Routing conformance of a projections plugin (assertRoutesByPhase): each step of the grid multiplied as a
-        model multiplies it (crit_plugins.device.row_groups: a prompt chunk alone with prompt=True, decode tokens in
-        calls of invariant_rows(plugin) with prompt=False). record() is a context manager over the plugin's kernels
-        that yields a list it appends (label, rows) to, a kernel call each, in the order the calls compute the call's
-        rows (a call whose kernel calls take one label is that label's, padded rows and all). A decode row's kernel never follows its length or the rows beside it; a prompt row's may follow its
-        chunk's length only where the facts do not say row_invariance prompt_rows."""
+        model multiplies it (crit_plugins.row_groups: a prompt chunk alone with prompt=True, decode tokens in calls of
+        the rows a decode call of the matrix takes with prompt=False). record() is a context manager over the plugin's
+        kernels that yields a list it appends (label, rows) to, a kernel call each, in the order the calls compute the
+        call's rows (a call whose kernel calls take one label is that label's, padded rows and all). A decode row's
+        kernel never follows its length or the rows beside it; a prompt row's may follow its chunk's length only where
+        the facts do not say row_invariance prompt_rows."""
         import torch
-        from .device import invariant_rows, row_groups
-        rows = invariant_rows(plugin)
+        from .row_groups import RowGroups
+        rows = RowGroups(plugin)
         facts = plugin.facts() if callable(getattr(plugin, "facts", None)) else {}
 
         def route(batch):
             x = torch.zeros(batch.tokens, width, dtype=torch.bfloat16, device=device)
             labels = []
-            for first, end, prompt in row_groups(batch, rows):
+            for first, end, prompt in rows.calls(matrix, rows.of(batch)):
                 with record() as calls:
                     plugin.matmul(x[first:end], matrix, prompt=prompt)
                 made = [label for label, n in calls for _ in range(n)]
@@ -406,20 +508,41 @@ class PluginTestCase(unittest.TestCase):
         vary = () if (facts.get("row_invariance") or {}).get("prompt_rows") else (PREFILL,)
         return self.assertRoutesByPhase(route, vary=vary, device=device)
 
-    def assertKeepsRows(self, plugin):
-        """The projections plugin's matmul keeps each row's bits whatever rows share a call of up to
-        crit_plugins.device.invariant_rows(plugin) rows (DECODE_ROWS, or the facts' row_invariance rows, up to 32 here),
-        on a BF16 matrix, every plugin's format; where its facts say row_invariance prompt_rows, in calls of more
-        rows than that (prompt rows: slices of a long call against the call); and where they say prompt_exact, a long
-        call's rows equal the same rows alone (a prompt row has its decode row's bits)."""
+    def assertPathsCompute(self, paths, matrix, columns, rows=70):
+        """A matrix's `paths` (crit_plugins.arithmetic: {phase: its paths}, over rows of `columns` values) compute what
+        they say, which the matrix's routing, its facts and its level are read off: a path whose order is named gives
+        every row the bits of the row alone, whatever rows share its run, and paths of one Arithmetic give a row the
+        same bits, in BF16 and in FP32."""
         import torch
-        from .device import invariant_rows
+        x = torch.randn(rows, columns, generator=torch.Generator().manual_seed(9)).to(self.device(), torch.bfloat16)
+        found = {}
+        for phase, path, dtype in ((phase, path, dtype) for phase in paths for path in paths[phase]
+                                   for dtype in (None, torch.float32) if path.arithmetic.order is not None):
+            alone = torch.cat([path.run(x[r:r + 1].clone(), matrix, dtype) for r in range(rows)])
+            most = min(rows, path.rows or rows)
+            for first, count in ((0, most), (rows - most, most), (5, most // 2 or 1)):
+                if not torch.equal(path.run(x[first:first + count].clone(), matrix, dtype), alone[first:first + count]):
+                    self.fail(f"{self.plugin_id()}: {phase} rows on {path.kernel} have other bits in a run of {count} "
+                              f"than alone ({dtype}), and its arithmetic names an order: {path.arithmetic}")
+            kernel, same = found.setdefault((path.arithmetic, dtype), (path.kernel, alone))
+            if not torch.equal(alone, same):
+                self.fail(f"{self.plugin_id()}: {path.kernel} and {kernel} give a row other bits ({dtype}) and name "
+                          f"one arithmetic: {path.arithmetic}")
+
+    def assertKeepsRows(self, plugin):
+        """The projections plugin's matmul keeps each row's bits whatever rows share a decode call of up to the rows it
+        takes (crit_plugins.row_groups: DECODE_ROWS, or what the plugin says of the matrix or in its facts, up to 64
+        here), on a BF16 matrix, every plugin's format; where its facts say row_invariance prompt_rows, whatever rows
+        share a prompt chunk (slices of a long one against it); and where they say prompt_exact, a long chunk's rows
+        equal the same rows decoded alone."""
+        import torch
+        from .row_groups import RowGroups
         device = self.device()
         generator = torch.Generator().manual_seed(9)
         matrix = plugin.load({"weight": torch.randn(48, 256, generator=generator).to(device) * 0.05}, "bf16")
         x = torch.randn(300, 256, generator=generator).to(device).to(torch.bfloat16)
         facts = plugin.facts() if callable(getattr(plugin, "facts", None)) else {}
-        most = min(32, invariant_rows(plugin))
+        most = min(64, RowGroups(plugin).most(matrix))
         for out_dtype in (None, torch.float32):
             alone = [plugin.matmul(x[r:r + 1].clone(), matrix, out_dtype, prompt=False)[0] for r in range(most)]
             for rows in range(2, most + 1):

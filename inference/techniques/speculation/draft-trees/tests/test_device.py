@@ -42,6 +42,23 @@ class DeviceTreeTests(PluginTestCase):
     def test_it_provides_draft_and_verify_device(self):
         self.assertImplements(self.assemble(facts=FACTS))
 
+    def test_a_tree_and_its_walk_are_captured_at_once(self):
+        # captures:drafter and captures:verifier
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        torch = __import__("torch")
+        trees = self.assemble(options={"depth": 3, "branch": 3, "beam": 2}, facts=FACTS)["drafter"]
+        trees.reserve(3, 8, 20, "cuda")
+        head, view = Head(torch, "cuda"), self.view(torch, 3, 8)
+        chosen = torch.arange(27, device="cuda").view(3, 9) % 20
+
+        def round_():
+            trees.draft(view, head)
+            view.predictions.copy_(chosen)
+            trees.accept_device(view)
+            return view.drafts, view.tree_parents, view.emitted, view.n_emitted, view.tree_path
+        self.assertCapturesAtOnce(round_)
+
     def test_device_trees_and_walks_are_the_host_ones(self):
         torch = __import__("torch") if self.device() else None
         trees = self.assemble(options={"depth": 3, "branch": 3, "beam": 2}, facts=FACTS)["drafter"]

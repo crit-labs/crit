@@ -1,7 +1,7 @@
-// The device parts mma-rows' two tiles share (decode_tile.cuh's decode tile for 1 to 64 rows, prompt_tile.cuh's prompt
-// tile for any number of rows): the value decoders, a step's weights in registers (Row), the activations' B
-// fragments, the MMA, programmatic dependent launch, the quantizers' value functions and a finished sum's scales.
-// One definition, so both tiles feed every MMA the same operands and finish every sum with the same instructions.
+// The device parts mma-rows' tiles share (row_tile.cuh's decode rows, prompt_tile.cuh's and fp4_prompt.cu's prompts):
+// the value decoders, a step's weights in registers (Row), the activations' B fragments, the MMA, programmatic
+// dependent launch, the activations' quantizers and a finished sum's scales. One definition, so the tiles feed every
+// MMA the same operands and finish every sum with the same instructions.
 //
 // The decoders, the block-scale layout, the MMA, cp.async, programmatic dependent launch and the NaN-propagating
 // maximum are the kernel core's (kernels/core: crit_kcore/formats.cuh, mma.cuh, load.cuh, reduce.cuh), the same
@@ -9,6 +9,7 @@
 #pragma once
 #include "mma_rows.h"
 
+#include "crit_kcore/epilogue.cuh"
 #include "crit_kcore/formats.cuh"
 #include "crit_kcore/load.cuh"
 #include "crit_kcore/mma.cuh"
@@ -27,6 +28,8 @@ constexpr float kRcp6 = 1.0f / 6.0f;
 
 using crit::kcore::bf16_hi;
 using crit::kcore::bf16_lo;
+using crit::kcore::ldg16;
+using crit::kcore::ldg16_once;
 using crit::kcore::scale_offset;
 using crit::kcore::word_of;
 __device__ __forceinline__ uint32_t bf16x2(float lo, float hi) { return crit::kcore::pack_bf16x2(lo, hi); }
@@ -43,6 +46,10 @@ __device__ __forceinline__ uint32_t fp8_pair(uint32_t two, float scale) {
   return SCALED ? bf16x2(f.x * scale, f.y * scale) : bf16x2(f.x, f.y);
 }
 
+// The formats with an FP32 scale a matrix row, applied after the sum.
+template <int WF>
+constexpr bool kRowScaled = WF == kNvfp4 || WF == kFp8;
+
 // One matrix row's kLaneBytes contiguous bytes a lane reads a step (the four lanes of a quad read 4 x kLaneBytes of the
 // row in a run), in SUBS sub-steps of 32 values: the step from `base` covers [base, base + 128 SUBS), the lane of quad
 // position tig its 32 SUBS values from base + 32 SUBS tig, sub-step q the 32 from there + 32 q. pairs(q, out)
@@ -51,8 +58,11 @@ __device__ __forceinline__ uint32_t fp8_pair(uint32_t two, float scale) {
 template <int WF>
 struct Row;
 
-__device__ __forceinline__ uint4 load16(const uint8_t* p, bool valid) {
-  return valid ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0u, 0u, 0u, 0u);
+// 16 bytes of a matrix; ONCE: no other CTA of the call reads them, and they may leave the caches first.
+template <bool ONCE>
+__device__ __forceinline__ uint4 weights16(const void* at, bool inside) {
+  if constexpr (ONCE) return ldg16_once(at, inside);
+  else return ldg16(at, inside);
 }
 
 template <>
@@ -60,13 +70,14 @@ struct Row<kNvfp4> {
   static constexpr int SUBS = kLaneBytes / 16;
   uint4 c[SUBS];
   uint32_t sc[SUBS];   // each sub-step's two E4M3 block scales
+  template <bool ONCE>
   __device__ __forceinline__ void load(const Problem& p, int n, int base, int tig) {
     const uint8_t* row = p.w + (size_t)n * (p.K >> 1);
 #pragma unroll
     for (int q = 0; q < SUBS; ++q) {
       const int k = base + 32 * (SUBS * tig + q);
       const bool inside = k < p.K;
-      c[q] = load16(row + (k >> 1), inside);
+      c[q] = weights16<ONCE>(row + (k >> 1), inside);
       sc[q] = inside ? __ldg(reinterpret_cast<const uint16_t*>(p.scales + scale_offset(n, k >> 4, p.K >> 4, p.ct)))
                      : 0u;
     }
@@ -92,13 +103,14 @@ template <>
 struct Row<kFp8> {
   static constexpr int SUBS = kLaneBytes / 32;
   uint4 c[2 * SUBS];
+  template <bool ONCE>
   __device__ __forceinline__ void load(const Problem& p, int n, int base, int tig) {
     const uint8_t* row = p.w + (size_t)n * p.K;
 #pragma unroll
     for (int q = 0; q < SUBS; ++q) {
       const int k = base + 32 * (SUBS * tig + q);
-      c[2 * q] = load16(row + k, k < p.K);
-      c[2 * q + 1] = load16(row + k + 16, k < p.K);
+      c[2 * q] = weights16<ONCE>(row + k, k < p.K);
+      c[2 * q + 1] = weights16<ONCE>(row + k + 16, k < p.K);
     }
   }
   __device__ __forceinline__ void quad(int q, int w, uint32_t* out) const {
@@ -125,13 +137,14 @@ struct Row<kMxfp8> {
   static constexpr int SUBS = kLaneBytes / 32;
   uint4 c[2 * SUBS];
   uint32_t mx[SUBS];   // each sub-step's E8M0 exponent
+  template <bool ONCE>
   __device__ __forceinline__ void load(const Problem& p, int n, int base, int tig) {
     const uint8_t* row = p.w + (size_t)n * p.K;
 #pragma unroll
     for (int q = 0; q < SUBS; ++q) {
       const int k = base + 32 * (SUBS * tig + q);
-      c[2 * q] = load16(row + k, k < p.K);
-      c[2 * q + 1] = load16(row + k + 16, k < p.K);
+      c[2 * q] = weights16<ONCE>(row + k, k < p.K);
+      c[2 * q + 1] = weights16<ONCE>(row + k + 16, k < p.K);
       mx[q] = k < p.K ? __ldg(p.scales + (size_t)n * (p.K >> 5) + (k >> 5)) : 127u;
     }
   }
@@ -160,13 +173,14 @@ template <>
 struct Row<kBf16> {
   static constexpr int SUBS = kLaneBytes / 64;
   uint4 c[4 * SUBS];
+  template <bool ONCE>
   __device__ __forceinline__ void load(const Problem& p, int n, int base, int tig) {
 #pragma unroll
     for (int q = 0; q < SUBS; ++q) {
       const int k = base + 32 * (SUBS * tig + q);
       const uint8_t* at = p.w + ((size_t)n * p.K + k) * 2;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) c[4 * q + i] = load16(at + 16 * i, k < p.K);
+      for (int i = 0; i < 4; ++i) c[4 * q + i] = weights16<ONCE>(at + 16 * i, k < p.K);
     }
   }
   __device__ __forceinline__ void quad(int q, int w, uint32_t* out) const {
@@ -198,6 +212,7 @@ struct Row<kInt4Zp> {
   static constexpr int SUBS = kLaneBytes / 16;
   uint4 c[SUBS];
   uint32_t sz[SUBS];   // each sub-step's FP16 scale bits, its zero point at bits 16 and up
+  template <bool ONCE>
   __device__ __forceinline__ void load(const Problem& p, int n, int base, int tig) {
     const uint8_t* row = p.w + (size_t)n * (p.K >> 1);
     const int groups = p.K / p.group;
@@ -205,7 +220,7 @@ struct Row<kInt4Zp> {
     for (int q = 0; q < SUBS; ++q) {
       const int k = base + 32 * (SUBS * tig + q);
       const bool inside = k < p.K;
-      c[q] = load16(row + (k >> 1), inside);
+      c[q] = weights16<ONCE>(row + (k >> 1), inside);
       const size_t at = (size_t)n * groups + (inside ? k / p.group : 0);
       sz[q] = inside ? uint32_t(__ldg(reinterpret_cast<const uint16_t*>(p.scales) + at)) |
                            (uint32_t(__ldg(p.zeros + at)) << 16)
@@ -223,23 +238,26 @@ struct Row<kInt4Zp> {
   }
 };
 
-// A token's B fragments for a sub-step: its 32 values [kb, kb + 32) as 16 BF16 pairs (word i: values 2i, 2i + 1);
-// zeros for a token past M or a sub-step past K.
-__device__ __forceinline__ void act_frags(const Problem& p, const __nv_bfloat16* x, int tok, int kb, bool inside,
-                                          uint32_t (&b)[16]) {
-  if (tok >= p.M || !inside) {
+// The 64 bytes of an activation row a lane multiplies: of the quad's four runs, the first from byte `first`, `stride`
+// bytes from one to the next, run t for lane t; zeros past byte `end` and where the row is not `here`. Each lane reads
+// its own, up to four cache lines a load of the quad; or (LINE) the four read a run a load, one line, and exchange its
+// pieces.
+template <bool LINE>
+__device__ __forceinline__ void read_run(const void* row, int first, int stride, int end, bool here, int lane,
+                                         uint4 (&v)[4]) {
+  const uint8_t* from = static_cast<const uint8_t*>(row) + first;
+  const int t = lane & 3;
+  if constexpr (LINE) {
 #pragma unroll
-    for (int i = 0; i < 16; ++i) b[i] = 0u;
-    return;
-  }
-  const uint4* q = reinterpret_cast<const uint4*>(x + (size_t)tok * p.ldx + kb);
+    for (int r = 0; r < 4; ++r) v[r] = ldg16(from + r * stride + 16 * (t ^ r), here && first + r * stride < end);
+    crit::kcore::quad_exchange(v, t, lane);
+  } else {
+    here = here && first + t * stride < end;
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint4 v = __ldg(q + i);
-    b[4 * i] = v.x;
-    b[4 * i + 1] = v.y;
-    b[4 * i + 2] = v.z;
-    b[4 * i + 3] = v.w;
+    for (int j = 0; j < 4; ++j) v[j] = make_uint4(0u, 0u, 0u, 0u);
+    if (here)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) v[j] = ldg16(from + t * stride + 16 * j);
   }
 }
 
@@ -254,49 +272,183 @@ __device__ __forceinline__ void cp_commit() { crit::kcore::cp_async_commit(); }
 template <int N>
 __device__ __forceinline__ void cp_wait() { crit::kcore::cp_async_wait<N>(); }
 
-// Programmatic dependent launch (compute capability 9.0 on; nothing below): wait for the previous kernel in the stream
-// before reading what it wrote, and let the next one start.
-__device__ __forceinline__ void wait_prior() { crit::kcore::griddep_wait(); }
-__device__ __forceinline__ void launch_next() { crit::kcore::griddep_launch_dependents(); }
+// Every kernel here is a programmatic dependent of the launch before it (9.0 on): past the loads that need nothing of
+// that launch (a tile's first weights) it waits for it, then lets the next launch's blocks in, which wait the same way.
+using crit::kcore::griddep_start;
 
-// ---- the activations' quantizers (one definition: the pre-passes and the quantize ops) ----
-
-__device__ __forceinline__ float fp8_value(float v, float scale) {
-  v = __fdiv_rn(v, scale);
-  v = v > 448.f ? 448.f : v < -448.f ? -448.f : v;
-  return e4m3(e4m3_bits(v));
+// The call's activation rows [rows c, rows (c + 1)), or what is left of them, as a call of their own: what a CTA of the
+// row tile takes.
+__host__ __device__ __forceinline__ Problem rows_of(Problem p, int c, int rows) {
+  const size_t row = (size_t)rows * c;
+  const bool codes = p.quantized && (p.acts == kActFp8Mma || p.acts == kActNvfp4Mma);
+  p.M = p.M - (int)row < rows ? p.M - (int)row : rows;
+  p.x = static_cast<const uint8_t*>(p.x) + row * p.ldx * (codes ? 1 : 2);
+  p.out = static_cast<uint8_t*>(p.out) + row * p.ldo * (p.out_kind == kOutF32 ? 4 : 2);
+  if (p.act_scale) p.act_scale += row;
+  if (p.act_blocks) p.act_blocks += crit::kcore::blocked_scale_offset((int)row, 0, 0);   // of a tile's 128 rows
+  if (p.gates) p.gates += row * (p.N - p.rank);
+  if (p.streams) p.streams = static_cast<const __nv_bfloat16*>(p.streams) + row * p.ld_token;
+  return p;
 }
 
-// A 16-value block (8 BF16 pairs) in NVFP4 under input scale g: its E4M3 scale bits and E2M1 codes (low nibble
-// first: element 2i in byte i's low nibble, the 8 bytes in two words).
-__device__ __forceinline__ uint32_t nvfp4_block(const uint32_t (&w)[8], float g, float g_rcp, uint32_t& lo, uint32_t& hi) {
-  float amax = 0.f;
+// ---- the activations' quantizers (one definition: the pre-passes, the tiles' own rows and the quantize ops) ----
+
+// The larger magnitudes of 16 bytes of BF16 pairs, a half's in each half, and the larger half. They are found on the
+// bits, whose order is the magnitudes', a NaN above every number (so what holds one has a NaN scale).
+__device__ __forceinline__ uint32_t larger2(const uint4& v) {
+  constexpr uint32_t kMagnitude = 0x7FFF7FFFu;
+  return __vmaxu2(__vmaxu2(v.x & kMagnitude, v.y & kMagnitude), __vmaxu2(v.z & kMagnitude, v.w & kMagnitude));
+}
+__device__ __forceinline__ uint32_t larger(uint32_t two) { return max(two & 0xFFFFu, two >> 16); }
+// v / d with d's reciprocal r = __frcp_rn(d) at hand, in three instructions: their product corrected by its remainder,
+// which gives both quantizers the codes of the rounded division (tests/quotient_tests.cu: every value's), a zero its sign.
+__device__ __forceinline__ float over(float v, float d, float r) {
+  const float q = __fmul_rn(v, r);
+  return __fmaf_rn(-__fmaf_rn(q, d, -v), r, q);
+}
+
+// Piece i of rows of `each` pieces, one row after another: its row (exact below 2^21 pieces).
+struct Pieces {
+  int each;
+  float per;
+  __device__ __forceinline__ explicit Pieces(int pieces) : each(pieces), per(1.0f / (float)pieces) {}
+  __device__ __forceinline__ int row(int i) const { return (int)(((float)i + 0.5f) * per); }
+};
+
+// Rows in E4M3, each by its own scale (kActFp8Rows, kActFp8Mma): a row's scale from its largest |value| ...
+__device__ __forceinline__ float fp8_row_scale(float largest) {
+  const float s = largest * kRcp448;
+  return s < 1e-12f ? 1e-12f : s;
+}
+// ... and two values' codes under it (lo in the low byte), nearest of value / scale, saturating at 448. inverse:
+// __frcp_rn(scale).
+__device__ __forceinline__ uint32_t fp8_codes(uint32_t two, float scale, float inverse) {
+  return crit::kcore::e4m3x2_encode_satfinite(over(bf16_lo(two), scale, inverse), over(bf16_hi(two), scale, inverse)) &
+         0xFFFFu;
+}
+// 8 values of a row (16 bytes): their codes, and the values those stand for in BF16 (exact).
+__device__ __forceinline__ uint2 fp8_codes(const uint4& v, float scale, float inverse) {
+  return make_uint2(fp8_codes(v.x, scale, inverse) | fp8_codes(v.y, scale, inverse) << 16,
+                    fp8_codes(v.z, scale, inverse) | fp8_codes(v.w, scale, inverse) << 16);
+}
+__device__ __forceinline__ uint4 fp8_values(const uint2& codes) {
+  return make_uint4(fp8_pair<false>(codes.x, 1.f), fp8_pair<false>(codes.x >> 16, 1.f),
+                    fp8_pair<false>(codes.y, 1.f), fp8_pair<false>(codes.y >> 16, 1.f));
+}
+
+// M rows of K BF16 values (16-byte aligned, K a multiple of 8) by a CTA of whole warps: scale[row] the rows' scales,
+// inverse[row] their reciprocals, and put(row, i, codes) for each row's chunk i of 8 values. scale and inverse are
+// shared memory of M values at least, scale's zeros every thread sees. A warp takes 256 values of a row at a time and
+// keeps kHeld such runs in registers: a CTA of fp8_warps(M, K) warps or more reads the rows once, one of fewer once for
+// the scales and once for the codes. What put stores is visible to the CTA after a barrier, which the caller makes.
+constexpr int kHeld = 4;
+__host__ __device__ constexpr int fp8_warps(int M, int K) { return (M * ((K + 255) / 256) + kHeld - 1) / kHeld; }
+template <class Put>
+__device__ __forceinline__ void quantize_fp8(const __nv_bfloat16* x, int64_t ldx, int M, int K, float* scale,
+                                             float* inverse, Put&& put) {
+  const int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, chunks = K >> 3;
+  const Pieces runs((chunks + 31) >> 5);
+  const int all = M * runs.each;
+  uint4 v[kHeld];
+  int row[kHeld], chunk[kHeld];   // chunk -1: a lane past the row's end or a run past the rows'
+  auto load = [&](int first) {
 #pragma unroll
-  for (int i = 0; i < 8; ++i) amax = nanmax(nanmax(amax, fabsf(bf16_lo(w[i]))), fabsf(bf16_hi(w[i])));
-  float bs = (amax * kRcp6) * g;
-  bs = bs > 448.f ? 448.f : bs;
-  const uint32_t sbits = e4m3_bits(bs);
-  float d = e4m3(sbits) * g_rcp;
+    for (int h = 0; h < kHeld; ++h) {
+      const int run = first + h * warps;
+      row[h] = min(runs.row(run), M - 1);
+      chunk[h] = (run - row[h] * runs.each) * 32 + lane;
+      if (run >= all || chunk[h] >= chunks) chunk[h] = -1;
+      v[h] = ldg16(x + (size_t)row[h] * ldx + 8 * chunk[h], chunk[h] >= 0);
+    }
+  };
+  for (int first = warp; first < all; first += kHeld * warps) {
+    load(first);
+#pragma unroll
+    for (int h = 0; h < kHeld; ++h) {
+      const uint32_t most = __reduce_max_sync(0xffffffffu, larger(larger2(v[h])));
+      if (lane == 0 && first + h * warps < all) atomicMax(reinterpret_cast<uint32_t*>(scale + row[h]), most);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < M) {
+    const float s = fp8_row_scale(__uint_as_float(reinterpret_cast<const uint32_t*>(scale)[threadIdx.x] << 16));
+    scale[threadIdx.x] = s;
+    inverse[threadIdx.x] = __frcp_rn(s);
+  }
+  __syncthreads();
+  const bool held = all <= kHeld * warps;
+  for (int first = warp; first < all; first += kHeld * warps) {
+    if (!held) load(first);
+#pragma unroll
+    for (int h = 0; h < kHeld; ++h)
+      if (chunk[h] >= 0) put(row[h], chunk[h], fp8_codes(v[h], scale[row[h]], inverse[row[h]]));
+  }
+}
+
+// Every 16-value block of a column's BF16 rows, a thread a block and two a thread in flight: f(row, block, its first 8
+// values, its last 8).
+template <class F>
+__device__ __forceinline__ void each_block(const Problem& p, F&& f) {
+  constexpr int kAtOnce = 2;
+  const Pieces blocks(p.K >> 4);
+  const int all = p.M * blocks.each;
+  for (int first = threadIdx.x; first < all; first += kAtOnce * blockDim.x) {
+    uint4 v[kAtOnce][2];
+    int row[kAtOnce], block[kAtOnce];
+#pragma unroll
+    for (int h = 0; h < kAtOnce; ++h) {
+      const int i = first + h * blockDim.x;
+      row[h] = blocks.row(i);
+      block[h] = i - row[h] * blocks.each;
+      const __nv_bfloat16* at = static_cast<const __nv_bfloat16*>(p.x) + (size_t)row[h] * p.ldx + 16 * block[h];
+      v[h][0] = ldg16(at, i < all);
+      v[h][1] = ldg16(at + 8, i < all);
+    }
+#pragma unroll
+    for (int h = 0; h < kAtOnce; ++h)
+      if (first + h * (int)blockDim.x < all) f(row[h], block[h], v[h][0], v[h][1]);
+  }
+}
+
+// A 16-value block (32 bytes, two loads) in NVFP4 under input scale g: its E4M3 scale bits and E2M1 codes (low nibble
+// first: element 2i in byte i's low nibble, the 8 bytes in two words).
+__device__ __forceinline__ uint32_t nvfp4_block(const uint4& a, const uint4& b, float g, float g_rcp, uint32_t& lo,
+                                                uint32_t& hi) {
+  const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+  float scale = (__uint_as_float(larger(__vmaxu2(larger2(a), larger2(b))) << 16) * kRcp6) * g;
+  scale = scale > 448.f ? 448.f : scale;
+  const uint32_t bits = e4m3_bits(scale);
+  float d = e4m3(bits) * g_rcp;
   const bool zero = !(d > 0.f);
   d = d < 1e-30f ? 1e-30f : d;
+  const float r = __frcp_rn(d);
   lo = hi = 0u;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const uint32_t c0 = crit::kcore::e2m1_code_signed(zero ? 0.f : __fdiv_rn(bf16_lo(w[i]), d));
-    const uint32_t c1 = crit::kcore::e2m1_code_signed(zero ? 0.f : __fdiv_rn(bf16_hi(w[i]), d));
-    const uint32_t byte = c0 | (c1 << 4);
-    if (i < 4) lo |= byte << (8 * i);
-    else hi |= byte << (8 * (i - 4));
+    const uint32_t two = crit::kcore::e2m1x2_encode(over(bf16_lo(w[i]), d, r), over(bf16_hi(w[i]), d, r));
+    (i < 4 ? lo : hi) |= two << (8 * (i & 3));
   }
-  return sbits;
+  if (zero) lo = hi = 0u;
+  return bits;
+}
+// ... and its values, code times scale, in BF16 (exact): 8 of them from a word of codes.
+__device__ __forceinline__ uint4 nvfp4_values(uint32_t codes, float scale) {
+  uint32_t o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    o[i] = bf16x2(crit::kcore::e2m1_value((codes >> (8 * i)) & 15u) * scale,
+                  crit::kcore::e2m1_value((codes >> (8 * i + 4)) & 15u) * scale);
+  return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
-// A sum with its scales applied in a fixed order.
-template <int WF, int ACT>
-__device__ __forceinline__ float scaled(const Problem& p, int tok, int n, float v) {
-  if constexpr (WF == kNvfp4 || WF == kFp8) v *= p.row_scale[n];
-  if constexpr (ACT == kActNvfp4) v *= p.input_rcp;
-  if constexpr (ACT == kActFp8Rows) v *= p.act_scale[tok];
+// ---- a finished sum ----
+
+// Its scales in a fixed order: the matrix row's, one over the input scale (NVFP4 activations), the activation row's
+// (FP8 rows). One the call has none of is 1, which changes no bit.
+__device__ __forceinline__ float scaled(const Problem& p, float v, float row_scale, float act_scale) {
+  v *= row_scale;
+  v *= p.input_rcp;
+  v *= act_scale;
   return v;
 }
 // v rounded to out's type (as a store and a load give it back).
@@ -306,24 +458,28 @@ __device__ __forceinline__ float out_rounded(const Problem& p, float v) {
   return v;
 }
 __device__ __forceinline__ void store_out(const Problem& p, size_t at, float v) {
-  if (p.out_kind == kOutF32) static_cast<float*>(p.out)[at] = v;
-  else if (p.out_kind == kOutBf16) static_cast<__nv_bfloat16*>(p.out)[at] = __float2bfloat16_rn(v);
-  else static_cast<__half*>(p.out)[at] = __float2half_rn(v);
+  crit::kcore::store(p.out, static_cast<crit::kcore::Out>(p.out_kind), at, v);
 }
-// A finished sum: its scales applied in a fixed order, then stored in out's type.
+// kGlu's output from its gate and up products as out's type holds them.
+__device__ __forceinline__ float glu(float gate, float up) { return gate * (1.0f / (1.0f + expf(-gate))) * up; }
+
+// The prompt tiles' ends: matrix row n's sum for activation row tok scaled and stored, and with kGlu the sums of gate
+// row n (n % 16 < 8) and its up row n + 8, whose output goes to column (n / 16) * 8 + n % 8.
+template <int WF, int ACT>
+__device__ __forceinline__ float scaled(const Problem& p, int tok, int n, float v) {
+  return scaled(p, v, kRowScaled<WF> ? p.row_scale[n] : 1.f, ACT == kActFp8Rows ? p.act_scale[tok] : 1.f);
+}
 template <int WF, int ACT>
 __device__ __forceinline__ void finish(const Problem& p, int tok, int n, float v) {
   store_out(p, (size_t)tok * p.ldo + n, scaled<WF, ACT>(p, tok, n, v));
 }
-// The glu output of gate row n (n % 16 < 8 of the interleaved matrix) and its up row n + 8: each finished and rounded
-// to out's type, then silu(gate) * up, stored at column (n / 16) * 8 + n % 8.
-__device__ __forceinline__ void store_glu(const Problem& p, int tok, int n, float gate, float up) {
-  const float g = out_rounded(p, gate), u = out_rounded(p, up);
-  store_out(p, (size_t)tok * p.ldo + (n >> 4) * 8 + (n & 7), g * (1.0f / (1.0f + expf(-g))) * u);
+template <int WF, int ACT>
+__device__ __forceinline__ float glu_value(const Problem& p, int tok, int n, float gate, float up) {
+  return glu(out_rounded(p, scaled<WF, ACT>(p, tok, n, gate)), out_rounded(p, scaled<WF, ACT>(p, tok, n + 8, up)));
 }
 template <int WF, int ACT>
 __device__ __forceinline__ void finish_glu(const Problem& p, int tok, int n, float gate, float up) {
-  store_glu(p, tok, n, scaled<WF, ACT>(p, tok, n, gate), scaled<WF, ACT>(p, tok, n + 8, up));
+  store_out(p, (size_t)tok * p.ldo + (n >> 4) * 8 + (n & 7), glu_value<WF, ACT>(p, tok, n, gate, up));
 }
 
 // A launch on `stream`, as the programmatic dependent of the kernel before it where the device has it (9.0 on).

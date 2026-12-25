@@ -4,6 +4,8 @@ head.d2t. Inside captured decode rounds the same drafts, mapping and cut on the 
 draft:device extension): the cut's bins are learned from each round's emitted tokens without the host."""
 import math
 
+from crit_plugins.memory import lasting
+
 from .drafters import drafting
 
 
@@ -71,8 +73,9 @@ class HiddenStateDrafter:
         if d2t is None and vocab == self.round["vocab"]:
             return None
         if self.targets is None or self.targets.numel() != vocab or getattr(self, "_mapped", None) is not head:
-            ids = torch.arange(vocab, dtype=torch.int64, device=device)
-            self.targets = ids if d2t is None else ids + torch.as_tensor(d2t, dtype=torch.int64, device=device)
+            with lasting():
+                ids = torch.arange(vocab, dtype=torch.int64, device=device)
+                self.targets = ids if d2t is None else ids + torch.as_tensor(d2t, dtype=torch.int64, device=device)
             self._mapped = head
         return self.targets
 

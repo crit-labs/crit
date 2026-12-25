@@ -9,9 +9,24 @@ Its matmul does no host work and allocates only through torch, so captured decod
 (rounds:projections)."""
 import math
 
+from crit_plugins.arithmetic import Arithmetic, Path, compute, levels, one_row_a_call, row_invariance
 from crit_plugins.device import DECODE_ROWS   # the slot's decode rows (Core's contract), one definition
 
 PROMPTS = ("auto", "gemm", "rows")
+
+
+def _gemm(x, matrix, out_dtype):
+    """BF16 rows x times the matrix in one GEMM, in BF16 or in out_dtype (FP32 for logits) from the same FP32 sums."""
+    import torch
+    if out_dtype is None or out_dtype == torch.bfloat16:
+        return torch.nn.functional.linear(x, matrix)
+    if not x.is_cuda:   # torch has no CPU kernel for a BF16 GEMM into FP32: the same BF16 products in FP32
+        return (x.float() @ matrix.float().t()).to(out_dtype)
+    return torch.mm(x, matrix.t(), out_dtype=out_dtype)
+
+
+GEMM = Path("gemm", Arithmetic("bf16"), _gemm)   # its order follows the call: cuBLAS picks its kernel by the row count
+ROWS = one_row_a_call(GEMM, "rows")
 
 
 def prompt_path(option):
@@ -30,6 +45,7 @@ def prompt_path(option):
 class DenseProjections:
     def __init__(self, prompt="auto"):
         self.prompt = prompt_path(prompt)
+        self.paths = {"decode": (ROWS,), "prompt": (ROWS if self.prompt == "rows" else GEMM,)}   # every matrix's
 
     def prepare(self, rows):
         rows = [[float(v) for v in row] for row in rows]
@@ -61,33 +77,23 @@ class DenseProjections:
         decode rows) on the gemm path, and one row a call, each row as it is decoded, on the rows path; False, decode
         rows, at most DECODE_ROWS a call, each row's bits its own."""
         import torch
-        x = x.to(torch.bfloat16)
-        if prompt and self.prompt == "rows":
-            return torch.cat([self.matmul(x[r:r + 1], matrix, out_dtype, prompt=False) for r in range(x.shape[0])])
         if not prompt:
             from crit_plugins.device import decode_call
             decode_call(x.shape[0], DECODE_ROWS, "projections-dense")
-            if x.shape[0] > 1:
-                return torch.cat([self.matmul(x[r:r + 1], matrix, out_dtype, prompt=False)
-                                  for r in range(x.shape[0])])
-        if out_dtype is not None and out_dtype != torch.bfloat16:
-            if not x.is_cuda:   # torch has no CPU kernel for a BF16 GEMM into FP32: the same BF16 products in FP32
-                return (x.float() @ matrix.float().t()).to(out_dtype)
-            return torch.mm(x, matrix.t(), out_dtype=out_dtype)
-        return torch.nn.functional.linear(x, matrix)
+        return compute(self.paths["prompt" if prompt else "decode"], x.to(torch.bfloat16), matrix, out_dtype)
+
+    def weights(self, matrix):
+        """What a product of the matrix reads (projections:weights): the matrix."""
+        return [matrix]
 
     def facts(self):
-        """Calls of up to DECODE_ROWS rows keep each row's bits; prompt rows keep them, and the decode rows' bits
-        (prompt_exact), on the rows path alone."""
-        rows = self.prompt == "rows"
-        return {"row_invariance": {"rows": DECODE_ROWS, "prompt_rows": rows, "prompt_exact": rows}}
+        """Calls of up to DECODE_ROWS rows keep each row's bits; what its prompt rows keep follows from the paths."""
+        return {"row_invariance": row_invariance(DECODE_ROWS, self.exactness()["prompt"])}
 
     def exactness(self):
-        """The level its rows keep (crit_plugins.exactness; Core compares it with the level the configuration asks):
-        decode rows one row a call, each row's bits those of the row alone (row-exact); prompt rows on the rows path
-        the same call a row, so the bits of the same row decoded (exact), and on the gemm path one GEMM, whose kernel
-        cuBLAS picks by the row count (repeatable)."""
-        return {"decode": "row-exact", "prompt": "exact" if self.prompt == "rows" else "repeatable"}
+        """The level its rows keep (crit_plugins.exactness; Core compares it with the level the configuration asks), as
+        their paths compute them (crit_plugins.arithmetic.levels)."""
+        return levels(self.paths)
 
 
 def create(context, options, parts):

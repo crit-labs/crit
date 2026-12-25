@@ -40,6 +40,10 @@ struct ModelInfo {
     // such a pass (zero: no passes, every prefill step consumes prompt tokens), prefill_pass_steps the most steps
     // in a row its prefill may take without consuming any.
     std::uint32_t prefill_pass_tokens = 0, prefill_pass_steps = 0;
+    // Decode passes. A model that computes several output tokens together over several steps (a canvas denoised pass
+    // by pass) reports a decode row without a token until the step that ends them, for at most decode_pass_steps
+    // steps in a row (zero: every decode step produces a token).
+    std::uint32_t decode_pass_steps = 0;
     // Preemption by replay. The model rebuilds a request's state exactly from its prompt and the tokens Core accepted
     // for it: a replay prefill gives the bits its own steps gave (a strict engine: prompt rows exact), and its
     // sampling draws are keyed by output position, so a replayed request continues as it would have. Core may then
@@ -69,7 +73,9 @@ struct Progress {
     // The prompt tokens past those consumed that the model holds in a pass after this step (ModelInfo's
     // prefill_pass_tokens): worked on, not yet counted. A step that consumes no prompt token and produces no output
     // is progress while it reports a pass, for at most prefill_pass_steps steps in a row. The step that ends a pass
-    // reports its tokens in prompt_tokens: they may exceed that step's prefill grant by the pass the row held.
+    // reports its tokens in prompt_tokens: they may exceed that step's prefill grant by the pass the row held. A
+    // decode row holds no prompt tokens: its step without a token is progress for ModelInfo's decode_pass_steps in a
+    // row.
     std::uint32_t pass_tokens = 0;
     // With RequestOptions::logprobs: one log-probability per token and n ranked
     // alternatives per token (row-major), borrowed like tokens.

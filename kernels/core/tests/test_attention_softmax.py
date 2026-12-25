@@ -2,13 +2,16 @@
 in order (fold, finish, lse) equal float64 softmax attention, in base 2 and in natural exponents, rows that see
 nothing give zeros and -inf, and the tensor-core row sum's bits do not follow the tile's rows."""
 import math
+from pathlib import Path
+import sys
 
 import pytest
 import torch
 import triton
 import triton.language as tl
 
-from crit_kcore import attention_softmax as asm
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from crit_kcore import attention_softmax as asm   # noqa: E402
 
 dev = torch.device("cuda")
 

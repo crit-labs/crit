@@ -89,7 +89,7 @@
       "bench": "bench.py:Scores"
     },
     "topk": {
-      "what": "one token's k best scores among its valid keys by radix select (four 8-bit passes of digit histograms, then one pass writing the positions in ascending order, ties to the lower position); calls of few tokens in a CUDA kernel that holds a slice's scores in shared memory for the five passes (cuda_select.cu), the same picks",
+      "what": "one token's k best scores among its valid keys by radix select (four 8-bit passes of digit histograms, then one pass writing the positions in ascending order, ties to the lower position); calls of few tokens in a CUDA kernel that holds a slice's scores in shared memory for the five passes and reads there how many slices a token's keys fill (cuda_select.cu), the same picks",
       "call": "topk",
       "rows": [
         1,

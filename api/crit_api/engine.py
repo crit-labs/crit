@@ -13,7 +13,7 @@ import uuid
 
 from crit.process.ownership import RuntimeOwnership
 from crit.records import digest, keys, now, number, read_json, safe_path, text, verification_scope, write_json
-from crit.run.records import record
+from crit.run.records import attempts, record
 from crit.run.store import ROOT, RunStore
 
 from crit_core.serving import (COMPLETION_CAPABILITY, CONCURRENT_CAPABILITY, CONSTRAINTS_CAPABILITY,
@@ -40,6 +40,8 @@ VERIFY_BYTES_PER_SECOND = 50e6  # with --verify-model: read, hash and copy every
 # The most a stop waits for the engine to close (the unload close() sends): a whole-checkpoint mixture of experts' close
 # took more than the 5 s it had, and its host was killed after a cancel an unload cannot settle.
 SHUTDOWN_UNLOAD_SECONDS = 120.0
+# The most a measurement waits for what an engine's load left for after it opened (ServedEngine.warmed).
+WARMING_SECONDS = 600.0
 # What a tokenize request (chat-tokenize-v1) returns for each operation.
 TOKENIZED = {"tokenize": ("tokens",), "render": ("prompt", "tokens"), "detokenize": ("prompt",)}
 
@@ -100,7 +102,8 @@ def telemetry(value, request):
     headroom, and so do expert_reads and expert_hits (the decode's routed expert reads and those the device's expert
     cache served), which Eval's memory tiers price an offloading engine's floor at. prediction_drafted and
     prediction_accepted, together and only for a request that carried a prediction: the drafts taken from it, and
-    those of them the target accepted."""
+    those of them the target accepted. passes: of a model that writes canvases, the passes each canvas took, whose sum
+    is decode_rounds, which may exceed the reply's tokens."""
     keys(value, {"prompt_tokens", "output_tokens", "prefill_tokens", "prefill_ms",
                  "decode_tokens", "decode_ms", "ttft_ms", "missing"}, {"decode_rounds", *REQUEST_FACTS})
     prompt = number(value["prompt_tokens"], "prompt tokens", 1, request["limits"]["kv_tokens"], integer=True)
@@ -133,7 +136,13 @@ def telemetry(value, request):
     if "decode_rounds" in value:
         if value["decode_tokens"] is None:
             raise ValueError("Decode rounds need a measured decode phase")
-        rates["tokens_per_round"] = output / number(value["decode_rounds"], "decode rounds", 1, output, integer=True)
+        most = 1 << 32 if "passes" in value else output
+        rates["tokens_per_round"] = output / number(value["decode_rounds"], "decode rounds", 1, most, integer=True)
+    if "passes" in value:
+        passes = value["passes"]
+        if (not isinstance(passes, list) or not all(type(p) is int and p > 0 for p in passes)
+                or sum(passes) != value.get("decode_rounds")):
+            raise ValueError("A canvas's passes are one count per canvas, together the decode rounds")
     if "accepted" in value:
         accepted = value["accepted"]
         if (value.get("decode_rounds") is None or not isinstance(accepted, list) or len(accepted) != value["decode_rounds"]
@@ -450,11 +459,13 @@ class ServedEngine:
     can load an engine. With `idle_unload` (crit serve --idle-unload) the engine unloads after that many seconds
     without a request, and the next request loads it again. With `one_process` (crit serve --one-process) each engine
     runs in a host process of its own, which ends when the engine is unloaded or replaced (ResidentRuntime).
+    `plugin_cache` and `variables` go into the environment the engine's host starts with, which decides how the engine
+    loads (residency.host_environment): crit run names the run's cache folder and its own variables there.
     """
     def __init__(self, workspace, run_id=None, candidate_id=None, project=ROOT, runtime_directory=None,
                  host_limit=None, device_limit=None, timeout=600, load_timeout=None, verify_model=False, attempt=None,
                  kv_tokens=None, max_queue=None, queue_timeout=None, idle_unload=None, max_concurrency=None,
-                 configuration=None, one_process=False):
+                 configuration=None, one_process=False, plugin_cache=None, variables=None):
         # No workspace: a subclass that serves engines from elsewhere (crit_api.routed) verifies its own.
         self.store = RunStore(workspace, project) if workspace is not None else None
         self.run_id = run_id or single_run(self.store)
@@ -474,7 +485,7 @@ class ServedEngine:
         self.max_concurrency = (None if max_concurrency is None
                                 else number(max_concurrency, "max concurrency", 1, 1024, integer=True))
         self.ownership = RuntimeOwnership(runtime_directory)
-        self.runtime = ResidentRuntime(self.ownership, host_limit, device_limit, one_process=one_process)
+        self.runtime = ResidentRuntime(self.ownership, host_limit, device_limit, one_process, plugin_cache, variables)
         self.lock = Admission(
             None if max_queue is None else number(max_queue, "queue size", 0, 1_000_000, integer=True),
             None if queue_timeout is None else number(queue_timeout, "queue timeout", 0, 86400))
@@ -510,13 +521,10 @@ class ServedEngine:
         configuration = {**candidate["configuration"], **(self.configuration or {})}
         capabilities = package_capabilities(package, model_path, configuration)
         # External agents cannot be stopped from here. Their recorded attempts must have settled cleanup.
-        for reservation in store.attempts(root):
+        for reservation, result in attempts(root, view["run"]):
             if (reservation["candidate_id"], reservation["attempt_id"]) == (candidate_id, self.attempt):
                 continue  # the attempt this engine is measured under settles after it stops
-            owner = ("candidates/" + reservation["candidate_id"] if reservation["candidate_id"]
-                     else "segments/" + reservation["segment_id"])
-            result = safe_path(root, owner + "/attempts/" + reservation["attempt_id"] + "/result.json")
-            if not result.is_file() or not read_json(result)["cleanup_settled"]:
+            if not (result or {}).get("cleanup_settled"):
                 raise ValueError("Settle the external agent/build attempt and its cleanup before serving")
         limits = view["run"]["spec"]["hardware_constraints"]
         if self.context_tokens is not None:
@@ -728,6 +736,22 @@ class ServedEngine:
             return None
         found = (result.get("response") or {}).get("engine_telemetry")
         return found if isinstance(found, dict) else None
+
+    def warmed(self, candidate_id=None, seconds=WARMING_SECONDS, poll=.5):
+        """Wait until the loaded engine has done what its load left for after it opened: its round captures and the
+        warm requests after them (its telemetry's load.warming; residency.host_environment). A measurement calls it
+        after every load, so its requests find the engine as a served engine's later requests do. True once it has;
+        at once for an engine that left nothing, and for one that cannot say (three reports in a row that say
+        nothing). False where it still captures after `seconds`."""
+        until, silent = time.monotonic() + seconds, 0
+        while True:
+            found = self.telemetry(candidate_id)
+            silent = 0 if isinstance(found, dict) else silent + 1
+            if silent >= 3 or (not silent and not (found.get("load") or {}).get("warming")):
+                return True
+            if time.monotonic() > until:
+                return False
+            time.sleep(poll)
 
     def facts(self, candidate_id=None):
         """The loaded engine's facts for Eval (crit_core.serving.engine_facts) when `candidate_id` (default: the

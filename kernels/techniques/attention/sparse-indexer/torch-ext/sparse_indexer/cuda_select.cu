@@ -32,39 +32,44 @@ constexpr int kRun = 128;       // the most elements of a slice a thread takes i
 constexpr int kPad = 4;         // elements before an array of the slice: its source's place within 16 bytes
 
 struct Select {
-    const float* s;       // scores [tokens][n] (rows stride_s apart), or the candidates' scores
-    const int* pos;       // candidates: their positions [tokens][n], -1 for none (nullptr: the scores' own indices)
-    const int* ends;      // each token's valid scores (nullptr: n)
-    int* out;             // [tokens][parts][k] positions, ascending, then -1
-    float* sout;          // the chosen scores beside them (nullptr: not written)
-    int n, k, slice;
-    long long stride_s, stride_o;
-    const void* own;      // own_block's list (one slice): each token's position, int64 (own_wide) or int32; nullptr: none
+    const float* s;       // scores [tokens][n] (rows stride_s apart), or the candidates' scores [tokens][slices x k]
+    const int* pos;       // candidates: their positions, -1 for none (nullptr: the scores' own indices)
+    const int* ends;      // each token's valid scores
+    int* out;             // the tokens' lists [tokens][k]: positions, ascending, then -1
+    int* picks;           // several slices: each slice's k best for the second launch [tokens][slices][k], else null
+    float* best;          // their scores beside them
+    int n, k, slice;      // candidates: slice is the width of the slices that gave them
+    long long stride_s, stride_o, stride_p;
+    const void* own;      // own_block's list: each token's position, int64 (own_wide) or int32 (nullptr: none)
     int own_wide, block;
 };
 
-// CTA (token t, slice p): the k best of the token's valid scores in positions p x slice .. (p + 1) x slice - 1, at
-// out[t][p x k ..].
+// CTA (token t, slice p): the k best of the token's valid scores in positions p x slice .. (p + 1) x slice - 1. Where
+// they are all of its valid scores they are its list; else they are candidates, among which the second launch selects.
+// How many slices a token fills only the device knows, so each launch reads it: a slice past the token's end and the
+// second launch of a token with one slice have nothing to do.
 __global__ void __launch_bounds__(kThreads) select_kernel(Select a) {
     kc::griddep_start();   // a programmatic dependent of the scores' kernel
     extern __shared__ __align__(16) uint32_t slice_smem[];   // the slice's keys, then (candidates) their positions
     __shared__ int hist[4][kBins];   // a digit pass's histogram each (bin 256: the keys that do not count)
     __shared__ int warp_sum[kWarps][2];
     const int t = blockIdx.x, p = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    int end = a.n;
-    if(a.ends) end = max(min(a.ends[t], a.n), 0);
-    const int lo = p * a.slice, hi = min(end, lo + a.slice), count = max(hi - lo, 0);
+    const int end = max(min(a.ends[t], a.n), 0), slices = end > a.slice ? (end + a.slice - 1) / a.slice : 1;
+    if(a.pos ? slices == 1 : p >= slices) return;
+    const bool list = a.pos || slices == 1;   // what this CTA picks is the token's list
+    const int lo = p * a.slice, count = a.pos ? slices * a.k : min(end - lo, a.slice);
     const float* row = a.s + static_cast<long long>(t) * a.stride_s + lo;
     const int* prow = a.pos ? a.pos + static_cast<long long>(t) * a.stride_s + lo : nullptr;
-    int* orow = a.out + static_cast<long long>(t) * a.stride_o + static_cast<long long>(p) * a.k;
-    float* srow = a.sout ? a.sout + static_cast<long long>(t) * a.stride_o + static_cast<long long>(p) * a.k : nullptr;
+    const long long to = static_cast<long long>(t) * a.stride_p + static_cast<long long>(p) * a.k;
+    int* orow = list ? a.out + static_cast<long long>(t) * a.stride_o : a.picks + to;
+    float* srow = list ? nullptr : a.best + to;
     // The slice into shared memory, once. An element sits at its source's place within 16 bytes (kPad elements of
     // room before each array), so where the device has bulk copies the 16-byte aligned middle of the slice is one
     // copy an array (a multiprocessor takes small copies at about 8 GB/s, a bulk copy several times faster) and only
     // the few elements before and after it go one by one; elsewhere every element does (a warp's request 128 bytes).
     auto phase = [](const void* at) { return static_cast<int>((reinterpret_cast<std::uintptr_t>(at) >> 2) & 3); };
     uint32_t* keys = slice_smem + phase(row);
-    int* where = reinterpret_cast<int*>(slice_smem + a.slice + kPad) + (prow ? phase(prow) : 0);
+    int* where = reinterpret_cast<int*>(slice_smem + (count + 3) / 4 * 4 + kPad) + (prow ? phase(prow) : 0);
     int first = 0, last = 0;   // the bulk copy's elements [first, last) of each array (the same phase: checked)
 #if CRIT_KCORE_HAS_TMA
     __shared__ uint64_t landed;
@@ -188,7 +193,7 @@ __global__ void __launch_bounds__(kThreads) select_kernel(Select a) {
         }
     }
     int written = all_above + min(all_ties, need), width = a.k;
-    if(a.own) {   // own_block_kernel's column: the token's block where it is not complete, right after the picks
+    if(list && a.own) {   // own_block_kernel's column: the token's block if it is not complete, right after the picks
         if(tid == 0) {
             const long long q = a.own_wide ? static_cast<const long long*>(a.own)[t] : static_cast<const int*>(a.own)[t];
             long long under = q / a.block;
@@ -203,15 +208,17 @@ __global__ void __launch_bounds__(kThreads) select_kernel(Select a) {
 
 }  // namespace
 
-// The select of `tokens` tokens in `parts` slices of `slice` scores each (parts x slice >= n); own (one slice): each
-// token's position (int64 where own_wide, else int32), own_block's list written, k + 1 columns. 0, or 2 (operands), 3
-// (a slice past the shared memory a block gets), 5 (the launch).
-extern "C" int crit_si_select(const float* s, const int* pos, const int* ends, int* out, float* sout, int tokens,
-                              int parts, int n, int k, int slice, long long stride_s, long long stride_o,
-                              const void* own, int own_wide, int block, void* stream) {
-    if(!s || !out || tokens < 1 || parts < 1 || n < 1 || k < 1 || slice < 1 ||
-       static_cast<long long>(parts) * slice < n || parts > 65535 || (own && (parts != 1 || block < 1)))
-        return 2;
+// The lists of `tokens` tokens of n scores each: in one launch where a slice holds n, else in two, the slices' picks
+// (picks and best [tokens][stride_p], stride_p = the slices x k) between them. own: each token's position (int64 where
+// own_wide, else int32), own_block's list written, k + 1 columns. 0, or 2 (operands), 3 (a slice, or the candidates,
+// past the shared memory a block gets), 5 (a launch).
+extern "C" int crit_si_select(const float* s, const int* ends, int* out, int* picks, float* best, int tokens, int n,
+                              int k, int slice, long long stride_s, long long stride_o, const void* own, int own_wide,
+                              int block, void* stream) {
+    if(!s || !ends || !out || tokens < 1 || n < 1 || k < 1 || slice < 1 || (own && block < 1)) return 2;
+    const int parts = (n - 1) / slice + 1;
+    const long long stride_p = static_cast<long long>(parts) * k;
+    if(parts > 65535 || (parts > 1 && (!picks || !best || stride_p > kThreads * kRun))) return 2;
     static kc::PerDevice<int> limit;
     const int most = limit.get([] {
         int bytes = 0;
@@ -219,14 +226,23 @@ extern "C" int crit_si_select(const float* s, const int* pos, const int* ends, i
             (void)cudaGetLastError();
         return bytes;
     });
-    // The slice beside the kernel's own shared memory (its histogram and sums: kStatic bytes at most).
-    const long long bytes = static_cast<long long>(slice + kPad) * 4 * (pos ? 2 : 1);
-    if(bytes > most - kStatic || slice > kThreads * kRun) return 3;
+    // The slice beside the kernel's own shared memory (its histogram and sums: kStatic bytes at most); a candidate
+    // takes twice a score's room.
+    const size_t first = static_cast<size_t>(slice + kPad) * 4, second = static_cast<size_t>(stride_p + 3 + kPad) * 8;
+    const size_t room = static_cast<size_t>(most - kStatic);
+    if(first > room || slice > kThreads * kRun || (parts > 1 && second > room)) return 3;
     static kc::PerDevice<cudaError_t> optin;
     if(kc::shared_memory_optin(optin, select_kernel, most - kStatic) != cudaSuccess) return 3;
-    Select a{s, pos, ends, out, sout, n, k, slice, stride_s, stride_o, own, own_wide, block};
-    return kc::launch_programmatic(select_kernel, dim3(tokens, parts), dim3(kThreads), static_cast<size_t>(bytes),
-                                   static_cast<cudaStream_t>(stream), a) == cudaSuccess ? 0 : 5;
+    Select a{s, nullptr, ends, out, nullptr, nullptr, n, k, slice, stride_s, stride_o, stride_p, own, own_wide, block};
+    if(parts > 1) a.picks = picks, a.best = best;
+    auto launch = [&](int slices, size_t bytes) {
+        return kc::launch_programmatic(select_kernel, dim3(tokens, slices), dim3(kThreads), bytes,
+                                       static_cast<cudaStream_t>(stream), a) == cudaSuccess;
+    };
+    if(!launch(parts, first)) return 5;
+    if(parts == 1) return 0;
+    a.s = best, a.pos = picks, a.picks = nullptr, a.best = nullptr, a.stride_s = stride_p;
+    return launch(1, second) ? 0 : 5;
 }
 
 // The most scores a slice holds on the current device (a candidate takes twice a score's room).
@@ -236,6 +252,6 @@ extern "C" int crit_si_slice_room() {
         (void)cudaGetLastError();
         return 0;
     }
-    const int room = bytes > kStatic ? (bytes - kStatic) / 4 - 2 * kPad : 0;
+    const int room = bytes > kStatic ? (bytes - kStatic) / 4 - 4 * kPad : 0;
     return room < kThreads * kRun ? room : kThreads * kRun;
 }

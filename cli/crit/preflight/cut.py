@@ -11,9 +11,10 @@ pattern string (a letter a layer), the layer ids
 lists (ple_layer_ids, numbered from 1; mlp_only_layers, from 0) and every module name or pattern naming a decoder
 layer (renumbered, or dropped with its layer).
 
-A shard all of whose tensors are kept under their own names is hard-linked into the cut (no bytes copied, the same
-file); any other shard is written again with its kept tensors only, their bytes copied as stored. So a cut of a
-checkpoint whose large lookup table sits in shards of its own costs the disk only its kept layers.
+The files are those of Core's description of the checkpoint (crit_core.model.open_model), wherever they lie: the cut
+keeps their places. A shard all of whose tensors are kept under their own names is hard-linked into the cut (no bytes
+copied, the same file); any other shard is written again with its kept tensors only, their bytes copied as stored. So
+a cut of a checkpoint whose large lookup table sits in shards of its own costs the disk only its kept layers.
 
     python -m crit.preflight.cut SOURCE TARGET [--layers 0,1,2,3] [--copy]
 
@@ -26,21 +27,26 @@ import json
 import os
 import re
 import shutil
-import struct
 from pathlib import Path
+
+from crit_core.model import CONFIG_NAME, open_model
+from crit_core.model.safetensors import INDEX_NAME, header
+from crit_core.model.source import MODELOPT_CONFIG
 
 LAYER = re.compile(r"(?<![a-z_])layers\.(\d+)(?=\.|\*|$)")
 SKIP_TENSORS = re.compile(r"(^|\.)(visual|vision_tower|vision_model|audio_tower|multi_modal_projector|embed_vision|"
                           r"embed_audio)\.")
 DRAFT = ("mtp.",)
-INDEX = "model.safetensors.index.json"
 
 
-def _header(path):
-    with open(path, "rb") as f:
-        size = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(size))
-    return 8 + size, header
+def checkpoint(model):
+    """Core's description of the checkpoint at `model` (crit_core.model.open_model); ValueError where it cannot be cut:
+    the cut takes a folder of safetensors weights with a config.json."""
+    source = open_model(model)
+    if source.format != "safetensors" or source.folder is None or source.json(CONFIG_NAME) is None:
+        raise ValueError(f"{model} is no folder of safetensors weights with a config.json: the preflight cuts the "
+                         "checkpoint's decoder layers, which a single weight file or a GGUF does not give it")
+    return source
 
 
 def text_config(config):
@@ -138,105 +144,74 @@ class Cut:
         return config
 
 
-def _write_shard(source, target, renames):
-    """A shard of the kept tensors of `source` ({old name: new name}), their bytes copied as stored."""
-    begin, header = _header(source)
-    metadata = header.pop("__metadata__", None)
-    kept = sorted(renames, key=lambda n: header[n]["data_offsets"][0])
-    out, at = {}, 0
-    for name in kept:
-        first, last = header[name]["data_offsets"]
-        out[renames[name]] = {"dtype": header[name]["dtype"], "shape": header[name]["shape"],
-                              "data_offsets": [at, at + last - first]}
-        at += last - first
-    if metadata is not None:
-        out["__metadata__"] = metadata
-    data = json.dumps(out, separators=(",", ":")).encode()
-    data += b" " * (-len(data) % 8)
-    with open(source, "rb") as src, open(target, "wb") as dst:
-        dst.write(struct.pack("<Q", len(data)) + data)
-        for name in kept:
-            first, last = header[name]["data_offsets"]
-            src.seek(begin + first)
-            left = last - first
+def _write_shard(shard, target, renames):
+    """A file of the kept tensors of `shard` ({old name: new name}), their bytes copied as stored."""
+    kept = sorted((tensor for tensor in shard.tensors if tensor.name in renames), key=lambda t: t.data_begin)
+    with open(shard.path, "rb") as src, open(target, "wb") as dst:
+        dst.write(header([(renames[tensor.name], tensor.dtype, tensor.shape, tensor.nbytes) for tensor in kept],
+                         shard.metadata))
+        for tensor in kept:
+            src.seek(tensor.data_begin)
+            left = tensor.nbytes
             while left:
                 chunk = src.read(min(left, 64 << 20))
                 dst.write(chunk)
                 left -= len(chunk)
 
 
-def shards(source):
-    """The checkpoint's safetensors files, relative to it: those its index names, then any other beside them."""
-    source = Path(source)
-    index = source / INDEX
-    found = sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())) if index.is_file() \
-        else sorted(p.name for p in source.glob("*.safetensors"))
-    return found + sorted(p.relative_to(source).as_posix() for p in source.glob("*.safetensors")
-                          if p.relative_to(source).as_posix() not in found)
-
-
-def tensor_names(source):
-    """Every tensor name the checkpoint's safetensors headers hold (no tensor bytes read)."""
-    names = set()
-    for shard in shards(source):
-        _, header = _header(Path(source) / shard)
-        names.update(name for name in header if name != "__metadata__")
-    return names
-
-
 def cut(source, target, layers=None, link=True, draft_prefixes=DRAFT):
     """Write the cut of checkpoint `source` into `target` (a new folder); returns a summary dict. draft_prefixes: the
     prefixes of the draft layer's tensors, whose own layers.N are not the decoder's (a model plugin's layout names its
     draft prefix)."""
-    source, target = Path(source), Path(target)
+    source, target = checkpoint(source), Path(target)
     if target.exists() and any(target.iterdir()):
         raise ValueError(f"{target} is not empty")
     target.mkdir(parents=True, exist_ok=True)
-    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    config = source.json(CONFIG_NAME)
     count = _view(config).layers
     if not count:
         raise ValueError("the config states neither num_hidden_layers nor its layers' kinds")
     plan = Cut(default_layers(config) if layers is None else layers, count, draft_prefixes)
     weight_map, linked, written, copied = {}, [], [], 0
-    for shard in shards(source):
-        _, header = _header(source / shard)
-        header.pop("__metadata__", None)
+    for shard in source.weight_files(drafts=True):
         renames = {}
-        for name in header:
-            new = None if SKIP_TENSORS.search(name) else plan.name(name)
+        for tensor in shard.tensors:
+            new = None if SKIP_TENSORS.search(tensor.name) else plan.name(tensor.name)
             if new is not None:
-                renames[name] = new
+                renames[tensor.name] = new
         if not renames:
             continue
-        (target / shard).parent.mkdir(parents=True, exist_ok=True)
-        if len(renames) == len(header) and all(k == v for k, v in renames.items()):
+        place = shard.path.relative_to(source.folder).as_posix()
+        made = target / place
+        made.parent.mkdir(parents=True, exist_ok=True)
+        if len(renames) == len(shard.tensors) and all(k == v for k, v in renames.items()):
             if link:
                 try:
-                    os.link(source / shard, target / shard)
-                    linked.append(shard)
+                    os.link(shard.path, made)
+                    linked.append(place)
                 except OSError:
-                    shutil.copyfile(source / shard, target / shard)
-                    written.append(shard)
+                    shutil.copyfile(shard.path, made)
+                    written.append(place)
             else:
-                shutil.copyfile(source / shard, target / shard)
-                written.append(shard)
+                shutil.copyfile(shard.path, made)
+                written.append(place)
         else:
-            _write_shard(source / shard, target / shard, renames)
-            written.append(shard)
-        copied += (target / shard).stat().st_size if shard in written else 0
-        weight_map.update({new: shard for new in renames.values()})
+            _write_shard(shard, made, renames)
+            written.append(place)
+        copied += made.stat().st_size if place in written else 0
+        weight_map.update({new: place for new in renames.values()})
     total = sum((target / s).stat().st_size for s in set(weight_map.values()))
-    (target / INDEX).write_text(json.dumps({"metadata": {"total_size": total}, "weight_map": dict(sorted(
+    (target / INDEX_NAME).write_text(json.dumps({"metadata": {"total_size": total}, "weight_map": dict(sorted(
         weight_map.items()))}, indent=2), encoding="utf-8")
-    (target / "config.json").write_text(json.dumps(plan.config(config), indent=2), encoding="utf-8")
-    for path in source.iterdir():
-        if path.is_file() and path.suffix != ".safetensors" and path.name not in (INDEX, "config.json"):
-            if path.name == "hf_quant_config.json":
-                found = json.loads(path.read_text(encoding="utf-8"))
-                (target / path.name).write_text(json.dumps(plan.strings(found), indent=2), encoding="utf-8")
+    (target / CONFIG_NAME).write_text(json.dumps(plan.config(config), indent=2), encoding="utf-8")
+    for path in source.folder.iterdir():
+        if path.is_file() and path.suffix != ".safetensors" and path.name not in (INDEX_NAME, CONFIG_NAME):
+            if path.name == MODELOPT_CONFIG:
+                (target / path.name).write_text(json.dumps(plan.strings(source.json(path.name)), indent=2),
+                                                encoding="utf-8")
             elif path.stat().st_size < (256 << 20):
                 shutil.copyfile(path, target / path.name)
-    summary = {"source": str(source), "layers": plan.layers, "tensors": len(weight_map), "linked": linked,
+    summary = {"source": str(source.path), "layers": plan.layers, "tensors": len(weight_map), "linked": linked,
                "written": written, "bytes": total, "bytes_written": copied}
     (target / "layer_cut.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary

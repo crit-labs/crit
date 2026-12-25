@@ -1017,10 +1017,6 @@ class HttpsTests(ServeFixture, unittest.TestCase):
                           ("responses", "completed"): 1})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CommandTests(ServeFixture, unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Ctrl+C reaches the whole Windows console group, including the test runner")
     def test_crit_serve_loads_answers_and_releases_the_runtime_on_interrupt(self):
@@ -1125,3 +1121,7 @@ class CommandTests(ServeFixture, unittest.TestCase):
                     self.assertRaises(SystemExit):
                 main(["--workspace", str(self.store.root), "--sse-ping-interval", value])
             self.assertIn("--sse-ping-interval takes 0", error.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

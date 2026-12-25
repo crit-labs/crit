@@ -140,7 +140,7 @@ class HostReferenceTests(unittest.TestCase):
         from crit_core.model import parse_model_config
         from crit_models.config import architecture
         d, tables = self.drafter, package_module("core.rope.rope_table")
-        text = d.text_config(companion)
+        text = companion.text
         per, top = d.arrange(*d.weights(companion.ck, len(text["layer_types"]), lambda name, tensor: tensor.float()),
                              lambda g, u: torch.cat([g, u]))
         config = architecture(parse_model_config(json.loads((self.root / "model" / "config.json").read_text(encoding="utf-8"))))

@@ -21,7 +21,8 @@
   "provides": [
     "draft:head",
     "draft:head-device",
-    "draft:head-tree"
+    "draft:head-tree",
+    "captures:model"
   ],
   "devices": [
     "cuda",

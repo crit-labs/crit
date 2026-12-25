@@ -1,6 +1,6 @@
 """crit run ... switch-check: the check AGENTS.md asks for after sealing. crit serve serves the selected candidate, a
-request switches it to another sealed candidate of the run and a third back, each a greedy reply to the same prompt;
-the selected candidate's two replies must be equal. crit serve is the user's way to serve the run (crit_api's
+request switches it to another sealed candidate of the run and a third back, and each gives a greedy reply to the same
+prompt; the selected candidate's two replies must be equal. crit serve is the user's way to serve the run (crit_api's
 ServedEngine behind its chat API, here in this process on a free loopback port), so the check runs the path the
 user's switch runs, not a measurement's. The record is work/switch-check.json in the run folder."""
 import http.client
@@ -11,6 +11,7 @@ import time
 from .records import write_json
 
 PROMPT = "Name three rivers in Europe and one fact about each."
+SWITCH = "Hello"   # the request that makes a switch
 MAX_TOKENS = 64
 TIMEOUT = 1800   # a request that loads another candidate waits for its load: an expert store can take minutes
 
@@ -73,11 +74,16 @@ def switch_check(store, run_id, selected=None, other=None, prompt=PROMPT, max_to
             thread.start()
             try:
                 for candidate in (selected, other, selected):
-                    text, served, seconds = _chat(server.server_address[:2], f"{run_id}/{candidate}", prompt,
-                                                  max_tokens)
+                    # One request makes the switch, and the reply that is compared is another's, asked once the
+                    # engine has captured its rounds (ServedEngine.warmed): until then steps run outside the rounds,
+                    # where a relaxed engine's rows may have other bits.
+                    address, model = server.server_address[:2], f"{run_id}/{candidate}"
+                    seconds = _chat(address, model, SWITCH, max_tokens)[2]
+                    engine.warmed(candidate)
+                    text, served, _ = _chat(address, model, prompt, max_tokens)
                     steps.append({"candidate": candidate, "model": served, "seconds": round(seconds, 1),
                                   "reply": text})
-                    log(f"crit run switch-check: {candidate} answered in {seconds:.1f} s: {(text or '')[:80]!r}")
+                    log(f"crit run switch-check: {candidate} answered after {seconds:.1f} s: {(text or '')[:80]!r}")
             finally:
                 server.shutdown()
                 server.server_close()

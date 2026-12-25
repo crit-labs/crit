@@ -11,8 +11,8 @@ config key, that key's activation: silu or sigmoid), the output projection. The 
 in either layout it stores: one grouped in_proj_qkvz and in_proj_ba (per key head: its q, k, then its value heads'
 v and z; its value heads' b, then a) or separate in_proj_qkv, in_proj_z, in_proj_b and in_proj_a.
 
-In a decode step the ba projection and the decay and beta from it run as a branch (model-template's
-`Context.beside`, [branches](../../../../docs/PLUGINS.md#branches)): on a second stream beside the qkvz projection
+In a decode step the ba projection and the decay and beta from it run as a
+[branch](../../../../docs/PLUGINS.md#branches) (`ctx.beside`): on a second stream beside the qkvz projection
 and the convolution, joined before the delta rule. The same launches on the same inputs, so the same bits. With
 separate b and a projections, loaded as one b|a stack, the decay and beta are the stack's product's epilogue where
 the projections plugin takes the `softplus_decay` hook ([fused calls](../../../../docs/PLUGINS.md#fused-calls)):

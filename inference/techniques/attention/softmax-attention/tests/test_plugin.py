@@ -75,24 +75,31 @@ class SoftmaxAttentionTests(PluginTestCase):
         def made(asked, **options):
             kernels.use_exactness(asked and {"decode": "row-exact", "prompt": asked})
             return self.assemble(USE, options=options)["attention"]
-        # crit's kernel reads the pages: reader split's own prompt reader keeps a token's bits at every chunk length
+        # crit's kernel reads the pages: reader split's own prompt reader keeps a token's bits at every chunk length,
+        # and decode rows keep theirs beside any prompt reader (in torch beside none: row-exact decode rows are asked)
         kernel = made(None).device_form.kernels is not None and self.device() == "cuda"
-        for asked, reader in ((None, "prefill"), ("repeatable", "prefill"),
+        for asked, reader in ((None, "prefill"), ("repeatable", "prefill" if kernel else "decode"),
                               ("row-exact", "prefill" if kernel else "decode"), ("exact", "decode"),
                               ("declared", "decode")):
             self.assertEqual(made(asked).device_form.prompt_reader, reader, asked)
         self.assertEqual(made("row-exact", reader="flash").device_form.prompt_reader, "decode")   # a flash prompt chunk
         # What the rows keep, for Core to compare with what is asked.
         self.assertEqual(made("exact").exactness(), {"decode": "row-exact", "prompt": "exact"})
-        # (the torch path's prompt chunk is one SDPA over its queries: repeatable)
-        self.assertEqual(made(None).exactness(), {"decode": "row-exact", "prompt": "row-exact" if kernel else "repeatable"})
-        self.assertEqual(made(None, reader="flash").exactness(), {"decode": "row-exact", "prompt": "repeatable"})
+        # (torch reads a row's tokens in one product: repeatable)
+        kept = "row-exact" if kernel else "repeatable"
+        self.assertEqual(made(None).exactness(), {"decode": kept, "prompt": kept})
+        self.assertEqual(made(None, reader="flash").exactness(), {"decode": kept, "prompt": "repeatable"})
         # An option set to one reader is that reader, whatever is asked.
         self.assertEqual(made("exact", prompt_reader="prefill").device_form.prompt_reader, "prefill")
         self.assertEqual(made("repeatable", prompt_reader="decode").device_form.prompt_reader, "decode")
         with self.assertRaisesRegex(ValueError, "prompt_reader decode \\(auto, for the exact prompt rows the "
                                                 "configuration's exactness asks\\).*int8_qk"):
             made("exact", int8_qk=True)
+        if not kernel:
+            with self.assertRaisesRegex(ValueError, "for the row-exact decode rows .*ask repeatable decode rows"):
+                made("repeatable", int8_qk=True)
+            kernels.use_exactness({"decode": "repeatable", "prompt": "repeatable"})
+            self.assertEqual(self.assemble(USE)["attention"].device_form.prompt_reader, "prefill")
 
     def test_sparse_partitions_reach_the_device_form(self):
         """A decode row's block-sparse partitions (sparse_partitions, partitioned-attention's option too): 0 keeps

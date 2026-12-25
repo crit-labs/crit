@@ -13,7 +13,7 @@ tokens from the official taps, in both layouts. On a GPU (drafting runs in Core'
 from it replies the plain greedy tokens. norm_before_residual, which the speculators format adds, is checked against
 a host reference written from that format's published layer (the speculators package is not run here). The official
 repository is not one of crit's dependencies: where it cannot be imported the tests that compare with it skip, naming
-it."""
+it, and the others draft from random tensors of its names (parameters())."""
 import json
 from pathlib import Path
 import re
@@ -51,35 +51,55 @@ def config():
                                    "proposal_methods": [{"proposal_type": "greedy", "speculative_tokens": CHAIN}]}}
 
 
-def official_model(seed=7):
-    """The official drafter in FP32, its weights the BF16 values its checkpoint stores, d2t a random half of the
-    target vocabulary."""
-    c = EConfig(**{k: v for k, v in LAYER.items() if k != "model_type"}, draft_vocab_size=DRAFT_VOCAB,
-                target_hidden_size=TARGET["hidden_size"], pad_token_id=0)
-    c.rope_scaling, c.rope_theta = None, LAYER["rope_theta"]   # the reference reads them as attributes
-    model = Official(c)
+def parameters():
+    """{name: tensor} of the drafter as the official repository names them, for where it is not installed."""
+    hidden, inner, vocab = LAYER["hidden_size"], LAYER["intermediate_size"], LAYER["vocab_size"]
+    dim = hidden // LAYER["num_attention_heads"]
+    q, kv = LAYER["num_attention_heads"] * dim, LAYER["num_key_value_heads"] * dim
+    shapes = {"embed_tokens.weight": (vocab, hidden), "fc.weight": (hidden, len(TAPS) * TARGET["hidden_size"]),
+              "norm.weight": (hidden,), "lm_head.weight": (DRAFT_VOCAB, hidden),
+              "midlayer.hidden_norm.weight": (hidden,), "midlayer.input_layernorm.weight": (hidden,),
+              "midlayer.post_attention_layernorm.weight": (hidden,),
+              "midlayer.self_attn.q_proj.weight": (q, 2 * hidden), "midlayer.self_attn.k_proj.weight": (kv, 2 * hidden),
+              "midlayer.self_attn.v_proj.weight": (kv, 2 * hidden), "midlayer.self_attn.o_proj.weight": (hidden, q),
+              "midlayer.mlp.gate_proj.weight": (inner, hidden), "midlayer.mlp.up_proj.weight": (inner, hidden),
+              "midlayer.mlp.down_proj.weight": (hidden, inner)}
+    return {name: torch.zeros(shape) for name, shape in shapes.items()}
+
+
+def randomize(named, d2t, t2d, seed=7):
+    """Random weights, each a BF16 value as its checkpoint stores it, and d2t a random half of the target vocabulary."""
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
-        for name, parameter in model.named_parameters():
+        for name, parameter in named:
             if "norm" in name:
                 parameter.copy_(1.0 + torch.randn(parameter.shape, generator=g) * 0.1)
             else:
                 parameter.copy_(torch.randn(parameter.shape, generator=g) * parameter.shape[-1] ** -0.5)
             parameter.copy_(parameter.to(torch.bfloat16).float())
         kept = torch.randperm(LAYER["vocab_size"], generator=g)[:DRAFT_VOCAB].sort().values
-        model.d2t.copy_(kept - torch.arange(DRAFT_VOCAB))
-        model.t2d.zero_()
-        model.t2d[kept] = True
+        d2t.copy_(kept - torch.arange(DRAFT_VOCAB))
+        t2d.zero_()
+        t2d[kept] = True
+
+
+def official_model():
+    """The official drafter in FP32 with random weights."""
+    c = EConfig(**{k: v for k, v in LAYER.items() if k != "model_type"}, draft_vocab_size=DRAFT_VOCAB,
+                target_hidden_size=TARGET["hidden_size"], pad_token_id=0)
+    c.rope_scaling, c.rope_theta = None, LAYER["rope_theta"]   # the reference reads them as attributes
+    model = Official(c)
+    randomize(model.named_parameters(), model.d2t, model.t2d)
     return model.float().eval()
 
 
-def save(model, folder, spelling):
-    """The drafter folder: config.json (speculators) and BF16 model.safetensors, the layer under `layers.0.`
-    (speculators) or `midlayer.` (the EAGLE repository's)."""
+def save(state, folder, spelling):
+    """The drafter folder: config.json (speculators) and BF16 model.safetensors of the official drafter's tensors
+    `state`, the layer under `layers.0.` (speculators) or `midlayer.` (the EAGLE repository's)."""
     from safetensors.torch import save_file
     folder.mkdir(parents=True)
     tensors = {}
-    for name, tensor in model.state_dict().items():
+    for name, tensor in state.items():
         name = re.sub(r"^midlayer\.", "layers.0.", name) if spelling == "speculators" else name
         tensors[name] = tensor if tensor.dtype in (torch.int64, torch.bool) else tensor.to(torch.bfloat16)
     save_file({k: v.contiguous() for k, v in tensors.items()}, str(folder / "model.safetensors"),
@@ -129,8 +149,9 @@ class HostReferenceTests(unittest.TestCase):
         torch.manual_seed(0)
         cls.target = transformers.Qwen3ForCausalLM(transformers.Qwen3Config(**TARGET)).eval()
         cls.official = official_model()
-        cls.folders = {"speculators": (save(cls.official, cls.root / "speculators", "speculators"), None),
-                       "eagle": (save(cls.official, cls.root / "eagle", "eagle"), NAMES)}
+        state = cls.official.state_dict()
+        cls.folders = {"speculators": (save(state, cls.root / "speculators", "speculators"), None),
+                       "eagle": (save(state, cls.root / "eagle", "eagle"), NAMES)}
         g = torch.Generator().manual_seed(3)
         cls.ids = torch.randint(5, 256, (PROMPT,), generator=g).tolist()
 
@@ -205,13 +226,16 @@ class EngineTests(t.Engines):
 
     @classmethod
     def checkpoint(cls, root):
-        if Official is None:
-            raise unittest.SkipTest("the EAGLE authors' repository (the official implementation)")
         path = cls.save(transformers.Qwen3ForCausalLM(transformers.Qwen3Config(**TARGET)), root)
         with torch.no_grad():   # the reference's first device pass now: what it keeps (its library's workspaces) is
             cls.reference(torch.tensor([[3, 4, 5]], device=cls.device))   # then not counted against an engine's close
-        cls.official = official_model()
-        cls.folder = save(cls.official, root / "eagle3", cls.spelling)
+        cls.official = None if Official is None else official_model()
+        if cls.official is None:
+            state = {**parameters(), "d2t": torch.zeros(DRAFT_VOCAB, dtype=torch.int64),
+                     "t2d": torch.zeros(LAYER["vocab_size"], dtype=torch.bool)}
+            randomize([(name, tensor) for name, tensor in state.items() if tensor.is_floating_point()],
+                      state["d2t"], state["t2d"])
+        cls.folder = save(state if cls.official is None else cls.official.state_dict(), root / "eagle3", cls.spelling)
         return path
 
     @classmethod
@@ -224,6 +248,7 @@ class EngineTests(t.Engines):
         return self.load(use={"drafter": "hidden-state-drafters"}, draft_folder=str(self.folder), width=CHAIN,
                          rounds=self.device == "cuda")
 
+    @unittest.skipIf(Official is None, "the EAGLE authors' repository (the official implementation)")
     def test_the_device_head_drafts_the_official_drafters_tokens(self):
         from types import SimpleNamespace
         engine = self.drafting()

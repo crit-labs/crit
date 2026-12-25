@@ -10,7 +10,7 @@ import numpy as np
 
 from crit_core.model.gguf_blocks import BLOCKS, SCALE_BYTES, TYPES, stored_values
 from crit_plugins import kernels
-from crit_plugins.testing import PluginTestCase
+from crit_plugins.testing import PluginTestCase, path_calls
 
 
 def blocks(type_id, n, k, seed, experts=None):
@@ -120,6 +120,20 @@ class DeviceTests(PluginTestCase):
         # The shapes crit kernels sweep --matrices tunes: every matrix as loaded.
         self.assertEqual(plugin.facts()["matrices"], [{"N": 48, "K": 512, "format": name} for name in sorted(TYPES)])
 
+    def test_calls_are_captured_at_once(self):
+        # captures:projections: prompt rows and decode rows of the block formats and of a dense matrix, none run before
+        for prompt in ("auto", "exact"):
+            plugin = self.plugin(prompt=prompt)
+            stored = [({"weight": blocks(type_id, 32, 512, seed=type_id)}, f"gguf:{name}")
+                      for type_id, name in ((12, "Q4_K"), (23, "IQ4_XS"))]
+            stored.append(({"weight": self.torch.randn(32, 512)}, "bf16"))
+            x = self.activations(40, 512)
+            for tensors, format in stored:
+                with self.subTest(prompt=prompt, format=format):
+                    matrix = plugin.load(tensors, format)
+                    self.assertCapturesAtOnce(*[
+                        lambda rows=rows: plugin.matmul(x[:rows], matrix, prompt=rows > 8) for rows in (40, 16, 8, 1)])
+
     def test_exact_prompt_rows_have_the_decode_rows_bits(self):
         torch = self.torch
         plugin = self.plugin(prompt="exact")
@@ -131,6 +145,7 @@ class DeviceTests(PluginTestCase):
             matrix = plugin.load({"weight": raw}, f"gguf:{name}")
             prompt = plugin.matmul(x, matrix, prompt=True)
             self.assertTrue(torch.equal(prompt[:8], plugin.matmul(x[:8], matrix, prompt=False)), name)
+            self.assertPathsCompute(matrix.paths, matrix, matrix.columns)
         self.assertEqual(plugin.facts()["row_invariance"], {"rows": 8, "prompt_rows": True, "prompt_exact": True})
         self.assertEqual(plugin.exactness(), {"decode": "declared", "prompt": "declared"})
 
@@ -255,37 +270,10 @@ class DenseRowTests(PluginTestCase):
     def test_a_dense_rows_kernel_follows_its_phase(self):
         # Routing conformance: decode tokens one row a call (or mma-rows' decode tile) at every step of the grid,
         # verify windows past the decode rows too; a prompt chunk's kernel the prompt rows' however short.
-        import sys
-        from contextlib import contextmanager
-        from unittest import mock
         torch = self.torch
         plugin = self.assemble()["projections"]
         matrix = plugin.load({"weight": torch.zeros(16, 256, dtype=torch.bfloat16)}, "bf16")
-        module = sys.modules[type(plugin).__module__]
-        mm = module._mm
-
-        @contextmanager
-        def record():
-            calls = []
-
-            def recorded(x16, w):
-                calls.append(("one row" if x16.shape[0] == 1 else "a GEMM of rows", x16.shape[0]))
-                return mm(x16, w)
-            patches = [mock.patch.object(module, "_mm", recorded)]
-            tile = getattr(plugin, "tile", None)
-            for name in ("mm_rows", "mm_prompt"):
-                if tile is not None and callable(getattr(tile, name, None)):
-                    real = getattr(tile, name)
-                    patches.append(mock.patch.object(tile, name, lambda x, *a, _n=name, _r=real, **k: (
-                        calls.append((_n, x.shape[0])), _r(x, *a, **k))[1]))
-            for patch in patches:
-                patch.start()
-            try:
-                yield calls
-            finally:
-                for patch in patches:
-                    patch.stop()
-        found = self.assertProjectionsRouteByPhase(plugin, matrix, 256, record, device=self.at)
+        found = self.assertProjectionsRouteByPhase(plugin, matrix, 256, path_calls(matrix), device=self.at)
         self.assertEqual(len(found["decode"]), 1)
 
     def test_dense_rows_keep_their_bits_in_every_composition_where_exact_rows_are_asked(self):
@@ -294,6 +282,7 @@ class DenseRowTests(PluginTestCase):
         plugin = self.assemble()["projections"]
         self.assertEqual(plugin.prompt, "exact")
         for name, matrix in self.file_matrices(plugin).items():
+            self.assertPathsCompute(matrix.paths, matrix, matrix.columns)
             if matrix.dense is None:
                 continue   # a quantized matrix on gguf-rows: its own tests hold its bits
             k = matrix.columns
@@ -335,28 +324,22 @@ class DenseRowTests(PluginTestCase):
 
     def test_on_mma_rows_decode_rows_take_its_decode_tile_and_prompt_rows_its_prompt_tile(self):
         # The wiring of the tile path, on a stand-in for mma-rows that computes a row alone in FP32 (the kernel's
-        # own bits are mma-rows' tests, on CUDA): decode calls go to mm_rows with the matrix's plan (its K splits, with
-        # the plugin's partial sums and counters), prompt calls to mm_prompt at the same splits, a split count whose
-        # partial sums pass PARTIAL_BYTES is cut, and a matrix whose K the kernel does not take stays one row a call.
+        # own bits are mma-rows' tests, on CUDA): decode calls go to mm_rows at the K splits mma-rows gives the matrix,
+        # prompt calls to mm_prompt at the same splits, and a matrix whose K the kernel does not take stays one row a
+        # call.
         torch = self.torch
         calls = []
 
         class Tile:
+            MAX_ROWS = 64
+
             @staticmethod
             def eligible(rows, columns):
                 return columns % 32 == 0
 
             @staticmethod
-            def plan(rows, columns, weights, device=None, acts="bf16"):
-                return 2, 4, 7
-
-            @staticmethod
-            def partial_elements(tokens, rows, splits):
-                return splits * tokens * rows if splits > 1 else 0
-
-            @staticmethod
-            def row_tiles(rows, groups, warps):
-                return -(-rows // (16 * groups * warps))
+            def order_splits(rows, columns, weights, acts="bf16"):
+                return 7
 
             @staticmethod
             def _rows(x, w, out):
@@ -365,10 +348,8 @@ class DenseRowTests(PluginTestCase):
                 return out
 
             @classmethod
-            def mm_rows(cls, x, w, out, weights, groups=1, warps=4, splits=1, partial=None, counters=None):
-                assert splits == 1 or partial.numel() >= cls.partial_elements(x.shape[0], w.shape[0], splits)
-                assert counters is not None and counters.numel() >= cls.row_tiles(w.shape[0], 1, warps)
-                calls.append(("mm_rows", weights, groups, warps, splits, x.shape[0]))
+            def mm_rows(cls, x, w, out, weights, splits=1):
+                calls.append(("mm_rows", weights, splits, x.shape[0]))
                 return cls._rows(x, w, out)
 
             @classmethod
@@ -381,20 +362,23 @@ class DenseRowTests(PluginTestCase):
         plugin.tile = Tile
         tiled = plugin.load({"weight": torch.randn(24, 64)}, "bf16")
         odd = plugin.load({"weight": torch.randn(8, 48)}, "bf16")
-        self.assertEqual((tiled.path, tiled.tile, odd.path), ("tile", (2, 4, 7), "rows"))
-        # 80,000 rows in 7 splits would take 17.9 MB of partial sums a decode call: 6 splits keep within 16 MiB
-        wide = plugin.load({"weight": torch.zeros(80000, 32)}, "bf16")
-        self.assertEqual(wide.tile, (2, 4, 6))
+        self.assertEqual((tiled.path, tiled.splits, odd.path), ("tile", 7, "rows"))
         x = torch.randn(20, 64).to(self.at, torch.bfloat16)
         self.assertTrue(torch.equal(plugin.matmul(x, tiled, prompt=True),
                                     torch.cat([plugin.matmul(x[r:r + 1], tiled, prompt=False)
                                                for r in range(20)])))
         self.assertEqual(calls[0], ("mm_prompt", "bf16", 7, 20))
-        self.assertEqual(calls[1], ("mm_rows", "bf16", 2, 4, 7, 1))
+        self.assertEqual(calls[1], ("mm_rows", "bf16", 7, 1))
         plugin.matmul(x[:4], tiled, prompt=True)
         self.assertEqual(calls[-1], ("mm_prompt", "bf16", 7, 4))
+        # a decode call takes the tile's rows, and one of the other matrix the slot's least
+        self.assertEqual((plugin.call_rows(tiled), plugin.call_rows(odd)), (64, 8))
+        plugin.matmul(x, tiled, prompt=False)
+        self.assertEqual(calls[-1], ("mm_rows", "bf16", 7, 20))
+        with self.assertRaisesRegex(ValueError, "decode call of 9 rows"):
+            plugin.matmul(torch.randn(9, 48).to(self.at, torch.bfloat16), odd, prompt=False)
         plugin.matmul(torch.randn(3, 48).to(self.at, torch.bfloat16), odd, prompt=False)
-        self.assertEqual(len(calls), 22)   # the 48-column matrix took no tile call
+        self.assertEqual(len(calls), 23)   # the 48-column matrix took no tile call
         self.assertEqual(plugin.facts()["dense_paths"], ["rows", "tile"])
 
 

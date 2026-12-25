@@ -1,10 +1,11 @@
 """Core's general capture helper (crit_plugins.captures): a model plugin that decodes its own way, with no drafts, no
 verify and its state in a layout of its own (no bind, unbind or commit_round), captures one graph per row count and
-replays it: the replays give the eager pass's tokens and leave its state, the warm-ups and the capture change no state
+replays it: the replays give the eager pass's tokens and leave its state, a capture's runs change no state
 (the parts' reset_capture), a selection lacking a slot's fact or giving a reason of its own runs eagerly and refuses a
 capture, a replay counts as a call of each slot its capture called, the captures' memory is planned through the
 placement plugin, and the graphs share the engine's pool where Core's loader made one. The logic runs on the CPU over
 EagerCapture; the real CUDA capture is checked where a GPU is."""
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 import types
@@ -96,6 +97,7 @@ class Parts:
 
 USE = {"model": "own-model", "placement": "toy-placement", "projections": "toy-projections", "sampler": "toy-sampler"}
 FACTS = {"toy-projections": ["rounds:projections"]}
+AT_ONCE = {"toy-projections": ["rounds:projections", "captures:projections"], "own-model": ["captures:model"]}
 
 
 @unittest.skipIf(torch is None, "torch is not installed")
@@ -115,19 +117,25 @@ class CaptureTests(unittest.TestCase):
         return model, captures
 
     def test_replays_give_the_eager_steps_tokens_and_leave_its_state(self):
+        # A reset before each run of a key (the capture, its replay, and an eager one before them where its plugins do not
+        # say they are captured at once, two before the first key) and one after them.
+        for facts, resets in ((FACTS, 1 + 3 * 4), (AT_ONCE, 3 * 3)):
+            with self.subTest(resets=resets):
+                self.check_replays(Parts(USE, facts), resets)
+
+    def check_replays(self, parts, resets):
         eager, _ = self.build("cpu")
-        model, captures = self.build("cpu", parts=Parts(USE, FACTS))
+        model, captures = self.build("cpu", parts=parts)
         self.assertEqual(captures.prepare(), [1, 2, ROWS])
-        self.assertEqual(model.state.resets, 4 * 3, "per key a reset before each of two warm-ups, one after them and "
-                                                    "one after the capture")
-        self.assertEqual(model.state.hash.tolist(), [0] * ROWS, "the warm-ups and the capture changed no state")
+        self.assertEqual(model.state.resets, resets)
+        self.assertEqual(model.state.hash.tolist(), [0] * ROWS, "the captures changed no state")
         for rows, first in ((ROWS, [3, 5, 7, 11]), (2, [1, 2])):
             expected = eager.decode(eager.forward, rows, first, 6)
             self.assertEqual(model.decode(captures.run, rows, first, 6), expected)
         self.assertEqual(model.state.ring.tolist(), eager.state.ring.tolist())
         self.assertEqual(model.state.hash.tolist(), eager.state.hash.tolist())
         output = captures.run(1)
-        self.assertIs(output, captures.graphs[1][1], "a replay's output is the captured one, at its address")
+        self.assertIs(output, captures.graphs[1].output, "a replay's output is the captured one, at its address")
         self.assertNotIn(3, captures.graphs)
         captures.run(3)
         counts = captures.telemetry()["captures"]["captures"]
@@ -173,16 +181,17 @@ class CaptureTests(unittest.TestCase):
                 return {name: "device" for name in tensors}
 
         class Grows(EagerCapture):
-            def capture(self, device, warm, run, pool, observer=None):
-                graph, output, called, _ = super().capture(device, warm, run, pool, observer)
-                return graph, output, called, 1000
+            @contextmanager
+            def capturing(self, device):
+                yield lambda: 1000
         parts = Parts(USE, FACTS, {"placement": Placement()})
         parts.observer = Calls()
         backend = Grows(free=5000)
         model, captures = self.build("cpu", parts=parts, backend=backend, name="own-decode")
         captures.prepare()
-        self.assertEqual(captures.slot_calls[1], ["projections"])
+        self.assertEqual(captures.graphs[1].slots, ["projections"])
         parts.observer.reset()
+        backend.replays = 0
         model.decode(captures.run, 2, [4, 4], 5)
         self.assertEqual(parts.observer["projections"], 5, "each replay one call of the slot its capture called")
         self.assertEqual(backend.replays, 5)
@@ -203,9 +212,9 @@ class CaptureTests(unittest.TestCase):
         pools = []
 
         class Recording(EagerCapture):
-            def capture(self, device, warm, run, pool, observer=None):
+            def graph(self, device, run, pool, *asked):
                 pools.append(pool)
-                return super().capture(device, warm, run, pool, observer)
+                return super().graph(device, run, pool, *asked)
         parts = Parts(USE, FACTS)
         parts.context = types.SimpleNamespace(graphs="engine pool")
         _, captures = self.build("cpu", parts=parts, backend=Recording())
@@ -216,14 +225,9 @@ class CaptureTests(unittest.TestCase):
         own.prepare()
         self.assertEqual(pools, ["captures, 1", "captures, 2", "captures, 4"])
 
-    def test_names_and_warm_ups_are_checked(self):
+    def test_a_name_is_checked(self):
         with self.assertRaises(ValueError):
             self.build("cpu", name="own:decode")
-        with self.assertRaises(ValueError):
-            self.build("cpu", warmups=-1)
-        model, captures = self.build("cpu", warmups=0)
-        captures.capture(1)
-        self.assertEqual(model.calls, 1, "no warm-up: the capture's run alone")
 
     @unittest.skipIf(not CUDA, "no CUDA device")
     def test_cuda_graphs_replay_the_eager_steps_tokens(self):

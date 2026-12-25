@@ -8,7 +8,10 @@
   ],
   "provides": [
     "rounds:projections",
-    "packed:projections"
+    "packed:projections",
+    "captures:projections",
+    "projections:weights",
+    "projections:call-rows"
   ],
   "devices": [
     "cuda",

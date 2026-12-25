@@ -965,6 +965,119 @@ void concurrent_release_race() {
         require(!st->unsafe,"race fixture lifetime or path");
     }
 }
+// A model that works ahead of Core: it begins its rows' next step as soon as Core says that the next group is theirs
+// (Model::listen, begun), and checks that it was.
+struct AheadState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<std::vector<std::uint64_t>> groups;   // each group's requests, a prompt's as 100 more
+    std::size_t begun=0, hold=0;                      // steps begun; the worker waits once it has begun the hold-th
+    bool held=false, released=false;
+    void wait_for(const std::function<bool()>& predicate) {
+        std::unique_lock lock(mutex);
+        require(cv.wait_for(lock,std::chrono::seconds(3),predicate),"fixture boundary wait expired");
+    }
+    void release() { std::lock_guard lock(mutex); released=true; cv.notify_all(); }
+};
+struct AheadSession final:Session {
+    std::uint64_t request; Token token; bool begun=false; std::vector<Token> row;
+    explicit AheadSession(const RequestView& view):request(view.key.request),token(view.prompt.front()) {}
+};
+struct AheadModel final:Model {
+    std::shared_ptr<AheadState> state;
+    bool mixed;
+    std::function<bool()> repeats;
+    std::set<std::uint64_t> pending;   // the requests whose next step is begun
+    AheadModel(std::shared_ptr<AheadState> s,bool m):state(std::move(s)),mixed(m) {}
+    ModelInfo info() const override {
+        ModelInfo result{"independent.ahead.contract.fixture",128,64,8,{63},true,false,4,{},true};
+        result.mixed_batches=mixed;
+        return result;
+    }
+    void listen(std::function<bool()> answer) override { repeats=std::move(answer); }
+    bool begun(const Session& session) const override { return static_cast<const AheadSession&>(session).begun; }
+    Admission admission(const RequestView&) override { return Admission::ready; }
+    std::unique_ptr<Session> open(const RequestView& view) override { return std::make_unique<AheadSession>(view); }
+    std::vector<RowProgress> run(std::span<const WorkItem> items) {
+        std::vector<RowProgress> rows;
+        std::vector<std::uint64_t> group;
+        bool goes_on=true;
+        for(const auto& item:items) {
+            auto& s=static_cast<AheadSession&>(*item.session);
+            const bool decodes=item.budget.prefill_complete;
+            goes_on=goes_on && decodes && item.budget.output_tokens>1;
+            s.begun=false; s.row.clear();
+            if(decodes) s.row.push_back(++s.token);
+            Progress progress{item.budget.prefill_tokens,true,s.row};
+            progress.token_work=1;
+            rows.push_back({item.key,progress}); group.push_back(s.request+(decodes ? 0 : 100));
+        }
+        require(pending.empty() || pending==std::set<std::uint64_t>(group.begin(),group.end()),
+                "Core's next group was not the step begun");
+        pending.clear();
+        const bool begins=goes_on && repeats();
+        if(begins) for(const auto& item:items) {
+            auto& s=static_cast<AheadSession&>(*item.session);
+            s.begun=true; pending.insert(s.request);
+        }
+        std::unique_lock lock(state->mutex);
+        state->groups.push_back(group);
+        if(begins && ++state->begun==state->hold) {
+            state->held=true; state->cv.notify_all();
+            require(state->cv.wait_for(lock,std::chrono::seconds(3),[&]{return state->released;}),
+                    "fixture work wait expired");
+        }
+        return rows;
+    }
+    RowProgress prefill(const WorkItem& item) override { return run(std::span<const WorkItem>(&item,1)).front(); }
+    std::vector<RowProgress> decode(std::span<const WorkItem> items) override { return run(items); }
+    std::vector<RowProgress> execute(std::span<const WorkItem> items) override { return run(items); }
+    void commit(std::span<const CommitDecision>) override {}
+    void retire(RequestKey key,Session&,Finish) override { pending.erase(key.request); }
+};
+// Core runs a step that the model has begun before anything else, and says that a group repeats only while no request
+// waits, comes or goes.
+void steps_begun_ahead() {
+    for(const bool mixed:{false,true}) {
+        const auto open=[&](const std::shared_ptr<AheadState>& s) {
+            auto p=profile(2,4); if(mixed) p.max_batch_tokens=16;
+            return std::make_unique<Engine>(p,[s,mixed](const Profile&,Resources&){
+                return std::make_unique<AheadModel>(s,mixed);
+            });
+        };
+        using Groups=std::vector<std::vector<std::uint64_t>>;
+        {   // Alone: every step but the first is begun, none past the output limit.
+            auto s=std::make_shared<AheadState>(); auto e=open(s);
+            require(e->submit({1},20).wait().tokens==expected(1,20) && s->begun==19,
+                    "a request alone did not run ahead");
+        }
+        {   // A request that comes while a step is begun: that step first, the prompt right after it.
+            auto s=std::make_shared<AheadState>(); s->hold=5; auto e=open(s);
+            auto a=e->submit({1},12); s->wait_for([&]{return s->held;});
+            auto b=e->submit({40},3); s->release();
+            require(a.wait().tokens==expected(1,12) && b.wait().tokens==expected(40,3),"an arrival changed the tokens");
+            Groups start{{101},{1},{1},{1},{1},{1},{1},{102}};
+            if(mixed) start.back().push_back(1);
+            require(Groups(s->groups.begin(),s->groups.begin()+8)==start,
+                    "a prompt did not come right after the step begun before it");
+        }
+        {   // A request cancelled while its step is begun: its neighbour's step goes on.
+            auto s=std::make_shared<AheadState>(); s->hold=3; auto e=open(s);
+            auto a=e->submit({1},30), b=e->submit({80},30); s->wait_for([&]{return s->held;});
+            a.cancel(); s->release();
+            require(a.wait().finish==Finish::cancelled && b.wait().tokens==expected(80,30),
+                    "a cancelled neighbour changed the tokens");
+            require(e->submit({80},4).wait().tokens==expected(80,4),"the engine did not serve on");
+        }
+        {   // Every row cancelled: the step begun is dropped.
+            auto s=std::make_shared<AheadState>(); s->hold=2; auto e=open(s);
+            auto a=e->submit({1},30); s->wait_for([&]{return s->held;});
+            a.cancel(); s->release();
+            require(a.wait().finish==Finish::cancelled && e->submit({80},4).wait().tokens==expected(80,4),
+                    "a dropped step was run");
+        }
+    }
+}
 int main(int argc,char** argv) {
     try {
         const std::string only=argc>1 ? argv[1] : "";
@@ -992,7 +1105,8 @@ int main(int argc,char** argv) {
             {"scoring_nan",[]{scoring_failure("score_nan","finiteness");}},
             {"scoring_capability_and_budget",scoring_capability_and_budget},
             {"logprobs",concurrent_logprobs},{"logprob_faults",concurrent_logprob_faults},
-            {"wait_output",concurrent_wait_output},{"release_race",concurrent_release_race}};
+            {"wait_output",concurrent_wait_output},{"release_race",concurrent_release_race},
+            {"steps_begun_ahead",steps_begun_ahead}};
         bool found=false;
         for(const auto& [name,run]:tests) if(only.empty() || only==name) {
             run(); found=true; std::cout<<"crit concurrent contract passed: "<<name<<std::endl;

@@ -18,20 +18,20 @@ program itself (the same bits, no partials: wide windows, and prompt chunks read
 with their tokens' decode bits). sinks: FP32 [heads], each head's sink logit (natural
 log, in the scaled scores' units; -inf: none), one more position with no value, folded in last. lse: FP32
 [tokens][heads], the natural log-sum-exp of each token's scaled scores (the sink counted). Every allocation comes from
-torch's caching allocator and nothing syncs with the host, so CUDA graphs capture a call once its shape has run.
+torch's caching allocator and nothing syncs with the host, so CUDA graphs capture a call; one whose workspace must grow
+is captured inside owner(key, lasting) (crit_kcore.workspace).
 
 Knobs (structure window, keyed by R, P, heads, page and the cache kind, KIND 0 16-bit or 1 E4M3): BLOCK_M (query rows a program: a column's heads), PIECE and
 PARTS (order), WARPS and STAGES; PARTS 0 is the rule: about two programs a multiprocessor for a decode row, at most
 32, from the heads and the device only.
 """
-import contextlib
-import threading
 from typing import Optional
 
 import torch
 import triton
 
 from crit_kcore import fit
+from crit_kcore.workspace import current, owner  # noqa: F401 - owner: a caller's
 
 from . import _crit_tuning, _kernels
 
@@ -189,24 +189,11 @@ def prefill(q, cache, table, position, page, *, rank, scale=None, out: Optional[
 
 
 _ragged_plans = {}   # (owner, device, BLOCK_M, heads, starts, counts, positions) -> (tile map, metadata)
-# Who launches (owner()): the device tensors the module keeps (the ragged prompt plans) are an owner's, released with
-# it (release()), so an engine's close leaves none of its own on the device for the process to keep.
-_owner = threading.local()
-
-
-@contextlib.contextmanager
-def owner(key):
-    """Launches inside this block keep their plans as `key`'s (any hashable; None: the module's own)."""
-    before = getattr(_owner, "key", None)
-    _owner.key = key
-    try:
-        yield
-    finally:
-        _owner.key = before
 
 
 def release(key):
-    """Drop an owner's ragged prompt plans."""
+    """Drop an owner's ragged prompt plans (crit_kcore.workspace's owner()), so an engine's close leaves none of its own
+    on the device."""
     for at in [at for at in _ragged_plans if at[0] == key]:
         del _ragged_plans[at]
 
@@ -215,8 +202,7 @@ def _ragged_plan(device, block_m, heads, starts, counts, positions):
     """The tile map ([tiles][2] int32: the sequence, its tile) and metadata ([sequences][3] int64: first token, tokens,
     first position) of a ragged prompt launch, made once a set of rows (every layer of a step takes the same) and kept
     for the last 64 sets, the current owner's (release() drops them)."""
-    key = (getattr(_owner, "key", None), str(device), int(block_m), int(heads), tuple(starts), tuple(counts),
-           tuple(positions))
+    key = (current(), str(device), int(block_m), int(heads), tuple(starts), tuple(counts), tuple(positions))
     found = _ragged_plans.get(key)
     if found is None:
         tiles = [(r, m) for r, n in enumerate(counts) for m in range(triton.cdiv(int(n) * heads, block_m))]

@@ -310,7 +310,7 @@ def _cuda_lib(device):
         except (RuntimeError, OSError):   # no nvcc, or a GPU the sources do not build for: the Triton programs
             _cuda[key] = None
             return None
-        lib.crit_si_select.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_longlong] * 2 + \
+        lib.crit_si_select.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_longlong] * 2 + \
             [ctypes.c_void_p] + [ctypes.c_int] * 2 + [ctypes.c_void_p]
         lib.crit_si_select.restype = ctypes.c_int
         lib.crit_si_slice_room.restype = ctypes.c_int
@@ -321,10 +321,11 @@ def _cuda_lib(device):
 
 
 def _topk_cuda(s, ends, k, out, knob, positions=None, block=0):
-    """topk of a few tokens in the CUDA kernel: one launch where a token's scores fit a block's shared memory, else
-    the slices' k best (positions and scores) and a second launch over those candidates, as the Triton programs
-    slice. False where the kernel is not there or the scores do not fit (the caller takes the Triton programs).
-    positions: own_block's list in the last launch."""
+    """topk of a few tokens in the CUDA kernel: one launch where a short row fits a block's shared memory, else the
+    slices' k best (positions and scores) and a second launch over those candidates, as the Triton programs slice. The
+    first launch gives the list of a token whose valid scores lie in one slice, and the second has nothing to do for
+    it. False where the kernel is not there or the scores do not fit (the caller takes the Triton programs).
+    positions: own_block's list."""
     found = _cuda_lib(s.device)
     if found is None:
         return False
@@ -341,18 +342,12 @@ def _topk_cuda(s, ends, k, out, knob, positions=None, block=0):
     if parts < 1 or width > room:
         return False
     own = (positions.data_ptr(), int(positions.dtype == torch.int64), block) if positions is not None else (None, 0, 0)
+    between = [torch.empty(t, parts * k, dtype=kind, device=s.device) for kind in (torch.int32, torch.float32)
+               ] if parts > 1 else []
     with torch.cuda.device(s.device):
-        stream = torch.cuda.current_stream(s.device).cuda_stream
-        if parts == 1:
-            err = lib.crit_si_select(s.data_ptr(), None, ends.data_ptr(), out.data_ptr(), None, t, 1, n, k, width,
-                                     s.stride(0), out.stride(0), *own, stream)
-        else:
-            pos = torch.empty(t, parts * k, dtype=torch.int32, device=s.device)
-            best = torch.empty(t, parts * k, dtype=torch.float32, device=s.device)
-            err = lib.crit_si_select(s.data_ptr(), None, ends.data_ptr(), pos.data_ptr(), best.data_ptr(), t, parts,
-                                     n, k, width, s.stride(0), pos.stride(0), None, 0, 0, stream)
-            err = err or lib.crit_si_select(best.data_ptr(), pos.data_ptr(), None, out.data_ptr(), None, t, 1,
-                                            parts * k, k, parts * k, best.stride(0), out.stride(0), *own, stream)
+        err = lib.crit_si_select(s.data_ptr(), ends.data_ptr(), out.data_ptr(),
+                                 *([b.data_ptr() for b in between] or (None, None)), t, n, k, width, s.stride(0),
+                                 out.stride(0), *own, torch.cuda.current_stream(s.device).cuda_stream)
     if err:
         raise RuntimeError(f"sparse-indexer's CUDA select failed ({err})")
     return True

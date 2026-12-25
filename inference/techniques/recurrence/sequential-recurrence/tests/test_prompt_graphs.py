@@ -1,7 +1,7 @@
 """sequential-recurrence's prompt form (prompts:recurrence) in Core's captured prompt chunks
 (crit_plugins.prompt_graphs): a chunk replayed in a padded bucket gives the bits of the step path's scan rows over the
 same tokens (outputs, state and convolution window, at the gated-delta shapes of Qwen3.8-27B and Flash-Next and a
-narrower one), its padding takes no step and leaves the window, padding alone (the captures' warm-ups) changes no
+narrower one), its padding takes no step and leaves the window, padding alone (the captures' runs) changes no
 sequence, and decoding after a captured chunk continues as after the step path. A chunk the step path would hand to the
 chunked kernel agrees with it within the stated prompt tolerance."""
 from crit_plugins import StepBatch
@@ -103,7 +103,7 @@ class PromptGraphTests(PluginTestCase):
                     continue   # the torch formula's graph of a wide bucket is a fallback's, not worth its capture time
                 with self.subTest(shape=shape, kernels=kernels):
                     step, graph = self.models(shape, exact_rows=4096, kernels=kernels)   # every step row: the scan
-                    # A sequence with a state of its own before the captures: their warm-ups (padding alone) leave it.
+                    # A sequence with a state of its own before the captures: their runs (padding alone) leave it.
                     early = len(CHUNKS)
                     for model in (step, graph):
                         model.eager(early, 0, [4, 1, 4, 1, 5, 9, 2, 6, 5, 3])

@@ -25,37 +25,44 @@
     "slots": {
       "type": "int",
       "default": 64,
-      "min": 1
+      "min": 1,
+      "description": "host form: the expert slots the device has, over all layers (the device form takes its slots from cache())"
     },
     "layers": {
       "type": "int",
       "default": 128,
-      "min": 1
+      "min": 1,
+      "description": "host form: routed layers the cache serves"
     },
     "experts": {
       "type": "int",
       "default": 512,
-      "min": 1
+      "min": 1,
+      "description": "host form: experts of a layer"
     },
     "admit_quota": {
       "type": "int",
       "default": -1,
-      "min": -1
+      "min": -1,
+      "description": "clock: the most misses a plan admits, in route order (-1: all); in the device form with cpu_tier the CPU computes the others"
     },
     "second_touch": {
       "type": "bool",
-      "default": false
+      "default": false,
+      "description": "clock: admit an expert only on its second miss"
     },
     "decay": {
       "type": "float",
       "default": 0.85,
       "min": 0.0,
-      "max": 1.0
+      "max": 1.0,
+      "description": "ranked: what is left of an expert's route count at each boundary (1: old routes count like new ones)"
     },
     "period": {
       "type": "int",
       "default": 3,
-      "min": 1
+      "min": 1,
+      "description": "ranked: windows (decode steps or rounds) between two boundaries, where swaps are made"
     },
     "max_swaps": {
       "type": "int",
@@ -75,7 +82,8 @@
     "burst_swaps": {
       "type": "int",
       "default": 384,
-      "min": 0
+      "min": 0,
+      "description": "ranked: the most experts a boundary swaps in when over a quarter of the top-ranked ones are not resident (a change of topic); max_swaps otherwise"
     },
     "cpu_tier": {
       "type": "bool",

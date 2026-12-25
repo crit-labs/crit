@@ -3,8 +3,9 @@
 The parts a model plugin composes an architecture from, one entry each, as Inference and Kernels keep theirs. A
 technique is code a model plugin mounts as a source under the entry's `source` key (`code/KEY.py`), which gives the
 blocks (`BLOCKS`), residuals (`RESIDUALS`), draft blocks (`DRAFTERS`: a drafter stored beside the checkpoint, which
-a layout's `draft` names beside the core's own `mtp`) or input blocks (`INPUTS`: what a layout's `images` names, the
-rows a request's images take in its prompt) a layout names. A technique's arithmetic on a device comes from
+a layout's `draft` names beside the core's own `mtp`), input blocks (`INPUTS`: what a layout's `images` names, the
+rows a request's images take in its prompt) or canvas rules (`CANVASES`: what a layout's `canvas` names, how a canvas of
+output tokens computed together is written) a layout names. A technique's arithmetic on a device comes from
 crit's kernel templates (`model.kernel(id)`: [row-ops](../../kernels/techniques/norms/row-ops/README.md) for the row
 operations between its products, its knobs tuned by `crit kernels sweep`) with its own torch form as the fallback; an
 operation a kernel computes for it is in its `operations.json` with its FP64 reference (`code/reference.py`). Its `entry.json` says what it provides, the sources it
@@ -14,6 +15,7 @@ its code names them: [what a technique reads](#what-a-technique-reads)), whose t
 
 | Category | Technique | Provides | What it computes |
 | --- | --- | --- | --- |
+| canvases | [entropy-canvas](canvases/entropy-canvas/README.md) | canvas: `entropy-canvas` | A canvas of output tokens denoised together over several passes: the drawn tokens of lowest entropy kept within a bound, the others noise again, each pass conditioned on the expected embeddings of the one before |
 | drafters | [eagle-drafter](drafters/eagle-drafter/README.md) | drafter: `eagle3` | The published EAGLE-3 drafter (a drafter folder any model plugin drafts from through option draft_folder): one decoder layer over the target's fused taps and the next token's embedding, a step a draft, over a draft vocabulary its d2t maps back |
 | drafters | [dflash-drafter](drafters/dflash-drafter/README.md) | drafter: `dflash`, `dflash2`, `dspine` | The published DFlash, DFlash 2 and DSpine block drafters (a drafter folder any model plugin drafts from through option draft_folder): decoder layers that fill a block in one pass over their own cache of the target's tapped rows, through the target's embedding and head; DFlash 2's dynamic convolutions and candidate selector; DSpine's code bridge and its refinement of the last write |
 | drafters | [block-drafter](drafters/block-drafter/README.md) | drafter: `block-drafter` | A drafter stored beside the checkpoint: a few bidirectional layers that fill a whole block of drafts in one pass over their own cache of the target's tapped rows, and a recurrent head that orders the block's drafts |
@@ -89,6 +91,7 @@ transformers 5.23:
   image-rows (`vision_tower.patch_embedder.*`, `vision_tower.encoder.layers.N.*` with each projection's `linear` and
   its stored bounds, `embed_vision.embedding_projection`),
   block-attention's block queries (`attention_input`, `mlp_input`, `final_input`, `q_input_layernorm`, ...).
+- transformers' names, which one family brought: entropy-canvas (`pre_norm`, and swiglu's three projections).
 - Its own, where transformers spells none: block-drafter, block-attention's looped-pass messages (`message_input.*`,
   `*_message_gate.*`), the draft layers' `fc` and `pre_fc_norm_*` (pre-norm, streams).
 - Not held to the rule yet: gated-delta's projections are one family line's (`in_proj_qkvz` and `in_proj_ba`, or
@@ -102,10 +105,13 @@ transformers 5.23:
 ## Adding a technique
 
 A folder `CATEGORY/ID/` with `entry.json` (schema `crit-model-technique-v1`), `README.md`, `code/KEY.py` giving
-`BLOCKS`, `RESIDUALS`, `DRAFTERS` or `INPUTS`, and `tests/`. An input block (`INPUTS`) is a class the core asks
+`BLOCKS`, `RESIDUALS`, `DRAFTERS`, `INPUTS` or `CANVASES`, and `tests/`. A canvas rule (`CANVASES`) is a class the
+core makes as `Class(model, prefix, spec)` (spec: the layout's `canvas` entry), whose methods
+[canvas.py](../core/model-template/code/canvas.py) lists. An input block (`INPUTS`) is a class the core asks
 `serves(model, spec)` (None, or why this checkpoint takes no images) and `device_bytes(model, spec)`, then makes as
-`Class(model, spec)` (spec: the layout's `images` entry; `model.whole` gives the checkpoint's whole config and its
-folder): its `prepare(ids, images, cancelled)` (Core's, on the request's thread: the ids with each image's
+`Class(model, spec)` (spec: the layout's `images` entry; `model.whole` gives the checkpoint's whole config,
+`whole.config`, and its other description files as Core reads them, `whole.json(NAME)`): its
+`prepare(ids, images, cancelled)` (Core's, on the request's thread: the ids with each image's
 placeholder made the positions its rows take, and the request's inputs), `soft(inputs)` (the prompt positions and
 their rows, on the device), `exactness()` and `facts()`. A draft block (`DRAFTERS`) is a class the core asks
 `stored(checkpoint, prefix)`, then makes as `Class(model, prefix, spec)` (spec: the layout's draft entry) while the model loads: its `name` (the facts'

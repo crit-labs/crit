@@ -1,6 +1,6 @@
 """glm5-next-model as a whole engine (crit_models.testing): small random GLM-5.3-Flash checkpoints against
 transformers' log-probabilities and greedy choices of the same checkpoint (transformers' glm5_next_text, eager
-attention). The checkpoints have every part the release ships but its MTP layer (which the engine does not read yet):
+attention). The checkpoints have every part the release ships, its MTP layer included (transformers runs none):
 KDA layers with a lower-bounded decay a channel, latent attention without positions whose indexer pools four
 positions, dense clamped MLPs then routed clamped experts with a shared expert, four hyper-connected streams."""
 from pathlib import Path

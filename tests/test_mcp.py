@@ -189,7 +189,7 @@ class ProtocolTests(unittest.TestCase):
 
                 created, failed = client.call("crit_run_create", {"record": {
                     "model_path": str(model), "correctness_criteria": "Fixed fixture gates", "kv_tokens": 8192,
-                    "candidate_budget": 1}})
+                    "candidate_budget": 1}, "wait_seconds": 120})
                 self.assertFalse(failed, created)
                 self.assertEqual((created["state"], created["exit_code"]), ("exited", 0))
                 run_id = created["result"]["run"]["run_id"]

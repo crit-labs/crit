@@ -354,6 +354,32 @@ class TierTests(unittest.TestCase):
             for done in (cache, fresh, elsewhere):   # their writes settle before the folder goes
                 done.close()
 
+    def test_an_engine_keys_its_copies_once_it_has_settled_whenever_its_first_request_comes(self):
+        # An engine's fingerprint stands once the captures it leaves for after its load are done: what is kept before
+        # then is copied after, under the key the engine's next start finds it by; a warm request's never.
+        from unittest import mock
+        from crit_plugins import memory
+        long, said = list(range(30, 39)), []
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(memory.of("cpu"), "serving", False):
+            pool = Rows()
+            cache = self.cache([pool], entries=2, tiers=self.tiers(
+                host_bytes=0, disk=raw_store(root), fingerprint=lambda: said[-1] if said else None))
+            self.serve(cache, [pool], 1, [8, 8, 8, 8])                 # a warm request of the load
+            memory.of("cpu").serving = True
+            self.serve(cache, [pool], 2, long, [1])
+            self.serve(cache, [pool], 3, [3, 3, 3], [4])               # nothing is keyed yet, nothing restored
+            self.assertEqual((cache.tiers.counted["spilled_blocks"], list(cache.tiers.deferred)), (0, [2, 3]))
+            said.append("settled")
+            self.serve(cache, [pool], 4, [9, 9])                       # the first call after it copies what is kept
+            cache.tiers.wait()
+            self.assertEqual((cache.tiers.deferred, cache.tiers.telemetry()["disk"]["blocks"]), ({}, 5))
+            again = Rows()
+            fresh = self.cache([again], entries=1, tiers=self.tiers(
+                host_bytes=0, disk=raw_store(root), fingerprint=lambda: "settled"))
+            self.assertEqual(self.serve(fresh, [again], 1, long + [1, 5, 5], []), 10)
+            for done in (cache, fresh):   # their writes settle before the folder goes
+                done.close()
+
     def test_a_copy_larger_than_the_disk_tiers_arena_reaches_disk_and_restores_through_it(self):
         # Without a host tier the arena is one device's worth of pools (8 blocks' regions here), carrying copies to
         # and from the disk: a copy that finds it full is taken up again once the writer gave regions back, and a
@@ -585,7 +611,7 @@ class TierTests(unittest.TestCase):
             PromptTiers(fingerprint="")
         asked = []
         lazy = PromptTiers(host_bytes=1 << 20, fingerprint=lambda: asked.append(1) or "late")
-        self.assertEqual(asked, [], "a callable fingerprint is asked at the tiers' first use, not when made")
+        self.assertEqual(asked, [], "a callable fingerprint is not asked when the tiers are made")
         self.assertEqual((lazy.fingerprint, lazy.fingerprint, asked), ("late", "late", [1]))
         pool = Rows()
         cache = PromptCache([pool], entries=1)   # no tiers: an evicted sequence is gone
@@ -1217,6 +1243,7 @@ class EngineTests(unittest.TestCase):
     def test_a_follow_up_turn_prefills_only_what_the_kept_turn_lacks_and_answers_as_fresh(self):
         engine = self.engine()
         self.assertTrue(engine.info()["prompt_cache"])
+        opened = engine.telemetry()["prompt_cache"]   # the load's own requests resumed one prompt
         first = [3 + i % 50 for i in range(40)]
         reply, timing = self.ask(engine, first, prompt_cache=True)
         self.assertEqual((reply, timing["reused_prompt_tokens"]), (oracle(first, 6), 0))
@@ -1231,8 +1258,9 @@ class EngineTests(unittest.TestCase):
         other = first + [200, 201] + [9, 8, 7]
         answer, timing = self.ask(engine, other, prompt_cache=True)
         self.assertEqual((answer, timing["reused_prompt_tokens"]), (oracle(other, 6), len(first)))
-        counted = engine.telemetry()["prompt_cache"]
-        self.assertEqual((counted["hits"], counted["reused_tokens"]), (2, len(first) + len(reply) - 1 + len(first)))
+        counted = {key: value - opened[key] for key, value in engine.telemetry()["prompt_cache"].items()
+                   if key in ("hits", "reused_tokens")}
+        self.assertEqual(counted, {"hits": 2, "reused_tokens": len(first) + len(reply) - 1 + len(first)})
 
     def test_a_request_prefills_everything_unless_it_allows_the_cache(self):
         engine = self.engine()

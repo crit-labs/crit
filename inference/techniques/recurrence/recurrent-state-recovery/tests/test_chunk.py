@@ -112,20 +112,12 @@ class ChunkTests(PluginTestCase):
                         o = self.plugin.forward(0, q, k, v, g, b, pool, batch, self.geometry)
                         pool.commit_round(View(1, width, count))
                         return o, xo
-                    if graph:
-                        side = torch.cuda.Stream()
-                        side.wait_stream(torch.cuda.current_stream())
-                        with torch.cuda.stream(side):   # the capture's warm-up commits nothing: unbound
-                            pool.unbind(0)
-                            round_()
-                            pool.bind(0, "a")
-                        torch.cuda.current_stream().wait_stream(side)
-                        captured = torch.cuda.CUDAGraph()
+                    if graph:   # captures:recurrence; its runs commit nothing: unbound
                         pool.unbind(0)
-                        with torch.cuda.graph(captured):
-                            o, xo = round_()
+                        captured, = self.assertCapturesAtOnce(round_)
                         pool.bind(0, "a")
-                        captured.replay()
+                        captured.graph.replay()
+                        o, xo = captured.output
                     else:
                         o, xo = round_()
                     pool.unbind(0)
@@ -140,7 +132,7 @@ class ChunkTests(PluginTestCase):
         out, x, state = self.decoded(100)
         pool = self.pool()
         batch = PromptBatch(64, self.dev)
-        pool.stage_prompt(batch.fill(32, None, 0, []))   # a capture's warm-up: padding alone changes nothing
+        pool.stage_prompt(batch.fill(32, None, 0, []))   # a capture's run: padding alone changes nothing
         self.rows(pool, batch, 0, 32)
         pool.commit_prompt(batch)
         self.assertTrue(torch.equal(pool.state(0, "a"), torch.zeros_like(state)))

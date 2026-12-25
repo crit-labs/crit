@@ -1,5 +1,7 @@
+# cpu-routes
+
 A routed layer's CPU share joined inside a CUDA stream, captured graphs included. crit's heterogeneous-expert-dispatch
-plugin (`inference/heterogeneous-expert-dispatch`) loads it for its in-stream CPU tier, and expert-offload through the
+plugin (`inference/techniques/experts/heterogeneous-expert-dispatch`) loads it for its in-stream CPU tier, and expert-offload through the
 same code. Where it does not build, the plugin's host path serves the CPU tier outside the stream.
 
 - **Post**: one kernel lists the routes the slot table sends to the CPU tier (slot -2) in route order, with their

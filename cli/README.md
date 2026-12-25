@@ -13,7 +13,7 @@ installed release's guides, crit's repository at its tag, instead of a checkout.
 | --- | --- | --- |
 | `crit run` | Keeps a run's records: create, recon, plan, candidate, package, serve, measure, ablate, eval, seal, select, stop, cost | [Run records](../docs/RUN_RECORDS.md) |
 | `crit eval` | The common suite: probe the device, pin outputs, score quality references, run, compare, A/B, profile kernels | [Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md) |
-| `crit serve` | Serves a sealed candidate over the OpenAI, Anthropic, Responses and `/api/chat` APIs | [API](../api/README.md) |
+| `crit serve` | Serves a sealed candidate, an engine with all its models or a catalog of several over the OpenAI, Anthropic, Responses and `/api/chat` APIs | [API](../api/README.md) |
 | `crit fit` | The ceiling of a checkpoint (a folder, or a Hugging Face repository's config and headers alone) on a device before any build: the placement scenario, the context that fits, and decode, prefill and TTFT bounds from crit Eval's limit model, beside its crit-hub cards | [The request](../docs/BUILDING_ENGINES.md#1-the-request) |
 | `crit runs` | Across runs: the backlog of what they learned about crit, counted by kind, slot, plugin, kernel, GPU and architecture, and whether starting from an engine pays | [Feedback](../docs/RUN_RECORDS.md#feedback), [Cost](../docs/RUN_RECORDS.md#cost) |
 | `crit engine` | Grows one engine per model: adds a run's sealed candidate or a package as a route, removes a route and the bytes only it pinned, shows and exports routes, says which routes lag a newer plugin and starts their upgrade | [An engine of routes](../docs/PLUGINS.md#an-engine-of-routes) |
@@ -22,8 +22,10 @@ installed release's guides, crit's repository at its tag, instead of a checkout.
 | `crit hub` | Adds a `crit bench` result to its crit-hub card (`crit hub report`) for a pull request | [Benchmark your machine](../docs/SERVING.md#benchmark-your-machine) |
 | `crit core` | Builds Core's runtime, `crit_core_steps`, where Core's loader finds it (`build`), or names the one it loads (`where`) | [Core](../inference/core/README.md) |
 | `crit smoke` | Checks a served engine's quality paths in minutes: prefill that never depends on prompt length, decode against prefill, request isolation, recall | [Smoke tests](../smoke/README.md) |
-| `crit kernels` | Finds, inspects and retains external kernels for the target hardware | [Kernels](../kernels/README.md) |
+| `crit kernels` | Lists, builds, sweeps and checks crit's kernels on this GPU, reports their speed against the libraries, ranks them by an engine's trace and scaffolds a workbench for a new one | [Kernels](../kernels/README.md) |
 | `crit models` | Inspects a checkpoint against the model techniques and finished model plugins, makes tiny random checkpoints, diffs a model plugin against its reference, keeps a built model plugin | [Models](../models/README.md) |
+| `crit diff` | Where an engine's rows leave the reference's, layer by layer, beside the 16-bit baseline | [The layer localiser's tap](../docs/PLUGINS.md#the-layer-localisers-tap) |
+| `crit profile` | Where a served token's time goes on the device, by kernel family | `crit profile --help` |
 | `crit plugins` | Lists, checks and tests an engine's plugins and shows the variants `crit run ... ablate` serves | [Plugins](../docs/PLUGINS.md) |
 | `crit inference` | Lists, searches, shows and checks the Inference techniques | [Inference](../inference/README.md) |
 | `crit mcp` | Serves these commands to an agent as MCP tools, long ones as jobs it waits on | [MCP](../mcp/README.md) |

@@ -49,24 +49,27 @@ def draft_prefix(plugin):
 
 
 def facts(model, plugin=None):
-    """What the selection and the plan read of a checkpoint: {model_plugin, routed, recurrent, draft_layer, stored,
-    sliding_window, latent, sinks, layer_kinds, vocab_size, experts, draft_companion (the companion drafter's model_type the model
-    plugin's layout reads as its draft block, or None)}. plugin: model_plugin(model) where already found."""
-    from ..models import _config
+    """What the selection and the plan read of a checkpoint: {model_plugin, routed, recurrent, draft_layer (it stores
+    one the model plugin's layout reads: under its draft prefix, or a GGUF's draft block), stored, sliding_window,
+    latent, sinks, layer_kinds, vocab_size, experts, draft_companion (the companion drafter's model_type the layout
+    reads as its draft block, or None)}. plugin: model_plugin(model) where already found."""
+    from ..models import _config, tensors_read
     from crit_core.engine import architecture_facts
-    from .cut import tensor_names
+    from crit_core.model import open_model
     plugin = model_plugin(model) if plugin is None else plugin
     config = _config(model)
     kinds = tuple(config.layer_kinds())
-    prefix = draft_prefix(plugin)
-    from crit_models.names import renamed
-    names = set(renamed(tensor_names(model), ((plugin or {}).get("layout") or {}).get("names") or ()))
+    prefix, source, layout = draft_prefix(plugin), open_model(model), (plugin or {}).get("layout") or {}
+    names = tensors_read(source, plugin)
+    drafts = any(name.startswith(prefix) for name in names) if prefix else False
+    if source.draft_blocks:   # a GGUF's, among the model's blocks: read where the layout names the parts of one
+        drafts = "draft" in ((layout.get("gguf") or {}).get(source.weights.architecture) or {})
     stored = sorted(fact for fact in architecture_facts(model) if fact.startswith("stored:"))
     return {"model_plugin": (plugin or {}).get("id"), "routed": bool(config.moe is not None and config.routed_layers()),
             "recurrent": "linear_attention" in kinds,
-            "draft_layer": bool(prefix and any(name.startswith(prefix) for name in names)),
+            "draft_layer": drafts,
             "draft_prefix": prefix, "stored": stored, "sliding_window": config.sliding_window,
-            "draft_companion": (((plugin or {}).get("layout") or {}).get("draft") or {}).get("companion"),
+            "draft_companion": (layout.get("draft") or {}).get("companion"),
             "latent": config.mla is not None, "sinks": any(name.endswith(".sinks") for name in names),
             "layer_kinds": sorted(set(kinds)), "vocab_size": getattr(config, "vocab_size", None),
             "experts": getattr(config.moe, "experts", 0) if config.moe is not None else 0}

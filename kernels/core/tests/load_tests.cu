@@ -14,11 +14,12 @@ using check::report;
 
 namespace {
 
-__global__ void loads_kernel(const uint4* src, uint4* a, uint4* b, uint2* c) {
+__global__ void loads_kernel(const uint4* src, uint4* a, uint4* b, uint2* c, uint4* d) {
     const int i = threadIdx.x;
     a[i] = kc::ld_stream16(src + i);
     b[i] = kc::ldg16(src + i, i % 3 != 0);
     c[i] = kc::ld_stream8(reinterpret_cast<const uint2*>(src) + i);
+    d[i] = kc::ldg16_once(src + i, i % 3 != 0);
 }
 
 // A STAGES ring over `chunks` chunks of 256 uint4: each stage copies one chunk (cp.async.cg, every 5th 16-byte piece
@@ -144,20 +145,21 @@ int main() {
     {   // loads
         std::vector<uint4> v(64);
         for(auto& x : v) x = make_uint4(rng(), rng(), rng(), rng());
-        uint4 *src = check::dev(v), *a = check::dev<uint4>(64), *b = check::dev<uint4>(64);
+        uint4 *src = check::dev(v), *a = check::dev<uint4>(64), *b = check::dev<uint4>(64), *d = check::dev<uint4>(64);
         uint2* c = check::dev<uint2>(64);
-        loads_kernel<<<1, 64>>>(src, a, b, c);
-        auto A = check::get(a, 64), B = check::get(b, 64);
+        loads_kernel<<<1, 64>>>(src, a, b, c, d);
+        auto A = check::get(a, 64), B = check::get(b, 64), D = check::get(d, 64);
         auto C = check::get(c, 64);
         long long bad = 0;
         const uint32_t* words = reinterpret_cast<const uint32_t*>(v.data());
         for(int i = 0; i < 64; ++i) {
             bad += A[i].x != v[i].x || A[i].y != v[i].y || A[i].z != v[i].z || A[i].w != v[i].w;
             const uint4 want = i % 3 ? v[i] : make_uint4(0, 0, 0, 0);
-            bad += B[i].x != want.x || B[i].y != want.y || B[i].z != want.z || B[i].w != want.w;
+            for(const uint4& got : {B[i], D[i]})
+                bad += got.x != want.x || got.y != want.y || got.z != want.z || got.w != want.w;
             bad += C[i].x != words[2 * i] || C[i].y != words[2 * i + 1];
         }
-        report("ld_stream16 / ldg16 (zero when invalid) / ld_stream8", bad);
+        report("ld_stream16 / ldg16, ldg16_once (zero when invalid) / ld_stream8", bad);
     }
 
     {   // cp.async ring, 2 to 4 stages

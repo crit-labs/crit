@@ -48,8 +48,9 @@ only during the call. `ReadOptions::direct = true` reads unbuffered (`O_DIRECT`,
 cache; file systems that refuse fall back to buffered reads with
 `ReadStats::fallback_reason`. A region past the end throws `std::out_of_range`, and
 `verify_unchanged()` rejects a file replaced since open. Choose a chunk of a few MiB that
-is a multiple of the alignment, and pair large staging with
-Core's host memory admission (`crit_plugins.host.memory`, which `crit_plugins.host.memory_bytes()` answers by).
+is a multiple of the alignment. Before staging a large file, size the buffer from
+`crit_plugins.host.memory_bytes()`, whose `available` is what the OS can still back (Core's host memory admission,
+`crit_plugins.host.memory`).
 
 For safetensors, `crit_core.model` ([model files](../../../core/python/crit_core/model/README.md#safetensors))
 supplies descriptors and tensor bytes. Manifest digest checks and representation metadata

@@ -85,8 +85,7 @@ class LatentAttention:
         return y if bias is None else (y.float() + bias).to(dtype)
 
     def _rotated(self, x, ctx):
-        return self.m.norms.rope(x.contiguous(), ctx.positions, self.rope.freqs, style=self.style,
-                                 scale=self.rope.scale)
+        return self.m.norms.rope(x, ctx.positions, self.rope.freqs, style=self.style, scale=self.rope.scale)
 
     def exactness(self):
         """The level of its per-head products (crit_plugins.exactness): decode rows a token at a time (row-exact);

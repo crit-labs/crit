@@ -8,7 +8,8 @@
   ],
   "provides": [
     "rounds:recurrence",
-    "prompts:recurrence"
+    "prompts:recurrence",
+    "captures:recurrence"
   ],
   "reference": [
     "sequential-recurrence"

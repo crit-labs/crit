@@ -485,23 +485,6 @@ def spread_item(report, prefix, runs):
                "; ".join(spread) if spread else f"{len(runs)} runs agree on every item")
 
 
-@contextlib.contextmanager
-def environment(**values):
-    before = {k: os.environ.get(k) for k in values}
-    os.environ.update({k: v for k, v in values.items() if v is not None})
-    for k, v in values.items():
-        if v is None:
-            os.environ.pop(k, None)
-    try:
-        yield
-    finally:
-        for k, v in before.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-
 class HostWatch:
     """The least host memory available (MemAvailable of Linux's /proc/meminfo) over each phase of a load, read on a
     thread every `every` seconds: phase() starts the next phase, stop() ends the watch. least: {phase: bytes}, empty
@@ -576,33 +559,27 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
     whether serve --check runs crit smoke (default: unless the load runs it itself, "smoke" in extras); companion,
     published, floors: in_load's. Every load reports the least host memory available while it loaded and while it
     served its checks (host_memory, judged against floors.host_gib). Returns the checks' result."""
-    from ..run import external
+    from crit_core.engine import PLUGIN_CACHE
+    from crit_plugins.memory import BALLAST
     from ..run.served import serve
-    captured = {}
-    wrapped = external.serving
+    prechecks = []   # the spread's repeated pre-checks
+    variables = {**({BALLAST: f"leave:{leave}"} if leave else {}),
+                 **({PLUGIN_CACHE: plugin_cache} if plugin_cache is not None else {})}
 
-    def serving(*args, **kwargs):
-        captured["served"] = found = wrapped(*args, **kwargs)
-        return found
-
-    def ready(port):
-        served = captured["served"]
+    def ready(served, port):
         report.add(prefix + "ready", "info", time.perf_counter() - began,
                    "the engine answered this long after crit run serve --check began (its plugin tests, then the load)")
         watch.phase("checks")
         port = in_load(report, prefix, served, port, extras, sizes, cut, budget, companion, published, floors)
         if "spread" in extras and data is not None:
-            captured["prechecks"] = precheck_spread(report, prefix, served, store, run_id, data, port,
-                                                    PRECHECKS - 1)[1]
+            prechecks.extend(precheck_spread(report, prefix, served, store, run_id, data, port, PRECHECKS - 1)[1])
 
     began = time.perf_counter()
-    external.serving = serving
     watch = HostWatch().start()
     try:
-        with environment(CRIT_VRAM_BALLAST=f"leave:{leave}" if leave else None, CRIT_PLUGIN_CACHE=plugin_cache):
-            result = serve(store, run_id, candidate_id, ready=ready, check=True,
-                           data=str(data) if data is not None and "precheck" in extras else None,
-                           smoke=("smoke" not in extras) if smoke is None else smoke, plugin_tests=plugin_tests)
+        result = serve(store, run_id, candidate_id, ready=ready, check=True, variables=variables,
+                       data=str(data) if data is not None and "precheck" in extras else None,
+                       smoke=("smoke" not in extras) if smoke is None else smoke, plugin_tests=plugin_tests)
     except Exception as error:  # noqa: BLE001 - the load's failure is its report item (or the refusal it expects)
         refused = refusal is not None and refusal in str(error)
         # Where no cache can stage a prompt the right outcome is a refusal at load naming what it needs.
@@ -612,7 +589,6 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
             traceback.print_exc()
         return None
     finally:
-        external.serving = wrapped
         watch.stop()
         watch.item(report, prefix + "host_memory", floors.host_gib)
     seconds = time.perf_counter() - began
@@ -630,12 +606,10 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
                                       + " (" + item.get("detail", "")[:300] + ")"}
         if item["name"].startswith("precheck"):
             own.append(item)
-            number = len(captured.get("prechecks") or []) + 1
-            item = {**item, "name": f"precheck#{number}/" + item["name"] if "prechecks" in captured
-                    else "precheck/" + item["name"]}
+            item = {**item, "name": (f"precheck#{len(prechecks) + 1}/" if prechecks else "precheck/") + item["name"]}
         report.add(prefix + item["name"], state, item.get("seconds", 0.0), item.get("detail", ""))
-    if "prechecks" in captured:
-        spread_item(report, prefix, captured["prechecks"] + ([own] if own else []))
+    if prechecks:
+        spread_item(report, prefix, prechecks + ([own] if own else []))
     return checks
 
 

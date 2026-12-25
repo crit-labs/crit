@@ -3,6 +3,7 @@ from datetime import timedelta
 import unittest
 
 from support.runs import RunFixture
+from crit.run import records
 from crit.run.records import CLOCK_SLACK, candidate_projection, file_sha, read_json, record, timestamp, write_json
 
 # Just past what a step back of the wall clock between two processes may move a record (records.CLOCK_SLACK).
@@ -13,8 +14,11 @@ class AttemptFixture(RunFixture):
     def reservations(self):
         candidate = self.candidate()
         return [self.store.reserve(self.run_id, candidate["candidate_id"], "build", 10),
-                self.store.reserve(self.run_id, None, "agent", 10),
                 self.store.reserve(self.run_id, None, "discovery", 10)]
+
+    def attempts(self):
+        """The run's attempts with their results, as every reader of the run takes them."""
+        return records.attempts(self.directory, self.run)
 
     def path(self, reservation, name="result.json"):
         owner = (f"candidates/{reservation['candidate_id']}" if reservation["candidate_id"]
@@ -40,7 +44,7 @@ class AttemptFixture(RunFixture):
         write_json(path, value)
         try:
             with self.assertRaises(ValueError):
-                self.store.attempts(self.directory)
+                self.attempts()
             with self.assertRaises(ValueError):
                 self.store.recover(self.run_id)
         finally:
@@ -48,14 +52,12 @@ class AttemptFixture(RunFixture):
 
     def assert_rejected_without_publication(self, reservation, data):
         path = self.path(reservation)
-        state = (self.directory / "state.json").read_bytes()
         events = {p.name: p.read_bytes() for p in (self.directory / "events").glob("*.json")}
         reserved = self.path(reservation, "reservation.json").read_bytes()
         try:
             with self.assertRaises(ValueError):
                 self.store.settle(self.run_id, reservation, data)
             self.assertFalse(path.exists(), "invalid result was published before validation finished")
-            self.assertEqual((self.directory / "state.json").read_bytes(), state)
             self.assertEqual({p.name: p.read_bytes() for p in (self.directory / "events").glob("*.json")}, events)
             self.assertEqual(self.path(reservation, "reservation.json").read_bytes(), reserved)
         finally:
@@ -113,7 +115,7 @@ class AttemptResultTests(AttemptFixture, unittest.TestCase):
         log = self.directory / "captured/attempt.log"
         log.write_text("retained fixture log", encoding="utf-8")
         logs = [{"path": "captured/attempt.log", "sha256": file_sha(log)}]
-        for operation in ("build", "agent", "discovery"):
+        for operation in ("build", "discovery"):
             candidate_id = candidate["candidate_id"] if operation == "build" else None
             for outcome in ("failed", "cancelled", "timed_out", "interrupted", "launch_failed", "completed"):
                 with self.subTest(operation=operation, outcome=outcome):
@@ -137,7 +139,7 @@ class AttemptResultTests(AttemptFixture, unittest.TestCase):
                     self.assertEqual(recovered["errors"], [])
                     self.assertEqual(candidate_projection(self.directory, self.run, candidate["candidate_id"]), projection)
                     self.assertEqual({p: p.read_bytes() for p in before}, before)
-                    self.assertIn(reservation, self.store.attempts(self.directory))
+                    self.assertIn((reservation, expected), self.attempts())
 
 
 class AttemptReservationTests(AttemptFixture, unittest.TestCase):
@@ -147,7 +149,7 @@ class AttemptReservationTests(AttemptFixture, unittest.TestCase):
         late = (timestamp(self.view["segment"]["deadline_at"], "deadline") + timedelta(microseconds=1)).isoformat()
         return ({"cost": {"unit": "attempt", "amount": 0}}, {"cost": {"unit": "attempt", "amount": True}},
                 {"cost": {"unit": "attempt", "amount": 1.0}}, {"operation": "unknown"},
-                {"operation": "agent" if reservation["candidate_id"] else "build"},
+                {"operation": "discovery" if reservation["candidate_id"] else "build"},
                 {"reserved_at": before}, {"reserved_at": "invalid"}, {"deadline_at": late},
                 {"deadline_at": (start - timedelta(microseconds=1)).isoformat()},
                 {"schema_version": 2}, {"record_kind": "other"}, {"run_id": "other"})
@@ -159,19 +161,17 @@ class AttemptReservationTests(AttemptFixture, unittest.TestCase):
         result_path = self.path(original)
         try:
             if settlement:
-                state = (self.directory / "state.json").read_bytes()
                 events = {p.name: p.read_bytes() for p in (self.directory / "events").glob("*.json")}
                 with self.assertRaises(ValueError):
                     self.store.settle(self.run_id, value, self.payload(value))
                 self.assertFalse(result_path.exists(), "invalid reservation allowed immutable result publication")
-                self.assertEqual((self.directory / "state.json").read_bytes(), state)
                 self.assertEqual({p.name: p.read_bytes() for p in (self.directory / "events").glob("*.json")}, events)
             else:
                 if original["candidate_id"]:
                     with self.assertRaises(ValueError):
                         candidate_projection(self.directory, self.run, original["candidate_id"])
                 with self.assertRaises(ValueError):
-                    self.store.attempts(self.directory)
+                    self.attempts()
                 with self.assertRaises(ValueError):
                     self.store.recover(self.run_id)
         finally:
@@ -200,9 +200,6 @@ class AttemptReservationTests(AttemptFixture, unittest.TestCase):
         self.directory = self.store.directory(self.run_id)
         for reservation in self.reservations():
             cap = self.view["segment"]["limits"]["process_seconds"][reservation["operation"]]
-            # The agent cap equals this segment's duration; exercise shorter operation caps here.
-            if reservation["operation"] == "agent":
-                continue
             deadline = (timestamp(reservation["reserved_at"], "start") + timedelta(seconds=cap, microseconds=1)).isoformat()
             value = reservation | {"deadline_at": deadline}
             with self.subTest(operation=reservation["operation"]):
@@ -264,9 +261,7 @@ class AttemptReservationTests(AttemptFixture, unittest.TestCase):
         reservations.append(settled(self.store.reserve(self.run_id, candidate_id, "check", 10)))
         self.eval_completed(candidate_id)   # a measurement starts on a completed Eval (crit.run.state)
         reservations.append(settled(self.store.reserve(self.run_id, candidate_id, "benchmark", 10)))
-        reservations += [self.store.reserve(self.run_id, None, operation, 10) for operation in ("agent", "discovery")]
-        for reservation in reservations[3:]:
-            settled(reservation)
+        reservations.append(settled(self.store.reserve(self.run_id, None, "discovery", 10)))
         paths = [self.path(r, name) for r in reservations for name in ("reservation.json", "result.json")]
         retained = {p: p.read_bytes() for p in paths}
         projection = candidate_projection(self.directory, self.run, candidate_id)
@@ -274,10 +269,10 @@ class AttemptReservationTests(AttemptFixture, unittest.TestCase):
         self.assertFalse(projection["unresolved_cleanup"])
         self.assertIsNotNone(projection["identities"]["package_sha256"])
         self.assertEqual(read_json(self.directory / f"candidates/{candidate_id}/package/manifest.json"), package)
-        self.assertEqual(self.store.recover(self.run_id)["state"]["budget"]["attempts"], 6)
+        self.assertEqual(self.store.recover(self.run_id)["state"]["budget"]["attempts"], 5)
         self.assertEqual(candidate_projection(self.directory, self.run, candidate_id), projection)
         self.assertEqual({p: p.read_bytes() for p in paths}, retained)
-        self.assertCountEqual([a for a in self.store.attempts(self.directory) if a["operation"] != "eval"],
+        self.assertCountEqual([reservation for reservation, _ in self.attempts() if reservation["operation"] != "eval"],
                               reservations)
 
 
