@@ -650,9 +650,9 @@ def decisions_item(counts):
     measurement, recorded or measured at that load): failed where two loads of the check, the reopen at the lower
     context or a restart among them, settled one decision with the same key otherwise (a same-host reopen that
     measures again and picks the other path serves at another speed, and may give other bits); unverified where a
-    load measured a decision its package's record does not hold, alike over this check's loads but free to differ in
-    the next process; passed where every load took every decision from the record (or none was taken). An engine
-    that reports no decisions leaves it unverified."""
+    load settled a decision its package's record does not hold (measured at that load, or by an earlier start on this
+    machine), alike over this check's loads but free to differ on another machine; passed where every load took every
+    decision from the record (or none was taken). An engine that reports no decisions leaves it unverified."""
     reports = [c["decisions"] for c in counts if isinstance(c.get("decisions"), dict)]
     if not reports:
         return {"name": "decisions_alike", "state": "unverified", "detail": "the engine reports no decisions"}
@@ -662,7 +662,7 @@ def decisions_item(counts):
             name = f"{row.get('plugin')}.{row.get('name')}"
             key = json.dumps(row.get("key"), sort_keys=True)
             choices.setdefault((name, key), {}).setdefault(json.dumps(row.get("choice"), sort_keys=True), []).append(load)
-            if row.get("source") == "measured":
+            if row.get("source") != "recorded":
                 measured.setdefault(name, []).append(load)
     record = "crit plugins decisions PACKAGE --model MODEL --context TOKENS records them in the package"
     parted = {name: found for (name, _), found in choices.items() if len(found) > 1}
@@ -676,10 +676,10 @@ def decisions_item(counts):
                           f"the first open (and maybe other bits); {record}, so every load decides alike"}
     if measured:
         return {"name": "decisions_alike", "state": "unverified",
-                "detail": f"{len(measured)} decisions measured at load, without the package's record: "
+                "detail": f"{len(measured)} decisions measured on this machine, not in the package's record: "
                           + ", ".join(f"{name} (load {', '.join(map(str, loads))})"
                                       for name, loads in sorted(measured.items()))
-                          + f"; alike over the check's {len(reports)} loads, but the next process can decide "
+                          + f"; alike over the check's {len(reports)} loads, but another machine can decide "
                           f"otherwise; {record}"}
     taken = sum(len(report.get("decisions") or ()) for report in reports)
     return {"name": "decisions_alike", "state": "passed",

@@ -79,7 +79,6 @@ subset again (the `size` most emitted, lower ids first on a tie) in place, with 
   `draft_argmax`, `coverage`, `expected_tokens`, `draft_head_cost`
   (`DraftHeadCost`) and `choose_size` (most tokens per millisecond).
 
-
 ## What the engine supplies
 
 The head encoding and decoder, hidden states, frequency statistics, subset size,

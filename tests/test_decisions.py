@@ -24,12 +24,12 @@ class Decisions(unittest.TestCase):
         decisions.use_record(None)          # the process's second load: what it measures is a warm load's
         self.calls = 0
 
-    def settle(self, cpu, key=None):
+    def settle(self, cpu, key=None, share=0.8):
         def measure():
             self.calls += 1
             return {"cpu": cpu, "link": 100.0}
         return decisions.settle("offload", "misses", key=key or {"device": "a", "hidden": 8}, measure=measure,
-                                decide=lambda found: "cpu" if found["cpu"] < 0.8 * found["link"] else "link")
+                                decide=lambda found: "cpu" if found["cpu"] < share * found["link"] else "link")
 
     def test_a_near_tie_measured_twice_can_part_and_a_record_holds_it(self):
         self.assertEqual(self.settle(79.0), "cpu")
@@ -117,29 +117,39 @@ class Decisions(unittest.TestCase):
         self.assertEqual(self.settle(90.0), "link")
         self.assertIn("does not say how", decisions.settled("offload", "misses")["stale"])
 
-    def test_a_warm_loads_measurement_is_kept_for_the_engines_later_loads_in_the_process(self):
-        # crit serve opens an engine again at each switch back to its model: it decides as its first warm load did
-        self.addCleanup(decisions._KEPT.clear)
-        with mock.patch.object(policy, "_LOADS", itertools.count(1)):
-            decisions.use_record(None, identity="engine-a")     # the process's first load: cold, not kept
-            self.assertEqual(self.settle(50.0), "cpu")
-            decisions.use_record(None, identity="engine-a")     # a warm load measures, and keeps it
-            self.assertEqual(self.settle(90.0), "link")
-            self.assertEqual(decisions.settled("offload", "misses")["source"], "measured")
-            decisions.use_record(None, identity="engine-a")     # a later load of the same engine settles from it
-            self.assertEqual(self.settle(10.0), "link")
-            row = decisions.settled("offload", "misses")
-            self.assertEqual((row["source"], row["conditions"]), ("kept", {"load": 2, "first_load": False}))
-            self.assertEqual(decisions.report()["measured"], 0)
-            decisions.use_record(None, identity="engine-a")     # another key is another decision
-            self.assertEqual(self.settle(10.0, key={"device": "b", "hidden": 8}), "cpu")
-            decisions.use_record(None, identity="engine-b")     # another engine measures its own
-            self.assertEqual(self.settle(10.0), "cpu")
-            decisions.write(self.path)
-            decisions.use_record(self.path, identity="engine-a")   # a record answers ahead of the kept decision
-            self.assertEqual(self.settle(95.0), "cpu")
-            self.assertEqual(decisions.settled("offload", "misses")["source"], "recorded")
-        self.assertEqual(self.calls, 4)
+    def test_a_later_start_decides_from_what_an_earlier_one_measured_and_a_record_answers_before_it(self):
+        # What an engine measured is its later starts' (known(), follow(); crit_core.start_record keeps it), and they
+        # choose from it again, since what a choice follows beside the measurement may be another one now.
+        self.assertEqual(self.settle(50.0), "cpu")
+        rows = json.loads(json.dumps(policy.current().decisions.known()))   # through the file
+        decisions.write(self.path)
+        decisions.use_record(None)
+        policy.current().decisions.follow(rows)
+        self.assertEqual(self.settle(90.0), "cpu")
+        row = decisions.settled("offload", "misses")
+        self.assertEqual((row["source"], row["measurement"]), ("kept", {"cpu": 50.0, "link": 100.0}))
+        self.assertEqual(decisions.report()["measured"], 0)
+        decisions.use_record(None)
+        policy.current().decisions.follow(rows)
+        self.assertEqual(self.settle(90.0, share=0.4), "link")
+        self.assertEqual(self.settle(95.0, key={"device": "b", "hidden": 8}), "link")   # another key, another decision
+        known = policy.current().decisions.known()
+        self.assertEqual([(row["key"]["device"], row["choice"]) for row in known], [("a", "cpu"), ("b", "link")])
+        self.assertEqual(self.calls, 2)
+
+        decisions.use_record(self.path)                                  # the package's record answers first
+        policy.current().decisions.follow([{**rows[0], "measurement": {"cpu": 90.0, "link": 100.0}}])
+        self.assertEqual(self.settle(90.0), "cpu")
+        self.assertEqual(decisions.settled("offload", "misses")["source"], "recorded")
+        decisions.use_record(self.path)
+        policy.current().decisions.follow([{**rows[0], "key": {"device": "c"}}])
+        self.assertEqual(self.settle(90.0, key={"device": "c"}), "cpu")   # and the earlier start where it does not
+        row = decisions.settled("offload", "misses")
+        self.assertEqual(row["source"], "kept")
+        self.assertIn("another key", row["stale"])
+        self.assertEqual(self.calls, 2)
+        with self.assertRaises(decisions.DecisionError):
+            policy.current().decisions.follow([{"plugin": "offload", "name": "misses"}])
 
     def test_a_process_settles_a_decision_once(self):
         self.assertEqual(self.settle(50.0), "cpu")

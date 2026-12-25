@@ -34,7 +34,7 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.candidate(self.run_id, self.root, self.proposal())
         self.resolve()
-        with self.assertRaises(FileExistsError):
+        with self.assertRaisesRegex(ValueError, "frozen already"):
             self.resolve()
         handoff = (self.directory / "agent_request.md").read_text(encoding="utf-8")
         # The brief holds the run's facts and points to AGENTS.md and crit run ... next for the rest.
@@ -481,10 +481,8 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         view = self.store.get(self.run_id)
         result = view["candidates"][0]
         self.assertFalse(result["eligible"])
-        # The reason is derived when asked: telemetry keeps the projection runs recorded by crit 0.1.0 retain.
         self.assertEqual(view["errors"], [])
-        telemetry = read_json(self.directory / "candidates" / candidate["candidate_id"] / "telemetry.json")
-        self.assertNotIn("ineligible_reason", telemetry["extensions"])
+        self.assertNotIn("ineligible_reason", result["extensions"])   # the weights policy's alone (ineligibility)
         reason = "; ".join(ineligibility(view["run"], result))
         self.assertIn("benchmark-0001 (case-0001) is exploratory", reason)
         self.assertIn("publish the case's checks first", reason)
@@ -702,9 +700,9 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         self.assertEqual(result["candidates"], [])
         self.assertTrue(any("evidence" in issue["error"] for issue in result["errors"]))
 
-    def test_unknown_telemetry_version_and_duplicate_json_keys_are_rejected(self):
+    def test_unknown_record_version_and_duplicate_json_keys_are_rejected(self):
         candidate = self.candidate()
-        path = self.directory / "candidates" / candidate["candidate_id"] / "telemetry.json"
+        path = self.directory / "candidates" / candidate["candidate_id"] / "source.manifest.json"
         value = read_json(path)
         value["schema_version"] = 2
         write_json(path, value)
@@ -724,19 +722,19 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "JSON must be a regular file under 1 MiB"):
             read_json(big)
 
-    def test_bool_cannot_masquerade_as_numeric_projection_or_ordinal(self):
+    def test_bool_cannot_masquerade_as_a_measured_number_or_ordinal(self):
         candidate = self.candidate()
         package = self.package(candidate)
         checks = self.checks(candidate, package)
         data = self.benchmark_data(package, checks)
         data["metrics"]["decode_tps"]["samples"] = [1, 1, 1]
-        self.store.append(self.run_id, candidate["candidate_id"], "benchmark", data)
-        path = self.directory / "candidates" / candidate["candidate_id"] / "telemetry.json"
-        value = read_json(path)
-        value["series"][0]["metrics"]["decode_tps"]["median"] = True
-        write_json(path, value)
-        self.assertEqual(self.store.get(self.run_id)["candidates"], [])
-        raw = path.parent / "candidate.json"
+        bench = self.store.append(self.run_id, candidate["candidate_id"], "benchmark", data)
+        folder = self.directory / "candidates" / candidate["candidate_id"]
+        bench["metrics"]["decode_tps"]["samples"] = [True, 1, 1]
+        with self.assertRaises(ValueError):
+            candidate_projection(self.directory, self.run, candidate["candidate_id"], {
+                f"candidates/{candidate['candidate_id']}/benchmarks/{bench['benchmark_id']}.json": bench})
+        raw = folder / "candidate.json"
         value = read_json(raw)
         value["ordinal"] = True
         write_json(raw, value)
@@ -783,7 +781,8 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         candidate, *_ = self.measured()
         self.store.seal(self.run_id, candidate["candidate_id"], "completed")
         folder = self.directory / "candidates" / candidate["candidate_id"]
-        for relative in ("source/engine.fixture", "package/engine.fixture", "checks/raw/arithmetic.fixture", "telemetry.json"):
+        for relative in ("source/engine.fixture", "package/engine.fixture", "checks/raw/arithmetic.fixture",
+                         "checks/check-0001.json"):
             path = folder / relative
             retained = path.read_bytes()
             path.write_bytes(retained + b" ")
@@ -805,13 +804,16 @@ class RunRecordTests(RunFixture, unittest.TestCase):
             walked.append(Path(root).relative_to(self.directory / "candidates").as_posix())
             return walk(root, *args, **kwargs)
 
-        # The append projects the new record, refreshes the candidate's telemetry, and the run's state reads every
-        # candidate: three reads of the appended candidate, one of the sealed one.
-        with patch.object(records, "inventory", counted):
-            self.store.append(self.run_id, candidate["candidate_id"], "benchmark", data)
+        # An append reads its own candidate, for the record it adds; the run's view reads every candidate, and an open
+        # one again for what the table lets start on it.
         first, second = sealed["candidate_id"], candidate["candidate_id"]
-        self.assertEqual(sorted(walked), sorted([f"{second}/source", f"{second}/package", first, f"{first}/source",
-                                                 f"{first}/package"]))
+        own, every = [f"{second}/source", f"{second}/package"], [first, f"{first}/source", f"{first}/package"]
+        with patch.object(records, "inventory", counted):
+            self.store.append(self.run_id, second, "benchmark", data)
+            self.assertEqual(sorted(walked), sorted(own))
+            walked.clear()
+            self.store.get(self.run_id)
+        self.assertEqual(sorted(walked), sorted(own + every))
         path = self.directory / "candidates" / first / "package/engine.fixture"
         path.write_bytes(path.read_bytes() + b" ")
         view = self.store.get(self.run_id)
@@ -896,15 +898,9 @@ class RunRecordTests(RunFixture, unittest.TestCase):
 
     def test_a_reservation_that_cannot_be_published_is_retracted(self):
         candidate = self.candidate()
-        original = self.store._refresh
-        def failing(root, candidate_id):
-            raise OSError("synthetic projection write failure")
-        self.store._refresh = failing
-        try:
+        with patch("crit.run.events.append", side_effect=OSError("synthetic event write failure")):
             with self.assertRaises(OSError):
                 self.store.reserve(self.run_id, candidate["candidate_id"], "build")
-        finally:
-            self.store._refresh = original
         attempts = self.directory / "candidates" / candidate["candidate_id"] / "attempts"
         self.assertEqual(list(attempts.glob("attempt-*/reservation.json")), [])
         reservation = self.store.reserve(self.run_id, candidate["candidate_id"], "build")  # nothing blocks a new one
@@ -966,10 +962,11 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         checks = self.checks(candidate, package)
         data = self.benchmark_data(package, checks)
         deadline = timestamp_for_test(self.view["segment"]["deadline_at"])
-        with patch("crit.run.store.utc_now", return_value=deadline + timedelta(seconds=1)):
+        with patch("crit.run.state.utc_now", return_value=deadline + timedelta(seconds=1)):
             self.store.append(self.run_id, candidate["candidate_id"], "benchmark", data)
-            with self.assertRaises(ValueError):
-                self.store.reserve(self.run_id, candidate["candidate_id"], "benchmark")
+            with self.assertRaisesRegex(ValueError, "segment-0001 is closed .*its window ended.*explicit Resume"):
+                self.store.reserve(self.run_id, candidate["candidate_id"], "check")
+            self.assertEqual(self.store.get(self.run_id)["state"]["phase"], "expired")
         self.assertEqual(len(self.store.get(self.run_id)["candidates"][0]["series"]), 1)
 
     def test_exclusive_lease_serializes_ids_and_blocks_live_owner_recovery(self):
@@ -980,21 +977,27 @@ class RunRecordTests(RunFixture, unittest.TestCase):
                 self.store.recover(self.run_id)
         self.assertFalse((self.directory / ".coordinator.lock").exists())
 
-    def test_partial_projection_recovery_keeps_raw_records_and_missing_seal_incomplete(self):
+    def test_a_record_whose_event_a_dead_writer_left_out_gets_it_from_the_next_command(self):
         candidate = self.candidate()
-        path = self.directory / "candidates" / candidate["candidate_id"] / "telemetry.json"
-        raw = (path.parent / "candidate.json").read_bytes()
-        path.write_text("{")
-        self.assertTrue(self.store.get(self.run_id)["errors"])
-        result = self.store.recover(self.run_id)
-        self.assertFalse(result["candidates"][0]["sealed"])
-        self.assertEqual((path.parent / "candidate.json").read_bytes(), raw)
+        before, events = self.store.get(self.run_id), sorted((self.directory / "events").glob("event-*.json"))
+        told = read_json(events[-1])
+        self.assertEqual((told["event_type"], told["candidate_id"]), ("candidate_created", candidate["candidate_id"]))
+        for writer in (lambda: self.store.recover(self.run_id),
+                       lambda: self.store.reserve(self.run_id, candidate["candidate_id"], "build")):
+            events[-1].unlink()   # the writer ended between the record and its event
+            writer()
+            again = read_json(events[-1])
+            self.assertEqual({k: v for k, v in again.items() if k != "recorded_at"},
+                             {k: v for k, v in told.items() if k != "recorded_at"})
+        after = self.store.get(self.run_id)
+        self.assertEqual((after["errors"], after["candidates"][0]["sealed"]), ([], False))
+        self.assertEqual(after["candidates"][0]["identities"], before["candidates"][0]["identities"])
 
     def test_one_invalid_candidate_does_not_hide_valid_run_or_candidates(self):
         first = self.candidate()
         self.on_ladder(first)
         second = self.candidate(parent_candidate_id=first["candidate_id"])
-        (self.directory / "candidates" / first["candidate_id"] / "telemetry.json").write_text("{")
+        (self.directory / "candidates" / first["candidate_id"] / "source/engine.fixture").write_text("changed")
         result = self.store.get(self.run_id)
         self.assertEqual([c["candidate_id"] for c in result["candidates"]], [second["candidate_id"]])
         self.assertEqual(len(self.store.list()["runs"]), 1)

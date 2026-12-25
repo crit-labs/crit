@@ -10,6 +10,8 @@ All rows of a step are ranked together: the greedy rows in one argmax, the sampl
 prefix a length (top_k, then top_p's cut, then min_p) over that sort, so a step's tokens cost a few kernels whatever
 its row count, and the host reads the device once (a row without a selectable token is refused).
 """
+from crit_core.draws import signed
+
 from . import sampling
 
 
@@ -18,12 +20,6 @@ def _checked(p):
     if not 0 < top_p <= 1 or top_k < 0 or not 0 <= min_p <= 1:
         raise ValueError("top_p in (0, 1], top_k non-negative and min_p in [0, 1]")
     return top_p, top_k, min_p
-
-
-def _signed(seed):
-    """A 64-bit unsigned seed as the int64 with its bits."""
-    seed = int(seed) & ((1 << 64) - 1)
-    return seed - (1 << 64) if seed >= 1 << 63 else seed
 
 
 def _masked(logits, found):
@@ -132,7 +128,7 @@ def sample(logits, params):
         at = torch.tensor(races, dtype=torch.int64, device=device)
         position = torch.arange(ranked.shape[-1], device=device)[None, :]
         kept = torch.where(position < length[:, None], weights, torch.zeros_like(weights)).index_select(0, at)
-        ints = torch.tensor([[_signed(int(found[sampled[i]].get("seed", 0))), int(found[sampled[i]].get("position", 0)),
+        ints = torch.tensor([[signed(int(found[sampled[i]].get("seed", 0))), int(found[sampled[i]].get("position", 0)),
                               int(found[sampled[i]].get("stream", 0))] for i in races], dtype=torch.int64).to(device)
         raced = race_tokens(order.index_select(0, at), kept, ints[:, 0], ints[:, 1], ints[:, 2])
         chosen = chosen.index_copy(0, at, raced)

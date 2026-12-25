@@ -41,12 +41,7 @@ class PreNorm:
         if any(layer.before for layer in layers):
             raise ValueError("model-template: a pre-norm residual has no rows added before a layer (the layout's "
                              "`before` blocks join residual streams)")
-        return self.m._norm(x, layers[0].res[0], **self._reads(layers[0].mixer, ctx)), x
-
-    @staticmethod
-    def _reads(block, ctx):
-        """The norms keyword for the rows `block` reads: also as its matrices multiply them (Context.quantize)."""
-        return ctx.quantize(*getattr(block, "reads", ()))
+        return self.m._norm(x, layers[0].res[0]), x
 
     def row(self, state):
         """The row a layer reads on entry (the stream), which a drafter technique may tap (residual.py)."""
@@ -57,10 +52,9 @@ class PreNorm:
         layer's weight (the final norm's after the last layer)."""
         m, layer = self.m, layers[i]
         h, x = state
-        h, x = m._norm(layer.mixer.forward(h, ctx), layer.res[1], residual=x, **self._reads(layer.ffn, ctx))
+        h, x = m._norm(layer.mixer.forward(h, ctx), layer.res[1], residual=x)
         last = i + 1 == len(layers)
-        return m._norm(layer.ffn.forward(h, ctx), self.final if last else layers[i + 1].res[0], residual=x,
-                       **({} if last else self._reads(layers[i + 1].mixer, ctx)))
+        return m._norm(layer.ffn.forward(h, ctx), self.final if last else layers[i + 1].res[0], residual=x)
 
     def end(self, layers, state, ctx):
         """(h, feature): the final-normed rows, which are a draft layer's feature too."""

@@ -80,13 +80,12 @@ def placement_of(root, run):
 def _current_cut(model, folder):
     """Whether `folder` holds a finished cut of `model` that keeps the layers this crit's cut keeps (cut.default_layers):
     a cut an older crit made (one that read fewer of the config's layer kinds, say) is made again."""
-    from .cut import default_layers
+    from .cut import checkpoint, default_layers
     try:
         kept = json.loads((folder / "layer_cut.json").read_text(encoding="utf-8"))["layers"]
-        config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, KeyError):
         return False
-    return kept == default_layers(config)
+    return kept == default_layers(checkpoint(model).json("config.json"))
 
 
 def cut_basis(model, run):
@@ -157,13 +156,12 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
     from ..run import replay
     from ..run.records import load_run
     from ..settings import load as load_settings
+    from .cut import DRAFT, checkpoint, cut
     root = store.directory(run_id)
     replay.refuse(root)
     run = load_run(root)
     model = Path(run["spec"]["model_path"])
-    if not records.cuttable(model):
-        raise ValueError(f"{model} is no folder of safetensors weights with a config.json: the preflight cuts the "
-                         "checkpoint's decoder layers, which a single weight file or a GGUF does not give it")
+    checkpoint(model)   # what cannot be cut says so before anything is made
     lock = gpu_lock(lock, load_settings(store.project))
     started, revision = time.perf_counter(), records.checkpoint_revision(model)
     key = records.key(model)
@@ -187,7 +185,6 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
             for stale in (cut_folder, cache / "eval-data"):   # the data's reference scores are the old cut's
                 if stale.exists():
                     shutil.rmtree(stale)
-            from .cut import DRAFT, cut
             summary = cut(model, cut_folder, None, True, (found["draft_prefix"],) if found["draft_prefix"] else DRAFT)
             report.add("cut", "info", time.perf_counter() - began,
                        f"decoder layers {summary['layers']} of the checkpoint, {summary['tensors']} tensors, "

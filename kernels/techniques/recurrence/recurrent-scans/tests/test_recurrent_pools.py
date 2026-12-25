@@ -246,6 +246,7 @@ def test_a_round_captures_and_replays():
                       table=pool.table, rows=R, kind=rs.STASH, layer=0, capacity=W + 1, scale=0.25)
         pool.commit("deferred", accepted, slots, W + 1)
     stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         round_()
     torch.cuda.synchronize()

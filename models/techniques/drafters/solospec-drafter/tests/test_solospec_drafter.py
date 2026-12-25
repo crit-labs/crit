@@ -4,7 +4,7 @@ weighted, at the column that predicted each next-block position); its adapter's 
 token comes from the target's tokenizer."""
 import json
 from pathlib import Path
-import tempfile
+from types import SimpleNamespace
 import unittest
 
 HERE = Path(__file__).resolve().parents[1]
@@ -36,13 +36,14 @@ class TechniqueTests(unittest.TestCase):
 
     def test_the_mask_token_is_the_tokenizers(self):
         d = technique()
-        with tempfile.TemporaryDirectory() as folder:
-            (Path(folder) / "tokenizer.json").write_text(json.dumps(
-                {"added_tokens": [{"id": 7, "content": "<|im_end|>"}, {"id": 99, "content": d.MASK_TOKEN}]}), encoding="utf-8")
-            self.assertEqual(d.mask_id(folder), 99)
-            (Path(folder) / "tokenizer.json").write_text(json.dumps({"added_tokens": []}), encoding="utf-8")
-            with self.assertRaises(ValueError):
-                d.mask_id(folder)
+
+        def whole(tokenizer):   # the target's description files, of which it has a tokenizer.json or none
+            return SimpleNamespace(json={"tokenizer.json": tokenizer}.get)
+        tokens = [{"id": 7, "content": "<|im_end|>"}, {"id": 99, "content": d.MASK_TOKEN}]
+        self.assertEqual(d.mask_id(whole({"added_tokens": tokens})), 99)
+        for tokenizer in ({"added_tokens": tokens[:1]}, {}, None):
+            with self.assertRaisesRegex(ValueError, "no <.fim_pad.> token"):
+                d.mask_id(whole(tokenizer))
 
 
 class CarryTests(unittest.TestCase):

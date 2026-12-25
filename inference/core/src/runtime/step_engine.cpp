@@ -3,11 +3,14 @@
 #include "json_text.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -85,6 +88,8 @@ Settings settings(std::string_view configuration) {
     // prefill takes without consuming a prompt token.
     i.prefill_pass_tokens = count(e, "prefill_pass_tokens", 0);
     i.prefill_pass_steps = count(e, "prefill_pass_steps", 0);
+    // Decode passes (ModelInfo): the most steps in a row a decode row takes without producing a token.
+    i.decode_pass_steps = count(e, "decode_pass_steps", 0);
     if(const auto* sampling = e.find("sampling"); sampling && !sampling->is_null()) {
         auto& support = i.sampling;
         support = {flag(*sampling, "temperature"), flag(*sampling, "top_p"), flag(*sampling, "top_k"), flag(*sampling, "seed"),
@@ -234,6 +239,8 @@ struct RoundFacts {
     std::vector<std::int64_t> drafted;   // -1: not reported
     std::vector<char> native;            // per round: 1 when Core ran it natively
     std::vector<std::uint64_t> counters; // the engine's round counters, summed over its native rounds
+    std::vector<std::uint32_t> passes;   // per round of an engine with decode passes: the steps it took
+    std::uint32_t passing = 0;           // the steps since the last round, which produced no token
     bool drafting = false;
     void add(std::uint32_t accepted_drafts, std::int64_t drafts, bool natively) {
         ++rounds;
@@ -241,6 +248,12 @@ struct RoundFacts {
         drafted.push_back(drafts);
         native.push_back(natively ? 1 : 0);
         drafting = drafting || accepted_drafts > 0 || drafts > 0;
+    }
+    // A round of a model with decode passes (decode_pass_steps): its tokens come from the passes, not from drafts.
+    void add_passes() {
+        add(0, -1, false);
+        passes.push_back(passing + 1);
+        passing = 0;
     }
     // with_rounds: each round's kind (`_native`, 1 native, 0 step()) for the engine's merge (crit_core.native.merge_facts).
     std::string json(const std::vector<std::string>& names, bool with_rounds) const {
@@ -257,6 +270,7 @@ struct RoundFacts {
             list("accepted", accepted);
             if(std::all_of(drafted.begin(), drafted.end(), [](std::int64_t d) { return d >= 0; })) list("drafted", drafted);
         }
+        if(!passes.empty()) list("passes", passes);
         if(with_rounds) {
             std::vector<int> kinds(native.begin(), native.end());
             list("_native", kinds);
@@ -279,6 +293,8 @@ class StepModel final : public Model {
         bool constrained = false;   // Core's host side masks its tokens: in a native round only where the rounds mask
         bool replay = false;        // a replay continuation: its native rounds run the log-probability form
         bool via_prompt = false;    // decode rows through the model's prompt arithmetic: never in a native round
+        std::optional<std::uint32_t> begun;   // its slot in the round launched ahead (Model::begun)
+        std::chrono::nanoseconds paused{};    // how long the device has stood still between its native rounds
         RoundFacts rounds;
         std::vector<Token> tokens;
         std::vector<float> token_logprobs;
@@ -286,6 +302,16 @@ class StepModel final : public Model {
         Row(StepModel* m, std::uint64_t h, std::optional<std::uint32_t> n, bool c, bool r, bool p)
             : model(m), handle(h), logprobs(n), constrained(c), replay(r), via_prompt(p) {}
         ~Row() override { model->release(handle); }
+    };
+
+    using Clock = std::chrono::steady_clock;
+    // A native round Core launched: its rows, width and form, the number its results carry (StepRounds::number) and
+    // when the device had it to run.
+    struct Round {
+        std::uint32_t rows = 0, width = 0;
+        bool logprobs = false;
+        std::uint64_t number = 0;
+        Clock::time_point began;
     };
 
     StepCallbacks cb_;
@@ -306,6 +332,30 @@ class StepModel final : public Model {
     bool native_last_ = false;
     bool logprobs_round_ = false;        // the native round native() chose runs its log-probability form
     bool constrained_round_ = false;     // ... and holds a constrained row, whose next mask the engine stages in commit
+    std::function<bool()> repeats_;      // Core's word on the next group (Model::listen)
+    std::optional<Round> ahead_;         // the round launched before the one Core waited for ended: its rows' next step
+    std::size_t begun_ = 0;              // its rows whose requests are still open
+    // The device's own times (StepRounds::number): what the last round of each row count, width and form took (0: none
+    // yet), and how long it stood still before the last round that Core launched after the end of another.
+    std::vector<std::chrono::nanoseconds> took_;
+    std::chrono::nanoseconds pause_{};
+    std::size_t half_ = 0;               // where the results Core reads lie, in bytes past the first half's
+    bool running_ = false;               // a round was launched since the device was last seen idle
+
+    // The width the engine gives a round of `rows` rows now (-1: they go to step()), and the packed round (-1: none).
+    std::int32_t width_of(std::size_t rows) const {
+        const auto* r = rounds_;
+        const auto width = opened_[rows - 1] ? *static_cast<const volatile std::int32_t*>(r->widths + rows - 1) : -1;
+        if(width > std::int32_t(r->widest))
+            throw std::runtime_error("native round width " + std::to_string(width) + " is wider than the widest (" +
+                                     std::to_string(r->widest) + ")");
+        return width;
+    }
+    std::int32_t bucket_of(std::size_t rows) const {
+        return rounds_->buckets && rounds_->launch_packed ? rounds_->buckets[rows - 1] : -1;
+    }
+    // Whether the engine asked for a step() (StepRounds' boundary).
+    bool asked() const { return rounds_->boundary && *static_cast<const volatile std::uint32_t*>(rounds_->boundary); }
 
     // A native round serves these items when every one is a decode row of a session in slots 0 .. n - 1 (each slot
     // once), the engine gives n rows a width, every row's grant holds the round's columns, no request decodes through
@@ -315,14 +365,11 @@ class StepModel final : public Model {
     // log-probabilities or replays a continuation (logprobs_round_), else its plain form.
     bool native(std::span<const WorkItem> items, bool mixed) {
         const auto* r = rounds_;
-        if(!r || !r->launch || !r->wait || !r->block || !r->slot_session || !r->widths) return false;
-        if(r->boundary && *static_cast<const volatile std::uint32_t*>(r->boundary)) return false;   // the engine asked for a step
+        if(!r || !r->launch || !r->wait || !r->block || !r->slot_session || !r->widths || asked()) return false;
         const auto n = items.size();
-        if(!n || n > r->max_rows || r->widths[n - 1] < 0 || !opened_[n - 1]) return false;
-        if(r->widths[n - 1] > std::int32_t(r->widest))
-            throw std::runtime_error("native round width " + std::to_string(r->widths[n - 1]) + " is wider than the widest (" +
-                                     std::to_string(r->widest) + ")");
-        const auto columns = std::uint32_t(r->widths[n - 1]) + 1;
+        const auto width = n && n <= r->max_rows ? width_of(n) : -1;
+        if(width < 0) return false;
+        const auto columns = std::uint32_t(width) + 1;
         slot_of_.assign(n, 0);
         logprobs_round_ = constrained_round_ = false;
         std::vector<char> taken(n, 0);
@@ -344,7 +391,8 @@ class StepModel final : public Model {
     }
     std::uint64_t entry(std::uint32_t slot, std::uint32_t column) const {
         const auto* r = rounds_;
-        const auto* at = static_cast<const unsigned char*>(r->block) + (std::size_t(slot) * r->row_stride + column) * r->entry_bytes;
+        const auto* at = past(static_cast<const unsigned char*>(r->block), half_) +
+                         (std::size_t(slot) * r->row_stride + column) * r->entry_bytes;
         if(r->entry_bytes == 8) {
             std::int64_t v;
             std::memcpy(&v, at, 8);
@@ -356,24 +404,103 @@ class StepModel final : public Model {
         if(v < 0) throw std::runtime_error("native round block entry out of range");
         return std::uint64_t(v);
     }
+    template<class T> static const T* past(const T* first, std::size_t bytes) {
+        return reinterpret_cast<const T*>(reinterpret_cast<const unsigned char*>(first) + bytes);
+    }
+    // The half that round `number` writes its results into, and the number that half holds (StepRounds::number).
+    std::size_t half_of(std::uint64_t number) const { return (number & 1) * rounds_->half_bytes; }
+    std::uint64_t held_by(std::uint64_t number) const {
+        return *static_cast<const volatile std::uint64_t*>(past(rounds_->number, half_of(number)));
+    }
+    // Launches the round of `rows` rows at `width`: the packed one the engine chose for them (StepRounds' buckets),
+    // else the rectangular one.
+    Round launch(std::uint32_t rows, std::uint32_t width, std::uint64_t number) {
+        const auto* r = rounds_;
+        const auto bucket = bucket_of(rows);
+        if(bucket >= std::int32_t(r->max_buckets))
+            throw std::runtime_error("native round bucket " + std::to_string(bucket) + " is past the engine's " +
+                                     std::to_string(r->max_buckets));
+        running_ = true;
+        if(bucket >= 0)
+            call(r->launch_packed(r->user, rows, width, logprobs_round_, std::uint32_t(bucket)),
+                 "native packed round launch");
+        else call(r->launch(r->user, rows, width, logprobs_round_), "native round launch");
+        return {rows, width, logprobs_round_, number, Clock::now()};
+    }
+    // Launches the rows' next round while `now`, the round Core waits for, still runs (StepRounds::ahead), if there is
+    // one to launch: no row may end by its output limit in `now`, and the next group must be these rows. A row that
+    // ends in `now` by a stop token has that next round run for nothing, and its end waits for it. So the device first
+    // stands still between each row's rounds for as long as one of them runs (`took`): waiting has then cost as much as
+    // a round run for nothing can.
+    void follow(std::span<const WorkItem> items, const Round& now, std::chrono::nanoseconds took) {
+        if(!rounds_->ahead || settings_.info.replay_exact || constrained_round_ || items.size() != now.rows ||
+           asked() || bucket_of(now.rows) >= 0) return;
+        const auto width = width_of(now.rows);
+        const auto goes_on = [&](const WorkItem& item) {
+            return item.budget.output_tokens > now.width + 1 &&
+                   (!item.budget.token_work || std::int64_t(item.budget.token_work) > width) &&
+                   static_cast<const Row*>(item.session)->paused >= took;
+        };
+        if(width < 0 || !std::all_of(items.begin(), items.end(), goes_on) || !repeats_ || !repeats_()) return;
+        ahead_ = launch(now.rows, std::uint32_t(width), now.number + 1);
+        for(std::size_t i = 0; i < items.size(); ++i) static_cast<Row*>(items[i].session)->begun = slot_of_[i];
+        begun_ = items.size();
+    }
+    // Waits for the results of `now` (`begun`: launched ahead), and launches the rows' next round when an eighth of the
+    // time the last such round took is left (or the pause that the launch must fill, where that is longer): early
+    // enough that the device goes on at once, and as late as that allows, because a request that comes meanwhile waits
+    // for every round launched.
+    void arrive(std::span<const WorkItem> items, const Round& now, bool begun) {
+        const auto* r = rounds_;
+        auto& took = took_[(std::size_t(now.rows - 1) * (r->widest + 1) + now.width) * 2 + (now.logprobs ? 1 : 0)];
+        bool followed = took == took.zero();   // the first of its kind, or not timed: no telling when it ends
+        const auto due = now.began + took - std::max(took / 8, pause_);
+        for(auto look = now.began + took + std::chrono::milliseconds(5); held_by(now.number) != now.number;) {
+            const auto at = Clock::now();
+            if(!followed && at >= due) {
+                follow(items, now, took);
+                followed = true;
+            } else if(at >= look) {   // overdue: the device may have failed
+                look = at + std::chrono::milliseconds(5);
+                const int running = r->running(r->user);
+                if(running < 0) failed("native round");
+                if(!running && held_by(now.number) != now.number)
+                    throw std::runtime_error("a native round ended without its results");
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if(ahead_) ahead_->began = Clock::now();
+        half_ = half_of(now.number);
+        const auto* times = past(r->number, half_) + 1;
+        const std::chrono::nanoseconds paused(times[0]);
+        took = std::chrono::nanoseconds(times[1]);
+        if(!native_last_) return;   // the device ran a step() since the round before
+        for(const auto& item:items) static_cast<Row*>(item.session)->paused += paused;
+        if(!begun) pause_ = paused;
+    }
+    // The decode step of `items` as a native round: the one launched ahead for them, or one launched now.
     void run_native(std::span<const WorkItem> items) {
         const auto n = items.size();
         const auto* r = rounds_;
-        const auto width = std::uint32_t(r->widths[n - 1]);   // native() checked it against widest
-        if(r->entry_bytes != 4 && r->entry_bytes != 8) throw std::runtime_error("native round entries are 4 or 8 bytes");
-        if(r->row_stride < 3 + width + 1) throw std::runtime_error("native round block rows are narrower than the round");
-        // A packed round where the engine chose one for these rows (StepRounds' buckets), else the rectangular one.
-        const auto bucket = r->buckets && r->launch_packed ? r->buckets[n - 1] : -1;
-        if(bucket >= 0) {
-            if(std::uint32_t(bucket) >= r->max_buckets)
-                throw std::runtime_error("native round bucket " + std::to_string(bucket) + " is past the engine's " +
-                                         std::to_string(r->max_buckets));
-            call(r->launch_packed(r->user, std::uint32_t(n), width, logprobs_round_ ? 1 : 0, std::uint32_t(bucket)),
-                 "native packed round launch");
+        const bool begun = bool(ahead_);
+        Round now;
+        if(begun) {
+            now = *std::exchange(ahead_, std::nullopt);
+            if(n != std::exchange(begun_, 0))
+                throw std::logic_error("Core's group is not the rows whose step was begun");
+            slot_of_.resize(n);
+            for(std::size_t i = 0; i < n; ++i)
+                slot_of_[i] = std::exchange(static_cast<Row*>(items[i].session)->begun, std::nullopt).value();
+            logprobs_round_ = now.logprobs;
+            constrained_round_ = false;
         } else {
-            call(r->launch(r->user, std::uint32_t(n), width, logprobs_round_ ? 1 : 0), "native round launch");
+            if(!native_last_) idle();   // the rounds a step() or a capture ran have left their numbers too
+            now = launch(std::uint32_t(n), std::uint32_t(width_of(n)),
+                         r->number ? std::max(held_by(0), held_by(1)) + 1 : 0);
         }
-        call(r->wait(r->user), "native round wait");
+        if(r->number) arrive(items, now, begun);
+        else idle();
+        const auto width = now.width;
         const std::size_t row = settings_.row_tokens;
         const auto words = r->telemetry, per = words ? 1 + r->counters : 0;
         words_.assign(n * per, 0);
@@ -394,23 +521,24 @@ class StepModel final : public Model {
                 const auto alternatives = std::min<std::size_t>(top, r->top);
                 for(std::uint32_t t = 0; t < count; ++t) {
                     const auto at = std::size_t(slot) * columns + t;
-                    logprobs_[i * row + t] = r->logprobs[at];
+                    logprobs_[i * row + t] = past(r->logprobs, half_)[at];
                     for(std::size_t a = 0; a < alternatives; ++a) {
-                        top_ids_[(i * row + t) * top + a] = std::int32_t(r->top_ids[at * r->top + a]);
-                        top_values_[(i * row + t) * top + a] = r->top_logprobs[at * r->top + a];
+                        top_ids_[(i * row + t) * top + a] = std::int32_t(past(r->top_ids, half_)[at * r->top + a]);
+                        top_values_[(i * row + t) * top + a] = past(r->top_logprobs, half_)[at * r->top + a];
                     }
                 }
             }
         }
         if(r->last) {
-            r->last[0] = std::uint32_t(n);
+            r->last[0] = now.rows;
             r->last[1] = width;
             r->last[2] = 1;
         }
         if(r->runs) {
             r->runs[0] += 1;
             r->runs[1] += n;
-            r->runs[2] += logprobs_round_ ? 1 : 0;
+            r->runs[2] += now.logprobs ? 1 : 0;
+            r->runs[3] += begun ? 1 : 0;
         }
     }
 
@@ -424,8 +552,16 @@ class StepModel final : public Model {
         throw std::runtime_error(std::string("step engine ") + what + " failed" + (message.empty() ? "" : ": " + message));
     }
     void call(int code, const char* what) const { if(code) failed(what); }
-    // Score scratch is kept until the next ordinary request callback.
-    void ordinary() { scores_ = {}; }
+    // Waits until the device has run every round launched.
+    void idle() {
+        call(rounds_->wait(rounds_->user), "native round wait");
+        running_ = false;
+    }
+    // Before every callback of the engine: a round launched ahead has ended. Score scratch is kept until the next one.
+    void ordinary() {
+        scores_ = {};
+        if(running_) idle();
+    }
     void release(std::uint64_t handle) noexcept { if(cb_.release) cb_.release(cb_.user, handle); }
     static StepRequest request(const RequestView& view, const std::string& options) {
         StepRequest r;
@@ -439,7 +575,7 @@ class StepModel final : public Model {
         return r;
     }
     std::vector<RowProgress> run(std::span<const WorkItem> items, bool mixed) {
-        ordinary();
+        scores_ = {};
         const auto n = items.size(), row = std::size_t(settings_.row_tokens), top = std::size_t(settings_.info.max_top_logprobs);
         const bool logprobs = settings_.info.token_logprobs;
         rows_.resize(n);
@@ -455,14 +591,16 @@ class StepModel final : public Model {
             rows_[i] = {static_cast<Row*>(items[i].session)->handle, budget.prefill_tokens, budget.output_tokens,
                         mixed ? budget.token_work : 0, budget.prefill_complete ? 1 : 0};
         }
-        native_last_ = native(items, mixed);
-        if(native_last_) {
+        const bool natively = ahead_ || native(items, mixed);
+        if(natively) {
             run_native(items);
         } else {
+            ordinary();
             if(rounds_ && rounds_->last) rounds_->last[2] = 0;
             call(cb_.step(cb_.user, rows_.data(), std::uint32_t(n), progress_.data(), tokens_.data(), logprobs ? logprobs_.data() : nullptr,
                           logprobs ? top_ids_.data() : nullptr, logprobs ? top_values_.data() : nullptr), "step");
         }
+        native_last_ = natively;
         std::vector<RowProgress> out;
         out.reserve(n);
         for(std::size_t i = 0; i < n; ++i) {
@@ -471,7 +609,10 @@ class StepModel final : public Model {
             if(p.tokens > row) throw std::runtime_error("step engine reported more tokens than max_row_tokens");
             if(p.reused_prompt_tokens > p.prompt_tokens) throw std::runtime_error("step engine reused more prompt tokens than it reported");
             session.tokens.assign(tokens_.begin() + std::ptrdiff_t(i * row), tokens_.begin() + std::ptrdiff_t(i * row + p.tokens));
-            if(items[i].budget.prefill_complete && p.tokens) {
+            if(items[i].budget.prefill_complete && settings_.info.decode_pass_steps) {
+                if(p.tokens) session.rounds.add_passes();
+                else ++session.rounds.passing;
+            } else if(items[i].budget.prefill_complete && p.tokens) {
                 // A decode row is one round: a native round's words (accepted drafts, the engine's counters), else
                 // its tokens less one accepted.
                 const bool words = native_last_ && rounds_->telemetry;
@@ -537,10 +678,14 @@ public:
               std::shared_ptr<RequestFacts> facts)
         : cb_(callbacks), rounds_(rounds), settings_(std::move(configured)), resources_(resources),
           facts_(std::move(facts)) {
-        if(rounds_ && rounds_->widths)
-            for(std::uint32_t r = 0; r < rounds_->max_rows; ++r) opened_.push_back(rounds_->widths[r] >= 0 ? 1 : 0);
+        if(!rounds_ || !rounds_->widths) return;
+        for(std::uint32_t r = 0; r < rounds_->max_rows; ++r) opened_.push_back(rounds_->widths[r] >= 0 ? 1 : 0);
+        took_.resize(std::size_t(rounds_->max_rows) * (rounds_->widest + 1) * 2);
     }
+    ~StepModel() override { if(running_) rounds_->wait(rounds_->user); }   // no round outlives the engine
     ModelInfo info() const override { return settings_.info; }
+    void listen(std::function<bool()> repeats) override { repeats_ = std::move(repeats); }
+    bool begun(const Session& session) const override { return static_cast<const Row&>(session).begun.has_value(); }
     Admission admission(const RequestView& view) override {
         ordinary();
         if(!cb_.admission) return Admission::ready;
@@ -574,16 +719,17 @@ public:
     std::vector<RowProgress> decode(std::span<const WorkItem> items) override { return run(items, false); }
     std::vector<RowProgress> execute(std::span<const WorkItem> items) override { return run(items, true); }
     void commit(std::span<const CommitDecision> decisions) override {
-        ordinary();
         if(!cb_.commit) return;
-        // After a native round the engine hears only of rows Core trimmed, ended or cancelled, and of every row of a
-        // round that ran a constrained row: its token goes to the request's matcher, and the slot's next mask is
-        // staged before the next round.
-        if(native_last_ && !constrained_round_ && std::all_of(decisions.begin(), decisions.end(), [](const CommitDecision& d) {
-               return !d.terminal && !d.cancelled &&
-                      d.accepted == static_cast<const Row*>(d.session)->tokens.size();
-           }))
+        // After a native round the engine hears only of rows Core trimmed, ended or cancelled (not even of those where
+        // a round may run ahead: StepRounds::ahead), and of every row of a round that ran a constrained row: its token
+        // goes to the request's matcher, and the slot's next mask is staged before the next round.
+        if(native_last_ && !constrained_round_ &&
+           (rounds_->ahead || std::all_of(decisions.begin(), decisions.end(), [](const CommitDecision& d) {
+                return !d.terminal && !d.cancelled &&
+                       d.accepted == static_cast<const Row*>(d.session)->tokens.size();
+            })))
             return;
+        ordinary();
         decisions_.clear();
         for(const auto& d:decisions)
             decisions_.push_back({static_cast<Row*>(d.session)->handle, d.accepted, d.terminal ? 1 : 0, d.cancelled ? 1 : 0});
@@ -592,6 +738,7 @@ public:
     void retire(RequestKey key, Session& session, Finish finish) override {
         ordinary();
         auto& s = static_cast<Row&>(session);
+        if(std::exchange(s.begun, std::nullopt) && !--begun_) ahead_.reset();   // the step begun for it is dropped
         // Only a request that ends with a result has its facts read: a cancelled or failed one's waiter never merges them.
         if(finish == Finish::length || finish == Finish::stop) facts_->put(key.request, request_facts(s));
         if(cb_.retire) call(cb_.retire(cb_.user, s.handle, int(finish)), "retire");
@@ -677,6 +824,9 @@ void check_rounds(const StepRounds& r, const Settings& s) {
     }
     if(r.top && (!r.logprobs || !r.top_ids || !r.top_logprobs))
         throw std::invalid_argument("native rounds that rank alternatives give their log-probabilities, ids and values");
+    if(r.number && (!r.half_bytes || !r.running))
+        throw std::invalid_argument("native rounds that number their results give half_bytes and running");
+    if(r.ahead && !r.number) throw std::invalid_argument("native rounds launched ahead number their results");
 }
 }  // namespace
 

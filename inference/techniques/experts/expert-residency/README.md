@@ -1,9 +1,10 @@
 # Expert residency
 
 Bounded expert residency keeps a subset of routed expert weights on the preferred
-device and manages their replacement safely. This entry supplies three storage
-and ownership implementations (choose the one closest to the engine) and optional
-host planners for admission, bank sizing and copy grouping.
+device and manages their replacement safely. This entry supplies two storage and
+ownership implementations (a cache of whole objects and a directory of fixed slots;
+choose the one closest to the engine) and optional host planners for admission, bank
+sizing and copy grouping.
 
 **What it is, and what serves.** This entry is a host planning tool: its directories are the eviction and
 publication state machines (leases, settled-only eviction, generations) and its planners size banks and
@@ -43,6 +44,18 @@ content until its last physical reader finishes. A READY map is a snapshot, not 
 lease, and a completion event from a previous upload is not evidence for the
 current generation.
 
+### Lending owner memory to the cache
+
+Memory another owner reserved but cannot use right now can hold cache slots, and the owner reclaims it before
+writing. Examples are KV positions beyond the longest request in flight and a prompt workspace between prompts.
+Before the owner writes, the slots under its memory leave the cache: their keys are dropped, no victim search takes
+them, and their readers settle before the owner's first write is enqueued. When the owner is done they come back
+empty, never with old contents. [device-expert-cache](../device-expert-cache/README.md)'s
+device form does this with attention-state's KV pool: the pool's pages and the cache's own slots are one allocation,
+so every slot is a row of one store tensor; a slot under pages in use is unavailable (its key dropped, no victim
+search takes it), made so before the pool hands those pages out, and empty again once they are free. The owner keeps
+the memory charged once; the cache gains logical capacity, not memory.
+
 ## What the code supplies
 
 | Implementation | Supplied mechanism | Engine still supplies |
@@ -51,10 +64,10 @@ current generation.
 | [`BundleDirectory`](code/implementation.py) | Fixed-slot complete-bundle metadata, pinned uses, upload tickets, component validation, source retention and ordered publication | Reserved backing buffers, copies, completion receipts, native visibility and recovery |
 | [`planning.py`](code/planning.py) | Phase-aware admission, compatible-layout bank sizing, dual-contiguous copy runs and demand/cost observations | Allocation, directory integration, exact fallback, native copies/projections and measured costs |
 
-`ExpertCache` capacity is in bytes; the two directories use slot counts. Neither
-directory allocates a device cache or supplies a projection kernel; their value is
-the eviction and publication state machine, which can be adapted into a native
-manager. All directory operations require serialized control.
+`ExpertCache`'s capacity is in bytes, `BundleDirectory`'s in slots. Neither allocates a
+device cache or supplies a projection kernel; their value is the eviction and
+publication state machine, which can be adapted into a native manager. All their
+operations require serialized control.
 
 ## What the engine supplies
 
@@ -92,20 +105,6 @@ expert ID must keep that ID, not the slot. `copy_runs` groups unique
 and records caller-measured upload bytes, calls and synchronization time.
 
 ## Worked example
-
-### Lending owner memory to the cache
-
-Memory another owner reserved but cannot use right now can hold cache slots, and the owner reclaims it before
-writing. Examples are KV positions beyond the longest request in flight and a prompt workspace between prompts.
-Before the owner writes, the slots under its memory leave the cache: their keys are dropped, no victim search takes
-them, and their readers settle before the owner's first write is enqueued. When the owner is done they come back
-empty, never with old contents. [device-expert-cache](../device-expert-cache/README.md)'s
-device form does this with attention-state's KV pool: the pool's pages and the cache's own slots are one allocation,
-so every slot is a row of one store tensor; a slot under pages in use is unavailable (its key dropped, no victim
-search takes it), made so before the pool hands those pages out, and empty again once they are free. The owner keeps
-the memory charged once; the cache gains logical capacity, not memory.
-
-### Bundle publication
 
 Run from `code/`. A two-component bundle cannot become READY early, and a reader
 prevents replacement even after uploading has finished.
@@ -155,7 +154,7 @@ directory.abort(next_ticket)  # no copy was submitted; old bytes stay invalid
 assert not directory.ready_slots()
 directory.close()
 
-# The second host POC sizes banks, stages coalesced component bytes and checks
+# The bank example sizes banks, stages coalesced component bytes and checks
 # exact original-source fallback without allowing prefill to disturb decode ages.
 from example import main
 main()

@@ -53,12 +53,13 @@ struct Driver {
         std::fill(tokens.begin(),tokens.end(),-1);
     }
 };
-// passes: the model declares prefill passes of up to 4 prompt tokens over at most 2 steps in a row.
+// passes: the model declares prefill passes of up to 4 prompt tokens over at most 2 steps in a row, and decode passes
+// of at most 2 steps in a row.
 ModelInfo info(Path path,bool passes) {
     ModelInfo m{"progress.contract.fixture",16,32,2,{}};
     m.valid_vocabulary=12; m.max_concurrency=1;
     m.mixed_batches=path==Path::mixed; m.decode_token_work=4;
-    if(passes) { m.prefill_pass_tokens=4; m.prefill_pass_steps=2; }
+    if(passes) { m.prefill_pass_tokens=4; m.prefill_pass_steps=2; m.decode_pass_steps=2; }
     return m;
 }
 struct Lane final:Session {
@@ -172,6 +173,13 @@ void cases(Path path) {
     check(path,"a pass kept at the prompt's end",{passing(3),ending(5,true,1)},Error::progress,true);
     check(path,"a pass after prefill",{reuse,{0,true,{7},0,{},1}},Error::progress,true);
     check(path,"a step without a pass stalls",{passing(4),{0,false}},Error::progress,true);
+    // Decode passes: a decode row may produce nothing for the declared steps in a row, counted from its last tokens.
+    const Step pass{0,true};
+    check(path,"tokens after two decode passes",{reuse,pass,pass,output},Error::none,true);
+    check(path,"decode passes again after tokens",{reuse,pass,pass,{0,true,{7}},pass,pass,{0,true,{8,9}}},Error::none,true);
+    check(path,"decode passes after a prefill pass",{passing(4),passing(4),ending(5,true),pass,pass,output},Error::none,true);
+    check(path,"too many decode passes",{reuse,pass,pass,pass},Error::progress,true);
+    check(path,"a decode pass that holds prompt tokens",{reuse,{0,true,{},0,{},1}},Error::progress,true);
     if(path==Path::mixed) {
         check(path,"mixed over grant",{{1,false,{},0,5}},Error::work);
         check(path,"mixed omitted computation",{{1,false,{},0,0}},Error::work);

@@ -2,7 +2,7 @@
   "schema": "crit-kernel-v1",
   "id": "mma-rows",
   "family": "projections",
-  "title": "Projections of 1 to 64 rows on tensor cores in one fixed tile (NVFP4, FP8, MXFP8, BF16 weights; BF16, FP8 or NVFP4 activations), the block-scaled FP4 MMA, a prompt tile with the decode tile's bits, and the activations' quantizers",
+  "title": "Projections of 1 to 64 rows on tensor cores in one fixed order a matrix (NVFP4, FP8, MXFP8, BF16, INT4 weights; BF16, FP8 or NVFP4 activations, on the BF16, FP8 and block-scaled FP4 MMAs), prompt tiles with the decode rows' bits, and the activations' quantizers",
   "package": "mma_rows",
   "language": "cuda",
   "launches": ["crit::kernels::mma_rows::"],
@@ -16,33 +16,32 @@
   "sources": [
     "mma_rows_cuda/prompt_nvfp4_nvfp4.cu",
     "mma_rows_cuda/prompt_nvfp4_bf16.cu",
-    "mma_rows_cuda/fp4_mma.cu",
+    "mma_rows_cuda/fp4_prompt.cu",
     "mma_rows_cuda/prompt_fp8_rows.cu",
     "mma_rows_cuda/prompt_bf16_bf16.cu",
     "mma_rows_cuda/prompt_mxfp8_bf16.cu",
     "mma_rows_cuda/prompt_int4_zp_bf16.cu",
     "mma_rows_cuda/prompt_fp8_bf16.cu",
-    "mma_rows_cuda/decode_nvfp4_bf16.cu",
-    "mma_rows_cuda/decode_bf16_bf16.cu",
-    "mma_rows_cuda/decode_mxfp8_bf16.cu",
-    "mma_rows_cuda/decode_int4_zp_bf16.cu",
-    "mma_rows_cuda/decode_nvfp4_nvfp4.cu",
-    "mma_rows_cuda/decode_fp8_bf16.cu",
-    "mma_rows_cuda/decode_fp8_rows.cu",
+    "mma_rows_cuda/decode_nvfp4.cu",
+    "mma_rows_cuda/decode_int4_zp.cu",
+    "mma_rows_cuda/decode_mxfp8.cu",
+    "mma_rows_cuda/decode_fp8.cu",
+    "mma_rows_cuda/decode_bf16.cu",
+    "mma_rows_cuda/fp4_mma.cu",
+    "mma_rows_cuda/fp8_mma.cu",
     "mma_rows_cuda/mma_rows.cu",
     "mma_rows_cuda/prompt_tile.cu",
     "mma_rows_cuda/binding.cpp",
-    "mma_rows_cuda/prompt_binding.cpp",
     "torch-ext/torch_binding.cpp"
   ],
   "formats": {
-    "nvfp4": ["mma_rows_cuda/prompt_nvfp4_nvfp4.cu", "mma_rows_cuda/prompt_nvfp4_bf16.cu",
-              "mma_rows_cuda/decode_nvfp4_bf16.cu", "mma_rows_cuda/decode_nvfp4_nvfp4.cu"],
-    "fp8": ["mma_rows_cuda/prompt_fp8_rows.cu", "mma_rows_cuda/prompt_fp8_bf16.cu", "mma_rows_cuda/decode_fp8_bf16.cu",
-            "mma_rows_cuda/decode_fp8_rows.cu"],
-    "mxfp8": ["mma_rows_cuda/prompt_mxfp8_bf16.cu", "mma_rows_cuda/decode_mxfp8_bf16.cu"],
-    "bf16": ["mma_rows_cuda/prompt_bf16_bf16.cu", "mma_rows_cuda/decode_bf16_bf16.cu"],
-    "int4_zp": ["mma_rows_cuda/prompt_int4_zp_bf16.cu", "mma_rows_cuda/decode_int4_zp_bf16.cu"]
+    "nvfp4": ["mma_rows_cuda/prompt_nvfp4_nvfp4.cu", "mma_rows_cuda/prompt_nvfp4_bf16.cu", "mma_rows_cuda/fp4_prompt.cu",
+              "mma_rows_cuda/decode_nvfp4.cu", "mma_rows_cuda/fp4_mma.cu"],
+    "fp8": ["mma_rows_cuda/prompt_fp8_rows.cu", "mma_rows_cuda/prompt_fp8_bf16.cu", "mma_rows_cuda/decode_fp8.cu",
+            "mma_rows_cuda/fp8_mma.cu"],
+    "mxfp8": ["mma_rows_cuda/prompt_mxfp8_bf16.cu", "mma_rows_cuda/decode_mxfp8.cu"],
+    "bf16": ["mma_rows_cuda/prompt_bf16_bf16.cu", "mma_rows_cuda/decode_bf16.cu"],
+    "int4_zp": ["mma_rows_cuda/prompt_int4_zp_bf16.cu", "mma_rows_cuda/decode_int4_zp.cu"]
   },
   "capabilities": [
     "8.0",
@@ -56,13 +55,12 @@
     "12.1a"
   ],
   "loads_before_wait": {
-    "mma_kernel": "its first step of weights (decode_tile.cuh), which no kernel of a run writes",
-    "prompt_kernel": "its first step of weights (prompt_tile.cuh), which no kernel of a run writes",
-    "fp4_kernel": "its first step of weights (fp4_mma.cu), which no kernel of a run writes"
+    "row_kernel": "its first steps of weights and its matrix rows' scales (row_tile.cuh), which no kernel of a run writes",
+    "prompt_kernel": "its first step of weights (prompt_tile.cuh), which no kernel of a run writes"
   },
   "structures": {
     "decode-tile": {
-      "what": "1 to 64 rows on mma.m16n8k16 (BF16 operands, FP32 sums): a warp's 16 x GROUPS matrix rows the A operand, 8 activation rows a column the B operand, K's steps in the matrix's splits (order_splits: the shipped table's count for the shape, else its rule; never tuned), contiguous parts stored as partial sums and added in part order by a launch after the tiles' (split_sums_kernel, one thread an output); up to 16 rows also as the staged tile (SW > 0): the same MMAs in the same order, each step's activations staged once a CTA in shared memory; every weight format a Row decoder over the kernel core's (INT4 with a zero point as two BF16 parts, each MMA run on both)",
+      "what": "1 to 64 rows on mma.m16n8k16 (BF16 operands, FP32 sums), one launch: the row tile (row_tile.cuh), a CTA of TILE matrix rows over the whole of K whose warps each run a split of K of 16 rows, 8 activation rows a column the B operand, the splits' chains (order_splits, never tuned) added in split order in the CTA's shared memory; every weight format a Row decoder over the kernel core's (INT4 with a zero point as two BF16 parts, each MMA run on both)",
       "call": "mm_rows",
       "rows": [
         1,
@@ -73,7 +71,9 @@
         2,
         4,
         8,
-        16
+        16,
+        32,
+        64
       ],
       "key": [
         "weights",
@@ -82,41 +82,46 @@
       ],
       "exactness": "row-exact",
       "knobs": {
-        "GROUPS": {
+        "TILE": {
           "values": [
-            1,
-            2
+            0,
+            16,
+            32,
+            64,
+            128
           ],
-          "default": 1,
-          "order": true,
-          "what": "16-row groups a warp takes (speed only; one plan a matrix: plan() takes no row count, so every knob here keeps one value a matrix)"
+          "default": 0,
+          "what": "matrix rows a CTA takes over the whole of K, a warp a split of K of 16 of them; 0: as many as leave 32 CTAs for the matrix, or three a multiprocessor where its chains fill half of the GPU and no CTA makes rows itself; at most what the CTA's 16 warps and its shared memory hold, never below the rows of one output's parts (speed only; a value of the launch, no code of its own)"
         },
-        "WARPS": {
+        "HOIST": {
           "values": [
+            0,
             1,
             2,
             4
           ],
-          "default": 4,
-          "order": true,
-          "what": "warps a CTA"
+          "default": 0,
+          "what": "steps of weights a warp loads together, the first ones before the launch ahead has ended; 0: as many as the registers hold: one, or two of the other formats' than NVFP4 and INT4 in a CTA of one column (speed only)"
         },
-        "SW": {
+        "READS": {
           "values": [
             0,
-            4,
+            1,
+            2,
+            3
+          ],
+          "default": 0,
+          "what": "how a CTA's warps read the activation rows. 1: where they lie, quantized ones from a pre-pass, 64 bytes in a run a lane; 3: the same rows, the four lanes of a quad a cache line together, whose pieces they exchange; 2: from the CTA's own copy in shared memory, 16-bit rows copied, quantized ones made there, a launch less; 0: 2 for up to 32,768 values (rows x K) of quantized rows against a matrix of at most 96 MB, else 3 where a load of weights takes R > 1 runs of a row (NVFP4 4, FP8 2), in CTAs of two columns, and of one whose rows, more than 4, x its splits x R x R come to 256, else 1 (speed only)"
+        },
+        "COLS": {
+          "values": [
+            0,
+            1,
+            2,
             8
           ],
           "default": 0,
-          "what": "1 to 16 rows: 0, each warp reads its activations from global memory; 4 or 8, the staged tile: a CTA of SW warps stages each step's activations once in shared memory (cp.async, three steps in flight), the same MMAs in the same order (speed only, per matrix and row count)"
-        },
-        "SPF": {
-          "values": [
-            0,
-            1
-          ],
-          "default": 0,
-          "what": "the staged tile (SW > 0) loads a step's weights a step ahead, two steps of weights in registers (speed only)"
+          "what": "columns of 8 activation rows a CTA takes in a call of more than 8: 1; 2, a weight read and decoded once for 16 rows; or 8, a call of more than 16 rows on prompt-tile, a weight read once for 64 (given the partial sums of its splits; not one with silu_gates or stream_sum); 0: 1 where the GPU has a warp for every split of every column at once, else 8 (speed only)"
         }
       },
       "yardstick": {
@@ -124,11 +129,15 @@
       },
       "bench": "bench.py:DecodeTile",
       "retired_knobs": {
-        "SPLITS": "the sums' order (the splits of K) is the matrix's alone (order_splits: the shipped orders.py table, else its rule), never a tuning's: a tuning written with it still loads, the knob dropped"
+        "SPLITS": "the sums' order (the splits of K) is the matrix's alone (order_splits), never a tuning's: a tuning written with it still loads, the knob dropped",
+        "GROUPS": "the row tile gives a warp one split of one 16-row group (TILE sets the groups a CTA)",
+        "WARPS": "the row tile gives a warp one split of one 16-row group (TILE sets the groups a CTA)",
+        "SW": "the row tile takes its activations from where they lie or from shared memory by READS",
+        "SPF": "the row tile's HOIST says how many steps of weights are in flight"
       }
     },
-    "fp4-tile": {
-      "what": "W4A4 rows on the block-scaled FP4 MMA (mma.sync kind::mxf4nvf4 m16n8k64, sm_120 family): the activations quantized to NVFP4 by a pre-pass, E2M1 codes with their UE4M3 block scales on both operands, FP32 sums, the matrix's splits of K (order_splits) added in part order",
+    "fp8-tile": {
+      "what": "W8A8 rows on the E4M3 tensor cores (acts fp8_mma; compute capability 8.9 on): 1 to 64 rows of an FP8 matrix, each row in E4M3 by its own scale, on mma.m16n8k32 (on sm_120a the block-scaled MMA with unit scales, twice its rate): the row tile with both operands as codes, a lane multiplying the 64 bytes of a row it reads, so nothing is decoded or exchanged; the splits of K are the shape's (order_splits). The rows are quantized by a pre-pass or (READS) by each CTA itself, or handed over quantized",
       "call": "mm_rows",
       "rows": [
         1,
@@ -139,7 +148,9 @@
         2,
         4,
         8,
-        16
+        16,
+        32,
+        64
       ],
       "key": [
         "N",
@@ -147,24 +158,112 @@
       ],
       "exactness": "row-exact",
       "knobs": {
-        "WARPS": {
+        "TILE": {
           "values": [
-            1,
-            2,
-            4
+            0,
+            16,
+            32,
+            64,
+            128
           ],
-          "default": 4,
-          "order": true,
-          "what": "warps a CTA (one plan a matrix, as decode-tile's)"
+          "default": 0,
+          "what": "matrix rows a CTA takes over the whole of K, a warp a split of K of 16 of them; 0: as many as leave 32 CTAs for the matrix, or three a multiprocessor where its chains fill half of the GPU and no CTA makes rows itself; at most what the CTA's 16 warps and its shared memory hold, never below the rows of one output's parts (speed only; a value of the launch, no code of its own)"
         },
         "HOIST": {
           "values": [
+            0,
             1,
             2,
             4
           ],
-          "default": 2,
-          "what": "steps of weights a warp loads together"
+          "default": 0,
+          "what": "steps of weights a warp loads together, the first ones before the launch ahead has ended; 0: two (speed only)"
+        },
+        "READS": {
+          "values": [
+            0,
+            1,
+            2
+          ],
+          "default": 0,
+          "what": "2: each CTA quantizes the rows itself in its shared memory, a launch less; 1: a pre-pass quantizes them; 0: 2 for up to 32,768 values (rows x K) against a matrix of at most 96 MB, else 1 (speed only)"
+        },
+        "COLS": {
+          "values": [
+            0,
+            1,
+            2
+          ],
+          "default": 0,
+          "what": "columns of 8 activation rows a CTA takes in a call of more than 8: 2, so that a weight read once serves 16 rows, or 1; 0: 2 where the GPU has no warp for every split of every column at once, else 1 (speed only)"
+        }
+      },
+      "yardstick": {
+        "library": "cuBLASLt's FP8 GEMM (torch._scaled_mm, E4M3 by E4M3 with one scale an operand) on the same weight bytes; the activations quantized once outside the timed call, so the quantizing is in the tile's time only; the per-row scales left out"
+      },
+      "bench": "bench.py:Fp8Tile"
+    },
+    "fp4-tile": {
+      "what": "W4A4 rows on the block-scaled FP4 MMA (mma.sync kind::mxf4nvf4 m16n8k64, sm_120 family), 1 to 64 a launch: the row tile with both operands E2M1 codes and their UE4M3 block scales, the activations quantized to NVFP4 by a pre-pass or (READS) by each CTA itself; FP32 sums, the matrix's splits of K (order_splits) added in split order",
+      "call": "mm_rows",
+      "rows": [
+        1,
+        64
+      ],
+      "tune_rows": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64
+      ],
+      "key": [
+        "N",
+        "K"
+      ],
+      "exactness": "row-exact",
+      "knobs": {
+        "TILE": {
+          "values": [
+            0,
+            16,
+            32,
+            64,
+            128
+          ],
+          "default": 0,
+          "what": "matrix rows a CTA takes over the whole of K, a warp a split of K of 16 of them; 0: as many as leave 32 CTAs for the matrix, or three a multiprocessor where its chains fill half of the GPU and no CTA makes rows itself; at most what the CTA's 16 warps and its shared memory hold, never below the rows of one output's parts (speed only; a value of the launch, no code of its own)"
+        },
+        "HOIST": {
+          "values": [
+            0,
+            1,
+            2,
+            4
+          ],
+          "default": 0,
+          "what": "steps of weights a warp loads together, the first ones before the launch ahead has ended; 0: two (speed only)"
+        },
+        "READS": {
+          "values": [
+            0,
+            1,
+            2
+          ],
+          "default": 0,
+          "what": "2: each CTA quantizes the rows itself in its shared memory, a launch less; 1: a pre-pass quantizes them; 0: 2 for up to 32,768 values (rows x K) against a matrix of at most 96 MB, else 1 (speed only)"
+        },
+        "COLS": {
+          "values": [
+            0,
+            1,
+            2,
+            8
+          ],
+          "default": 0,
+          "what": "columns of 8 activation rows a CTA takes in a call of more than 8: 1; 2, a weight read once for 16 rows; or 8, a call of more than 16 rows on fp4-prompt-tile, a weight read once for all of them (given the partial sums of its splits; not one with silu_gates or stream_sum); 0: 1 where the GPU has a warp for every split of every column at once, else 8 (speed only)"
         }
       },
       "yardstick": {
@@ -172,11 +271,12 @@
       },
       "bench": "bench.py:Fp4Tile",
       "retired_knobs": {
-        "SPLITS": "the sums' order (the splits of K) is the matrix's alone (order_splits: the shipped orders.py table, else its rule), never a tuning's: a tuning written with it still loads, the knob dropped"
+        "SPLITS": "the sums' order (the splits of K) is the matrix's alone (order_splits), never a tuning's: a tuning written with it still loads, the knob dropped",
+        "WARPS": "the row tile gives a warp one split of one 16-row group (TILE sets the groups a CTA)"
       }
     },
     "prompt-tile": {
-      "what": "any number of rows with the decode tile's bits (mm_prompt): each output the same chain of mma.m16n8k16 the decode tile runs, a CTA of PW warps reusing each decoded weight for PT rows staged in shared memory (cp.async, PS buffers); with partial and counters, a tile's splits of K in PK CTAs (part 0 adds its splits' chains, every later split's chain is stored on its own, the tile's last CTA adds them in split order), so short prompts and narrow matrices fill the GPU",
+      "what": "any number of rows with the decode rows' bits (mm_prompt): each output the same chain of mma.m16n8k16 decode-tile runs, a CTA of PW warps reusing each decoded weight for PT rows staged in shared memory (cp.async, PS buffers); with partial and counters, a tile's splits of K in PK CTAs (part 0 adds its splits' chains, every later split's chain is stored on its own, the tile's last CTA adds them in split order), so short prompts and narrow matrices fill the GPU",
       "call": "mm_prompt",
       "rows": [
         1,
@@ -257,7 +357,7 @@
       "bench": "bench.py:PromptTile"
     },
     "fp4-prompt-tile": {
-      "what": "any number of W4A4 rows with the FP4 MMA decode tile's bits (mm_prompt with acts nvfp4_mma): each output the chain of block-scaled m16n8k64 MMAs fp4-tile runs, with its splits. Warp-specialized: a producer warp's TMA tile copies of a step of the CTA's 16 PW PR matrix rows and of its PT tokens (and both operands' scale tiles) into a ring of mbarrier-guarded stages; PW consumer warps of PR 16-row tiles each over the CTA's tokens, their fragments read by ldmatrix ahead of the MMAs; a split's chains join running totals (half in registers, half in shared memory) inside the MMA stream; whole BF16 / F16 tiles leave through shared memory in 16-byte stores",
+      "what": "any number of W4A4 rows with fp4-tile's bits (mm_prompt with acts nvfp4_mma): each output the chain of block-scaled m16n8k64 MMAs fp4-tile runs, with its splits. Warp-specialized: a producer warp's TMA tile copies of a step of the CTA's 16 PW PR matrix rows and of its PT tokens (and both operands' scale tiles) into a ring of mbarrier-guarded stages; PW consumer warps of PR 16-row tiles each over the CTA's tokens, their fragments read by ldmatrix ahead of the MMAs; a split's chains join running totals (half in registers, half in shared memory) inside the MMA stream; whole BF16 / F16 tiles leave through shared memory in 16-byte stores",
       "call": "mm_prompt",
       "rows": [
         1,

@@ -1,15 +1,24 @@
 // Core's round steps (crit_plugins.rounds.RoundSteps): a captured round's bookkeeping in three launches instead of
-// about a hundred small torch ones. start: the round's start state (SpeculativeRounds._round's copies) and the
-// counters zeroed; end: the chain accept (_accept, where the driver accepts), each row's advance (_advance), the
-// acceptance counts (_count) and the rows the width policy judges (_choose); pack: the readback block (_pack) and the
-// next round's width per row count (_narrow). Each computes what the torch steps it stands for compute, in integers
-// alone (int64 state, int32 widths): the same values. One CTA a launch: a round has few rows.
-// The kernels; round_steps_module.cpp checks the tensors and passes their pointers (round_steps.h).
+// about a hundred small torch ones. start: the round's start state (SpeculativeRounds._round's copies) and the counters
+// zeroed; end: the chain accept (_accept, where the driver accepts), each row's advance (_advance), the acceptance
+// counts (_count) and the rows the width policy judges (_choose); pack: the readback block (_pack) and the next round's
+// width per row count (_narrow). Each computes what the torch steps it stands for compute, in integers alone (int64
+// state, int32 widths): the same values. publish: the round's results in host memory, with the round's number
+// (crit_plugins.round_results). start and publish are a round's first and last launch, so they time it, and the pause
+// before it, on the device's own clock. One CTA a launch: a round has few rows. The kernels; round_steps_module.cpp
+// checks the tensors and passes their pointers (round_steps.h).
 #include "round_steps.h"
 
 namespace crit_round_steps {
 namespace {
+__device__ __forceinline__ i64 clock_ns() {
+  unsigned long long now;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  return (i64)now;
+}
+
 __global__ void __launch_bounds__(kThreads) start_kernel(StartArgs a) {
+  if (threadIdx.x == 0) a.last[kBegan] = clock_ns();
   for (int i = threadIdx.x; i < a.rows; i += blockDim.x)
 #pragma unroll
     for (int k = 0; k < 4; ++k) a.to[k][i] = a.from[k][i];
@@ -126,6 +135,31 @@ __global__ void __launch_bounds__(kThreads) pack_kernel(PackArgs a) {
     }
   }
 }
+
+// The results into the half that the round's number names with the round's times, the other spans where they stand, and
+// once all of it is there, the number into that half's first word: a host that reads the number may read the rest.
+__global__ void __launch_bounds__(kThreads) publish_kernel(PublishArgs a) {
+  const i64 number = a.last[kNumber] + 1, ended = a.last[kEnded], began = a.last[kBegan];
+  const i64 half = (number & 1) * a.half_bytes;
+  volatile i64* words = a.arrived + half / 8;
+  for (int s = 0; s < a.count; ++s) {
+    const PublishArgs::Span& span = a.spans[s];
+    int32_t* to = span.to + (s < a.results ? half / 4 : 0);
+    for (int i = threadIdx.x; i < span.words; i += blockDim.x) to[i] = span.from[i];
+  }
+  i64 now = 0;
+  if (threadIdx.x == 0) {
+    now = clock_ns();
+    words[1] = began && ended ? began - ended : 0;
+    words[2] = began ? now - began : 0;
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    a.last[kNumber] = number, a.last[kEnded] = now, a.last[kBegan] = 0;
+    words[0] = number;
+  }
+}
 }  // namespace
 
 cudaError_t start(const StartArgs& a, cudaStream_t stream) {
@@ -140,6 +174,11 @@ cudaError_t end(const EndArgs& a, cudaStream_t stream) {
 
 cudaError_t pack(const PackArgs& a, cudaStream_t stream) {
   pack_kernel<<<1, kThreads, 0, stream>>>(a);
+  return cudaGetLastError();
+}
+
+cudaError_t publish(const PublishArgs& a, cudaStream_t stream) {
+  publish_kernel<<<1, kThreads, 0, stream>>>(a);
   return cudaGetLastError();
 }
 }  // namespace crit_round_steps

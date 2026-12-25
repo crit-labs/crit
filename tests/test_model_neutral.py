@@ -311,7 +311,7 @@ def _counts(regex, words, masks):
 
 
 def _layout_blocks(layout):
-    """The block, residual, drafter and input block names a layout composes (auto FFN: the core's moe and swiglu)."""
+    """The block, residual, drafter, input block and canvas names a layout composes (auto FFN: the core's moe and swiglu)."""
     names = {spec.get("block") for spec in layout.get("mixers", {}).values()}
     ffn = layout.get("ffn", {"block": "auto"})
     names |= {ffn.get("block"), ffn.get("routed"), ffn.get("dense")}
@@ -320,6 +320,7 @@ def _layout_blocks(layout):
     names.add(layout.get("residual", {}).get("block", "pre-norm"))
     names.add(layout.get("draft", {}).get("block"))
     names.add(layout.get("images", {}).get("block"))
+    names.add(layout.get("canvas", {}).get("block"))
     names |= {spec.get("block") for spec in layout.get("before", [])}
     return names - {None, "auto"}
 

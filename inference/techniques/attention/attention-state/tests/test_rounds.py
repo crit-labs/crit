@@ -192,10 +192,8 @@ class RoundSlotTests(PluginTestCase):
             slots = pool.reserve(batch)
             pool.write(0, slots, keys, keys)
             return slots
-        run()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            out = run()
+        captured, = self.assertCapturesAtOnce(run)   # captures:kv_cache
+        graph, out = captured.graph, captured.output
         for a, b in ((21, 71), (40, 100), (116, 75)):
             frontier.copy_(torch.tensor([a, b]))
             graph.replay()
@@ -255,7 +253,7 @@ class RoundSlotTests(PluginTestCase):
         pool.on_reserve(None)
 
     def test_a_round_reserves_before_any_sequence_is_bound(self):
-        # A capture's warm-ups may run before a bind: every token goes to the dump page.
+        # A capture's runs may come before a bind: every token goes to the dump page.
         torch = self.torch
         pool = self.pool()
         batch = RoundBatch(2, 1, self.dev).fill(2, 1, torch.tensor([5, 9], device=self.dev),

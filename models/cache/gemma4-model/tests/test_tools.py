@@ -4,19 +4,18 @@ reasoning and calls is rendered by Google's Gemma 4 chat template (chat_template
 google/gemma-4-26B-A4B-it, Apache 2.0, rendered by crit_core.text.ChatTemplate) and the rendered reply parses back to
 the same reasoning, function names and arguments, whole and streamed. A block naming no offered function, or one that
 does not parse in full, stays text."""
-import importlib.util
 import json
 from pathlib import Path
 import unittest
 
-from crit_core.text.reasoning import ReasoningSplitter
+from crit_core.text import braced as tools
+from crit_core.text.reasoning import REASONING_FORMATS, ReasoningSplitter, template_reasoning_format
 from crit_core.text.template import ChatTemplate
-from crit_core.text.tools import ToolReply
+from crit_core.text.tools import ToolReply, call_grammar, tool_call_format
 
 HERE = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("gemma4_tools", HERE / "tools.py")
-tools = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tools)
+
+CALLS_FORMAT, REASONING = "named-braces", REASONING_FORMATS["thought-channel"]
 
 FUNCTIONS = {
     "get_weather": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}},
@@ -40,14 +39,14 @@ def rendered_reply(reasoning, calls):
             "tool_calls": [{"type": "function", "function": {"name": n, "arguments": a}} for n, a in calls]}
     text = template.render(user + [turn], tools=REQUEST["tools"])
     text = text[text.index("Do it."):]
-    start = min(i for i in (text.find(tools.REASONING_FORMAT.opening), text.find(tools.OPEN)) if i >= 0)
+    start = min(i for i in (text.find(REASONING.opening), text.find(tools.OPEN)) if i >= 0)
     return text[start:text.rindex(tools.CLOSE) + len(tools.CLOSE)]
 
 
 def parsed(text, pieces=None):
     """(reasoning, content, [(name, arguments)]) of a reply, split and parsed as crit serve does, fed in `pieces`."""
-    splitter, reasoning, deltas = ReasoningSplitter(tools.REASONING_FORMAT), [], []
-    reply = ToolReply(tools.TOOL_FORMAT, REQUEST, deltas.append)
+    splitter, reasoning, deltas = ReasoningSplitter(REASONING), [], []
+    reply = ToolReply(CALLS_FORMAT, REQUEST, deltas.append)
     chunks = [text] if pieces is None else [text[i:i + pieces] for i in range(0, len(text), pieces)]
     events = []
     for chunk in chunks:
@@ -64,6 +63,12 @@ def parsed(text, pieces=None):
 
 
 class RoundTripTests(unittest.TestCase):
+    def test_the_template_teaches_the_registered_formats(self):
+        source = (HERE / "tests" / "chat_template.jinja").read_text(encoding="utf-8")
+        self.assertEqual((tool_call_format(source), template_reasoning_format([source])),
+                         (CALLS_FORMAT, "thought-channel"))
+        self.assertIsNone(call_grammar(CALLS_FORMAT, REQUEST["tools"]))   # no grammar writes it yet
+
     def test_the_templates_calls_and_reasoning_parse_back_whole_and_streamed(self):
         text = rendered_reply("I need the weather first.", CALLS)
         self.assertIn("<|channel>thought\nI need the weather first.\n<channel|>", text)

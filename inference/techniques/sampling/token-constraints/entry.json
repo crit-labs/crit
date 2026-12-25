@@ -9,12 +9,12 @@
     "avoid_when": "Decoding is ordinary one token at a time (mask the row to the matcher's allowed set and sample) or output is unconstrained",
     "provides": [
       "Sorted permitted-token masks applied before temperature/top-k/top-p/min-p with the existing token-ID tie rule",
-      "A concrete constrained ProbabilityState with private copied matcher frontiers, validated forks and complete rewind",
-      "Matcher validation before model mutation and enforced retirement after failed model appends or rewinds",
-      "Runnable ordinary/speculative example through the existing sampled controller with choice, JSON and compiled-grammar matchers"
+      "The device form: each constrained row masked before token-sampling's law, in steps and inside captured rounds",
+      "The rule that keeps a matcher and its model state at one frontier through appends, rewinds and branches",
+      "A runnable example of the constrained law, its acceptance and its repair"
     ],
     "engine_supplies": [
-      "Isolated LogitState forks, fully materialized prefixes, complete rewind and settled arithmetic on success or failure",
+      "Model-state branches with fully materialized prefixes and complete rewind",
       "Core ByteVocabulary from exact decoded pieces, the same language and token IDs for target and draft, EOS in controller stop IDs",
       "Per-request Core matchers (fresh per request), device masks per verification position and request resource reservations"
     ],
@@ -42,10 +42,10 @@
     "workload": "Structured outputs under probability-correct speculative rounds"
   },
   "contract": {
-    "input": "A fresh Core TokenMatcher, an isolated LogitState positioned after the prompt, finite full logits and sampling parameters",
-    "output": "Full-vocabulary Distribution with zero forbidden mass, or a private constrained ProbabilityState",
-    "ownership": "Each state owns one model state and one matcher; forks isolate both. Core vocabularies and grammars are shared immutably. LogitState and TokenMatcher calls are serialized and settle all work before return or throw.",
-    "failure": "Reject malformed IDs, nonfinite logits, empty support, invalid tokens before model append, malformed forks and rewinds into the prompt. Failed model mutations poison the branch; it must be retired, not retried.",
+    "input": "The matcher's sorted allowed ids, finite full logits and sampling parameters; on the device, Core's bitmask words a row",
+    "output": "A full-vocabulary law with zero forbidden mass; on the device, a token drawn from it",
+    "ownership": "The engine owns each request's model state and matcher; branches copy both. Core vocabularies and grammars are shared immutably. TokenMatcher calls are serialized. The device form owns its mask buffers.",
+    "failure": "Reject malformed ids, nonfinite logits and an empty allowed set. A branch whose model step failed is dropped, not retried.",
     "core_boundary": "Languages, matchers and masked sampling are Core's structured-output service (crit/constraints.h, crit_core.constraints); expose only prepared output from Session.advance and coordinate model/matcher publication through successful Session.commit."
   },
   "dependencies": [

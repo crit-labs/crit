@@ -4,7 +4,7 @@ through rounds of verify windows whose drafts are wrong at every third position,
 and a truncation, by every commit strategy, and emits exactly the tokens, states and convolution windows of decoding the
 same sequences one token at a time through step() rows."""
 from crit_plugins import StepBatch
-from crit_plugins.device import DECODE, PREFILL
+from crit_plugins.device import DECODE, PREFILL, PromptBatch, RoundBatch
 from crit_plugins.testing import PluginTestCase
 
 VOCAB, KEY_HEADS, HEADS, KEYS, VALUES, KERNEL = 48, 1, 2, 32, 32, 4
@@ -137,6 +137,34 @@ class RoundTests(PluginTestCase):
             launched += 1
             self.assertLess(launched, 4 * outputs)
         return tokens, pool, launched
+
+    def test_rounds_and_prompt_chunks_are_captured_at_once(self):
+        # captures:recurrence: a prompt chunk's pass, a round of verify windows and one of single rows, none run before
+        torch, width = self.torch, 3
+        for commit in ("deferred", "checkpoints", "recompute"):
+            for kernels in (True, False):
+                with self.subTest(commit=commit, kernels=kernels):
+                    plugin = self.assemble(options={"commit": commit, "kernels": kernels})["recurrence"]
+                    pool = plugin.pool([0, 1], HEADS, KEYS, VALUES, "cuda", 4, width, (CHANNELS, KERNEL), KEY_HEADS, 2)
+                    toy = Toy(torch, plugin, pool, "cuda")
+                    pool.open("a")
+                    pool.bind(0, "a")
+                    batch, chunk = RoundBatch(1, width, "cuda"), PromptBatch(64, "cuda")
+                    frontier, columns = (torch.full(shape, 7, device="cuda") for shape in ((1,), (1, width + 1)))
+
+                    def prompt():
+                        chunk.derive()
+                        out = toy.run(chunk.tokens_t, chunk)
+                        chunk.release()
+                        return out
+
+                    def round_(w):
+                        tokens = batch.fill(1, w, frontier, columns).tokens_t
+                        out = toy.run(tokens, batch)
+                        batch.release()
+                        return out
+                    self.assertCapturesAtOnce(prompt, lambda: round_(width), lambda: round_(0),
+                                              ready=lambda: pool.stage_prompt(chunk.fill(64, None, 0, [], derive=False)))
 
     def test_rounds_decode_what_step_rows_decode_by_every_commit(self):
         torch = self.torch

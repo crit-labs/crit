@@ -2,9 +2,8 @@
 of the same quantized operands, and the bits a route keeps: the same in decode-width (8) and prompt-width (32, 64)
 items, alone and beside other tokens, through the one-block plan and the sorted one, over long reductions, in a
 captured CUDA graph and in a build with other knobs; a small call's one-launch layer (fp4_layer) gives the three
-launches' bits, and routes its tokens itself from the router's logits as topk-routing's launch does (route=). Its
-operands are crit's declared NVFP4 quantizer's: the codes and
-scales decode to the BF16 path's W4A4 operands exactly."""
+launches' bits. Its operands are crit's declared NVFP4 quantizer's: the codes and scales decode to the BF16 path's W4A4
+operands exactly."""
 import pytest
 import torch
 
@@ -113,6 +112,24 @@ def test_a_captured_fp4_call_replays_new_routes(tokens):
         assert torch.equal(out, fp4_forward(experts, x.clone(), ids.clone(), w.clone()))
 
 
+@pytest.mark.kernels_ci
+def test_a_first_layer_call_inside_a_capture_leaves_its_ints_outside_the_graphs_memory():
+    # The layer launch's ints are zero between calls. What a capture makes lies where the replays of other graphs of the
+    # same memory write, so a workspace whose first call is a captured one has them already.
+    experts = Experts("nvfp4", E=8, a4=True, seed=13)
+    x = torch.zeros(3, experts.H, dtype=torch.bfloat16, device=dev)
+    ids, _ = routes(3, 2, experts.E, torch.Generator().manual_seed(14))
+    ws = gx.Workspace(3, 2, experts.E, experts.H, experts.I, dev, 8)
+    assert gx.runs_layer(ws)
+    graph, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+    with torch.cuda.graph(graph, pool=pool):
+        gx.route_outputs(x, ids, experts.store, None, experts.layout, ws, True, "fp4")
+    ints = ws.layer_sync().data_ptr()
+    segments = [s for s in torch.cuda.memory_snapshot(include_traces=False) if tuple(s["segment_pool_id"]) == tuple(pool)]
+    assert segments, "the capture made the operands' buffers in the graph's memory"
+    assert not any(s["address"] <= ints < s["address"] + s["total_size"] for s in segments)
+
+
 def layer_call(experts, store, slots, x, ids, layer, monkeypatch):
     """route_outputs' "fp4" call of decode items, as one launch (layer) or as three (CRIT_PERSISTENT=0): the workspace,
     y and the operands', intermediate's buffers."""
@@ -184,90 +201,6 @@ def test_a_captured_layer_launch_replays_new_routes(monkeypatch):
         assert torch.equal(ws.y.cpu()[kept], want.cpu()[kept])
         assert not bool(ws.layer_sync().any())
         monkeypatch.setenv("CRIT_PERSISTENT", "1")
-
-
-RULES = [(True, False, False, 0.0, 0.0, 1.0), (True, True, True, 1e-20, 0.0, 1.0),
-         (False, True, True, 0.0, 0.0, 2.5), (False, False, False, 0.0, 0.0, 1.0)]
-
-
-@pytest.mark.kernels_ci
-@pytest.mark.parametrize("E,tokens,top", [(256, 1, 8), (256, 4, 8), (128, 3, 8), (64, 5, 6), (40, 2, 3)])
-@pytest.mark.parametrize("rule", range(len(RULES)))
-@pytest.mark.parametrize("dtype,round_to", [(torch.bfloat16, 1), (torch.float32, 0), (torch.float16, 2)])
-def test_the_layer_launch_routes_its_tokens_as_the_route_launch_does(E, tokens, top, rule, dtype, round_to):
-    # route=: the layer launch computes the call's top-k from the router's logits in each block (the kernel core's
-    # route_row): the ids and weights topk-routing's route launch writes, bit for bit, and the y of the plain layer
-    # launch over those ids. A bias and tied logits (ties to the lower id) included; the launch leaves its ints zero.
-    tr = load("topk-routing")
-    experts = Experts("nvfp4", E=E, H=256, I=128, a4=True, seed=41)
-    g = torch.Generator().manual_seed(42 + rule)
-    x = torch.randn(tokens, experts.H, generator=g).bfloat16().to(dev)
-    logits = torch.randn(tokens, E, generator=g)
-    logits[:, 5] = logits[:, 9]   # a tie
-    logits = logits.to(dtype).to(dev)
-    bias = (0.1 * torch.randn(E, generator=g)).to(dev) if rule == 1 else None
-    softmax, before, renormalize, epsilon, floor, scaling = RULES[rule]
-    want_ids, want_w = tr.route(logits, top, bias, softmax, before, renormalize, epsilon, floor, scaling,
-                                weights_dtype={0: None, 1: torch.bfloat16, 2: torch.float16}[round_to])
-    ws = gx.Workspace(tokens, top, experts.E, experts.H, experts.I, dev, 8)
-    assert gx.routes_in_layer(ws, "fp4")
-    ids = torch.full((tokens, top), -7, dtype=torch.int64, device=dev)
-    w = torch.full((tokens, top), -7.0, device=dev)
-    y = gx.route_outputs(x, ids, experts.store, None, experts.layout, ws, True, "fp4",
-                         route=(logits, bias, RULES[rule] + (round_to,), w)).clone()
-    assert torch.equal(ids, want_ids)
-    assert torch.equal(w.view(torch.int32), want_w.view(torch.int32))
-    assert not bool(ws.layer_sync().any())
-    plain = gx.Workspace(tokens, top, experts.E, experts.H, experts.I, dev, 8)
-    want_y = gx.route_outputs(x, want_ids, experts.store, None, experts.layout, plain, True, "fp4")
-    assert torch.equal(y.view(torch.int32), want_y.view(torch.int32))
-
-
-@pytest.mark.kernels_ci
-def test_a_captured_routed_layer_launch_replays_new_logits():
-    # The routed layer launch in a CUDA graph: each replay routes the new logits as the route launch does.
-    tr = load("topk-routing")
-    experts = Experts("nvfp4", E=64, H=256, I=128, a4=True, seed=43)
-    g = torch.Generator().manual_seed(44)
-    tokens, top = 2, 8
-    x = torch.zeros(tokens, experts.H, dtype=torch.bfloat16, device=dev)
-    logits = torch.zeros(tokens, experts.E, dtype=torch.bfloat16, device=dev)
-    ids = torch.zeros(tokens, top, dtype=torch.int64, device=dev)
-    w = torch.zeros(tokens, top, device=dev)
-    ws = gx.Workspace(tokens, top, experts.E, experts.H, experts.I, dev, 8)
-    route = (logits, None, (True, False, True, 0.0, 0.0, 1.0, 1), w)
-    gx.route_outputs(x, ids, experts.store, None, experts.layout, ws, True, "fp4", route=route)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        gx.route_outputs(x, ids, experts.store, None, experts.layout, ws, True, "fp4", route=route)
-    for _ in range(3):
-        x.copy_(torch.randn(tokens, experts.H, generator=g).bfloat16())
-        logits.copy_(torch.randn(tokens, experts.E, generator=g).bfloat16())
-        graph.replay()
-        torch.cuda.synchronize()
-        want_ids, want_w = tr.route(logits, top, None, True, False, True, weights_dtype=torch.bfloat16)
-        assert torch.equal(ids, want_ids) and torch.equal(w, want_w)
-        plain = gx.Workspace(tokens, top, experts.E, experts.H, experts.I, dev, 8)
-        want_y = gx.route_outputs(x, want_ids, experts.store, None, experts.layout, plain, True, "fp4")
-        assert torch.equal(ws.y, want_y)
-        assert not bool(ws.layer_sync().any())
-
-
-def test_route_is_refused_where_the_call_is_not_one_launch(monkeypatch):
-    # route= takes the one-launch layer only: three launches (CRIT_PERSISTENT=0) or another arithmetic are refused.
-    experts = Experts("nvfp4", E=16, H=256, I=128, a4=True, seed=45)
-    x = torch.zeros(1, experts.H, dtype=torch.bfloat16, device=dev)
-    logits = torch.zeros(1, experts.E, device=dev)
-    ids = torch.zeros(1, 8, dtype=torch.int64, device=dev)
-    route = (logits, None, (True, False, False, 0.0, 0.0, 1.0, 0), torch.zeros(1, 8, device=dev))
-    ws = gx.Workspace(1, 8, experts.E, experts.H, experts.I, dev, 8)
-    with pytest.raises(ValueError, match="routes_in_layer"):
-        gx.route_outputs(x, ids, experts.store, None, experts.layout, ws, True, "tensor", route=route)
-    monkeypatch.setenv("CRIT_PERSISTENT", "0")
-    assert not gx.routes_in_layer(ws, "fp4")
-    with pytest.raises(ValueError, match="routes_in_layer"):
-        gx.route_outputs(x, ids, experts.store, None, experts.layout, ws, True, "fp4", route=route)
 
 
 @pytest.mark.kernels_ci

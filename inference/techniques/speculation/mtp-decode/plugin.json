@@ -12,20 +12,23 @@
   ],
   "provides": [
     "draft:device",
-    "draft:prediction"
+    "draft:prediction",
+    "captures:drafter"
   ],
   "options": {
     "window": {
       "type": "int",
       "default": 3,
       "min": 1,
-      "max": 64
+      "max": 64,
+      "description": "the context's last tokens that must appear earlier for their continuation to be copied"
     },
     "history_window": {
       "type": "int",
       "default": 6,
       "min": 1,
-      "max": 256
+      "max": 256,
+      "description": "the same for a copy from the request's own output, which needs a longer match than one from its prompt"
     },
     "capacity": {
       "type": "int",

@@ -1,4 +1,4 @@
-// The prompt tiles' parts (prompt_tile.cuh's prompt-tile, fp4_mma.cu's fp4-prompt-tile): a tile's splits of K in
+// The prompt tiles' parts (prompt_tile.cuh's prompt-tile, fp4_prompt.cu's fp4-prompt-tile): a tile's splits of K in
 // several CTAs (grid z), part 0 adding its splits' chains in order, every later split's chain stored on its own, the
 // tile's last CTA adding them in split order, so every output keeps the one-CTA order's bits.
 #pragma once

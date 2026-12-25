@@ -14,19 +14,29 @@ from [files.py](../files.py).
 ## Model sources
 
 `open_model(path)` takes what the user points at, a model folder or a weight
-file, and returns a `ModelSource`. Everything that is not a weight (the config
-rules, `crit_core.text`, Eval's context and ceiling, `crit run recon`,
-`crit serve`) reads the model through it:
+file, and returns a `ModelSource`. Whatever reads a model reads it through this,
+so no part of crit has a rule of its own for where a model keeps something:
 
 | Field | What it is |
 | --- | --- |
 | `format` | `"safetensors"`, `"gguf"`, `"torch"`, `"onnx"`, or `None` for a folder without weight files (or a file in an engine's own format) |
 | `files` | the description files as a `ModelFiles` source: the folder's own, plus those the format derives from its weights' metadata (a fresh source per access, so its records cover one reader) |
 | `derived_names` | which of them were derived |
-| `weights` | the format's header object (`Checkpoint`, `GgufModel`, `TorchCheckpoint`, `OnnxModel`), validated on first use |
-| `weight_files(drafts=False)` | the files holding the language model's tensors, each with `.path` and `.tensors`; with `drafts`, draft (`mtp`) files beside the checkpoint join them |
-| `draft_blocks` | draft layers stored among the model's own blocks (a GGUF's `nextn` layers) |
+| `json(name)` | one of them as an object, `None` where the model has none |
 | `config()` | `config.json` read with the rules below; an empty config when there is none |
+| `quantization` | the quantization config: `config.json`'s, the one in its text section, or ModelOpt's own `hf_quant_config.json`; `{}` where the model states none |
+| `weights` | the format's header object (`Checkpoint`, `GgufModel`, `TorchCheckpoint`, `OnnxModel`), validated on first use |
+| `weight_files(drafts=False)` | the files holding the language model's tensors, each with `.path` and `.tensors`; with `drafts`, the files beside the checkpoint that it does not name (a draft layer stored apart) join them |
+| `tensors` | `{name: header entry}` of every tensor in all of them; a tensor in two files is a `ModelSourceError` |
+| `matrices` | `{base: StoredMatrix}` of every [weight matrix](#stored-weight-matrices): its shape, format and scales |
+| `draft_blocks` | draft layers stored among the model's own blocks (a GGUF's `nextn` layers) |
+| `identity` | a digest of the config and of each weight file's place, size, modification time and header: a folder moved, or copied with its times, keeps it; a file written anew changes it, so a fine-tune alike in every name and shape has another |
+
+A folder's safetensors checkpoint is the shards its index names, wherever they
+lie (a `tensors/` subfolder too), or without an index its `model.safetensors`,
+or without either all the `.safetensors` files in it. A `consolidated` file is
+a second copy of the weights under a publisher's own names and is left out
+unless the index names it.
 
 A weight format is one `ModelFormat(name, suffixes, open, holds, fallback)` in
 `FORMATS`: the suffixes of the files that hold its weights, `open(path) ->
@@ -176,9 +186,16 @@ base, quantization)` returns a `StoredMatrix`: the logical shape, the tensors
 holding codes, scales, the global scale and the declared input scale, and each
 scale's convention (granularity, block, whether the global or input scale
 divides or multiplies), so an engine never spells a format's tensor names
-itself. `layer_prefix(names)` finds the decoder layers' prefix (`model.`,
-`model.language_model.`) past draft and vision layers. Pass the checkpoint's
-`tensors` and `quantization_of(load_model_config(...))`.
+itself. What a matrix does not store is `None`: an NVFP4 matrix without a static
+input scale has `input_scale=None`, not a name to look up.
+
+`StoredMatrix.format` is the one name of a stored form that the projections
+slot, the engine's facts and the kernels' sweeps use: `bf16`, `nvfp4`, `mxfp8`,
+`fp8:channel`, `fp8:tensor`, `fp8:block` or a GGUF's `gguf:<TYPE>`, and `None`
+for a matrix no engine runs as stored. `ModelSource.matrices` holds those too:
+integer and trellis codes with their scheme, shape, `bits` and `group`, and
+codes whose scale is stored elsewhere (a lookup table's shards) with
+`scales=None`.
 
 ## GGUF
 
@@ -240,8 +257,8 @@ shares, `get.require` a key the config needs); it builds on the generic keys
 has or none does) and adds what the converter's parameters say for the
 architecture, with what its reference runtime fixes stated. crit-eval gives
 the rules for `llama`, `qwen2`, `qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`,
-`deepseek4` (DeepSeek V4) and `qwen4exp` (Qwen3.8-Flash-Next), next to the
-reference's layouts for the same architectures
+`deepseek4` (DeepSeek V4), `qwen4exp` (Qwen3.8-Flash-Next), `gemma4` and
+`glm5-next`, next to the reference's layouts for the same architectures
 ([crit_eval.architectures](https://github.com/crit-labs/crit-eval/blob/main/crit_eval/architectures/gguf_config.py)),
 registered when `crit_eval` is imported (crit imports it) and named in its
 entry point.

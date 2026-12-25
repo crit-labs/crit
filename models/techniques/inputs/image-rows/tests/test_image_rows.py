@@ -15,6 +15,7 @@ try:
     import torch
 except ImportError:
     torch = None
+from crit_core.model import open_model
 
 HERE = Path(__file__).resolve().parents[1]
 PROCESSOR = {"do_convert_rgb": True, "do_normalize": False, "do_rescale": True, "do_resize": True,
@@ -252,7 +253,7 @@ class EncoderTests(unittest.TestCase):
 
     def block(self, tensors, folder, config=None, prefix="model.language_model.", spec=None):
         """The technique's block as a composed model hands it its checkpoint, its decoder's prefix and width, and
-        the whole checkpoint's config and folder."""
+        the whole checkpoint's config and description files."""
         class Checkpoint:
             def __contains__(self, name):
                 return name in tensors
@@ -268,7 +269,7 @@ class EncoderTests(unittest.TestCase):
         (Path(folder) / "preprocessor_config.json").write_text(json.dumps(PROCESSOR), encoding="utf-8")
         config = config or {"vision_config": SECTION, "image_token_id": 60, "boi_token_id": 61, "eoi_token_id": 62}
         composed = SimpleNamespace(torch=torch, device=torch.device("cpu"), prefix=prefix, ck=Checkpoint(),
-                                   hidden=HIDDEN, whole=SimpleNamespace(config=config, folder=folder))
+                                   hidden=HIDDEN, whole=SimpleNamespace(config=config, json=open_model(folder).json))
         cls = mounted().INPUTS["image-rows"]
         self.assertIsNone(cls.serves(composed, spec or {}))
         return cls(composed, spec or {}), cls.device_bytes(composed, spec or {})
@@ -358,7 +359,7 @@ class EncoderTests(unittest.TestCase):
             (Path(folder) / "preprocessor_config.json").unlink()
             config = {"vision_config": SECTION, "image_token_id": 60}
             composed = SimpleNamespace(prefix="model.language_model.", ck=list(tensors),
-                                       whole=SimpleNamespace(config=config, folder=folder))
+                                       whole=SimpleNamespace(config=config, json=open_model(folder).json))
             self.assertIn("no image processor config", cls.serves(composed, {}))
             composed.whole.config = {"image_token_id": 60}
             self.assertIn("no entry of its image encoder", cls.serves(composed, {}))

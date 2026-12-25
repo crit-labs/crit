@@ -429,7 +429,8 @@ def outputs(case, norms, device):
 
 
 def captured(case, norms, device="cuda"):
-    """A CUDA graph of every method replays to the bits eager calls give, on new inputs at the same addresses."""
+    """captures:norms: every method in one CUDA graph captured before any of them ran, which replays to the bits eager
+    calls give, on new inputs at the same addresses too."""
     torch = _torch()
     g = Inputs(device, seed=9)
     width, heads, dim, rotary, count = 2560, 4, 128, 32, 3
@@ -465,30 +466,21 @@ def captured(case, norms, device="cuda"):
                 norms.stream_add(streams_kept, h4[:, 0], per_stream).clone(),
                 *norms.softplus_decay(ba[:, 48:], bias, rate, ba[:, :48])]
 
+    def ready():   # what the methods advance in place
+        residual.copy_(start)
+        streams_kept.copy_(kept_start)
+
     start, kept_start = residual.clone(), streams_kept.clone()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(2):   # every shape compiled and warm before the capture
-            residual.copy_(start)
-            streams_kept.copy_(kept_start)
-            run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    residual.copy_(start)
-    streams_kept.copy_(kept_start)
-    with torch.cuda.graph(graph):
-        captured_out = run()
+    graph, = case.assertCapturesAtOnce(run, ready=ready)
     fresh = Inputs(device, seed=10)
     for t in (x, residual, w, h, z, hw, gate_up, streams, sw, h4, per_stream, streams_kept, ba, bias):
         t.copy_(fresh.normal(*t.shape, dtype=t.dtype))
     positions.copy_(fresh.positions(count))
     small.copy_(positions % 128)
     start, kept_start = residual.clone(), streams_kept.clone()
-    graph.replay()
-    replayed = [t.clone() for t in captured_out]
-    residual.copy_(start)
-    streams_kept.copy_(kept_start)
+    graph.graph.replay()
+    replayed = [t.clone() for t in graph.output]
+    ready()
     eager = run()
     for i, (a, b) in enumerate(zip(replayed, eager)):
         if not torch.equal(a, b):
@@ -700,24 +692,14 @@ def _fused_captured(case, norms, device):
                 norms.gated_add(sw[:, :512], row[:4, :512], row[:4, 512:513], "sigmoid", torch.bfloat16)]
 
     start = streams.clone()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(2):
-            streams.copy_(start)
-            run()
-    torch.cuda.current_stream().wait_stream(stream)
-    streams.copy_(start)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = run()
+    graph, = case.assertCapturesAtOnce(run, ready=lambda: streams.copy_(start))
     fresh = Inputs(device, seed=20)
     for t in (qkv, streams, row, weights):
         t.copy_(fresh.normal(*t.shape, dtype=t.dtype))
     positions.copy_(fresh.positions(count))
     start = streams.clone()
-    graph.replay()
-    replayed = [t.clone() for t in out]
+    graph.graph.replay()
+    replayed = [t.clone() for t in graph.output]
     streams.copy_(start)
     _same(case, replayed, run(), "a captured graph of the fused forms")
 

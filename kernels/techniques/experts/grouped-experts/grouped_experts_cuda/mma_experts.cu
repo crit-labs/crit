@@ -35,10 +35,10 @@
 #include "crit_kcore/device.cuh"
 #include "crit_kcore/epilogue.cuh"
 #include "crit_kcore/formats.cuh"
+#include "crit_kcore/instructions.cuh"
 #include "crit_kcore/load.cuh"
 #include "crit_kcore/mma.cuh"
 #include "crit_kcore/mma_fp8.cuh"
-#include "crit_kcore/routing.cuh"
 #include "crit_kcore/tasks.cuh"
 #include "crit_kcore/tile.cuh"
 
@@ -1345,8 +1345,6 @@ struct LayerCall {
     MmaPass gate_up;     // codes, scales: the routes' operands; out, out_scales: the intermediate's
     MmaPass down;        // codes, scales: the intermediate's; out: y
     int* sync;           // kLayerSync ints, zero between launches
-    LayerRoute route;    // route.logits non-null: the launch routes the tokens itself (plan.ids64 its output)
-    kc::RouteRule rule;  // route's rule, as the kernel core's route_row takes it
 };
 
 // plan_block's items of at most 32 routes in one warp: the same keys through the same bitonic network, its two scans
@@ -1523,10 +1521,6 @@ __host__ __device__ constexpr int layer_rows(bool gate_up, int K) {
     return decode_groups(kLayerWarps, k_parts(K)) * (gate_up ? 8 : 16) * kLayerTiles;
 }
 
-// ROUTE_PER: 0, the call's routes are its ids; else the launch routes the tokens itself from the router's logits
-// (c.route), route_row<ROUTE_PER> a warp a token (ROUTE_PER of the experts a lane: any PER from route_per(experts) up
-// gives the same bits). Apart instantiations, so the plain launch keeps its registers.
-template <int ROUTE_PER>
 __global__ void __launch_bounds__(kLayerThreads, 2) layer_kernel(LayerCall c) {
     kc::griddep_start();   // a programmatic dependent of the router's kernels
     if constexpr(!kHasFp4) {
@@ -1535,21 +1529,7 @@ __global__ void __launch_bounds__(kLayerThreads, 2) layer_kernel(LayerCall c) {
     } else {
     __shared__ int slot[kLayerRoutes], routes[kLayerRoutes * kLayerWidth], count, task;
     __shared__ float parts[3 * kLayerTiles * 4 * 32];   // groups x (parts - 1) <= 3 at 4 warps (k_parts 1, 2, 4)
-    Plan plan = c.plan;
-    if constexpr(ROUTE_PER > 0) {   // the call's routes from the router's logits, a warp a token row; then planned here
-        __shared__ long long routed[kLayerRoutes];
-        __shared__ float routed_weights[kLayerRoutes];
-        const int tokens = plan.routes / c.top;
-        for(int row = static_cast<int>(threadIdx.x) >> 5; row < tokens; row += kLayerWarps)
-            kc::route_row<ROUTE_PER>(c.route.logits, c.route.ld, row, plan.experts, c.top, c.route.bias, c.rule,
-                                     routed, routed_weights);
-        __syncthreads();
-        if(blockIdx.x == 0 && static_cast<int>(threadIdx.x) < plan.routes) {   // the routes the combine reads
-            const_cast<long long*>(c.plan.ids64)[threadIdx.x] = routed[threadIdx.x];
-            c.route.weights[threadIdx.x] = routed_weights[threadIdx.x];
-        }
-        plan.ids64 = routed;
-    }
+    const Plan& plan = c.plan;
     if(threadIdx.x < 32) plan_warp(plan, slot, routes, &count, blockIdx.x == 0);
     __syncthreads();
     const Layout& L = c.gate_up.layout;
@@ -1585,8 +1565,6 @@ __global__ void __launch_bounds__(kLayerThreads, 2) layer_kernel(LayerCall c) {
     kc::end_tasks(c.sync, kLayerSync);
     }
 }
-
-__global__ void probe_kernel(int* found) { found[0] = kHasFp4 ? 1 : 0, found[1] = kHasFp8 ? 1 : 0; }
 
 // ----------------------------------------------------------------------------------------------- launches
 
@@ -1855,20 +1833,8 @@ bool packed_ok(const Items& it) {   // ... or fp4-wide's
 
 }  // namespace
 
-// found[0]: FP4 MMAs, found[1]: FP8 MMAs in this build's code for the current device.
-static int probe(cudaStream_t stream) {
-    int* found = nullptr;
-    int host[2] = {0, 0};
-    if(cudaMallocAsync(&found, 2 * sizeof(int), stream) != cudaSuccess) return 0;
-    probe_kernel<<<1, 1, 0, stream>>>(found);
-    const bool ok = cudaMemcpyAsync(host, found, 2 * sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-                    cudaStreamSynchronize(stream) == cudaSuccess;
-    cudaFreeAsync(found, stream);
-    return ok ? host[0] | (host[1] << 1) : 0;
-}
-
-bool fp4_available(cudaStream_t stream) { return (probe(stream) & 1) != 0; }
-bool fp8_available(cudaStream_t stream) { return (probe(stream) & 2) != 0; }
+bool fp4_available() { return (kc::instructions() & kc::kBlockScaledMma) != 0; }
+bool fp8_available() { return (kc::instructions() & kc::kFp8Mma) != 0; }
 
 cudaError_t enqueue_fp4_inputs(const bf16* x, int top, const std::uint8_t* store, const Layout& layout,
                                const Items& items, std::uint8_t* codes, std::uint8_t* scales, cudaStream_t stream) {
@@ -1919,33 +1885,20 @@ cudaError_t enqueue_fp4_down(const std::uint8_t* h_codes, const std::uint8_t* h_
 cudaError_t enqueue_fp4_layer(const long long* ids64, const int* ids32, int routes, int experts, const int* slots,
                               const bf16* x, int top, const std::uint8_t* store, const Layout& layout, const Items& items,
                               std::uint8_t* codes, std::uint8_t* scales, std::uint8_t* h_codes, std::uint8_t* h_scales,
-                              float* y, int* sync, cudaStream_t stream, const LayerRoute* route) {
+                              float* y, int* sync, cudaStream_t stream) {
     if((!ids64 && !ids32) || routes < 1 || routes > kLayerRoutes || experts < 1 || experts > kMaxExperts || !x ||
        top < 1 || !store || !codes || !scales || !h_codes || !h_scales || !y || !sync || !fp4_layout(layout) ||
        !items_ok(items) || items.width != kLayerWidth || items.capacity < 1)
         return cudaErrorInvalidValue;
-    if(route && (!route->logits || !ids64 || !route->weights || routes % top || top > kc::kRouteMaxTop ||
-                 experts > kc::kRouteMaxExperts || route->ld < experts || route->logits_dtype < 0 ||
-                 route->logits_dtype > 2 || route->round < 0 || route->round > 2))
-        return cudaErrorInvalidValue;
-    // the routed launch's PER: 8 to 256 experts (a 256-expert model's), 32 past (the same bits: any PER covering them)
-    const int per = !route ? 0 : experts <= 256 ? 8 : 32;
-    static kc::PerDevice<int> held[3];
-    auto kernel = per == 0 ? layer_kernel<0> : per == 8 ? layer_kernel<8> : layer_kernel<32>;
-    const int blocks = kc::resident_ctas(held[per == 0 ? 0 : per == 8 ? 1 : 2], kernel, kLayerThreads, 0);
+    static kc::PerDevice<int> held;
+    const int blocks = kc::resident_ctas(held, layer_kernel, kLayerThreads, 0);
     LayerCall c{};
     c.plan = Plan{ids64, ids32, routes, experts, slots, items};
     c.x = x, c.top = top, c.sync = sync;
     c.gate_up = MmaPass{store, layout, items.slot, items.routes, items.count, codes, scales, h_codes, h_scales,
                         layout.hidden};
     c.down = MmaPass{store, layout, items.slot, items.routes, items.count, h_codes, h_scales, y, nullptr, layout.inter};
-    if(route) {
-        c.route = *route;
-        c.rule.softmax = route->softmax, c.rule.before = route->before, c.rule.renormalize = route->renormalize;
-        c.rule.epsilon = route->epsilon, c.rule.floor = route->floor, c.rule.scaling = route->scaling;
-        c.rule.logits = route->logits_dtype, c.rule.round = route->round;
-    }
-    return kc::launch_programmatic(kernel, dim3(blocks), dim3(kLayerThreads), 0, stream, c);
+    return kc::launch_programmatic(layer_kernel, dim3(blocks), dim3(kLayerThreads), 0, stream, c);
 }
 
 cudaError_t enqueue_fp4_rows(const bf16* rows, int div, int K, const Items& items, int terms, std::uint8_t* codes,

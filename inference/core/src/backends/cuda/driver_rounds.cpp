@@ -21,12 +21,12 @@
 namespace {
 using CUresult = int;
 using LaunchFn = CUresult (*)(void* exec, void* stream);
-using SyncFn = CUresult (*)(void* stream);
+using StreamFn = CUresult (*)(void* stream);
 using ErrorFn = CUresult (*)(CUresult, const char**);
 
 struct Driver {
     LaunchFn launch = nullptr;
-    SyncFn synchronize = nullptr;
+    StreamFn synchronize = nullptr, query = nullptr;
     ErrorFn error = nullptr;
     std::string failure;
 };
@@ -48,13 +48,17 @@ Driver& driver() {
             return out;
         }
         out.launch = reinterpret_cast<LaunchFn>(symbol("cuGraphLaunch"));
-        out.synchronize = reinterpret_cast<SyncFn>(symbol("cuStreamSynchronize"));
+        out.synchronize = reinterpret_cast<StreamFn>(symbol("cuStreamSynchronize"));
+        out.query = reinterpret_cast<StreamFn>(symbol("cuStreamQuery"));
         out.error = reinterpret_cast<ErrorFn>(symbol("cuGetErrorString"));
-        if(!out.launch || !out.synchronize) out.failure = "the CUDA driver lacks cuGraphLaunch or cuStreamSynchronize";
+        if(!out.launch || !out.synchronize || !out.query)
+            out.failure = "the CUDA driver lacks cuGraphLaunch, cuStreamSynchronize or cuStreamQuery";
         return out;
     }();
     return d;
 }
+
+constexpr CUresult not_ready = 600;   // CUDA_ERROR_NOT_READY: the stream has work left
 
 struct Rounds {
     void* stream = nullptr;
@@ -158,6 +162,15 @@ CRIT_ENGINE_EXPORT int crit_rounds_cuda_wait(void* user) {
         return 1;
     }
     return check(driver().synchronize(r->stream), "cuStreamSynchronize");
+}
+CRIT_ENGINE_EXPORT int crit_rounds_cuda_running(void* user) {
+    auto* r = static_cast<Rounds*>(user);
+    if(!r) {
+        fail("no rounds");
+        return -1;
+    }
+    const auto found = driver().query(r->stream);
+    return found == not_ready ? 1 : check(found, "cuStreamQuery") ? -1 : 0;
 }
 CRIT_ENGINE_EXPORT void crit_rounds_cuda_close(void* user) { delete static_cast<Rounds*>(user); }
 CRIT_ENGINE_EXPORT int crit_rounds_cuda_error(char* out, int capacity) {

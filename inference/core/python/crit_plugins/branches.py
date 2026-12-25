@@ -17,13 +17,12 @@ in; the main stream's is lane 0), and every buffer that calls share in stream or
   provides the fact `<slot>:lanes` (projections:lanes, norms:lanes): its calls are safe on either lane. A plugin
   without such buffers provides the fact too.
 
-The model plugin opens a branch only where every slot the branch's work calls provides `<slot>:lanes`, and on CUDA
-devices; elsewhere the same work runs in line, in the same order (model-template's Context.beside).
+The step program (crit_plugins.program's beside) opens a branch only where the projections and norms plugins provide
+`<slot>:lanes`, and on CUDA devices; elsewhere the same work runs in line, in the same order.
 """
 
-BRANCH_LANES = 2   # the main stream and the branch lane (not the request lanes, crit_plugins.steps.LANES)
 _LANE = [0]
-_STREAMS = {}   # device -> the branch lane's stream
+_STREAMS = {}   # device_key -> the branch lane's stream
 
 
 def lane():
@@ -34,6 +33,27 @@ def lane():
 def usable(parts, slots):
     """Whether a branch may run work that calls these slots: every one's plugin provides `<slot>:lanes`."""
     return all(f"{slot}:lanes" in parts.facts(slot) for slot in slots)
+
+
+def side_stream(device):
+    """The branch lane's stream of a device, one for the process."""
+    import torch
+    from .device import device_key
+    key = device_key(device)
+    if key not in _STREAMS:
+        _STREAMS[key] = torch.cuda.Stream(device)
+    return _STREAMS[key]
+
+
+def join():
+    """The current stream, which captures a graph, waits for every branch that records into it: a pass that raised inside
+    a branch left it open, and an open branch ends the capture (crit_plugins.graphs)."""
+    import torch
+    for side in _STREAMS.values():
+        with torch.cuda.stream(side):
+            recording = torch.cuda.is_current_stream_capturing()
+        if recording:
+            torch.cuda.current_stream(side.device).wait_stream(side)
 
 
 def _tensors(value):
@@ -48,15 +68,15 @@ class Branch:
     """fn(*args) on the device's branch stream in lane 1, forked from the current stream where it stands (every
     kernel queued so far, the inputs' writers among them, comes first); join() makes the current stream wait for it
     and returns fn's result. Inputs and outputs are marked used on both streams, so neither stream's allocator
-    reuses them early. Captures: the fork and the join are edges of the captured graph."""
+    reuses them early. Captures: the fork and the join are edges of the captured graph.
+
+    Only the model template of crit 0.29 to 0.33 forks with this and InLine, and the engines built with it keep a copy;
+    the step program forks its own launches."""
 
     def __init__(self, torch, device, fn, *args):
         self.torch = torch
         main = torch.cuda.current_stream(device)
-        key = str(torch.device(device))
-        if key not in _STREAMS:
-            _STREAMS[key] = torch.cuda.Stream(device)
-        self.stream = side = _STREAMS[key]
+        self.stream = side = side_stream(device)
         if _LANE[0] != 0:
             raise RuntimeError("a branch inside a branch: lanes are 0 and 1")
         side.wait_stream(main)

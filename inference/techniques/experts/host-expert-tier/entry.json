@@ -63,7 +63,7 @@
     "workload": "Decode and verify rounds whose expert misses measured dispatch gives the CPU"
   },
   "contract": {
-    "input": "TierExperts sharing [2 * inter][hidden] and [hidden][inter] (an expert table filled by set_expert, views of bundles the engine keeps), the host's pool (a PoolRef), and per call a TierBatch (quantized inputs), an InputBatch (FP32 token rows) or a handoff payload of FP32 rows",
+    "input": "TierExpert records sharing [2 * inter][hidden] and [hidden][inter] (an expert table filled by set_expert, views of bundles the engine keeps), the host's pool (a PoolRef), and per call a TierBatch (quantized inputs), an InputBatch (FP32 token rows) or a handoff payload of FP32 rows",
     "output": "Each route's unweighted expert output row in FP32, bitwise equal to the declared arithmetic computed serially",
     "ownership": "Views only: the engine owns the experts, the payload and the outputs; the pool is the host's (Core's)",
     "failure": "Mismatched expert shapes, an unsupported ISA, a bad batch geometry or an expert id out of range throw std::invalid_argument; a task's exception is rethrown by the pool after its batch drains",

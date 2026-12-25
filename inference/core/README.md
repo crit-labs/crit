@@ -1,7 +1,7 @@
 # crit Core
 
 Core is the engine foundation. Every engine is Core plus [plugins](../../docs/PLUGINS.md),
-one per slot. [Inference](../../README.md) supplies the library's plugins and
+one per slot. [Inference](../README.md) supplies the library's plugins and
 [Kernels](../../kernels/README.md) its kernels; an engine may take them or write its own
 plugins. [Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md)
 measures the completed engine through a separate adapter.
@@ -17,7 +17,7 @@ the backends' runtime services (streams, memory, graphs, launches), and no numbe
 rule that holds only for one model family, dtype or GPU architecture. What batched
 or speculative engines share enters Core as bookkeeping (scheduling, admission, state
 pages, row layout, acceptance); the arithmetic stays in the engine, an
-[Inference](../../README.md) entry or a kernel provider ([Kernels](../../kernels/README.md)).
+[Inference](../README.md) entry or a kernel provider ([Kernels](../../kernels/README.md)).
 
 A test holds the line: [test_core_layering.py](../../tests/test_core_layering.py) reads Core's source and fails when
 it imports a module above it, includes a header outside it, or names a library plugin beyond the names counted in
@@ -27,14 +27,14 @@ any of crit's shared code, names a model. The other side of that line is
 
 Core also carries the protocol crit's own tools speak with an engine, so an engine
 needs nothing beyond Core to be measured and served: the stock eval-v1 and
-chat-resident-v1 adapters in `crit_core.native`, the package capabilities in
+chat-resident-v1 adapters in `crit_core.engine`, the package capabilities in
 `crit_core.serving`, and the request contexts Eval sends (`ReplayContinuation`,
 `PlainDecoding`).
 
 An engine integrates as a plugin package that Core's loader assembles
 ([the engine](../../docs/PLUGINS.md#the-engine)): its model plugin is Core's step model,
-and its plugins declare capabilities and resource needs, advance requests, commit
-accepted output and drain owned work. Its execution strategy (dense or
+and its plugins declare capabilities and resource needs, advance requests and
+commit accepted output, every call returning with its work done. Its execution strategy (dense or
 expert-routed, CPU or accelerator, caches, graph capture) lives inside its plugins.
 
 Serving concurrent requests is the only path. The scheduler runs
@@ -117,7 +117,7 @@ installed without a checkout: into Core's cache, `CRIT_CORE_CACHE`, default `cor
 release's tag), where `crit_core.native.step_library()` finds it when `CRIT_CORE_STEP_LIBRARY` names none. The
 library carries a stamp of the source it was built from (`crit_core_steps_source`: SHA-256 over `include/`, `src/` and
 `step_settings.json`, computed by CMakeLists.txt), and Core refuses at load a library whose stamp is not that of the
-source it runs with (another checkout's build, an older build, one from before the stamp), naming the library, both
+source it runs with (another checkout's build, an older build, one without a stamp), naming the library, both
 stamps and the rebuild, instead of failing later on a missing export. It then makes what every engine's first start
 on the machine would compile otherwise: the torch headers kernels' bindings include, precompiled, and Core's other
 native pieces, its host libraries (the host's pool, the device allocator) and its CUDA extensions for the machine's
@@ -125,7 +125,7 @@ device (the rounds' clock and steps, the handoff); a load builds any it finds mi
 build with its tests:
 
 ```sh
-cmake -S core -B build/core -DBUILD_TESTING=ON
+cmake -S inference/core -B build/core -DBUILD_TESTING=ON
 cmake --build build/core
 ctest --test-dir build/core --output-on-failure
 cmake --install build/core --prefix build/core-install
@@ -143,10 +143,10 @@ cmake --build build/consumer
 ctest --test-dir build/consumer --output-on-failure
 ```
 
-The SDK is version 0.33.0. Include `<crit/core.h>` and link the installed target:
+The SDK is version 0.34.0. Include `<crit/core.h>` and link the installed target:
 
 ```cmake
-find_package(critCore 0.33.0 EXACT CONFIG REQUIRED)
+find_package(critCore 0.34.0 EXACT CONFIG REQUIRED)
 target_link_libraries(your_engine PRIVATE crit::core)
 ```
 
@@ -155,11 +155,11 @@ The component headers in the table come with the same target. Supply `build/core
 [installed consumer example](../../tests/core/concurrency_consumer/main.cpp).
 
 Python adapters and tools use the [`crit_core` package](python/README.md), shipped
-in the `crit` wheel; its text layer needs `tokenizers` and `jinja2`, imported
+as the `crit-core` wheel, which `crit` depends on; its text layer needs `tokenizers` and `jinja2`, imported
 lazily.
 
-Core builds and tests only Core. Inference's examples build separately with
+Core builds and tests only Core. Inference's native code and its fixtures build separately with
 `cmake -S inference -B build/inference` against this SDK
-([Inference](../../README.md#build-the-native-code)). Host fixtures do not
+([Inference](../README.md#build-the-native-code)). Host fixtures do not
 establish model arithmetic, CUDA correctness or performance; qualify those in
 your [engine project](../../docs/BUILDING_ENGINES.md).

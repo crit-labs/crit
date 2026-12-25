@@ -47,7 +47,7 @@ emits `e_0 .. e_{n-1}`, positions `base .. base + n - 1` are materialized and th
 `base + c` is `e_c`, so the drafter ingests (taps of column `c`, `e_c`) for `c < n`: a fixed
 `K + 1` wide catch-up masked by the device's count, run first in the next draft step, after
 Core's truncation has settled `n`. When the round picks its width per round, the catch-up
-keeps the widest `K + 1` (`enqueue_eagle_ingest` with `columns` and the rows' stride): the
+keeps the widest `K + 1` (Core's round driver keeps `view.catch_up_tokens` that wide): the
 previous round may have emitted more tokens than a narrower round's `K + 1`. Draft steps after the first in a round feed the drafter's
 own output hidden state.
 
@@ -92,8 +92,8 @@ then launches no FP64 softmax over the vocabulary at each depth.
 | File | Supplies |
 | --- | --- |
 | [crit_core/model/drafters.py](../../../core/python/crit_core/model/drafters.py) | `read_drafter`, `read_drafter_file`, `Drafter` (Core): every published format, one tap convention |
-| [drafting.py](code/drafting.py) | Host reference: `eagle_inputs`, `block_input`, `block_drafts`, `map_tokens`, `scatter_law`, `truncate` |
-
+| [drafting.py](code/drafting.py) | Host reference: `eagle_inputs`, `block_input`, `block_drafts`, `map_tokens`, `scatter_law`, `truncate`, `ConfidenceCut` |
+| [device_drafting.py](code/device_drafting.py) | The device form's `confidences`, `truncate` and `DeviceCut` |
 
 ## What the library supplies, and what the engine supplies
 
@@ -109,14 +109,14 @@ head, the drafter's KV and the argmax over its head, for example
 [draft-vocabulary-subset](../draft-vocabulary-subset/README.md)'s gather-argmax). A round with an EAGLE-3 drafter:
 
 ```text
-draft:  enqueue_eagle_ingest(control, result) -> catch-up tokens/positions; drafter over them (taps of those columns)
-        K drafter steps (own hidden after the first), argmax over its head, enqueue_map_tokens -> drafts
-        optional: enqueue_truncate_drafts(drafts, confidence, threshold)
+draft:  the drafter over the catch-up (view.catch_up_tokens and those columns' taps, masked by view.catch_up_count)
+        K drafter steps (own hidden after the first), argmax over its head, d2t -> view.drafts
+        optional: truncate(drafts, confidence, threshold)
 verify: target over K + 1 columns writing logits and taps; predictions (argmax or token-sampling)
 ```
 
-With a block drafter, `draft` is `enqueue_block_input`, one drafter pass, argmax per block
-position and `enqueue_map_tokens`.
+With a block drafter, `draft` is one drafter pass over the block (`block_input`), an argmax per
+block position and `d2t`.
 
 ## Worked example
 

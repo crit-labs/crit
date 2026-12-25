@@ -5,6 +5,7 @@ plugins into an engine (add; a model plugin of the user's own cache too), say ho
 library since (status), bring the ones the engine did not change up to it (update), and show the variants an ablation
 serves. The plugin contract itself, which an engine loads with, is Core's crit_plugins (docs/PLUGINS.md)."""
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -20,7 +21,7 @@ except ImportError:   # a checkout whose crit-core was installed before Core hel
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "inference" / "core" / "python"))
 from crit_plugins.ablation import variants  # noqa: E402
 from crit_plugins.assemble import TOGETHER, Registry, check, fitting, together  # noqa: E402
-from crit_plugins.manifest import MANIFEST, REQUIRED_SLOTS, PluginError  # noqa: E402
+from crit_plugins.manifest import MANIFEST, REQUIRED_SLOTS, PluginError, source_plugin  # noqa: E402
 from crit_plugins.testing import run_tests  # noqa: E402
 
 # crit's library: the checkout's inference/techniques/ and models/, or the copies crit's wheel ships
@@ -387,37 +388,76 @@ def status(dest, inference=INFERENCE, limit=500):
     return rows
 
 
+def _beside(folder):
+    """The code beside a source folder that it imports: the NAMEs of its `from ..NAME import ...`."""
+    names = set()
+    for path in Path(folder).rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            if isinstance(node, ast.ImportFrom) and node.level == len(path.relative_to(folder).parts) + 1:
+                names |= {node.module.split(".")[0]} if node.module else {alias.name for alias in node.names}
+    return names
+
+
+def _shared(dest, registry, places):
+    """{name: names}, by the names status() gives: the copies each copy shares code with, one importing the other's. A
+    plugin imports the code its sources name, and that code what lies beside it. The engine's versions and the library's
+    both count, and the plugins the library's would bring along (closure)."""
+    engine, sources, shared = Registry.discover(dest), (Path(dest) / SOURCES).resolve(), {}
+    here, there = ({manifest["id"]: Path(manifest["folder"]).resolve() for manifest in plugins}
+                   for plugins in (engine, registry))
+
+    def read(owner, manifest, holders, relative):
+        def copies(source):   # of a source's code: the plugin's own, else each the engine has or add would write
+            folder = Path(source["folder"]).resolve()
+            if folder.is_relative_to(holders[manifest["id"]]):
+                return {owner}
+            path = relative(folder)
+            return ({name for name in here if name in holders and folder.is_relative_to(holders[name])}
+                    | ({f"{SOURCES}/{path.as_posix()}"} if path else set()))
+
+        found = {name: copies(source) for name, source in manifest["sources"].items()}
+        pairs = [(owner, other) for names in found.values() for other in names]
+        pairs += [(one, other) for name, source in manifest["sources"].items() if not source_plugin(source)
+                  for beside in _beside(source["folder"]) for one in found[name] for other in found.get(beside, ())]
+        for one, other in pairs:
+            if one != other:
+                shared.setdefault(one, set()).add(other)
+                shared.setdefault(other, set()).add(one)
+
+    for plugin_id in here:
+        read(plugin_id, engine[plugin_id], here,
+             lambda folder: folder.relative_to(sources) if folder.is_relative_to(sources) else None)
+        for other, _ in closure(registry, [plugin_id]) if plugin_id in there else ():
+            if other == plugin_id or other not in here:
+                read(plugin_id, registry[other], there, places.relative)
+    return shared
+
+
 def update(dest, inference=INFERENCE, dry_run=False):
     """Bring the engine's copies that are behind the library up to it: each plugin and each folder of dest/_sources
     that status() calls `behind`, a copy of an earlier library version the engine did not change, is replaced by
     the library's current one (a plugin as crit plugins add --update replaces it, with the plugins its tests and
     reference now name). A copy the engine changed, its own plugins and a copy that only `differs` stay as they
-    are; so does a plugin that is behind while code under _sources it imports is the engine's changed copy, which
-    the replacement would overwrite. Returns {updated: [name], kept: [(name, why)], added: [(id, why)]}; with
-    dry_run nothing is written and `updated` says what would be."""
+    are; so does a copy that is behind and shares code with one that stays (_shared), since code of two versions of
+    the library may lack what the other imports. Returns {updated: [name], kept: [(name, why)], added: [(id, why)]};
+    with dry_run nothing is written and `updated` says what would be."""
     dest, inference = Path(dest), Path(inference).resolve()
     registry, places = library(inference), Library(inference)
     rows = {row["name"]: row for row in status(dest, inference)}
-    behind = [name for name, row in rows.items() if row["state"] == "behind"]
-    kept = [(name, "the engine changed it") for name, row in rows.items() if row["state"] == "changed"]
-    kept += [(name, "not the library's files, and the library is no checkout to say whether the engine changed it")
-             for name, row in rows.items() if row["state"] == "differs"]
-    plugins, lent = [], set()
-    for name in behind:
-        if name.startswith(SOURCES + "/"):
-            continue
-        # The code under _sources the library's plugin imports, which its replacement copies again.
-        folder = Path(registry[name]["folder"]).resolve()
-        imports = {f"{SOURCES}/{places.relative(source['folder']).as_posix()}"
-                   for source in registry[name]["sources"].values()
-                   if not Path(source["folder"]).resolve().is_relative_to(folder)}
-        changed = sorted(other for other in imports if rows.get(other, {}).get("state") in ("changed", "differs"))
-        if changed:
-            kept.append((name, f"it is behind, but it imports {', '.join(changed)}, which the engine changed"))
-            continue
-        plugins.append(name)
-        lent |= imports
+    kept = {name: "the engine changed it" for name, row in rows.items() if row["state"] == "changed"}
+    kept |= {name: "not the library's files, and the library is no checkout to say whether the engine changed it"
+             for name, row in rows.items() if row["state"] == "differs"}
+    shared, stays = _shared(dest, registry, places), list(kept)
+    for name in stays:   # it grows by what shares code with a copy that stays
+        for other in sorted(shared.get(name, ())):
+            if other not in kept and rows.get(other, {}).get("state") == "behind":
+                kept[other] = (f"it is behind, but it shares code with {name}, which "
+                               + ("stays" if rows[name]["state"] == "behind" else "the engine changed"))
+                stays.append(other)
+    behind = [name for name, row in rows.items() if row["state"] == "behind" and name not in kept]
+    plugins = [name for name in behind if not name.startswith(SOURCES + "/")]
     sources = [name for name in behind if name.startswith(SOURCES + "/")]
+    kept = list(kept.items())
     if dry_run:
         return {"updated": plugins + sources, "kept": kept, "added": []}
     added = []
@@ -451,8 +491,9 @@ def _print_status(rows, folder):
     counts = {state: sum(row["state"] == state for row in rows) for state in ("current", "behind", "changed", "differs")}
     print(", ".join(f"{count} {state}" for state, count in counts.items() if count) or "no library plugins")
     if any(row["state"] == "behind" for row in rows):
-        print(f"crit plugins update {folder} replaces the copies that are behind with the library's; the engine's "
-              "tests and its Eval then say whether it keeps its results")
+        print(f"crit plugins update {folder} replaces the copies that are behind with the library's, but for those "
+              "that share code with a changed one (crit plugins add --update replaces a changed plugin and the code it "
+              "imports); the engine's tests and its Eval then say whether it keeps its results")
 
 
 def _selection(path):
@@ -603,7 +644,7 @@ def main(argv=None):
             for name, why in report["kept"]:
                 print(f"kept    {name:<30} {why}")
             if not report["updated"]:
-                print("no copy is behind the library")
+                print("no copy to replace")
             elif not args.dry_run:
                 print(f"crit plugins test {args.folder} runs their tests in the engine; its Eval says whether it "
                       "keeps its results")

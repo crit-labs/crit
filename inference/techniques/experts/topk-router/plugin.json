@@ -13,7 +13,8 @@
   "provides": [
     "rounds:router",
     "packed:router",
-    "prompts:router"
+    "prompts:router",
+    "captures:router"
   ],
   "options": {
     "scoring": {
@@ -22,35 +23,42 @@
       "choices": [
         "softmax",
         "sigmoid"
-      ]
+      ],
+      "description": "how router logits become weights: softmax over the experts, or a sigmoid of each"
     },
     "score_before_selection": {
       "type": "bool",
-      "default": false
+      "default": false,
+      "description": "true: score every expert and choose the top ones by score; false: choose them by raw logit and score only the chosen"
     },
     "renormalize": {
       "type": "bool",
-      "default": false
+      "default": false,
+      "description": "divide a token's chosen weights by their sum"
     },
     "scaling": {
       "type": "float",
       "default": 1.0,
-      "min": 0.0
+      "min": 0.0,
+      "description": "the factor every chosen weight is multiplied by"
     },
     "groups": {
       "type": "int",
       "default": 1,
-      "min": 1
+      "min": 1,
+      "description": "contiguous groups of equal size the experts are split into for group-limited routing (1: no groups)"
     },
     "selected_groups": {
       "type": "int",
       "default": 1,
-      "min": 1
+      "min": 1,
+      "description": "with groups: the best-ranked groups a token's experts may come from"
     },
     "group_score_top": {
       "type": "int",
       "default": 1,
-      "min": 1
+      "min": 1,
+      "description": "with groups: how many of a group's best selection values are summed to rank it"
     },
     "kernel": {
       "type": "bool",

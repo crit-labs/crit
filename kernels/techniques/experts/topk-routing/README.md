@@ -1,7 +1,10 @@
+# topk-routing
+
 Top-k expert routing of mixture-of-experts router logits in one kernel, a warp per token row: crit's topk-router plugin
-(`inference/techniques/experts/topk-router`) loads it, built for the engine's device with the engine's tuning or the default knobs, for its
-Routing description (heterogeneous-expert-dispatch's `routing.py`). Softmax or sigmoid scores before or after the selection, a per-expert correction bias that
-only changes the selection, renormalization (divide by max(sum + epsilon, floor)) and scaling.
+(`inference/techniques/experts/topk-router`) loads it, built for the engine's device with the engine's tuning or the
+default knobs, for its Routing description (heterogeneous-expert-dispatch's `routing.py`). Softmax or sigmoid scores
+before or after the selection, a per-expert correction bias that only changes the selection, renormalization (divide by
+max(sum + epsilon, floor)) and scaling.
 
 - **Canonical ties**: the larger value, then the lower expert id.
 - **NaN-safe**: a NaN ranks below every number, -inf included, so a row of NaN logits (a captured decode round's junk
@@ -12,8 +15,7 @@ only changes the selection, renormalization (divide by max(sum + epsilon, floor)
 Group limits (groups, selected_groups, group_score_top) are the plugin's torch path.
 
 **Built from the kernel core** (`kernels/core`): a row's routing is `crit_kcore/routing.cuh`'s `route_row` (its
-selection keys, warp argmax and butterflies `reduce.cuh`'s), the routine grouped-experts' one-launch layer runs too
-where it routes a decode round's tokens itself (its `fp4_layer_routed`): the same ids and weights bit for bit.
+selection keys, warp argmax and butterflies `reduce.cuh`'s).
 
 ## Applicability
 
@@ -51,7 +53,6 @@ One structure, `warp-rows` (a warp per token row), keyed by experts and top, tun
 | ROWS | 1, 2, 4, 8 | 1 | token rows a warp takes, one after another |
 
 Neither changes what a row computes (no order knob): every configuration gives the same ids and weights bit for bit.
-The defaults are the launch the kernel had before it had knobs.
 
 ## Build, test, tune
 

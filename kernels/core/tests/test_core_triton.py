@@ -1,6 +1,9 @@
 """The kernel core's Triton blocks (python/crit_kcore) on the device against torch: every code of each format, the E4M3
 encoder on a dense sweep of FP32 values, the fixed-order trees (their bits for every warp count), the partial sums,
 the activations and the grouped tile order."""
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -140,6 +143,41 @@ def test_activations(act):
     ref = {epilogue.SILU: f.silu, epilogue.GELU: f.gelu, epilogue.GELU_TANH: lambda v: f.gelu(v, approximate="tanh"),
            epilogue.SIGMOID: torch.sigmoid, epilogue.IDENTITY: lambda v: v}[act](x.double()).float()
     torch.testing.assert_close(out, ref, rtol=2e-6, atol=2e-6)
+
+
+@triton.jit
+def _term_kernel(g_ptr, x_ptr, acc_ptr, act_ptr, sum_ptr, n, ACT: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    a = epilogue.act(tl.load(g_ptr + i, mask=m, other=0.0).to(tl.float32), ACT)
+    tl.store(act_ptr + i, a, mask=m)
+    tl.store(sum_ptr + i, tl.load(acc_ptr + i, mask=m, other=0.0) + a * tl.load(x_ptr + i, mask=m, other=0.0), mask=m)
+
+
+@pytest.mark.skipif(not (shutil.which("nvcc") or os.environ.get("CUDA_HOME")), reason="needs nvcc")
+def test_cuda_epilogues_give_tritons_bits_at_every_bf16_value(tmp_path):
+    """epilogue.cuh's triton functions, which a CUDA kernel finishes its outputs with in place of a Triton kernel
+    (mma-rows' epilogues): the same bits at every value of BF16 (a NaN for a NaN), and one step of a gated sum's."""
+    nvcc = shutil.which("nvcc") or os.path.join(os.environ["CUDA_HOME"], "bin", "nvcc")
+    here = Path(__file__).resolve().parent
+    arch = "%d%d" % CAP + ("a" if CAP[0] >= 9 else "")
+    subprocess.run([nvcc, "-O3", "-std=c++20", f"-gencode=arch=compute_{arch},code=sm_{arch}", "-I",
+                    str(here.parent / "include"), str(here / "triton_epilogue.cu"), "-o", str(tmp_path / "acts")],
+                   check=True)
+    subprocess.run([str(tmp_path / "acts"), str(tmp_path / "out")], check=True)
+    n = 1 << 16
+    got = torch.frombuffer(bytearray((tmp_path / "out").read_bytes()), dtype=torch.float32).view(2, 5, n)
+    code = torch.arange(n, device="cuda")
+    g = code.to(torch.int32).bitwise_left_shift(16).view(torch.float32).to(torch.bfloat16)
+    x, acc = (code % 1021).float() - 510.0, 0.37 * (code % 509).float()
+    for act in range(5):
+        out = torch.empty(2, n, device="cuda")
+        _term_kernel[(n // 1024,)](g, x, acc, out[0], out[1], n, ACT=act, BLOCK=1024)
+        want, have = out.cpu(), got[:, act]
+        nan = want.isnan()
+        assert torch.equal(have.isnan(), nan)
+        parts = (have.view(torch.int32) != want.view(torch.int32)) & ~nan
+        assert not parts.any(), (act, parts.sum().item(), code.cpu()[parts.any(0)][:8].tolist())
 
 
 @triton.jit

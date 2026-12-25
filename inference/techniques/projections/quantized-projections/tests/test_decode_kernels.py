@@ -1,8 +1,8 @@
 """quantized-projections' decode kernels per matrix: with gemv auto, FP8 matrices' 16-bit decode rows on
 decode-gemv's dot GEMV (one kernel for every decode row count, a row's bits the same alone and in a call of
 up to 16 rows at any offset, the stored weights' exact products in FP32 sums, compiled at load; without the kernel, the
-tile); W4A4 decode rows on mma-rows' block-scaled FP4 MMA; decode_formats setting the decode activations per format;
-the facts naming each role's kernel and activations."""
+tile); W4A4 and W8A8 decode rows as codes on mma-rows' FP4 and FP8 MMAs; decode_formats setting the decode activations
+per format; the facts naming each role's kernel and activations."""
 import unittest
 from unittest.mock import patch
 
@@ -75,7 +75,7 @@ class DotTests(PluginTestCase):
                  "global_scale": torch.tensor(500.0), "input_scale": torch.tensor(300.0)}
         self.assertEqual(plugin.load(nvfp4, "nvfp4", role="gate_up").path, "mma")
         self.assertEqual(plugin.facts()["decode_kernels"], {"gate_up": {"kernels": ["mma"], "activations": ["bf16"]}})
-        quantized = self.assemble(context=OnCuda())["projections"]   # W8A8 decode rows: the tile's quantizer
+        quantized = self.assemble(options={"gemv": "mma"}, context=OnCuda())["projections"]   # W8A8 decode rows
         self.assertEqual(quantized.load(self.fp8(1024, 1024), "fp8:channel").path, "mma")
         with patch.object(self.nvfp4, "dot", lambda device: None):
             self.assertEqual(self.plugin().load(self.fp8(1024, 1024), "fp8:channel").path, "mma")
@@ -103,27 +103,38 @@ class DotTests(PluginTestCase):
         self.assertEqual(compiled, [])
 
 
-class Fp4DecodeTests(PluginTestCase):
-    """W4A4 decode rows (decode_activations prompt) on mma-rows' block-scaled FP4 MMA: one plan for every decode row
-    count, a row's bits the same alone and in a call of up to 16 rows at any offset, within FP32 sums of the BF16-MMA
-    path on the same quantized activations, the facts naming the kernel and the activations."""
+class CodesTests(PluginTestCase):
+    """Decode rows in the prompt rows' quantized activations (decode_activations prompt), multiplied as codes where the
+    device has the instruction: W4A4 on mma-rows' block-scaled FP4 MMA, W8A8 on its FP8 MMA. One order of sums for
+    every decode row count, a row's bits the same alone and in a call of up to 64 rows at any offset, within FP32 sums of
+    the BF16 tile on the same quantized activations; the facts naming the kernel and the activations."""
+    # format -> (mma-rows' test of the device, the path, the activations, the facts' name of them, (N, K, runs))
+    KINDS = {"nvfp4": ("fp4_mma", "mma_fp4", "nvfp4_mma", "nvfp4",
+                       ((34816, 5120, (17408, 17408)), (5120, 17408, None), (9216, 7168, (8192, 512, 512)))),
+             "fp8:channel": ("fp8_mma", "mma_fp8", "fp8_mma", "fp8",
+                             ((16384, 5120, None), (5120, 6144, None), (2560, 640, None)))}
 
     def setUp(self):
         if self.device() != "cuda":
-            self.skipTest("the FP4 MMA runs on CUDA")
+            self.skipTest("the FP4 and FP8 MMAs run on CUDA")
         import importlib
         import torch
         from crit_plugins.assemble import load_module
         self.torch = torch
-        self.matrices = load_module(self.registry()["quantized-projections"]).device_matrices
-        self.nvfp4 = importlib.import_module(self.matrices.__package__ + ".device_nvfp4")
-        module = self.nvfp4.mma("cuda")
-        if module is None or not callable(getattr(module, "fp4_mma", None)) or not module.fp4_mma("cuda"):
-            self.skipTest("the FP4 MMA comes with mma-rows on the sm_120 family, not here")
+        matrices = load_module(self.registry()["quantized-projections"]).device_matrices
+        self.module = importlib.import_module(matrices.__package__ + ".device_nvfp4").mma("cuda")
         self.g = torch.Generator().manual_seed(31)
+        self.kinds = {format: kind for format, kind in self.KINDS.items()
+                      if self.module is not None and getattr(self.module, kind[0], lambda device: False)("cuda")}
+        if not self.kinds:
+            self.skipTest("mma-rows has neither instruction here")
 
-    def stored(self, n, k, runs=None):
+    def stored(self, format, n, k, runs=None):
         torch, g = self.torch, self.g
+        if format == "fp8:channel":
+            codes = torch.randint(0, 0x7E, (n, k), generator=g, dtype=torch.uint8)
+            codes |= torch.randint(0, 2, (n, k), generator=g, dtype=torch.uint8) << 7
+            return {"weight": codes.view(torch.float8_e4m3fn), "scale": torch.rand(n, generator=g) / 100 + 1e-3}
         found = {"weight": torch.randint(0, 256, (n, k // 2), generator=g, dtype=torch.uint8),
                  "scale": (torch.rand(n, k // 16, generator=g) * 2 + 0.01).to(torch.float8_e4m3fn),
                  "global_scale": torch.tensor(500.0), "input_scale": torch.tensor(300.0)}
@@ -131,44 +142,65 @@ class Fp4DecodeTests(PluginTestCase):
             found["global_scale"] = torch.cat([torch.full((r,), 400.0 + 50 * i) for i, r in enumerate(runs)])
         return found
 
-    def test_w4a4_decode_rows_keep_their_bits_and_match_the_bf16_mma_path(self):
+    def plugin(self, **options):
+        return self.assemble(options={"decode_activations": "prompt", **options}, context=OnCuda())["projections"]
+
+    def test_decode_rows_as_codes_keep_their_bits_and_match_the_bf16_tile(self):
         torch = self.torch
-        fp4 = self.assemble(options={"decode_activations": "prompt", "prompt_gemm": "pinned"},
-                            context=OnCuda())["projections"]
-        for n, k, runs in ((34816, 5120, (17408, 17408)), (5120, 17408, None), (9216, 7168, (8192, 512, 512))):
-            stored = self.stored(n, k, runs)
-            m = fp4.load(stored, "nvfp4", role=f"r{n}")
-            self.assertEqual((m.path, m.mma_acts["decode"], m.tile_rows), ("mma_fp4", "nvfp4_mma", 0))
-            x = torch.randn(24, k, generator=self.g)
-            x[:, torch.randperm(k, generator=self.g)[:8]] *= 60.0
-            x = x.cuda().to(torch.bfloat16)
-            for out in (torch.float32, None):
-                alone = torch.cat([fp4.matmul(x[r:r + 1].clone(), m, out,
-                                              prompt=long_call(x[r:r + 1].clone(), fp4)) for r in range(24)])
-                for rows in range(1, 17):
-                    for first in (0, 5, 24 - rows):
-                        self.assertTrue(torch.equal(fp4.matmul(x[first:first + rows].clone(), m, out,
-                                                               prompt=long_call(x[first:first + rows].clone(), fp4)),
-                                                    alone[first:first + rows]), (n, rows, first, out))
-            with patch.object(self.nvfp4.mma("cuda"), "fp4_mma", lambda device=None: False):
-                bf16 = self.assemble(options={"decode_activations": "prompt"}, context=OnCuda())["projections"]
-                b = bf16.load(stored, "nvfp4")
-            self.assertEqual(b.mma_acts["decode"], "nvfp4")
-            ref = torch.cat([bf16.matmul(x[r:r + 1].clone(), b, torch.float32,
-                                         prompt=long_call(x[r:r + 1].clone(), bf16)) for r in range(16)])
-            got = fp4.matmul(x[:16], m, torch.float32, prompt=long_call(x[:16], fp4))
-            self.assertLess(float((got - ref).abs().max() / ref.abs().max()), 1e-5)
-            del m, b
-        facts = fp4.facts()
-        self.assertEqual(facts["decode_kernels"]["r5120"], {"kernels": ["mma_fp4"], "activations": ["nvfp4"]})
-        self.assertIn("mma_fp4", facts["decode_paths"]["nvfp4"])
-        self.assertEqual(facts["row_invariance"]["rows"], 16)
-        w4a16 = self.assemble(options={"decode_activations": "bf16"}, context=OnCuda())["projections"]
-        self.assertEqual(w4a16.load(self.stored(1024, 1024), "nvfp4", role="down").path, "mma")
-        self.assertEqual(w4a16.facts()["decode_kernels"]["down"], {"kernels": ["mma"], "activations": ["bf16"]})
-        tile = self.assemble(options={"decode_activations": "prompt", "gemv": "mma"}, context=OnCuda())["projections"]
-        m = tile.load(self.stored(1024, 1024), "nvfp4", role="gate")
-        self.assertEqual((m.path, m.mma_acts["decode"]), ("mma", "nvfp4"))   # gemv mma keeps the BF16 tile
+        for format, (there, path, acts, activations, shapes) in self.kinds.items():
+            plugin = self.plugin(prompt_gemm="pinned")
+            for n, k, runs in shapes:
+                stored = self.stored(format, n, k, runs)
+                m = plugin.load(stored, format, role=f"r{n}")
+                self.assertEqual((m.path, m.mma_acts["decode"], m.tile_rows), (path, acts, 0))
+                x = torch.randn(70, k, generator=self.g)
+                x[:, torch.randperm(k, generator=self.g)[:8]] *= 60.0
+                x = x.cuda().to(torch.bfloat16)
+                for out in (torch.float32, None):
+                    alone = torch.cat([plugin.matmul(x[r:r + 1].clone(), m, out, prompt=False) for r in range(70)])
+                    for rows in (*range(1, 17), 17, 24, 33, 50, 64):
+                        for first in (0, 5, 70 - rows):
+                            self.assertTrue(torch.equal(plugin.matmul(x[first:first + rows].clone(), m, out, prompt=False),
+                                                        alone[first:first + rows]), (format, n, rows, first, out))
+                with patch.object(self.module, there, lambda device=None: False):
+                    tile = self.plugin()
+                    b = tile.load(stored, format)
+                self.assertEqual((b.path, b.mma_acts["decode"]), ("mma", b.mma_acts["prompt"]))
+                ref = tile.matmul(x[:16], b, torch.float32, prompt=False)
+                got = plugin.matmul(x[:16], m, torch.float32, prompt=False)
+                self.assertLess(float((got - ref).abs().max() / ref.abs().max()), 1e-5)
+                del m, b
+            facts, last = plugin.facts(), f"r{shapes[-1][0]}"
+            self.assertEqual(facts["decode_kernels"][last], {"kernels": [path], "activations": [activations]})
+            self.assertEqual(facts["decode_paths"][activations], [path])
+            self.assertEqual(facts["row_invariance"]["rows"], 64)
+            for options, found in (({"decode_activations": "bf16", "gemv": "mma"}, "bf16"),
+                                   ({"gemv": "mma"}, activations)):   # 16-bit rows, and gemv mma: the BF16 tile
+                other = self.plugin(**options)
+                self.assertEqual(other.load(self.stored(format, 1024, 1024), format, role="down").path, "mma")
+                self.assertEqual(other.facts()["decode_kernels"]["down"], {"kernels": ["mma"], "activations": [found]})
+
+    def test_they_finish_gates_and_stream_sums_with_the_separate_calls_bits(self):
+        torch = self.torch
+        from crit_kernels import build as kbuild
+        norms, n, k = kbuild.load("fused-norms"), 1024, 2048
+        for format, (_, path, _, _, _) in self.kinds.items():
+            plugin = self.plugin()
+            m = plugin.load(self.stored(format, n, k), format)
+            self.assertEqual(m.path, path)
+            for rows in (1, 5, 16, 40, 64):
+                x = torch.randn(rows, k, generator=self.g).cuda().to(torch.bfloat16)
+                plain = plugin.matmul(x, m, prompt=False)
+                self.assertTrue(plugin.fuses(m, "silu_gates", rows, False))
+                got = plugin.matmul(x, m, prompt=False, epilogue=("silu_gates", 1000, 4.0, 2.0))
+                want = norms.silu_gates(plain, 1000, 4.0, 2.0)
+                self.assertTrue(torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), (format, rows))
+                for s in (2, 4):
+                    streams = torch.randn(rows, s, n // s, generator=self.g).cuda().to(torch.bfloat16)
+                    self.assertTrue(plugin.fuses(m, ("stream_sum", s), rows, False))
+                    got = plugin.matmul(x, m, prompt=False, epilogue=("stream_sum", streams, "sigmoid", 1.0 / s))
+                    want = norms.stream_sum(streams, plain.view(rows, s, n // s), "sigmoid", 1.0 / s)
+                    self.assertTrue(torch.equal(got, want), (format, rows, s))
 
 
 class DecodeFormatsTests(PluginTestCase):

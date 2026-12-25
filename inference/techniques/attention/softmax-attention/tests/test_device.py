@@ -49,34 +49,33 @@ class DeviceAttentionTests(PluginTestCase):
                     self.assertClose(out[first + t, head].tolist(), host, atol=1e-5, rtol=1e-4)
 
     def test_the_torch_path_states_its_levels_and_keeps_them(self):
-        # Through a prompt reader the torch path's decode rows are each their own call (row-exact: the test below
-        # holds a batch's rows to their bits alone) and a prompt chunk one SDPA (repeatable); with prompt_reader
-        # decode a prompt row reads in the decode's reduction, so it has the bits of the same token decoded (exact).
-        form = self.attention.device_form
-        if form.kernels is not None and self.device() == "cuda":
-            self.skipTest("crit's kernel reads the pages here: its levels are test_readers'")
-        self.assertEqual(self.attention.exactness(), {"decode": "row-exact", "prompt": "repeatable"})
-        exact = self.assemble(USE, options={"prompt_reader": "decode"})
+        # Beside a prompt reader a row's tokens are one product (repeatable). With prompt_reader decode each is read
+        # alone: a token has the same bits decoded, in a verify window (row-exact) and in a prompt chunk (exact).
+        reader = self.assemble(USE, options={"kernels": "torch"})["attention"]
+        self.assertEqual(reader.exactness(), {"decode": "repeatable", "prompt": "repeatable"})
+        exact = self.assemble(USE, options={"kernels": "torch", "prompt_reader": "decode"})
         kv, attention = exact["kv_cache"], exact["attention"]
         self.assertEqual(attention.exactness(), {"decode": "row-exact", "prompt": "exact"})
-        torch, device = self.torch, self.device()
-        queries = torch.randn(24, 4, 8, generator=torch.Generator().manual_seed(5)).to(device)
+        torch, device, g = self.torch, self.device(), self.torch.Generator().manual_seed(5)
+        for latent in (0, 48):   # plain attention, then one KV head's latents of 48 and rotary keys of 16
+            shape = (1, 64) if latent else (4, 64)
+            keys, values = (torch.randn(64, *shape, generator=g).to(device) for _ in range(2))
+            queries = torch.randn(64, 8, 64, generator=g).to(device)
 
-        def run(pool, rows, q):
-            batch = StepBatch.build(rows, device)
-            slots = pool.reserve(batch)
-            pool.write(0, slots, torch.cat([self.keys["a"][p:p + n] for _, p, n, _ in rows]).to(device),
-                       torch.cat([self.values["a"][p:p + n] for _, p, n, _ in rows]).to(device))
-            return attention.forward(0, q, pool, batch)
-        prompted = kv.pool([0], 2, 8, 512, device, "fp32", page=16)
-        prompted.open("a")
-        prompt = torch.cat([run(prompted, [("a", 0, 16, PREFILL)], queries[:16]),
-                            run(prompted, [("a", 16, 8, PREFILL)], queries[16:])])   # two chunks
-        decoded = kv.pool([0], 2, 8, 512, device, "fp32", page=16)
-        decoded.open("a")
-        for t in range(24):
-            row = run(decoded, [("a", t, 1, DECODE)], queries[t:t + 1])
-            self.assertTrue(torch.equal(row, prompt[t:t + 1]), t)
+            def read(phase, counts):
+                """The 64 tokens' outputs, read in rows of these lengths."""
+                pool = kv.pool([0], *shape, 512, device, "fp32", page=16, value_dim=0 if latent else None)
+                pool.open("a")
+                found, at = [], 0
+                for count in counts:
+                    batch, span = StepBatch.build([("a", at, count, phase)], device), slice(at, at + count)
+                    pool.write(0, pool.reserve(batch), keys[span], None if latent else values[span])
+                    found.append(attention.forward(0, queries[span], pool, batch, latent=latent))
+                    at += count
+                return torch.cat(found)
+            alone = read(DECODE, [1] * 64)
+            self.assertTrue(torch.equal(read(DECODE, [5, 16, 3, 40]), alone), f"windows, latent {latent}")
+            self.assertTrue(torch.equal(read(PREFILL, [37, 27]), alone), f"prompt chunks, latent {latent}")
 
     def test_decode_rows_after_a_prefill_and_a_batch_equal_their_rows_alone(self):
         self.write([("a", 0, 20, PREFILL), ("b", 0, 9, PREFILL)])

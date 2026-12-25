@@ -584,8 +584,8 @@ def test_a_captured_graph_replays_the_fused_forms_bits():
 
 
 def test_programmatic_launch_changes_no_bit_in_a_captured_chain():
-    # The kernels without a PDL knob launch as programmatic dependents (fn.PDL): each reads what the one before it
-    # wrote, so a chain of them, captured with and without PDL, replays to the same bits.
+    # Every kernel launches as a programmatic dependent (fn.PDL): each reads what the one before it wrote, so a chain of
+    # them, captured with and without PDL, replays to the same bits.
     if not fn._pdl(dev):
         pytest.skip("no programmatic dependent launch on this device")
     g = gen(41)
@@ -640,14 +640,14 @@ def test_programmatic_launch_changes_no_bit_in_a_captured_chain():
 # A configuration away from every default: fewer values a program and more warps for the rows, more heads a program
 # and fewer warps for rope, short chunks for the two passes, small and large blocks for the elementwise kernels.
 OTHER = {"rows": {"ELEMENTS": 1024, "SPAN": 128}, "rope": {"ELEMENTS": 16384, "SPAN": 2048},
-         "long-rows": {"CHUNK": 1024, "WARPS": 16, "PDL": 0}, "act-mul": {"BLOCK": 256, "WARPS": 8, "PDL": 2},
+         "long-rows": {"CHUNK": 1024, "WARPS": 16}, "act-mul": {"BLOCK": 256, "WARPS": 8},
          "stream-sum": {"BLOCK": 4096, "WARPS": 1}, "stream-add": {"BLOCK": 512, "WARPS": 16},
          "softplus-decay": {"BLOCK": 32, "WARPS": 1}}
 ELEMENTWISE = {"silu_mul", "gelu_mul", "sigmoid_mul", "stream_sum", "stream_add", "softplus_decay"}
 
 
 def test_a_shapes_first_call_compiles_what_its_other_row_counts_launch():
-    """The activation products read their knobs by the row count (untuned: four row ranges). A width's first call
+    """The activation products read their knobs by the row count (untuned: three row ranges). A width's first call
     compiles the kernel for all of them, so calls at other row counts compile nothing."""
     from crit_plugins.testing import compiles
     g = gen(11)
@@ -668,15 +668,14 @@ def test_the_default_knobs_are_the_launches_from_before_the_knobs():
         assert (block, rows, fn._warps(block, rows, span)) == expected
         assert fn._config(width, "rope") == (block, rows, span)
     # long rows: the row in one pass up to 32,768 values (16 warps), wider ones in two passes of 4,096 (8 warps)
-    assert fn._knobs("long-rows", 1, D=20000) == {"CHUNK": 0, "WARPS": 0, "PDL": 3}
-    assert fn._long_config(20000, torch.device(dev))[:3] == (32768, 16, True)
-    assert fn._long_config(40000, torch.device(dev))[:3] == (4096, 8, False)
+    assert fn._knobs("long-rows", 1, D=20000) == {"CHUNK": 0, "WARPS": 0}
+    assert fn._long_config(20000) == (32768, 16, True)
+    assert fn._long_config(40000) == (4096, 8, False)
     assert fn._knobs("softplus-decay", 7, N=1500) == {"BLOCK": 1024, "WARPS": 4}
-    # activation products: the knobs by row count (default_rows), programmatic dependent launch at every count
-    for rows, expected in ((1, (512, 4, 1)), (8, (512, 4, 1)), (9, (1024, 4, 1)), (64, (1024, 4, 3)),
-                           (512, (2048, 8, 2))):
+    # activation products: the knobs by row count (default_rows)
+    for rows, expected in ((1, (512, 4)), (8, (512, 4)), (9, (1024, 4)), (64, (1024, 4)), (512, (2048, 8))):
         k = fn._knobs("act-mul", rows, N=17408)
-        assert (k["BLOCK"], k["WARPS"], k["PDL"]) == expected, rows
+        assert (k["BLOCK"], k["WARPS"]) == expected, rows
     for structure in ("stream-sum", "stream-add"):
         assert fn._knobs(structure, 7, S=4, D=2560) == {"BLOCK": 1024, "WARPS": 4}
 
@@ -705,10 +704,6 @@ def test_other_knobs_keep_the_bounds_and_a_rows_bits(width, heads, dim, rotary):
     freqs = inv_freq(rotary, 1e7)
     close(other.rms_norm_rope(q, w[:dim], 1e-6, positions, freqs, out_dtype=torch.float32),
           ref_rope(ref_rms(q, w[:dim], 1e-6), positions, freqs, rotary, "half"))
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))
 
 
 def routes_of(g, T, top, D, experts, rows=True, gated=True, dtype=torch.bfloat16, slots=False):
@@ -784,6 +779,7 @@ def test_a_captured_graph_replays_the_routed_launchs_bits():
     start = streams.clone()
     eager = fn.routed_stream_add_norm(streams.clone(), routes, weights, weight, 1e-6, 1.0)[0]
     stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         fn.routed_stream_add_norm(streams.clone(), routes, weights, weight, 1e-6, 1.0)
     torch.cuda.synchronize()
@@ -794,3 +790,7 @@ def test_a_captured_graph_replays_the_routed_launchs_bits():
     graph.replay()
     torch.cuda.synchronize()
     assert same_bits(found, eager)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

@@ -4,7 +4,7 @@ form's merge_partials does."""
 import math
 
 from crit_plugins import StepBatch
-from crit_plugins.device import DECODE, PREFILL
+from crit_plugins.device import DECODE, PREFILL, RoundBatch
 from crit_plugins.testing import PluginTestCase
 
 USE = {"kv_cache": "attention-state"}
@@ -105,6 +105,21 @@ class PartitionedDeviceTests(PluginTestCase):
         got = flash.forward(0, q, pool, batch)
         self.assertTrue(torch.equal(got, flash_reference.forward(0, q, pool, batch)))
         torch.testing.assert_close(got.float(), reference.forward(0, q, pool, batch).float(), atol=2e-2, rtol=2e-2)
+
+    def test_a_round_is_captured_at_once(self):
+        # captures:attention: the workspace the reader makes at its first call lies outside the graph
+        torch = self.torch
+        if self.dev != "cuda":
+            self.skipTest("CUDA graphs")
+        g = torch.Generator().manual_seed(3)
+        pool = self.pool({"s": (torch.randn(300, 2, 64, generator=g), torch.randn(300, 2, 64, generator=g))})
+        pool.bind(0, "s", 320)
+        q = torch.randn(4, 4, 64, generator=g).cuda().to(torch.bfloat16)
+        batch, columns = RoundBatch(1, 3, "cuda"), torch.zeros(1, 4, dtype=torch.int64, device="cuda")
+
+        def run(width, frontier=torch.tensor([200], device="cuda")):
+            return self.attention.forward(0, q[:width + 1], pool, batch.fill(1, width, frontier, columns))
+        self.assertCapturesAtOnce(lambda: run(3), lambda: run(0))
 
     def test_memory_declares_exactly_what_the_device_form_allocates(self):
         from crit_plugins.assemble import load_module

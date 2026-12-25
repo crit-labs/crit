@@ -10,14 +10,26 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-for _folder in ("inference/core/python", "models/core/python", "cli"): sys.path.insert(0, str(ROOT / _folder))
+for _folder in ("inference/core/python", "models/core/python", "cli", "tests"): sys.path.insert(0, str(ROOT / _folder))
 from crit import offload  # noqa: E402
+from crit_core.model import open_model  # noqa: E402
+from support import layouts  # noqa: E402
 
 CONFIG = {"architectures": ["Qwen4ExpForConditionalGeneration"],
           "text_config": {"num_experts": 64, "num_experts_per_tok": 4, "moe_intermediate_size": 128,
                           "hidden_size": 256, "num_hidden_layers": 6},
           "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
                                   "quantized_layers": {"layers.0.mlp.experts": {"quant_algo": "NVFP4"}}}}
+
+
+def expert(prefix, suffixes):
+    """One expert's tensors under `prefix`, its three matrices each of `suffixes` ({suffix: (dtype, shape)})."""
+    return {f"{prefix}.{part}_proj.{suffix}": entry for part in ("gate", "up", "down")
+            for suffix, entry in suffixes.items()}
+
+
+NVFP4 = {"weight": ("U8", (128, 128)), "weight_scale": ("F8_E4M3", (128, 16)), "weight_scale_2": ("F32", ())}
+BF16 = {"weight": ("BF16", (128, 256))}
 
 
 def placement(name="sparse_device_host", cache_bytes=None, floors=None, tables=None):
@@ -29,8 +41,8 @@ class OffloadTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.model = Path(temp.name)
-        (self.model / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+        self.model = layouts.describe(temp.name, {"config.json": CONFIG})
+        layouts.shard(self.model / "model.safetensors", expert("model.layers.0.mlp.experts.0", NVFP4))
         self.size = offload.bundle_bytes("nvfp4", 256, 128)
 
     def plan(self, found, **kwargs):
@@ -39,11 +51,8 @@ class OffloadTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"crit_eval.limits.context": context}):
             return offload.plan(self.model, {}, 4096, settings={}, **kwargs)
 
-    def test_it_reads_the_experts_shape_and_format(self):
+    def test_it_reads_the_experts_shape(self):
         self.assertEqual(offload.expert_shape(CONFIG), (6, 64, 4, 256, 128))
-        self.assertEqual(offload.expert_format(CONFIG), "nvfp4")
-        self.assertEqual(offload.expert_format({"quantization_config": {"quant_method": "awq", "bits": 4}}), "int4")
-        self.assertEqual(offload.expert_format({}), "bf16")
         self.assertIsNone(offload.expert_shape({"hidden_size": 8}))
         # A multimodal release's text config under llm_config, its layers listed by block type, ungated relu2 experts
         # in a latent width, its quantization at the root: read through the checkpoint's view
@@ -54,7 +63,33 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual(offload.expert_shape(nested), (2, 8, 2, 32, 48))
         self.assertFalse(offload.expert_gated(nested))
         self.assertTrue(offload.expert_gated(CONFIG))
-        self.assertEqual(offload.expert_format(nested), "nvfp4")
+
+    def test_the_experts_format_is_the_one_their_matrices_are_stored_in(self):
+        # The config says what a release meant to quantize; the experts' own tensors say what it stores.
+        expert0, fp8, integers = "model.layers.0.mlp.experts.0", ("F8_E4M3", (128, 256)), layouts.INTEGERS
+        cases = [("nvfp4", expert(expert0, NVFP4), {}), ("bf16", expert(expert0, BF16), {}),
+                 ("fp8:channel", expert(expert0, {"weight": fp8, "weight_scale": ("F32", (128, 1))}), {}),
+                 ("fp8:block", expert(expert0, {"weight": fp8, "weight_scale": ("F32", (4, 8))}), {}),
+                 ("mxfp8", expert(expert0, {"weight": fp8, "weight_scale": ("U8", (128, 8))}), {}),
+                 ("int4_zp:32", expert(expert0, integers["awq"][1]), {"quantization_config": integers["awq"][0]}),
+                 ("int4_zp:64", expert(expert0, integers["gptq"][1]), {"quantization_config": integers["gptq"][0]}),
+                 ("mlx", expert(expert0, integers["mlx"][1]), {"quantization": integers["mlx"][0]}),
+                 # a draft layer's experts left in 16 bits beside the decoder's: the format of most of them
+                 ("nvfp4", {**expert(expert0, NVFP4), **expert("model.layers.1.mlp.experts.0", NVFP4),
+                            **expert("mtp.layers.0.mlp.experts.0", BF16)}, {}),
+                 ("bf16", expert("model.layers.0.mlp", NVFP4), {})]   # no matrix is an expert's
+        for k, (format, tensors, config) in enumerate(cases):
+            with self.subTest(case=k, format=format):
+                folder = layouts.describe(self.model / f"model{k}", {"config.json": config})
+                layouts.shard(folder / "model.safetensors", tensors)
+                self.assertEqual(offload.expert_format(open_model(folder)), format)
+        with self.assertRaisesRegex(ValueError, "an expert bundle is .*, not 'mlx'"):   # no engine keeps such bundles
+            offload.bundle_bytes("mlx", 256, 128)
+        # names of a release's own, as its model plugin's layout reads them
+        plugin = {"layout": {"names": [["\\.moe\\.expert_(\\d+)\\.", ".mlp.experts.\\1."]]}}
+        layouts.shard(self.model / "own" / "model.safetensors", expert("model.layers.0.moe.expert_7", NVFP4))
+        own = open_model(self.model / "own")
+        self.assertEqual((offload.expert_format(own), offload.expert_format(own, plugin)), ("bf16", "nvfp4"))
 
     def test_the_plugin_times_the_miss_path_where_the_cpus_floor_wins(self):
         value = self.plan(placement(cache_bytes=100 * self.size + 5, floors={"link": 30.0, "cpu": 17.0, "split": 15.0}),

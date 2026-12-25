@@ -1,7 +1,7 @@
-"""fp8-block-rows' sweep benches (crit_kernels.sweep): the model's FP8 matrices as MXFP8-scaled E4M3 codes (E8M0 bytes
-per 32 inputs, the scale layout every one of the kernel's layouts shares the arithmetic of), E4M3 activation codes with
-power-of-two FP32 group scales whose row i is seeded by i alone (one set a K, sliced for every token count), and an
-FP64 reference of the stored values for the first tokens."""
+"""fp8-block-rows' sweep benches (crit_kernels.sweep): the model's FP8 and MXFP8 matrices as MXFP8-scaled E4M3 codes
+(E8M0 bytes per 32 inputs, the scale layout every one of the kernel's layouts shares the arithmetic of), E4M3 activation
+codes with power-of-two FP32 group scales whose row i is seeded by i alone (one set a K, sliced for every token count),
+and an FP64 reference of the stored values for the first tokens."""
 import json
 import math
 from pathlib import Path
@@ -38,7 +38,8 @@ class _Fp8Block:
         self._matrices, self._activations, self._tables, self._jobs, self._outs, self._references = {}, {}, {}, {}, {}, {}
 
     def shapes(self, model):
-        return [{"N": m["N"], "K": m["K"]} for m in model.matrices() if m["format"] == "fp8" and m["K"] % 32 == 0]
+        return [{"N": m["N"], "K": m["K"]} for m in model.matrices() if m["format"] in ("fp8", "mxfp8")
+                and m["K"] % 32 == 0]
 
     def inputs(self, shape, rows, device):
         n, k = int(shape["N"]), int(shape["K"])
@@ -375,7 +376,7 @@ class GemmNativeBlocks(GemmNativeChannel):
     def shapes(self, model):
         seen, shapes = set(), []
         for m in model.matrices():
-            if m["format"] == "fp8" and m["K"] % self.BLOCK == 0 and (m["N"], m["K"]) not in seen:
+            if m["format"] in ("fp8", "mxfp8") and m["K"] % self.BLOCK == 0 and (m["N"], m["K"]) not in seen:
                 seen.add((m["N"], m["K"]))
                 shapes.append({"N": m["N"], "K": m["K"]})
         return sorted(shapes, key=lambda s: (s["K"], s["N"]))

@@ -15,9 +15,9 @@ which the engine's facts then name under "kernels":
   provider's GEMM).
 - fixed-tile-gemm: `mm`, a tensor-core GEMM with one K loop and fixed tiles whatever the row count, so a
   row's result does not depend on the rows beside it.
-- mma-rows: `mm_rows`, 1 to 64 rows of any format on tensor cores in one fixed tile (the weights read once a
-  call, every value exact in BF16, FP32 sums, the prompt rows' quantized activations computed by its pre-pass), and
-  its quantizers; device_matrices calls it directly (_tile).
+- mma-rows: `mm_rows`, 1 to 64 rows of any format on tensor cores in one fixed order a matrix (FP32 sums; every value
+  exact in BF16, or the prompt rows' quantized activations as codes on the FP4 and FP8 MMAs), and its quantizers;
+  device_matrices calls it directly (_tile).
 
 Every path keeps the projections contract: up to MAX_ROWS rows (TRITON_ROWS on the Triton GEMV), each row's bits are
 those of the row alone. The
@@ -36,7 +36,9 @@ scale once; the MXFP8 decoder (torch operations, no kernel) writes those exact v
 """
 import torch
 
-from . import device_matrices
+from crit_plugins.device import device_key
+
+from . import device_matrices, quantizers
 
 MAX_ROWS = device_matrices.GEMV_ROWS   # the CUDA GEMVs' and the fallbacks' most rows a call
 TRITON_ROWS = 8    # the Triton GEMV's
@@ -58,19 +60,19 @@ def kernel(name):
     return load_kernel(name, folder=folder) if folder is not None else None
 
 
-# (kernel, shape) of each Triton launch that ran eagerly: Triton compiles (and the GEMV autotunes) on a kernel's first
-# call for a shape, which a CUDA graph capture cannot hold.
-_WARM = set()
+# The Triton GEMV's calls (shape, rows, dtypes) that ran eagerly: Triton times its tiles at the first, which a capture
+# cannot hold.
+_TUNED = set()
 
 
-def _warmed(key, what):
-    """Refuse a Triton kernel's first call for `key` inside a capture, with what to do instead; note an eager one."""
+def _tuned(key):
+    """Refuse the Triton GEMV's first call for `key` inside a capture; note an eager one."""
+    if key in _TUNED:
+        return
     if torch.cuda.is_current_stream_capturing():
-        if key not in _WARM:
-            raise RuntimeError(f"quantized-projections: {what} compiles on its first call for this shape, which a "
-                               "captured round cannot hold: run the step once eagerly before capturing it")
-    else:
-        _WARM.add(key)
+        raise RuntimeError("quantized-projections: the Triton GEMV times its tiles at its first call for a shape, which "
+                           "a capture cannot hold: run the step once eagerly before capturing it")
+    _TUNED.add(key)
 
 
 def rows_kernel():
@@ -165,13 +167,13 @@ _TABLES = {}
 
 
 def prepare(device):
-    """The tables on `device`, made at load (here and device_matrices.constants): a table made on first use inside a
+    """The tables on `device`, made at load (here and quantizers.constants): a table made on first use inside a
     captured graph would copy from the host during the capture."""
-    key = device_matrices.device_key(device)
+    key = device_key(device)
     if key not in _TABLES:
-        _TABLES[key] = device_matrices.process_kept(device, "nvfp4.e2m1",
-                                                    torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device))
-        device_matrices.constants(device)
+        _TABLES[key] = quantizers.process_kept(device, "nvfp4.e2m1",
+                                               torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device))
+        quantizers.constants(device)
     return _TABLES[key]
 
 
@@ -227,7 +229,7 @@ def gemv(x, codes, scales, inverse, out=None, dtype=None, native=None, triton=No
     [N] FP32: 1 / the row's global scale) -> out [M][N], FP32 accumulation, written in out's dtype (dtype, FP32 by
     default). native: decode-gemv's module for its CUDA GEMV (native()), which needs K a multiple of 32 and 16-bit
     activations; triton: the module for its Triton GEMV (triton()); neither: the torch fallback. blocked: the scales are
-    in cuBLASLt's 128 x 4 tiled layout (device_matrices.to_blocked) instead of [N][K / 16] (the CUDA GEMV and the
+    in cuBLASLt's 128 x 4 tiled layout (quantizers.to_blocked) instead of [N][K / 16] (the CUDA GEMV and the
     fallback read it; the Triton GEMV does not)."""
     M, K = x.shape
     N = codes.shape[0]
@@ -250,11 +252,11 @@ def gemv(x, codes, scales, inverse, out=None, dtype=None, native=None, triton=No
             out.copy_(found)
         return out
     if triton is not None and not blocked:
-        _warmed(("gemv", N, K, M, x.dtype, out.dtype), "the Triton GEMV")
+        _tuned((N, K, M, x.dtype, out.dtype))
         triton.gemv_triton(x, codes, scales, inverse, out)
         return out
     if blocked:
-        from .device_matrices import from_blocked
+        from .quantizers import from_blocked
         scales = from_blocked(scales, N, K // 16).view(torch.float8_e4m3fn)
     # The fallback: the exact values e2m1 * scale in x's type, a chunk of matrix rows at a time, each activation row
     # on its own, FP32 sums, the inverse once.
@@ -333,7 +335,6 @@ def decode(codes, scales, inverse, out, module=LOOKUP):
     decode-gemv's as the matrix holds it from load (None: the fallback), looked up when not given."""
     module = rows_kernel() if module is LOOKUP else module
     if module is not None and callable(getattr(module, "decode", None)) and codes.is_cuda:
-        _warmed(("decode", out.dtype), "the Triton decoder")
         module.decode(codes, scales, inverse, out)
         return out
     inverse = inverse.reshape(-1)
@@ -353,7 +354,6 @@ def decode_fp8(codes, scales, factor, out, module=LOOKUP):
     (global scale * row scale) (row_scales), rounded once (to nearest even, within +-448). module: as decode's."""
     module = rows_kernel() if module is LOOKUP else module
     if module is not None and callable(getattr(module, "decode_fp8", None)) and codes.is_cuda:
-        _warmed(("decode_fp8",), "the Triton FP8 decoder")
         module.decode_fp8(codes, scales, factor, out)
         return out
     factor = factor.reshape(-1)
@@ -376,7 +376,6 @@ def mm(x, dense, dtype=None, module=LOOKUP, split=False, cuda=False):
         raise ValueError(f"activations [{M}][{K}] {x.dtype} for a matrix [{N}][{dense.shape[1]}] {dense.dtype}")
     module = tiles_kernel() if module is LOOKUP else module   # fixed-tile-gemm's, as the matrix holds it from load
     if module is not None and x.is_cuda:
-        _warmed(("mm", N, K, M, x.dtype, dtype, cuda), "the fixed-tile GEMM")
         x = x if x.stride(-1) == 1 else x.contiguous()
         if cuda and callable(getattr(module, "cuda_ok", None)) and dtype in (None, x.dtype, torch.float32):
             if not module.cuda_ok(x, dense):

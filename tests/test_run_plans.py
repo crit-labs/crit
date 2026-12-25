@@ -313,14 +313,17 @@ class PlanRecordTests(PlanFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, f"{second} is not on the candidate ladder yet"):
             self.store.plan(self.run_id, plan(second))
 
-    def test_a_parent_whose_eval_stopped_is_planned_from_once_sealed_eval_failed(self):
-        recorded = self.store.plan(self.run_id, plan(levers=[], forecast=None))
-        parent = self.candidate(plan_id=recorded["plan_id"])["candidate_id"]
-        self.evaluated(parent, status(), completed=False)   # on the ladder, its Eval stopped
-        with self.assertRaisesRegex(ValueError, f"{parent} has no completed Eval attempt"):
-            self.store.plan(self.run_id, plan(parent))
-        self.store.seal(self.run_id, parent, "eval_failed", {"message": "fixture: a request the engine refused"})
-        self.assertEqual(self.store.plan(self.run_id, plan(parent))["parent_candidate_id"], parent)
+    def test_a_parent_whose_eval_stopped_is_planned_from_once_sealed(self):
+        for lifecycle in ("eval_failed", "cancelled"):   # a sealed candidate takes no Eval, whatever closed it
+            with self.subTest(lifecycle=lifecycle):
+                self.recreate()
+                recorded = self.store.plan(self.run_id, plan(levers=[], forecast=None))
+                parent = self.candidate(plan_id=recorded["plan_id"])["candidate_id"]
+                self.evaluated(parent, status(), completed=False)   # on the ladder, its Eval stopped
+                with self.assertRaisesRegex(ValueError, f"{parent} has no completed Eval attempt"):
+                    self.store.plan(self.run_id, plan(parent))
+                self.store.seal(self.run_id, parent, lifecycle, {"message": "fixture: a request the engine refused"})
+                self.assertEqual(self.store.plan(self.run_id, plan(parent))["parent_candidate_id"], parent)
 
     def test_revisions_supersede_the_newest_plan_before_its_candidate(self):
         parent = self.first()["candidate_id"]
@@ -890,15 +893,13 @@ class PlanRecordTests(PlanFixture, unittest.TestCase):
               mock.patch.object(plans, "newest_eval", lambda *a: root / "candidates/candidate-0002/eval/a.json"),
               mock.patch.object(plans.ladder, "counted", lambda *a: {"candidate-0002": 1, "candidate-0003": 1})):
             with mock.patch.object(plans, "completed_evals", lambda *a: []):
-                self.assertEqual(plans.require_stop_plan(root, self.run, bounds), stop)
+                self.assertIsNone(plans.stop_plan_missing(root, self.run, bounds))
             with mock.patch.object(plans, "completed_evals", lambda *a: ["an eval"]):
-                with self.assertRaisesRegex(ValueError, "not the newest Eval"):
-                    plans.require_stop_plan(root, self.run, bounds)
+                self.assertIn("not the newest Eval", plans.stop_plan_missing(root, self.run, bounds))
             older = {**stop, "parent_candidate_id": "candidate-0002"}
             with (mock.patch.object(plans, "load", lambda *a: older),
                   mock.patch.object(plans, "completed_evals", lambda *a: [])):
-                with self.assertRaisesRegex(ValueError, "not the newest Eval"):
-                    plans.require_stop_plan(root, self.run, bounds)
+                self.assertIn("not the newest Eval", plans.stop_plan_missing(root, self.run, bounds))
 
     def test_with_the_budget_used_no_stop_plan_is_needed(self):
         parent = self.first()["candidate_id"]
@@ -928,8 +929,12 @@ class RetroactivePlanTests(PlanFixture, unittest.TestCase):
         outcome = self.store.plan_outcome(self.run_id, child, self.evaluated(child, status(decode=125.0)))
         self.assertIs(outcome["retroactive"], True)
         self.assertIs(self.store.plan_outcome(self.run_id, parent, attempt_of(self, parent))["retroactive"], False)
-        # At hand-off crit run ... next names it for summary.md.
+        # At hand-off, its candidates closed, crit run ... next names it for summary.md.
         self.store.stop(self.run_id, "cancelled")
+        for cid in (parent, child):
+            found = self.store.next(self.run_id)
+            self.assertEqual((found["step"], found["candidate"]), ("seal", cid))
+            self.store.seal(self.run_id, cid, "completed")
         found = self.store.next(self.run_id)
         self.assertEqual(found["step"], "hand_off")
         self.assertIn(f"Retroactive plans, recorded after their change was measured: {recorded['plan_id']}", found["why"])
@@ -1515,10 +1520,8 @@ class CandidateLadderTests(PlanFixture, unittest.TestCase):
             evaluation.evaluate(self.store, self.run_id, c2, self.root / "no-data")
         self.assertEqual(list((self.directory / "candidates" / c2 / "attempts").glob("attempt-*")), [])
         found = self.store.get(self.run_id)["ladder"]
-        self.assertEqual({key: found["rung_unreachable"][key] for key in ("record_kind", "candidate_id", "scope",
-                                                                          "segment_id", "reason")},
-                         {"record_kind": "rung_unreachable", "candidate_id": c2, "scope": "small",
-                          "segment_id": "segment-0001", "reason": refusal})
+        self.assertEqual({key: value for key, value in found["rung_unreachable"].items() if key != "recorded_at"},
+                         {"candidate_id": c2, "scope": "small", "segment_id": "segment-0001", "reason": refusal})
         self.assertTrue(found["certified"].startswith(f"No candidate is certified: rung unreachable: {refusal}"))
         self.assertEqual(ladder.state_text(found["rung_unreachable"]), f"rung unreachable: {refusal}")
         step = self.store.next(self.run_id)
@@ -1579,12 +1582,11 @@ class CandidateLadderTests(PlanFixture, unittest.TestCase):
 
     def test_a_refusal_a_candidate_stands_on_the_ladder_by_stays(self):
         from crit.run import ladder
-        path = self.directory / ladder.UNREACHABLE
-        write_json(path, {"reason": "r", "recorded_at": "t"})
+        self.store.rung_unreachable(self.run_id, "candidate-0001", "small", "r")
         with mock_counted({"candidate-0001": "segment-0001"}, {}):
             self.assertFalse(ladder.unused_unreachable(self.directory))
             self.assertIsNone(self.store.rung_reachable(self.run_id, "candidate-0001"))
-        self.assertTrue(path.is_file())
+        self.assertEqual(ladder.unreachable(self.directory)["reason"], "r")
 
 
 def mock_counted(recorded, reachable):

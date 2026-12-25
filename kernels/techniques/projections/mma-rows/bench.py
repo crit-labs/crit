@@ -1,18 +1,17 @@
 """mma-rows' sweep benches (crit_kernels.sweep): the model's matrices in their format (NVFP4, FP8 with row scales,
-BF16) with random codes and scales of the stored layout, BF16 activations whose row i is seeded by i alone, the plan
-from the build's plan() (the plan a plugin takes), and an FP64 reference of the stored values. INT4 with a zero point a group (AWQ and GPTQ checkpoints, int4_zp, as
-decode-gemv's repack_awq / repack_gptq leave them) is found by the checkpoint's qweight tensors."""
+MXFP8, BF16; AWQ's and GPTQ's INT4 as decode-gemv's repack_awq / repack_gptq leave it) with random codes and scales of
+the stored layout, BF16 activations whose row i is seeded by i alone, the matrix's splits (order_splits, as a plugin
+takes them), and an FP64 reference of the stored values."""
 import math
 
 import torch
 
 from crit_kernels.gates import shared_memory_optin
-from crit_kernels.weight_formats import WEIGHTS as FORMATS
-from crit_kernels.weight_formats import INT4_GROUP, int4_matrix, int4_shapes, int4_values, int4_yardstick
+from crit_kernels.weight_formats import INT4_GROUP, WEIGHTS, int4_matrix, int4_shapes, int4_values, int4_yardstick
 
 E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
-WEIGHTS = {name: code for name, code in FORMATS.items() if name != "mxfp8"}   # the formats these rows multiply
 INPUT_SCALE = 500.0   # NVFP4 activations' input scale: randn blocks' scales well inside E4M3's range
+COUNTERS = 1 << 14    # the counters quantized-projections shares
 
 
 def _activations(rows, k, device):
@@ -60,6 +59,17 @@ class DecodeTile:
     structure = "decode-tile"
     acts = "bf16"
     blocked = False
+    # TILE is a value of the launch (row_tile.cuh's launch_tile), no template argument: the configurations that differ in
+    # it alone compile to the same code.
+    runtime = ("TILE",)
+
+    def valid(self, knobs):
+        """The compiled knobs all their rules (0) or all values: what a rule picks is one of its knob's values, so a mix
+        would time a configuration again. Calls on the prompt tile (COLS 8) are its own structure's to tune: the row
+        tile's knobs move nothing there, and one configuration of them has it."""
+        if knobs["COLS"] > 2:
+            return (knobs["TILE"], knobs["HOIST"], knobs["READS"]) == (0, 1, 1)
+        return len({value == 0 for name, value in knobs.items() if name not in self.runtime}) == 1
 
     def __init__(self):
         self._matrices, self._references = {}, {}
@@ -67,9 +77,6 @@ class DecodeTile:
     def shapes(self, model):
         return [dict(m, weights=WEIGHTS[m["format"]]) for m in model.matrices() if m["format"] in WEIGHTS
                 and m["K"] % 32 == 0] + (int4_shapes(model) if self.acts == "bf16" else [])
-
-    def valid(self, knobs):
-        return knobs.get("SW", 0) > 0 or not knobs.get("SPF", 0)   # SPF is the staged tile's
 
     def _format(self, shape):
         if "weights" not in shape:   # a shapes file may give the checkpoint's format instead of its code
@@ -93,12 +100,18 @@ class DecodeTile:
                 inverse = (torch.rand(n, generator=g, device=device) + 0.5) / 64
                 stored = (codes, (_blocked(scales) if self.blocked else scales).view(torch.uint8), inverse)
                 rows_of = lambda lo, hi: _nvfp4_values(codes, scales, lo, hi) * inverse[lo:hi].double()[:, None]
-            elif fmt == "fp8":
+            elif fmt in ("fp8", "mxfp8"):
                 codes = torch.randint(0, 0x7E, (n, k), generator=g, dtype=torch.uint8, device=device)
                 codes |= torch.randint(0, 2, (n, k), generator=g, dtype=torch.uint8, device=device) << 7
-                scale = torch.rand(n, generator=g, device=device) / 64 + 1e-3
-                stored = (codes, None, scale)
-                rows_of = lambda lo, hi: codes[lo:hi].view(torch.float8_e4m3fn).double() * scale[lo:hi].double()[:, None]
+                if fmt == "fp8":
+                    scale = torch.rand(n, generator=g, device=device) / 64 + 1e-3
+                    stored = (codes, None, scale)
+                    scales = lambda lo, hi: scale[lo:hi].double()[:, None]
+                else:   # an E8M0 exponent a 32 inputs: scales of 2^-9 to 2^0
+                    exponents = torch.randint(118, 128, (n, k // 32), generator=g, dtype=torch.uint8, device=device)
+                    stored = (codes, exponents, None)
+                    scales = lambda lo, hi: torch.exp2(exponents[lo:hi].double() - 127).repeat_interleave(32, 1)
+                rows_of = lambda lo, hi: codes[lo:hi].view(torch.float8_e4m3fn).double() * scales(lo, hi)
             else:
                 w = (torch.randn(n, k, generator=g, device=device) / 16).to(torch.bfloat16)
                 stored = (w, None, None)
@@ -114,25 +127,18 @@ class DecodeTile:
                 "zeros": extra[0], "group": extra[1],
                 "out": torch.empty(rows, n, device=device, dtype=torch.bfloat16), "key": (fmt, n, k, rows)}
 
-    def _buffers(self, module, s):
-        rows, k = s["x"].shape
-        n = s["out"].shape[1]
-        groups, warps, splits = s["plan"]
-        s["scratch"] = torch.empty(max(16, module.scratch_bytes(rows, k, self.acts)), dtype=torch.uint8,
-                                   device=s["x"].device)
-        s["partial"] = torch.empty(max(1, module.partial_elements(rows, n, splits)), dtype=torch.float32,
-                                   device=s["x"].device)
-        s["counters"] = torch.zeros(module.row_tiles(n, 1, warps), dtype=torch.int32, device=s["x"].device)
-
     def run(self, module, s):
         w, scales, row_scale = s["stored"]
-        if "plan" not in s:   # once a state (the first, untimed call): the timed calls launch the kernels alone
-            s["plan"] = module.plan(w.shape[0], s["x"].shape[1], s["weights"], s["x"].device, acts=self.acts)
-            self._buffers(module, s)
-        groups, warps, splits = s["plan"]
+        if "splits" not in s:   # once a state (the first, untimed call): the timed calls launch the kernels alone
+            rows, k = s["x"].shape
+            s["splits"] = module.order_splits(w.shape[0], k, s["weights"], self.acts)
+            s["scratch"] = torch.empty(max(16, module.scratch_bytes(rows, k, self.acts)), dtype=torch.uint8,
+                                       device=s["x"].device)
+            s["partial"] = torch.empty(module.partial_elements(rows, w.shape[0], s["splits"]), device=s["x"].device)
+            s["counters"] = torch.zeros(COUNTERS, dtype=torch.int32, device=s["x"].device)
         return module.mm_rows(s["x"], w, s["out"], s["weights"], scales, row_scale, self.acts, INPUT_SCALE,
-                              self.blocked, groups, warps, splits, s["scratch"], s["partial"], s["counters"],
-                              s["zeros"], s["group"])
+                              self.blocked, splits=s["splits"], scratch=s["scratch"], partial=s["partial"],
+                              counters=s["counters"], zeros=s["zeros"], group=s["group"])
 
     def yardstick(self, s):
         """The best library at the matrix's W*A16 arithmetic. NVFP4: flashinfer's BF16 x NVFP4 GEMM (mm_bf16_fp4,
@@ -184,8 +190,8 @@ class DecodeTile:
     def bytes(self, shape, rows):
         n, k, fmt = int(shape["N"]), int(shape["K"]), self._format(shape)
         group = int(shape.get("group") or INT4_GROUP)
-        weights = {"nvfp4": n * k // 2 + n * k // 16 + n * 4, "fp8": n * k + n * 4, "bf16": n * k * 2,
-                   "int4_zp": n * k // 2 + 3 * n * (k // group)}[fmt]
+        weights = {"nvfp4": n * k // 2 + n * k // 16 + n * 4, "fp8": n * k + n * 4, "mxfp8": n * k + n * k // 32,
+                   "bf16": n * k * 2, "int4_zp": n * k // 2 + 3 * n * (k // group)}[fmt]
         return weights + rows * k * 2 + rows * n * 2
 
     arithmetic = "bf16"   # the tiles' MMA: weights decoded to BF16 (W*A16)
@@ -194,10 +200,52 @@ class DecodeTile:
         return 2 * rows * int(shape["N"]) * int(shape["K"]), self.arithmetic
 
 
+class Fp8Tile(DecodeTile):
+    """FP8 matrices times rows the call quantizes (acts fp8_mma: each row in E4M3 by its own scale), the pre-pass or
+    the tile's own quantizing in the timed call; the reference multiplies the quantized rows (the quantize_fp8_rows
+    op's codes and scales) in FP64. Devices without the MMA (fp8_mma() false) drop every configuration."""
+    structure = "fp8-tile"
+    arithmetic = "fp8"
+    acts = "fp8_mma"
+
+    def shapes(self, model):
+        return [{"name": m["name"], "N": m["N"], "K": m["K"], "weights": WEIGHTS["fp8"]} for m in model.matrices()
+                if m["format"] == "fp8" and m["K"] % 32 == 0]
+
+    def _format(self, shape):
+        return "fp8"
+
+    def _quantized(self, module, x):
+        codes, scale = torch.empty_like(x, dtype=torch.uint8), torch.empty(x.shape[0], device=x.device)
+        module.quantize_fp8_rows(x, codes, scale)
+        return codes.view(torch.float8_e4m3fn), scale
+
+    def _reference_input(self, s):
+        codes, scale = self._quantized(s["module"], s["x"])
+        return codes.double() * scale.double()[:, None]
+
+    def run(self, module, s):
+        s["module"] = module
+        return super().run(module, s)
+
+    def yardstick(self, s):
+        """cuBLASLt's FP8 GEMM (torch._scaled_mm on float8_e4m3fn, one scale an operand): the same W8A8 arithmetic on
+        the same weight bytes. The activations are quantized once outside the timed call (random codes: the arithmetic
+        does not depend on them), so the library's time leaves out the quantizing the tile's includes."""
+        rows, k = s["x"].shape
+        if ("acts", rows, k) not in self._matrices:
+            g = torch.Generator(device=s["x"].device).manual_seed(rows * 7 + k)
+            self._matrices[("acts", rows, k)] = torch.randint(
+                0, 0x7E, (rows, k), generator=g, dtype=torch.uint8, device=s["x"].device).view(torch.float8_e4m3fn)
+        a, b = self._matrices[("acts", rows, k)], s["stored"][0].view(torch.float8_e4m3fn)
+        one = torch.ones(1, device=a.device)
+        return lambda: torch._scaled_mm(a, b.t(), one, one, out_dtype=torch.bfloat16)
+
+
 class Fp4Tile(DecodeTile):
-    """NVFP4 matrices (K a multiple of 128) with blocked scales on the FP4 MMA, the activations quantized by its
-    pre-pass; the reference multiplies the quantized activations (the quantize_nvfp4 op's codes and scales) in FP64.
-    Devices without the MMA (fp4_mma() false) drop every configuration."""
+    """NVFP4 matrices (K a multiple of 128) with blocked scales on the FP4 MMA, the activations quantized in the timed
+    call by a pre-pass or the tile itself; the reference multiplies the quantized activations (the quantize_nvfp4 op's
+    codes and scales) in FP64. Devices without the MMA (fp4_mma() false) drop every configuration."""
     structure = "fp4-tile"
     arithmetic = "nvfp4"   # W4A4 on the FP4 tensor cores
     acts = "nvfp4_mma"
@@ -228,7 +276,7 @@ class Fp4Tile(DecodeTile):
         """cuBLASLt's block-scaled NVFP4 GEMM (torch._scaled_mm on float4_e2m1fn_x2 with UE4M3 scales in its blocked
         layout), the same W4A4 arithmetic on the same weight bytes. The activations are quantized once outside the
         timed call (random codes and scales of the layout: the arithmetic does not depend on them), so the library's
-        time leaves out the pre-pass the tile's includes (about 1 us); the per-row inverse scale is left out too."""
+        time leaves out the quantizing the tile's includes; the per-row inverse scale is left out too."""
         w, scales, _ = s["stored"]
         rows, k = s["x"].shape
         key = ("acts", rows, k)
@@ -243,13 +291,12 @@ class Fp4Tile(DecodeTile):
 
 
 class PromptTile(DecodeTile):
-    """mm_prompt on the decode tile's matrices with the matrix's plan (its splits), 64 to 2,048 rows, given the
-    partial sums and counters quantized-projections shares (64 MB, 16,384), so PK's splits in several CTAs run as an
-    engine runs them; the check takes the first, a middle and the last row against FP64 (a vocabulary head's FP64
-    outputs for 2,048 rows would not fit the device; the tests check every row against the decode tile bit for
-    bit)."""
+    """mm_prompt on the decode tile's matrices with the matrix's splits, 64 to 2,048 rows, given the partial sums and
+    counters quantized-projections shares (64 MB, 16,384), so PK's splits in several CTAs run as an engine runs them;
+    the check takes the first, a middle and the last row against FP64 (a vocabulary head's FP64 outputs for 2,048 rows
+    would not fit the device; the tests check every row against the decode tile bit for bit)."""
     structure = "prompt-tile"
-    PARTIAL, COUNTERS = 16 << 20, 1 << 14
+    PARTIAL = 16 << 20
     # PK is the launch's `knob` argument (prompt_tile.cuh launch_tile -> prompt_parts.h), no template argument: the
     # configurations that differ in it alone compile to the same code.
     runtime = ("PK",)
@@ -271,22 +318,22 @@ class PromptTile(DecodeTile):
 
     def run(self, module, s):
         w, scales, row_scale = s["stored"]
-        if "plan" not in s:
-            s["plan"] = module.plan(w.shape[0], s["x"].shape[1], s["weights"], s["x"].device)
+        if "splits" not in s:
+            s["splits"] = module.order_splits(w.shape[0], s["x"].shape[1], s["weights"])
             s["partial"] = torch.empty(self.PARTIAL, dtype=torch.float32, device=s["x"].device)
-            s["counters"] = torch.zeros(self.COUNTERS, dtype=torch.int32, device=s["x"].device)
+            s["counters"] = torch.zeros(COUNTERS, dtype=torch.int32, device=s["x"].device)
         return module.mm_prompt(s["x"], w, s["out"], s["weights"], scales, row_scale, "bf16", INPUT_SCALE, False,
-                                s["plan"][2], None, s["zeros"], s["group"], partial=s["partial"],
+                                s["splits"], None, s["zeros"], s["group"], partial=s["partial"],
                                 counters=s["counters"])
 
 
 class Fp4PromptTile(Fp4Tile):
-    """mm_prompt on the FP4 MMA (acts nvfp4_mma) with the matrix's FP4 plan (its splits), 64 to 8,192 rows: the
+    """mm_prompt on the FP4 MMA (acts nvfp4_mma) with the matrix's splits, 64 to 8,192 rows: the
     activations quantized by its pre-pass, the check on the first, a middle and the last row against FP64 over the
     quantized activations (the tests check every row against the FP4 decode tile bit for bit). The yardstick is
     Fp4Tile's: cuBLASLt's NVFP4 GEMM on the same weight bytes."""
     structure = "fp4-prompt-tile"
-    # PK is prompt_fp4_config's `knob` argument (fp4_mma.cu -> prompt_fp4_grid -> prompt_parts.h), no template
+    # PK is prompt_fp4_config's `knob` argument (fp4_prompt.cu -> prompt_fp4_grid -> prompt_parts.h), no template
     # argument: the configurations that differ in it alone compile to the same code.
     runtime = ("PK",)
 
@@ -315,10 +362,10 @@ class Fp4PromptTile(Fp4Tile):
     def run(self, module, s):
         s["module"] = module
         w, scales, row_scale = s["stored"]
-        if "plan" not in s:
-            s["plan"] = module.plan(w.shape[0], s["x"].shape[1], "nvfp4", s["x"].device, acts="nvfp4_mma")
+        if "splits" not in s:
             rows, k = s["x"].shape
+            s["splits"] = module.order_splits(w.shape[0], k, "nvfp4", "nvfp4_mma")
             s["scratch"] = torch.empty(module.scratch_bytes(rows, k, "nvfp4_mma"), dtype=torch.uint8,
                                        device=s["x"].device)
         return module.mm_prompt(s["x"], w, s["out"], "nvfp4", scales, row_scale, "nvfp4_mma", INPUT_SCALE, True,
-                                s["plan"][2], s["scratch"])
+                                s["splits"], s["scratch"])

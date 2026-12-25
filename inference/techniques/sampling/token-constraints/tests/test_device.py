@@ -141,10 +141,8 @@ class ConstrainedRoundTests(PluginTestCase):
                         view.drafts[:, :width].copy_(drafts)
                     return sampler.predictions_device(view, logits)
                 rules = stage()
-                run()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    out = run()
+                captured, = self.assertCapturesAtOnce(run)   # captures:sampler
+                graph, out = captured.graph, captured.output
                 for trial in range(6):
                     rules = stage(rules if trial % 2 else None)   # new rules and masks, outside the graph
                     rows = (torch.randn(2, width + 1, VOCABULARY, generator=g) * 2).round(decimals=1)

@@ -2,6 +2,7 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `sandwich`
 and composes the residual sandwich a layout names (README.md)."""
+from ..template.blocks import scaled
 from ..template.residual import _vector
 
 
@@ -14,7 +15,8 @@ class Sandwich:
 
     The stream before the FFN's norm is the context's `residual` while the FFN runs, for an FFN that reads it beside
     its normed input (a router that scores the stream itself). Layout keys (beside `block`): norms, the four norms'
-    names in that order, and scalar, the scalar's name (layer_scalar)."""
+    names in that order, scalar, the scalar's name (layer_scalar), and span_scalar, the name of the scalar a layer
+    stores apart for the rows of a span (StepBatch.span: a canvas's; none: the same scalar)."""
 
     name = "sandwich"
 
@@ -25,7 +27,7 @@ class Sandwich:
         if len(self.norms) != 4:
             raise ValueError("model-template: a sandwich residual has four norms a layer: before and after the mixer, "
                              "before and after the FFN")
-        self.scalar = spec.get("scalar", "layer_scalar")
+        self.scalar, self.span_scalar = spec.get("scalar", "layer_scalar"), spec.get("span_scalar")
         self.width = model.hidden
         self.final = None
 
@@ -40,8 +42,12 @@ class Sandwich:
 
     def layer(self, p):
         m = self.m
-        scalar = float(m.ck.get(p + self.scalar, "cpu").float().reshape(-1)[0]) if p + self.scalar in m.ck else 1.0
-        return tuple(_vector(m, p + name + ".weight") for name in self.norms) + (scalar,)
+        scalar = self._scalar(p + self.scalar, 1.0)
+        span = scalar if self.span_scalar is None else self._scalar(p + self.span_scalar, scalar)
+        return tuple(_vector(m, p + name + ".weight") for name in self.norms) + (scalar, span)
+
+    def _scalar(self, name, otherwise):
+        return float(self.m.ck.get(name, "cpu").float().reshape(-1)[0]) if name in self.m.ck else otherwise
 
     def carry(self, itemsize):
         """The state's bytes a token: the stream."""
@@ -54,29 +60,26 @@ class Sandwich:
         return (x,)
 
     def _added(self, x, y, weight):
-        """The stream with a block's normed output added, at the stream's precision."""
-        return self._sum(x, self.m._norm(y.to(x.dtype), weight))
-
-    def _sum(self, x, y):
-        """x + y summed in FP32 and rounded once to x's dtype: the norms' gated_add without a gate, one launch, where
-        they have it, else torch's operations (the same bits)."""
-        fused = getattr(self.m.norms, "gated_add", None)
-        return fused(x, y, None, "none", x.dtype) if fused is not None else (x.float() + y.float()).to(x.dtype)
+        """The stream with a block's normed output added: summed in FP32, rounded once to the stream's dtype."""
+        m = self.m
+        return m.norms.gated_add(x, m._norm(y.to(x.dtype), weight), out_dtype=x.dtype)
 
     def row(self, state):
         """The row a layer reads on entry (the stream), which a drafter technique may tap (residual.py)."""
         return state[0]
 
     def advance(self, layers, i, state, ctx):
-        m, layer = self.m, layers[i]
-        before, after, pre, post, scalar = layer.res
+        layer = layers[i]
+        before, after, pre, post, scalar, span = layer.res
+        if getattr(ctx.batch, "span", False):
+            scalar = span
         x = state[0]
-        x = self._added(x, layer.mixer.forward(m._norm(x, before), ctx), after)
+        x = self._added(x, layer.mixer.forward(self.m._norm(x, before), ctx), after)
         ctx.residual = x
-        x = self._added(x, layer.ffn.forward(m._norm(x, pre), ctx), post)
+        x = self._added(x, layer.ffn.forward(self.m._norm(x, pre), ctx), post)
         ctx.residual = None
         if scalar != 1.0:
-            x = (x.float() * scalar).to(x.dtype)
+            x = scaled(x, scalar)
         return (x,)
 
     def end(self, layers, state, ctx):

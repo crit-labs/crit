@@ -61,10 +61,17 @@ same bytes:
 It is one growing buffer, so its address is fixed and a captured graph keeps it, and it costs the engine its
 largest call's bytes where a workspace a plugin would cost their sum. A call holds nothing there across calls:
 what the next call finds, another plugin's or its own, is undefined, and one take is all a call has (a second
-take is the same bytes). It grows outside captures only: a call's eager run (a capture's warm-up) takes its
-size first. With CRIT_SCRATCH_POISON=1 every take fills what it hands out with 0xFF bytes (NaN as a float, -1
-as an index), inside captured graphs too, so a call that reads what an earlier one left fails where it can be
-seen: the plugin tests run that way.
+take is the same bytes). With CRIT_SCRATCH_POISON=1 every take fills what it hands out with 0xFF bytes (NaN as a
+float, -1 as an index), inside captured graphs too, so a call that reads what an earlier one left fails where it
+can be seen: the plugin tests run that way.
+
+What a call makes and keeps for its later calls (a table, a workspace of its own, a buffer that grows) is made in a
+lasting() block. A tensor made inside a capture lies in the memory the engine's graphs share, where the replays of
+the graphs captured before it write; the block runs at once and outside the graph, wherever the call runs:
+
+    if key not in self.tables:
+        with lasting():
+            self.tables[key] = torch.tensor(counts, device=device)
 
 The ledger makes the free memory one budget. A tier that can give memory back (an expert cache: its coldest slots)
 is a giver and says what it keeps free (`keep`: bytes, or a callable read when asked, so it can follow the requests
@@ -152,10 +159,9 @@ every block of torch's allocator carries the code that made it (blocks()), and e
 while its graphs were captured (`recorded`), which crit_plugins.audit reads.
 
 What outlives an engine is the process's or a leak (crit_plugins.lifetime measures each close): capturing(pool,
-graph) follows the captured graph by a weak reference (live_graphs()), pool(..., process=True) names a pool the
-process keeps for every engine (the capture stream's cuBLAS workspaces), and process(owner, name, tensor) a tensor it
-keeps (a plugin's constant table, buffers every engine's matrices share), so a closed engine is measured without
-them."""
+graph) follows the captured graph by a weak reference (live_graphs()), and process(owner, name, tensor) names a tensor
+the process keeps for every engine (a plugin's constant table, buffers every engine's matrices share), so a closed
+engine is measured without it."""
 import ctypes
 import os
 import sys
@@ -169,6 +175,7 @@ from contextlib import contextmanager
 _CU = None
 _HANDLE_NONE, _LOCATION_DEVICE, _LOCATION_HOST, _ACCESS_RW = 0, 1, 2, 3
 _OUT_OF_MEMORY = 2   # CUDA_ERROR_OUT_OF_MEMORY
+_CAPTURE_RELAXED = 2   # CU_STREAM_CAPTURE_MODE_RELAXED
 SCRATCH_BYTES = 16 << 30        # the address space of an engine's scratch: what one call may take
 POISON = "CRIT_SCRATCH_POISON"  # "1": every take of a scratch is filled with 0xFF bytes first (the plugin tests)
 RECORDED = 1 << 17   # allocation events torch keeps while a device records: several captures' worth
@@ -213,6 +220,53 @@ def _driver():
 def _check(code, what):
     if code != 0:
         raise RuntimeError(f"elastic range: {what} failed (CUresult {code})")
+
+
+_LASTING = {}                 # device -> the stream lasting() runs a block on
+_MAKING = threading.local()   # .captured: this thread is in a lasting() block of a captured call
+
+
+@contextmanager
+def lasting():
+    """A block that makes what a call keeps for its later calls (the module's description). Inside a capture it runs on
+    a stream no capture records: at once and outside the graph, its tensors none of the graphs' memory, the device done
+    with them when the block ends. The block may read values back to the host, but none that the captured pass computes
+    (they exist in a replay only). A tensor it replaces stays the caller's to keep while a captured graph uses it.
+    Outside a capture the block runs as it stands."""
+    from .device import capturing
+    if not capturing():
+        yield
+        return
+    import torch
+    driver, mode, device = _driver(), ctypes.c_int(_CAPTURE_RELAXED), torch.cuda.current_stream().device
+    # the thread's capture mode refuses an allocation of new device memory while a stream captures
+    code = driver.cuThreadExchangeStreamCaptureMode(ctypes.byref(mode)) if driver is not None else None
+    if code != 0:
+        raise RuntimeError("a captured call makes a tensor it keeps, and the driver does not let it be made outside the "
+                           f"capture (cuThreadExchangeStreamCaptureMode: {code}): run the call once before capturing it")
+    _MAKING.captured = True
+    try:
+        stream = _uncaptured(torch, device)
+        with torch.cuda.stream(stream):
+            yield
+        stream.synchronize()
+    finally:
+        _MAKING.captured = False
+        driver.cuThreadExchangeStreamCaptureMode(ctypes.byref(mode))
+
+
+def _uncaptured(torch, device):
+    """A stream of the device that no capture records on: torch hands out a few streams in turn, so the one kept may
+    have become one that a capture or its branch uses."""
+    stream = _LASTING.get(device)
+    for _ in range(64):
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                if not torch.cuda.is_current_stream_capturing():
+                    _LASTING[device] = stream
+                    return stream
+        stream = torch.cuda.Stream(device)
+    raise RuntimeError("every stream torch hands out is capturing")
 
 
 def _prop(index):
@@ -492,8 +546,9 @@ class Growing:
             raise ValueError(f"the buffer holds {self.range.size:,} bytes at most, not {nbytes:,}")
         missing = nbytes - self.range.prefix
         if missing > 0:
-            self.memory.need(missing)
-            self.range.back(0, nbytes)
+            with lasting():
+                self.memory.need(missing)
+                self.range.back(0, nbytes)
         return self.range.tensor[:nbytes]
 
     def close(self):
@@ -531,22 +586,16 @@ class Scratch:
         for size in sizes:
             at = -(-at // 64) * 64 + int(size)
             ends.append(at)
-        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         if self.memory.elastic_ranges:
             if self.buffer is None:
-                self.buffer = self.memory.growing(self.owner, "scratch", SCRATCH_BYTES)
-            if at > self.buffer.bytes and capturing:
-                raise RuntimeError(f"a captured call takes {at:,} bytes of scratch and the engine's has "
-                                   f"{self.buffer.bytes:,}: the scratch grows outside a capture, so run the call "
-                                   "once at this size before capturing it")
+                with lasting():
+                    self.buffer = self.memory.growing(self.owner, "scratch", SCRATCH_BYTES)
             found = self.buffer.take(at)
         else:
             size = 1 << max(12, (at - 1).bit_length())
             if size not in self.fixed:
-                if capturing:
-                    raise RuntimeError(f"a captured call takes {at:,} bytes of scratch for the first time: run the "
-                                       "call once at this size before capturing it")
-                self.fixed[size] = torch.empty(size, dtype=torch.uint8, device=self.memory.device)
+                with lasting():
+                    self.fixed[size] = torch.empty(size, dtype=torch.uint8, device=self.memory.device)
             found = self.fixed[size][:at]
         self.most = max(self.most, at)
         if self.poison:
@@ -690,9 +739,8 @@ class _Torch:
 
     def clear_workspaces(self):
         """Free the cuBLAS and cuBLASLt workspaces torch keeps for every handle and stream of the process (they
-        outlive the engine whose threads made them). Safe here: every graph Core captures takes its workspace from
-        the process's capture-workspace pool (crit_plugins.rounds.capture_workspaces), so no live graph writes a
-        workspace freed back to torch's shared pools."""
+        outlive the engine whose threads made them). Safe here: every graph Core captures has its workspaces in its
+        own memory (crit_plugins.graphs.drop_workspaces), so no live graph writes one that is freed here."""
         import torch
         if torch.cuda.is_initialized():
             torch._C._cuda_clearCublasWorkspaces()
@@ -705,10 +753,12 @@ class _Torch:
     def blocks(self):
         """Every block of torch's allocator on this device, sorted by address: (first, end, state, pool, frames).
         state: "active_allocated" (a tensor's), "inactive" (free in its pool: in a graph's pool, the graph's
-        temporaries), "active_pending_free"; frames: the stack that made an allocated block, while recording."""
+        temporaries), "active_pending_free"; frames: the stack that made an allocated block, while recording. (Of every
+        pool, never memory_snapshot(pool): torch 2.14's drops a reference of the pool's number at each call, which frees
+        a number still in use.)"""
         import torch
         found = []
-        for segment in torch.cuda.memory._snapshot()["segments"]:
+        for segment in torch.cuda.memory_snapshot(include_traces=False):
             if segment.get("device") == self.index:
                 pool = tuple(segment.get("segment_pool_id") or (0, 0))
                 found.extend((block["address"], block["address"] + block["size"], block["state"], pool,
@@ -952,16 +1002,16 @@ class DeviceMemory:
         self._allocator = None    # Core's allocator once a step pool was made here: its log is this ledger's
         self._draining = threading.Lock()   # one thread counts the log at a time, in its order
         # What outlives an engine (crit_plugins.lifetime): the graphs captured here (weak references: a live one is one
-        # something still holds), the state that is the process's and not an engine's (pools and tensors, named), the
-        # engines open on the device now and the last close that did not return its memory.
+        # something still holds), the tensors that are the process's and not an engine's (named), the engines open on
+        # the device now and the last close that did not return its memory.
         self.graphs = []            # [(weak reference to a captured graph, its pool's name, the capture's number)]
         self.captures = 0           # graphs captured here so far
-        self.process_pools = set()  # pool handles that are the process's (the capture stream's cuBLAS workspaces)
         self.process_tensors = {}   # "owner/name" -> a tensor the process keeps for every engine (a constant table)
         self.leased = {}            # "owner/name" -> bytes a host keeps past its engines (crit serve's device leases)
         self.opened = []            # crit_plugins.lifetime's Opened of each engine open on the device, oldest first
         self.leaking = None         # the Opened of the last close that did not return its memory, until one does
         self.abandoned = []         # Opened of engines dropped without close(), measured at the next load (lifetime)
+        self.reads = None           # what reads ahead for the engine loading here (crit_plugins.load_reads.LoadReads)
 
     # -- readings -----------------------------------------------------------------------------------------------------
     @property
@@ -969,9 +1019,12 @@ class DeviceMemory:
         return self.readings.total
 
     def free(self, release=False):
+        """The device's free bytes; release: once torch's unused blocks went back to the driver. The weights read ahead
+        for a load count as free: the load that asks is about to take them (crit_plugins.load_reads)."""
         if release:
             self.readings.release()
-        return self.readings.free()
+        reads = self.reads
+        return self.readings.free() if reads is None else reads.free(self.readings.free)
 
     def torch(self):
         return self.readings.torch()
@@ -1065,16 +1118,12 @@ class DeviceMemory:
         return Scratch(self, owner, poison)
 
     # -- captured graphs' pools ---------------------------------------------------------------------------------------
-    def pool(self, owner, name, handle=None, process=False):
+    def pool(self, owner, name, handle=None):
         """A memory pool of its own for captured graphs (torch's handle, for torch.cuda.graph(pool=)), listed as
-        owner/name in the device's readings; `handle` names a pool made elsewhere (a torch.cuda.MemPool's id).
-        process: the pool is the process's, kept for every engine (the capture stream's cuBLAS workspaces), and a
-        closed engine's memory is measured without it (crit_plugins.lifetime)."""
+        owner/name in the device's readings; `handle` names a pool made elsewhere (a torch.cuda.MemPool's id)."""
         handle = tuple(handle) if handle is not None else self.readings.pool()
         if handle is not None:
             self.pools[handle] = f"{owner}/{name}"
-            if process:
-                self.process_pools.add(handle)
         return handle
 
     @contextmanager
@@ -1126,7 +1175,8 @@ class DeviceMemory:
         if kept is not None and (callable(tensor) or (tuple(kept.shape) == tuple(tensor.shape)
                                                       and kept.dtype == tensor.dtype)):
             return kept
-        made = tensor() if callable(tensor) else tensor
+        with lasting():
+            made = tensor() if callable(tensor) else tensor
         self.process_tensors[key] = made
         return made
 
@@ -1204,6 +1254,10 @@ class DeviceMemory:
         givers = self._ordered()
         kept = self.keeps() if givers else 0
         missing = int(nbytes) + kept - free
+        if missing > 0 and getattr(_MAKING, "captured", False):   # a release waits for the device, which ends a capture
+            raise RuntimeError(f"a captured call makes {int(nbytes):,} bytes it keeps, and the device has {free:,} free "
+                               f"beside the {kept:,} its givers keep free: nothing gives memory back inside a capture, "
+                               "so run the call once before capturing it")
         released = 0
         self._needing = True   # no settle while the givers release: they would grow back into what is being freed
         try:

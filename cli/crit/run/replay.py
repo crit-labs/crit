@@ -3,15 +3,15 @@
 `crit run --root ROOT --id RUN_ID replay --at CANDIDATE --out DIR --count N` copies the run N times into
 DIR/replay-1 ... DIR/replay-N (each a run root holding RUN_ID): every file written by the moment the candidate's newest
 completed Eval attempt ended (its result and plan outcome included), nothing later. The run's records and candidates
-come whole; work/ leaves out build products (binaries and files over MAX_WORK_BYTES). The run's state and unsealed
-candidates' projections are rebuilt from the copied records. The Eval status of every copied candidate is rendered again with today's crit-eval
-(replay/status/), and plan checks in the replay judge the parent's Eval by it, so a replay shows what an agent decides
-from today's reports at that point of the run. `--before PLAN` replays the run as it stood just before that plan was
-recorded instead: with the work its agent did after the parent's Eval toward it; before the run's first plan, the run
-as it stood then (recon and any work toward the first candidate), with no Eval yet. Drafts of the next plan (work/ JSON
-with a plan's fields, written after the parent's Eval or, from the start, at all) are always left out. A file's time is
-the wall clock's, which steps back (records.CLOCK_SLACK), so a file counts as written before a moment only when it is
-dated at least CLOCK_SLACK before it: nothing written later passes for older.
+come whole; work/ leaves out build products (binaries and files over MAX_WORK_BYTES). The Eval status of every copied
+candidate is rendered again with today's crit-eval (replay/status/), and plan checks in the replay judge the parent's
+Eval by it, so a replay shows what an agent decides from today's reports at that point of the run. `--before PLAN`
+replays the run as it stood just before that plan was recorded instead: with the work its agent did after the parent's
+Eval toward it; before the run's first plan, the run as it stood then (recon and any work toward the first candidate),
+with no Eval yet. Drafts of the next plan (work/ JSON with a plan's fields, written after the parent's Eval or, from the
+start, at all) are always left out. A file's time is the wall clock's, which steps back (records.CLOCK_SLACK), so a file
+counts as written before a moment only when it is dated at least CLOCK_SLACK before it: nothing written later passes for
+older. The run's event log is cut where that leaves it without an event or an event without its record (_cut_log).
 
 A replay builds nothing: crit refuses every command that records or changes a record in it (refuse). Its agent reads
 replay/agent_request.md, writes the plan it would record next to replay/plan.json, checks it with `plan --check`, and
@@ -25,6 +25,7 @@ import shlex
 import shutil
 import subprocess
 
+from . import events
 from .records import CLOCK_SLACK, file_sha, ident, load_run, now, read_json, safe_path, timestamp, write_json
 
 MARKER = "replay.json"     # in a replay's run folder: what it replays
@@ -33,14 +34,17 @@ MARGIN = timedelta(seconds=5)   # crit's own records of the Eval command (plan o
 MAX_WORK_BYTES = 16 << 20
 BUILD_SUFFIXES = {".so", ".o", ".a", ".obj", ".lib", ".dll", ".pyd", ".exe", ".cubin", ".fatbin", ".ptx", ".pt",
                   ".bin", ".safetensors", ".gguf", ".whl"}
-REBUILT = "state.json"   # the run's projection, rebuilt from the copied records (as unsealed candidates' are)
+
+
+def is_replay(root):
+    """Whether the run folder is a replay: it records nothing, a preflight neither."""
+    return (Path(root) / MARKER).is_file()
 
 
 def refuse(root):
-    """Raise when `root` is a replay: it records nothing."""
-    path = Path(root) / MARKER
-    if path.is_file():
-        value = read_json(path)
+    """Raise when `root` is a replay."""
+    if is_replay(root):
+        value = read_json(Path(root) / MARKER)
         raise ValueError(f"This run is a replay of {value['run_id']} at {value['at']} and records nothing: write the plan "
                          f"you would record next to {FOLDER}/plan.json and check it with plan --record "
                          f"{FOLDER}/plan.json --check")
@@ -48,10 +52,9 @@ def refuse(root):
 
 def status_for(root):
     """{Eval result path in the run: its status rendered again} of a replay; {} for any other run."""
-    path = Path(root) / MARKER
-    if not path.is_file():
+    if not is_replay(root):
         return {}
-    statuses = read_json(path).get("statuses") or {}
+    statuses = read_json(Path(root) / MARKER).get("statuses") or {}
     return {result: read_json(safe_path(root, entry["status"])) for result, entry in statuses.items()
             if entry.get("status")}
 
@@ -93,7 +96,7 @@ def _kept(relative, path, limit, drafts_after):
     and files by the wall clock, which does, by up to CLOCK_SLACK: a file written just after a moment can be dated
     before it, so a file counts as before a moment only when dated at least CLOCK_SLACK earlier."""
     parts = relative.split("/")
-    if any(part.startswith(".") for part in parts) or relative == REBUILT:
+    if any(part.startswith(".") for part in parts):
         return False
     stat, slack = path.stat(), CLOCK_SLACK.total_seconds()
     if stat.st_mtime > limit - slack:
@@ -128,6 +131,22 @@ def snapshot(source, destination, limit, drafts_after):
     for name in ("segments", "events", "candidates", "work", "captured", "plans"):
         (destination / name).mkdir(exist_ok=True)
     return copied, left
+
+
+def _cut_log(root):
+    """End the copied log before its first event that was left out, or whose record was, and give the records it then
+    does not know their events."""
+    from .state import complete
+    folder, number = root / "events", 1
+    while (path := folder / f"event-{number:04d}.json").is_file():
+        record = events.subject(read_json(path))
+        if record and events.kind(record) and not (root / record).is_file():
+            break
+        number += 1
+    for path in folder.glob("event-*.json"):
+        if int(path.stem.split("-")[1]) >= number:
+            path.unlink()
+    complete(root)
 
 
 def _render(root, statuses, at):
@@ -245,7 +264,6 @@ def make(store, run_id, at, out, count=1, before=None):
             raise ValueError(f"{replay_root} exists: replay into a new folder")
         root = replay_root / run_id
         copied, left = snapshot(source, root, limit, drafts_after)
-        replica = type(store)(replay_root, store.project)
         run = load_run(root)
         segments = sorted((root / "segments").glob("segment-*.json"))
         if not segments:
@@ -257,16 +275,11 @@ def make(store, run_id, at, out, count=1, before=None):
                                    "before": before, "cutoff": limit.isoformat(), "result": result,
                                    "result_sha256": file_sha(root / result) if result else None, "created_at": now(),
                                    "copied_files": copied, "left_out_files": left, "statuses": statuses})
-        # Projections from the copied records alone, as the run's coordinator had them at the cutoff; a sealed
-        # candidate's is the one its seal names.
         for folder in sorted((root / "candidates").glob("candidate-*")):
             if not (folder / "candidate.json").is_file():
                 # A later candidate's files that kept older times (its retained source) without its record.
                 shutil.rmtree(folder)
-                continue
-            if not (folder / "seal.json").is_file():
-                replica._refresh(root, folder.name)
-        replica._state(root, current_segment_id=segment_id, phase="awaiting_agent")
+        _cut_log(root)
         text = brief(run["run_id"], at, limit, root, store, segment_id, statuses, before)
         (root / FOLDER / "agent_request.md").write_text(text, encoding="utf-8", newline="\n")
         made.append({"root": str(replay_root), "folder": str(root), "brief": str(root / FOLDER / "agent_request.md"),

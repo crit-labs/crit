@@ -132,6 +132,21 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(json.loads(source.files.read("generation_config.json"))["eos_token_id"], [1, 0])
         self.assertEqual([f.path.name for f in source.weight_files()], [path.name])
 
+    def test_a_lone_gguf_is_described_as_any_other_model(self):
+        path = self.gguf(tensors=TENSORS + [("blk.0.ffn_down_exps.weight", "IQ3_S", (2, 4, 256))])
+        source = open_model(path)
+        self.assertEqual({base: (matrix.scheme, matrix.shape, matrix.format)
+                          for base, matrix in source.matrices.items()},
+                         {"token_embd": ("plain", (8, 32), "bf16"), "output": ("gguf", (8, 32), "gguf:Q8_0"),
+                          "blk.0.attn_q": ("gguf", (32, 32), "gguf:Q8_0"),
+                          "blk.1.attn_q": ("gguf", (32, 32), "gguf:Q8_0"),
+                          "blk.0.ffn_down_exps": ("gguf", (2, 4, 256), "gguf:IQ3_S")})
+        self.assertEqual((source.json("config.json")["model_type"], source.quantization), ("crit_test", {}))
+        identity, written = source.identity, os.stat(path).st_mtime_ns
+        path.write_bytes(path.read_bytes()[:-1] + b"\1")   # one weight's last byte
+        os.utime(path, ns=(written, written + 10 ** 9))
+        self.assertNotEqual(open_model(path).identity, identity)
+
     def test_an_engine_reads_a_lone_ggufs_derived_config_and_its_facts(self):
         # The package check's facts and a load's context.config come from the config Core derives for a GGUF, so a
         # plugin that requires a model_type finds it on a GGUF as on the base model's folder.

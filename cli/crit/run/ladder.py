@@ -15,11 +15,12 @@ completed with a passed crit run ... serve --check; any other candidate is a dra
 same plan at no cost and with its number. A run started from a crit-hub engine (create --from-engine) gives its first
 candidate, the engine as imported, a small Eval, so the run has a measured baseline before any change.
 
-A run whose Eval cannot measure its model (crit-eval's reference refuses it) records the rung unreachable
-(rung_unreachable.json, set by crit run ... eval from Eval's refusal): from then on a candidate on the full rung stands
+A run whose Eval cannot measure its model (crit-eval's reference refuses it) records the rung unreachable (an event,
+rung_unreachable, which crit run ... eval records from Eval's refusal): from then on a candidate on the full rung stands
 on the ladder once sealed built with a passed serve check, as one below it does, each plan starts from the newest
 candidate on the ladder, and no candidate is certified.
 """
+from . import events
 from .records import evaluated_candidates, ident, read_json, safe_path
 
 # The ladder's rungs by number: candidate RUNGS and later take the full Eval whatever the budget. A run's default
@@ -40,8 +41,6 @@ STAGES = {"small": 1, "medium": 2}
 # The lifecycles a candidate below the full Eval is sealed with to stand on the ladder without an Eval.
 SEALED = ("built", "completed")
 SERVE_CHECK = "crit run serve --check"
-# The run's record that Eval refused to measure its model, so no rung's Eval can be reached.
-UNREACHABLE = "rung_unreachable.json"
 
 
 def scope(number, last=False, origin=False):
@@ -116,17 +115,16 @@ def eval_refusal(model_path):
 
 
 def unreachable(root):
-    """The run's rung-unreachable record ({candidate_id, scope, segment_id, reason, recorded_at}), or None while Eval
-    can measure the run's model."""
-    path = safe_path(root, UNREACHABLE)
-    return read_json(path) if path.is_file() else None
+    """Eval's refusal of the run's model as the run recorded it ({candidate_id, scope, segment_id, reason,
+    recorded_at}), or None while Eval can measure it."""
+    return events.standing(events.read(root))["rung_unreachable"]
 
 
 def unused_unreachable(root):
-    """Whether the run's rung-unreachable record stands no candidate on the ladder: none was sealed on the full rung
-    built while Eval could not measure the run's model (the ladder is the same as if it could). Such a record is
-    cleared once Eval can measure the model again (an environment fixed: the transformers version Eval's refusal
-    named installed), so the run certifies its candidates after all."""
+    """Whether Eval's recorded refusal stands no candidate on the ladder: none was sealed on the full rung built while
+    Eval could not measure the run's model (the ladder is the same as if it could). Such a refusal is withdrawn once
+    Eval can measure the model again (an environment fixed: the transformers version it named installed), so the run
+    certifies its candidates after all."""
     return unreachable(root) is not None and counted(root) == counted(root, reach=True)
 
 

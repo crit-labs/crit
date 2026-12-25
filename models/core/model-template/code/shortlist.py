@@ -49,19 +49,12 @@ def read_counts(path, vocabulary):
     return counts
 
 
-def special_ids(folder, config=None):
+def special_ids(whole):
     """The ids a shortlist always keeps: the tokenizer's special added tokens (tokenizer.json's added_tokens,
-    tokenizer_config.json's added_tokens_decoder) and the end-of-sequence ids of the config and generation config."""
+    tokenizer_config.json's added_tokens_decoder) and the end-of-sequence ids of the config and generation config.
+    whole: the checkpoint's config and its description files (ComposedModel.whole)."""
+    from crit_core.model.config import text_section
     ids = set()
-    folder = Path(folder) if folder else None
-
-    def read(name):
-        if folder is None or not (folder / name).is_file():
-            return {}
-        try:
-            return json.loads((folder / name).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
 
     def eos(found):
         value = (found or {}).get("eos_token_id")
@@ -69,15 +62,15 @@ def special_ids(folder, config=None):
             if isinstance(v, int) and v >= 0:
                 ids.add(v)
 
-    for entry in read("tokenizer.json").get("added_tokens") or []:
+    for entry in (whole.json("tokenizer.json") or {}).get("added_tokens") or []:
         if entry.get("special") and isinstance(entry.get("id"), int):
             ids.add(entry["id"])
-    for key, entry in (read("tokenizer_config.json").get("added_tokens_decoder") or {}).items():
+    for key, entry in ((whole.json("tokenizer_config.json") or {}).get("added_tokens_decoder") or {}).items():
         if isinstance(entry, dict) and entry.get("special") and str(key).isdigit():
             ids.add(int(key))
-    eos(config)
-    eos((config or {}).get("text_config"))
-    eos(read("generation_config.json"))
+    eos(whole.config)
+    eos(text_section(whole.config))
+    eos(whole.json("generation_config.json"))
     return ids
 
 
@@ -134,9 +127,10 @@ class Shortlist:
 
 def count_tokens(model, files, chunk=1 << 20):
     """Counts by id (a list, one count an id of the tokenizer's vocabulary) of the text files `files` tokenized with
-    the model folder's tokenizer.json (the `tokenizers` library), read `chunk` characters at a time."""
+    the model's tokenizer.json (the `tokenizers` library), read `chunk` characters at a time."""
+    from crit_core.model import open_model
     from tokenizers import Tokenizer
-    tokenizer = Tokenizer.from_file(str(Path(model) / "tokenizer.json"))
+    tokenizer = Tokenizer.from_str(open_model(model).files.read("tokenizer.json").decode("utf-8"))
     counts = [0] * tokenizer.get_vocab_size(with_added_tokens=True)
     for name in files:
         with open(name, encoding="utf-8", errors="replace") as text:

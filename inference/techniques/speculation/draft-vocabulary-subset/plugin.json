@@ -11,7 +11,8 @@
     "cuda"
   ],
   "provides": [
-    "draft:device"
+    "draft:device",
+    "captures:drafter"
   ],
   "needs": [
     "draft:head",
@@ -26,7 +27,8 @@
       "type": "int",
       "default": 1024,
       "min": 1,
-      "max": 1048576
+      "max": 1048576,
+      "description": "rows of the draft head's output matrix a draft computes: the tokens emitted most"
     },
     "refresh": {
       "type": "int",

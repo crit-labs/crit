@@ -14,6 +14,8 @@ except ImportError:
     torch = transformers = None
 
 from crit import fit
+from crit_core.model import open_model
+from support import layouts
 
 # A probe result of a 24 GB device, as crit eval probe writes one
 DEVICE = {"backend": "cuda", "device": "Test GPU", "compute_capability": "8.9", "bandwidth_gbs": 1000.0,
@@ -26,24 +28,30 @@ def safetensors_bytes(header):
     return len(raw).to_bytes(8, "little") + raw
 
 
+def hosted(files, asked=()):
+    """headers_only's fetch of a repository whose files `files(name)` gives (None: no such file); each read is appended
+    to `asked`, (name, its Range header)."""
+    def fetch(url, headers=None):
+        name = url.split("/resolve/", 1)[1].split("/", 1)[1]
+        if asked != ():
+            asked.append((name, (headers or {}).get("Range")))
+        data = files(name)
+        if data is None:
+            import urllib.error
+            raise urllib.error.HTTPError(url, 404, "missing", {}, None)
+        if headers and "Range" in headers:
+            start, end = (int(x) for x in headers["Range"].split("=")[1].split("-"))
+            return data[start:end + 1]
+        return data
+    return fetch
+
+
 class HeadersOnlyTests(unittest.TestCase):
     def test_a_repository_is_its_config_and_each_shards_header_read_by_ranges(self):
         header = {"model.embed_tokens.weight": {"dtype": "BF16", "shape": [8, 4], "data_offsets": [0, 64]}}
         files = {"config.json": b'{"model_type": "llama"}', "model.safetensors": safetensors_bytes(header) + b"\0" * 64}
-        asked = []
-
-        def fetch(url, headers=None):
-            name = url.rsplit("/", 1)[1]
-            asked.append((name, (headers or {}).get("Range")))
-            if name not in files:
-                import urllib.error
-                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
-            data = files[name]
-            if headers and "Range" in headers:
-                start, end = (int(x) for x in headers["Range"].split("=")[1].split("-"))
-                return data[start:end + 1]
-            return data
-
+        asked = [("", None)]
+        fetch = hosted(files.get, asked)
         with tempfile.TemporaryDirectory() as directory:
             folder = fit.headers_only("owner/model@abc", Path(directory), fetch)
             self.assertEqual((folder / "model.safetensors").read_bytes(), safetensors_bytes(header) + b"\0" * 64,
@@ -54,12 +62,26 @@ class HeadersOnlyTests(unittest.TestCase):
             self.assertEqual(fit.headers_only("owner/model@abc", Path(directory), fetch), folder)
             self.assertEqual(asked, [], "a fetched repository is read from the cache")
 
+    def test_a_repository_whose_shards_and_quantization_config_lie_apart_is_described_as_its_folder_is(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model = layouts.write(Path(directory, "model"), "shards in a subfolder", "hf_quant_config.json")
+
+            def read(name):
+                return (model / name).read_bytes() if (model / name).is_file() else None
+            fetched = open_model(fit.headers_only("owner/model", Path(directory, "cache"), hosted(read)))
+            whole = open_model(model)
+            self.assertEqual({name: (t.dtype, t.shape) for name, t in fetched.tensors.items()},
+                             {name: (t.dtype, t.shape) for name, t in whole.tensors.items()})
+            self.assertEqual(fetched.quantization, whole.quantization)
+            self.assertEqual({base: m.format for base, m in fetched.matrices.items()},
+                             {base: m.format for base, m in whole.matrices.items()})
+
     def test_a_folder_named_as_crit_pull_lays_it_out_names_its_repository(self):
         self.assertEqual(fit.repository_of(Path("/m/owner--Model-1.5-NVFP4@abc123")), "owner/Model-1.5-NVFP4")
         self.assertIsNone(fit.repository_of(Path("/m/model")))
 
-    def test_a_name_that_is_neither_a_folder_nor_a_repository_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "no checkpoint folder"):
+    def test_a_name_that_is_neither_a_checkpoint_nor_a_repository_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no checkpoint and no Hugging Face repository"):
             fit.headers_only("not a model", Path("."), None)
 
 
@@ -92,6 +114,22 @@ class FitTests(unittest.TestCase):
         self.assertIn("not forecasts", text)
         self.assertIn("crit-hub o/e", text)
 
+    def test_a_model_that_writes_canvases_is_priced_a_canvas_a_pass(self):
+        import shutil
+        plain = fit.fit(self.model, DEVICE, {}, context=2048)["decode"]["device"]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            model = Path(directory) / "model"
+            shutil.copytree(self.model, model)
+            config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+            (model / "config.json").write_text(json.dumps({**config, "canvas_length": 256}), encoding="utf-8")
+            (model / "generation_config.json").write_text(json.dumps({"max_denoising_steps": 8}), encoding="utf-8")
+            report = fit.fit(model, DEVICE, {}, context=2048)
+        self.assertEqual(report["canvas"], {"tokens": 256, "passes": 8})
+        row = report["decode"]["device"]
+        self.assertGreaterEqual(row["floor_ms"], plain["floor_ms"])
+        self.assertGreater(row["tok_s"], 0)
+        self.assertIn("a pass over a canvas of 256 tokens", "\n".join(fit.render(report)))
+
     def test_the_cli_reads_the_device_named_and_says_what_is_missing(self):
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "device.json"
@@ -99,6 +137,22 @@ class FitTests(unittest.TestCase):
             self.assertEqual(fit.main([str(self.model), "--device", str(probe), "--context", "1024", "--json",
                                        "--project", directory]), 0)
             self.assertEqual(fit.main([str(self.model), "--project", directory]), 1)
+
+    def test_a_lone_gguf_has_its_ceiling_as_a_folder_has(self):
+        import contextlib
+        import io
+        from gguf_writer import gguf_bytes
+        from test_core_source import TENSORS, metadata
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            probe, gguf = Path(directory) / "device.json", Path(directory) / "model-Q8_0.gguf"
+            probe.write_text(json.dumps(DEVICE), encoding="utf-8")
+            gguf.write_bytes(gguf_bytes(metadata("llama"), TENSORS))
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.assertEqual(fit.main([str(gguf), "--device", str(probe), "--context", "64", "--json",
+                                           "--project", directory]), 0)
+            report = json.loads(printed.getvalue())
+            self.assertEqual((report["context"]["fits"], report["placement"]["scenario"]), (64, "fits_device"))
 
 
 if __name__ == "__main__":

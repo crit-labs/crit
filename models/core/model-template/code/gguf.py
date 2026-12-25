@@ -239,10 +239,6 @@ class Entry:
         return self.sources[0].data_begin
 
 
-def _cfg(config):
-    return (config.get("text_config") or config) if isinstance(config, dict) else {}
-
-
 def _permuted_rows(n, heads):
     """The source row of each Hugging Face query or key row: the converter interleaved each head's rotary pairs."""
     import numpy as np
@@ -300,10 +296,11 @@ class GgufCheckpoint:
 
     def __init__(self, path, config, layout=None):
         """layout: the model plugin's layout: its gguf ({general.architecture: entry}) and its draft prefix."""
-        from crit_core.model.gguf import inspect_gguf_model
+        from crit_core.model import open_model
+        from crit_core.model.config import text_section
         from crit_core.model.gguf_blocks import GgufTensors
         self.folder = Path(path)
-        self.model = inspect_gguf_model(path)
+        self.model = open_model(path).weights
         self.arch = self.model.architecture
         layout = dict(layout or {})
         readers = dict(layout.get("gguf") or {})
@@ -316,7 +313,7 @@ class GgufCheckpoint:
         if self.rules.draft is not None and not self.draft:
             raise ValueError(f"model-template: the layout's gguf.{self.arch} names a draft block's parts; the layout "
                              "has no draft prefix")
-        self.config = _cfg(config)
+        self.config = text_section(config or {})
         self.reader = GgufTensors(self.model)
         self.headers = {}
         self._map()
@@ -690,27 +687,5 @@ class GgufMatrices:
         return (self._entry(base + "0.gate_proj").dtype, self._entry(base + "0.down_proj").dtype)
 
 
-def is_gguf(path):
-    """Whether `path` is a GGUF model (a .gguf file, or a folder with one and no safetensors)."""
-    from crit_core.model.gguf import SUFFIX, find_gguf
-    path = Path(path)
-    if path.is_file():
-        return path.suffix == SUFFIX
-    return path.is_dir() and not any(path.glob("*.safetensors")) and find_gguf(path) is not None
-
-
-def generation_ends(path):
-    """The end tokens of a GGUF's derived generation_config.json (Core's derivation from its metadata), or None."""
-    import json
-    from crit_core.model import open_model
-    try:
-        found = json.loads(open_model(path).files.read("generation_config.json")).get("eos_token_id")
-    except (OSError, ValueError, KeyError):
-        return None
-    if found is None:
-        return None
-    return sorted(set(found if isinstance(found, list) else [found]))
-
-
-__all__ = ["COMMON", "GgufCheckpoint", "GgufMatrices", "OUTSIDE", "TRANSFORMS", "config_size", "generation_ends",
-           "is_gguf", "placed_name", "rules_of"]
+__all__ = ["COMMON", "GgufCheckpoint", "GgufMatrices", "OUTSIDE", "TRANSFORMS", "config_size", "placed_name",
+           "rules_of"]

@@ -115,6 +115,32 @@ def test_prompt_chunks_of_512_wide_heads_match_float64_attention(kind):
             assert torch.equal(both[start:start + count], alone), (window, start)
 
 
+@pytest.mark.parametrize("kind", ["bf16", "fp8:row", "int8"])
+@pytest.mark.parametrize("d,flash", [(512, False), (128, False), (128, "cuda")])
+def test_a_visible_prompt_chunk_sees_itself_whole_and_a_window_before_it(kind, d, flash):
+    """prefill(..., visible=True): every token of the chunk sees the whole chunk (its rows fresh) and the positions
+    before it, the last window - 1 of them under a sliding window."""
+    hq, hkv, T, at = 8, 2, 100, 200
+    cache = Cache(kind, hkv, d, d, 16, [300])
+    q = _q(T, hq, d, 4).to(torch.bfloat16)
+    g = torch.Generator().manual_seed(9)
+    fk, fv = (torch.randn(T, hkv, d, generator=g).to(dev).to(torch.bfloat16) for _ in range(2))
+    keys, values = cache.rows(0, at + T)
+    keys, values = torch.cat([keys[:at], fk.double()]), torch.cat([values[:at], fv.double()])
+    for window in (0, 64):
+        out = pk.prefill(q, cache.k, cache.v, kind, cache.tables[0], at, 16, key_scales=cache.ks, value_scales=cache.vs,
+                         multipliers=cache.multipliers, sliding=window, fresh=(fk, fv), visible=True, flash=flash,
+                         **({"splits": 1} if flash else {}))
+        before = torch.arange(at + T, device=dev) >= (at - window + 1 if window else 0)
+        for t in (0, 37, T - 1):
+            want, _ = reference(q[t].double(), keys, values, before, d ** -0.5,
+                                torch.full((hq,), float("-inf"), device=dev))
+            torch.testing.assert_close(out[t].double(), want, atol=8e-3, rtol=2e-2)
+    with pytest.raises(ValueError, match="visible"):
+        pk.prefill(q, cache.k, cache.v, kind, cache.tables[0], at, 16, key_scales=cache.ks, value_scales=cache.vs,
+                   multipliers=cache.multipliers, visible=True)
+
+
 def test_the_cuda_and_flash_structures_still_refuse_512():
     cache = Cache("bf16", 1, D, D, 16, [40])
     q = _q(2, 8, D, 1)

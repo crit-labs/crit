@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from support.runs import ROOT, RunFixture, with_plugins
-from crit.run import store as run_store
+from crit.run import events, store as run_store
 from crit.run.records import digest, inventory, read_json
 
 
@@ -116,8 +116,8 @@ class PackagePublicationTests(RunFixture, unittest.TestCase):
 
     def test_committed_package_retry_preserves_bytes_and_rejects_changed_input(self):
         candidate_id, source = self.prepare()
-        with patch.object(self.store, "_refresh", side_effect=OSError("injected projection failure")):
-            with self.assertRaisesRegex(OSError, "injected projection failure"):
+        with patch.object(events, "append", side_effect=OSError("injected event failure")):
+            with self.assertRaisesRegex(OSError, "injected event failure"):
                 self.publish(candidate_id, source)
         folder = self.directory / "candidates" / candidate_id / "package"
         retained = inventory(folder)

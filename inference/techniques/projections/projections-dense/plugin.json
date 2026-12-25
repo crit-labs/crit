@@ -13,7 +13,9 @@
   "provides": [
     "rounds:projections",
     "projections:lanes",
-    "packed:projections"
+    "packed:projections",
+    "captures:projections",
+    "projections:weights"
   ],
   "conflicts": [
     "stored:nvfp4",
@@ -66,6 +68,18 @@
         "about": "A matmul that does its neighbour's element-wise work in its own launch (crit_plugins.fused): a prologue makes the activations as it loads them, an epilogue finishes the outputs, each output with the bits of the separate calls (the norms plugin's call, where that plugin lists the hook in its `fusable`). matmul takes prologue=NAME (silu_mul, gelu_mul, gelu_tanh_mul: x [tokens][2K], gates then values) or epilogue=(NAME, *arguments) (silu_gates, rank, divisor, scale -> (y, w)), only where fuses() says so, and refuses it elsewhere",
         "methods": {
           "fuses": "fuses(matrix, hook, rows, prompt) -> bool: whether a matmul of `rows` rows in that phase takes the hook (crit_plugins.fused.HOOKS) in its own launch"
+        }
+      },
+      "projections:weights": {
+        "about": "What the products read, for a captured round that reads weights ahead of the products that multiply by them (crit_plugins.read_ahead): Core asks after each product of a round it captures",
+        "methods": {
+          "weights": "weights(matrix) -> [tensor, ...]: the tensors a decode product of the matrix reads from end to end, in the order it reads them"
+        }
+      },
+      "projections:call-rows": {
+        "about": "How many decode rows a call of each matrix takes: Core cuts a step's decode rows into calls for each matrix by it (crit_plugins.row_groups), where without the fact every matrix takes the facts' row_invariance rows a call",
+        "methods": {
+          "call_rows": "call_rows(matrix) -> int: the most rows a decode call (prompt False) of the matrix takes, each row's bits those of the row alone; the same for the matrix's life. Core makes no call of fewer than 8 rows for its sake (crit_plugins.device.DECODE_ROWS)"
         }
       },
       "projections:lanes": {

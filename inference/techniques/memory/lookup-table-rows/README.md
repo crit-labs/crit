@@ -110,16 +110,17 @@ the device; the copy, host node and copy above are the graph asking the host for
 but the stream waits for the reads: rows the host knows ahead (the pending tokens, the next prompt chunk) belong in
 `prefetch` so the host node only copies them.
 
-**Into the device.** Gather each step's rows into a `StagingRing` slot over pinned host memory, copy the slot to the device on the step's stream, and record an event after
-the copy; the ring's `finished(slot)` is `cudaEventQuery` on that event, so a slot is overwritten only after its copy
-has read it. Two or three slots let the next step's gather run while the current copy is in flight.
+**An engine that stages rows itself** gathers each step's rows into a slot of pinned host memory, copies the slot to
+the device on the step's stream and records an event after the copy, so a slot is overwritten only after its copy has
+read it (`cudaEventQuery`). Two or three slots let the next step's gather run while the current copy is in flight. The
+device form above does this with its `ring` sets.
 
 ## What the engine supplies
 
 - The table's layout: file, offset, row count and row size, including any per-row scales stored beside the codes.
 - The row ids per token (token ids, or hashed n-gram ids from the model's own hashing).
-- Where gathered rows go next and their arithmetic: the pinned memory behind the `StagingRing`, the device copy
-  and the event its `finished` test reads.
+- Where gathered rows go next and their arithmetic: for an engine that stages rows itself, the pinned slots, the
+  device copy and its event.
 - The worker count and cache size, measured on the target disk.
 
 ## Worked example
@@ -161,5 +162,5 @@ so a warm table can approach memory speed.
 
 [Python fixtures](../../../../tests/test_techniques.py) check request order, duplicate rows, cache hits and eviction,
 counters, rows outside the table, a file shorter than the table and short reads, and prefetched rows per token, each
-ticket's rows handed out once, a failed read raised in its wait. The native fixture runs 40 draft tokens of 16 rows
-through `RowPrefetch` (they share batches) and checks every row. None measure a disk.
+ticket's rows handed out once, a failed read raised in its wait. The plugin's own tests ([tests](tests)) check the
+device form and the native reader. None measure a disk.

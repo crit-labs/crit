@@ -191,10 +191,6 @@ class CompileGuardTests(unittest.TestCase):
         self.assertEqual(found.stdout.strip().splitlines()[-1:], ["hooked"], found.stderr[-3000:])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TritonKeyTests(unittest.TestCase):
     def test_triton_key_is_kept_while_its_files_are_unchanged(self):
         # Triton's key of its own files is computed once and kept in crit's cache: a later process reads it back,
@@ -228,3 +224,7 @@ class TritonKeyTests(unittest.TestCase):
                     self.assertEqual(cache.triton_key(), "3.0-key")
                     self.assertEqual(cache.triton_key(), "3.0-key")
                 self.assertEqual(len(calls), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

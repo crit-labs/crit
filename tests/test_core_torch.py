@@ -13,9 +13,22 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 for _folder in ("inference/core/python", "tests"): sys.path.insert(0, str(ROOT / _folder))
 from crit_core.model import TorchFileError, inspect_torch, inspect_torch_model, open_model  # noqa: E402
+from crit_core.model import safetensors  # noqa: E402
 from torch_writer import Call, Global, pickle_bytes, tensor_call, torch_bytes  # noqa: E402
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
+
+
+class DtypeTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_TORCH, "torch is not installed")
+    def test_torch_names_each_dtype_both_have(self):
+        import torch
+        for name in safetensors.TORCH_NAMES:
+            dtype = safetensors.torch_dtype(name)
+            self.assertEqual((safetensors.dtype_name(dtype), dtype.itemsize * 8), (name, safetensors.DTYPE_BITS[name]))
+        self.assertIsNone(safetensors.torch_dtype("F4"))
+        with self.assertRaisesRegex(ValueError, "no dtype for torch.complex64"):
+            safetensors.dtype_name(torch.complex64)
 
 
 class TorchReaderTests(unittest.TestCase):

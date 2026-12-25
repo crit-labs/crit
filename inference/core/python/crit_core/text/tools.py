@@ -9,7 +9,7 @@ supplies it as a `ToolFormat` (its parse function and markers) on `crit_core.ser
 instead of registering it here, so crit carries no model-specific parser; `ToolReply` assembles the calls for it.
 
 `ToolReply` streams a call as the model writes it when its format reads an unfinished block (`ToolFormat.stream`;
-both registered formats do): the call's id and name as soon as the name is written, then its arguments as they
+every registered format does): the call's id and name as soon as the name is written, then its arguments as they
 become certain, so a client sees the call from its first tokens, not when its block closes. From then on the block
 is that call: one that closes without parsing, or that the model ends its reply inside, fails the reply, and a reply
 cut by its output limit inside it keeps the call with the arguments written so far, as OpenAI's API returns a call
@@ -27,6 +27,8 @@ decoding to it makes the model call: tool_choice "required" or a named function.
 - "name-args": [TOOL_CALLS]NAME[ARGS]{...}, one call after another, with no closing marker: a call runs to the next
   [TOOL_CALLS] or the end of the reply (bracketed tool-call markers, usually special tokens). Its
   arguments are one JSON object, a call that repeats a key is no call, and it streams from its name on.
+- "named-braces": <|tool_call>call:NAME{key:VALUE,...}<tool_call|>, bare keys and strings between <|"|> markers
+  (braced.py). It streams its name, then its arguments when the block closes, and has no call grammar yet.
 """
 import json
 import re
@@ -34,6 +36,7 @@ import uuid
 from typing import Callable, NamedTuple
 
 from ..jsonfile import reject_constant as _reject_constant, unique_pairs as _unique
+from . import braced
 from .errors import TextError
 from .markers import MarkerBuffer, marker_ids
 
@@ -391,7 +394,8 @@ def _name_args_call(grammar, function):
 
 # name: (detect(template source), parse(block body, {function name: function spec}) -> (name, arguments) | None,
 #        opening marker, closing marker, stream(unfinished block body, functions) -> (name, arguments start) | None,
-#        (call(_Grammar, function spec) -> one call block's production, the strings no text or string in it holds),
+#        (call(_Grammar, function spec) -> one call block's production, the strings no text or string in it holds) or
+#        None: no grammar writes the syntax,
 #        the other literal markers the syntax writes inside calls)
 # A closing marker of None: a block runs to the next opening marker or the end of the reply.
 FORMATS = {
@@ -401,6 +405,8 @@ FORMATS = {
                     _json_object, OPEN, CLOSE, _json_object_stream, (_json_object_call, (CLOSE,)), ()),
     "name-args": (lambda source: CALLS in source and ARGS in source,
                   _name_args, CALLS, None, _name_args_stream, (_name_args_call, (CALLS,)), (ARGS,)),
+    "named-braces": (lambda source: braced.OPEN in source and braced.CLOSE in source,
+                     braced.parse, braced.OPEN, braced.CLOSE, braced.stream, None, (braced.QUOTE,)),
 }
 
 
@@ -470,9 +476,9 @@ def call_grammar(format, tools, choice="required", parallel=True, *, reasoning=N
     parameters schema as far as its structure goes (declared properties in their order, the required ones always,
     types, enums), and no text or string in a call holds a marker that would end its block early. `reasoning`, the
     (opening, closing) reasoning markers (ASCII), lets the model think before it calls; with `opened` the generation
-    prompt ends with the opening marker, so the reply starts inside the reasoning. None for a format crit does not
-    register (a package's own ToolFormat): it cannot write that syntax."""
-    if not isinstance(format, str) or format not in FORMATS:
+    prompt ends with the opening marker, so the reply starts inside the reasoning. None for a format without a
+    grammar (a package's own ToolFormat, a registered one that has none): it cannot write that syntax."""
+    if not isinstance(format, str) or format not in FORMATS or FORMATS[format][5] is None:
         return None
     call, forbidden = FORMATS[format][5]
     named = choice["function"]["name"] if isinstance(choice, dict) else None

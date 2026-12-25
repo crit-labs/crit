@@ -22,7 +22,7 @@ from triton.language.extra import libdevice
 
 from crit_kcore import attention_softmax as asm
 from crit_kcore import epilogue, formats
-from crit_kcore.load import gdc_launch_dependents, gdc_wait   # programmatic dependent launch
+from crit_kcore.load import gdc_relay   # programmatic dependent launch
 
 
 @triton.jit
@@ -170,15 +170,6 @@ def _derived_scores(qrow, live, vrow, frow, onp, isf, rsc, pos, dt_ptr, eps, BLO
     return s
 
 
-@triton.jit
-def _dependent(PDL: tl.constexpr):
-    """A programmatic dependent's start (PDL 1, the launch's launch_pdl): wait for the kernel before it in the stream
-    (its writes visible), then let the next kernel start its programs, which wait the same way. Speed only."""
-    if PDL != 0:
-        gdc_wait()
-        gdc_launch_dependents()
-
-
 # -- round slots ------------------------------------------------------------------------------------------------------
 @triton.jit(do_not_specialize=["n", "per"],   # a round's positions; its slots, rows and positions: slices of a round's
             do_not_specialize_on_alignment=["slot_ptr", "row_ptr", "pos_ptr"])
@@ -186,8 +177,8 @@ def _round_slots_kernel(cap_ptr, table_ptr, slot_ptr, row_ptr, pos_ptr, out_ptr,
                         page, dump_slot, HAS_ROWS: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0):
     """Each position's KV slot through its round slot's page table: page * table[slot][position // page] + position %
     page where 0 <= position < the slot's capacity, else the dump page's first slot (round_slots). Position i takes
-    entry i // per of the slots (of the rows with HAS_ROWS). PDL: _dependent."""
-    _dependent(PDL)
+    entry i // per of the slots (of the rows with HAS_ROWS). PDL: gdc_relay."""
+    gdc_relay(PDL)
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = i < n
     entry = i // per
@@ -212,8 +203,8 @@ def _write_kernel(k_ptr, v_ptr, slot_ptr, kp_ptr, vp_ptr, ks_ptr, vs_ptr, stride
                   k_div, v_div, HKV: tl.constexpr, D: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr,
                   KIND: tl.constexpr, PDL: tl.constexpr = 0):
     """One token's KV head (axis 1: keys 0..HKV-1, values HKV..2HKV-1) into its slot; a slot below 0 is skipped. PDL:
-    _dependent."""
-    _dependent(PDL)
+    gdc_relay."""
+    gdc_relay(PDL)
     t = tl.program_id(0)
     head = tl.program_id(1)
     slot = tl.load(slot_ptr + t).to(tl.int64)
@@ -635,7 +626,7 @@ def _sparse_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, trow_ptr, start
     sequence, ascending then -1) are not walked: they see nothing, so a tile of them left the partials as they were
     (p 0, alpha 1), and a decode row of 60 positions walked a 513-entry list's 65 tiles. Writes partials for every b
     below the list's tile count, empty ones included."""
-    _dependent(PDL)
+    gdc_relay(PDL)
     b = tl.program_id(0)
     kvh = tl.program_id(1)
     rc = tl.program_id(2)
@@ -719,8 +710,8 @@ def _merge_kernel(po_ptr, pm_ptr, pl_ptr, out_ptr, lse_ptr, start_ptr, count_ptr
     log-sum-exp). The loop takes CHUNK_P partitions a turn (their loads issued together), each folded in order, so a
     column's bits are the fused window kernel's too. SINKS: the head's sink logit folded in last. GATE: the output
     row, rounded to its dtype, times sigmoid of the token's gate row (gate_ptr, strides stride_gt and stride_gh, unit
-    stride in the row) as _gate_kernel does it. PDL: _dependent."""
-    _dependent(PDL)
+    stride in the row) as _gate_kernel does it. PDL: gdc_relay."""
+    gdc_relay(PDL)
     c = tl.program_id(0)
     h = tl.program_id(1)
     r = tl.program_id(2)
@@ -769,8 +760,8 @@ def _gate_kernel(out_ptr, gate_ptr, stride_ot, stride_oh, stride_gt, stride_gh, 
                  PDL: tl.constexpr = 0):
     """Program (token, query head): the output row times sigmoid of its gate row, in place, in FP32 (the kernel core's
     act_mul with the sigmoid, fused-norms' sigmoid_mul's arithmetic) and rounded to the output's dtype: attend's gate
-    where the launch writing the output has no merge to take it. PDL: _dependent."""
-    _dependent(PDL)
+    where the launch writing the output has no merge to take it. PDL: gdc_relay."""
+    gdc_relay(PDL)
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     dv = tl.arange(0, DV)
@@ -791,7 +782,7 @@ def _prefill_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, out_ptr, lse_p
                     INT8_QK: tl.constexpr, LSE: tl.constexpr, POS_T: tl.constexpr, FRESH: tl.constexpr,
                     FIRST_T: tl.constexpr, SINKS: tl.constexpr, DERIVE: tl.constexpr = False,
                     DW: tl.constexpr = False, ROT: tl.constexpr = 0, map_ptr=None, meta_ptr=None, tab_stride=0,
-                    RAGGED: tl.constexpr = False):
+                    RAGGED: tl.constexpr = False, VISIBLE: tl.constexpr = False):
     """Program (query block, query head): a chunk of one sequence's queries at positions pos0.. over its positions
     [0, own], causal: through its page table, or with FRESH the positions before `first` through it and the chunk's
     own from `first` on from its fresh keys and values (fk_ptr, fv_ptr: [T][HKV][D] in the queries' dtype, as the
@@ -801,7 +792,8 @@ def _prefill_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, out_ptr, lse_p
     derived from the value rows (pages or fresh) at their positions (_derived_keys; tables in ks_ptr, eps in k_mult).
     RAGGED: several sequences' chunks in one launch, program 0's index a block of one of them (map_ptr [blocks][2]
     int32: the row, its block; meta_ptr [rows][4] int64: first token, tokens, first position, first fresh position;
-    row r's table at tab_ptr + r tab_stride): each block the program the row's own launch gives it, the same bits."""
+    row r's table at tab_ptr + r tab_stride): each block the program the row's own launch gives it, the same bits.
+    VISIBLE: a span: every query sees what the chunk's last one does, the whole chunk among it."""
     mb = tl.program_id(0)
     head = tl.program_id(1)
     if RAGGED:
@@ -834,15 +826,15 @@ def _prefill_kernel(q_ptr, k_ptr, v_ptr, ks_ptr, vs_ptr, tab_ptr, out_ptr, lse_p
         qf = qf / qs[:, None]
         qi = tl.where(qf >= 0, qf + 0.5, qf - 0.5).to(tl.int8)
         qs = qs * sm_scale
-    qpos = pos0 + rows
+    qpos = pos0 + (rows * 0 + T - 1 if VISIBLE else rows)
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
-    end = tl.minimum(pos0 + (mb + 1) * BLOCK_M, pos0 + T)
+    end = pos0 + T if VISIBLE else tl.minimum(pos0 + (mb + 1) * BLOCK_M, pos0 + T)
     paged = tl.minimum(tl.maximum(first0, pos0), end) if FRESH else end      # the positions read from the pages
     lo = 0
     if win > 0:   # the tile's lowest position seen, rounded down to a block
-        lo = tl.maximum(pos0 + mb * BLOCK_M - win + 1, 0) // BLOCK_N * BLOCK_N
+        lo = tl.maximum(pos0 + (T - 1 if VISIBLE else mb * BLOCK_M) - win + 1, 0) // BLOCK_N * BLOCK_N
     for n0 in range(lo, paged, BLOCK_N):
         n = n0 + tl.arange(0, BLOCK_N)
         nm = n < paged

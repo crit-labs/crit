@@ -15,7 +15,8 @@
     "draft:head-device"
   ],
   "provides": [
-    "draft:device"
+    "draft:device",
+    "captures:drafter"
   ],
   "sources": {
     "mtp": "../mtp-decode/code"

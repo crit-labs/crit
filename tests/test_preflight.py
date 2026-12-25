@@ -11,11 +11,13 @@ import unittest
 from unittest import mock
 
 import support.runs  # noqa: F401 - the product folders on sys.path
+from support import layouts
 from support.tiny_checkpoints import checkpoint
 from crit.preflight import candidate, cut, plan, records
 from crit.preflight import run as preflight_run
 from crit.run.served import smoke_lower
 from crit.run.store import RunStore
+from crit_core.model import open_model
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTEXT = 131072
@@ -200,7 +202,7 @@ class CutTests(unittest.TestCase):
             draft = cut.cut(Tiny.get("draft"), Path(folder, "draft"), draft_prefixes=("mtp.",))
             self.assertEqual(draft["layers"], [0, 1, 2, 3])   # one full layer in four: the whole period
             self.assertIn("mtp.safetensors", draft["linked"])   # kept whole under its own names: the same file
-            self.assertTrue(any(name.startswith("mtp.") for name in cut.tensor_names(Path(folder, "draft"))))
+            self.assertTrue(any(name.startswith("mtp.") for name in open_model(Path(folder, "draft")).tensors))
             dense = cut.cut(Tiny.get("dense"), Path(folder, "dense"))
             self.assertEqual(dense["layers"], [0])
             self.assertEqual(json.loads(Path(folder, "dense", "config.json").read_text())["num_hidden_layers"], 1)
@@ -282,18 +284,17 @@ class RecordTests(Runs, unittest.TestCase):
             weights.write_bytes(b"GGUF")
             self.assertIsNone(records.brief(folder, weights))
 
-    def test_a_checkpoint_whose_index_names_shards_in_a_subfolder_is_cut(self):
-        # Some releases keep their shards in a subfolder the index names, beside config.json; the cut reads them there.
+    def test_a_checkpoint_that_is_gone_unfinished_or_damaged_takes_no_step_and_its_preflight_says_why(self):
         with tempfile.TemporaryDirectory() as folder:
-            model = Path(folder, "model")
-            (model / "weights").mkdir(parents=True)
-            (model / "config.json").write_text("{}", encoding="utf-8")
-            self.assertFalse(records.cuttable(model))
-            (model / "weights" / "part-1.safetensors").write_bytes(b"")
-            (model / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": {"lm_head.weight": "weights/part-1.safetensors"}}), encoding="utf-8")
-            self.assertTrue(records.cuttable(model))
-            self.assertEqual(cut.shards(model), ["weights/part-1.safetensors"])
+            model = layouts.describe(Path(folder, "model"), {"config.json": layouts.CONFIG})
+            for path in (Path(folder, "gone"), model):   # no weights yet
+                self.assertFalse(records.cuttable(path))
+            with self.assertRaisesRegex(ValueError, "is no folder of safetensors weights with a config.json"):
+                cut.checkpoint(model)
+            (model / "model.safetensors").write_bytes(b"")
+            self.assertIsNone(records.brief(folder, model))
+            with self.assertRaisesRegex(ValueError, "model.safetensors"):
+                cut.cut(model, Path(folder, "cut"))
 
 
 class PreflightTests(Runs, unittest.TestCase):
@@ -348,7 +349,7 @@ class PreflightTests(Runs, unittest.TestCase):
         self.assertTrue((built / "runs.json").is_file())
         self.assertEqual(served_caches, [str(built / "plugin-cache")])
         self.assertEqual(store.next(run["run_id"])["step"], "recon")
-        self.assertEqual(json.loads((root / "state.json").read_text())["candidates"], [])   # nothing else recorded
+        self.assertEqual(store.get(run["run_id"])["candidates"], [])   # nothing else recorded
 
     def test_the_candidates_run_and_plugin_cache_are_keyed_by_crits_code_and_the_selection(self):
         # A preflight after a new crit commit reused the candidate an earlier commit packaged (runs.json keyed by the
@@ -414,6 +415,27 @@ class FloorTests(unittest.TestCase):
             scenarios.in_load(report, "p/", SimpleNamespace(current=None), 0, {"decode"},
                               scenarios.Sizes(context=4096), floors=floors)
         return {item["scenario"]: item for item in report.items}["p/decode_rate"]
+
+    def test_a_loads_pressure_and_cache_go_to_the_engines_host(self):
+        from crit.preflight import scenarios
+        from crit.run import served
+        from crit_core.engine import PLUGIN_CACHE
+        from crit_plugins.memory import BALLAST
+        asked = []
+
+        def serve(store, run_id, candidate_id, ready, variables, **options):
+            asked.append((variables, options["check"]))
+            ready("the Served", 8123)
+            raise ValueError("no engine here")
+        report = self.report()
+        with mock.patch.object(served, "serve", serve), mock.patch.object(scenarios, "in_load") as in_load, \
+                mock.patch.object(scenarios.traceback, "print_exc"):
+            for options in ({}, {"leave": 5, "plugin_cache": ""}):
+                scenarios.load(report, None, "run", "candidate", "p/", {"short"}, scenarios.Sizes(context=4096),
+                               **options)
+        self.assertEqual(asked, [({}, True), ({BALLAST: "leave:5", PLUGIN_CACHE: ""}, True)])
+        self.assertEqual(in_load.call_args.args[2:4], ("the Served", 8123))
+        self.assertEqual({item["scenario"]: item["state"] for item in report.items}["p/load"], "failed")
 
     def test_the_decode_rate_is_the_best_replys_and_fails_under_the_floor(self):
         from crit.preflight.scenarios import DECODE_TOKENS, Floors

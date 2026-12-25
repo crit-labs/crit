@@ -14,7 +14,8 @@
     "kv:sliding",
     "rounds:kv_cache",
     "packed:kv_cache",
-    "prompts:kv_cache"
+    "prompts:kv_cache",
+    "captures:kv_cache"
   ],
   "devices": [
     "cuda",

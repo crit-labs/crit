@@ -133,10 +133,10 @@ class HyperStreams:
             comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
         return pre, post, comb
 
-    def _input(self, streams, pre, norm, block, ctx):
+    def _input(self, streams, pre, norm):
         """The block's input rows: RMSNorm(sum_s pre_s stream_s), the sum in FP32 rounded to the streams' dtype."""
         collapsed = (pre[..., None] * streams).sum(dim=1).to(streams.dtype)
-        return self.m._norm(collapsed, norm, **ctx.quantize(*getattr(block, "reads", ())))
+        return self.m._norm(collapsed, norm)
 
     def _join(self, streams, out, post, comb):
         """post_s * out + sum_r comb_rs stream_r, as the reference's BF16 product and matmul: each product of 16-bit
@@ -151,7 +151,7 @@ class HyperStreams:
 
     def _block(self, streams, mix, block, ctx):
         pre, post, comb = self.weights(streams, mix, ctx)
-        out = block.forward(self._input(streams, pre, mix.norm, block, ctx), ctx)
+        out = block.forward(self._input(streams, pre, mix.norm), ctx)
         return self._join(streams, out, post, comb)
 
     def begin(self, layers, x, ctx):
@@ -233,7 +233,7 @@ class KimiDelta:
         decays = getattr(m.recurrence, "decays_keys", None)
         if not callable(decays):
             raise ValueError(f"glm5next: KDA decays each key row of a state by its own factor, which the recurrence "
-                             f"plugin {type(m.recurrence).__name__} does not (recurrent-state-recovery does)")
+                             f"plugin {type(m.parts['recurrence']).__name__} does not (recurrent-state-recovery does)")
         decays()
         return heads, dim, dim, 3 * heads * dim, kernel, heads
 
@@ -256,7 +256,6 @@ class KimiDelta:
         self.forget_up = m.matrices.load([prefix + "f_b_proj"], "kda_up")
         self.gate_up = m.matrices.load([prefix + "g_b_proj"], "kda_up")
         self.out = m.matrices.load([prefix + "o_proj"], "linear_out")
-        self.reads = [*self.qkv, *self.low, self.beta]
         kernels = []
         for part in ("q", "k", "v"):
             kernel = _tensor(m, f"{prefix}{part}_conv1d.weight").float()
@@ -295,7 +294,7 @@ class KimiDelta:
         q, k, v = (x.reshape(t, heads, dim) for x in torch.split(mixed, [heads * dim] * 3, dim=-1))
         out = m.recurrence.forward(self.layer, q, k, v, decay.contiguous(), beta, states, ctx.batch, m.geometry)
         gated = m.norms.gated_rms_norm(out.reshape(t, heads, dim), gate.reshape(t, heads, dim), self.norm, m.eps,
-                                       activation="sigmoid", out_dtype=h.dtype, **ctx.quantize(self.out))
+                                       activation="sigmoid", out_dtype=h.dtype)
         return ctx.mm(gated.reshape(t, heads * dim), self.out)
 
 
@@ -363,7 +362,6 @@ class LatentIndexed(IndexedAttention):
         up = up.view(self.heads, self.plain + self.values, self.rank)
         self.keys_up, self.values_up = up[:, :self.plain].contiguous(), up[:, self.plain:].contiguous()
         self.o, self.o_bias = m.matrices.load([prefix + "o_proj"], "o"), None
-        self.reads = [self.q_a]
         if m.kv_scales:
             raise ValueError("glm5next: the latent's pages take no static scales (choose kv bf16 or fp8:row)")
         found = self._config(m, spec)

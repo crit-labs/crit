@@ -1,11 +1,13 @@
 """Core's round steps (crit_plugins.rounds.RoundSteps, round_steps.cu): a round's bookkeeping in three kernels writes
 what the driver's torch steps write, every state the same, over random rounds: each width, held, finished, forced and
 narrow rows, stop tokens, counters, the chain accept and a verifier's own; and where they do not run (off CUDA, the
-switch off) a driver runs the torch steps."""
+switch off) a driver runs the torch steps. A round's results reach the host in two halves by turns, each with its
+round's number and times (crit_plugins.round_results), eager and replayed."""
 import os
 from pathlib import Path
 import random
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -25,8 +27,8 @@ WRITTEN = ("pending", "frontier", "allowance", "out_count", "n_emitted", "n_matc
 
 def built():
     """Whether the round steps' extension builds here (a CUDA toolkit and compiler for this device)."""
-    from crit_plugins.rounds import _core_extension
-    return _core_extension("crit_round_steps") is not None
+    from crit_plugins.extensions import core_extension
+    return core_extension("crit_round_steps") is not None
 
 
 def driver(rows, widest, widths, counters, device):
@@ -184,6 +186,111 @@ class SameValuesTests(unittest.TestCase):
             torch.cuda.synchronize()
             for name in WRITTEN:
                 self.assertTrue(torch.equal(getattr(a, name), getattr(b, name)), name)
+
+
+@unittest.skipIf(torch is None, "torch is not installed")
+class RoundResultsTests(unittest.TestCase):
+    """What crit_plugins.round_results promises Core's native rounds and a driver's read()."""
+
+    def results(self, device):
+        from crit_plugins.round_results import RoundResults
+        return RoundResults(torch, torch.device(device), {   # parts of whole and of odd numbers of 8 bytes
+            "block": ((5, 3), torch.long), "logprobs": ((5, 7), torch.float32), "ids": ((5, 1), torch.int32)})
+
+    def a_round(self, seed, rows, device):
+        g = torch.Generator().manual_seed(seed)
+        return {"block": torch.randint(-9, 9, (rows, 3), generator=g).to(device),
+                "logprobs": torch.randn(rows, 7, generator=g).to(device),
+                "ids": torch.randint(0, 99, (rows, 1), generator=g).int().to(device)}
+
+    def check(self, half, results, where):
+        for name, tensor in results.items():
+            self.assertTrue(torch.equal(half[name][:len(tensor)], tensor.cpu()), f"{name}, {where}")
+
+    def test_rounds_that_count_nothing_write_the_first_half(self):
+        found = self.results("cpu")
+        self.assertFalse(found.numbered)
+        for n, rows in enumerate((5, 2, 4)):
+            results, widths = self.a_round(n, rows, "cpu"), torch.arange(4) + n
+            seen = torch.zeros(4, dtype=torch.long)
+            found.publish(results, [(widths, seen)])
+            self.assertIs(found.newest(), found.halves[0])
+            self.check(found.newest(), results, f"round {n}")
+            self.assertTrue(torch.equal(seen, widths))
+        self.assertEqual(found.words.tolist(), [[0, 0, 0]] * 2)
+
+    @unittest.skipUnless(CUDA, "the rounds number their results on a CUDA device")
+    def test_each_round_writes_the_half_the_last_one_did_not(self):
+        if not built():
+            self.skipTest("the round steps' extension does not build here")
+        found, seen = self.results("cuda"), torch.zeros(4, dtype=torch.long).pin_memory()
+        self.assertTrue(found.numbered)
+        for n, rows in enumerate((5, 2, 4, 1, 5), start=1):
+            half, other = found.halves[n % 2], found.halves[(n + 1) % 2]
+            before = {name: (half[name][rows:].clone(), other[name].clone()) for name in half}
+            results, widths = self.a_round(n, rows, "cuda"), torch.arange(4, device="cuda") + n
+            found.publish(results, [(widths, seen)])
+            torch.cuda.synchronize()
+            self.assertEqual(found.words[n % 2].tolist(), [n, 0, 0], "a round that notes no start is not timed")
+            self.assertIs(found.newest(), half)
+            self.check(half, results, f"round {n}")
+            for name, (past, whole) in before.items():
+                self.assertTrue(torch.equal(half[name][rows:], past), f"{name} past round {n}'s rows")
+                self.assertTrue(torch.equal(other[name], whole), f"{name} of the round before round {n}")
+            self.assertTrue(torch.equal(seen, widths.cpu()))
+
+    @unittest.skipUnless(CUDA, "the rounds number their results on a CUDA device")
+    def test_captured_rounds_count_on_from_whichever_ran_last(self):
+        if not built():
+            self.skipTest("the round steps' extension does not build here")
+        found, rounds = self.results("cuda"), {}
+        for rows in (5, 2):   # each row count's round a graph of its own
+            results = self.a_round(rows, rows, "cuda")
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                found.publish(results, [])
+            rounds[rows] = graph, results
+        torch.cuda.synchronize()
+        self.assertEqual(found.words[:, 0].tolist(), [0, 0], "a capture runs nothing")
+        for n, rows in enumerate((5, 5, 2, 5, 2, 2), start=1):
+            graph, results = rounds[rows]
+            for name, tensor in self.a_round(100 + n, rows, "cuda").items():
+                results[name].copy_(tensor)
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(int(found.words[:, 0].max()), n)
+            self.assertIs(found.newest(), found.halves[n % 2])
+            self.check(found.newest(), results, f"round {n}")
+
+    @unittest.skipUnless(CUDA, "the rounds number their results on a CUDA device")
+    def test_a_round_times_itself_and_the_pause_before_it(self):
+        if not built():
+            self.skipTest("the round steps' extension does not build here")
+        from crit_plugins.rounds import RoundSteps
+        rounds = driver(2, 3, (1, 3), (), "cuda")
+        steps, words, graph = RoundSteps.of(rounds), rounds.results.words, torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            steps.start(2)
+            steps.pack(2)
+            rounds.results.publish({"block": rounds.block[:2]}, [])
+        host = []
+        for n in range(1, 5):
+            started = time.perf_counter_ns()
+            graph.replay()
+            torch.cuda.synchronize()
+            host.append((started, time.perf_counter_ns()))
+            number, paused, ran = words[n % 2].tolist()
+            self.assertEqual(number, n)
+            self.assertTrue(0 < ran <= host[-1][1] - started, (n, ran, host))
+            if n == 1:
+                self.assertEqual(paused, 0, "no round before it")
+            else:   # from the end of one round to the start of the next, both inside the host's times around them
+                self.assertTrue(host[-1][0] - host[-2][1] <= paused + 1000 and paused <= host[-1][1] - host[-2][0],
+                                (n, paused, host))
+            time.sleep(0.003)
+        graph.replay(), graph.replay()   # one launched while the last still runs: next to no pause
+        torch.cuda.synchronize()
+        self.assertTrue(0 < words[0][1] < 1_000_000, words.tolist())
 
 
 if __name__ == "__main__":

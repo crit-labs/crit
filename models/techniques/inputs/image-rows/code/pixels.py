@@ -1,12 +1,10 @@
 """An image's bytes as the patches an encoder reads: decoded, resized as the checkpoint's processor config says, cut
 into patches with each patch's place in the image. Host work, no weights: prepare()'s half of image-rows.
 
-The processor config (the checkpoint folder's preprocessor_config.json, else processor_config.json's image_processor)
+The processor config (the checkpoint's preprocessor_config.json, else processor_config.json's image_processor)
 gives the patch size, the most rows an image takes (max_soft_tokens), the pooling kernel, the resampling filter, the
 rescale factor and the normalisation; nothing here is a family's constant."""
-import json
 import math
-from pathlib import Path
 import struct
 import zlib
 
@@ -18,19 +16,14 @@ PNG = b"\x89PNG\r\n\x1a\n"
 MOST_PIXELS = 1 << 26   # an image's decoded pixels: more is refused before it is unpacked
 
 
-def processor_config(folder):
-    """The image processor's settings of the checkpoint in `folder`, over the defaults every processor shares; None
-    where the folder holds none (a checkpoint that takes no images)."""
-    folder = Path(folder)
-    if not folder.is_dir():
-        return None
+def processor_config(whole):
+    """The image processor's settings of a checkpoint, over the defaults every processor shares; None where it has
+    none (a checkpoint that takes no images). whole: its description files (ComposedModel.whole)."""
     for name in PROCESSOR_FILES:
-        path = folder / name
-        if path.is_file():
-            found = json.loads(path.read_text(encoding="utf-8"))
-            found = found.get("image_processor", found) if name == "processor_config.json" else found
-            if isinstance(found, dict) and "patch_size" in found:
-                return {**PROCESSOR, **{key: value for key, value in found.items() if value is not None}}
+        found = whole.json(name) or {}
+        found = found.get("image_processor", found) if name == "processor_config.json" else found
+        if isinstance(found, dict) and "patch_size" in found:
+            return {**PROCESSOR, **{key: value for key, value in found.items() if value is not None}}
     return None
 
 

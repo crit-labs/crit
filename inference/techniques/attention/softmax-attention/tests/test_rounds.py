@@ -194,13 +194,11 @@ class RoundAttentionTests(PluginTestCase):
         def run():
             batch.fill(2, 3, frontier, columns)
             return self.attention.forward(0, q, pool, batch)
-        run()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            out = run()
+        captured, = self.assertCapturesAtOnce(run)   # captures:attention
+        out = captured.output
         for a, b in ((10, 20), (2990, 5), (64, 1500), (1, 2)):
             frontier.copy_(torch.tensor([a, b]))
-            graph.replay()
+            captured.graph.replay()
             self.same(out, run(), (a, b))
             want = self.reference(pool, "a", [a + c for c in range(4)], q[:4])
             torch.testing.assert_close(out[:4].double(), want, atol=1e-2, rtol=2e-2)

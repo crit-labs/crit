@@ -87,7 +87,8 @@ def bindings():
 def runtime():
     """Build Core's native pieces beside crit_core_steps, saying so: its host libraries (crit_plugins.native.
     core_libraries: the host's pool, the device allocator) and its CUDA extensions for this machine's device
-    (crit_plugins.rounds.core_extensions, the rounds' clock and steps; crit_plugins.host.handoff_module). They are
+    (crit_plugins.extensions.core_extensions: the rounds' clock and steps, captured graphs' copies as launches;
+    crit_plugins.host.handoff_module). They are
     Core's, the same for every engine here, so a first start finds them built where it compiled them beside its
     kernels (about 40 s of CPU, nearly all of it torch's headers). A machine without a compiler, a CUDA toolkit or a
     device builds what it can, and says what it left and why; a load builds the rest where it needs it. Returns the
@@ -100,7 +101,7 @@ def runtime():
     except Exception as error:  # noqa: BLE001 - optional: a load builds them where they are missing; said below
         left.append(f"Core's host libraries ({type(error).__name__}: {error})")
     try:
-        from crit_plugins.rounds import core_extensions
+        from crit_plugins.extensions import core_extensions
         found += [name for name, built in core_extensions().items() if built]
         from crit_plugins.host import handoff_module
         handoff_module()

@@ -30,7 +30,7 @@ host's cache (`cache`) and read from there; where no cache can take it, its file
 rows rounded to the held dtype (the facts say why).
 
 A lookup's rows stay valid until `ring` later lookups of the same size: each size has `ring` sets of pinned and device
-buffers, allocated at its first lookup (outside a capture), used in turn.
+buffers, allocated at its first lookup, used in turn.
 
 Inside a captured round the ids of a file table are known only on the device (a round's drafts): the lookup's ids go to
 pinned memory by a copy node, the reader's gather runs as a host node (cudaLaunchHostFunc) and the rows come back by a
@@ -44,6 +44,7 @@ import os
 import threading
 
 from crit_plugins.files import pread, read_into, uncache
+from crit_plugins.memory import lasting
 
 try:
     from . import row_reader, table_encoding
@@ -484,7 +485,8 @@ class _Part:
         `ring` sets in turn, sized by powers of two of rows (SITE_ROWS at least), a lookup using the first n: the
         prompt lengths a server meets share a few sets where each length would keep its own for good."""
         if capturing:
-            self._captured.append(self._set(int(n)))
+            with lasting():
+                self._captured.append(self._set(int(n)))
             return self._captured[-1]
         n = max(SITE_ROWS, 1 << (int(n) - 1).bit_length())
         sites = self._sites.get(n)

@@ -1256,8 +1256,8 @@ def given():
 def weight(kernel_id, root=None):
     """How long a kernel's build compiles, roughly, to start the longest builds first (crit_plugins.kernels.prebuild):
     (its CUDA files, their bytes). A file is one compile, the build's files compile side by side, and a kernel of many
-    files is one whose template copies were split across them (mma-rows: 13 files, 3.5 minutes of compiling a first
-    build). A Triton kernel's build compiles nothing (0, 0)."""
+    files is one whose template copies were split across them (mma-rows: 17 files, about 45 s for a first build). A
+    Triton kernel's build compiles nothing (0, 0)."""
     folder, manifest = find(kernel_id, root)
     sources = [folder / s for s in manifest.get("sources", []) if s.endswith(".cu")]
     return len(sources), sum(s.stat().st_size for s in sources if s.is_file())
@@ -1390,13 +1390,6 @@ def _build_package(kernel_id, folder, manifest, tuning, sweep, swept, archs, roo
             stage.rename(out)
         except OSError:
             shutil.rmtree(stage, ignore_errors=True)
-
-
-def _split_compile():
-    """nvcc's --split-compile: a source's device code optimized on several threads (a kernel file that instantiates
-    every configuration of a tuning table is minutes on one). CRIT_KERNEL_SPLIT threads (default 4; 1: off)."""
-    threads = int(os.environ.get("CRIT_KERNEL_SPLIT", "4") or 1)
-    return [f"--split-compile={threads}"] if threads > 1 else []
 
 
 # The torch and Python headers kernels' bindings include (crit_kcore/torch.cuh's, the torch-ext registration's and the
@@ -1545,7 +1538,9 @@ def _compile(folder, manifest, tuning, sweep, stage, package, verbose, archs=Non
     sources = [str(folder / s) for s in sorted(manifest["sources"], key=lambda s: not s.endswith(".cu"))
                if s not in left_out]
     gencode = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in (archs or [arch])]
-    flags = ["-O3", *gencode, "-DCUDA_KERNEL", *_split_compile()] + manifest.get("cuda_flags", [])
+    # No --split-compile: with it nvcc gives the same source other code from one build to the next (2026-12-24: a kernel
+    # of mma-rows 2.8 or 3.4 us a launch by the build), and a tuning's times would not be its engine's.
+    flags = ["-O3", *gencode, "-DCUDA_KERNEL"] + manifest.get("cuda_flags", [])
     cxx = HOST_FLAGS + manifest.get("cxx_flags", [])
     if platform.system() == "Windows":
         cxx = ["/O2", "/DCUDA_KERNEL"] + manifest.get("cxx_flags", [])

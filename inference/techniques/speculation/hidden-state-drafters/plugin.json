@@ -11,7 +11,8 @@
     "cuda"
   ],
   "provides": [
-    "draft:device"
+    "draft:device",
+    "captures:drafter"
   ],
   "needs": [
     "draft:head",

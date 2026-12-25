@@ -37,7 +37,7 @@ def process_identity(pid):
             return None
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         return boot + ":" + fields[19]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):   # it ended, before the open or between it and the read
         if Path("/proc").is_dir():
             return None
     except (OSError, IndexError):

@@ -69,16 +69,13 @@ class DeviceExpertsTests(PluginTestCase):
             self.skipTest("CUDA graphs")
         experts = self.wide(torch)
         x, ids, w = self.routes(torch, 6, 4, 16, 7)
-        out = experts.forward(2, x, ids, w)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            out = experts.forward(2, x, ids, w)
+        graph, = self.assertCapturesAtOnce(lambda: experts.forward(2, x, ids, w))   # captures:experts
         nx, nids, nw = self.routes(torch, 6, 4, 16, 8)
         x.copy_(nx)
         ids.copy_(nids)
         w.copy_(nw)
-        graph.replay()
-        self.assertTrue(torch.equal(out, experts.forward(2, x.clone(), ids.clone(), w.clone())))
+        graph.graph.replay()
+        self.assertTrue(torch.equal(graph.output, experts.forward(2, x.clone(), ids.clone(), w.clone())))
 
     def test_a_load_after_a_forward_writes_its_expert_in_place(self):
         torch = __import__("torch") if self.device() else None

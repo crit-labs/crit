@@ -41,6 +41,10 @@
       "purpose": "The experts:bundles layout per format, pack from stored tensors, the kernel's layout vector, decoding to operands and row factors"
     },
     {
+      "path": "inference/techniques/experts/grouped-experts/code/prompt_items.py",
+      "purpose": "The items an FP4 prompt call's routes run in on the kernel, and whether its route rows stay in BF16; expert-offload reads it too"
+    },
+    {
       "path": "inference/techniques/experts/grouped-experts/code/fallback.py",
       "purpose": "The grouped experts in torch: per-route gather and exact decode, batched products in fixed chunks, the declared NVFP4 quantizer and SwiGLU, the route-order combine"
     }

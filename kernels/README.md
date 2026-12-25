@@ -1,7 +1,8 @@
 # crit Kernels
 
-Kernels is built like crit itself: a **kernel core** of building blocks and **kernel techniques** made of them, the
-way [Core](../inference/core/README.md) holds what every engine needs and [Inference](../inference/README.md) the techniques.
+Kernels is built like crit itself: a **kernel core** of building blocks and **kernel techniques** made of them, the way
+[Core](../inference/core/README.md) holds what every engine needs and [Inference](../inference/README.md) the
+techniques.
 
 | Layer | What it holds | Where |
 | --- | --- | --- |
@@ -16,21 +17,17 @@ wrote) is mined for mechanisms: a tiling, a pipeline, an MMA layout, a scan algo
 every technique can use becomes a core block, so every template that uses the block gains at once; a new way of
 computing an operation becomes a structure of its technique, with knobs, so every engine's sweep can pick it. The
 sweep's yardstick shows whether a gain is real: the template must match or beat the library it learned from, on the
-engine's device and shapes. A new GPU generation or backend is a core addition, not a rewrite of every kernel.
+engine's device and shapes.
 
-Each technique's speed-only constants (warps, rows a warp owns, tiles, K splits,
-pipeline stages, loads in flight) are knobs. They are source in this folder, one `kernels/techniques/<family>/<id>/` each,
-built and tuned for the engine's device and model; nothing is downloaded and no binary is shipped. A
-kernel is only ever fast for one GPU and one model's shapes, so crit ships the structure and lets the sweep find the
-constants: the know-how that is the same on every GPU lives in the template, what differs per GPU and model is
-measured there. What earlier sweeps measured may travel with a kernel as a [shipped tuning](#shipped-tunings): a
-table per compute capability, used only on GPUs of that capability, so an engine there need not sweep the shapes it
-covers again. Each template is checked against its operation's reference and measured against the best vendor
-or open library at the same arithmetic (its README names the library; in a run, `crit eval status --kernels`). An
-external engine takes a template into its own code: `crit kernels build ID --tuning FILE` builds it and prints the
-package, which it loads with `crit_kernels.build.load`, and `crit kernels sweep` tunes it without any plugin. The
-rest of an engine's arithmetic comes from the [libraries](#libraries) below or from the engine. [Core](../inference/core/README.md) supplies the runtime, [Inference](../inference/README.md) the techniques and
-[Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md) the common checks for the integrated engine.
+**Source, not binaries.** A kernel is only ever fast for one GPU and one model's shapes, so crit ships the structure and
+lets a sweep find the speed-only constants (warps, rows a warp owns, tiles, K splits, pipeline stages, loads in flight),
+the knobs. Each kernel is built and tuned for the engine's device and model; what earlier sweeps measured may travel
+with it as a [shipped tuning](#shipped-tunings). Each is checked against its operation's reference and measured against
+the best vendor or open library at the same arithmetic (its README names the library; in a run, `crit eval status
+--kernels`).
+
+An external engine takes a template into its own code: `crit kernels build ID --tuning FILE` builds it and prints the
+package, which it loads with `crit_kernels.build.load`, and `crit kernels sweep` tunes it without any plugin.
 
 <a id="levels"></a>
 
@@ -54,8 +51,9 @@ level 1 for every engine.
 | `projections` | [decode-gemv](techniques/projections/decode-gemv/README.md) (CUDA GEMVs and gemv-triton, one Triton GEMV for every weight format), [mma-rows](techniques/projections/mma-rows/README.md), [pinned-gemm](techniques/projections/pinned-gemm/README.md), [fixed-tile-gemm](techniques/projections/fixed-tile-gemm/README.md), [fp8-block-rows](techniques/projections/fp8-block-rows/README.md), [exl3-rows](techniques/projections/exl3-rows/README.md) (EXL3 checkpoints at their stored bits), [gguf-rows](techniques/projections/gguf-rows/README.md) (GGUF block formats at their stored bits) |
 | `attention` | [paged-kv-attention](techniques/attention/paged-kv-attention/README.md), [latent-attention](techniques/attention/latent-attention/README.md) (latent (MLA) decode and verify windows over a paged cache of compressed rows), [sparse-indexer](techniques/attention/sparse-indexer/README.md) (a sparse attention's key selection: index heads' weighted ReLU scores, top k by radix select) |
 | `recurrence` | [recurrent-scans](techniques/recurrence/recurrent-scans/README.md) |
-| `experts` | [grouped-experts](techniques/experts/grouped-experts/README.md), [int-block-experts](techniques/experts/int-block-experts/README.md), [topk-routing](techniques/experts/topk-routing/README.md) |
+| `experts` | [grouped-experts](techniques/experts/grouped-experts/README.md), [int-block-experts](techniques/experts/int-block-experts/README.md), [topk-routing](techniques/experts/topk-routing/README.md), [expert-directory](techniques/experts/expert-directory/README.md) (a device expert cache's directory: the plan of a routed layer and its fills), [cpu-routes](techniques/experts/cpu-routes/README.md) (a layer's CPU share joined inside the CUDA stream) |
 | `norms` | [fused-norms](techniques/norms/fused-norms/README.md), [row-ops](techniques/norms/row-ops/README.md) (the row operations between a model technique's products: head clips, small products, sink-gated outputs, summary mixes, gated joins, span attention, grouped dynamic convolutions) |
+| `sampling` | [token-sampling](techniques/sampling/token-sampling/README.md) (Core's sampling law on the device, a speculative round's verify predictions, log-probabilities) |
 | `starters` | [workbench-starter](starters/workbench-starter/README.md) (the workbench's starter matmul) |
 
 ```sh
@@ -64,54 +62,53 @@ crit kernels build ID                                    # build for this GPU wi
 crit kernels sweep ID --model CHECKPOINT --out TUNING    # tune the knobs for a model on this GPU
 crit kernels ship ID --tuning TUNING/ID.json             # merge a finished sweep into the kernel's shipped tuning
 crit kernels gates ID --model CHECKPOINT                 # NaN, repeats, tile edges, FP32 sums, every arch's limits, PDL waits
+crit kernels rank --trace TRACE                          # each kernel's share of an engine's GPU time: sweep those first
 crit kernels report --model A --model B --markdown R.md  # every kernel: gates and speed against its library
 "kernel_tuning": "tuning" in configuration.json            # the package's plugins build with its tuning folder
 CRIT_KERNEL_TUNING=TUNING crit serve ...                 # or, for a try, a folder no package carries
 ```
 
-`crit kernels sweep` builds every knob configuration of each structure a kernel declares (many configurations a
-build, picked at run time, the builds in a pool of CPU workers), and as each build finishes checks each against the operation's reference and, for a structure that is
-[row-exact or higher](#exactness), against crit's row-invariance contract
-(a row's bits never depend on the rows beside it), times it on the checkpoint's own shapes (and the stacked matrices engines load, such as q, k and v together) with a cold L2 (`--matrices` with a candidate's serve --check report: exactly the shapes its engine loaded,
-from quantized-projections' `matrices` fact), and writes
-`TUNING/<ID>.json` (the table per shape and row count) and a report against the default knobs. A knob that changes
-the summation order keeps one value a shape for every row count. A sweep stopped part way (SIGTERM or Ctrl+C)
-writes its table from what it measured, every structure's defaults first, and its report names what it did not measure
-and how many builds were done; the builds still running are ended. The GPU lock is held while a finished build is timed
-and given back while the sweep waits on the next build. A structure whose bench names knobs read at run time only
-(`runtime`: a split's positions, not a template argument) is timed in two stages: every compiled configuration with
-those knobs at their defaults, then every runtime value over the three compiled configurations of the lowest sum,
-over the shapes, lengths and row counts, of their time relative to the fastest there (`crit_kernels.sweep.RUNTIME_TOP`,
-and the defaults'), each stage in builds of its own, so the first
-compiles each compiled configuration once and the second only the picked ones'; paged-kv-attention's cuda-window,
-8,448 configurations as a full product in hundreds of builds, took hours that way. A Triton structure's configurations compile in the build pool before they are timed: their
-bench calls run there with Triton's launches turned into compiles, so the timing process finds them compiled where a
-cold sweep's timing used to wait on each first launch's compile with the GPU idle. The timing runs in a process of its own: a configuration
-that leaves the device unusable (an illegal memory access is sticky: every later CUDA call of its process fails) is
-dropped with the fault, its process is replaced and the sweep measures the rest, where it used to fail every later
-configuration and end the sweep. A library plugin loads a kernel by id
-(`crit_plugins.kernels.load_kernel`), built with the engine's tuning or with the default knobs, which reproduce the
-kernel as it was hand-tuned, and falls back to its torch path when the kernel cannot be built here (no CUDA toolkit,
-an architecture it does not cover). Builds need torch with CUDA, the CUDA toolkit (nvcc) and ninja; they are cached
-in `CRIT_KERNEL_CACHE` (default `kernels` under `CRIT_CACHE_HOME`, itself `~/.cache/crit` by default).
+**A sweep** (`crit kernels sweep`) builds every knob configuration of each structure a kernel declares, in a pool of CPU
+workers, and as each build finishes:
+
+- checks each configuration against the operation's reference and, for a structure that is [row-exact or
+  higher](#exactness), against crit's row-invariance contract (a row's bits never depend on the rows beside it);
+- times it on the checkpoint's own shapes (and the stacked matrices engines load, such as q, k and v together) with a
+  cold L2. `--matrices` with a candidate's serve --check report takes exactly the shapes its engine loaded, from
+  quantized-projections' `matrices` fact;
+- writes `TUNING/<ID>.json` (the table per shape and row count) and a report against the default knobs. A knob that
+  changes the summation order keeps one value a shape for every row count.
+
+| | |
+| --- | --- |
+| Stopped part way (SIGTERM or Ctrl+C) | Writes its table from what it measured, every structure's defaults first; the report names what is missing |
+| GPU lock | Held while a finished build is timed, given back while the sweep waits on the next build |
+| Knobs read at run time only (a bench's `runtime`: a split's positions) | Timed in two stages: every compiled configuration with those knobs at their defaults, then every runtime value over the three compiled configurations of the lowest relative time (`crit_kernels.sweep.RUNTIME_TOP`) and the defaults' |
+| Triton structures | Compiled in the build pool before they are timed |
+| A configuration that leaves the device unusable | Dropped with the fault; the timing runs in a process of its own, which is replaced, and the sweep measures the rest |
+
+**In an engine.** A library plugin loads a kernel by id (`crit_plugins.kernels.load_kernel`), built with the engine's
+tuning or the default knobs, and falls back to its torch path when the kernel cannot be built here (no CUDA toolkit, an
+architecture it does not cover). Builds need torch with CUDA, the CUDA toolkit (nvcc) and ninja; they are cached in
+`CRIT_KERNEL_CACHE` (default `kernels` under `CRIT_CACHE_HOME`, itself `~/.cache/crit` by default).
 
 <a id="shipped-tunings"></a>
 
 **Shipped tunings.** A kernel folder may carry `tunings/<capability>.json` (`tunings/12.0.json`: swept on GPUs of
 compute capability 12.0), the tables earlier sweeps wrote, keyed by each structure's shape key (`weights`, `N`, `K`),
-never by a model, each entry naming the sweep it came from: the kernel source digest, the GPU, its capability and the
-day ([crit_kernels/shipped.py](crit_kernels/shipped.py)). On a GPU of that capability every build takes, per
-structure and shape, the engine's own tuning first (given, or its tuning folder), then the table, then the default
-knobs: an engine whose tuning lacks a shape gets the table's entry for it, and a plugin's record says `tuned` with the
-table under `shipped`. On any other GPU, or without a table, nothing changes. `crit kernels sweep` leaves out the
-shapes the table covers (it says how many, and writes their entries and report rows into its tuning and report, so
-the engine's tuning file stays complete; `--no-shipped` sweeps them too), and builds nothing where it covers every
-shape. Tables come from sweeps only: `crit kernels ship ID --tuning TUNING/ID.json` merges a finished sweep (and the
-report beside it) into the table for its capability, an entry swept on the current kernel source winning over one
-from an earlier source, else the later sweep. A table outlives edits to its kernel as an engine's tuning does: a
-retired structure's entries move (`retire`), a knob added since takes its default, and a knob or value removed since
-fails the kernel tests' check of every table against its kernel.json (a build ignores such a table with a warning,
-and `crit kernels ship` drops those entries).
+never by a model, each entry naming the sweep it came from ([crit_kernels/shipped.py](crit_kernels/shipped.py)).
+
+- **What a build takes.** On a GPU of that capability, per structure and shape: the engine's own tuning first (given, or
+  its tuning folder), then the table, then the default knobs. A plugin's record says `tuned` with the table under
+  `shipped`. On any other GPU, or without a table, the engine's tuning or the defaults.
+- **What a sweep skips.** The shapes the table covers: it says how many and writes their entries into its tuning and
+  report, so the engine's tuning file stays complete (`--no-shipped` sweeps them too).
+- **Where tables come from.** Sweeps only: `crit kernels ship ID --tuning TUNING/ID.json` merges a finished sweep (and
+  the report beside it) into the table for its capability, an entry swept on the current kernel source winning over one
+  from an earlier source, else the later sweep.
+- **After a kernel's edit.** The table stays valid as an engine's tuning does: a retired structure's entries move
+  (`retire`), a new knob takes its default. A removed knob or value fails the kernel tests' check of every table (a
+  build ignores such a table with a warning, and `crit kernels ship` drops those entries).
 
 **Contributing.** A kernel template is welcome where an operation lacks one, and so is a new structure in an
 existing kernel (a faster tile shape, another split, a fused path) or a knob value the sweep should try, when it meets
@@ -139,31 +136,29 @@ chooses between a kernel's structures by the level it asks for:
 | `row-exact` | fixed by the shape and the tuning: never the rows beside it, the row count or a prompt chunk's length | decode-gemv's GEMVs, fixed-tile-gemm's `mm`, pinned-gemm, paged-kv-attention's `prefill`, fused-norms |
 | `repeatable` | the same for the same call; they may follow the row count, the chunk's length or the tile | fixed-tile-gemm's `mm-split`, the `gemm-native` structures, paged-kv-attention's `flash-prefill`, recurrent-scans' chunked prefills |
 
-A level keeps what the levels below it keep, and no structure is below `repeatable`. Of the 101 structures 17 are
-declared, 18 exact, 53 row-exact and 13 repeatable; `crit kernels list` shows each one's level (`exactness`, and
-`bits_of` for the exact ones). An engine asks for a level per phase, `decode` (its decode and verify rows) and
-`prompt` (its prompt rows), and where it asks for none the run's exactness setting gives it: `relaxed` (the default)
-asks `repeatable` for both, `strict` `row-exact` decode rows and `exact` prompt rows (Core's `crit_plugins.exactness`:
-the levels, the settings, `setting()`, `label()` and `short_of()`; `crit_kernels.exactness` reads a kernel.json against
-them, `choices()` giving the structures of a kernel a phase may then run). The quality mode gives no level: it sets the
-precision and the drift budget, and a strict run refuses a candidate that asks less than strict. For the decode rows `exact` and `row-exact` are one level, the bits a
-prompt row is compared with. An engine package states its levels in its configuration (`"exactness"`), Core tells
-them to the plugins before any is made, the engine's facts say what was asked and what each plugin keeps, and an
-engine that keeps less than it asks is refused ([plugins and exactness](../docs/PLUGINS.md#exactness)); a phase the
-configuration states none for takes its exactness setting's level, which `crit run` writes into every candidate and
-Core's loader asks wherever a package loads. A plugin that
-can run a phase's rows through more than one structure chooses by the level where its option is left `auto`
-(quantized-projections' and host-expert-arithmetic's `prompt_gemm`, the attention plugins' `prompt_reader`,
-gguf-projections' `prompt`, projections-dense's `prompt`, the expert plugins' `prompt_arithmetic`, the recurrences'
-`prompt_rows`), and every plugin in a slot that computes the rows' numbers states the level its loaded rows keep for
-each phase: one that states none labels its engine `relaxed`, and a strict engine refuses it
-([the table](../docs/PLUGINS.md#exactness)).
+A level keeps what the levels below it keep, and no structure is below `repeatable`; `crit kernels list` shows each
+one's level (`exactness`, and `bits_of` for the exact ones).
+
+An engine asks for a level per phase, `decode` (its decode and verify rows) and `prompt` (its prompt rows), in its
+package's configuration (`"exactness"`). A phase it states none for takes the run's exactness setting's level: `relaxed`
+(the default) asks `repeatable` for both, `strict` `row-exact` decode rows and `exact` prompt rows. For the decode rows
+`exact` and `row-exact` are one level, the bits a prompt row is compared with. Core tells the plugins the levels before
+any is made, the engine's facts say what was asked and what each plugin keeps, and an engine that keeps less than it
+asks is refused ([plugins and exactness](../docs/PLUGINS.md#exactness)). In code: Core's `crit_plugins.exactness` (the
+levels, `setting()`, `label()`, `short_of()`) and `crit_kernels.exactness` (`choices()`: the structures of a kernel a
+phase may run).
+
+A plugin that can run a phase's rows through more than one structure chooses by the level where its option is left
+`auto` (`prompt_gemm`, `prompt_reader`, `prompt`, `prompt_arithmetic`, `prompt_rows`). Every plugin in a slot that
+computes the rows' numbers states the level its loaded rows keep for each phase: one that states none labels its engine
+`relaxed`, and a strict engine refuses it ([the table](../docs/PLUGINS.md#exactness)).
 
 A structure's level is about the order of its sums: W4A4 or W8A8 activations, 8-bit KV pages and FP16 operands are its
 arithmetic, which its `what` and its operation state. An engine's row is `exact` only when it also multiplies the
 operands of the decode row of its token: a plugin whose prompt rows quantize what decode keeps in 16 bits (FP8 prompt
-projections), or reassociate it (a chunked recurrence), states them `repeatable` whatever structure runs them
-([precision](../docs/PLUGINS.md#precision)).
+projections) states them `row-exact` at most, and one that reassociates them (a chunked recurrence) `repeatable`,
+whatever structure runs them ([precision](../docs/PLUGINS.md#precision)). `crit_plugins.kernels.order(kernel,
+structure)` names a structure's order for a [matrix's paths](../docs/PLUGINS.md#a-matrixs-paths).
 
 **Choosing by what was measured** (`crit_kernels/select.py`). A plugin that picks among structures by speed asks the
 selector instead of keeping measurements in code: `fitting(operation, asked, rows)` gives the structures kernel.json
@@ -208,7 +203,7 @@ What enforces it:
   `gates --tuning`), it is used with a warning.
 - **A shipped tuning is a measurement on one compute capability.** A kernel's `tunings/<capability>.json`
   ([shipped tunings](#shipped-tunings)) applies only on GPUs of the capability its file names, after the engine's own
-  tuning; every other GPU builds with the default knobs and sweeps as before. It is written by `crit kernels ship`
+  tuning; every other GPU builds with the default knobs. It is written by `crit kernels ship`
   from sweeps, never by hand, and never becomes a knob's default in kernel.json or a constant in a kernel.
 - **The fallback path is tested on the reference GPU.** A structure with an architecture-specific path proves the
   path the other GPUs run on the reference GPU too, against the same reference: a build for the plain target
@@ -230,12 +225,12 @@ is a welcome contribution: its report names the device.
 
 ## Libraries
 
-Libraries have two roles. Where crit has a kernel, a library is only its yardstick (`yardstick` in kernel.json),
-never the default path: the library plugins run crit's kernels and keep a library only as an explicit yardstick
-option (quantized-projections' `prompt_gemm: pinned_cublaslt` or `provider`, the attention plugins' `flashinfer:
-auto`, sequential-recurrence's `fla`). Where crit has no kernel for an operation, an engine takes it from a library
-(level 2); the [README](../README.md#kernels-libraries) lists more providers per backend. The yardsticks crit's
-kernels are timed against:
+Libraries have two roles. Where crit has a kernel, a library is only its yardstick (`yardstick` in kernel.json), never
+the default path: the library plugins run crit's kernels and keep a library only as an explicit yardstick option
+(quantized-projections' `prompt_gemm: pinned_cublaslt` or `provider`, the attention plugins' `flashinfer: auto`,
+sequential-recurrence's `fla`). Where crit has no kernel for an operation, an engine takes it from a library (level 2);
+the [README](../README.md#how-crit-works) lists more providers per backend, under Kernels. The yardsticks crit's kernels
+are timed against:
 
 | Library | Covers |
 | --- | --- |
@@ -245,25 +240,24 @@ kernels are timed against:
 | [FlashAttention](https://github.com/Dao-AILab/flash-attention), [CUTLASS](https://github.com/NVIDIA/cutlass) | Prompt attention; GEMM templates for layouts and fusions cuBLASLt does not take |
 | torch | Everything else, and the fallback where a kernel cannot build |
 
-Start from the technique: its `operations.json` ([Inference](../inference/README.md#read-and-adapt-an-entry)) says
-what each device operation computes, the CPU reference to check a kernel against and how (tolerance, invariance).
-The same contract is executable in `crit_kernels/contracts.py`: each operation's FP64 reference and its tolerance
+Start from the technique: its `operations.json` ([Inference](../inference/README.md#read-and-adapt-an-entry)) says what
+each device operation computes, the CPU reference to check a kernel against and how (tolerance, invariance). The same
+contract is executable in `crit_kernels/contracts.py`: each operation's FP64 reference and its tolerance
 (`contracts.reference(op)`, `contracts.check(op, got, want)`), the one definition the kernels' benches, the sweep's
 gates and their tests call; CI checks that every operation has one and that every structure of every kernel maps to
-operations a technique defines (`contracts.problems()`). Take crit's kernel for the operation where one exists and sweep it for the model; else a library's; else write the
-kernel in the workbench, with the library as its yardstick. Three checks catch most mismatches:
+operations a technique defines (`contracts.problems()`). Take crit's kernel for the operation where one exists and sweep
+it for the model; else a library's; else write the kernel in the workbench, with the library as its yardstick. Two
+checks catch most mismatches:
 
 - **The actual device.** A datacenter build can lack the instructions for the target (for example consumer
   Blackwell, sm_120). A declared architecture list is a lead; run it on the device.
 - **Exactness across column counts.** When speculative output must equal plain greedy, a kernel used for one-token
-  decode and multi-column verify must reduce in the same order for every column count. Split counts or tiling that
-  depend on column count or context length change greedy output; prefill-only kernels are judged by the quality
-  budget. The same holds for the whole decode step even when the speculative match is only reported: Eval's honesty check
-  compares a served reply's log-probabilities with the score call's replay of the same tokens, and a replay drafts and
-  verifies at other widths than the reply did. Library GEMMs choose their kernel by shape, so a step whose width
-  varies (plain steps, shorter verify passes near the end of a reply) gives the same token other arithmetic. Running
-  every decode step at one width, the unused columns as padding, removes the dependence for every kernel in the step
-  at once. crit's templates keep a row's bits independent of the row count by contract (order knobs).
+  decode and multi-column verify must reduce in the same order for every column count: split counts or tiling that
+  depend on the column count or context length change greedy output. crit's templates keep a row's bits independent of
+  the row count by contract (order knobs); library GEMMs choose their kernel by shape. Eval's honesty check sees the
+  difference even when the speculative match is only reported, since its replay drafts and verifies at other widths than
+  the reply did. Running every decode step at one width, the unused columns as padding, removes the dependence for every
+  kernel in the step.
 
 The [kernel profile](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#kernel-profile) shows which
 operations cost most.
@@ -284,27 +278,27 @@ whether the kernel must be column invariant, the yardstick), `kernel.py` (inputs
 the yardstick: cuBLAS or cuBLASLt for gemv and gemm in bf16 or fp8), crit-eval's `harness.py` and `src/`. `--format
 nvfp4` takes NVFP4 weights as compressed-tensors stores them (E2M1 pairs, E4M3 scales per 16 inputs, an FP32 global
 divisor) against bf16 activations, the arithmetic of a decode GEMV on stored weights and of prompts that keep 16-bit
-activations; its yardstick is cuBLAS on the weights widened to BF16 once. `src/` is a torch extension project:
-`--from DIR` copies an existing one (one of crit's kernels in `kernels/techniques/<family>/<id>`, a provider's kernel source, a
+activations; its yardstick is cuBLAS on the weights widened to BF16 once. `src/` is a torch extension project: `--from
+DIR` copies an existing one (one of crit's kernels in `kernels/techniques/<family>/<id>`, a provider's kernel source, a
 library sample) with its license file, which it needs beside it, else `kernel-builder init` (on `PATH`, or the
 executable `CRIT_KERNEL_BUILDER` names) starts it from kernel-builder's own template; a `torch-ext` binding gets the
 `registration.h` its macros need. For gemv and gemm, `kernel.py` builds `src/` with torch's extension builder and calls
 its op `run_<format>`: register it in `src/torch-ext/torch_binding.cpp` (bf16 `run_bf16(Tensor x, Tensor w) -> Tensor`;
 fp8 `run_fp8(Tensor x, Tensor x_scale, Tensor w, Tensor w_scale) -> Tensor`; nvfp4 `run_nvfp4(Tensor x, Tensor w, Tensor
-w_scale, Tensor w_global) -> Tensor`, FP32 out). Any other
-operation (`--op attention`, `--op scan`, ...) gets the same harness with `kernel.py`'s functions to fill in. `--starter`
-starts from crit's starter matmul, [workbench-starter](starters/workbench-starter/README.md) (bf16 and fp8: simple,
-correct, a fixed per-column order, any NVIDIA GPU); in a run it is allowed from the fourth candidate on
-(`--run RUN_FOLDER`), so the first three candidates find or write their kernels themselves. A workbench kernel that
-proves out belongs in crit's templates: as a structure of the kernel for its operation, its speed constants as knobs
-([TEMPLATES.md](TEMPLATES.md)).
+w_scale, Tensor w_global) -> Tensor`, FP32 out). Any other operation (`--op attention`, `--op scan`, ...) gets the same
+harness with `kernel.py`'s functions to fill in. `--starter` starts from crit's starter matmul,
+[workbench-starter](starters/workbench-starter/README.md) (bf16 and fp8: simple, correct, a fixed per-column order, any
+NVIDIA GPU); in a run it is allowed from the fourth candidate on (`--run RUN_FOLDER`), so the first three candidates
+find or write their kernels themselves. A workbench kernel that proves out belongs in crit's templates: as a structure
+of the kernel for its operation, its speed constants as knobs ([TEMPLATES.md](TEMPLATES.md)).
 
-crit-eval measures the folder ([workbench](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#kernel-workbench)):
-`check` compares the kernel with the reference on every shape and column count and requires the same bits on a
-repeat and, when declared, for each column alone (`--repeatable no` declares a kernel that may round differently on a
-repeat, such as atomics or a split the workload chooses: its repeats are then judged within the tolerance, which
-suits an engine in the exactness setting `relaxed`, where Eval passes output differences that part at near-ties); `bench` times it and the yardstick on inputs cycled past the L2,
-against the floor; its `bench.json` is the evidence an `own` lever's `yardstick` cites.
+crit-eval measures the folder
+([workbench](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#kernel-workbench)): `check` compares the
+kernel with the reference on every shape and column count and requires the same bits on a repeat and, when declared, for
+each column alone (`--repeatable no` declares a kernel that may round differently on a repeat, such as atomics or a
+split the workload chooses: its repeats are then judged within the tolerance, which suits an engine in the exactness
+setting `relaxed`, where Eval passes output differences that part at near-ties); `bench` times it and the yardstick on
+inputs cycled past the L2, against the floor; its `bench.json` is the evidence an `own` lever's `yardstick` cites.
 
 ## Integrate and verify
 
@@ -320,9 +314,9 @@ Pin library dependencies to exact versions in the candidate's package; a floatin
 sealed dependency. Build before timing, and never let the loader fetch another build during a
 benchmark or request. Third-party research and binaries stay outside published product folders.
 
-Check each operator against a reference across its claimed shapes, formats, tails, strides and
-aliases, plus completion ordering and buffer lifetimes. Then validate the complete engine with
-[Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md), measuring prefill, decode and speculative verify separately. In
-the handoff, say which operations come from crit's templates (and their tuning), libraries, adapted sources or new
-kernels; an upstream benchmark is a lead, not a result. See
-[Building engines](../docs/BUILDING_ENGINES.md) for the surrounding process.
+Check each operator against a reference across its claimed shapes, formats, tails, strides and aliases, plus completion
+ordering and buffer lifetimes. Then validate the complete engine with
+[Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md), measuring prefill, decode and speculative
+verify separately. In the handoff, say which operations come from crit's templates (and their tuning), libraries,
+adapted sources or new kernels; an upstream benchmark is a lead, not a result. See [Building
+engines](../docs/BUILDING_ENGINES.md) for the surrounding process.

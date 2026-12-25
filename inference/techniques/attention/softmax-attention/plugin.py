@@ -42,6 +42,16 @@ class SoftmaxAttention:
         return self.device_form.forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse,
                                         sinks=sinks, sliding=sliding, latent=latent, bias=bias, epilogue=epilogue)
 
+    def forward_span(self, layer, queries, keys, values, pool, batch, scale=None, sliding=0):
+        """attention:span: a row's tokens attend its sequence's positions before the row and every token of the row,
+        whose keys and values the pool does not keep (device_attention.DeviceAttention.forward_span)."""
+        return self.device_form.forward_span(layer, queries, keys, values, pool, batch, scale, sliding)
+
+    def captures_span(self, pool, heads, dtype):
+        """Whether forward_span over this pool runs inside a captured graph, on a SpanBatch
+        (device_attention.DeviceAttention.captures_span)."""
+        return self.device_form.captures_span(pool, heads, dtype)
+
     def fuses(self, hook, prompt):
         """attention:fused: whether forward() takes the epilogue `hook` on this phase's calls
         (device_attention.DeviceAttention.fuses; option fusion)."""

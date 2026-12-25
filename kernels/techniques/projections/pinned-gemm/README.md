@@ -25,12 +25,11 @@ values, the matrix and the plan only, at cuBLASLt's own speed.
 | Numerics | cuBLASLt's: FP32 accumulation (CUBLAS_COMPUTE_32F), scales and alpha in the epilogue, one rounding to the output type. Within FP32 accumulation of the FP64 product of the dequantized operands (`tests/test_pinned_gemm.py`) |
 | Determinism | a row's bits are the same at every row count from 1 to 4096, at any offset, and on a repeat (the algorithm has no split of K and no reduction scheme) |
 | Capture | a call with `out` given allocates nothing and runs on the current stream without host synchronization: a CUDA graph captures it. A plan checks a row count with cuBLASLt (host only, cached) the first time it meets it |
-| Measured speed | RTX 5090, cuBLASLt 13.1, NVFP4 x NVFP4 into BF16 against torch's scaled matmul at the same row count (its heuristic per M), us at 128 / 512 / 2048 / 8192 rows: 34816 x 5120 66 / 196 / 686 / 2815 against 68 / 202 / 699 / 2996; 5120 x 17408 58 / 88 / 318 / 1292 against 60 / 90 / 323 / 1312; 44032 x 7168 141 / 331 / 1211 / 5048 against 147 / 338 / 1286 / 5478; 7168 x 22016 71 / 186 / 607 / 2332 against 76 / 189 / 612 / 2583. FP8 into FP32 (row and column scales applied after by the caller) 16384 x 5120 at 8192 rows 3052 us for the GEMM against 3349 for torch's rowwise scaled matmul. `pin` takes 0.03-0.1 s a shape (the first in a process about 0.4 s) |
-| Yardstick | cuBLASLt unpinned through torch on the same operands (torch.matmul / torch.mm with out_dtype for 16-bit inputs, torch._scaled_mm for FP8 and NVFP4; NVFP4's global alpha left out): the heuristic's algorithm at each row count, split-K included (kernel.json `yardstick`, the sweep's library_us). RTX 5090, `crit kernels sweep`, tuned pin vs unpinned in us at 64 / 512 / 4096 rows: BF16 into BF16 34816 x 5120 235 / 891 / 6841 against 236 / 905 / 6901 (1.00-1.02x the library's speed); BF16 into FP32 5120 x 17408 124 / 520 / 3858 against 120 / 474 / 3466 (0.97 / 0.91 / 0.90x: one algorithm a shape, picked for the shape's rows as a whole); FP8 into FP32 16384 x 5120 71 / 211 / 1324 against 61 / 232 / 1560 (0.86 / 1.10 / 1.18x); NVFP4 into BF16 34816 x 5120 70 / 213 / 1402 against 71 / 216 / 1407, 5120 x 17408 58 / 102 / 687 against 59 / 102 / 689 (1.00-1.02x) |
+| Measured speed | [Measured](#measured) |
 
 ## Structures and knobs
 
-kernel.json lists them; the default knobs pin what the kernel pinned before it had knobs. The structure is the
+kernel.json lists them. The structure is the
 cuBLASLt kernel family the format runs on; the tuning is keyed by N, K, IN (a's element bits) and OUT (the output's
 bits), which `structure(fmt, N, K)` gives.
 
@@ -45,6 +44,28 @@ the row count whose heuristic list is searched, CHOICE which of its distinct row
 (the last one where fewer are listed). Both pick the algorithm, and so a row's summation order: a tuning keeps one value
 of each a shape, and every row count of the shape runs the one pinned algorithm, so the row-count independence holds
 for a tuned build as for an untuned one. Split-K and reduction schemes stay excluded whatever the knobs say.
+
+## Measured
+
+### Against the library it wraps
+
+RTX 5090, cuBLASLt 13.1, NVFP4 x NVFP4 into BF16 against torch's scaled matmul at the same row count (its heuristic per
+M), us at 128 / 512 / 2048 / 8192 rows: 34816 x 5120 66 / 196 / 686 / 2815 against 68 / 202 / 699 / 2996; 5120 x 17408
+58 / 88 / 318 / 1292 against 60 / 90 / 323 / 1312; 44032 x 7168 141 / 331 / 1211 / 5048 against 147 / 338 / 1286 / 5478;
+7168 x 22016 71 / 186 / 607 / 2332 against 76 / 189 / 612 / 2583. FP8 into FP32 (row and column scales applied after by
+the caller) 16384 x 5120 at 8192 rows 3052 us for the GEMM against 3349 for torch's rowwise scaled matmul. `pin` takes
+0.03-0.1 s a shape (the first in a process about 0.4 s).
+
+### Yardstick
+
+cuBLASLt unpinned through torch on the same operands (torch.matmul / torch.mm with out_dtype for 16-bit inputs,
+torch._scaled_mm for FP8 and NVFP4; NVFP4's global alpha left out): the heuristic's algorithm at each row count, split-K
+included (kernel.json `yardstick`, the sweep's library_us). RTX 5090, `crit kernels sweep`, tuned pin vs unpinned in us
+at 64 / 512 / 4096 rows: BF16 into BF16 34816 x 5120 235 / 891 / 6841 against 236 / 905 / 6901 (1.00-1.02x the library's
+speed); BF16 into FP32 5120 x 17408 124 / 520 / 3858 against 120 / 474 / 3466 (0.97 / 0.91 / 0.90x: one algorithm a
+shape, picked for the shape's rows as a whole); FP8 into FP32 16384 x 5120 71 / 211 / 1324 against 61 / 232 / 1560 (0.86
+/ 1.10 / 1.18x); NVFP4 into BF16 34816 x 5120 70 / 213 / 1402 against 71 / 216 / 1407, 5120 x 17408 58 / 102 / 687
+against 59 / 102 / 689 (1.00-1.02x).
 
 ## Build, test, tune
 

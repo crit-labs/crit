@@ -2,10 +2,12 @@
 the crit_core_steps library): requests decode the same tokens batched as one at a time, steps hold several requests
 and mix prompt chunks with decode rows, cancellation and retirement reach the model and release every session,
 page-reserving admission defers requests, log-probabilities, replay and stop tokens pass through, constrained requests
-decode in native rounds that mask with step()'s tokens, prompts run in prefill passes, scores run as Core's barrier,
+decode in native rounds that mask with step()'s tokens, native rounds launched ahead of the one Core waits for keep
+every token, prompts run in prefill passes, scores run as Core's barrier,
 parts with step frames hear of every step and score, and a failing step fails the engine. Core's loader and its
 adapters over a model plugin are tests/test_core_engine.py's."""
 import ctypes
+import queue
 import sys
 import threading
 import time
@@ -115,7 +117,7 @@ class ToyStepModel:
             s.rows += s.staged
             s.staged = None
             if d.accepted:
-                s.pending = s.produced[0]
+                s.pending = s.produced[d.accepted - 1]
                 s.outputs += s.produced[:d.accepted]
 
     def retire(self, session, finish):
@@ -384,13 +386,16 @@ class RoundModel:
                 **({"round_counters": list(self.COUNTERS)} if self.telemetry else {}),
                 **({"token_logprobs": True, "max_top_logprobs": self.top, "replay": True} if self.top else {})}
 
-    def native_rounds(self, _library):
+    def options(self):
+        """What the rounds give NativeRounds beside their block and widths."""
         ranked = dict(logprobs=ctypes.addressof(self.logprobs), top_ids=ctypes.addressof(self.top_ids),
                       top_logprobs=ctypes.addressof(self.top_logprobs), top=self.top) if self.top else {}
+        return dict(ranked, telemetry=3 + self.width + 1 if self.telemetry else 0,
+                    counters=len(self.COUNTERS) if self.telemetry else 0)
+
+    def native_rounds(self, _library):
         self.native = NativeRounds(self._launch, self._wait, None, ctypes.addressof(self.block), self.stride,
-                                   8, self.rows, ctypes.addressof(self.width_array), self.width,
-                                   telemetry=3 + self.width + 1 if self.telemetry else 0,
-                                   counters=len(self.COUNTERS) if self.telemetry else 0, **ranked)
+                                   8, self.rows, ctypes.addressof(self.width_array), self.width, **self.options())
         return self.native
 
     def launch(self, _user, rows, width, logprobs):
@@ -627,12 +632,9 @@ class PackedRoundModel(RoundModel):
         self.packed_launches = []
         self._launch_packed = _LAUNCH_PACKED(self.launch_packed)
 
-    def native_rounds(self, _library):
-        self.native = NativeRounds(self._launch, self._wait, None, ctypes.addressof(self.block), self.stride,
-                                   8, self.rows, ctypes.addressof(self.width_array), self.width,
-                                   buckets=ctypes.addressof(self.bucket_array), max_buckets=2,
-                                   launch_packed=self._launch_packed)
-        return self.native
+    def options(self):
+        return dict(super().options(), buckets=ctypes.addressof(self.bucket_array), max_buckets=2,
+                    launch_packed=self._launch_packed)
 
     def launch_packed(self, user, rows, width, logprobs, bucket):
         self.packed_launches.append((rows, width, bucket))
@@ -680,11 +682,8 @@ class MaskedRoundModel(RoundModel):
         self.staged, self.constrained, self.stages, self.stale = [None] * self.rows, [False] * self.rows, 0, []
         self.fresh = [False] * self.rows
 
-    def native_rounds(self, _library):
-        self.native = NativeRounds(self._launch, self._wait, None, ctypes.addressof(self.block), self.stride, 8,
-                                   self.rows, ctypes.addressof(self.width_array), self.width,
-                                   stage=self.stage if self.masks else None)
-        return self.native
+    def options(self):
+        return dict(super().options(), stage=self.stage if self.masks else None)
 
     def stage(self, slot, allowed):
         self.staged[slot], self.fresh[slot] = list(allowed), True
@@ -808,6 +807,209 @@ def constrained_rounds(library):
         engine.close()
 
 
+class OwnDevice:
+    """A device of its own under a RoundModel: a thread runs the launched rounds in their order, `seconds` each, and
+    writes each one's results and times (`timed`) into the half of host memory its number names, then the number
+    (crit_plugins.round_results), so Core may launch the rows' next round while it waits for one. A launched round can
+    begin a quarter of a round later: a pause that the host does not see and a round launched ahead hides. Every
+    callback of the engine but the launch must find the device idle. `broken`: the device drops the rounds after the
+    first `broken`."""
+
+    def __init__(self, ahead=True, seconds=0.002, broken=None, timed=True, **options):
+        super().__init__(**options)
+        self.ahead, self.seconds, self.broken, self.timed = ahead, seconds, broken, timed
+        parts = ("block", "logprobs", "top_ids", "top_logprobs")
+        sizes = [(ctypes.sizeof(getattr(self, name)) + 7) // 8 * 8 for name in parts]
+        self.half = 24 + sum(sizes)
+        self.region = (ctypes.c_char * (2 * self.half))()
+        self.halves = [{name: type(getattr(self, name)).from_buffer(self.region, start + 24 + sum(sizes[:i]))
+                        for i, name in enumerate(parts)} for start in (0, self.half)]
+        self.words = [(ctypes.c_uint64 * 3).from_buffer(self.region, start) for start in (0, self.half)]
+        vars(self).update(self.halves[0])   # the first half's, whose addresses Core gets
+        self.launched, self.done, self.jobs = 0, 0, queue.Queue()
+        self._launch, self._wait = _LAUNCH(self.enqueue), _WAIT(self.synchronize)
+        self._running = _WAIT(lambda _user: int(self.jobs.unfinished_tasks > 0))
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def options(self):
+        return dict(super().options(), number=ctypes.addressof(self.words[0]), half_bytes=self.half,
+                    running=self._running, ahead=self.ahead)
+
+    def enqueue(self, _user, rows, width, logprobs):
+        self.launched += 1
+        self.jobs.put((time.perf_counter_ns() + int(self.seconds / 4 * 1e9), rows, width, logprobs))
+        return 0
+
+    def synchronize(self, _user):
+        self.jobs.join()
+        return 0
+
+    def run(self):
+        ended = 0
+        while (job := self.jobs.get()) is not None:
+            ready, *round_ = job
+            time.sleep(max(ready - time.perf_counter_ns(), 0) / 1e9)
+            began = time.perf_counter_ns()
+            time.sleep(self.seconds)
+            if self.broken is None or self.done < self.broken:
+                number = self.done + 1
+                vars(self).update(self.halves[number % 2])
+                self.launch(None, *round_)
+                words, now = self.words[number % 2], time.perf_counter_ns()
+                words[1:] = [began - ended, now - began] if self.timed else [0, 0]
+                words[0] = self.done = number
+                ended = now
+            self.jobs.task_done()
+        self.jobs.task_done()
+
+    def idle(self, what):
+        expect(not self.jobs.unfinished_tasks, f"{what} found a round running")
+
+    def open(self, request):
+        self.idle("open")
+        return super().open(request)
+
+    def step(self, rows):
+        self.idle("step")
+        return super().step(rows)
+
+    def commit(self, decisions):
+        self.idle("commit")
+        super().commit(decisions)
+
+    def retire(self, session, finish):
+        self.idle("retire")
+        super().retire(session, finish)
+
+    def close(self):
+        self.idle("close")
+        self.jobs.put(None)
+
+
+class AheadRoundModel(OwnDevice, RoundModel):
+    """RoundModel on a device of its own."""
+
+
+class AheadMaskedModel(OwnDevice, MaskedRoundModel):
+    """MaskedRoundModel on a device of its own."""
+
+
+def rounds_ahead(library):
+    """Rounds that number their results: Core reads each from its half, and with `ahead` launches the rows' next round
+    before the one it waits for ends, once the device has stood still between their rounds for the time of one. The
+    tokens are the oracle's, whatever ends a row or joins it while a round launched ahead runs, and no callback finds
+    the device busy."""
+    def ran(engine, model):
+        core = engine.telemetry()["core"]
+        expect(core["native_rounds_ahead"] == model.native.launched_ahead, core)
+        return core["native_rounds"], core["native_rounds_ahead"]
+
+    # Results by number alone, and rounds that say nothing of their times: every round waited for, then the next one
+    # launched.
+    for options in ({"ahead": False}, {"timed": False}):
+        model = AheadRoundModel(seconds=0.0005, telemetry=True, **options)
+        engine = StepEngine(model, library)
+        try:
+            expect(run_all(engine, 12) == [oracle(p, 12) for p in prompts()], "numbered results: the oracle's tokens")
+            expect(ran(engine, model) == (model.launched, 0), (options, ran(engine, model), model.launched))
+        finally:
+            engine.close()
+    # One request: ahead from the fifth round or a little later, and never past its output limit.
+    model = AheadRoundModel(width=0, rows=2, top=2)
+    engine = StepEngine(model, library)
+    try:
+        rows = []
+        tokens, _ = engine.generate([1, 2, 3], 50, stop_tokens=[], logprobs=2,
+                                    on_tokens=lambda ts, lps: rows.extend(zip(ts, lps)))
+        expect(tokens == oracle([1, 2, 3], 50), "rounds launched ahead keep the tokens")
+        expect(len(rows) == 50 and all((lp, top) == round_logprob(t) for t, (lp, top) in rows[1:]),
+               ("each round's log-probabilities from its own half", rows))
+        rounds, ahead = ran(engine, model)
+        expect(rounds == model.launched == 49 and 10 < ahead <= 45, ("ahead once it pays, no round for nothing",
+                                                                     rounds, model.launched, ahead))
+        # Ended by a stop token: the round after it ran for nothing, at most.
+        text = oracle([4, 5], 50)
+        tokens, result = engine.generate([4, 5], 50, stop_tokens=[text[40]])
+        expect(tokens == text[:text.index(text[40]) + 1] and result["finish"] == "stop", (tokens, result))
+        expect(0 <= model.launched - ran(engine, model)[0] <= 1, (model.launched, ran(engine, model)))
+        # Cancelled while a round launched ahead runs.
+        seen = []
+        expect(engine.generate([6, 7], 50, stop_tokens=[], on_tokens=seen.extend, cancelled=lambda: len(seen) >= 30)
+               == (None, {"cancelled": True}) and seen == oracle([6, 7], 50)[:len(seen)], seen)
+        expect(engine.generate([8], 20, stop_tokens=[])[0] == oracle([8], 20), "the engine serves on")
+    finally:
+        engine.close()
+    # Several requests: rows that end by a stop token or their limit beside rows that go on (whose tokens of the round
+    # launched ahead lie in the slots they held then), and requests that wait for a free slot.
+    model = AheadRoundModel(width=1, rows=3, telemetry=True)
+    engine = StepEngine(model, library)
+    try:
+        asked = []
+        for r, prompt in enumerate(prompts()[:7]):
+            text = oracle(prompt, 16 + 2 * r)
+            stop = text[10 + r] if r % 2 else None
+            asked.append((prompt, len(text), [] if stop is None else [stop],
+                          text if stop is None else text[:text.index(stop) + 1]))
+        with ThreadPoolExecutor(len(asked)) as pool:
+            got = list(pool.map(lambda a: engine.generate(a[0], a[1], stop_tokens=a[2]), asked))
+        expect([tokens for tokens, _ in got] == [a[3] for a in asked], ("rows that end beside rows that go on", got))
+        rounds, ahead = ran(engine, model)
+        expect(ahead > 0 and model.decode_steps == 0, (rounds, ahead, model.launched, model.decode_steps))
+    finally:
+        engine.close()
+    # A step asked for while a round launched ahead runs comes after that round.
+    model = AheadRoundModel(width=0)
+
+    def asking(*job):
+        if model.launched == 20:
+            engine.ask_step()
+        return model.enqueue(*job)
+    model._launch = _LAUNCH(asking)
+    engine = StepEngine(model, library)
+    try:
+        expect(engine.generate([1, 2], 40, stop_tokens=[])[0] == oracle([1, 2], 40), "a step between keeps the tokens")
+        rounds, ahead = ran(engine, model)
+        expect(model.decode_steps == 1 and rounds == model.launched == 38 and ahead > 10,
+               (model.decode_steps, rounds, model.launched, ahead))
+    finally:
+        engine.close()
+    # A constrained request: each round waits for the set the round before it leads to, so none runs ahead.
+    from crit_core.constraints import compile_language
+    from crit_core.constraints.vocabulary import ByteVocabulary
+    grammar = {"type": "json_schema", "grammar": compile_language("regex", LANGUAGE)}
+    found = []
+    for model in (MaskedRoundModel(), AheadMaskedModel(seconds=0.0005)):
+        engine = StepEngine(model, library)
+        engine.constrain(ByteVocabulary(tuple(b"" if t == STOP else PIECES[t % len(PIECES)] for t in range(VOCAB)),
+                                        STOP, "toy-pieces"))
+        try:
+            found.append(engine.generate([1, 2], 24, stop_tokens=[STOP], constraint=grammar)[0])
+            expect(model.native.launched_ahead == 0 and not model.stale, (model.native.launched_ahead, model.stale))
+        finally:
+            engine.close()
+    expect(found[0] == found[1] and found[0][-1] == STOP, found)
+    # A device that stops: the request fails with the reason, and nothing waits for the results for ever.
+    model = AheadRoundModel(broken=3)
+    engine = StepEngine(model, library)
+    try:
+        engine.generate([1, 2], 30, stop_tokens=[])
+    except NativeError as error:
+        expect("ended without its results" in str(error), error)
+    else:
+        raise AssertionError("a round without results must fail its request")
+    finally:
+        engine.close()
+    for wrong in ({"half_bytes": 0}, {"number": 0}):
+        model = AheadRoundModel()
+        model.options = lambda options=model.options, wrong=wrong: {**options(), **wrong}
+        try:
+            StepEngine(model, library).close()
+        except (NativeError, ValueError) as error:
+            expect("number" in str(error), error)
+        else:
+            raise AssertionError(f"rounds launched ahead with {wrong} must not open")
+
+
 class ChunkedModel(ToyStepModel):
     """ToyStepModel recording where each prompt chunk starts, with prompt work granted in whole chunks
     (prefill_work_quantum, the prefill chunk) when `quantum`."""
@@ -929,6 +1131,66 @@ def prefill_passes(library):
         expect("prefill passes need" in str(error), error)
     else:
         raise AssertionError("passes without prefill_pass_steps must not open")
+
+
+class CanvasModel(ToyStepModel):
+    """ToyStepModel whose decode rows take PASSES steps to produce up to WIDTH tokens together, nothing before the
+    last. `declared`: the steps in a row without a token it tells Core of (PASSES - 1 is what it takes)."""
+
+    WIDTH, PASSES = 5, 3
+
+    def __init__(self, declared=PASSES - 1):
+        super().__init__(concurrency=4)
+        self.declared, self.widths = declared, []
+
+    def info(self):
+        return {**super().info(), "max_row_tokens": self.WIDTH, "decode_token_work": self.WIDTH,
+                "decode_pass_steps": self.declared}
+
+    def step(self, rows):
+        results, prompts = [None] * len(rows), []
+        for i, row in enumerate(rows):
+            s = row.session
+            if not row.prefill_complete:
+                prompts.append(i)
+                continue
+            s.canvas = getattr(s, "canvas", 0) + 1
+            s.staged, s.produced = [], []
+            if s.canvas == self.PASSES:
+                s.canvas, count = 0, min(self.WIDTH, row.output_tokens)
+                for _ in range(count):
+                    s.staged.append(s.pending if not s.produced else s.produced[-1])
+                    s.produced.append(successor(s.rows + s.staged))
+                self.widths.append(count)
+            results[i] = StepResult(0, s.produced, True, token_work=min(self.WIDTH, row.token_work))
+        for i, result in zip(prompts, super().step([rows[i] for i in prompts]) if prompts else ()):
+            results[i] = result
+        return results
+
+
+def decode_passes(library):
+    """A step model that declares decode passes produces a row's tokens together every few steps: the tokens are the
+    oracle's, the facts list the steps each round took and no accepted drafts, a cancel settles between two passes,
+    and a model that takes more steps without a token than it declared fails."""
+    model = CanvasModel()
+    engine = StepEngine(model, library)
+    try:
+        expect(run_all(engine, 12) == [oracle(p, 12) for p in prompts()], "the tokens of canvases")
+        expect(max(model.widths) == model.WIDTH, ("canvases of several tokens", model.widths))
+        tokens, facts = engine.generate([5, 6], 12, stop_tokens=[])
+        expect(tokens == oracle([5, 6], 12), "one request's canvases")
+        expect(facts["passes"] == [3] * facts["rounds"] and "accepted" not in facts, facts)
+    finally:
+        engine.close()
+    engine = StepEngine(CanvasModel(declared=1), library)
+    try:
+        engine.generate([1, 2, 3], 4, stop_tokens=[])
+    except NativeError as error:
+        expect("invalid or stalled concurrent progress" in str(error), error)
+    else:
+        raise AssertionError("more decode passes than declared must fail the engine")
+    finally:
+        engine.close()
 
 
 def request_facts(library):
@@ -1058,9 +1320,11 @@ def main(library):
     native_round_forms(library)
     native_packed_rounds(library)
     constrained_rounds(library)
+    rounds_ahead(library)
     request_facts(library)
     prefill_quantum(library)
     prefill_passes(library)
+    decode_passes(library)
     cancellation_and_retirement(library)
     admission(library)
     preemption(library)

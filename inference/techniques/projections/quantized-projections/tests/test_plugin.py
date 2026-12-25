@@ -27,10 +27,10 @@ class QuantizedProjectionsTests(PluginTestCase):
             self.assertClose(got, want, atol=1e-9, rtol=1e-9)
 
     def test_its_draft_encoding_facts_are_the_encodings_load_makes(self):
-        # projections:draft-<encoding> for each draft-only re-encoding load() makes (device_matrices.ENCODINGS): a
+        # projections:draft-<encoding> for each draft-only re-encoding load() makes (reencoding.ENCODINGS): a
         # model plugin's draft-precision auto takes one only where the plugin says so.
         from crit_plugins.assemble import load_module
-        made = load_module(self.registry()[self.plugin_id()]).device_matrices.ENCODINGS
+        made = load_module(self.registry()[self.plugin_id()]).reencoding.ENCODINGS
         provided = {f.split("-", 1)[1] for f in self.registry()[self.plugin_id()]["provides"]
                     if f.startswith("projections:draft-")}
         self.assertEqual(provided, set(made))
@@ -69,6 +69,34 @@ class QuantizedProjectionsTests(PluginTestCase):
                                                 "configuration's exactness asks\\) runs weight-only NVFP4 prompts "
                                                 "in bf16, not fp8"):
             self.assemble(options={"activations": "bf16", "prompt": "fp8"})
+
+    def test_fp8_block_prompt_rows_keep_the_level_the_engine_asks(self):
+        # The GEMM each level's auto picks for an fp8:block matrix, and that Core's loader takes what it keeps. The
+        # kernel is a stand-in (nothing multiplies): test_device.py checks its bits.
+        from importlib import import_module
+        from types import SimpleNamespace
+        from unittest import mock
+        from crit_plugins import kernels
+        from crit_plugins.assemble import exactness_shortfalls, load_module
+        torch = __import__("torch")
+        self.addCleanup(kernels.use_exactness, None)
+        nothing = lambda *args: None   # noqa: E731
+        kernel = SimpleNamespace(PLAIN=0, VISIT=1, matrix_table=nothing, row_jobs=nothing)
+        codec = load_module(self.registry()[self.plugin_id()]).device_matrices
+        nvfp4 = import_module(codec.__package__ + ".device_nvfp4")
+        stored = {"weight": torch.zeros(256, 256, dtype=torch.uint8), "scale": torch.ones(2, 2), "block": (128, 128)}
+        for asked, gemm, kept in (("repeatable", "gemm-native-blocks", "repeatable"),
+                                  ("row-exact", "gemm-staged", "declared"), ("exact", "gemm-staged", "declared")):
+            with self.subTest(asked=asked):
+                level = {"decode": "row-exact", "prompt": asked}
+                kernels.use_exactness(level)
+                p = self.assemble()["projections"]
+                p.device = "cpu"
+                with mock.patch.object(nvfp4, "fp8_block", lambda device: kernel):
+                    p.load(stored, "fp8:block")
+                self.assertEqual(p.prompt_kernels["fp8"], ["fp8-block-rows " + gemm])
+                self.assertEqual(p.exactness(), {"decode": "declared", "prompt": kept})
+                self.assertEqual(exactness_shortfalls({"asked": level, "plugins": {self.plugin_id(): p.exactness()}}), [])
 
     def test_head_auto_follows_the_quality_mode_the_engine_states(self):
         from crit_plugins import kernels
@@ -231,7 +259,7 @@ class QuantizedProjectionsTests(PluginTestCase):
         kernels.use_quality_mode("speed")
         kernels.use_exactness("relaxed")
         p = self.assemble(options={"trunk": "nvfp4"})["projections"]   # head auto: nvfp4
-        codec = p.held_bytes.__globals__["device_matrices"]
+        codec = p.held_bytes.__globals__["reencoding"]
         w = torch.randn(40, 96, generator=torch.Generator().manual_seed(3), dtype=torch.float32).to(torch.bfloat16)
         encoded = codec.stored_bytes(*codec.reencode({"weight": w}, "bf16", "nvfp4"))
         stored = 40 * 96 * 2
@@ -248,7 +276,7 @@ class QuantizedProjectionsTests(PluginTestCase):
         torch = __import__("torch")
         kernels.use_quality_mode("speed")
         p = self.assemble()["projections"]
-        codec = p.held_bytes.__globals__["device_matrices"]
+        codec = p.held_bytes.__globals__["reencoding"]
         w = torch.randn(40, 96, generator=torch.Generator().manual_seed(3), dtype=torch.float32).to(torch.bfloat16)
 
         def encoded(rows):   # the bytes of the codes and scales the encoder makes of `rows` zero-padded rows

@@ -50,10 +50,11 @@ import warnings
 
 import torch
 
+from crit_core.draws import ACCEPT, DRAFT, RACE, RESIDUAL, SAMPLE, WORD, signed, uniform_words, uniforms  # noqa: F401
+from crit_plugins.memory import lasting
+
 HERE = Path(__file__).resolve().parent
-SAMPLE, DRAFT, ACCEPT, RESIDUAL, RACE = 0, 1, 2, 3, 5     # crit::core::DrawPurpose
 MAX_TOP_K = 64
-WORD = 0xFFFFFFFF
 ONE = 0x3F800000                                 # the bits of FP32 1.0
 KERNELS = ("native", "torch")                    # sampling.cu built at load, or the torch law
 
@@ -92,18 +93,20 @@ class Native:
         return self.module.logprob_scratch_bytes(int(vocab), int(rows), int(n))
 
     def verify(self, logits, vocab, requests, count, columns, drafts, sparse, dense, predictions, scratch, lp_n=0,
-               chosen=None, top_ids=None, top_values=None):
+               chosen=None, top_ids=None, top_values=None, allowed=None):
         d = logits.device
         self.module.verify(logits, int(vocab), requests, int(count), int(columns), self._or(drafts, d),
                            self._or(sparse, d), self._or(dense, d), predictions, scratch, int(lp_n),
-                           self._or(chosen, d), self._or(top_ids, d), self._or(top_values, d))
+                           self._or(chosen, d), self._or(top_ids, d), self._or(top_values, d), self._or(allowed, d))
 
     def sample(self, logits, vocab, requests, count, columns, position_base, purpose, out, sparse=None, dense=None,
-               scratch=None, lp_n=0, chosen=None, top_ids=None, top_values=None, tree=None, tree_tokens=None):
+               scratch=None, lp_n=0, chosen=None, top_ids=None, top_values=None, tree=None, tree_tokens=None,
+               allowed=None):
         d = logits.device
         self.module.sample(logits, int(vocab), requests, int(count), int(columns), int(position_base), int(purpose), out,
                            self._or(sparse, d), self._or(dense, d), scratch, int(lp_n), self._or(chosen, d),
-                           self._or(top_ids, d), self._or(top_values, d), self._or(tree, d), self._or(tree_tokens, d))
+                           self._or(top_ids, d), self._or(top_values, d), self._or(tree, d), self._or(tree_tokens, d),
+                           self._or(allowed, d))
 
     def logprobs(self, logits, vocab, chosen, n, chosen_values, top_ids=None, top_values=None, scratch=None,
                  given=False):
@@ -134,41 +137,6 @@ def native(device):
     return Native(module) if module is not None else None
 
 
-# --- Core's Philox draw in torch (int64 arithmetic, exact): the torch law's uniforms -------------------------------
-
-def _mulhilo(a, b):
-    """(hi, lo) 32-bit words of the 64-bit product of the constant a and the tensor b (values in [0, 2^32))."""
-    ah, al = a >> 16, a & 0xFFFF
-    bh, bl = b >> 16, b & 0xFFFF
-    mid = ah * bl + al * bh
-    low = al * bl + ((mid & 0xFFFF) << 16)
-    return ((ah * bh + (mid >> 16) + (low >> 32)) & WORD), low & WORD
-
-
-def uniform_words(k0, k1, c0, c1, stream, purpose):
-    """Core's uniform from the 32-bit words of the seed (k0 low, k1 high) and the position (c0, c1), int64 tensors
-    holding values in [0, 2^32), broadcast together with stream; FP64, bit-identical to crit::core::uniform."""
-    c2 = torch.as_tensor(stream) & WORD
-    c3 = torch.zeros_like(torch.as_tensor(c0)) + (int(purpose) & WORD)
-    k0, k1, c0, c1, c2, c3 = torch.broadcast_tensors(torch.as_tensor(k0), torch.as_tensor(k1), torch.as_tensor(c0),
-                                                     torch.as_tensor(c1), c2, c3)
-    for round_ in range(10):
-        if round_:
-            k0, k1 = (k0 + 0x9E3779B9) & WORD, (k1 + 0xBB67AE85) & WORD
-        hi0, lo0 = _mulhilo(0xD2511F53, c0)
-        hi1, lo1 = _mulhilo(0xCD9E8D57, c2)
-        c0, c1, c2, c3 = hi1 ^ c1 ^ k0, lo1, hi0 ^ c3 ^ k1, lo0
-    bits = (c0 << 21) | (c1 >> 11)
-    return bits.double() * 2.0 ** -53
-
-
-def uniforms(seed, position, stream, purpose):
-    """Core's uniform(seed, position, stream, purpose) for tensors of int64 seeds (any 64-bit pattern), positions and
-    streams (broadcast together), FP64; bit-identical to crit::core::uniform and sampling.uniform."""
-    seed, position = torch.as_tensor(seed), torch.as_tensor(position)
-    return uniform_words(seed & WORD, (seed >> 32) & WORD, position & WORD, (position >> 32) & WORD, stream, purpose)
-
-
 def race_tokens(order, weights, seed, position, stream):
     """The race draw (sampling.race) of rows of candidates: order [n][m] token ids, weights [n][m] FP64 (0 outside the
     kept set), seed, position and stream [n] int64: per row the kept token with the least log E_t - log w_t (the
@@ -184,12 +152,6 @@ def race_tokens(order, weights, seed, position, stream):
     ties = torch.where((score == best) & kept, order, torch.full_like(order, 1 << 62))
     found = ties.min(-1).values
     return torch.where(found < 1 << 62, found, torch.full_like(found, -1))
-
-
-def _signed(seed):
-    """A 64-bit unsigned seed as the int64 with its bits."""
-    seed = int(seed) & ((1 << 64) - 1)
-    return seed - (1 << 64) if seed >= 1 << 63 else seed
 
 
 class DraftLaws:
@@ -283,8 +245,12 @@ class RoundState:
         dev = dict(device=self.device)
         # The rules of each slot for the torch law: temperature, top_p, min_p, top_k (FP64); seed, stream, race (int64:
         # 1 where the slot draws by the race, sampling.race).
-        self.h_rules = torch.zeros(rows, 4, dtype=torch.float64)
-        self.h_ints = torch.zeros(rows, 3, dtype=torch.int64)
+        # Staged from pinned memory on CUDA, so staging a slot waits for its own last copy alone (`copied`), not for the
+        # work queued before it.
+        pinned = self.device.type == "cuda"
+        self.h_rules = torch.zeros(rows, 4, dtype=torch.float64, pin_memory=pinned)
+        self.h_ints = torch.zeros(rows, 3, dtype=torch.int64, pin_memory=pinned)
+        self.copied = [torch.cuda.Event() for _ in range(rows)] if pinned else None
         self.rules = torch.zeros(rows, 4, dtype=torch.float64, **dev)
         self.ints = torch.zeros(rows, 3, dtype=torch.int64, **dev)
         self.drafts = torch.zeros(rows * max(widest, 1), dtype=torch.int32, **dev)
@@ -299,6 +265,7 @@ class RoundState:
             layout = self.native.layout()
             self.request_bytes, self.position_word = layout["request"], layout["position"] // 8
             self.requests = torch.zeros(rows * self.request_bytes, dtype=torch.uint8, **dev)
+            self.h_requests = torch.zeros(rows * self.request_bytes, dtype=torch.uint8, pin_memory=pinned)
             if scratch is None:   # no engine's (a test, a bench): one of its own, closed with it (close())
                 from crit_plugins.memory import of as memory_of
                 scratch = self._own = memory_of(self.device).scratch("token-sampling")
@@ -326,19 +293,17 @@ class RoundState:
                                           rule.get("top_k", 0), rule.get("seed", 0), rule.get("stream", 0), 0,
                                           rule.get("draw", self.draw) == "race")
         b = self.request_bytes
-        self.requests[slot * b:(slot + 1) * b].copy_(packed)
+        self.h_requests[slot * b:(slot + 1) * b] = packed
+        self.requests[slot * b:(slot + 1) * b].copy_(self.h_requests[slot * b:(slot + 1) * b], non_blocking=True)
 
     def logprob_rows(self, count, vocab):
         """The first `count` of rows * (widest + 1) FP32 rows of `vocab` a round's log-probabilities are written into,
-        made at the first call: a round's warm-up, never inside a capture (one graph's pool would hold the rows every
-        later round writes)."""
+        made at the first call."""
         found = self.lp_rows
         if found is None or found.shape[1] != vocab:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("token-sampling: warm a round's log-probability form before capturing it (its rows "
-                                   "are made at the first call)")
-            found = self.lp_rows = torch.empty(self.rows * (self.widest + 1), vocab, dtype=torch.float32,
-                                               device=self.device)
+            with lasting():
+                found = self.lp_rows = torch.empty(self.rows * (self.widest + 1), vocab, dtype=torch.float32,
+                                                   device=self.device)
         return found[:count]
 
     def stage(self, slot, params):
@@ -358,12 +323,16 @@ class RoundState:
             raise ValueError(f"the rounds draw by {self.draw} (the sampler's draw option), not {draw!r}")
         rule = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "min_p": min_p, "seed": seed,
                 "stream": stream, "draw": draw}
+        if self.copied is not None:
+            self.copied[slot].synchronize()
         self.h_rules[slot] = torch.tensor([temperature, top_p, min_p, float(top_k)], dtype=torch.float64)
-        self.h_ints[slot] = torch.tensor([_signed(seed), stream, int(draw == "race")], dtype=torch.int64)
-        self.rules[slot].copy_(self.h_rules[slot])
-        self.ints[slot].copy_(self.h_ints[slot])
+        self.h_ints[slot] = torch.tensor([signed(seed), stream, int(draw == "race")], dtype=torch.int64)
+        self.rules[slot].copy_(self.h_rules[slot], non_blocking=True)
+        self.ints[slot].copy_(self.h_ints[slot], non_blocking=True)
         if self.native is not None:
             self._request(slot, rule)
+        if self.copied is not None:
+            self.copied[slot].record(torch.cuda.current_stream(self.device))
 
     @property
     def scratch(self):
@@ -496,25 +465,35 @@ class RoundSampling:
         laws[:, depth].copy_(law)
         return tokens
 
-    def predictions_device(self, view, logits, draft_laws=None):
+    def reads_allowed(self, view, vocab):
+        """Whether predictions_device() of this round takes allowed sets as bitmask words over `vocab` logits (its
+        `allowed`), read in the law's own launches: a sampled round on the CUDA sampler."""
+        state = self._round
+        return view.mode == "sampled" and state is not None and state.native is not None and state.vocab == vocab
+
+    def predictions_device(self, view, logits, draft_laws=None, allowed=None):
         """The token each verify column of the round predicts, written to view.predictions[:, :width + 1] (and
         returned): logits [rows][width + 1][vocab] FP32 (or [rows * (width + 1)][vocab]); the argmax in greedy
         rounds and for greedy rows, rejection sampling against draft_laws (the round's DraftLaws, or dense
         [rows][width][vocab] FP32 rows, or None for greedy drafts) for sampled rows, by Core's law and draws as
         predictions(). A column whose draft has no law (a cleared or open sparse law, no dense row) or no mass in it
-        takes the target's own draw. The log-probabilities are logprobs_device's, after the accept. Capture-safe."""
+        takes the target's own draw. allowed (int32 [rows or more][words], where reads_allowed()): each row's bitmask
+        of the tokens its laws may take, every other one -inf. The log-probabilities are logprobs_device's, after the
+        accept. Capture-safe."""
         rows, width = view.rows, view.width
         cols = width + 1
         vocab = logits.shape[-1]
         x = logits.reshape(rows * cols, vocab)
         x = x if x.dtype == torch.float32 and x.stride(-1) == 1 else x.float().contiguous()
         out = view.predictions[:rows, :cols]
+        if allowed is not None and not self.reads_allowed(view, vocab):
+            raise ValueError("this round's law reads no allowed sets (reads_allowed()): mask the logits")
         if view.mode != "sampled":
             out.copy_(torch.argmax(x, dim=-1).view(rows, cols))
             return out
         state = self._state(view, vocab)
         if getattr(view, "tree_depths", None) is not None:   # draft-trees' rounds (a tree's node depths)
-            return self._tree_predictions(view, state, x, out)
+            return self._tree_predictions(view, state, x, out, allowed)
         if state.native is not None:
             state.positions(view, verify=True)
             drafts = state.drafts[:rows * width]
@@ -529,7 +508,7 @@ class RoundSampling:
             elif draft_laws is not None:
                 dense = draft_laws[:rows, :width].contiguous().float()
             state.native.verify(x, vocab, state.requests, rows, cols, drafts if width else None, sparse, dense,
-                                state.predictions[:rows * cols], state.scratch)
+                                state.predictions[:rows * cols], state.scratch, allowed=allowed)
             out.copy_(state.predictions[:rows * cols].view(rows, cols))
             return out
         dense = None
@@ -541,7 +520,7 @@ class RoundSampling:
                                 _out_count(view)[:rows], dense))
         return out
 
-    def _tree_predictions(self, view, state, x, out):
+    def _tree_predictions(self, view, state, x, out, allowed=None):
         """A sampled round over a token tree (view.tree_parents, view.tree_depths; node 0 the pending token): each
         node predicts the target's own draw at output position out_count + its depth (tree children are deterministic,
         so a node stands exactly when it equals that draw, and the walk emits what plain sampling would)."""
@@ -559,7 +538,8 @@ class RoundSampling:
             tokens = torch.cat([view.pending[:rows, None], view.drafts[:rows, :width]], dim=1).clamp(min=0)
             found = state.predictions[:rows * nodes]
             state.native.sample(x, x.shape[-1], state.requests, rows, nodes, 0, SAMPLE, found, scratch=state.scratch,
-                                tree=masks.contiguous(), tree_tokens=tokens.to(torch.int32).contiguous())
+                                tree=masks.contiguous(), tree_tokens=tokens.to(torch.int32).contiguous(),
+                                allowed=allowed)
             out.copy_(found.view(rows, nodes))
         else:
             positions = (_out_count(view)[:rows, None] + depths).reshape(-1)

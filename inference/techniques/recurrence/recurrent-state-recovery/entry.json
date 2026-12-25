@@ -11,7 +11,7 @@
       "Finite bounded gated-delta arithmetic and output-only chain verification",
       "Recovery from retained initial state and per-node inputs without per-token matrix snapshots",
       "Absolute after-token checkpoint semantics and accepted ordinal to physical-node mapping",
-      "Single-use atomic partial/zero commit, private sibling hook, cancellation and standalone native example",
+      "Recovery of any accepted prefix, zero included, that leaves the round and the committed state as they were",
       "Device commit from a device-held accepted count: select the state after the accepted columns from per-column checkpoints, or record the count for a deferred commit (one launch for many per-block counts)",
       "A device state pool for the recurrence slot: decode and verify rows of many sequences, their causal-convolution windows, host accept for step rows and commit_round for captured rounds by strategy (deferred, checkpoints, recompute), capture-safe",
       "Two-pass chunked prefill: state-independent T, W, Ub and decayed q.k per chunk in parallel, then a sequential pass of matrix products only"

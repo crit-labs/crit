@@ -228,10 +228,11 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         self.evaluate(parts=("speed",))
         with self.assertRaisesRegex(ValueError, "Measure case-0001 before sealing"):
             self.store.seal(self.run_id, self.candidate_id, "completed")
-        state = read_json(self.directory / "state.json")
-        with patch("crit.run.store.read_json", lambda path, *a, **k: {**state, "stopping_reason": "budget_exhausted"}
-                   if Path(path).name == "state.json" else read_json(path, *a, **k)):
-            self.store.seal(self.run_id, self.candidate_id, "completed")
+        self.store.stop(self.run_id, "cancelled")
+        found = self.store.next(self.run_id)
+        self.assertEqual((found["step"], found["candidate"]), ("seal", self.candidate_id))
+        self.assertIn(f"seal --candidate {self.candidate_id} --lifecycle completed", found["command"])
+        self.store.seal(self.run_id, self.candidate_id, "completed")
         self.assertEqual(read_json(self.folder / "outcome.json")["lifecycle"], "completed")
 
     def test_an_off_device_placement_without_host_bytes_is_warned(self):

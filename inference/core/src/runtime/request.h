@@ -102,8 +102,8 @@ inline std::uint32_t valid_vocabulary(const ModelInfo& info) {
 // Valid-vocabulary checks pass a message that names the valid vocabulary.
 void validate_tokens(std::span<const Token> tokens, std::uint32_t vocabulary,
                      const char* message = "token outside declared vocabulary");
-// The prefill pass a row holds before a step (ModelInfo's prefill_pass_tokens): its prompt tokens past the frontier,
-// and the steps in a row that consumed no prompt token.
+// The pass a row holds before a step (ModelInfo's prefill_pass_tokens and decode_pass_steps): its prompt tokens past
+// the frontier, and the steps in a row that consumed no prompt token and produced none.
 struct Pass { std::uint32_t tokens = 0, steps = 0; };
 // The contract of one row's progress.
 // This only validates: frontier changes, mixed work accounting and publication stay with the caller.

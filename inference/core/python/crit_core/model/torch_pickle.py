@@ -28,7 +28,7 @@ import struct
 from types import MappingProxyType
 import zipfile
 
-from .safetensors import DTYPE_BITS, Limits, TensorInfo, _identity, _short
+from .safetensors import DTYPE_BITS, TORCH_NAMES, Limits, TensorInfo, _identity, _short
 
 SUFFIXES = (".bin", ".pt", ".pth")
 INDEX_SUFFIX = ".bin.index.json"
@@ -46,10 +46,8 @@ STORAGE_DTYPES = {
     "BoolStorage": "BOOL",
 }
 TORCH_DTYPES = {
-    "float32": "F32", "float": "F32", "float16": "F16", "half": "F16", "bfloat16": "BF16", "float64": "F64",
-    "double": "F64", "int64": "I64", "long": "I64", "int32": "I32", "int": "I32", "int16": "I16", "short": "I16",
-    "int8": "I8", "uint8": "U8", "bool": "BOOL", "float8_e4m3fn": "F8_E4M3", "float8_e5m2": "F8_E5M2",
-    "float8_e8m0fnu": "F8_E8M0", "uint16": "U16", "uint32": "U32", "uint64": "U64",
+    **{torch_name: name for name, torch_name in TORCH_NAMES.items()},
+    "float": "F32", "half": "F16", "double": "F64", "long": "I64", "int": "I32", "short": "I16",
 }
 
 

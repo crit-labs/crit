@@ -45,6 +45,7 @@ from crit.plugins import ENGINE_SERVICES, SOURCES, add, library, main, status, u
 INFERENCE = ROOT / "inference" / "techniques"
 MODELS_CORE = ROOT / "models" / "core"
 ENTRIES = sorted(p.parent.name for p in INFERENCE.glob("*/*/entry.json"))
+FACTORY = "def create(context, options, parts):\n    return None\n"   # a tiny plugin's plugin.py
 BASE = ["chain-verifier", "device-placement", "expert-tensors", "experts-reference", "greedy-head-drafter",
         "memory-table-rows", "projections-dense", "sequential-recurrence", "softmax-attention", "topk-router",
         "torch-norms"]
@@ -252,6 +253,12 @@ class LibraryPluginTestsD(PluginRuns, unittest.TestCase):
     part = 3
 
 
+def tiny(plugin_id, slot, **sources):
+    """A tiny plugin's plugin.json: one that fills `slot` and imports the folders `sources` names."""
+    return json.dumps({"schema": "crit-plugin-v1", "id": plugin_id, "title": plugin_id, "fills": [slot],
+                       "sources": sources, "entry": "plugin.py:create"})
+
+
 class PluginPartsTests(unittest.TestCase):
     def test_the_parts_hold_every_library_plugin_once(self):
         parts = [cls.part for cls in PluginRuns.__subclasses__()]
@@ -263,6 +270,28 @@ class AddTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.dest = Path(temp.name) / "engine" / "plugins"
+
+    def library_of(self, files):
+        """A library of its own in a git checkout, with `files` ({path: text}): (its folder, commit), where
+        commit(files) writes more of them and commits all there is."""
+        root = Path(self.dest).parents[1] / "library"
+        inference = root / "inference" / "techniques"
+        inference.mkdir(parents=True)
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(root), "-c", "user.name=crit tests", "-c", "user.email=tests@crit.invalid",
+                            "-c", "core.autocrlf=false", *args], check=True, capture_output=True)
+
+        def commit(files):
+            for path, text in files.items():
+                (inference / path).parent.mkdir(parents=True, exist_ok=True)
+                (inference / path).write_text(text, encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-q", "-m", "the library changes")
+
+        git("init", "-q")
+        commit(files)
+        return inference, commit
 
     def test_an_update_copies_the_code_its_plugins_import_again(self):
         add(self.dest, ["heterogeneous-expert-dispatch"])
@@ -374,32 +403,16 @@ class AddTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("git"), "git")
     def test_status_finds_the_library_version_a_copy_that_is_behind_came_from(self):
-        # A library of its own in a git checkout: one plugin that imports another technique's code.
-        root = Path(self.dest).parents[1] / "library"
-        inference = root / "inference" / "techniques"
-        (inference / "tiny-sampler").mkdir(parents=True)
-        (inference / "lent" / "code").mkdir(parents=True)
-        (inference / "tiny-sampler" / "plugin.json").write_text(json.dumps({
-            "schema": "crit-plugin-v1", "id": "tiny-sampler", "title": "A sampler", "fills": ["sampler"],
-            "sources": {"lent": "../lent/code"}, "entry": "plugin.py:create"}), encoding="utf-8")
-        plugin = inference / "tiny-sampler" / "plugin.py"
-        plugin.write_text("def create(context, options, parts):\n    return None\n", encoding="utf-8")
-        (inference / "lent" / "code" / "rows.py").write_text("ROWS = 1\n", encoding="utf-8")
-
-        def git(*args):
-            subprocess.run(["git", "-C", str(root), "-c", "user.name=crit tests", "-c", "user.email=tests@crit.invalid",
-                            "-c", "core.autocrlf=false", *args], check=True, capture_output=True)
-
-        git("init", "-q")
-        git("add", "-A")
-        git("commit", "-q", "-m", "a library")
+        # One plugin that imports another technique's code.
+        inference, commit = self.library_of({
+            "tiny-sampler/plugin.json": tiny("tiny-sampler", "sampler", lent="../lent/code"),
+            "tiny-sampler/plugin.py": FACTORY, "lent/code/rows.py": "ROWS = 1\n"})
         add(self.dest, ["tiny-sampler"], inference=inference)
         self.assertEqual({row["name"]: row["state"] for row in status(self.dest, inference)},
                          {"tiny-sampler": "current", f"{SOURCES}/lent/code": "current"})
         # The library moves on twice; the engine's copy stays as it was copied.
         for change in ("# faster\n", "# faster still\n"):
-            plugin.write_text(change + plugin.read_text(encoding="utf-8"), encoding="utf-8")
-            git("commit", "-q", "-am", "the sampler changes")
+            commit({"tiny-sampler/plugin.py": change + FACTORY})
         (inference / "lent" / "code" / "rows.py").write_text("ROWS = 2\n", encoding="utf-8")   # not committed yet
         rows = {row["name"]: row for row in status(self.dest, inference)}
         self.assertEqual((rows["tiny-sampler"]["state"], rows["tiny-sampler"]["changes"],
@@ -419,8 +432,7 @@ class AddTests(unittest.TestCase):
         self.assertEqual({row["state"] for row in status(self.dest, inference)}, {"current"})
         # crit plugins update brings a copy that is behind up to the library and leaves a changed one.
         add(self.dest, ["tiny-sampler"], inference=inference, update=True)
-        plugin.write_text("# faster again\n" + plugin.read_text(encoding="utf-8"), encoding="utf-8")
-        git("commit", "-q", "-am", "the sampler and the lent code change")
+        commit({"tiny-sampler/plugin.py": "# faster again\n" + FACTORY})   # and the lent code
         self.assertEqual(update(self.dest, inference, dry_run=True)["updated"], ["tiny-sampler"])
         self.assertEqual({row["name"]: row["state"] for row in status(self.dest, inference)},
                          {"tiny-sampler": "behind", f"{SOURCES}/lent/code": "current"})
@@ -428,7 +440,7 @@ class AddTests(unittest.TestCase):
         lent.write_text("ROWS = 3   # the engine's\n", encoding="utf-8")
         report = update(self.dest, inference)
         self.assertEqual(report["updated"], [])
-        self.assertRegex(dict(report["kept"])["tiny-sampler"], "imports _sources/lent/code, which the engine changed")
+        self.assertRegex(dict(report["kept"])["tiny-sampler"], "code with _sources/lent/code, which the engine changed")
         lent.write_text("ROWS = 2\n", encoding="utf-8", newline="\n")   # as it was copied
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(main(["update", str(self.dest), "--inference", str(inference)]), 0)
@@ -442,6 +454,61 @@ class AddTests(unittest.TestCase):
         with unittest.mock.patch("crit.plugins._checkout", return_value=None):
             found = {row["name"]: row["state"] for row in status(self.dest, loose / "inference")}
         self.assertEqual(found["tiny-sampler"], "differs")
+
+    @unittest.skipUnless(shutil.which("git"), "git")
+    def test_an_update_leaves_what_shares_code_with_a_copy_that_stays(self):
+        # A core with two folders of code beside its own, one of which imports the core's; a plugin that reads the
+        # core's code; one that shares none.
+        inference, commit = self.library_of({
+            "core/plugin.json": tiny("core", "sampler", rows="code", scale="../scale/code", shift="../shift/code"),
+            "core/plugin.py": FACTORY, "core/code/blocks.py": "ROWS = 1\n",
+            "scale/code/scale.py": "from ..rows.blocks import ROWS\n", "shift/code/shift.py": "SHIFT = 1\n",
+            "reader/plugin.json": tiny("reader", "verifier", rows="../core/code"), "reader/plugin.py": FACTORY,
+            "alone/plugin.json": tiny("alone", "router"), "alone/plugin.py": FACTORY})
+        add(self.dest, ["core", "reader", "alone"], inference=inference)
+        scale, shift = f"{SOURCES}/scale/code", f"{SOURCES}/shift/code"
+        commit({"core/code/blocks.py": "ROWS = 1\nMORE = 2\n",
+                "scale/code/scale.py": "from ..rows.blocks import MORE\n", "shift/code/shift.py": "SHIFT = 2\n",
+                "reader/plugin.py": "# reads MORE\n" + FACTORY, "alone/plugin.py": "# faster\n" + FACTORY})
+
+        def because(other, how):
+            return f"it is behind, but it shares code with {other}, which {how}"
+
+        # The library's scale imports MORE, which the core the engine changed has not.
+        blocks = self.dest / "core" / "code" / "blocks.py"
+        blocks.write_text("ROWS = 3   # the engine's\n", encoding="utf-8")
+        report = update(self.dest, inference)
+        self.assertEqual(report["updated"], ["alone"])
+        self.assertEqual(dict(report["kept"]), {"core": "the engine changed it", **{
+            name: because("core", "the engine changed") for name in (scale, shift, "reader")}})
+        # A changed scale holds the core it imports, and that one what shares code with it.
+        blocks.write_text("ROWS = 1\n", encoding="utf-8")
+        own = self.dest / SOURCES / "scale" / "code" / "scale.py"
+        own.write_text("from ..rows.blocks import ROWS   # the engine's\n", encoding="utf-8")
+        report = update(self.dest, inference)
+        self.assertEqual(report["updated"], [])
+        self.assertEqual(dict(report["kept"]), {
+            scale: "the engine changed it", "core": because(scale, "the engine changed"),
+            shift: because("core", "stays"), "reader": because("core", "stays")})
+        # Beside a core that is the library's, a changed scale holds only the code that imports it, or that it imports.
+        add(self.dest, ["core", "reader"], inference=inference, update=True)
+        own.write_text("from ..rows.blocks import MORE   # the engine's\n", encoding="utf-8")
+        commit({"shift/code/shift.py": "SHIFT = 3\n"})
+        self.assertEqual(update(self.dest, inference)["updated"], [shift])
+        commit({"shift/code/shift.py": "from ..scale.scale import MORE\n"})
+        report = update(self.dest, inference)
+        self.assertEqual(report["updated"], [])
+        self.assertEqual(dict(report["kept"])[shift], because(scale, "the engine changed"))
+        # A plugin whose library version comes to import code that an engine changed in _sources, whoever else has it.
+        other = self.dest.parent / "other"
+        add(other, ["reader"], inference=inference)
+        add(other, ["core", "alone"], inference=inference)
+        (other / SOURCES / "core" / "code" / "blocks.py").write_text("ROWS = 4\n", encoding="utf-8")
+        commit({"alone/plugin.json": tiny("alone", "router", rows="../core/code"),
+                "alone/plugin.py": "from .rows import blocks\n" + FACTORY})
+        report = update(other, inference)
+        self.assertEqual(report["updated"], [])
+        self.assertEqual(dict(report["kept"])["alone"], because(f"{SOURCES}/core/code", "the engine changed"))
 
     def test_needs_no_plugin_of_the_engine_provides_are_reported(self):
         report = add(self.dest, ["draft-trees", "experts-reference"])

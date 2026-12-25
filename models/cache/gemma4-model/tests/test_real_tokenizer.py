@@ -3,7 +3,6 @@
 ResidentChat over a scripted engine that returns the tokens of a reply the official template writes, its reasoning,
 content and calls read back as they were, every chunking, streamed and whole. The tokenizer is a downloaded
 checkpoint's (GEMMA4_TOKENIZER, else the folders in CANDIDATES that hold one); skipped where none is on this machine."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,12 +13,8 @@ import types
 import unittest
 
 from crit_core.serving import ResidentChat
-from crit_core.text import load_model_text
-
-HERE = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("gemma4_tools_real", HERE / "tools.py")
-tools = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tools)
+from crit_core.text import braced as tools, load_model_text
+from crit_core.text.reasoning import REASONING_FORMATS
 
 CANDIDATES = ("/llm/models/crit/google-gemma-4-26B-A4B-it", "/llm/models/crit/nvidia-Gemma-4-31B-IT-NVFP4")
 FILES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "config.json", "generation_config.json",
@@ -46,9 +41,7 @@ def tokenizer_folder():
 
 
 class ScriptedGemma(ResidentChat):
-    """ResidentChat with Gemma 4's formats over a scripted engine: generate_tokens returns `output` in chunks."""
-    tool_format = tools.TOOL_FORMAT
-    reasoning_format = tools.REASONING_FORMAT
+    """ResidentChat over a scripted engine, its formats the ones the checkpoint's template teaches: generate_tokens returns `output` in chunks."""
     output = ()
     chunk = 1
 
@@ -83,7 +76,7 @@ class RealTokenizerTests(unittest.TestCase):
 
     def test_the_channel_and_call_markers_are_single_special_tokens(self):
         backend = self.text.tokenizer.backend
-        for marker in (tools.REASONING_FORMAT.opening, tools.REASONING_FORMAT.closing, tools.OPEN, tools.CLOSE):
+        for marker in (REASONING_FORMATS["thought-channel"].opening, REASONING_FORMATS["thought-channel"].closing, tools.OPEN, tools.CLOSE):
             with self.subTest(marker=marker):
                 ids = backend.encode(marker, add_special_tokens=False).ids
                 self.assertEqual(len(ids), 1)

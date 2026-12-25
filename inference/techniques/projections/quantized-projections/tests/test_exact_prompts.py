@@ -10,10 +10,13 @@ from crit_plugins.testing import long_call
 
 SHAPES = ((10240, 5120), (5120, 17408))   # a wide projection and a down projection of a model of hidden size 5120
 CASES = [("bf16", {}), ("fp8:channel", {}), ("fp8:channel", {"decode_activations": "bf16"}),
-         ("fp8:channel", {"fp8_activations": "bf16"}), ("mxfp8", {}), ("nvfp4", {"activations": "bf16"}),
+         ("fp8:channel", {"fp8_activations": "bf16"}), ("mxfp8", {}), ("mxfp8", {"mxfp8_activations": "mxfp8"}),
+         ("mxfp8", {"mxfp8_activations": "mxfp8", "decode_activations": "bf16"}), ("nvfp4", {"activations": "bf16"}),
          ("nvfp4", {}), ("nvfp4", {"decode_activations": "bf16"}), ("nvfp4", {"decode_formats": "nvfp4=bf16"}),
          ("fp8:channel", {"decode_formats": "fp8=bf16"})]
 TILE = {"prompt_gemm": "tile", "gemv": "mma"}   # every decode row on the tile (gemv auto takes other kernels)
+WAYS = ({}, {"gemv": "native", "prompt_gemm": "pinned"}, {"gemv": "triton", "prompt_gemm": "pinned_cublaslt"},
+        {"gemv": "fp4", "prompt_gemm": "tile"}, {"gemv": "mma", "prompt_gemm": "fixed_tiles", "tile_rows": "64"})
 
 
 class OnCuda:
@@ -47,9 +50,21 @@ class ExactPromptTests(PluginTestCase):
             codes = torch.randint(0, 0x7E, (n, k), generator=g, dtype=torch.uint8)
             return {"weight": codes.view(torch.float8_e4m3fn),
                     "scale": torch.randint(118, 128, (n, k // 32), generator=g, dtype=torch.uint8)}
+        if format == "fp8:block":
+            return {"weight": torch.randint(0, 0x7E, (n, k), generator=g, dtype=torch.uint8), "block": (128, 128),
+                    "scale": torch.rand(-(-n // 128), k // 128, generator=g) / 100 + 1e-3}
         return {"weight": torch.randint(0, 256, (n, k // 2), generator=g, dtype=torch.uint8),
                 "scale": (torch.rand(n, k // 16, generator=g) * 2 + 0.01).to(torch.float8_e4m3fn),
                 "global_scale": torch.tensor(500.0), "input_scale": torch.tensor(300.0)}
+
+    def test_every_path_computes_what_it_says(self):
+        # what a matrix's routing, facts and level are read off, for every format on every kernel its rows can take
+        for format, options in [*CASES, ("fp8:block", {})]:
+            for way in WAYS:
+                with self.subTest(format=format, options={**options, **way}):
+                    plugin = self.assemble(options={**options, **way}, context=OnCuda())["projections"]
+                    m = plugin.load(self.stored(format, 320, 4096), format)
+                    self.assertPathsCompute(m.paths, m, m.columns)
 
     def test_every_format_s_prompt_rows_have_the_decode_rows_bits_at_real_widths(self):
         torch = self.torch
@@ -199,37 +214,43 @@ class ExactOperandTests(PluginTestCase):
     """Exact is a matter of the operands as well as the order (docs/PLUGINS.md#exactness): on the prompt tile a prompt
     row multiplies the decode rows' activations, never the prompt rows' own quantization, so a W8A16 decode
     (decode_activations bf16) over W8A8 prompts keeps its prompt rows exact only by giving them the decode's 16-bit
-    rows. Read on the CPU from the routing alone (device_matrices.activation_form), no kernel run."""
+    rows. Read on the CPU from the matrices' paths alone, no kernel run."""
+
+    def paths(self, tile_rows=0, pin_rows=None, native=None, **chosen):
+        """{phase: paths} of a W8A8 matrix on mma-rows' tile (a stand-in), its prompt GEMM as given."""
+        from types import SimpleNamespace
+        from crit_plugins.assemble import load_module
+        self.matrices = matrices = load_module(self.registry()["quantized-projections"]).device_matrices
+        m = matrices.Matrix("fp8:channel", 64, 256, {}, "fp8")
+        m.mma, m.splits, m.decode_rows = SimpleNamespace(QUANTIZED=("fp8_rows",)), 1, 64
+        m.native_gemm = None if native is None else {"kind": native}
+        m.tile_rows, m.pin_rows = tile_rows, pin_rows
+        m.decode, m.gemm = chosen.pop("decode", "prompt"), chosen.pop("gemm", "native")
+        rows = "bf16" if m.decode == "bf16" else "fp8_rows"
+        m.mma_acts = {"decode": rows, "prompt": "fp8_rows"}
+        prompt = matrices._prompt_paths(m)
+        matrices._take(m, matrices._decode_paths(m, prompt[-1]), prompt)
+        return m
 
     def test_the_prompt_tile_multiplies_the_decode_rows_activations(self):
-        from types import SimpleNamespace
-        from crit_plugins.assemble import load_module
-        matrices = load_module(self.registry()["quantized-projections"]).device_matrices
-        mma = SimpleNamespace(QUANTIZED=("fp8_rows",))
-        def matrix(gemm, decode):
-            return SimpleNamespace(mma=mma, format="fp8:channel", decode_rows=16, gemv_rows=0, tile_rows=64, gemm=gemm,
-                                   mma_acts={"decode": decode, "prompt": "fp8_rows"})
-        # decode rows in 16 bits beside W8A8 prompt rows: the tile's prompt rows read 16-bit rows, the decode's
-        self.assertIsNone(matrices.activation_form(matrix("tile", "bf16"), 100, True))
-        self.assertIsNone(matrices.activation_form(matrix("tile", "bf16"), 8, True))   # a short chunk, padded
-        # through another GEMM a prompt row multiplies its own FP8 rows: other operands, so not exact
-        self.assertEqual(matrices.activation_form(matrix("provider", "bf16"), 32, True), "fp8_rows")
-        # decode and prompt in FP8 alike: the tile's prompt rows read the same FP8 rows
-        self.assertEqual(matrices.activation_form(matrix("tile", "fp8_rows"), 100, True), "fp8_rows")
+        def kinds(m):
+            return [path.arithmetic.activations for phase in ("decode", "prompt") for path in m.paths[phase]]
+        for decode, acts, form in (("bf16", "bf16", None), ("prompt", "fp8", "fp8_rows")):
+            m = self.paths(gemm="tile", decode=decode)
+            self.assertEqual((kinds(m), m.levels["prompt"]), ([acts, acts], "exact"))
+            self.assertEqual([self.matrices.activation_form(m, rows, True) for rows in (8, 100)], [form, form])
+        # through the tile alone, W8A8 prompt rows beside 16-bit decode rows multiply other operands: not exact
+        m = self.paths(gemm="provider", decode="bf16", tile_rows=64)
+        self.assertEqual((kinds(m), m.levels["prompt"]), (["bf16", "fp8", "fp8"], "repeatable"))
+        self.assertEqual(self.matrices.activation_form(m, 32, True), "fp8_rows")
 
     def test_the_native_prompt_gemm_reads_fp8_rows_as_codes(self):
-        from types import SimpleNamespace
-        from crit_plugins.assemble import load_module
-        matrices = load_module(self.registry()["quantized-projections"]).device_matrices
-        def form(rows, kind="fp8_rows", **found):
-            return matrices.activation_form(SimpleNamespace(
-                mma=SimpleNamespace(QUANTIZED=("fp8_rows",)), format="fp8:channel", decode_rows=16, gemv_rows=0,
-                tile_rows=64, gemm="native", native_gemm=kind and {"kind": kind},
-                mma_acts={"decode": "fp8_rows", "prompt": "fp8_rows"}, **found), rows, True)
-        self.assertEqual([form(64), form(65), form(4096)], ["fp8_rows", "fp8_codes", "fp8_codes"])
-        self.assertIsNone(form(4096, pin_rows=256))   # pinned pieces quantize their own rows
-        self.assertIsNone(form(4096, kind="mx"))
-        self.assertIsNone(form(4096, kind=None))
+        def forms(*rows, **chosen):
+            m = self.paths(tile_rows=64, **chosen)
+            return [self.matrices.activation_form(m, count, True) for count in rows]
+        self.assertEqual(forms(64, 65, 4096, native="fp8_rows"), ["fp8_rows", "fp8_codes", "fp8_codes"])
+        self.assertEqual(forms(4096, native="fp8_rows", pin_rows=256), ["fp8_codes"])   # each piece its own rows
+        self.assertEqual(forms(4096, native="mx") + forms(4096), [None, None])
 
 
 if __name__ == "__main__":

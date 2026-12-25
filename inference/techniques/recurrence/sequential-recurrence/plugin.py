@@ -2,8 +2,8 @@
 (chunked_prefill.sequential over reference.py) as the host form; on the device, every sequence's state and convolution
 window in a pool (device_states.py), decode tokens and verify windows through the column scan with a device commit of
 their accepted prefix (crit's kernel recurrent-scans' pool rows where it builds, the torch formula otherwise), prompt
-chunks through the same scan up to exact_rows tokens, the configuration's (default 512), and through recurrent-scans'
-chunked prefill past it (on tensor cores or in FP32, the prefill option). Option fla (default off, a yardstick): fla's
+chunks through recurrent-scans' chunked prefill (the prefill option), or through the same scan where they are at most
+exact_rows tokens long or prompt_rows asks for it. Option fla (default off, a yardstick): fla's
 chunked kernel instead where fla is installed, each of its Triton kernels on a stated tile (device_states.FLA_TILES)
 rather than the one fla's autotune times best."""
 from pathlib import Path

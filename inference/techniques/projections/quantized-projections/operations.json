@@ -10,7 +10,7 @@
         "symbol": "project"
       },
       "verify": "on the target, project a few rows of a real matrix with the kernel and with project (FP64): within FP16/BF16 accumulation error for 16-bit activations; with NVFP4 activations compare against project of the activations quantized by quantize_row, then judge the drift with crit eval's quality run. Same bits on a repeat",
-      "invariance": "decode calls (up to the facts' row_invariance rows, at least 8) keep each row's bits alone and batched; prompt rows only where the plugin's facts say row_invariance prompt_rows"
+      "invariance": "decode calls (up to the matrix's call_rows) keep each row's bits alone and batched; prompt rows only where the plugin's facts say row_invariance prompt_rows"
     },
     {
       "id": "nvfp4-activation-quantization",
@@ -30,7 +30,7 @@
         "symbol": "fp8::project"
       },
       "verify": "on the target, project a few rows with the kernel and with the double-accumulating oracle: within FP32 accumulation error of the scaled products, the same bits on a repeat",
-      "invariance": "decode calls (up to the facts' row_invariance rows, at least 8) keep each row's bits alone and batched (cuBLASLt's FP8 GEMM does not at real widths: decode rows need a GEMV or one row a call)"
+      "invariance": "decode calls (up to the matrix's call_rows) keep each row's bits alone and batched (cuBLASLt's FP8 GEMM does not at real widths: decode rows need a GEMV or one row a call)"
     },
     {
       "id": "mxfp8-projection",
@@ -40,7 +40,7 @@
         "symbol": "e8m0 (with fp8::decode)"
       },
       "verify": "on the target, multiply a few rows of a real matrix with the kernel and with the FP64 product of the activations and e4m3(code) * e8m0(exponent): within FP32 accumulation of exact products (2e-5 of the products' magnitude), the decoded values equal to the FP64 ones, the same bits on a repeat",
-      "invariance": "decode calls (up to the facts' row_invariance rows, at least 8) keep each row's bits alone and batched"
+      "invariance": "decode calls (up to the matrix's call_rows) keep each row's bits alone and batched"
     },
     {
       "id": "fp8-matched-pair",

@@ -20,7 +20,9 @@
   "provides": [
     "draft:tree",
     "draft:device",
-    "verify:device"
+    "verify:device",
+    "captures:drafter",
+    "captures:verifier"
   ],
   "reference": [
     "greedy-head-drafter",
@@ -31,19 +33,22 @@
       "type": "int",
       "default": 4,
       "min": 1,
-      "max": 16
+      "max": 16,
+      "description": "the most tokens a path of the tree drafts past the pending token"
     },
     "branch": {
       "type": "int",
       "default": 3,
       "min": 1,
-      "max": 16
+      "max": 16,
+      "description": "children an expanded node gets: the draft head's best next tokens after it"
     },
     "beam": {
       "type": "int",
       "default": 3,
       "min": 1,
-      "max": 16
+      "max": 16,
+      "description": "nodes of the newest depth expanded at the next one, the likeliest paths first"
     }
   },
   "sources": {

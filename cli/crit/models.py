@@ -109,17 +109,16 @@ def family_pieces(folder):
 
 def companion_draft(plugin, folder):
     """The draft entry of a finished model plugin's layout ({block, companion, ...}) where it reads the companion
-    drafter in `folder` (its config.json's model_type the layout's draft companion: models core companion.py), else
-    None. plugin: a model_plugins() row or None."""
+    drafter in `folder` (its config's model_type the layout's draft companion: models core companion.py), else None.
+    plugin: a model_plugins() row or None."""
+    from crit_core.model import load_model_config
     draft = ((plugin or {}).get("layout") or {}).get("draft") or {}
     if not draft.get("companion"):
         return None
-    path = Path(folder) / "config.json"
     try:
-        model_type = json.loads(path.read_text(encoding="utf-8")).get("model_type") if path.is_file() else None
-    except (OSError, ValueError):
+        return draft if load_model_config(folder).model_type == draft["companion"] else None
+    except (OSError, ValueError):   # a folder that is no model
         return None
-    return draft if model_type == draft["companion"] else None
 
 
 def model_plugins(folders=None):
@@ -154,13 +153,13 @@ def _config(model):
     return architecture(open_model(model).config())
 
 
-def _tensor_names(model):
-    """{name: (shape, dtype)} of the checkpoint's language-model tensors, from their headers only."""
-    from crit_core.model import open_model
-    source = open_model(model)
-    weights = source.weights
-    tensors = getattr(weights, "tensors", None) or {}
-    return {name: (tuple(getattr(t, "shape", ())), str(getattr(t, "dtype", ""))) for name, t in tensors.items()}
+def tensors_read(source, plugin):
+    """{name: header} of the tensors of `source` (Core's description of a checkpoint, crit_core.model.open_model) under
+    the names the finished model plugin `plugin` (a model_plugins() row) reads them by: its layout's `names`. As the
+    checkpoint names them for None."""
+    from crit_models.names import renamed
+    rules = ((plugin or {}).get("layout") or {}).get("names")
+    return {name: source.tensors[stored] for name, stored in renamed(source.tensors, rules).items()}
 
 
 def pattern(name):
@@ -173,20 +172,6 @@ def suffix_pattern(suffix):
     name's end or inside it, its N any layer's or expert's number."""
     body = re.sub(r"(?<![A-Za-z0-9])N(?![A-Za-z0-9])", lambda _: r"(?:N|\d+)", re.escape(suffix))
     return re.compile(r"(?:^|\.)" + body + r"(?:\.|$)")
-
-
-def rename(name, rules):
-    """A checkpoint's tensor name under a layout's `names` rules ([pattern, replacement(, shift)], in order), as
-    model-template's checkpoint applies them."""
-    for rule in rules:
-        if len(rule) == 3:
-            found = re.search(rule[0], name)
-            if found:
-                index = int(found.group(1)) + int(rule[2])
-                name = re.sub(rule[0], rule[1].replace("\\1", str(index)), name)
-        else:
-            name = re.sub(rule[0], rule[1], name)
-    return name
 
 
 def _strings(value):
@@ -214,15 +199,15 @@ def inspect(model):
     """What a checkpoint needs: {fingerprint, model_type, plugins: [ids of the finished model plugins that serve
     its model_type], techniques: {id: {config: [its reads.config keys the config has], tensors: [its reads.tensors
     suffixes found]}}, unread: {config: [...], tensors: [...]}}."""
+    from crit_core.model import open_model
     config = _config(model)
-    names = _tensor_names(model)
     section = dict(config.section)
     types = [t for t in (config.text_model_type, config.model_type) if t]
     matched = [plugin for plugin in model_plugins() if set(types) & set(plugin["model_types"])]
+    names = tensors_read(open_model(model), matched[0] if matched else None)   # the names the techniques read
     layout_keys = set()
-    if matched:   # the names the techniques read, through the plugin's rename rules; the config keys its layout names
+    if matched:   # the config keys its layout names
         layout = matched[0]["layout"]
-        names = {rename(n, layout.get("names", [])): v for n, v in names.items()}
         layout_keys = {v for v in _strings(layout)} | set(layout.get("defaults", {}))
     patterns = sorted({pattern(n) for n in names})
     # The library's techniques and the matched plugin's own (its family pieces), but those whose reads are a companion
@@ -393,14 +378,10 @@ def tiny(model, out, layers=None, trust_remote_code=False, seed=0, companion=Non
     from crit_core.model import open_model
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    source = Path(model)
-    files = open_model(source).files   # a folder's own files, or a lone GGUF's derived from its metadata
-    raw = files.read("config.json")
-    if raw is None:
-        raise ValueError(f"{source} has no config.json, and none derives from it")
-    config = json.loads(raw)
-    generation = files.read("generation_config.json")
-    generation = json.loads(generation) if generation is not None else None
+    source = open_model(model)   # a folder's own files, or a lone GGUF's derived from its metadata
+    config, generation = source.json("config.json"), source.json("generation_config.json")
+    if config is None:
+        raise ValueError(f"{model} has no config.json, and none derives from it")
     small = tiny_config(config, layers, others=[generation] if generation is not None else [])
     (out / "config.json").write_text(json.dumps(small, indent=2), encoding="utf-8")
     torch.manual_seed(seed)
@@ -409,15 +390,15 @@ def tiny(model, out, layers=None, trust_remote_code=False, seed=0, companion=Non
     reference.save_pretrained(str(out), safe_serialization=True)
     for name in ("generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
                  "chat_template.jinja"):
-        data = None if (out / name).exists() else files.read(name)
+        data = None if (out / name).exists() else source.files.read(name)
         if data is not None:
             (out / name).write_bytes(data)
     if generation is not None:   # the checkpoint's own, its end and padding ids where tiny_config moved them
         (out / "generation_config.json").write_text(json.dumps(generation, indent=2), encoding="utf-8")
     if companion is None:
-        near = companions_near(source)
+        near = companions_near(model)
         if len(near) > 1:
-            raise ValueError(f"{len(near)} companion drafters are beside {source} ({', '.join(map(str, near))}): "
+            raise ValueError(f"{len(near)} companion drafters are beside {model} ({', '.join(map(str, near))}): "
                              "--companion names the one to shrink")
         companion = near[0] if near else False
     if companion:
@@ -434,7 +415,8 @@ def tiny_companion(companion, out, target, small, seed=1):
     import transformers
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    config = json.loads((Path(companion) / "config.json").read_text(encoding="utf-8"))
+    from crit_core.model import open_model
+    config = open_model(companion).json("config.json")
     shrunk = tiny_config(config)
     from crit_models.checkpoint import CheckpointView
     hidden = CheckpointView(target).config.hidden_size
@@ -536,11 +518,27 @@ def selection_for(model, plugin=None, requires=()):
     return use
 
 
+def reference_model(model, dtype, trust_remote_code=False):
+    """The checkpoint's official forward: transformers' model, its weights in `dtype`."""
+    return generating_class(needs_folder(model), trust_remote_code).from_pretrained(
+        str(model), dtype=dtype, trust_remote_code=trust_remote_code)
+
+
+def needs_folder(model):
+    """`model`, a checkpoint transformers loads (reference_model); ValueError for one it does not (GGUF, ONNX)."""
+    from crit_core.model import open_model
+    found = open_model(model).format
+    if found in ("gguf", "onnx"):
+        raise ValueError(f"{model}: the reference is transformers' own forward of the model, which loads a checkpoint "
+                         f"folder's safetensors, not a {found.upper()} file (crit models tiny makes a small checkpoint "
+                         "of a GGUF's architecture; crit eval has the reference that reads a GGUF's weights)")
+    return model
+
+
 def reference_logprobs(model, ids, trust_remote_code=False):
     """The reference's log-probabilities over `ids` (FP32, its own modeling code)."""
     import torch
-    reference = generating_class(model, trust_remote_code).from_pretrained(str(model), dtype=torch.float32,
-                                                                  trust_remote_code=trust_remote_code)
+    reference = reference_model(model, torch.float32, trust_remote_code)
     with torch.no_grad():
         return torch.log_softmax(reference(torch.tensor([ids])).logits[0].float(), -1)
 
@@ -597,8 +595,7 @@ def diff(model, use=None, tokens=24, seed=0, trust_remote_code=False, limit=0.25
     which folder it drafts from: {companion: {folder, kind, bytes_per_step}}. Its drafts are a GPU's (Core's
     captured rounds); the scores stay the target's."""
     import random
-    from crit_models.checkpoint import CheckpointView
-    vocab = CheckpointView(json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))).config.vocab_size
+    vocab = _config(needs_folder(model)).vocab_size
     rng = random.Random(seed)
     ids = [rng.randrange(min(vocab, 250)) for _ in range(tokens)]
     logp = reference_logprobs(model, ids, trust_remote_code)

@@ -58,22 +58,22 @@ def expert_gated(config):
     return name is None or primitives.gated(name)
 
 
-def expert_format(config):
-    """The routed experts' stored format as the experts plugins name it: nvfp4, int4 (AWQ/GPTQ 4-bit), fp8:block,
-    fp8:channel or bf16, from config.json's quantization_config (the root's, else the text section's)."""
-    from crit_models.checkpoint import CheckpointView
-    view = CheckpointView(config)
-    raw = view.config.to_dict()
-    quant = raw.get("quantization_config") or (raw.get(view.text_key) or {}).get("quantization_config") or {}
-    text = json.dumps(quant).lower()
-    method = str(quant.get("quant_method", "")).lower()
-    if "nvfp4" in text or "fp4" in str(quant.get("quant_algo", "")).lower():
-        return "nvfp4"
-    if method in ("awq", "gptq") or ('"bits": 4' in text and method != "fp8"):
-        return "int4"
-    if method == "fp8" or "fp8" in text:
-        return "fp8:block" if quant.get("weight_block_size") else "fp8:channel"
-    return "bf16"
+def expert_format(source, plugin=None):
+    """The bundle format (experts:bundles) that holds most of the routed experts of `source` (Core's description of the
+    checkpoint, crit_core.model.open_model) as they are stored, under the names the model plugin `plugin` reads them
+    by (crit.models.tensors_read): AWQ's and GPTQ's groups as int4_zp:<group>, one scale a matrix as a scale a row;
+    the scheme's own name where no bundle holds it. bf16 where no matrix is named an expert's."""
+    from collections import Counter
+    from crit_core.model.schemes import matrices
+    from .models import tensors_read
+
+    def bundled(matrix):
+        if matrix.scheme in ("awq", "gptq") and matrix.bits == 4:
+            return f"int4_zp:{matrix.group}"
+        return "fp8:channel" if matrix.format == "fp8:tensor" else matrix.format or matrix.scheme
+    held = {name: tensor for name, tensor in tensors_read(source, plugin).items() if ".experts." in name}
+    found = Counter(bundled(matrix) for matrix in matrices(held, source.quantization).values())
+    return found.most_common(1)[0][0] if found else "bf16"
 
 
 def bundle_bytes(format, hidden, inter, gated=True):
@@ -190,10 +190,9 @@ def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom
     replayed hit rates."""
     from crit_core.model import open_model
     source = open_model(model)
-    raw = source.files.read("config.json")   # the folder's own, or the one a GGUF's metadata derives (Core's rules)
-    if raw is None:
+    config = source.json("config.json")   # the folder's own, or the one a GGUF's metadata derives (Core's rules)
+    if config is None:
         raise ValueError(f"{model}: no config.json, and none derives from its weights")
-    config = json.loads(raw)
     shape = expert_shape(config)
     if shape is None:
         raise ValueError("the model routes no experts: there is nothing to offload")
@@ -201,7 +200,8 @@ def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom
     if source.format == "gguf":   # the experts as the file stores them, each layer in its own formats
         format, size = "gguf", gguf_bundle_bytes(source.weights, layers, hidden, inter)
     else:
-        format = expert_format(config)
+        from .preflight.candidate import model_plugin
+        format = expert_format(source, model_plugin(model))
         size = bundle_bytes(format, hidden, inter, expert_gated(config))
     if vram_headroom_bytes is None:   # the machine's setting, else Core's default (crit_plugins.memory.HEADROOM)
         from crit.settings import vram_headroom_bytes as headroom_of

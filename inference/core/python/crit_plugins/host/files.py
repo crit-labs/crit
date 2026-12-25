@@ -1,30 +1,39 @@
-"""Reads of one file at a queue depth, past the OS's page cache: the host's reader threads (Host.reads).
+"""Reads of files at a queue depth, past the OS's page cache: the host's reader threads (Host.reads for one file,
+FileReads for as many as a reader goes through).
 
 A file read by one thread through the page cache keeps a drive at queue depth 1, and what it reads is held twice
 once the reader keeps it too: in the page cache and in the reader's own memory. A tier that holds its bytes itself
 (a bounded copy of a store larger than host memory) wants neither. Reads issues positioned reads from `depth`
 threads, each with a handle of its own, and with direct=True opens the file past the page cache (O_DIRECT; on
-Windows FILE_FLAG_NO_BUFFERING): each read then covers the aligned blocks around its range in the thread's own
-aligned buffer and copies the range out. Where the file system refuses direct access the reads are buffered and
-stats() says why.
+Windows FILE_FLAG_NO_BUFFERING). Whole blocks (ALIGN bytes) into memory that starts on a block are read where they
+go; any other range through the aligned blocks around it in the thread's own buffer, copied out of it. Where the file
+system refuses direct access the reads are buffered and stats() says why.
 
     reads = host.reads(path, depth=8)             # crit_plugins.host.current().reads
     reads.read([(offset, buffer), ...])           # every buffer filled; the calling thread reads too
     reads.stats()                                 # {"reads", "bytes", "direct", "fallback", "depth"}
     reads.close()
 
-The threads wait in the kernel and compute nothing, so they are not workers of the host's pool and are pinned
-nowhere. A buffer is anything writable with the buffer protocol (a numpy array, a memoryview of a tensor's bytes).
+    files = FileReads(depth=8)                    # the same over many files
+    files.read([(path, offset, buffer), (path, offset, buffer, need), ...])
+
+A request's `need` lets whole blocks end past the file: at least that many of the buffer's bytes are read, and the
+rest of the last block is what the file has. The threads wait in the kernel and compute nothing, so they are not
+workers of the host's pool and are pinned nowhere. A buffer is anything writable with the buffer protocol (a numpy
+array, a memoryview of a tensor's bytes).
 
 write_memory(path, address, size) is the way out: memory the caller holds written to a file past the page cache.
 """
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import errno
 import mmap
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
 
 DEPTH = 8
 ALIGN = 4096
+OPEN = 8   # files one thread of FileReads keeps open: a checkpoint's shards and kept files are hundreds
 
 def write_memory(path, address, size, progress=None, piece=64 << 20):
     """Writes the `size` bytes at `address` (memory that starts on a page: a mapping) to the file at `path`, which
@@ -98,7 +107,7 @@ class _Handle:
     """One thread's handle of the file and its aligned buffer."""
 
     def __init__(self, path, direct):
-        self.direct, self.reason = False, None
+        self.path, self.direct, self.reason = path, False, None
         self.fd = self.win = None
         self.buffer, self.address = None, 0
         if direct:
@@ -108,7 +117,10 @@ class _Handle:
             except OSError as error:
                 self.reason = f"{type(error).__name__}: {error}"
         if not self.direct:
-            self.fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            self._open_buffered()
+
+    def _open_buffered(self):
+        self.fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
     def _open_direct(self, path):
         if os.name == "nt":
@@ -144,35 +156,45 @@ class _Handle:
             self.address = ctypes.addressof(ctypes.c_char.from_buffer(self.buffer))
         return self.buffer
 
-    def read(self, offset, into):
-        """Fill `into` (a memoryview of bytes) from `offset`; OSError for a short read."""
-        need = len(into)
-        if not self.direct:
-            got, view = 0, into
-            while got < need:
-                n = self._pread_into(view[got:], offset + got)
-                if not n:
-                    raise OSError(f"unexpected end of file at {offset + got}")
-                got += n
-            return
-        if self.win is None and not offset % ALIGN and not need % ALIGN and _address(into) % ALIGN == 0:
-            # Whole blocks into memory that starts on a block (a mapping filled piece by piece): read where they go,
-            # without the pass through this thread's buffer.
+    def read(self, offset, into, need=None):
+        """Fill `into` (a memoryview of bytes) from `offset`, at least its first `need` bytes (None: all of it).
+        Returns the bytes read; OSError where the file ends before `need` of them."""
+        need = len(into) if need is None else need
+        got = self._read_direct(offset, into, need) if self.direct else None
+        if got is None:
             got = 0
             while got < need:
-                n = os.preadv(self.fd, [into[got:]], offset + got)
+                n = self._pread_into(into[got:], offset + got)
                 if not n:
-                    raise OSError(f"unexpected end of file at {offset + got}")
+                    break
                 got += n
-            return
-        first = offset - offset % ALIGN
-        span = -(-(offset + need - first) // ALIGN) * ALIGN
-        buffer = self._room(span)
-        got = self._read_aligned(first, span)
-        lead = offset - first
-        if got < lead + need:
-            raise OSError(f"unexpected end of file at {first + got}")
-        into[:] = memoryview(buffer)[lead:lead + need]
+        if got < need:
+            raise OSError(f"unexpected end of file at {offset + got}")
+        return got
+
+    def _read_direct(self, offset, into, need):
+        """read() past the page cache. None where the file system opened the file for it and refuses the read: the
+        handle is a buffered one from then on."""
+        address = _address(into)
+        try:
+            if not offset % ALIGN and not len(into) % ALIGN and not address % ALIGN:
+                # Whole blocks into memory that starts on a block (a mapping filled piece by piece): read where they
+                # go, without the pass through this thread's buffer.
+                return self._read_aligned(offset, into, address)
+            first = offset - offset % ALIGN
+            lead, span = offset - first, -(-(offset + need - first) // ALIGN) * ALIGN
+            buffer = memoryview(self._room(span))
+            got = max(0, min(need, self._read_aligned(first, buffer[:span], self.address) - lead))
+            into[:got] = buffer[lead:lead + got]
+            return got
+        except OSError as error:
+            if error.errno != errno.EINVAL:
+                raise
+            self.reason = f"{type(error).__name__}: {error}"
+        self.close()
+        self.direct = False
+        self._open_buffered()
+        return None
 
     def _pread_into(self, view, offset):
         if hasattr(os, "preadv"):
@@ -185,22 +207,23 @@ class _Handle:
         os.lseek(self.fd, offset, os.SEEK_SET)   # this handle is one thread's
         return os.read(self.fd, nbytes)
 
-    def _read_aligned(self, offset, nbytes):
+    def _read_aligned(self, offset, view, address):
+        """Direct reads of whole blocks into `view`, which starts on a block at `address`, until it is full or the
+        file ends. Returns the bytes read."""
+        got, nbytes = 0, len(view)
         if self.win is None:
-            got = 0
             while got < nbytes:   # a direct read may return fewer whole blocks
-                n = os.preadv(self.fd, [memoryview(self.buffer)[got:nbytes]], offset + got)
+                n = os.preadv(self.fd, [view[got:]], offset + got)
                 got += n
                 if not n or got % ALIGN:   # the end of the file: a part of a block
                     break
             return got
         import ctypes
         from ctypes import wintypes
-        got = 0
         while got < nbytes:
             at, done = offset + got, wintypes.DWORD(0)
             where = self._overlapped(None, None, at & 0xFFFFFFFF, at >> 32, None)
-            ok = self._kernel.ReadFile(self.win, self.address + got, min(nbytes - got, 1 << 30), ctypes.byref(done),
+            ok = self._kernel.ReadFile(self.win, address + got, min(nbytes - got, 1 << 30), ctypes.byref(done),
                                        ctypes.byref(where))
             if not ok and ctypes.get_last_error() != 38:   # 38: the end of the file
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -219,42 +242,53 @@ class _Handle:
         self.buffer = None
 
 
-class Reads:
-    """Positioned reads of `path` from `depth` threads (the caller's among them), direct where the file system
-    allows it and `direct` asks."""
+class FileReads:
+    """Positioned reads of any files from `depth` threads (the caller's among them), direct where the file system
+    allows it and `direct` asks. Each thread keeps the last OPEN files it read open."""
+    name = "files"
 
-    def __init__(self, path, depth=DEPTH, direct=True):
+    def __init__(self, depth=DEPTH, direct=True):
         if depth < 1:
             raise ValueError("a queue depth of 1 or more")
-        self.path, self.depth, self.direct = str(path), int(depth), bool(direct)
-        self._local, self._handles, self._lock = threading.local(), [], threading.Lock()
+        self.depth, self.direct = int(depth), bool(direct)
+        self._local, self._handles, self._lock = threading.local(), set(), threading.Lock()
         self._threads = ThreadPoolExecutor(self.depth - 1, thread_name_prefix="crit-read") if self.depth > 1 else None
         self._counted = {"reads": 0, "bytes": 0}
         self.fallback = None
         self.closed = False
 
-    def _handle(self):
-        found = getattr(self._local, "handle", None)
-        if found is None:
-            found = self._local.handle = _Handle(self.path, self.direct)
-            with self._lock:
-                self._handles.append(found)
-                if self.direct and not found.direct:
-                    self.fallback = found.reason
+    def _handle(self, path):
+        """The calling thread's handle of the file."""
+        mine = getattr(self._local, "handles", None)
+        if mine is None:
+            mine = self._local.handles = OrderedDict()
+        found = mine.get(path)
+        if found is not None:
+            mine.move_to_end(path)
+            return found
+        found = mine[path] = _Handle(path, self.direct)
+        oldest = mine.popitem(last=False)[1] if len(mine) > OPEN else None
+        with self._lock:
+            self._handles.add(found)
+            self._handles.discard(oldest)
+        if oldest is not None:
+            oldest.close()
         return found
 
     def _one(self, request):
-        offset, buffer = request
-        view = memoryview(buffer).cast("B")
-        self._handle().read(int(offset), view)
-        return len(view)
+        path, offset, buffer, *need = request
+        handle = self._handle(str(path))
+        done = handle.read(int(offset), memoryview(buffer).cast("B"), *need)
+        if self.direct and not handle.direct:
+            self.fallback = handle.reason
+        return done
 
     def read(self, requests):
-        """Fill each (offset, buffer) of `requests` from the file. Returns the bytes read; the first failure is
-        raised once every read has ended."""
+        """Fill the buffer of each (path, offset, buffer[, need]) of `requests` from its file (module docstring).
+        Returns the bytes read; the first failure is raised once every read has ended."""
         requests = list(requests)
         if self.closed:
-            raise ValueError(f"{self.path}: its reads are closed")
+            raise ValueError(f"{self.name}: its reads are closed")
         if not requests:
             return 0
         if self._threads is None or len(requests) == 1:
@@ -271,8 +305,11 @@ class Reads:
                     done.append(future.result())
                 except Exception as error:  # noqa: BLE001 - the first failure is raised once all have ended
                     failure = failure or error
-            if failure is not None:
-                raise failure
+            try:
+                if failure is not None:
+                    raise failure
+            finally:   # an error holds the frames it went through and all that is in them: this one lets go of it
+                futures = future = failure = None
         with self._lock:
             self._counted["reads"] += len(done)
             self._counted["bytes"] += sum(done)
@@ -293,3 +330,14 @@ class Reads:
             for handle in self._handles:
                 handle.close()
             self._handles.clear()
+
+
+class Reads(FileReads):
+    """FileReads of the one file at `path`: read([(offset, buffer), ...])."""
+
+    def __init__(self, path, depth=DEPTH, direct=True):
+        super().__init__(depth, direct)
+        self.path = self.name = str(path)
+
+    def _one(self, request):
+        return super()._one((self.path, *request))

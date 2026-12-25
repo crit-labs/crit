@@ -53,6 +53,23 @@ __device__ __forceinline__ void quad_transpose(const uint4& v, int t, int lane, 
     }
 }
 
+// The quad's exchange of four runs of 64 bytes, 16 at a time: quad lane t holds piece t ^ r of run r in v[r], and gets
+// piece j of run t in v[j]. The four lanes can so read a run together, one cache line a load, where lanes that each
+// read a run of their own touch four.
+__device__ __forceinline__ void quad_exchange(uint4 (&v)[4], int t, int lane) {
+    auto swap = [](bool swapped, uint4& a, uint4& b) {
+        const uint4 c = swapped ? b : a;
+        b = swapped ? a : b;
+        a = c;
+    };
+    swap(t & 1, v[0], v[1]), swap(t & 1, v[2], v[3]);
+    swap(t & 2, v[0], v[2]), swap(t & 2, v[1], v[3]);   // v[j]: piece j of run t ^ j, which lane t ^ j wants
+#pragma unroll
+    for(int j = 1; j < 4; ++j)
+        v[j] = make_uint4(__shfl_sync(0xffffffffu, v[j].x, lane ^ j), __shfl_sync(0xffffffffu, v[j].y, lane ^ j),
+                          __shfl_sync(0xffffffffu, v[j].z, lane ^ j), __shfl_sync(0xffffffffu, v[j].w, lane ^ j));
+}
+
 // ------------------------------------------------------------------------------------------- 16-bit (8.0 on)
 
 // c += A (16 x 16 BF16) B (16 x 8 BF16), FP32 accumulation.

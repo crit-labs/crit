@@ -19,7 +19,7 @@ from support.serve import RECIPE, scripted_package, scripted_serving
 from support.runs import ROOT
 from crit.process.ownership import process_identity
 from crit.run import attempt as run_attempt, measure
-from crit.run.records import digest, file_sha, now, read_json
+from crit.run.records import candidate_projection, digest, file_sha, now, read_json
 
 # A resident chat adapter whose prompt is one token per character of its messages and whose greedy reply is one "x"
 # per token, three tokens per decode round. A message starting "early" ends after 40 tokens, one starting "hold"
@@ -319,7 +319,7 @@ class MeasureChecksTests(MeasureFixture, unittest.TestCase):
         self.check("resources")
         (record,) = measure.measure(self.store, self.run_id, candidate)
         self.assertEqual([Path(ref["path"]).stem for ref in record["checks"]], ["check-0002", "check-0003", "check-0005"])
-        series = read_json(self.folder / "telemetry.json")["series"][0]
+        series = candidate_projection(self.directory, self.run, candidate)["series"][0]
         self.assertEqual((series["gates"]["arithmetic"], series["gates"]["functional"]), ("passed", "passed"))
 
     def test_a_check_that_did_not_pass_keeps_the_candidate_from_eligibility(self):
@@ -361,7 +361,8 @@ class MeasureChecksTests(MeasureFixture, unittest.TestCase):
         (record,) = measure.measure(self.store, self.run_id, candidate, exploratory=True)
         # it binds the one check recorded before it: serve --check's functional check
         self.assertEqual([Path(ref["path"]).stem for ref in record["checks"]], ["check-0001"])
-        self.assertEqual(read_json(self.folder / "telemetry.json")["series"][0]["qualification"], "exploratory")
+        (series,) = candidate_projection(self.directory, self.run, candidate)["series"]
+        self.assertEqual(series["qualification"], "exploratory")
         logged = (self.folder / "logs/measure-attempt-0002.log").read_text()
         self.assertIn("crit run measure --exploratory: the benchmarks stay exploratory, since case-0001 has no "
                       "arithmetic check", logged)
@@ -562,9 +563,14 @@ class ConcurrentMeasureTests(MeasureFixture, unittest.TestCase):
         aggregate = record["metrics"]["aggregate_tps"]
         self.assertEqual((aggregate["unit"], len(aggregate["samples"])), ("tokens/second", 2))
         self.assertEqual(len(record["metrics"]["load_ms"]["samples"]), 2)
-        # Four replies decoding at once deliver well over one reply's tokens per second.
-        single = sorted(record["metrics"]["decode_tps"]["samples"])[4]
-        self.assertGreater(min(aggregate["samples"]), 1.5 * single)
+        # The wave's rate is its tokens over its wall time, and its requests overlap: back to back, their times would add
+        # up to no more than that wall time. A busy machine stretches both alike.
+        requests = record["metrics"]["request_ms"]["samples"]
+        for index, rate in enumerate(aggregate["samples"]):
+            wall_ms = 4 * 64 / rate * 1000
+            wave = requests[4 * index:4 * index + 4]
+            self.assertGreaterEqual(wall_ms * 1.001, max(wave))
+            self.assertGreater(sum(wave), 1.5 * wall_ms)
         self.assertEqual(record["extensions"]["concurrency"],
                          {"clients": 4, "peak_concurrency": [4, 4], "max_concurrent_requests": 4})
         self.assertEqual(record["extensions"]["output_tokens"], [64] * 8)

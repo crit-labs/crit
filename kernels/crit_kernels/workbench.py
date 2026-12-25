@@ -12,6 +12,7 @@ simple, correct, bf16 and fp8; or the kernel --from names); in a run it is allow
 (`--run RUN_FOLDER`), so the first three candidates find their kernels themselves. Scaffolding imports nothing; it
 runs only kernel-builder init. A kernel that proves out belongs in crit's kernel templates, with knobs (TEMPLATES.md).
 """
+from collections import Counter
 import hashlib
 import json
 import os
@@ -22,9 +23,9 @@ import subprocess
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 MATMUL_OPS = {"gemv": [1, 2, 4, 8], "gemm": [64, 512, 2048]}
-# format: (crit_core scheme, rate key). nvfp4 is W4A16: NVFP4 weights against 16-bit activations, the arithmetic of a
-# decode GEMV on stored weights and of a preserve run's prompts; its yardstick reads weights widened to BF16 once.
-MATMUL_FORMATS = {"bf16": ("plain", "bf16"), "fp8": ("fp8", "fp8"), "nvfp4": ("nvfp4", "bf16")}
+# format: rate key. nvfp4 is W4A16: NVFP4 weights against 16-bit activations, the arithmetic of a decode GEMV on
+# stored weights and of a preserve run's prompts; its yardstick reads weights widened to BF16 once.
+MATMUL_FORMATS = {"bf16": "bf16", "fp8": "fp8", "nvfp4": "bf16"}
 YARDSTICKS = {"bf16": "lib:cuBLAS (torch.matmul in bf16)", "fp8": "lib:cuBLASLt (torch._scaled_mm, row-wise scales)",
               "nvfp4": "lib:cuBLAS (torch.matmul in bf16 on the weights widened to BF16 once)"}
 STARTERS = ("bf16", "fp8")   # formats crit's workbench-starter has a starter kernel for
@@ -32,25 +33,11 @@ NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 LICENSES = ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "NOTICE")
 
 
-def model_shapes(model, scheme):
-    """The (N, K) of every matrix of `model` stored in `scheme` (crit_core's schemes), most frequent first."""
-    from crit_core.model.safetensors import inspect_model
-    from crit_core.model.schemes import stored
-    tensors = inspect_model(Path(model), header_only=True).tensors
-    config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
-    quantization = config.get("quantization_config") or config.get("quantization") or {}   # as quantization_of reads it
-    counts = {}
-    for name in tensors:
-        for suffix in (".weight", ".weight_packed", ".qweight"):
-            if not name.endswith(suffix) or len(tensors[name].shape) != 2:   # matrices, not norms or biases
-                continue
-            base = name[:-len(suffix)]
-            found = stored(tensors, base, quantization)
-            if found and found[0] == scheme:
-                rows = tensors[name].shape[0]
-                shape = (rows, found[2] // rows)
-                counts[shape] = counts.get(shape, 0) + 1
-    return [{"shape": list(shape), "matrices": n} for shape, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+def model_shapes(model, fmt):
+    """The (N, K) of every linear weight `model` stores in format `fmt`, most frequent first."""
+    from .model import Model
+    counts = Counter((m["N"], m["K"]) for m in Model(model).stored() if m["format"] == fmt)
+    return [{"shape": list(shape), "matrices": n} for shape, n in counts.most_common()]
 
 
 def _fill(path, out, values):
@@ -124,7 +111,7 @@ def new(name, op, root, fmt=None, shapes=(), model=None, columns=None, source=No
     if model is not None:
         if not matmul:
             raise ValueError("--model reads matrix shapes: it goes with --op gemv or gemm")
-        found += model_shapes(model, MATMUL_FORMATS[fmt][0])
+        found += model_shapes(model, fmt)
     if not found:
         raise ValueError("Give the shapes: --shape N,K (repeatable) or --model MODEL_DIR")
     copied = []
@@ -162,7 +149,7 @@ def new(name, op, root, fmt=None, shapes=(), model=None, columns=None, source=No
             "tolerance": tolerance if tolerance is not None else (1e-2 if fmt == "bf16" else 1e-3 if matmul else 1e-3),
             "column_invariant": bool(op == "gemv" if column_invariant is None else column_invariant),
             "repeatable": bool(repeatable),
-            "rate": MATMUL_FORMATS[fmt][1] if matmul else None, "yardstick": values["yardstick"],
+            "rate": MATMUL_FORMATS[fmt] if matmul else None, "yardstick": values["yardstick"],
             "from": {"path": str(source), "files": copied} if source is not None else None,
             "starter": bool(starter)}
     (folder / "kernel.json").write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8", newline="\n")

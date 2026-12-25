@@ -31,10 +31,12 @@ benches (crit_kernels.sweep: inputs, run, reference, check, first_row), on the k
                (griddepcontrol.wait, ACQBULK in SASS: a programmatic dependent, which starts before that kernel is
                done) writes no global memory before its first wait, and loads none before it unless kernel.json's
                loads_before_wait names it ({function: what it reads early}, data no kernel of a run writes, such as
-               weights); every name there must be a function that waits. A declared function that loads nothing
-               before its wait in some build (the compiler moved the wait up) has lost the overlap it was written
-               for: reported, not failed. Program order stands for execution order, and a launch's attribute is not
-               read: the gate checks the device code a programmatic launch runs. Triton kernels are not covered.
+               weights); every name there must be a function that waits. It also lets the launch after it in
+               (griddepcontrol.launch_dependents, PREEXIT in SASS): without that, the next kernel's blocks start only
+               when its own last block has ended. A declared function that loads nothing before its wait in some
+               build (the compiler moved the wait up) has lost the overlap it was written for: reported, not
+               failed. Program order stands for execution order, and a launch's attribute is not read: the gate
+               checks the device code a programmatic launch runs. Triton kernels are not covered.
 
 A gate reports pass, fail (with the reason) or na (the structure gives the gate nothing to check). controls() runs
 the planted controls; a run where a control passes its gate is a failed run, because then the gate proves nothing.
@@ -393,24 +395,28 @@ def function_name(symbol):
 
 
 def _before_wait(arch, symbol, body):
-    wait, loads, writes = None, [], []
+    wait, loads, writes, next_in = None, [], [], False
     for found in _INSTRUCTION.finditer(body):
         offset, text = found.group(1), " ".join(found.group(2).split())
         op = _PREDICATE.sub("", text).split(" ")[0].split(".")[0]
-        if op == "ACQBULK":
+        if op == "PREEXIT":
+            next_in = True
+        elif wait:
+            continue
+        elif op == "ACQBULK":
             wait = f"0x{offset}"
-            break
-        if op in _LOADS:
+        elif op in _LOADS:
             loads.append((f"0x{offset}", text))
         elif op in _WRITES:
             writes.append((f"0x{offset}", text))
-    return (arch, symbol, wait, loads, writes) if wait else (arch, symbol, None, [], [])
+    return (arch, symbol, wait, loads, writes, next_in) if wait else (arch, symbol, None, [], [], next_in)
 
 
 def prewait(text):
-    """[(arch, symbol, wait, loads, writes)] for every function in cuobjdump -sass output: the offset of its first wait
-    on the kernel before it (griddepcontrol.wait, ACQBULK; None where it has none) and the global loads and writes
-    before that wait in program order, [(offset, instruction)] each."""
+    """[(arch, symbol, wait, loads, writes, next_in)] for every function in cuobjdump -sass output: the offset of its
+    first wait on the kernel before it (griddepcontrol.wait, ACQBULK; None where it has none), the global loads and
+    writes before that wait in program order, [(offset, instruction)] each, and whether it lets the launch after it in
+    (griddepcontrol.launch_dependents, PREEXIT)."""
     found, arch = [], None
     for i, part in enumerate(re.split(r"\n[ \t]*Function : ", "\n" + text)):
         if i:
@@ -425,12 +431,12 @@ def prewait(text):
 def check_pdl(records, declared):
     """(failures, lost) of prewait() records against declared, the functions kernel.json's loads_before_wait names. A
     function that writes global memory before its wait fails (the kernel before it may still read or write there), as
-    does one that loads before it and is not declared (it may read what that kernel has not written yet), and a
-    declared name no waiting function has. A declared function that loads nothing before its wait has lost the
-    overlap it was written for (the compiler moved the wait up): reported, not failed. One line an architecture and
-    function, with how many of its builds (template instances) it holds for."""
+    does one that loads before it and is not declared (it may read what that kernel has not written yet), one that
+    never lets the launch after it in, and a declared name no waiting function has. A declared function that loads
+    nothing before its wait has lost the overlap it was written for (the compiler moved the wait up): reported, not
+    failed. One line an architecture and function, with how many of its builds (template instances) it holds for."""
     builds, failures, lost, waiting = {}, {}, {}, set()
-    for arch, symbol, wait, loads, writes in records:
+    for arch, symbol, wait, loads, writes, next_in in records:
         if wait is None:
             continue
         name = function_name(symbol)
@@ -442,6 +448,9 @@ def check_pdl(records, declared):
         elif loads and name not in declared:
             reason = (f"loads global memory before its wait ({loads[0][1]} at {loads[0][0]}, the wait at {wait}) and "
                       "loads_before_wait does not name it")
+        elif not next_in:
+            reason = ("never lets the launch after it in (griddep_start, or griddep_launch_dependents once its inputs are "
+                      "read), so that kernel's blocks start only when its own last one has ended")
         else:
             reason = None
         if reason:
@@ -746,9 +755,10 @@ Resource usage:
 """
 
 
-# The pdl gate's control: SASS of five functions under a declaration {control_declared, control_lost, control_gone}.
-# Two fail (a store before the wait; an undeclared load before it), control_gone is declared and does not exist (a
-# third failure), control_lost is declared and its wait comes first (lost), and the rest pass.
+# The pdl gate's control: SASS of six functions under a declaration {control_declared, control_lost, control_gone}.
+# Three fail (a store before the wait; an undeclared load before it; the launch after it never let in), control_gone is
+# declared and does not exist (a fourth failure), control_lost is declared and its wait comes first (lost), and the
+# rest pass.
 PDL_CONTROL = """
 Fatbin elf code:
 ================
@@ -760,17 +770,25 @@ code version = [1,8]
         /*0000*/                   LDC R1, c[0x0][0x37c] ;                     /* 0x0000df00ff017b82 */
         /*0010*/                   STG.E desc[UR4][R2.64], RZ ;                /* 0x000000ff02007986 */
         /*0020*/                   ACQBULK ;                                   /* 0x000000000000782e */
-        /*0030*/                   EXIT ;                                      /* 0x000000000000794d */
+        /*0030*/                   PREEXIT ;                                   /* 0x000000000000782d */
+        /*0040*/                   EXIT ;                                      /* 0x000000000000794d */
         Function : _ZN4crit7kernels7control19control_loads_earlyILi4EEEvPfPKf
         /*0000*/                   LDC R1, c[0x0][0x37c] ;                     /* 0x0000df00ff017b82 */
         /*0010*/               @P0 LDG.E.128 R4, desc[UR4][R2.64] ;            /* 0x0000000402040981 */
         /*0020*/                   ACQBULK ;                                   /* 0x000000000000782e */
-        /*0030*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
+        /*0030*/                   PREEXIT ;                                   /* 0x000000000000782d */
+        /*0040*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
         Function : _ZN4crit7kernels7control16control_declaredILi4EEEvPfPKf
         /*0000*/                   LDG.E.128 R4, desc[UR4][R2.64] ;            /* 0x0000000402047981 */
         /*0010*/                   ACQBULK ;                                   /* 0x000000000000782e */
-        /*0020*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
+        /*0020*/                   PREEXIT ;                                   /* 0x000000000000782d */
+        /*0030*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
         Function : _ZN4crit7kernels7control12control_lostILi4EEEvPfPKf
+        /*0000*/                   ACQBULK ;                                   /* 0x000000000000782e */
+        /*0010*/                   PREEXIT ;                                   /* 0x000000000000782d */
+        /*0020*/                   LDG.E.128 R4, desc[UR4][R2.64] ;            /* 0x0000000402047981 */
+        /*0030*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
+        Function : _ZN4crit7kernels7control18control_holds_nextILi4EEEvPfPKf
         /*0000*/                   ACQBULK ;                                   /* 0x000000000000782e */
         /*0010*/                   LDG.E.128 R4, desc[UR4][R2.64] ;            /* 0x0000000402047981 */
         /*0020*/                   STG.E desc[UR4][R6.64], R4 ;                /* 0x0000000406007986 */
@@ -795,5 +813,5 @@ def controls():
     failures, spills = check_limits(resource_usage(LIMITS_CONTROL))
     report["control-limits"] = {"failed": failures, "spills": spills, "ok": len(failures) == 2 and len(spills) == 1}
     failures, lost = check_pdl(prewait(PDL_CONTROL), PDL_CONTROL_DECLARED)
-    report["control-pdl"] = {"failed": failures, "lost": lost, "ok": len(failures) == 3 and len(lost) == 1}
+    report["control-pdl"] = {"failed": failures, "lost": lost, "ok": len(failures) == 4 and len(lost) == 1}
     return report

@@ -10,6 +10,6 @@ crit-eval beside crit and install both editable:
 python -m pip install -e inference/core/python -e models/core/python -e ../crit-eval -e .
 ```
 
-- [What crit-eval measures](https://github.com/crit-labs/crit-eval#what-eval-measures)
+- [What crit-eval measures](https://github.com/crit-labs/crit-eval#what-crit-eval-measures)
 - [Guide](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md)
 - [Limitations](https://github.com/crit-labs/crit-eval#limitations)

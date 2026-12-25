@@ -105,8 +105,8 @@ right recursion leaves a completion chain as long as the repetition.
 ## Sampling with a mask
 
 On the device, `allowed_bits` fills a bitmask (bit `t % 32` of word `t / 32`) that
-[token-sampling](../../../techniques/sampling/token-sampling/README.md)'s `enqueue_mask` applies
-to logits before selection.
+[token-sampling](../../../techniques/sampling/token-sampling/README.md)'s law reads with the
+logits (`Rows::allowed`), or its `enqueue_mask` applies to them beforehand.
 
 Every id outside the allowed set is masked to -inf before
 step 2 (bias) of the [sampling order](../sampling/README.md), so temperature,

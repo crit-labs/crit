@@ -11,7 +11,8 @@
     "cuda"
   ],
   "provides": [
-    "verify:device"
+    "verify:device",
+    "captures:verifier"
   ],
   "conflicts": [
     "draft:tree"

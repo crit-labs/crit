@@ -42,17 +42,46 @@ def engine_key(spec):
                    "limits": spec.get("limits") or {}, "configuration": spec.get("configuration")})
 
 
-class ResidentRuntime:
-    """The resident host process crit serve runs its engine in. one_process: one engine, one process: an engine
-    other than the one the host holds (another candidate, other limits, another configuration) loads in a fresh host,
-    and an unload ends the host, so everything a closed engine held returns to the system with its process (its CUDA
-    context, allocator caches, captured graphs). The default keeps one host across reloads, whose model pool keeps
-    the model's mapped files and host-side stores for the next engine."""
+def host_environment(plugin_cache=None, variables=None, kept_files=None):
+    """What an engine's host process starts with. Every engine crit serves is loaded by it, for crit serve and for
+    crit run's eval, measure, ablate, serve and the others alike, so what a check measures is what a user is served.
 
-    def __init__(self, ownership, host_limit, device_limit, one_process=False):
+    It is this process's environment, with what that leaves unsaid:
+
+    - CRIT_CAPTURES=background (crit_plugins.rounds.captures): the server is ready before the graphs of its rounds are
+      captured, decodes through the model's step() until they are (/health's core.rounds_held), and a later start of
+      the same engine takes the answers of an earlier one's checks (crit_core.start_record). A measurement waits
+      for the captures (ServedEngine.warmed). `load` captures them before the engine opens.
+    - CRIT_PLUGIN_CACHE (crit_core.engine.PLUGIN_CACHE): the folder for files plugins can build again from the
+      checkpoint (packed experts, re-encoded matrices, an expert store), so that a later start reopens what this one
+      built: `plugin_cache`, by default plugin-cache under crit's cache home. An empty value keeps none. Plugins name
+      their files by what they were built from, and crit_plugins.disk_cache bounds what the machine keeps.
+
+    `variables` go over both: crit's own for this host (a kernel tracer, the probe of Core's steps, a ballast on the
+    device's memory). kept_files: the folder kept stores outlast their host in (ResidentRuntime.kept_files)."""
+    from crit_core import cache_home
+    from crit_core.engine import KEPT_FILES, PLUGIN_CACHE
+    from crit_plugins.rounds import CAPTURES
+    found = {PLUGIN_CACHE: str(plugin_cache or cache_home("plugin-cache")), **os.environ}
+    found[CAPTURES] = found.get(CAPTURES) or "background"
+    if kept_files is not None:
+        found[KEPT_FILES] = str(kept_files)
+    return {**found, **{key: str(value) for key, value in (variables or {}).items()}}
+
+
+class ResidentRuntime:
+    """The resident host process crit serve runs its engine in, started with host_environment(plugin_cache,
+    variables). one_process: one engine, one process: an engine other than the one the host holds (another candidate,
+    other limits, another configuration) loads in a fresh host, and an unload ends the host, so everything a closed
+    engine held returns to the system with its process (its CUDA context, allocator caches, captured graphs). The
+    default keeps one host across reloads, whose model pool keeps the model's mapped files and host-side stores for
+    the next engine."""
+
+    def __init__(self, ownership, host_limit, device_limit, one_process=False, plugin_cache=None, variables=None):
         self.ownership = ownership
         self.host_limit, self.device_limit = host_limit, device_limit
         self.one_process = bool(one_process)
+        self.plugin_cache, self.variables = plugin_cache, dict(variables or {})
         self.attached = None   # engine_key() of the engine the host holds (one_process)
         # one_process: how the last engine whose host ended went (its host's own close report, or the process's end:
         # its memory went back with the process), which outlasts the host it was in (ServedEngine.last_close)
@@ -80,16 +109,13 @@ class ResidentRuntime:
                    "host_limit": self.host_limit, "device_limit": self.device_limit}, immutable=True)
         self.log = (self.root / "runtime.log").open("xb")
         self.hosts += 1
-        env = None
-        if self.one_process:   # the files kept stores outlast each host in (crit_core.engine.LoadContext.kept_file)
-            from crit_core.engine import KEPT_FILES
-            env = {**os.environ, KEPT_FILES: str(self.kept_files())}
+        env = host_environment(self.plugin_cache, self.variables, self.kept_files() if self.one_process else None)
         self.tree = guarded_tree([sys.executable, "-B", str(Path(__file__).with_name("host.py")), str(config)],
                                  self.root, self.log, self.ownership, self.root, env=env)
 
     def kept_files(self):
-        """The folder of the files kept stores write themselves to under one_process, which outlasts each host and
-        goes with the server (forget_kept_files)."""
+        """The folder of the files kept stores write themselves to under one_process (crit_core.engine's
+        LoadContext.kept_file), which outlasts each host and goes with the server (forget_kept_files)."""
         return self.ownership.directory / "kept-files"
 
     def forget_kept_files(self):

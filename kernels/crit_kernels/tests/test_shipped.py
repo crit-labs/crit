@@ -2,12 +2,17 @@
 compute capability they were swept on, after the engine's own tuning and before the default knobs; the sweep leaves out
 the shapes they cover; `crit kernels ship` merges a sweep into them. Without a GPU."""
 import json
+from pathlib import Path
+import sys
 
 import pytest
 
 from crit_kernels import build as kbuild
 from crit_kernels import shipped
 from crit_kernels import sweep as ksweep
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
+from support import layouts  # noqa: E402
 
 KERNEL = "mma-rows"
 STRUCTURE = "decode-tile"
@@ -75,31 +80,31 @@ def test_every_shipped_table_passes_check_tuning_against_its_kernel():
 
 
 def test_the_engine_tuning_comes_first_the_table_fills_what_it_lacks():
-    table = _table([(A, _knobs(WARPS=2), 0), (B, _knobs(WARPS=1), 0)])
-    mine = _tuning([(A, _knobs(WARPS=4, GROUPS=2))])
+    table = _table([(A, _knobs(TILE=32), 0), (B, _knobs(TILE=16), 0)])
+    mine = _tuning([(A, _knobs(TILE=64, READS=1))])
     got, taken = shipped.fill(_manifest(), mine, table)
-    assert _picked(got, A) == _knobs(WARPS=4, GROUPS=2)   # the engine's own entry for A
-    assert _picked(got, B) == _knobs(WARPS=1)             # the table's for B, which the engine lacks
-    assert _picked(got, C) is None                         # neither: the defaults (configuration 0)
+    assert _picked(got, A) == _knobs(TILE=64, READS=1)   # the engine's own entry for A
+    assert _picked(got, B) == _knobs(TILE=16)          # the table's for B, which the engine lacks
+    assert _picked(got, C) is None                     # neither: the defaults (configuration 0)
     assert taken == {STRUCTURE: {shipped.shape_key(_manifest()["structures"][STRUCTURE], B)}}
 
 
 def test_without_an_engine_tuning_the_table_comes_before_the_default_rules():
     manifest = _manifest()
     manifest = dict(manifest, structures=dict(manifest["structures"], **{STRUCTURE: dict(
-        manifest["structures"][STRUCTURE], default_rows=[{"rows": [1, 64], "knobs": {"WARPS": 2}}])}))
-    got, _ = shipped.fill(manifest, None, _table([(A, _knobs(WARPS=1), 0)]))
+        manifest["structures"][STRUCTURE], default_rows=[{"rows": [1, 64], "knobs": {"TILE": 32}}])}))
+    got, _ = shipped.fill(manifest, None, _table([(A, _knobs(TILE=16), 0)]))
     table = got["structures"][STRUCTURE]["table"]
     assert table[0]["key"] == A and table[-1]["key"] is None
 
 
 def test_a_table_applies_only_on_its_capability(monkeypatch, tmp_path):
     target = tmp_path / "12.0.json"
-    target.write_text(json.dumps(_table([(A, _knobs(WARPS=2), 0)])), encoding="utf-8")
+    target.write_text(json.dumps(_table([(A, _knobs(TILE=32), 0)])), encoding="utf-8")
     monkeypatch.setattr(shipped, "path", lambda folder, capability: tmp_path / f"{capability}.json")
     manifest = _manifest()
     here, where, taken = shipped.apply(KERNEL, manifest, None, capability="12.0")
-    assert where == target and _picked(here, A) == _knobs(WARPS=2) and taken
+    assert where == target and _picked(here, A) == _knobs(TILE=32) and taken
     other, where, taken = shipped.apply(KERNEL, manifest, None, capability="8.9")
     assert where is None and not taken and other == kbuild.default_tuning(manifest)
     monkeypatch.setattr(kbuild, "device_capability", lambda: None)   # no GPU to ask: no table
@@ -107,8 +112,8 @@ def test_a_table_applies_only_on_its_capability(monkeypatch, tmp_path):
 
 
 def test_a_table_that_fails_check_tuning_is_ignored_with_a_warning(monkeypatch, tmp_path, capsys):
-    bad = _table([(A, _knobs(WARPS=2), 0)])
-    bad["structures"][STRUCTURE]["configs"][1]["WARPS"] = 3   # a value kernel.json does not have
+    bad = _table([(A, _knobs(TILE=32), 0)])
+    bad["structures"][STRUCTURE]["configs"][1]["TILE"] = 3   # a value kernel.json does not have
     (tmp_path / "12.0.json").write_text(json.dumps(bad), encoding="utf-8")
     monkeypatch.setattr(shipped, "path", lambda folder, capability: tmp_path / f"{capability}.json")
     monkeypatch.setattr(shipped, "_warned", set())
@@ -118,17 +123,17 @@ def test_a_table_that_fails_check_tuning_is_ignored_with_a_warning(monkeypatch, 
 
 def test_the_sweep_leaves_out_covered_shapes_and_writes_their_entries(monkeypatch):
     manifest = _manifest()
-    table = _table([(A, _knobs(WARPS=2), 0)])
+    table = _table([(A, _knobs(TILE=32), 0)])
     table["structures"][STRUCTURE]["report"] = [{"shape": A, "rows": 1, "tuned_us": 5.0, "sweep": 0}]
     monkeypatch.setattr(shipped, "table", lambda kernel_id, capability=None, root=None: (table, "tunings/12.0.json"))
     sets = {STRUCTURE: [dict(A, name="a"), dict(B, name="b")]}
     lines = []
     got, covered = ksweep._covered(KERNEL, manifest, [STRUCTURE], sets, None, lines.append, capability="12.0")
     assert [s["name"] for s in sets[STRUCTURE]] == ["b"] and "1 of 2 shapes covered" in lines[0]
-    swept = _tuning([(B, _knobs(WARPS=1))])
+    swept = _tuning([(B, _knobs(TILE=16))])
     tuning, report = ksweep._with_shipped(manifest, [STRUCTURE], swept, {"structures": {STRUCTURE: []}}, got,
                                           covered)
-    assert _picked(tuning, A) == _knobs(WARPS=2) and _picked(tuning, B) == _knobs(WARPS=1)
+    assert _picked(tuning, A) == _knobs(TILE=32) and _picked(tuning, B) == _knobs(TILE=16)
     assert tuning["shipped"] == {STRUCTURE: [A]}
     library = (manifest["structures"][STRUCTURE].get("yardstick") or {}).get("library")
     assert report["structures"][STRUCTURE] == [{"shape": A, "rows": 1, "tuned_us": 5.0, "sweep": 0, "library": library,
@@ -138,49 +143,49 @@ def test_the_sweep_leaves_out_covered_shapes_and_writes_their_entries(monkeypatc
 def test_merge_takes_a_sweep_and_prefers_the_newest_source():
     manifest = _manifest()
     current = "c" * 64
-    old = _table([(A, _knobs(WARPS=2), 0), (B, _knobs(WARPS=2), 0)])
-    sweep = _tuning([(A, _knobs(WARPS=1)), (C, _knobs(WARPS=1))], source=current, device="a GPU",
+    old = _table([(A, _knobs(TILE=32), 0), (B, _knobs(TILE=32), 0)])
+    sweep = _tuning([(A, _knobs(TILE=16)), (C, _knobs(TILE=16))], source=current, device="a GPU",
                     capability="12.0", date="2026-11-25")
     report = {"structures": {STRUCTURE: [{"shape": C, "rows": 1, "tuned_us": 3.0}]}}
     table, stats = shipped.merge(manifest, old, sweep, report, current=current)
     assert stats[STRUCTURE] == {"added": 1, "replaced": 1, "kept": 1, "dropped": 0}
-    assert _picked(table, A) == _knobs(WARPS=1) and _picked(table, B) == _knobs(WARPS=2)
+    assert _picked(table, A) == _knobs(TILE=16) and _picked(table, B) == _knobs(TILE=32)
     assert table["structures"][STRUCTURE]["report"] == [{"shape": C, "rows": 1, "tuned_us": 3.0, "sweep": 1}]
     assert [s["source"] for s in table["sweeps"]] == ["a" * 64, current]
     # an older source's sweep does not displace an entry swept on the current source, whatever its date
-    late = _tuning([(A, _knobs(WARPS=4, GROUPS=2))], source="b" * 64, device="a GPU", capability="12.0",
+    late = _tuning([(A, _knobs(TILE=64, READS=1))], source="b" * 64, device="a GPU", capability="12.0",
                    date="2026-12-01")
     again, stats = shipped.merge(manifest, table, late, current=current)
-    assert _picked(again, A) == _knobs(WARPS=1) and stats[STRUCTURE]["kept"] == 3
+    assert _picked(again, A) == _knobs(TILE=16) and stats[STRUCTURE]["kept"] == 3
 
 
 def test_merge_skips_the_entries_a_sweep_copied_from_the_table():
-    sweep = _tuning([(A, _knobs(WARPS=1)), (B, _knobs(WARPS=1))], source="c" * 64, device="a GPU",
+    sweep = _tuning([(A, _knobs(TILE=16)), (B, _knobs(TILE=16))], source="c" * 64, device="a GPU",
                     capability="12.0", date="2026-11-25", shipped={STRUCTURE: [A]})
-    table, stats = shipped.merge(_manifest(), _table([(A, _knobs(WARPS=2), 0)]), sweep)
-    assert _picked(table, A) == _knobs(WARPS=2) and stats[STRUCTURE]["added"] == 1
+    table, stats = shipped.merge(_manifest(), _table([(A, _knobs(TILE=32), 0)]), sweep)
+    assert _picked(table, A) == _knobs(TILE=32) and stats[STRUCTURE]["added"] == 1
 
 
 def test_merge_refuses_a_tuning_without_its_provenance_or_from_another_capability():
     with pytest.raises(ValueError, match="written by hand"):
-        shipped.merge(_manifest(), None, _tuning([(A, _knobs(WARPS=1))]))
-    other = _tuning([(A, _knobs(WARPS=1))], source="c" * 64, device="a GPU", capability="8.9", date="2026-11-25")
+        shipped.merge(_manifest(), None, _tuning([(A, _knobs(TILE=16))]))
+    other = _tuning([(A, _knobs(TILE=16))], source="c" * 64, device="a GPU", capability="8.9", date="2026-11-25")
     with pytest.raises(ValueError, match="capability 8.9"):
         shipped.merge(_manifest(), _table([]), other)
 
 
 def test_merge_drops_table_entries_whose_knobs_no_longer_exist():
-    old = _table([(A, _knobs(WARPS=2), 0), (B, _knobs(WARPS=2), 0)])
-    old["structures"][STRUCTURE]["configs"].append(dict(_knobs(), WARPS=3))
+    old = _table([(A, _knobs(TILE=32), 0), (B, _knobs(TILE=32), 0)])
+    old["structures"][STRUCTURE]["configs"].append(dict(_knobs(), TILE=3))
     old["structures"][STRUCTURE]["table"][1]["config"] = 2
-    sweep = _tuning([(C, _knobs(WARPS=1))], source="c" * 64, device="a GPU", capability="12.0", date="2026-11-25")
+    sweep = _tuning([(C, _knobs(TILE=16))], source="c" * 64, device="a GPU", capability="12.0", date="2026-11-25")
     table, stats = shipped.merge(_manifest(), old, sweep)
-    assert stats[STRUCTURE]["dropped"] == 1 and _picked(table, B) is None and _picked(table, A) == _knobs(WARPS=2)
+    assert stats[STRUCTURE]["dropped"] == 1 and _picked(table, B) is None and _picked(table, A) == _knobs(TILE=32)
 
 
 def _plugin_load(monkeypatch, tmp_path, capability, tuned=True):
     from crit_plugins import kernels as pk
-    (tmp_path / "12.0.json").write_text(json.dumps(_table([(A, _knobs(WARPS=2), 0)])), encoding="utf-8")
+    (tmp_path / "12.0.json").write_text(json.dumps(_table([(A, _knobs(TILE=32), 0)])), encoding="utf-8")
     monkeypatch.setattr(shipped, "path", lambda folder, cap: tmp_path / f"{cap}.json")
     given = {}
 
@@ -253,15 +258,11 @@ def test_a_model_without_a_checkpoint_there_takes_the_whole_table():
 def test_an_engines_experts_take_their_format_from_the_checkpoint(tmp_path):
     # An engine's recorded matrices have no names and leave its experts' bundles out: the experts' shapes still meet
     # the entries of the format the checkpoint stores them in, not those of a guessed bf16.
-    import struct
     config = {"hidden_size": 256, "moe_intermediate_size": 128, "num_experts": 4, "num_experts_per_tok": 2}
-    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    header = {}
-    for leaf, dtype, shape in (("weight", "U8", [128, 128]), ("weight_scale", "F8_E4M3", [128, 16]),
-                               ("input_scale", "F32", [1])):
-        header[f"model.layers.0.mlp.experts.0.up_proj.{leaf}"] = {"dtype": dtype, "shape": shape, "data_offsets": [0, 0]}
-    text = json.dumps(header).encode()
-    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text)
+    stored = {"weight": ("U8", (128, 128)), "weight_scale": ("F8_E4M3", (128, 16)), "weight_scale_2": ("F32", ()),
+              "input_scale": ("F32", (1,))}
+    layouts.shard(layouts.describe(tmp_path, {"config.json": config}) / "model.safetensors",
+                  {f"model.layers.0.mlp.experts.0.up_proj.{suffix}": entry for suffix, entry in stored.items()})
     record = tmp_path / "record.json"
     record.write_text(json.dumps([{"N": 256, "K": 256, "format": "fp8"}]), encoding="utf-8")
     manifest = kbuild.find("grouped-experts")[1]
