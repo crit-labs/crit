@@ -29,3 +29,29 @@ class GroupedExpertsTests(PluginTestCase):
         out = CASES["experts"](parts)
         self.assertEqual(out["again"], out["layer0"][2:])
         self.assertEqual(len(expert_weights(0, 0)[0]), 8)
+
+    def test_a_padded_expert_is_the_same_matrices_with_zeros_past_its_width(self):
+        import torch
+        bundles = self.assemble(USE)["experts"].pack.__globals__["bundles"]
+        g, hidden, inter = torch.Generator().manual_seed(3), 256, 192
+
+        def stored(rows, cols, count=None):
+            return {"weight": torch.randint(0, 256, (rows, cols // 2), dtype=torch.uint8, generator=g),
+                    "scale": torch.randint(0x28, 0x48, (rows, cols // 16), dtype=torch.uint8, generator=g),
+                    "global_scale": torch.rand(count or 1, generator=g) + 1, "input_scale": torch.tensor(2.0)}
+        self.assertEqual([bundles.padded_inter("nvfp4", *w) for w in ((256, 192), (256, 256), (192, 192))],
+                         [256, 256, 192])
+        self.assertEqual(bundles.padded_inter("bf16", 256, 192), 192)
+        down = stored(hidden, inter, hidden)
+        for gate_up in (stored(2 * inter, hidden, 2 * inter), stored(2 * inter, hidden),
+                        (stored(inter, hidden), stored(inter, hidden))):
+            def decoded(matrices):
+                found = bundles.bundle_layout(*matrices, "nvfp4")
+                return found["inter"], bundles.matrices(bundles.pack(*matrices, "nvfp4")[None], found)
+            _, (gu, dn) = decoded((gate_up, down))
+            wide, (wgu, wdn) = decoded(bundles.padded(gate_up, down, 256))
+            self.assertEqual(wide, 256)
+            keep = torch.cat([torch.arange(inter), 256 + torch.arange(inter)])
+            rest = torch.cat([torch.arange(inter, 256), torch.arange(256 + inter, 512)])
+            self.assertTrue(torch.equal(wgu[:, keep], gu) and torch.equal(wdn[:, :, :inter], dn))
+            self.assertFalse(bool(wgu[:, rest].any() or wdn[:, :, inter:].any()))

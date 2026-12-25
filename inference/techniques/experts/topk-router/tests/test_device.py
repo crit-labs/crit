@@ -124,14 +124,12 @@ class DeviceRouterTests(PluginTestCase):
         for router in self.routers({}):
             with self.subTest(kernel=router.kernel is not None):
                 logits = torch.randn(6, 512, generator=g).cuda()
-                router.select(logits, 10, bias)
+                graph, = self.assertCapturesAtOnce(lambda: router.select(logits, 10, bias))   # moved by the captured call
                 moved = router._device_bias(bias, logits.device)
                 router.select(logits, 10, bias)
                 self.assertIs(router._device_bias(bias, logits.device), moved)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    ids, weights = router.select(logits, 10, bias)
-                graph.replay()
+                graph.graph.replay()
+                ids, weights = graph.output
                 eager_ids, eager_weights = router.select(logits.clone(), 10, bias.cuda())
                 self.assertTrue(torch.equal(ids, eager_ids) and torch.equal(weights, eager_weights))
 
@@ -174,11 +172,9 @@ class DeviceRouterTests(PluginTestCase):
         g = torch.Generator().manual_seed(2)
         logits = torch.randn(6, 512, generator=g).cuda()
         bias = torch.randn(512, generator=g).cuda() * 0.01
-        router.select(logits, 10, bias)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            ids, weights = router.select(logits, 10, bias)
+        graph, = self.assertCapturesAtOnce(lambda: router.select(logits, 10, bias))   # captures:router
         logits.copy_(torch.randn(6, 512, generator=g))
-        graph.replay()
+        graph.graph.replay()
+        ids, weights = graph.output
         eager_ids, eager_weights = router.select(logits.clone(), 10, bias)
         self.assertTrue(torch.equal(ids, eager_ids) and torch.equal(weights, eager_weights))

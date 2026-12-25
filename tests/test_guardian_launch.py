@@ -17,6 +17,31 @@ from crit.process.tree import ProcessTree
 from crit.process import guardian
 
 
+@unittest.skipUnless(Path("/proc/self/stat").exists(), "reads /proc")
+class EndingProcessTests(unittest.TestCase):
+    def test_a_process_that_ends_while_its_stat_file_is_read_is_gone(self):
+        # Such a read raises ProcessLookupError. It made any process of the machine that ended just then a live member
+        # of a stopped engine's group: "Process group retirement timed out" though nothing had waited.
+        from crit.process.ownership import group_alive
+        ended = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+        ended.wait()
+        other = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        read = Path.read_text
+
+        def ends_first(path, *args, **kwargs):
+            if path.name == "stat" and path.parent.name == str(other.pid):
+                with open(path) as stat:
+                    if other.poll() is None:
+                        other.communicate(b"\n")
+                    return stat.read()
+            return read(path, *args, **kwargs)
+        for asked, gone in ((lambda: group_alive(ended.pid), False), (lambda: process_identity(other.pid), None)):
+            with patch.object(Path, "read_text", ends_first):
+                self.assertEqual(asked(), gone)
+            other = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        other.communicate(b"\n")
+
+
 class GuardianOwnershipTests(unittest.TestCase):
     def run_guardian(self, reads, clock=None):
         launch = {'owner_path': 'owner.json', 'token': 'token', 'command': ['fixture'], 'cwd': '.'}

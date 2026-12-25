@@ -24,6 +24,19 @@ from .records import file_sha, keys, now, read_json, record, safe_path, text, wr
 
 RECON_JSON = "work/recon.json"
 RECON_MD = "work/recon.md"
+
+
+def described(model_path):
+    """Whether the model has description files (tokenizer, templates, config) for recon to read: a folder, or a weight
+    file whose metadata derives them (a GGUF, crit_core.model.open_model)."""
+    from crit_core.model import ModelSourceError, open_model
+    try:
+        source = open_model(model_path)
+    except ModelSourceError:   # no such path, or a folder of two formats: a folder is one by its files
+        return Path(model_path).is_dir()
+    return source.folder is not None or bool(source.derived)
+
+
 # The recon.md sections a run needs written before its first candidate: decode's and prefill's plans, and the
 # placement plan where recon.json records the placement scenario.
 PLANS = ("Drafting plan for both decode modes", "Prefill arithmetic plan")

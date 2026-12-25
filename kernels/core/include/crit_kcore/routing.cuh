@@ -1,6 +1,4 @@
-// Top-k expert routing of one token row in one warp: topk-routing's route kernel (a warp a row) and grouped-experts'
-// one-launch layer (each block routes its call's rows itself, no route launch before it) run this one routine, so the
-// two give the same ids and weights bit for bit.
+// Top-k expert routing of one token row in one warp (topk-routing's route kernel, a warp a row).
 //
 // Each lane holds the logits of experts lane, lane + 32, ... (PER of them: experts <= 32 * PER); the scores, the
 // selection by repeated warp argmax (the larger key, then the lower id; kc::order_key ranks NaN below every number,

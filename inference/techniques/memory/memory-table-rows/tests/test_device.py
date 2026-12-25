@@ -38,13 +38,10 @@ class DeviceTableTests(PluginTestCase):
                 table = self.assemble(options={"host": host})["embeddings"]
                 table.store(torch.arange(15, dtype=torch.bfloat16, device="cuda").view(5, 3))
                 ids = torch.tensor([3, 1], device="cuda")
-                table.lookup(ids)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    out = table.lookup(ids)
+                graph, = self.assertCapturesAtOnce(lambda: table.lookup(ids))   # captures:embeddings
                 ids.copy_(torch.tensor([0, 4]))
-                graph.replay()
-                self.assertEqual(out.float().tolist(), [[0.0, 1.0, 2.0], [12.0, 13.0, 14.0]])
+                graph.graph.replay()
+                self.assertEqual(graph.output.float().tolist(), [[0.0, 1.0, 2.0], [12.0, 13.0, 14.0]])
 
     def test_tables_are_handles_as_lookup_table_rows_gives_them(self):
         torch = __import__("torch") if self.device() else None

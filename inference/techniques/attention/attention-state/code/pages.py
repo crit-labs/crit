@@ -598,27 +598,30 @@ class KVPool:
             else:
                 target.index_copy_(0, slots, rows.to(self.storage))
 
-    def gather(self, layer, sequence, count):
+    def gather(self, layer, sequence, count, start=0):
         """The sequence's first `count` positions of a layer: keys [count][kv_heads][head_dim] and values, in the
-        compute dtype (dequantized from an fp8, fp8:row or int8 pool)."""
+        compute dtype (dequantized from an fp8, fp8:row or int8 pool). start: a position to begin at, in [0, count):
+        the positions start .. count - 1 alone (all a sliding pool's ring still holds of a long sequence)."""
         table = self._table(sequence)
         held = self._covered(sequence)
         if count > held * self.page:
             raise ValueError(f"sequence {sequence!r} holds {held * self.page} positions, not {count}")
+        if start and not 0 < start < count:
+            raise ValueError(f"positions {start} .. {count - 1} are no rows of a sequence")
         i = self.layers[layer]
-        needed = math.ceil(count / self.page)
+        needed, skipped = math.ceil(count / self.page), start // self.page
         index = self.device_tables.get(sequence)
         if index is None or index.numel() < needed:   # not reserved since it was opened, forked or bound
             index = self.device_tables[sequence] = self._kept_table(sequence, self._to_device(self._logical(table, held)))
-        index = index[:needed]
-        n = needed * self.page
-        k = self._values(self.k[i].index_select(0, index).reshape(n, self.kv_heads, self.k_width)[:count], self.head_dim)
-        v = self._values(self.v[i].index_select(0, index).reshape(n, self.kv_heads, self.v_width)[:count], self.value_dim)
+        index = index[skipped:needed]
+        n, rows = (needed - skipped) * self.page, slice(start - skipped * self.page, count - skipped * self.page)
+        k = self._values(self.k[i].index_select(0, index).reshape(n, self.kv_heads, self.k_width)[rows], self.head_dim)
+        v = self._values(self.v[i].index_select(0, index).reshape(n, self.kv_heads, self.v_width)[rows], self.value_dim)
         if self.dtype == "fp8":
             return (k.float() * self.scales[i, 0]).to(self.compute), (v.float() * self.scales[i, 1]).to(self.compute)
         if self.dtype in ROW_SCALED:
-            ks = self.k_scales[i].index_select(0, index).reshape(n, self.kv_heads)[:count]
-            vs = self.v_scales[i].index_select(0, index).reshape(n, self.kv_heads)[:count]
+            ks = self.k_scales[i].index_select(0, index).reshape(n, self.kv_heads)[rows]
+            vs = self.v_scales[i].index_select(0, index).reshape(n, self.kv_heads)[rows]
             return (k.float() * ks[..., None]).to(self.compute), (v.float() * vs[..., None]).to(self.compute)
         return k.to(self.compute), v.to(self.compute)
 
@@ -679,7 +682,7 @@ class KVPool:
 
     # -- captured prompt chunks (DEVICE_EXTENSIONS "prompts:kv_cache") -------------------------------------------------
     def stage_prompt(self, batch):
-        """A captured prompt chunk's sequence (batch.sequence; None: padding only, a capture's warm-ups) in the pool's
+        """A captured prompt chunk's sequence (batch.sequence; None: padding only, a capture's runs) in the pool's
         prompt buffers, outside the graph: its pages taken up to batch.frontier + batch.count (a page a fork shares in
         that range copied first), its real tokens' KV slots in prompt_slots and the padding's at the dump page, its page
         table in prompt_table (unused entries at the dump page). reserve(batch) inside the graph returns those slots."""

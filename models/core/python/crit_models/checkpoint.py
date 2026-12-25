@@ -174,14 +174,10 @@ def open_view(model, layout=None):
     by Core's rules, and for a checkpoint of safetensors its tensor names, draft files included, under a model
     plugin's `layout` (its names rules and draft prefix) where one is given."""
     from crit_core.model import open_model
-    source = open_model(model)
-    names = ()
-    if source.format == "safetensors":
-        names = [tensor.name for shard in source.weight_files(drafts=True) for tensor in shard.tensors]
-    layout = layout or {}
+    source, layout = open_model(model), layout or {}
+    names = source.tensors if source.format == "safetensors" else ()
     draft = (layout.get("draft") or {}).get("prefix")
     return CheckpointView(source.config(), names, layout.get("names"), (draft,) if draft else ())
-
 
 
 __all__ = ["CheckpointView", "open_view"]

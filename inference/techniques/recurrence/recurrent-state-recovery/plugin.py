@@ -2,9 +2,9 @@
 recurrent-state-recovery's two-pass chunked gated-delta prefill (chunked_prefill.two_pass); on the device every
 sequence's state and convolution window in a pool (device_states.py) whose verify rows keep their accepted prefix by the
 technique's strategy (deferred replay, per-column checkpoints or recompute, chosen by `commit`), prompt chunks through
-the column scan up to exact_rows tokens, the configuration's (default 512), and through recurrent-scans' chunked
-prefill past it (crit's kernel, built for the engine's device: on tensor cores or in FP32, the prefill option), the
-scan alone where the kernel does not build."""
+recurrent-scans' chunked prefill (crit's kernel, built for the engine's device: on tensor cores or in FP32, the prefill
+option), or through the column scan where they are at most exact_rows tokens long, the scan alone where the kernel does
+not build."""
 from pathlib import Path
 
 from .recurrence import chunked_prefill as recurrence

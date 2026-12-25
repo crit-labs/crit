@@ -28,10 +28,16 @@ class DeviceAcceptTests(PluginTestCase):
         view.allowance.copy_(torch.tensor([c[1] for c in CASES], **long))
         view.stops.copy_(torch.tensor([list(c[2]) + [-1] * (2 - len(c[2])) for c in CASES], **long))
         view.hold[0] = 1
-        verifier.accept_device(view)
+
+        def accept():
+            verifier.accept_device(view)
+            return view.emitted, view.n_emitted, view.n_matched
+        accept()
         self.assertEqual(int(view.n_emitted[0]), 0)
         view.hold[0] = 0
-        verifier.accept_device(view)
+        if self.device() == "cuda":
+            self.assertCapturesAtOnce(accept)   # captures:verifier
+        accept()
         for r, (predictions, remaining, stops) in enumerate(CASES):
             host = verifier.accept({"tokens": [9, 4, 5, 6, 7], "parents": [-1, 0, 1, 2, 3]}, predictions, remaining, stops)
             count = int(view.n_emitted[r])

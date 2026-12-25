@@ -11,19 +11,10 @@ INT4_GROUP = 128   # a shape's group where it names none (AWQ's and GPTQ's usual
 
 
 def int4_shapes(model):
-    """The model's AWQ or GPTQ matrices (qweight int32: AWQ [K][N / 8], GPTQ [K / 8][N]) as int4_zp keys."""
-    quant = model.quantization or {}
-    method = str(quant.get("quant_method", "")).lower()
-    if method not in ("awq", "gptq") or int(quant.get("bits", 4)) != 4:
-        return []
-    group = int(quant.get("group_size") or INT4_GROUP)
-    found = []
-    for name, (dtype, shape) in model.tensors.items():
-        if name.endswith(".qweight") and dtype == "I32" and len(shape) == 2:
-            n, k = (shape[1] * 8, shape[0]) if method == "awq" else (shape[1], shape[0] * 8)
-            if group > 0 and group % 32 == 0 and k % group == 0:
-                found.append({"name": name[:-8], "weights": WEIGHTS["int4_zp"], "N": n, "K": k, "group": group})
-    return found
+    """The model's AWQ and GPTQ matrices of 4 bits as int4_zp keys, the group a multiple of 32 inputs."""
+    return [{"name": m.base, "weights": WEIGHTS["int4_zp"], "N": m.shape[0], "K": m.shape[1], "group": m.group}
+            for m in model.source.matrices.values()
+            if m.scheme in ("awq", "gptq") and m.bits == 4 and m.group and m.group % 32 == 0]
 
 
 def int4_matrix(n, k, group, generator):

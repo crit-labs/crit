@@ -1,6 +1,7 @@
 // crit_kcore/mma.cuh on the device: every mma.sync wrapper the device has, fed fragments packed by the layouts the
 // header documents, against the host's product (values chosen so every sum is exact: the results must be equal), and
-// the quad transpose. tests/test_core.py builds it for compute_80 (PTX), sm_89-class plain sm_120 and sm_120a.
+// the quad's transpose and exchange. tests/test_core.py builds it for compute_80 (PTX), sm_89-class plain sm_120 and
+// sm_120a.
 #include "check.cuh"
 #include "crit_kcore/formats.cuh"
 #include "crit_kcore/mma.cuh"
@@ -49,6 +50,15 @@ __global__ void transpose_kernel(const uint4* in, uint32_t* out) {
     uint32_t y[4];
     kc::quad_transpose(in[lane], lane & 3, lane, y);
     for(int s = 0; s < 4; ++s) out[4 * lane + s] = y[s];
+}
+
+// Lane t of a quad brings piece t ^ r of the quad's run r (run r of quad q: in[16 q + 4 r + piece]).
+__global__ void exchange_kernel(const uint4* in, uint4* out) {
+    const int lane = threadIdx.x, t = lane & 3;
+    uint4 v[4];
+    for(int r = 0; r < 4; ++r) v[r] = in[16 * (lane >> 2) + 4 * r + (t ^ r)];
+    kc::quad_exchange(v, t, lane);
+    for(int j = 0; j < 4; ++j) out[4 * lane + j] = v[j];
 }
 
 double e4m3(uint32_t b) {
@@ -243,6 +253,18 @@ int main() {
         for(int l = 0; l < 32; ++l)
             for(int s = 0; s < 4; ++s) bad += out[4 * l + s] != uint32_t(100 * ((l & ~3) | s) + (l & 3));
         report("quad_transpose", bad);
+    }
+    {   // quad exchange: lane t of quad q ends with run t's four pieces, in[16 q + 4 t ..]
+        std::vector<uint4> in(128);
+        for(int i = 0; i < 128; ++i) in[i] = make_uint4(4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3);
+        uint4* di = check::dev(in);
+        uint4* dout = check::dev<uint4>(128);
+        exchange_kernel<<<1, 32>>>(di, dout);
+        auto out = check::get(dout, 128);
+        long long bad = 0;
+        for(int i = 0; i < 128; ++i)
+            bad += out[i].x != in[i].x || out[i].y != in[i].y || out[i].z != in[i].z || out[i].w != in[i].w;
+        report("quad_exchange", bad);
     }
     return check::finish();
 }

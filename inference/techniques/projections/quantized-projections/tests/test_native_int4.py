@@ -63,6 +63,7 @@ class NativeAndInt4Tests(PluginTestCase):
         from crit_plugins.assemble import load_module
         self.torch = torch
         self.dm = load_module(self.registry()["quantized-projections"]).device_matrices
+        self.quantizers = importlib.import_module(self.dm.__package__ + ".quantizers")
         self.nv = importlib.import_module(self.dm.__package__ + ".device_nvfp4")
 
     def x(self, rows, k, seed=8):
@@ -91,10 +92,13 @@ class NativeAndInt4Tests(PluginTestCase):
                     self.assertEqual(m.perm is not None, act_order, what)
                     full = plugin.matmul(x, m, torch.float32, prompt=long_call(x, plugin))
                     self.within(full, x, ck.values, 2e-5, what)
-                    alone = [plugin.matmul(x[r:r + 1].clone(), m, torch.float32,
-                                           prompt=long_call(x[r:r + 1].clone(), plugin))[0] for r in range(16)]
-                    for rows in (2, 7, 16):
-                        batch = plugin.matmul(x[:rows], m, torch.float32, prompt=long_call(x[:rows], plugin))
+                    most = plugin.call_rows(m)
+                    self.assertEqual(most, 16 if m.mma is None else 64, what)
+                    alone = [plugin.matmul(x[r:r + 1].clone(), m, torch.float32, prompt=False)[0] for r in range(most)]
+                    for rows in (2, 7, 16, 17, 40, 64):
+                        if rows > most:
+                            break
+                        batch = plugin.matmul(x[:rows], m, torch.float32, prompt=False)
                         self.within(batch, x[:rows], ck.values, 2e-5, what + (rows,))
                         for r in range(rows):
                             self.assertTrue(torch.equal(batch[r], alone[r]), what + (rows, r))
@@ -103,6 +107,7 @@ class NativeAndInt4Tests(PluginTestCase):
                             self.assertTrue(torch.equal(full[r], plugin.matmul(x[r:r + 1].clone(), m,
                                                                                torch.float32, prompt=long_call(x[r:r + 1].clone(), plugin))[0]), what + (r,))
                     self.assertEqual(plugin.matmul(x[:3], m, prompt=long_call(x[:3], plugin)).dtype, torch.bfloat16)
+                    self.assertPathsCompute(m.paths, m, m.columns)
                 facts = plugin.facts()
                 self.assertEqual(facts["prompt_arithmetic"]["int4_zp"],
                                  {"weights": "exact", "activations": "bf16", "sums": "fp32"})
@@ -162,9 +167,9 @@ class NativeAndInt4Tests(PluginTestCase):
                        for part in w.split(n // runs)]).cuda()
         codes, scales = [], []
         for part, gs in zip(w.split(n // runs), g.split(n // runs)):
-            c, s = self.dm.nvfp4_rows(part, float(gs[0]))
+            c, s = self.quantizers.nvfp4_rows(part, float(gs[0]))
             codes.append(c.view(torch.uint8))
-            scales.append(self.dm.from_blocked(s, part.shape[0], k // 16).view(torch.uint8))
+            scales.append(self.quantizers.from_blocked(s, part.shape[0], k // 16).view(torch.uint8))
         return {"weight": torch.cat(codes), "scale": torch.cat(scales), "global_scale": g if runs > 1 else g[:1],
                 "input_scale": torch.tensor(448.0 * 6.0 / 4.0)}
 
@@ -172,13 +177,13 @@ class NativeAndInt4Tests(PluginTestCase):
         """The FP64 product of the native path's quantized activations and the matrix's stored values."""
         values = self.dm.dense(m).double()
         if m.format.startswith("fp8"):
-            q, scale = self.dm.fp8_rows(x)
+            q, scale = self.quantizers.fp8_rows(x)
             a = q.double() * scale.double()[:, None]
         elif m.format == "mxfp8":
-            a = self.dm.mx_values(x).double()
+            a = self.quantizers.mx_values(x).double()
         else:
             g = m.tensors["input_scale"]   # the decode rows' and the provider path's NVFP4 activations
-            a = self.dm.nvfp4_values(x, g).double() / g
+            a = self.quantizers.nvfp4_values(x, g).double() / g
         return a @ values.t(), a.abs() @ values.abs().t()
 
     def test_native_prompt_rows_match_the_declared_arithmetic_and_the_provider_path(self):
@@ -274,10 +279,10 @@ class NativeAndInt4Tests(PluginTestCase):
         x = self.x(64, 1024) * torch.logspace(-30, 30, 1024, base=2.0, device="cuda").to(torch.bfloat16)
         x[3, :64] = 0
         codes, scales = fb.quantize(x.contiguous(), 32, fb.MX)
-        mine, theirs = self.dm.mx_codes(x)
+        mine, theirs = self.quantizers.mx_codes(x)
         self.assertTrue(torch.equal(mine.view(torch.uint8), codes), "codes")
         self.assertTrue(torch.equal(theirs, scales), "scales")
-        self.assertTrue(torch.equal(self.dm.mx_values(x, fb), self.dm.mx_values(x)))
+        self.assertTrue(torch.equal(self.quantizers.mx_values(x, fb), self.quantizers.mx_values(x)))
 
     def test_native_prompt_rows_capture_and_replay(self):
         torch = self.torch

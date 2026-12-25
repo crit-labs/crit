@@ -12,7 +12,7 @@
       "Exact positioned row reads checked for length, with a locked seek-and-read fallback",
       "Parallel reads of a gather's cold rows, duplicate rows read once, request order kept",
       "An optional least-recently-used cache of hot rows and read, byte and hit counters",
-      "A native gather into pinned staging slots that the engine copies to the device, each slot reused only after its copy finished",
+      "The device form's gathers into sets of pinned and device buffers used in turn, as a host function on the stream, so a captured round reads its rows",
       "Draft-time prefetch (RowPrefetch): a token's rows started the moment the token exists, queued tokens gathered in one batch, a wait per token that blocks only for rows still in flight, wait telemetry",
       "How every table is held (rows: BF16 by default; FP8 or NVFP4 re-encodings for capacity, a file table's cached once) and where it lives (place: the plan's, or device, host or files for every table), priced in the plan at the bytes it is held in"
     ],

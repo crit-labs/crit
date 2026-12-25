@@ -21,11 +21,13 @@
     "host_bytes": {
       "type": "int",
       "default": 1048576,
-      "min": 0
+      "min": 0,
+      "description": "bytes of recently read experts kept in host memory in front of the file (0: none)"
     },
     "directory": {
       "type": "str",
-      "default": ""
+      "default": "",
+      "description": "the folder of the expert file (empty: the system's temporary folder)"
     },
     "readers": {
       "type": "int",

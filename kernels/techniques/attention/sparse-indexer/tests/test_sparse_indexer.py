@@ -262,6 +262,33 @@ def test_the_cuda_select_picks_what_the_triton_programs_pick(n, k, t):
 
 
 @pytest.mark.kernels_ci
+@pytest.mark.parametrize("k", [512, 7])
+def test_each_token_selects_in_the_slices_its_keys_fill(k):
+    """The CUDA select's launches read on the device how many slices of 4,096 a token fills: one launch gives the list
+    of a token with one, a second the others'. A captured graph's launches do so for the ends of each replay."""
+    triton_only = load("sparse-indexer", knobs={"topk": {"CUDA": 0}})
+    n, filled = 20000, [0, 1, 511, 4095, 4096, 4097, 8192, 20000]
+    g = torch.Generator().manual_seed(k)
+    s = torch.randn(len(filled), n, generator=g)
+    s[:, torch.randint(0, n, (n // 3,), generator=g)] = 0.0
+    s = s.to(dev)
+    ends = torch.tensor(filled, dtype=torch.int32, device=dev)
+    where = 4 * ends.long() + torch.arange(len(filled), device=dev) % 4
+    out = torch.empty(len(filled), k + 1, dtype=torch.int32, device=dev)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        si.topk(s, ends, k, out=out, own=(where, 4))
+    for turn in range(2):
+        picks = triton_only.topk(s, ends, k)
+        want = si.own_block(picks, where, 4)
+        assert torch.equal(picks.long(), ref.sparse_index(s, ends, k)), turn
+        assert torch.equal(si.topk(s, ends, k, own=(where, 4)), want), turn
+        graph.replay()
+        assert torch.equal(out, want), turn
+        ends.copy_(ends.flip(0)), where.copy_(where.flip(0))
+
+
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("fp8", [False, True])
 def test_no_weights_score_as_weights_of_one(fp8):
     q, keys, scales, _, w, ends = problem(9, 32, 128, 900, seed=21, fp8=fp8)

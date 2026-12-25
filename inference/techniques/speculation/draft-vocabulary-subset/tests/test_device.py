@@ -23,9 +23,8 @@ class Head:
         pass
 
     def logits(self, depth, tokens, view, parents=None):
-        row = self.torch.zeros(12, device=self.on)
-        row[(depth * 5 + 2) % 12] = 1.0
-        found = row.expand(tokens.shape[0], 12)
+        row = self.torch.arange(12, device=self.on) == (depth * 5 + 2) % 12
+        found = row.float().expand(tokens.shape[0], 12)
         return found if self.rows is None else found[:, self.rows]
 
     def __call__(self, paths, rows=None):
@@ -56,3 +55,18 @@ class DeviceSubsetTests(PluginTestCase):
                 drafter.commit_round(view)
             drafter.observe(0, emitted)
         self.assertIn(7, view.drafts[0].tolist())
+
+    def test_a_round_is_captured_at_once(self):
+        # captures:drafter: the draft and the commit that counts its tokens and chooses the subset again
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        torch = __import__("torch")
+        drafter = self.assemble(options={"size": 4, "refresh": 2}, facts=FACTS)["drafter"]
+        drafter.reserve(1, 3, 12, "cuda")
+        head, view = Head(torch, "cuda"), round_view(1, 3, "greedy", "cuda")
+
+        def round_():
+            drafter.draft(view, head)
+            drafter.commit_round(view)
+            return view.drafts
+        self.assertCapturesAtOnce(round_)

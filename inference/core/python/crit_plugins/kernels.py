@@ -554,6 +554,20 @@ def allows(phase, level):
     return asked is None or keeps(phase, level, asked)   # the decode rows' exact is row-exact (crit_plugins.exactness)
 
 
+_orders = {}   # (kernel, structure) -> crit_kernels.select.order's answer
+
+
+def order(name, structure, *fixed):
+    """The order in which `structure` of crit's kernel `name` adds a row's terms, as the `order` and `declared` of
+    crit_plugins.arithmetic.Arithmetic (crit_kernels.select.order: what its kernel.json states). fixed: what else of the
+    matrix that order depends on (a split of K)."""
+    if (name, structure) not in _orders:
+        from crit_kernels import select
+        _orders[name, structure] = select.order(name, structure)
+    kind, declared = _orders[name, structure]
+    return {"order": None if kind is None else (name, kind, *fixed), "declared": declared}
+
+
 _warned = set()   # kernels whose fallback was reported on stderr
 
 
@@ -831,10 +845,6 @@ def prebuild(names, workers=None):
         else:
             workers = workers or max(1, min(len(todo), cores, 16))
             env["MAX_JOBS"] = str(max(2, cores // workers + 1))
-        # CRIT_KERNEL_SPLIT: nvcc's threads a file (crit_kernels.build), one where the builds already fill the cores
-        # (a third more compiler work for no sooner finish: 687 s against 517 s of CPU for that engine's kernels).
-        jobs = cores if shared is not None else int(env["MAX_JOBS"]) * workers
-        env["CRIT_KERNEL_SPLIT"] = os.environ.get("CRIT_KERNEL_SPLIT") or str(max(1, cores // jobs))
         pool = concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix="crit-kernel-build")
         # With the order known, a build needed later runs a few steps below the ones before it (os.nice): the cores go
         # to the kernel a plugin waits for (and to the load's own work) before the ones its weights or warm requests
@@ -1086,11 +1096,11 @@ def forget():
         _built.clear()
         _manifests.clear()
         _declared.clear()
+        _orders.clear()
 
 
 __all__ = ["CARRIED", "QUALITY_MODES", "SOURCES", "UNTUNED", "activation", "activations_asked", "allows", "asks",
            "carry", "compile_ahead", "declared", "exactness", "exactness_setting", "fallbacks", "forget",
-           "load_kernel", "loaded", "plugin_folder", "prebuild", "quality_mode", "record_fallback", "record_kernels",
-           "record_shapes", "tuning_file", "use_activations", "use_exactness", "use_model", "use_quality_mode",
-           "KV_PAGE_BITS", "kv_pages_refused",
-           "use_tuning"]
+           "load_kernel", "loaded", "order", "plugin_folder", "prebuild", "quality_mode", "record_fallback",
+           "record_kernels", "record_shapes", "tuning_file", "use_activations", "use_exactness", "use_model",
+           "use_quality_mode", "KV_PAGE_BITS", "kv_pages_refused", "use_tuning"]

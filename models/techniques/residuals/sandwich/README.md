@@ -12,7 +12,8 @@ One residual stream, each block between two norms:
 
 The stream before the FFN's norm is the context's `residual` while the FFN runs, for an FFN that reads it beside
 its normed input (a router that scores the stream itself). Layout keys (beside `block`): norms, the four norms'
-names in that order, and scalar, the scalar's name (layer_scalar).
+names in that order, scalar, the scalar's name (layer_scalar), and span_scalar, the name of the scalar a layer
+stores apart for rows that all see each other (a canvas's: `StepBatch.span`; none: the same scalar).
 
 ## Use it
 

@@ -41,11 +41,10 @@
     "torch-norms"
   ],
   "entry": "plugin.py:create",
-  "tool_format": "tools.py:TOOL_FORMAT",
-  "reasoning_format": "tools.py:REASONING_FORMAT",
   "provides": [
     "draft:head",
     "draft:head-device",
+    "captures:model",
     "inputs:images",
     "taps:hidden-states"
   ],

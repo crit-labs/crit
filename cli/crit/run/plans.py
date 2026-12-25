@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import ladder
-from .records import (digest, evaluated_candidates, file_sha, header, ident, keys, load_run, now, number,
+from .records import (digest, file_sha, header, ident, keys, load_run, now, number,
                       quality_mode, quality_terms, read_json, record, safe_path, text)
 
 KPIS = ("decode", "prefill", "ttft", "context_decode", "context_ttft")
@@ -553,14 +553,15 @@ def built_from(root):
 
 
 def summaries(root, run):
-    """The run's plans for state.json: superseded plans stay listed with what replaced them."""
+    """The run's plans, oldest first: superseded plans stay listed with what replaced them."""
     plans = [load(root, run, path.parent.name) for path in plan_paths(root)]
     replaced = {plan["supersedes"]: plan["plan_id"] for plan in plans if plan.get("supersedes")}
     linked = built_from(root)
     return [{"plan_id": plan["plan_id"], "segment_id": plan["segment_id"], "parent_candidate_id": plan["parent_candidate_id"],
              "decision": plan["decision"], "supersedes": plan.get("supersedes"), "superseded_by": replaced.get(plan["plan_id"]),
              "candidate_id": (linked.get(plan["plan_id"]) or [None])[-1],
-             "candidate_ids": linked.get(plan["plan_id"], []), "retroactive": plan.get("retroactive", False)}
+             "candidate_ids": linked.get(plan["plan_id"], []), "retroactive": plan.get("retroactive", False),
+             **{key: plan[key] for key in ("upgrade", "upgrade_id") if key in plan}}
             for plan in plans]
 
 
@@ -574,7 +575,7 @@ CRIT_FIELDS = {"plan_id", "segment_id", "created_at", "request_sha256", "inputs"
 
 
 OPTIONAL = {"supersedes", "estimated_limits", "forecast_justification", "weakest", "review", "prompt_activations",
-            "round", "engine", "kv_bytes_per_token", "retroactive", "options", "fallbacks", "upgrade"}
+            "round", "engine", "kv_bytes_per_token", "retroactive", "options", "fallbacks", "upgrade", "upgrade_id"}
 # A plan for an external engine (crit.run.external) says so: its candidate declares configuration.engine, and its rungs
 # name levers by technique or kernel taken into the engine's own code, not by plugin.
 EXTERNAL = "external"
@@ -678,16 +679,16 @@ def objective(number, last=False, origin=False, external=False):
 
 
 FALLBACK_KINDS = ("kernels", "plain_steps")   # what a plan's fallbacks name: crit kernels, plain-step paths
-PLAIN_PATHS = ("rounds", "prompts")           # crit_plugins.policy.PLAIN_PATHS
+PLAIN_PATHS = ("rounds", "prompts", "canvases")   # crit_plugins.policy.PLAIN_PATHS
 
 
 def fallbacks_field(value):
     """A plan's fallbacks: the fallbacks its candidate is built to take, each with why, {"kernels": {kernel id: why},
-    "plain_steps": {"rounds" or "prompts": why}}. serve --check's fallbacks check refuses a candidate whose engine
+    "plain_steps": {"rounds", "prompts" or "canvases": why}}. serve --check's fallbacks check refuses a candidate whose engine
     facts record one the plan does not name (crit.run.checks.fallbacks)."""
     if not isinstance(value, dict) or not value or not set(value) <= set(FALLBACK_KINDS):
         raise ValueError("fallbacks names the fallbacks the planned candidate takes, each with why: {\"kernels\": "
-                         "{kernel id: why}, \"plain_steps\": {\"rounds\" or \"prompts\": why}}")
+                         "{kernel id: why}, \"plain_steps\": {\"rounds\", \"prompts\" or \"canvases\": why}}")
     for kind, named in value.items():
         if not isinstance(named, dict) or not named:
             raise ValueError(f"fallbacks.{kind} maps each fallback to why the candidate takes it")
@@ -740,6 +741,10 @@ def _fields(data):
         # A route upgrade's candidate (crit engine upgrade) moves an engine's route only once it qualifies, which takes
         # the certified Eval, so it takes the full Eval whatever its rung.
         text(data["upgrade"], "upgrade (the engine route this candidate upgrades, MODEL or MODEL:NAME)", 200)
+    if "upgrade_id" in data:
+        text(data["upgrade_id"], "upgrade_id (which upgrade of the route it is, crit engine upgrade's own id)", 64)
+        if "upgrade" not in data:
+            raise ValueError("upgrade_id goes with upgrade, the engine route the candidate upgrades")
     if "review" in data:
         review = data["review"]
         keys(review, {"plan_id", "kpis", "levers", "lesson"})
@@ -1140,11 +1145,9 @@ def build(root, run, bounds, data, status_for=None):
             raise ValueError(f"The run records {ladder.state_text(blocked)}: a plan starts from the newest candidate on "
                              f"the ladder, {max(counted)}, not {parent}")
         found = completed_evals(root, parent)
-        # An Eval that stopped before it completed, its candidate sealed eval_failed, measured nothing a plan starts
-        # from: the plan follows its build (the next candidate is its fix).
-        stopped = not found and ladder.sealed_lifecycle(root, parent) == "eval_failed"
-        if not found and blocked is None and not stopped and (parent in evaluated_candidates(root)
-                                                              or ladder.scope_of(root, parent) == "full"):
+        # An Eval that stopped before it completed measured nothing a plan starts from: an open candidate's goes on from
+        # its journal, and from a sealed one, which takes no Eval, the plan follows its build (the next is its fix).
+        if not found and blocked is None and ladder.sealed_lifecycle(root, parent) is None:
             raise ValueError(f"{parent} has no completed Eval attempt: run crit run ... eval --candidate {parent} "
                              "(--resume goes on from a stopped one) before planning from it")
         # The newest attempt that measured decode and prefill, so a partial rerun (quality alone) leaves the attempt
@@ -2138,30 +2141,26 @@ def check_link(root, run, plan_id, parent):
     return plan
 
 
-def require_stop_plan(root, run, bounds):
-    """search_exhausted with budgeted candidates left: the segment's newest unsuperseded plan is a stop plan that
-    froze the run's newest Eval."""
+def stop_plan_missing(root, run, bounds):
+    """Why the run may not stop as search_exhausted with budgeted candidates left, or None: that takes a stop plan, the
+    segment's newest unsuperseded one, which froze the run's newest Eval."""
     plans = [s for s in summaries(root, run) if s["segment_id"] == bounds["segment_id"] and s["superseded_by"] is None]
     newest = newest_eval(root)
     expected = newest.relative_to(root).as_posix() if newest is not None else None
     hint = ("record a stop plan (decision stop, decode and prefill not needed) from " + (expected or "the run's state")
             + " with crit run ... plan, or build the next candidate")
     if not plans or plans[-1]["decision"] != "stop":
-        raise ValueError("search_exhausted with candidates left in the budget requires a stop plan: " + hint)
+        return "search_exhausted with candidates left in the budget requires a stop plan: " + hint
     plan = load(root, run, plans[-1]["plan_id"])
+    frozen = (plan["inputs"]["eval"] or {}).get("path")
     # A stop plan from the newest candidate on the ladder stands where that candidate has no completed Eval (sealed
     # built, below its rung's Eval): it froze none, as every plan from it does, and the run's newest Eval is an older
     # candidate's (the 2026-11-25 run, which had to plan from an older candidate to stop).
     counted = ladder.counted(root)
-    newest_on_ladder = max(counted) if counted else None
-    if (newest_on_ladder is not None and plan["parent_candidate_id"] == newest_on_ladder
-            and plan["inputs"]["eval"] is None
-            and not completed_evals(root, newest_on_ladder)):
-        return plan
-    if (plan["inputs"]["eval"] or {}).get("path") != expected:
-        raise ValueError(f"{plan['plan_id']} froze {(plan['inputs']['eval'] or {}).get('path')}, not the newest Eval "
-                         f"{expected}: " + hint)
-    return plan
+    if (counted and plan["parent_candidate_id"] == max(counted) and frozen is None
+            and not completed_evals(root, max(counted))):
+        return None
+    return None if frozen == expected else f"{plan['plan_id']} froze {frozen}, not the newest Eval {expected}: {hint}"
 
 
 def _gain(kpi, expected, score):

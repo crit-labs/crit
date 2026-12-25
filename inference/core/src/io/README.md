@@ -94,5 +94,4 @@ storage. `advise_willneed` hints a range and never fails.
 | Moved-from `ReadOnlyFile` | `std::logic_error` |
 
 The [native fixture](../../../../tests/core/io_tests.cpp) generates every input at run
-time and covers JSON rejection, UTF-8 sweeps, fuzzing, NIST SHA-256 vectors,
-change detection, the direct/buffered/overlap read matrix and mapping lifetime.
+time and covers JSON rejection, UTF-8 sweeps, fuzzing, change detection, the direct/buffered/overlap read matrix and mapping lifetime.

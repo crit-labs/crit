@@ -10,8 +10,8 @@ they are complete; each hook is the kernel core's one definition of what the sep
 same rounded values, so a fused call gives every output the bits the separate calls give. A fused call is therefore
 no numerics choice and no exactness level: the engine is the same engine with fewer launches.
 
-The plugins on either side do not know each other; the model plugin between them asks both, as it does for rows
-handed over quantized (crit_plugins.quantized):
+The plugins on either side do not know each other; the step program between them asks both (crit_plugins.joins), as it
+does for rows handed over quantized (crit_plugins.quantized):
 
 - The producer, a norms plugin, lists in `fusable` (a tuple of HOOKS names) the calls whose arithmetic is the kernel
   core's definition (crit_kcore.epilogue), so a consumer's hook of that name gives its bits. A plugin computing the
@@ -21,30 +21,30 @@ handed over quantized (crit_plugins.quantized):
   `matmul(x, matrix, prompt=..., epilogue=(NAME, *arguments))`, refusing a call fuses() declines. A hook whose
   arguments' shape the consumer must know first is asked as (NAME, *shape) (SHAPED: stream_sum's streams); its
   arguments' tensors of the call's rows (ROW_ARGUMENTS) are cut with the rows where a product runs over row groups.
-- The model plugin fuses where the hook is in the norms plugin's `fusable` and every call of the step's row groups
-  takes it (model-template's Context.fuses), and otherwise makes the separate calls. A projections plugin's option
-  that turns its hooks off (an option such as `fusion off`) measures what the fusion is worth in an ablation.
+- The step program fuses where the hook is in the norms plugin's `fusable` and every call of the step's row groups
+  takes it, and otherwise makes the separate calls. A fused call hands its rows over as they are: where a matrix that
+  multiplies them would quantize them in a launch of its own and the norms call can write them quantized
+  (crit_plugins.quantized), fusing trades one launch for another, and the calls stay apart. A projections plugin's
+  option that turns its hooks off (an option such as `fusion off`) measures what the fusion is worth in an ablation.
 
 HOOKS names each hook, where it sits and what the fused call computes, in the norms slot's words.
 
 An experts plugin finishes its block the same way: its last launch, the combine of each token's routes, may do the
 element-wise work that joins the block's rows to other rows (EXPERT_HOOKS). The producer is again the norms plugin
 (`fusable`), the consumer an experts plugin with the fact `experts:fused`, which says per call whether it takes a hook,
-`fuses(layer, hook, prompt) -> bool`, and takes it as `forward(..., epilogue=(NAME, *arguments))`; the model plugin
-asks both (model-template's Context.experts_fuse).
+`fuses(layer, hook, prompt) -> bool`, and takes it as `forward(..., epilogue=(NAME, *arguments))`.
 
 An experts plugin may also hand its block's routes over uncombined (EXPERT_HOOKS' routes): its forward returns a
 Routes, and the norms call that joins the block's rows to the residual combines them in its own launch (a routed
 stream_add_norm) with the combine's bits, so the combine runs no launch of its own. The producer is the experts
 plugin, the consumer the norms plugin, which lists `routes` in `fusable` where its stream_add_norm takes a Routes for
 its row; a caller that needs the rows themselves (anything but that call) asks `routes.join()`, the experts' own
-combine. The model plugin asks for routes only where the residual says that call takes them (model-template's
-Context.takes_routes).
+combine. The step program asks for routes only where that norms call reads the row.
 
 An attention plugin finishes a gated attention's output the same way (ATTENTION_HOOKS: each head's output times
 sigmoid of its gate, which the norms' sigmoid_mul computes apart): the consumer has the fact `attention:fused`, says
 per phase whether its forward takes a hook, `fuses(hook, prompt) -> bool`, and takes it as `forward(...,
-epilogue=(NAME, *arguments))`; the model plugin asks both (model-template's Context.attention_fuses).
+epilogue=(NAME, *arguments))`.
 """
 
 HOOKS = {
@@ -78,7 +78,7 @@ ROW_ARGUMENTS = {"stream_sum": (1,)}
 EXPERT_HOOKS = {
     "gated_add": ("epilogue", "epilogue=('gated_add', rows, activation, out_dtype) -> [tokens][hidden] out_dtype: "
                               "norms.gated_add(the block's FP32 rows, y, gate, activation, out_dtype) with (y, gate) = "
-                              "rows(), called when the block needs them (a branch's join: crit_plugins.branches), "
+                              "rows(), called when the block needs them (another stream's work is waited for there), "
                               "activation none or sigmoid (gate None: the rows plus y)"),
     "routes": ("handoff", "epilogue=('routes', rows, activation, out_dtype) -> Routes: the block's routes "
                           "uncombined, with gated_add's rows and gate (rows(), as gated_add's) and its activation, "
@@ -138,7 +138,8 @@ def gated_hook(activation, approximate="none"):
 
 
 def hook_name(hook):
-    """The name of a hook as fuses() is asked it: NAME or (NAME, *shape)."""
+    """The name of a hook as fuses() is asked it: NAME or (NAME, *shape). Only the model template of crit 0.29
+    to 0.33 calls this, and the engines built with it keep a copy."""
     return hook if isinstance(hook, str) else hook[0]
 
 

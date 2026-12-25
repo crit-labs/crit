@@ -58,6 +58,7 @@ void Engine::Impl::initialize(Factory factory) {
         throw std::invalid_argument("model concurrency declaration does not cover core profile");
     lanes.resize(profile.max_concurrency); generations.resize(profile.max_concurrency);
     row_lookup.resize(profile.max_concurrency);
+    model->listen([this]{return repeats();});
     worker = std::thread([this]{run();});
 }
 void Engine::Impl::shutdown() noexcept {

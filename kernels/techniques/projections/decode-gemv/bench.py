@@ -253,15 +253,13 @@ def _w4a16_yardstick(cache, s):
 
 
 class GemvCuda(_Cached):
-    """gemv-cuda on the model's matrices of every format it takes (NVFP4, FP8, BF16 by model.matrices(); AWQ and GPTQ
-    INT4 by their qweight tensors; MXFP8 from a shapes file), each checked against an FP64 reference of the stored
-    values."""
+    """gemv-cuda on the model's matrices of every format it takes (NVFP4, FP8, MXFP8, BF16; AWQ's and GPTQ's INT4), each
+    checked against an FP64 reference of the stored values."""
     structure = "gemv-cuda"
 
     def shapes(self, model):
-        found = [dict(m, weights=WEIGHTS[m["format"]]) for m in model.matrices()
-                 if m["format"] in ("nvfp4", "fp8", "bf16")]
-        return found + int4_shapes(model)
+        return [dict(m, weights=WEIGHTS[m["format"]]) for m in model.matrices()
+                if m["format"] in WEIGHTS] + int4_shapes(model)
 
     def valid(self, knobs):
         return knobs["WPR"] <= knobs["WARPS"]

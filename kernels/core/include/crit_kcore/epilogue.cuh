@@ -87,6 +87,63 @@ __device__ __forceinline__ float gated_add(float x, float y, float g, int act) {
     return __fadd_rn(x, y);
 }
 
+// ------------------------------------------------------------------------------------------- Triton's arithmetic
+// The element-wise steps of python/crit_kcore/epilogue.py with the instructions Triton compiles them to (exp(x) as
+// ex2.approx of x log2 e, a division as div.full, a product and a sum contracted), so a CUDA kernel that finishes its
+// outputs with one of them gives the bits of the Triton kernel that computes it apart: mma-rows' epilogues and
+// fused-norms, whose tests compare them at every BF16 value.
+
+namespace triton {
+
+__device__ __forceinline__ float exp(float x) {
+    float e;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(__fmul_rn(x, 1.44269504f)));
+    return e;
+}
+__device__ __forceinline__ float divide(float a, float b) {
+    float q;
+    asm("div.full.f32 %0, %1, %2;" : "=f"(q) : "f"(a), "f"(b));
+    return q;
+}
+__device__ __forceinline__ float sigmoid(float x) { return divide(1.0f, __fadd_rn(1.0f, exp(-x))); }
+
+// The erf of Triton's libdevice (nvcc's erff rounds a few values otherwise): below 1.00296 a polynomial in x^2 times x
+// plus x, from there on 1 - 2^(a polynomial in |x| times -|x| minus |x|) under x's sign.
+__device__ __forceinline__ float erf(float x) {
+    constexpr uint32_t kNear[7] = {0x38B1E96Au, 0xBA574D20u, 0x3BAAD5EAu, 0xBCDC1BE7u, 0x3DE718AFu, 0xBEC093ACu, 0x3E0375D3u};
+    constexpr uint32_t kFar[7] = {0x3789CA3Cu, 0xB9F560B9u, 0x3BAC840Bu, 0xBD0C8162u, 0x3E1CF906u, 0x3F6A937Eu, 0x3F20D842u};
+    const bool far = fabsf(x) >= __uint_as_float(0x3F8060FEu);
+    const float t = far ? fabsf(x) : __fmul_rn(x, x), by = far ? -fabsf(x) : x;
+    float p = __uint_as_float(far ? kFar[0] : kNear[0]);
+#pragma unroll
+    for(int i = 1; i < 7; ++i) p = __fmaf_rn(p, t, __uint_as_float(far ? kFar[i] : kNear[i]));
+    p = __fmaf_rn(p, by, by);
+    if(!far) return p;
+    float e;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(p));
+    return copysignf(__fsub_rn(1.0f, e), x);
+}
+
+// The activation of code `act` (epilogue.py's act()).
+enum Act : int { kSilu = 0, kGelu = 1, kGeluTanh = 2, kSigmoid = 3, kIdentity = 4 };
+__device__ __forceinline__ float activation(float g, int act) {
+    if(act == kSigmoid) return sigmoid(g);
+    if(act == kSilu) return __fmul_rn(g, sigmoid(g));
+    if(act == kGelu) return __fmul_rn(__fmul_rn(0.5f, g), __fadd_rn(1.0f, erf(__fmul_rn(g, 0.70710678f))));
+    if(act == kGeluTanh) {
+        const float inner = __fmul_rn(0.79788456f, __fmaf_rn(__fmul_rn(__fmul_rn(0.044715f, g), g), g, g));
+        return __fmul_rn(g, sigmoid(__fmul_rn(2.0f, inner)));
+    }
+    return g;
+}
+
+// One stream's step of a gated sum, acc + act(g) x, streams in order (fused-norms' stream_sum).
+__device__ __forceinline__ float stream_term(float acc, float g, float x, int act) {
+    return __fmaf_rn(activation(g, act), x, acc);
+}
+
+}  // namespace triton
+
 // ------------------------------------------------------------------------------------------- stores
 
 // The output types an epilogue stores in, by a runtime kind.

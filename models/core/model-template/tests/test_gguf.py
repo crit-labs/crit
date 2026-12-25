@@ -405,12 +405,6 @@ class ReaderTests(unittest.TestCase):
             ck = self.gguf.GgufCheckpoint(path.parent, config, LAYOUTS["qwen35moe"])
             ck.rows("model.layers.0.linear_attn.out_proj.weight")
 
-    def test_a_gguf_folder_is_told_from_a_safetensors_one(self):
-        path, *_ = self.write("llama")
-        self.assertTrue(self.gguf.is_gguf(path.parent))
-        self.assertTrue(self.gguf.is_gguf(path))
-        self.assertFalse(self.gguf.is_gguf(self.root / "hf"))
-
     def test_a_step_applies_to_the_tensors_its_parameters_name(self):
         # The reader's steps take their tensors from the layout's entry: the attention norms of a file whose entry says
         # its converter stored them 1 + w read back as w through that entry, and as stored through one that does not.

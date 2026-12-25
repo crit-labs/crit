@@ -202,10 +202,6 @@ class FolderCheckTests(GgufFiles):
                                        "the folder's is used"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TensorBytesTests(GgufFiles):
     def test_a_matrix_and_an_expert_stack_read_as_their_stored_rows(self):
         import numpy as np
@@ -246,3 +242,7 @@ class TensorBytesTests(GgufFiles):
                                                   if name == "Q2_0" else d if qs[j // 8] >> (j % 8) & 1 else -d)
             got = stored_values(raw, TYPES[name], k)
             self.assertTrue(np.array_equal(got.view(np.uint32), want.view(np.uint32)), name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -34,11 +34,12 @@ import weakref
 from pathlib import Path
 
 from crit_core.native import NativeError, StepEngine
-from crit_core.start import LOAD_CHECKS, Start
+from crit_core.start import Start
+from crit_core.start_record import load_files, load_sizes, start_record
 from crit_core.serving import (DRY_FIELDS, ENGINE_FACTS, EXPERT_FACTS, REQUEST_FACTS, SAMPLING, TOP_LOGPROBS,
                                PreparedPrompt, RequestRejected, ResidentChat, ScoreRows, image_parts)
 from crit_core.serving import capabilities as serving_capabilities
-from crit_plugins import IMAGES, Image, PluginError, Registry, assemble, check, model_problems
+from crit_plugins import CANVAS, IMAGES, Image, PluginError, Registry, assemble, check, model_problems
 from crit_plugins.assemble import exactness_shortfalls, normalize, resolution_problems, resolve as resolve_selection
 from crit_plugins import lifetime
 from crit_plugins.host import current as host_of
@@ -110,8 +111,9 @@ def decisions_of(package, configuration):
     it) that `crit plugins decisions` wrote, from which the engine's plugins settle the choices they would otherwise
     time at load (its policy's record, crit_plugins.decisions), so every process of the package decides alike;
     a configuration that names none takes the package's DECISIONS_FILE where it has one (a sealed configuration
-    stays as its Eval measured it, and its record joins it), and "decisions": null none at all; without a record
-    CRIT_DECISIONS, else every load measures. Returns the file or None; PluginError for a file that is not one inside
+    stays as its Eval measured it, and its record joins it), and "decisions": null none at all, so every load
+    measures; without a record CRIT_DECISIONS, else what the engine's earlier starts measured (crit_core.start_record).
+    Returns the file or None; PluginError for a file that is not one inside
     it."""
     if "decisions" not in configuration:
         found = Path(package) / DECISIONS_FILE
@@ -306,39 +308,29 @@ def selection(configuration, speculative=True):
     return chosen
 
 
+def _described(model):
+    """Core's description of the checkpoint (crit_core.model.open_model), None for a path that does not exist."""
+    from .model import open_model
+    return open_model(model) if Path(model).exists() else None
+
+
 def model_config(model):
     """The checkpoint's config.json as a dict: the folder's, else the one Core derives from a GGUF's metadata
     (crit_core.model.open_model: a lone .gguf, or a folder holding one, is a whole model), else {}."""
-    path = Path(model) / "config.json"
-    if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
-    if not _is_gguf(model):
-        return {}
-    from .model import open_model
-    return json.loads(open_model(model).files.read("config.json"))
-
-
-def _is_gguf(model):
-    from .model.gguf import SUFFIX, find_gguf
-    path = Path(model)
-    if path.is_file():
-        return path.suffix == SUFFIX
-    try:
-        return path.is_dir() and not any(path.glob("*.safetensors")) and find_gguf(path) is not None
-    except ValueError:   # several models in one folder: not one GGUF
-        return False
+    source = _described(model)
+    return (source.json("config.json") if source is not None else None) or {}
 
 
 def architecture_facts(model):
     """What the checkpoint's config.json (model_config: a GGUF's derived one) says of it, as facts plugins need:
     model_type:<type> (top level and the text section: text_config, else llm_config), architecture:<class> for each
     of its architectures, section:<key> for each section its config holds (an object at its root: text_config, an
-    image encoder's vision_config), and the formats its matrices are stored in (stored_facts; stored:gguf for a
-    GGUF's block formats)."""
-    config = model_config(model)
+    image encoder's vision_config), and the formats its matrices are stored in (stored_facts of its quantization
+    config, wherever the checkpoint keeps that; stored:gguf for a GGUF's block formats)."""
+    source, config = _described(model), model_config(model)
     if not config:
         return []
-    facts = ["stored:gguf"] if _is_gguf(model) else stored_facts(config)
+    facts = ["stored:gguf"] if source.format == "gguf" else stored_facts(source.quantization)
     from crit_core.model.config import ConfigError, text_section
     try:   # the text section by Core's rules: text_config, else a multimodal release's llm_config, over the root
         text = text_section(config)
@@ -364,14 +356,13 @@ def takes_images(manifest, facts):
     return IMAGES in manifest["provides"] and (not when or any(fact in facts for fact in when))
 
 
-def stored_facts(config):
-    """The formats a checkpoint's config.json says its matrices are stored in, as facts: stored:nvfp4 (ModelOpt's
-    NVFP4 and W4A16_NVFP4, compressed-tensors' nvfp4-pack-quantized, MLX's nvfp4), stored:fp8 (ModelOpt's and
-    compressed-tensors' FP8, quant_method fp8), stored:mxfp8 and stored:mxfp4 (microscaled blocks), stored:<method> for
-    another quantization method (awq, gptq, bitsandbytes, ...), and stored:plain without a quantization config. A
-    checkpoint of mixed formats (ModelOpt's MIXED_PRECISION with its quantized_layers, compressed-tensors' config
-    groups) has the fact of each format its layers use."""
-    quantization = config.get("quantization_config") or config.get("quantization") or {}
+def stored_facts(quantization):
+    """The formats a checkpoint's quantization config (crit_core.model.open_model's `quantization`) says its matrices
+    are stored in, as facts: stored:nvfp4 (ModelOpt's NVFP4 and W4A16_NVFP4, compressed-tensors' nvfp4-pack-quantized,
+    MLX's nvfp4), stored:fp8 (ModelOpt's and compressed-tensors' FP8, quant_method fp8), stored:mxfp8 and stored:mxfp4
+    (microscaled blocks), stored:<method> for another quantization method (awq, gptq, bitsandbytes, ...), and
+    stored:plain without one ({}). A checkpoint of mixed formats (ModelOpt's MIXED_PRECISION with its
+    quantized_layers, compressed-tensors' config groups) has the fact of each format its layers use."""
     if not isinstance(quantization, dict) or not quantization:
         return ["stored:plain"]
     method = str(quantization.get("quant_method") or "").lower()
@@ -544,8 +535,9 @@ def capabilities(package, model, configuration=None):
     chosen = selection(configuration)
     text = load_model_text(open_model(Path(model)).files, clock=None)
     speculative = any(chosen["use"].get(slot) for slot in SPECULATIVE_SLOTS)
-    kept = constrains(text, text.generation.stop_token_ids)
     registry = registry_of(package)
+    kept = CANVAS not in registry[chosen["use"]["model"]]["provides"] and \
+        constrains(text, text.generation.stop_token_ids)
     images = takes_images(registry[chosen["use"]["model"]], architecture_facts(model))
     # a model plugin's own tool-call and reasoning syntax, declared in its manifest: read, never imported, here
     declared = registry[chosen["use"]["model"]].get("tool_format")
@@ -645,28 +637,31 @@ def serving_problems(info, speculative, fields):
     return problems
 
 
-# A folder for files plugins can build again (LoadContext.cache): the host sets it, crit run to a folder of the run.
+# A folder for files plugins can build again (LoadContext.cache): an engine's server names it
+# (crit_api.residency.host_environment), crit run a folder of the run.
 PLUGIN_CACHE = "CRIT_PLUGIN_CACHE"
 
 
 class LoadContext:
-    """What every plugin's factory and memory() get as `context`: the package, the checkpoint (`model`, its
-    config.json as `config`), the configuration, the context the engine serves (`context_tokens`, None for the
-    model's own), the device and its memory (`memory`: crit_plugins.memory's object for the device, the one every
-    plugin reads and moves device memory through), the engine's scratch on it (`scratch`: crit_plugins.memory's
-    Scratch, the bytes every plugin's calls compute in, one after another), its graph pool (`graphs`: the one
-    memory pool Core's round driver and prompt graphs capture the engine's graphs into), the host (`host`:
-    crit_plugins.host's object, the process's cores, worker pool and in-stream handoffs), a folder for files a
-    plugin can build again from the checkpoint and reopen at the next load (`cache`: the policy's, the PLUGIN_CACHE
-    environment variable's unless the load names one, which crit run sets to a folder of the run; None where none is
-    given, and a plugin then keeps nothing between loads), the engine's policy (`policy`, crit_plugins.policy: what
-    its configuration asks of its plugins, which the module functions they call answer from), whether it drafts (`speculative`) and, under crit serve, crit
-    serve's model context (`serving`: verified model files, device leases that stay loaded when the engine is built
-    again; None in process). A plugin says what a long step of its load is doing with `working(what, done=None,
-    total=None)`, and keeps a host-side store it builds from the checkpoint for the next engine built for the model
-    with `keep(name, key, build, close=None, nbytes=None)` (crit_core.kept). kept: the in-process keeper the stores
-    go to where crit serve's model pool does not take them (crit eval's engines, eval_v1); without either, a kept
-    store is closed with the engine."""
+    """What every plugin's factory and memory() get as `context`: the package, the checkpoint (`model`, its config.json
+    as `config`), the configuration, the context the engine serves (`context_tokens`, None for the model's own), the
+    device and its memory (`memory`: crit_plugins.memory's object for the device, the one every plugin reads and moves
+    device memory through), the engine's scratch on it (`scratch`: crit_plugins.memory's Scratch, the bytes every
+    plugin's calls compute in, one after another), its graph pool (`graphs`: the one memory pool Core's round driver and
+    prompt graphs capture the engine's graphs into), the host (`host`: crit_plugins.host's object, the process's cores,
+    worker pool and in-stream handoffs), what the load takes from files (`reads`: crit_plugins.load_reads' LoadReads,
+    which reads ahead of the load; the model plugin ends it with finish() once every weight is loaded, before it
+    measures or captures), a folder for files a plugin can build again from the checkpoint and reopen at the next load
+    (`cache`: the policy's, the PLUGIN_CACHE environment variable's unless the load names one, which crit run sets to a
+    folder of the run; None where none is given, and a plugin then keeps nothing between loads), the tensors plugins
+    made from the checkpoint and keep there (`prepared`: crit_plugins.prepared's Prepared, find() and keep()), the
+    engine's policy (`policy`, crit_plugins.policy: what its configuration asks of its plugins, which the module
+    functions they call answer from), whether it drafts (`speculative`) and, under crit serve, crit serve's model
+    context (`serving`: verified model files, device leases that stay loaded when the engine is built again; None in
+    process). A plugin says what a long step of its load is doing with `working(what, done=None, total=None)`, and keeps
+    a host-side store it builds from the checkpoint for the next engine built for the model with `keep(name, key, build,
+    close=None, nbytes=None)` (crit_core.kept). kept: the in-process keeper the stores go to where crit serve's model
+    pool does not take them (crit eval's engines, eval_v1); without either, a kept store is closed with the engine."""
 
     def __init__(self, package, model, configuration, context_tokens=None, device=DEVICE, speculative=True,
                  serving=None, kept=None, policy=None, max_concurrent_requests=None):
@@ -681,8 +676,13 @@ class LoadContext:
         self.scratch = self.memory.scratch()
         self.host = host_of()
         self.cache = self.policy.cache
+        self.settled = False   # the load is over, the captures and warm requests it leaves for after it too
         self._graphs = None
+        from crit_plugins.load_reads import LoadReads
+        from crit_plugins.prepared import Prepared
         from crit_plugins.steps import Steps
+        self.reads = LoadReads(device, self.memory)
+        self.prepared = Prepared(self.cache, self.reads)
         # The engine's step plan: what Core decides of its steps (lanes, waiting places, spans, the release threshold)
         # and its prompt-step budgets, which Core's step engine tells each step's time.
         self.steps = Steps(max_concurrent_requests, release_override(self.configuration), self.memory)
@@ -690,9 +690,10 @@ class LoadContext:
     def fingerprint(self):
         """The engine fingerprint (crit_plugins.fingerprint.engine_fingerprint over this load's checkpoint and
         configuration, its kernels and decisions as they stand when asked): the one copy every reader of state kept
-        beyond the process uses. Ask once the engine has loaded (a callable reader, as PromptTiers takes)."""
+        beyond the process uses. None until the engine has settled: captures left for after the load still choose
+        kernels and time decisions, so an earlier answer would depend on when the first request came."""
         from crit_plugins.fingerprint import engine_fingerprint
-        return engine_fingerprint(self.model, self.configuration, self.device)
+        return engine_fingerprint(self.model, self.configuration, self.device) if self.settled else None
 
     @property
     def graphs(self):
@@ -754,8 +755,16 @@ class LoadContext:
         elif self.kept is not None:
             self.kept.drop(name)
 
+    def close(self):
+        """The engine is closed, or its load failed: no file is read any more, the prepared tensors that wait are
+        written, and the scratch and the kept stores go."""
+        self.reads.finish()
+        self.prepared.close()
+        self.scratch.close()
+        self.release_kept()
+
     def release_kept(self):
-        """The engine is closed: its kept stores go back to their keeper, and the ones only it kept are closed."""
+        """The engine's kept stores go back to their keeper, and the ones only it kept are closed."""
         held, self._held = self._held, []
         if self.kept is not None:
             for name in held:
@@ -860,6 +869,10 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
     memory.headroom = headroom_of(configuration)
     memory.load()
     before = device_bytes(device)
+    record = start_record(package, model, configuration, context)   # what the engine's earlier starts found out
+    settles = configuration.get("decisions", "") is not None   # null: every load measures every decision
+    if settles:
+        policy.decisions.follow(record.decisions)
     calls = Calls()
     known = architecture_facts(model) + machine_facts(device)
     # What the plugins say the engine will be before any of them is made (their resolve()): the loaded engine is held
@@ -867,19 +880,20 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
     # every compile from here to the engine's close: one after load says what changed since the load's (Watch)
     recording = compiles.record()
     try:
+        context.reads.follow(record.reads(load_files(context)))   # what such a start read last, from here on
         start.lap("setup")   # the context, the device's memory and the facts
         resolved = resolve_selection(registry, *check(chosen, registry, known, device=device), context)
         start.lap("resolve")
         assembly = assemble(chosen, registry, context, known, device=device, observe=calls,
-                            measure=lambda: device_bytes(device))
+                            measure=lambda: context.reads.allocated(lambda: device_bytes(device)))
+        context.reads.finish()
         start.lap("plugins")
         for plugin_id, seconds in assembly.seconds.items():
             start.plugin(plugin_id, seconds)
     except BaseException as failure:   # what the plugins made is closed (assemble): the device has it back
         recording.stop()
         try:
-            context.scratch.close()
-            context.release_kept()
+            context.close()
         finally:
             _returned_after(opened, failure)
         raise
@@ -905,6 +919,8 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
             facts["images"] = True
             if not callable(getattr(step_model, "prepare", None)):
                 problems.append(f"it provides {IMAGES} but has no prepare(ids, images, cancelled)")
+        if (CANVAS in registry[assembly.use["model"]]["provides"]) != (stated.get("constraints") is False):
+            problems.append(f"a model plugin provides {CANVAS} exactly where its info() states constraints false")
         if problems:
             raise PluginError(f"{assembly.use['model']}: Core cannot serve it: " + "; ".join(problems))
         short = exactness_shortfalls(assembly.exactness())
@@ -949,6 +965,8 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
 
         def telemetry():
             found = {**assembly.telemetry(), "load": dict(load)}
+            if "start" in load:   # a file is written after the load, or could not be
+                found["load"]["start"] = {**load["start"], "prepared": context.prepared.report()}
             if watched.get("compiles") is not None:   # what the engine compiled since its load was over
                 found["core"] = {**(found.get("core") or {}),
                                  "compiles_after_load": watched["compiles"].report()}
@@ -971,8 +989,7 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
             try:
                 assembly.close()
             finally:
-                context.scratch.close()
-                context.release_kept()
+                context.close()
                 memory.retire_pool()   # the step pool's segments go back with it: the next load's steps take a new one
         def health():   # a host handoff that failed (its job threw, or ran past the job budget) ends the engine
             failed = context.host.failures()
@@ -992,30 +1009,30 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         # that size the step arena (the largest prompt and score steps) run now, the others once the captures are
         # done, on their thread (start_later's after), so the load runs no eager rounds it need not
         later = getattr(getattr(engine, "rounds", None), "later", None) is not None
-        # A load that captures later (crit serve's) whose engine, files, code and device are those of an earlier
-        # load that passed its first request's checks takes that load's answers (kept_checks): the checks are the
-        # same code on the same files, and the steps the sizing requests took size the arena as they did then. Every
-        # warm request then runs after the captures.
-        checks = kept_checks(package, model, configuration, context) if later else None
-        known = read_checks(checks)
+        # A load that captures later (crit serve's) takes the answers of an earlier start that passed its first
+        # request's checks (crit_core.start_record): the checks are the same code on the same files, and the steps the
+        # sizing requests took size the arena as they did then. Every warm request then runs after the captures.
+        known = record.most(load_sizes(context)) if later else None
         if known is None:
             problems = slot_problems(engine, assembly.use, calls, contracts=registry.contracts)
             if problems:
                 raise PluginError(f"{assembly.use['model']}: the engine is not its plugins: " + "; ".join(problems))
             load["warmed"] = warm_requests(engine, largest=context.steps.largest(), only="sizing" if later else None)
-            if checks is not None:
-                keep_checks(checks, {"most": dict(memory.most)})
+            if later:
+                record.keep_most(load_sizes(context), memory.most)
+                start.load_checks = 1
         else:
-            for kind, took in known["most"].items():
-                memory.most[kind] = max(memory.most.get(kind, 0), int(took))
+            for kind, took in known.items():
+                memory.most[kind] = max(memory.most.get(kind, 0), took)
             load["warmed"], load["checks"] = [], "kept"
         start.lap("warm")
-        # The fallbacks the engine took once it opened (its round driver's plain steps, a kernel its warm requests
-        # first asked for) join the facts it serves, beside the ones its load recorded.
-        for key in ("kernels", "plain_steps"):
-            found = assembly.facts().get(key)
-            if found and key not in stated:
-                engine.facts[key] = found
+        def fallbacks():
+            """The fallbacks the engine took once it opened (its round driver's plain steps, a kernel its warm requests
+            first asked for) join the facts it serves, beside the ones its load recorded."""
+            took = assembly.facts()
+            engine.facts.update({key: took[key] for key in ("kernels", "plain_steps")
+                                 if took.get(key) and key not in stated})
+        fallbacks()
         from crit_plugins.kernels import record_kernels   # the kernels' order, CUDA variants and Triton compiles
         kernel_record.append(record_kernels(triton=getattr(recording, "triton", ())))   # for the next start
         load["warm"] = held()
@@ -1053,25 +1070,34 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         # an engine dropped without its close stops watching compiles once it is collected, as its close would
         weakref.finalize(engine, _stop_watch, watched)
         start.lap("settle")   # the arena, the givers, the census and the plan's check
-        load["start"] = start.report()
+        load["start"] = {**start.report(), "reads": dict(context.reads.counts)}
+        record.keep_reads(load_files(context), context.reads.order())
+
+        def keep_decisions():   # for the later starts; a start that built something measured a slower engine
+            if settles and not load["start"]["cold"]:
+                record.keep_decisions(policy.decisions.known())
+        keep_decisions()
         # Round captures left for after the load (crit_plugins.rounds.captures "background") start now: the engine
         # serves meanwhile, its decode steps through step()
         def warm_later():
             try:
+                fallbacks()   # captures that failed
                 load["warmed"] = load["warmed"] + warm_requests(engine, largest=context.steps.largest(),
                                                                 only="rest" if known is None else None)
+                fallbacks()
+                keep_decisions()   # with those the captured rounds were timed for
                 # what those requests compiled was the load's: the watch starts anew after them
                 if watched.get("compiles") is not None:
                     watched.pop("compiles").stop()
                     watched["compiles"] = Watch()
             finally:
-                load["warming"] = False
+                load["warming"], context.settled = False, True
         # load.warming: the captures and warm requests left for after the load still run (crit run serve --check
         # waits for them before its requests, as a served engine's first requests come after them)
         load["warming"] = True
         load["captures_later"] = bool(later and engine.start_later(warm_later))
         if not load["captures_later"]:
-            load["warming"] = False
+            load["warming"], context.settled = False, True
         return engine
     except BaseException as failure:
         if engine is not None:
@@ -1085,8 +1111,7 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
                 assembly.close()
             finally:
                 try:
-                    context.scratch.close()
-                    context.release_kept()
+                    context.close()
                     memory.retire_pool()
                 finally:
                     _returned_after(opened, failure)
@@ -1143,7 +1168,8 @@ def slot_problems(engine, use, calls, prompt_tokens=8, output_tokens=2, contract
     every computing slot of the selection must have been called during it (crit_plugins.observe): a call through its
     proxy, or a replay of a graph whose capture called it (a prompt chunk's, a decode round's, a native round's). Then the same
     prompt is kept to one token its greedy choice is not ({"type": "tokens"}, Core's mask on the row): the model plugin
-    must hand each row's allowed set to its sampler, or no constrained reply keeps to its language."""
+    must hand each row's allowed set to its sampler, or no constrained reply keeps to its language (a model that takes
+    no constraint, its info's constraints false, is asked none: Core refuses such a request before any row)."""
     vocabulary = int(engine.info().get("vocabulary") or 2)
     prompt = [1 + i % (vocabulary - 1) for i in range(prompt_tokens)]
     native = getattr(engine, "rounds", None)
@@ -1158,6 +1184,8 @@ def slot_problems(engine, use, calls, prompt_tokens=8, output_tokens=2, contract
     idle = [slot for slot in used_slots(use, contracts) if not calls[slot]]
     problems = [f"its model plugin never called the {slot} plugin ({use[slot]}) during a request: the plugin of a "
                 "slot is the code that does the slot's work" for slot in idle]
+    if engine.info().get("constraints") is False:
+        return problems
     other = (first[0] + 1) % vocabulary if first else 0
     try:
         kept, _ = engine.generate(prompt, 1, stop_tokens=[], sampling={"temperature": 0.0},
@@ -1168,66 +1196,6 @@ def slot_problems(engine, use, calls, prompt_tokens=8, output_tokens=2, contract
         problems.append(f"its rows do not keep to Core's masks: a request allowed only token {other} gave {kept} (the "
                         "model plugin hands each row's StepRow.allowed to the sampler as params['allowed'])")
     return problems
-
-
-# The answers of a load's first-request checks (slot_problems passed, the steps the sizing requests took: Core's
-# memory's most), kept under crit_core.cache_home by kept_checks' key.
-def kept_checks(package, model, configuration, context):
-    """The file of a load's kept check answers (LOAD_CHECKS) for this engine: named by everything the checks and the
-    sizes depend on, the package's and the model folder's files (paths, sizes, modification times), the
-    configuration, crit's Core and plugin library sources, Core's native library, torch's version, the device (its
-    name and memory) and the load's context, lanes and drafting, so any change runs the checks again. None where a
-    file cannot be read."""
-    try:
-        import torch
-        import crit_plugins
-        from crit_core import cache_home
-        from crit_core.native import step_library
-        def files(root, pattern="*"):
-            root = Path(root)
-            found = sorted(root.rglob(pattern)) if root.is_dir() else [root]
-            return [(str(path), info.st_size, info.st_mtime_ns)
-                    for path in found if path.is_file() for info in (path.stat(),)]
-        device = str(context.device)
-        if device.startswith("cuda") and torch.cuda.is_available():
-            properties = torch.cuda.get_device_properties(torch.device(device))
-            device = (device, properties.name, properties.total_memory, torch.version.cuda)
-        library = step_library()
-        identity = (1, files(package), files(model), json.dumps(configuration, sort_keys=True, default=str),
-                    files(Path(__file__).parent, "*.py"), files(Path(crit_plugins.__file__).parent, "*.py"),
-                    files(library) if library else None, torch.__version__, device, context.context_tokens,
-                    context.steps.cap, context.speculative, context.memory.headroom)
-        import hashlib
-        name = hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()
-        return cache_home(LOAD_CHECKS) / f"{name}.json"
-    except (OSError, RuntimeError, AttributeError):
-        return None
-
-
-def read_checks(path):
-    """The answers kept in `path` ({"most": {kind: bytes}}), or None where there are none."""
-    if path is None:
-        return None
-    try:
-        found = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    most = found.get("most") if isinstance(found, dict) else None
-    if not isinstance(most, dict) or not all(isinstance(value, int) for value in most.values()):
-        return None
-    return found
-
-
-def keep_checks(path, answers):
-    """Write a load's check answers to `path` at once (a file that cannot be written: nothing kept)."""
-    try:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        part = path.with_suffix(f".{os.getpid()}.part")
-        part.write_text(json.dumps(answers), encoding="utf-8")
-        part.replace(path)
-    except OSError:
-        pass
 
 
 # Prompt lengths the warm-up serves beside its short prompt: past an attention window and the default prompt buckets
@@ -1241,9 +1209,11 @@ def warm_requests(engine, prompt_tokens=8, output_tokens=4, largest=0, only=None
     log-probabilities, a plain one (an engine that drafts), a replay of the greedy reply with log-probabilities and
     the prompt scored with alternatives (Eval's scored continuation, chat-score-v1), longer prompts (WARM_PROMPTS,
     within the engine's context: rows past an attention window and the prompt buckets run the eager prompt paths),
-    and two greedy requests of other prompts together (a step of two rows), and a prompt of each length the model's
-    info states in warm_prompts (the lengths past which its paths change: a sparse attention's budget). Each path's
-    first request through a model's step(), its eager rounds and its prompt rows then runs at load.
+    and two greedy requests of other prompts together (a step of two rows), a prompt that goes on from one the model's
+    prompt cache kept (a conversation's next turn: the model's step from a place it resumes at; where its info does not
+    say prompt_cache false), and a prompt of each length the model's info states in warm_prompts (the lengths past which
+    its paths change: a sparse attention's budget). Each path's first request through a model's step(), its eager
+    rounds and its prompt rows then runs at load.
 
     The largest step of each kind runs here too, since Core's step arena is what these steps took (DeviceMemory
     size_arena): a prompt of the longest chunk a prompt-step budget gives (`largest`, LoadContext.steps) and a
@@ -1310,6 +1280,13 @@ def warm_requests(engine, prompt_tokens=8, output_tokens=4, largest=0, only=None
             list(pool.map(lambda seed: engine.generate(prompt_of(prompt_tokens + seed, 10 + seed), output_tokens,
                                                        stop_tokens=[], sampling=greedy), range(2)))
     run("together", together)
+
+    def resumed():
+        turn = prompt_of(prompt_tokens, 20)
+        for ids in (turn, turn + prompt_of(prompt_tokens, 21)):
+            engine.generate(ids, output_tokens, stop_tokens=[], sampling=greedy, prompt_cache=True)
+    if info.get("prompt_cache") is not False and (not context or 2 * prompt_tokens + output_tokens < context):
+        run("resumed", resumed)
     return ran
 
 
@@ -1328,9 +1305,11 @@ def request_facts(result, plain=False):
 
 
 def decode_rounds(tokens, result, speculative):
-    """Target passes after prefill: the engine's own count, else one per accepted entry, else Core's decode steps
-    (which also count steps that run no target pass, such as seeding a drafter); one per token after the first
-    without drafting."""
+    """Target passes after prefill: the passes over a canvas model's canvases, the engine's own count, else one per
+    accepted entry, else Core's decode steps (which also count steps that run no target pass, such as seeding a
+    drafter); one per token after the first without drafting."""
+    if "passes" in result:
+        return sum(result["passes"])
     if "rounds" in result:
         return result["rounds"]
     if "accepted" in result:
@@ -1628,7 +1607,8 @@ class ResidentEngine(ResidentChat):
         # And take its continuation rows from one prefill chunked as that decode runs (score path "decode").
         self.prefill_continuation = (self.facts.get("prefill_continuation") is True
                                      and "decode" in (self.facts.get("score_paths") or []))
-        self.grammars = self.constraints = constrains(self.text, self.stop_ids)
+        self.grammars = self.constraints = (self.facts.get("constraints") is not False
+                                            and constrains(self.text, self.stop_ids))
         self.images = bool(self.facts.get("images"))
         self.tool_format = tool_format(package, self.configuration)   # None: the template's registered syntax
         found = reasoning_format(package, self.configuration)

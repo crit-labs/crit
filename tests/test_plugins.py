@@ -453,6 +453,7 @@ class EngineSelectionTests(unittest.TestCase):
         use, order, _ = check(WHOLE, self.registry, facts=["model_type:x"], device="cuda")
         self.assertEqual(order[-1], "model-x")
         self.assertEqual(sorted(order[:-1]), sorted(set(WHOLE["use"].values()) - {"model-x"}))
+        self.assertEqual(order[0], use["placement"])   # before the plugins that plan their own tensors with it
         context = {}
         assembly = assemble(WHOLE, self.registry, context, facts=["model_type:x_text"], device="cuda")
         self.addCleanup(assembly.close)
@@ -628,6 +629,13 @@ class DeviceFormTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one or more tokens"):
             StepBatch.build([("a", 0, 0, PREFILL)], "cpu")
 
+    def test_a_prompt_product_finds_its_job_on_the_device(self):
+        import struct
+        from crit_plugins.device import JOB_ROWS, prompt_job
+        for tokens in (1, 17, JOB_ROWS - 1, JOB_ROWS, 5 * JOB_ROWS):
+            self.assertEqual(bytes(prompt_job("cpu", tokens).tolist()), struct.pack("<iii", 0, 0, tokens))
+        self.assertEqual(prompt_job("cpu", 17).data_ptr(), prompt_job("cpu", 17).data_ptr())   # a row of one table
+
     def test_a_rows_phase_is_the_models_never_its_length(self):
         """Each row carries its phase: a one-token prompt chunk is a prompt row, a verify window of any width a decode
         row; a row without a phase, or with another, is refused (no plugin infers it from a length)."""
@@ -653,8 +661,8 @@ class DeviceFormTests(unittest.TestCase):
         self.assertEqual((chunk.prompt_row(0), chunk.prompts), (True, {0}))
 
     def test_a_steps_calls_follow_its_rows_phases(self):
-        """row_groups: a prompt chunk alone however short, decode tokens (decode rows, verify windows of any width) in
-        runs of the decode rows, cut as a round cuts its columns."""
+        """row_groups: a prompt chunk alone however short, decode tokens (decode rows, verify windows of any width, a
+        round's columns) in runs, whole or of at most the rows asked for."""
         try:
             import torch
         except ImportError:
@@ -663,10 +671,11 @@ class DeviceFormTests(unittest.TestCase):
         from crit_plugins.device import DECODE, PREFILL, RoundBatch, row_groups
         batch = StepBatch.build([("a", 9, 1, DECODE), ("b", 0, 12, DECODE), ("c", 4, 1, PREFILL), ("d", 0, 3, DECODE),
                                  ("e", 0, 40, PREFILL)], "cpu")
+        self.assertEqual(row_groups(batch), [(0, 13, False), (13, 14, True), (14, 17, False), (17, 57, True)])
         self.assertEqual(row_groups(batch, 8), [(0, 8, False), (8, 13, False), (13, 14, True), (14, 17, False),
                                                 (17, 57, True)])
         round_ = RoundBatch(3, 3, "cpu").fill(3, 3, torch.zeros(3, dtype=torch.int64), torch.zeros(3, 4, dtype=torch.int64))
-        self.assertEqual(row_groups(round_, 8), [(0, 8, False), (8, 12, False)])
+        self.assertEqual((row_groups(round_), row_groups(round_, 8)), ([(0, 12, False)], [(0, 8, False), (8, 12, False)]))
 
     def test_the_routing_conformance_harness_fails_a_plugin_that_routes_by_length(self):
         """assertRoutesByPhase over its phase x length grid: a route by the phase passes, one by a row's length (a

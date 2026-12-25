@@ -85,6 +85,10 @@ MODEL_OPTIONAL = ("admission", "native_rounds", "prepare")
 # It runs on the request's thread beside the steps: decoding and layout only, polling cancelled(); the vision
 # arithmetic belongs to the request's prompt rows.
 IMAGES = "inputs:images"
+# The fact a model plugin provides when it writes its replies in canvases, tokens computed together (decode passes:
+# crit_core.native's StepResult): no constraint can follow a reply token by token, so its info() states
+# "constraints" false and Core serves no structured output or forced calls with it.
+CANVAS = "decoding:canvas"
 # One image of a request, as prepare() gets it: its bytes (decoded from the request's data: URL), their media type
 # (image/png, ...) and the request's detail (auto, low or high).
 Image = namedtuple("Image", "data media_type detail")

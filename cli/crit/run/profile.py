@@ -313,7 +313,7 @@ def profile(store, run_id, candidate_id, seconds=None, nvcc=None, hipcc=None, ca
             with tempfile.TemporaryDirectory() as directory:
                 library = tracer.library(directory)
                 served = serving(store, run_id, candidate_id, attempt, run["spec"]["hardware_constraints"]["kv_tokens"],
-                                 log, "The profile", environment=tracer.environment(library, directory))
+                                 log, "The profile", variables=tracer.environment(library, directory))
                 # Marks on the tracer's own clock, which its kernel records carry.
                 now, clock = tracer.clock(library)
                 with served.until(attempt.deadline_at):

@@ -24,7 +24,8 @@ plugin-engine/
 
 ## Check and test it
 
-From the repository root, with crit installed (`python -m pip install -e .`) and torch:
+From the repository root, with the checkout installed
+(`python -m pip install -e inference/core/python -e models/core/python -e .`) and torch:
 
 ```sh
 crit plugins list inference/starters/plugin-engine/plugins

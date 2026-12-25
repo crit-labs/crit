@@ -77,6 +77,7 @@ class LayerCutTests(unittest.TestCase):
         import os
         import struct
         from crit.preflight import cut as layer_cut
+        from crit_core.model.safetensors import INDEX_NAME, inspect_safetensors
 
         def shard(path, tensors):
             entries, data = {}, b""
@@ -99,7 +100,7 @@ class LayerCutTests(unittest.TestCase):
                                                              "model.visual.blocks.0.weight",
                                                              "mtp.layers.0.mlp.gate.weight"]}
             weight_map["model.layers.2.ple.ngram_embedding.shard_0.weight"] = "table.safetensors"
-            (source / layer_cut.INDEX).write_text(json.dumps({"weight_map": weight_map}), encoding="utf-8")
+            (source / INDEX_NAME).write_text(json.dumps({"weight_map": weight_map}), encoding="utf-8")
             quant = {"targets": [f"model.layers.{i}.mlp.experts" for i in range(4)],
                      "ignore": ["model.layers.1.self_attn*", "model.layers.2.self_attn*", "mtp.layers.0.self_attn*"],
                      "quantized_layers": {f"model.layers.{i}.self_attn.q_proj": {"quant_algo": "MXFP8"} for i in range(4)}}
@@ -119,16 +120,14 @@ class LayerCutTests(unittest.TestCase):
             self.assertEqual(summary["linked"], [])
             got = {}
             for name in ("model-1.safetensors", "table.safetensors"):
-                begin, header = layer_cut._header(target / name)
                 data = (target / name).read_bytes()
-                got.update({k: data[begin + v["data_offsets"][0]:begin + v["data_offsets"][1]]
-                            for k, v in header.items() if k != "__metadata__"})
+                got.update({t.name: data[t.data_begin:t.data_end] for t in inspect_safetensors(target / name).tensors})
             self.assertEqual(got["model.layers.1.mlp.experts.0.up_proj.weight"], layers["model.layers.2.mlp.experts.0.up_proj.weight"])
             self.assertEqual(got["model.layers.2.self_attn.q_proj.weight"], layers["model.layers.3.self_attn.q_proj.weight"])
             self.assertEqual(got["model.layers.1.ple.ngram_embedding.shard_0.weight"], b"t" * 64)
             self.assertEqual(got["mtp.layers.0.mlp.gate.weight"], b"m" * 16)
             self.assertNotIn("model.visual.blocks.0.weight", got)
-            self.assertEqual(sorted(json.loads((target / layer_cut.INDEX).read_text())["weight_map"]), sorted(got))
+            self.assertEqual(sorted(json.loads((target / INDEX_NAME).read_text())["weight_map"]), sorted(got))
             self.assertTrue((target / "tokenizer.json").is_file())
             # a prefix of the layers renames nothing: a shard of kept tensors alone is the same file
             prefix = layer_cut.cut(source, Path(folder, "prefix"), [0, 1, 2])

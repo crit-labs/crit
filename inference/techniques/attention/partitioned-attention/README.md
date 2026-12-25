@@ -66,31 +66,40 @@ assert attention_partial((1., 1.), rows, value_width=1,
 The plugin's device form is this technique within one device, through
 attention-state's device form ([device_attention.py](../attention-state/code/device_attention.py))
 and crit's kernel `paged-kv-attention` (built for the engine's device, tuned or
-default knobs): a decode or verify row's keys are split into `partitions` partitions (piece `i`, of 16 to 128 positions
-by the head width and page kind or the engine's tuning, to partition `i mod P`, the interleaved
-ownership above at piece granularity), each partition's partial output and
-log-sum-exp are computed in parallel and
-merged in partition order by the formula above, so a long row's work spreads
-over the GPU and follows its own length (read on the device, so one CUDA graph
-serves every length). `forward(..., lse=True)` also returns each token's
-log-sum-exp, the normalizer a merge across devices needs, and `merge(outs,
-lses)` is `merge_partials` on the device (an empty part, `-inf`, weighs
-nothing). Option `sparse_partitions` sets the partitions of a sparse attention's block-sparse decode and verify
-launches (0, the default: attention-state's 4; up to 64), a relaxed engine's choice, since a decode row then rounds
-apart from the same row in a prompt. Option `prompt_precision` reads prompt chunks in low precision for quality mode speed, as
-softmax-attention's does (attention-state's README, "Low-precision prompt chunks"). Without the kernel (where it does
-not build) the partitions run in torch as
-one masked FP32 softmax per row. Its tests compare it with softmax-attention's device form
-(bit for bit), merged shards of a sequence with the whole, and the host form
-with direct softmax.
+default knobs). A decode or verify row's keys are split into partitions, each
+partition's partial output and log-sum-exp are computed in parallel, and the partials
+merge in partition order by the formula above. A long row's work so spreads over the
+GPU and follows its own length, read on the device, so one CUDA graph serves every
+length. How the keys are split depends on the option `reader`
+([what reads the pages](../attention-state/README.md#what-reads-the-pages)):
 
-With the option `reader: flash` the partitions are contiguous instead: splits of one
-chunk of positions per pool (the kernel's `flash_chunk()`), each read by tensor-core
-tiles that pack a window's columns times a KV head's query heads, and merged in
-split order by the same formula; a column's bits are the same alone, in a window and
-in a round (another reduction than the interleaved one), and the prompt reader is
-the kernel's flash prompt chunk, whose splits follow the chunk's length (its facts
-say `prompt_rows: not row-invariant`). `partitions` and `piece` then do not apply.
+- `auto` (the default) and `cuda`: contiguous splits of one chunk of positions per
+  pool, read by the kernel's CUDA tile; `auto` takes `split` for a pool the tile does
+  not take.
+- `split`: the interleaved ownership above at piece granularity, piece `i` (16 to 128
+  positions, by the head width and page kind or the engine's tuning; option `piece`)
+  to partition `i mod P` (option `partitions`).
+- `flash`: contiguous splits too, read by Triton tiles that pack a window's columns
+  times a KV head's query heads.
+
+With each, a column's bits are the same alone, in a window and in a round.
+`partitions` and `piece` apply to the split launches only.
+
+`forward(..., lse=True)` also returns each token's log-sum-exp, the normalizer a merge
+across devices needs, and `merge(outs, lses)` is `merge_partials` on the device (an
+empty part, `-inf`, weighs nothing). Without the kernel (where it does not build) the
+partitions run in torch as one masked FP32 softmax per row. The plugin's tests compare
+it with softmax-attention's device form (bit for bit), merged shards of a sequence with
+the whole, and the host form with direct softmax.
+
+Two options trade exactness for speed:
+
+- `sparse_partitions`: the partitions of a sparse attention's block-sparse decode and
+  verify launches (0, the default: attention-state's 4; up to 64). A decode row then
+  rounds apart from the same row in a prompt, so it is a relaxed engine's choice.
+- `prompt_precision`: prompt chunks in low precision for quality mode speed, as
+  softmax-attention's
+  ([low-precision prompt chunks](../attention-state/README.md#low-precision-prompt-chunks)).
 
 Like softmax-attention it provides `attention:fused`: a gated attention's output gate
 in the merge's launch (attention-state's [On the device](../attention-state/README.md#on-the-device);

@@ -48,8 +48,7 @@ class CudaRows:
         factor = (0.25 if activations == "e2m1x2" else 0.5) if weights == "e2m1x2" else \
             (0.5 if activations == "e2m1x2" else 1.0)
         table = self.ib.matrix_table([(codes, scales, factor, weights == "int4")], device)
-        found = {"codes": codes, "scales": scales, "inverse": inverse, "table": table,
-                 "jobs": torch.zeros(3, dtype=torch.int32, device=device), "int4": weights == "int4"}
+        found = {"codes": codes, "scales": scales, "inverse": inverse, "table": table, "int4": weights == "int4"}
         if input_scale is not None:
             found["input"] = float(input_scale)
         for tokens in range(1, CALL_ROWS + 1):
@@ -64,14 +63,14 @@ class CudaRows:
         """x [T][K] (CUDA) times the matrix -> [T][N] in out_dtype (x's by default) from FP32 outputs; prompt: the
         rows are a prompt chunk's (the module's description)."""
         import torch
+        from crit_plugins.device import prompt_job
         t, ib = matrix.tensors, self.ib
         tokens, rows = x.shape[0], matrix.rows
         xf = x.float().contiguous()
         out = torch.empty(tokens, rows, dtype=torch.float32, device=x.device)
         if (prompt or tokens > CALL_ROWS) and self.native_prompts(matrix.activations):
             codes, scales = ib.quantize_nvfp4(xf, t["input"])
-            t["jobs"][2:3].fill_(tokens)
-            ib.gemm_native(t["table"], t["jobs"].view(torch.uint8), rows, tokens, codes, scales, t["input"], out,
+            ib.gemm_native(t["table"], prompt_job(x.device, tokens), rows, tokens, codes, scales, t["input"], out,
                            int4=t["int4"])
         else:
             if matrix.activations == "e2m1x2":
@@ -83,7 +82,6 @@ class CudaRows:
             if tokens <= CALL_ROWS:
                 ib.rows(t["table"], self.row_jobs(tokens, x.device), rows, values, scales, block, out)
             else:
-                t["jobs"][2:3].fill_(tokens)
-                ib.gemm_staged(t["table"], t["jobs"].view(torch.uint8), rows, tokens, values, scales, block, out)
+                ib.gemm_staged(t["table"], prompt_job(x.device, tokens), rows, tokens, values, scales, block, out)
         out.mul_(t["inverse"][None, :])
         return out.to(out_dtype or x.dtype)

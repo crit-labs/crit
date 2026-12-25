@@ -36,7 +36,6 @@ class SplitGatedAttention(Attention):
         self.shared_values = False
         self.value_norm = None
         self.qkv = m.matrices.load(names, "qkv")
-        self.reads = [self.qkv]
         self.qkv_bias = m.matrices.bias(names)
         out = prefix + spec.get("output", "o_proj")
         self.o, self.o_bias = m.matrices.load([out], "o"), m.matrices.bias([out])
@@ -75,16 +74,12 @@ class SplitGatedAttention(Attention):
         k = qkv[:, width:width + kv].reshape(t, self.kv_heads, self.head_dim)
         v = qkv[:, width + kv:width + 2 * kv].reshape(t, self.kv_heads, self.head_dim)
         gate = qkv[:, width + 2 * kv:].reshape(t, self.heads, self.head_dim)
-        norms = m.norms
+        norms, rope = m.norms, self.rope
         if self.rotary:
-            rope = self.rope
-            q = norms.rms_norm_rope(q.contiguous(), self.q_scale, m.eps, positions, rope.freqs, offset=0.0,
-                                    scale=rope.scale)
-            k = norms.rms_norm_rope(k.contiguous(), self.k_scale, m.eps, positions, rope.freqs, offset=0.0,
-                                    scale=rope.scale)
+            q, k = (norms.rms_norm_rope(x, weight, m.eps, positions, rope.freqs, offset=0.0, scale=rope.scale)
+                    for x, weight in ((q, self.q_scale), (k, self.k_scale)))
         else:
-            q = norms.rms_norm(q.contiguous(), self.q_scale, m.eps, offset=0.0)
-            k = norms.rms_norm(k.contiguous(), self.k_scale, m.eps, offset=0.0)
+            q, k = (norms.rms_norm(x, weight, m.eps, offset=0.0) for x, weight in ((q, self.q_scale), (k, self.k_scale)))
         return q, k, v, gate
 
     def exactness(self):

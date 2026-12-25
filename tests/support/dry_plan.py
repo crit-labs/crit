@@ -34,6 +34,7 @@ for _folder in ("inference/core/python", "cli"):
     if str(ROOT / _folder) not in sys.path:
         sys.path.insert(0, str(ROOT / _folder))
 
+from crit_core.model.safetensors import torch_dtype  # noqa: E402
 from support import manifests  # noqa: E402
 
 # Parts of a checkpoint a text decoder never reads: vision and audio towers and their projectors.
@@ -41,9 +42,6 @@ UNREAD_OK = re.compile(r"^(model\.)?(visual|vision_tower|vision_model|audio_towe
                        r"embed_vision|embed_audio|mm_projector|vision_embed|vision_projector|mlp1)\.|"
                        r"^(model\.)?language_model\.(visual|vision_tower)\.")
 SCALAR = 16              # bytes: a tensor up to this size comes back with values (the manifest's, else ones)
-TORCH = {"BF16": "bfloat16", "F16": "float16", "F32": "float32", "F64": "float64", "I64": "int64", "I32": "int32",
-         "I16": "int16", "I8": "int8", "U8": "uint8", "BOOL": "bool", "F8_E4M3": "float8_e4m3fn",
-         "F8_E5M2": "float8_e5m2", "F8_E8M0": "float8_e8m0fnu", "U32": "uint32", "U16": "uint16", "U64": "uint64"}
 
 
 def _module(name, path):
@@ -81,7 +79,8 @@ def _constants(path, *names):
     return found
 
 
-PROJECTION = _constants(ROOT / "inference/techniques/projections/quantized-projections/code/device_matrices.py", "FORMATS", "ENCODINGS")
+PROJECTION = {**_constants(ROOT / "inference/techniques/projections/quantized-projections/code/device_matrices.py", "FORMATS"),
+              **_constants(ROOT / "inference/techniques/projections/quantized-projections/code/reencoding.py", "ENCODINGS")}
 EXPERT_FORMATS = tuple(_constants(ROOT / "inference/techniques/experts/grouped-experts/code/bundles.py", "_KINDS")["_KINDS"]) + ("bf16",)
 TABLE_FORMATS = _constants(ROOT / "inference/techniques/memory/lookup-table-rows/code/device_rows.py", "FORMATS")["FORMATS"]
 
@@ -115,7 +114,7 @@ class ManifestCheckpoint:
         torch = self.torch
         info = self.headers[name]
         self.read.add(name)
-        dtype = getattr(torch, TORCH[info.dtype])
+        dtype = torch_dtype(info.dtype)
         if info.value is not None:
             return torch.frombuffer(bytearray(info.value), dtype=dtype).reshape(info.shape).clone()
         if info.nbytes <= SCALAR:

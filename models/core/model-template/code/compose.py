@@ -16,7 +16,8 @@ from pathlib import Path
 
 from crit_plugins.steps import CORE
 
-from .blocks import input_blocks, library
+from .blocks import canvas_blocks, input_blocks, library
+from .canvas import CanvasModel
 from .model import ComposedModel
 from .residual import DEFAULT
 
@@ -24,7 +25,8 @@ SCHEMA = "crit-model-layout-v1"
 LAYOUT = "layout.json"   # a model plugin's layout, beside its plugin.json
 KEYS = {"schema", "norm_offset", "mixers", "ffn", "draft", "pre_norm",
         "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "logit_multiplier", "routed_if", "requires",
-        "names", "expert_caps", "mlp_clamp", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images"}
+        "names", "expert_caps", "mlp_clamp", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images",
+        "canvas"}
 
 # The options every composed model reads, with their defaults: this core's plugin.json declares the same
 # (tests/test_plugin.py holds them equal), and a model plugin takes them by extending it.
@@ -93,6 +95,14 @@ def check(layout, where="layout", blocks=None, residuals=None):
     if images is not None and (not isinstance(images, dict) or images.get("block") not in input_blocks()):
         problems.append(f"{where}: images names the input block that turns a request's images into rows of its "
                         f"prompt ({', '.join(sorted(input_blocks())) or 'none mounted'})")
+    canvas = layout.get("canvas")
+    if canvas is not None and (not isinstance(canvas, dict) or canvas.get("block") not in canvas_blocks()
+                               or not all(isinstance(canvas.get(key), str) for key in ("prefix", "length"))):
+        problems.append(f"{where}: canvas is {{block, prefix, length}}: the rule a canvas of output tokens is written "
+                        f"by ({', '.join(sorted(canvas_blocks())) or 'none mounted'}), its tensors' prefix beside the "
+                        "decoder's layers and the config key of a canvas's tokens")
+    elif canvas is not None and (draft is not None or layout.get("before")):
+        problems.append(f"{where}: a canvas's tokens are read together: its layout has no draft and no before blocks")
     if not isinstance(layout.get("norm_offset", 0.0), (int, float)):
         problems.append(f"{where}: norm_offset is a number")
     residual = layout.get("residual", {"block": DEFAULT})
@@ -175,7 +185,8 @@ def compose(context, options, parts, layout=LAYOUT, blocks=None, folder=None, re
     `folder`), the library's techniques and the plugin's own `blocks` and `residuals`."""
     options = {**DEFAULTS, **{k: v for k, v in dict(options).items()}}
     chosen = layout_of(layout, folder, blocks, residuals)
-    return ComposedModel(context, options, parts, chosen, blocks, folder, residuals)
+    made = CanvasModel if chosen.get("canvas") else ComposedModel
+    return made(context, options, parts, chosen, blocks, folder, residuals)
 
 
 def resolve(context, options, dry, layout=LAYOUT, blocks=None, folder=None, residuals=None):

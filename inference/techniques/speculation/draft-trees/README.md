@@ -43,8 +43,8 @@ drafts nothing instead of an out-of-range token.
 positions `frontier + depth[i]`, with the masks as attention trees (a decode attention kernel that takes a per-row
 ancestor mask). Each node's prediction is the target's
 argmax, or for a sampled request its own draw at output position `outputs + depth[i]`:
-[token-sampling](../../sampling/token-sampling/README.md)'s `enqueue_sample` with `Rows::tree`, which
-also stages the path's tokens for penalties.
+[token-sampling](../../sampling/token-sampling/README.md)'s `predictions_device` over `view.tree_depths`
+(its kernel's `Rows::tree`), which also stages the path's tokens for penalties.
 
 **Walk.** From the root, move to the child whose token equals the node's prediction,
 emitting it; when no child matches, emit the prediction (a correction, or the bonus at a
@@ -76,36 +76,37 @@ the target's own draw at its depth (token-sampling's `predictions_device` over `
 | File | Supplies |
 | --- | --- |
 | [tree.py](code/tree.py) | Host reference: `expand`, `draft` (EAGLE-2 candidates and the kept tree), `build`, `chain`, `accept`, `compaction`, `apply`, `draft_rank` and `DraftRanks` |
+| [device_tree.py](code/device_tree.py) | The device form: `draft_tree` and `accept_tree` over a round's rows, `TreeBuffers` |
 
 ## What the engine supplies
 
-The drafter's forward over the frontier (its own KV and tree mask), the target's verify
-over all nodes with the masks and depth positions, predictions (argmax kernel or
-token-sampling), and the state arrays to compact (every attention layer's K, V and scale
-rows, through `RowArray`, with Core's `Round::kv` slots for paged caches). A tree round
-with the device controller:
+The drafter's forward over the frontier (a device draft head that takes `parents`, with its own
+KV and tree mask), the target's verify over all nodes with the masks and depth positions, and
+a KV pool that keeps the rows of `tree_path`
+([attention-state](../../attention/attention-state/README.md)). One tree round on Core's round
+driver (`crit_plugins.rounds`):
 
 ```text
-draft:        enqueue_expand (root), then per depth: drafter on the beam, enqueue_select(depth), enqueue_expand
-              enqueue_select(0) -> kept, enqueue_build -> drafts (the round's), parents, masks, depths, tokens
-verify:       target over N nodes with Decode::tree = masks, RoPE positions frontier + depths
-              predictions: argmax per node, or enqueue_sample(Rows::tree = masks, tree_tokens = tokens)
-accept:       enqueue_tree_accept(rows, parents, path)          (RoundSteps::accept)
-commit_state: enqueue_compact(arrays, ...), enqueue_settle(...)
+draft:   draft_tree(view, head, depth, branch, beam, buffers): head.logits per depth over the frontier
+         -> view.drafts (node i's token at column i - 1), view.tree_parents, view.tree_depths
+verify:  the target over N nodes at frontier + tree_depths under their ancestor masks (attention:tree)
+         predictions: argmax per node, or token-sampling's predictions_device
+accept:  accept_tree(view, buffers) -> n_emitted, n_matched, emitted, tree_path
+commit:  the KV pool keeps the rows of tree_path (commit_round)
 ```
 
-Reserve `N` KV slots per round (Core's `max_round_rows`), `branch * (1 + (depth - 1) *
-beam)` candidates per request and the path and mask buffers. With fewer candidates than
-nodes the build pads with token 0 under no parent, which the walk never follows.
+A round needs `N` KV rows past its frontier and `branch * (1 + (depth - 1) * beam)` candidates
+per request; the path and depth buffers are the plugin's own. With fewer candidates than nodes
+the rest are PAD nodes under the root, which no prediction matches.
 
 ## Choosing widths from data
 
-Measure before building a tree. Run chain rounds and, after each accept, `enqueue_draft_ranks`
+Measure before building a tree. Run chain rounds and record each one in `DraftRanks` (tree.py)
 with the drafter's logit row at each draft position: for every position `d` the round
 compared (`d < n_matched`, and `d = n_matched` when a correction was emitted there; a round
 cut off by its output budget or ending on an accepted stop compared no further) it counts the rank of the
-target's token in the drafter's row, ranked as `enqueue_expand` ranks children, in a device
-histogram `[positions][ranks + 1]`, with no readback. Row `d`'s rank-0 count is the drafts
+target's token in the drafter's row, ranked as `expand` ranks children, in a histogram
+`[positions][ranks + 1]`. Row `d`'s rank-0 count is the drafts
 accepted at `d`; the share of its counts below `w` (`DraftRanks.covered(d, w)` in tree.py)
 is how often a tree of width `w` at depth `d` would have held the target's token. Widen a
 depth only where that share grows by more than the extra verify columns cost, measured on
@@ -159,8 +160,8 @@ and a per-round width from recent acceptance (one graph per width).
 
 A tree round costs the drafter's `depth` passes over at most `beam` rows, `N` verify
 columns instead of `K + 1`, small selection kernels and the row moves of compaction (at most
-`depth` rows per array). The kernels are reference speed; `enqueue_expand` makes `branch`
-passes over each frontier row.
+`depth` rows per array). The device form is torch: each depth costs a top-`branch` and a log-softmax
+in FP64 over the frontier's rows, the walk a few elementwise operations over the nodes.
 
 [test_draft_trees.py](../../../../tests/test_draft_trees.py) checks the reference: kept sets are
 ancestor closed, chains walk as greedy speculation does, emitted tokens are always the

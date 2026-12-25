@@ -43,7 +43,6 @@ q = er.decode(w)                                 # the tiles' stored FP16 values
 | Structure | Call | Knobs |
 | --- | --- | --- |
 | gemv | `gemv` | `WARPS` (2, 4, 8: warps a block), `STRIPS` (1, 2, 4: neighbouring tile strips a warp decodes), `ROWS` (1, 2, 4, 8: input rows a stage copies), `STAGES` (2, 3, 4: stages in flight), all speed only (a configuration whose block would take more than 99 KiB of shared memory is not swept); `SPLITS` (0, 1 .. 32: contiguous parts of the input's tiles, one a block row, added in part order; 0 gives 48 warps a multiprocessor with at least two stages a part; an order knob) |
-
 | prompt | `gemm` | none of its own: gemv's configuration for the matrix at 16 rows, eight row groups a tile (`slab_rows(w)`: 64 rows a pass, or 16 where that block would take more than 99 KiB of shared memory); exact, the bits of gemv |
 
 `decode`, `dequantize` and `rotate` have no knobs.

@@ -18,13 +18,13 @@ class Head:
     d2t = [10, 10, 10, 10]
 
     def __init__(self, torch, device):
-        self.torch, self.on = torch, device
+        self.sure, self.unsure = torch.tensor(SURE, device=device), torch.tensor(UNSURE, device=device)
 
     def catch_up(self, view):
         pass
 
     def logits(self, depth, tokens, view, parents=None):
-        return self.torch.tensor(SURE if depth == 0 else UNSURE, device=self.on).expand(tokens.shape[0], 4).contiguous()
+        return (self.sure if depth == 0 else self.unsure).expand(tokens.shape[0], 4).contiguous()
 
     def __call__(self, paths, rows=None):
         return [SURE if not p else UNSURE for p in paths]
@@ -55,6 +55,22 @@ class DeviceDraftTests(PluginTestCase):
             for r in range(rows):
                 drafter.observe(r, [10, 11])
         self.assertEqual(view.drafts[0].tolist(), [10, -1, -1])
+
+    def test_a_round_is_captured_at_once(self):
+        # captures:drafter: the draft with its confidence cut, and the commit it learns at
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        torch = __import__("torch")
+        drafter = self.assemble(options={"cut_target": 0.8}, facts=FACTS)["drafter"]
+        drafter.reserve(2, 3, 14, "cuda")
+        head, view = Head(torch, "cuda"), round_view(2, 3, "greedy", "cuda")
+        view.allowance.fill_(9)
+
+        def round_():
+            drafter.draft(view, head)
+            drafter.commit_round(view)
+            return view.drafts
+        self.assertCapturesAtOnce(round_)
 
     def test_without_a_cut_no_round_computes_confidences(self):
         # Only the cut reads a round's confidences (its threshold in draft, its labels at the commit). Without one

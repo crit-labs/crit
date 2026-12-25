@@ -14,27 +14,18 @@ class SwiGLU:
         m = self.m = model
         self.gate_up = m.matrices.load([prefix + "gate_proj", prefix + "up_proj"], "gate_up")
         self.down = m.matrices.load([prefix + "down_proj"], "down")
-        self.reads = [self.gate_up]
 
     def forward(self, h, ctx):
         m = self.m
-        if m.activation not in ("silu", "gelu_tanh"):   # a gate with caps: the table's formula in FP32
-            from crit_plugins.primitives import gate_product
-            both = ctx.mm(h, self.gate_up)
-            gate, up = both.float().chunk(2, dim=-1)
-            return ctx.mm(gate_product(m.activation, gate, up, m.caps).to(both.dtype), self.down)
-        quantize = ctx.quantize(self.down)
-        # The gated product in the down projection's own launch where it takes it, else in the gate|up product's
-        # (crit_plugins.fused): the same bits, one launch less
-        hook = "silu_mul" if m.activation == "silu" else "gelu_tanh_mul"
-        if not quantize and not ctx.fuses(self.down, hook) and ctx.fuses(self.gate_up, "act_mul"):
-            activation = "silu" if m.activation == "silu" else "gelu_tanh"
-            return ctx.mm(ctx.mm(h, self.gate_up, epilogue=("act_mul", activation)), self.down)
         both = ctx.mm(h, self.gate_up)
-        if not quantize and ctx.fuses(self.down, hook):
-            return ctx.mm(both, self.down, prologue=hook)
-        gated = m.norms.silu_mul(both, **quantize) if m.activation == "silu" else \
-            m.norms.gelu_mul(both, approximate="tanh", **quantize)
+        if m.activation == "silu":
+            gated = m.norms.silu_mul(both)
+        elif m.activation == "gelu_tanh":
+            gated = m.norms.gelu_mul(both, approximate="tanh")
+        else:   # a gate with caps: the table's formula in FP32
+            from crit_plugins.primitives import gate_product
+            gate, up = both.float().chunk(2, dim=-1)
+            gated = gate_product(m.activation, gate, up, m.caps).to(both.dtype)
         return ctx.mm(gated, self.down)
 
 

@@ -160,8 +160,7 @@ class CudaRowsPhaseTests(PluginTestCase):
         from types import SimpleNamespace
         rows = CudaRows(Kernels(), "native")
         matrix = SimpleNamespace(rows=4, activations="e2m1x2",
-                                 tensors={"table": None, "jobs": torch.zeros(3, dtype=torch.int32), "input": 1.0,
-                                          "int4": False, "inverse": torch.ones(4)})
+                                 tensors={"table": None, "input": 1.0, "int4": False, "inverse": torch.ones(4)})
         for count, prompt, want in ((1, True, "native"), (5, True, "native"), (40, True, "native"),
                                     (1, False, "rows"), (8, False, "rows")):
             ran.clear()

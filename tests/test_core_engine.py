@@ -231,14 +231,14 @@ class ReplayedSlotTests(PackageFixture, unittest.TestCase):
 class SideBySideEngineTests(PackageFixture, unittest.TestCase):
     """Two engines in one process: one closed and freed leaves the other's captured prompt chunks their bits, and their
     replays write no memory the other engine gave back. Every capture runs on Core's one capture stream, and torch frees
-    the stream's cuBLAS workspaces when a graph captured on it goes (CUDAGraph.reset); a graph's workspace is made where
-    nothing else is (crit_plugins.rounds.capture_workspaces)."""
+    the stream's cuBLAS workspaces when a graph captured on it goes (CUDAGraph.reset); a graph's workspaces lie in its
+    own memory (crit_plugins.graphs.drop_workspaces)."""
 
     def test_an_engine_freed_beside_another_leaves_its_captured_chunks_their_bits_and_memory(self):
         import gc
         import weakref
         import torch
-        from crit_plugins.rounds import capture_stream
+        from crit_plugins.graphs import capture_stream
         # Rows of 4,096 columns: cuBLAS sums each in parts through its workspace.
         options = {"toy-model": {"prompt_graphs": "on", "prompt_width": 4096}}
         kept = load(write_package(self.root / "kept", options=options), self.model)
@@ -313,28 +313,25 @@ class FactTests(unittest.TestCase):
 
     def test_a_checkpoint_says_how_its_matrices_are_stored(self):
         from crit_core.engine import stored_facts
-        for config, facts in (({}, ["stored:plain"]),
-                              ({"quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}},
-                               ["stored:nvfp4"]),
-                              ({"quantization_config": {"quant_method": "compressed-tensors",
-                                                        "format": "nvfp4-pack-quantized"}}, ["stored:nvfp4"]),
-                              ({"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {
-                                  "group_0": {"format": "float-quantized"}}}}, ["stored:fp8"]),
-                              ({"quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}},
-                               ["stored:fp8"]),
-                              ({"quantization_config": {"quant_method": "awq", "bits": 4}}, ["stored:awq"]),
-                              # ModelOpt's mixed precision names each layer's format.
-                              ({"quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
-                                                        "quantized_layers": {
-                                                            "layers.0.mlp.experts": {"quant_algo": "NVFP4"},
-                                                            "layers.0.mlp.shared": {"quant_algo": "W4A16_NVFP4"},
-                                                            "layers.0.attn": {"quant_algo": "MXFP8"},
-                                                            "layers.1.attn": {"quant_algo": "FP8"}}}},
-                               ["stored:nvfp4", "stored:fp8", "stored:mxfp8"]),
-                              ({"quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
-                                                        "quantized_layers": {}}}, ["stored:modelopt"])):
-            with self.subTest(config=config):
-                self.assertEqual(stored_facts(config), facts)
+        for quantization, facts in (({}, ["stored:plain"]),
+                                    ({"quant_method": "modelopt", "quant_algo": "NVFP4"}, ["stored:nvfp4"]),
+                                    ({"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"},
+                                     ["stored:nvfp4"]),
+                                    ({"quant_method": "compressed-tensors", "config_groups": {
+                                        "group_0": {"format": "float-quantized"}}}, ["stored:fp8"]),
+                                    ({"quant_method": "fp8", "weight_block_size": [128, 128]}, ["stored:fp8"]),
+                                    ({"quant_method": "awq", "bits": 4}, ["stored:awq"]),
+                                    # ModelOpt's mixed precision names each layer's format.
+                                    ({"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "quantized_layers": {
+                                        "layers.0.mlp.experts": {"quant_algo": "NVFP4"},
+                                        "layers.0.mlp.shared": {"quant_algo": "W4A16_NVFP4"},
+                                        "layers.0.attn": {"quant_algo": "MXFP8"},
+                                        "layers.1.attn": {"quant_algo": "FP8"}}},
+                                     ["stored:nvfp4", "stored:fp8", "stored:mxfp8"]),
+                                    ({"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+                                      "quantized_layers": {}}, ["stored:modelopt"])):
+            with self.subTest(quantization=quantization):
+                self.assertEqual(stored_facts(quantization), facts)
 
     def test_a_device_says_its_compute_capability_and_tensor_core_formats(self):
         from crit_core.engine import machine_facts
@@ -766,34 +763,33 @@ class LoadTests(PackageFixture, unittest.TestCase):
         self.assertEqual(sorted(sizing + rest), sorted(warm_requests(whole, largest=2048)))
         self.assertNotIn(2048, later.prompts)
 
-    def test_a_load_keeps_its_check_answers_under_everything_they_depend_on(self):
-        # A load that captures later and finds the answers of an earlier load of the same engine (its files, code,
-        # device and context) takes them instead of running its first request's checks and sizing requests.
-        from unittest import mock
-        from crit_core.engine import keep_checks, kept_checks, read_checks
-        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"CRIT_CACHE_HOME": root}):
-            package, model = Path(root, "package"), Path(root, "model")
-            for folder in (package, model):
-                folder.mkdir()
-            (package / "configuration.json").write_text("{}")
-            (model / "config.json").write_text("{}")
-            context = types.SimpleNamespace(device="cpu", context_tokens=4096, speculative=True,
-                                            steps=types.SimpleNamespace(cap=3),
-                                            memory=types.SimpleNamespace(headroom=1 << 28))
-            path = kept_checks(package, model, {}, context)
-            self.assertEqual(kept_checks(package, model, {}, context), path)
-            self.assertIsNone(read_checks(path))
-            keep_checks(path, {"most": {"prompt": 1 << 20, "score": 1 << 21}})
-            self.assertEqual(read_checks(path), {"most": {"prompt": 1 << 20, "score": 1 << 21}})
-            self.assertNotEqual(kept_checks(package, model, {"other": 1}, context), path)
-            context.context_tokens = 8192
-            self.assertNotEqual(kept_checks(package, model, {}, context), path)
-            context.context_tokens = 4096
-            (model / "config.json").write_text('{"changed": true}')
-            self.assertNotEqual(kept_checks(package, model, {}, context), path)
-            Path(path).write_text("not json")
-            self.assertIsNone(read_checks(path))
-            self.assertIsNone(read_checks(None))
+    def test_the_warm_requests_resume_a_prompt_the_cache_kept(self):
+        # A conversation's next turn goes on from the prompt the cache kept: a model's step from there ran at no load,
+        # and what it launches outside a graph (a drafter's row before the place) compiled on the first such request.
+        from crit_core.engine import warm_requests
+
+        class Stub:
+            def __init__(self, **info):
+                self._info, self.cached = {"vocabulary": 100, "context": 8192, **info}, []
+
+            def info(self):
+                return self._info
+
+            def generate(self, prompt, output_tokens, prompt_cache=False, **options):
+                if prompt_cache:
+                    self.cached.append(list(prompt))
+                return [1] * output_tokens, {}
+
+            def score(self, *args, **kwargs):
+                return None
+        for stub in (Stub(prompt_cache=True), Stub()):   # an engine that says nothing may keep one
+            self.assertIn("resumed", warm_requests(stub))
+            turn, following = stub.cached
+            self.assertEqual(following[:len(turn)], turn)
+            self.assertGreater(len(following), len(turn))
+        none = Stub(prompt_cache=False)
+        self.assertNotIn("resumed", warm_requests(none))
+        self.assertEqual(none.cached, [])
 
     def test_core_watches_what_an_engine_compiles_once_its_load_is_over(self):
         try:
@@ -1031,10 +1027,6 @@ class ImageTests(PackageFixture, unittest.TestCase):
         model.write_bytes(source.encode())
         with self.assertRaisesRegex(PluginError, "provides inputs:images but has no prepare"):
             load(blind, self.seeing, device="cpu")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PackageExactnessTests(PackageFixture, unittest.TestCase):
@@ -1346,6 +1338,22 @@ class KeptStoreTests(PackageFixture, unittest.TestCase):
         alone.release_kept()
         self.assertEqual(closed, [{"store": 1}, {"store": 2}])
 
+    def test_a_closed_context_has_written_what_its_plugins_kept_and_reads_nothing_ahead(self):
+        import torch
+        from unittest import mock
+        from crit_core.engine import LoadContext, PLUGIN_CACHE
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, mock.patch.dict(os.environ, {
+                PLUGIN_CACHE: str(Path(folder) / "cache"), "CRIT_DISK_FLOOR_GIB": "0",
+                "CRIT_PLUGIN_CACHE_LEDGER": str(Path(folder) / "ledger.json")}):
+            for found in (None, 1):
+                context, closed = LoadContext(self.package, self.model, {}, device="cpu"), []
+                context.keep("toy:store", ["ckpt"], dict, closed.append)
+                self.assertEqual(context.prepared.find("toy", "key") and 1, found)
+                context.prepared.keep("toy", "key", {"weight": torch.ones(3)})
+                context.close()
+                self.assertTrue(context.prepared.path("toy", "key").is_file())
+                self.assertEqual((closed, context.reads._ended), ([{}], True))
+
     def test_crit_evals_engines_keep_stores_for_one_model_at_a_time(self):
         from crit_core.engine import eval_kept, eval_release
         self.addCleanup(eval_release)
@@ -1383,3 +1391,7 @@ class KeptStoreTests(PackageFixture, unittest.TestCase):
             engine = eval_v1({"model": str(self.model), "config": {"package": str(self.package)}})
             engine.close()
         self.assertEqual(builds.read_text(encoding="utf-8"), "built\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

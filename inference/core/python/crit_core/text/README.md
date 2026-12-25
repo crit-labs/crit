@@ -34,6 +34,9 @@ else:
 | [detokenize.py](detokenize.py) | `IncrementalDetokenizer` |
 | [prompt_cache.py](prompt_cache.py) | `PromptTokenCache` (standard library only, over a `Tokenizer`) |
 | [loops.py](loops.py) | `LoopDetector` (standard library only) |
+| [reasoning.py](reasoning.py) | `ReasoningFormat`, `ReasoningSplitter`, `template_reasoning_format` (standard library only) |
+| [tools.py](tools.py) | `ToolFormat`, `ToolCallParser`, `ToolReply`, `tool_call_format`, `templates_tool_format`, `call_grammar` (standard library only) |
+| [braced.py](braced.py) | The parser of the registered tool-call format `named-braces` (standard library only) |
 | [markers.py](markers.py) | `MarkerDecoder`, `TokenText`; delimiter provenance for reasoning and tool parsing |
 | [stops.py](stops.py) | `StopMatcher` (standard library only) |
 | [stream.py](stream.py) | `TextStream`, `TextDelta` |
@@ -185,7 +188,10 @@ own raises `ModelTextError`.
 `system`; null content becomes `""` and text parts are joined;
 `tool_calls[*].function.arguments` given as a JSON string becomes a dict
 (`TextError` unless it is an object); `tool_call_id`, `name` and
-`reasoning_content` are kept and other keys dropped.
+`reasoning_content` are kept and other keys dropped. With `images=True` every
+content becomes a list of parts in order, an `image_url` part as
+`{"type": "image", "image": URL, "detail": ...}` for the checkpoint's template;
+no URL is fetched. Without it an image part raises `TextError`.
 
 ## Generation config
 
@@ -250,7 +256,31 @@ it is the last consumed token. `TextDelta.consumed` counts the ids of that
 `"length"`, and `stop` is the matched string or id. `include_stop_str` appends a
 matched stop string to the text.
 
-## Reasoning and tool delimiters
+## Reasoning and tool calls
+
+The chat template says how a model writes its thinking and its tool calls, so the format is read from it:
+`template_reasoning_format(sources)` and `templates_tool_format(sources)` name the registered format the model's
+templates use, or None when they use none (`TextError` when two templates use different ones). A package whose model writes another syntax gives its own `ReasoningFormat` or `ToolFormat` on `ResidentChat`
+(`reasoning_format`, `tool_format`), so Core holds no parser for one model.
+
+| Reasoning format | Written as |
+| --- | --- |
+| `think-tags` | `<think>REASONING</think>REPLY` |
+| `thought-channel` | `<\|channel>thought REASONING<channel\|>REPLY` |
+
+| Tool-call format | Written as | `call_grammar` |
+| --- | --- | --- |
+| `xml-function` | `<tool_call>`, `<function=NAME>`, `<parameter=KEY>`, the value, and their closing tags | yes |
+| `json-object` | `<tool_call>{"name": NAME, "arguments": {...}}</tool_call>` | yes |
+| `name-args` | `[TOOL_CALLS]NAME[ARGS]{...}`, with no closing marker | yes |
+| `named-braces` | `<\|tool_call>call:NAME{key:VALUE,...}<tool_call\|>` | no |
+
+`ReasoningSplitter` splits a streamed reply into reasoning and reply text, `ToolCallParser` splits reply text into
+content and complete calls, and `ToolReply` streams a call while the model still writes it. `call_grammar(format,
+tools, choice)` writes a format's calls as a [grammar](../../../src/constraints/README.md), which is how crit serve
+makes a model call a tool (`tool_choice` "required" or a named function).
+
+### Delimiters by token
 
 `ReasoningSplitter(format, tokenizer=...)`, `ToolCallParser(format, tools,
 tokenizer=...)` and `ToolReply(format, request, tokenizer=...)` resolve the format's

@@ -42,12 +42,7 @@
       "hidden_size",
       "layer_types",
       "num_attention_heads",
-      "rms_norm_eps",
-      "text_config",
-      "text_config.hidden_size",
-      "text_config.layer_types",
-      "text_config.num_attention_heads",
-      "text_config.rms_norm_eps"
+      "rms_norm_eps"
     ],
     "layout": []
   },

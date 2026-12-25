@@ -10,19 +10,15 @@ from crit.settings import SETTINGS, device_path, load as load_settings  # noqa: 
 
 from .ladder import eval_refusal
 from .records import EXACTNESS_SETTINGS, SPECULATIVE_MATCH, exploratory_reason, ineligibility, read_json, safe_path
+from .state import RunState
 from .store import RunStore
-
-
-def _candidate(store, run_id, candidate_id):
-    return next((c for c in store.get(run_id)["candidates"] if c["candidate_id"] == candidate_id), None)
 
 
 def warn_exploratory(store, run_id, candidate_id, benchmark_id):
     """A benchmark that does not qualify keeps the candidate ineligible; say so when it is recorded. The run view
     shows every series of an unsealed candidate as exploratory, so read the candidate's own projection."""
-    path = safe_path(store.directory(run_id), f"candidates/{candidate_id}/telemetry.json")
-    candidate = read_json(path) if path.is_file() else _candidate(store, run_id, candidate_id)
-    series = next((s for s in (candidate or {}).get("series", []) if s["benchmark_id"] == benchmark_id), None)
+    candidate = RunState(store.directory(run_id)).projection(candidate_id)
+    series = next((s for s in candidate["series"] if s["benchmark_id"] == benchmark_id), None)
     if series and series["qualification"] != "qualified":
         print(f"warning: {benchmark_id} is exploratory and cannot make {candidate_id} eligible: {exploratory_reason(series)}",
               file=sys.stderr)
@@ -330,7 +326,8 @@ def parser():
     subs.add_parser("next", help="Print the run's one next step: where the run and its open candidate stand, the "
                                  "command to run and why (crit.run.state)")
     subs.add_parser("show", help="Print the run, its state and its candidates as JSON")
-    subs.add_parser("recover", help="Explicit dead-owner lease recovery and projection rebuild; never resets attempts/deadlines")
+    subs.add_parser("recover", help="Release the lease of a crit command that died and add the events it left out; "
+                                    "never resets attempts or deadlines")
     return parser
 
 

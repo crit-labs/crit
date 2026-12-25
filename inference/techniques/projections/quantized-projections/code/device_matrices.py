@@ -47,17 +47,19 @@ The FP8 and NVFP4 x NVFP4 products are torch's scaled matmul (cuBLASLt) or pinne
 activation quantizers torch operations or mma-rows', and the W4A16 GEMV, decoders and fixed-tile GEMM crit's kernels
 (built on this machine's GPU, with the engine's tuning or their default knobs) with torch fallbacks (device_nvfp4.py).
 
-Draft-only re-encoding (encode): a matrix only a drafter reads (an MTP layer, a draft head) may be re-encoded at load
-from its stored bf16 or fp8 values to nvfp4 (E4M3 scale per 16 values, one FP32 global scale, nvfp4.py's rule) or fp8
-(E4M3 codes, one FP32 scale per row), which cuts the bytes a draft step reads; the encoders are torch operations in
-FP64 and give nvfp4.py's codes and scales exactly (reencode). The stored target weights still verify every draft.
-
-The constant tables the activation quantizer reads live on the device once (no host copy per call), so a step that
-multiplies through this module can be captured in a CUDA graph.
-"""
+A step that multiplies through this module can be captured in a CUDA graph: its tables (quantizers.constants) and its
+shared buffers are on the device from the load on."""
 import json
 import math
+from functools import partial
 
+from crit_plugins.arithmetic import Arithmetic, Path, alike, compute, levels, one_row_a_call, pick
+from crit_plugins.device import DECODE_ROWS, device_key
+from crit_plugins.kernels import allows, order
+
+from .int4 import INT4_FORMATS, repack_int4
+from .quantizers import (MX_GROUP, _mx_input, constants, decode_e2m1, from_blocked, mx_values, nvfp4_values,
+                         process_kept, quantized_fp8_rows, quantized_nvfp4_rows, to_blocked)
 
 # The folder of the plugin whose plugin.json declares the crit kernels device_nvfp4 loads (decode-gemv, fixed-tile-gemm,
 # mma-rows, pinned-gemm): quantized-projections' plugin.py sets it.
@@ -68,23 +70,14 @@ FORMATS = ("bf16", "fp8:channel", "fp8:tensor", "mxfp8", "nvfp4", "fp8:block", "
 # FP8 block checkpoints' own activation granularity (their 128-wide weight blocks)
 FP8_BLOCK_GROUP = 128
 FP8_BLOCK_LAYOUTS = ("plain", "visit")   # an fp8:block matrix's codes as stored, or in the visit order (_fp8_block)
-# INT4 with a zero point a group, as AWQ and GPTQ checkpoints store it (loaded into crit's rows, format int4_zp):
-#     awq   qweight int32 [in][out / 8] (AWQ's nibble order 0, 2, 4, 6, 1, 3, 5, 7), qzeros int32 [in / group][out / 8]
-#           (the same order), scales FP16 [in / group][out]
-#     gptq  qweight int32 [in / 8][out] (eight inputs a word in sequence), qzeros int32 [in / group][out / 8] (zero =
-#           stored + zero_offset: 1 for checkpoints that store zero - 1, GPTQ's original format, the default; a
-#           tensor or int zero_offset 0 for those that store the zero), scales FP16 [in / group][out], g_idx [in]
-#           optional (act order: the inputs sorted by group, x permuted to match on every call)
-# A value is (code - zero) * scale; decode rows and prompt rows multiply 16-bit activations (W4A16).
-INT4_FORMATS = ("awq", "gptq")
 DECODES = ("prompt", "bf16")   # decode rows' activations: the prompt rows' (quantized like them), or 16-bit
-GEMV_ROWS = 16    # the most rows a decode call takes; each row's bits are those of the row alone
-TRITON_ROWS = 8   # the Triton NVFP4 GEMV's most rows
-E4M3_MAX, E2M1_MAX = 448.0, 6.0
-# E2M1 magnitudes of codes 0..7, the boundaries between them and those whose tie rounds up (to the even code).
-E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
-TIES_UP = (0.75, 1.75, 3.5)
+# The most rows a decode call takes, by its kernel (Matrix.decode_rows), each row with the bits of the row alone.
+TILE_ROWS = 64    # mma-rows' tile (its MAX_ROWS)
+GEMV_ROWS = 16    # decode-gemv's GEMVs, fp8-block-rows' rows and the torch fallbacks
+TRITON_ROWS = 8   # the Triton NVFP4 GEMV
+# The fewest rows a prompt call computes: a shorter chunk is padded with zero rows, so the kernels that choose by the row
+# count choose for it as for a longer prompt.
+PROMPT_ROWS = GEMV_ROWS + 1
 
 
 ACTIVATIONS = ("nvfp4", "bf16")
@@ -92,46 +85,59 @@ FP8_ACTIVATIONS = ("fp8", "bf16")   # FP8 matrices' prompt rows: W8A8, or W8A16 
 
 
 class Matrix:
-    out_rows = None   # a matrix padded with zero rows at load (row_padding): its own rows, which matmul returns
+    """A stored matrix on a device: its tensors by role, the kernels that took it when it loaded (_finish) and its
+    paths ({phase: (crit_plugins.arithmetic.Path, ...)}), which say what a call of each phase runs, what it multiplies
+    and in what order: matmul, the fused hooks, the activation forms, the facts and the exactness are all read off
+    them."""
+    out_rows = None          # a matrix padded with zero rows at load (row_padding): its own rows, which matmul returns
+    group = perm = None      # an INT4 matrix's columns a scale, and its columns' stored order (act order)
+    decode = prompt = "bf16"   # its DECODES and, weight only in NVFP4, its PROMPTS
+    gemm = "provider"        # its prompt GEMM (GEMMS), as its shape and the kernels here allow
+    gemv_takes = GEMV_ROWS   # the most rows a call of its GEMV or fallback takes
+    native = triton = dot = None   # decode-gemv's module where its CUDA, Triton or dot GEMV takes the decode rows
+    mma = mma_acts = None    # mma-rows' module where its tile takes them, with the activations' name there by phase
+    gemv_rows = tile_rows = 0   # the most rows a decode call sends a GEMV before the tile, a prompt call the tile
+    pinned = native_gemm = pin_rows = tiles = chunks = prompt_tile = runs = None   # what its prompt GEMM runs with
+    paths = None
 
-    def __init__(self, format, rows, columns, tensors, activations=None):
+    def __init__(self, format, rows, columns, tensors, activations="bf16"):
         self.format, self.rows, self.columns, self.tensors = format, rows, columns, tensors
-        self.activations = activations
+        self.activations = activations   # the format's own (fp8, mxfp8, nvfp4), or bf16: weight only
+
+    @property
+    def operands(self):
+        return operands(self.format, self.activations, self.decode, self.prompt, self.gemm == "tile")
+
+    @property
+    def path(self):
+        """The decode rows' kernel for the facts (decode_paths), gemv_ before the tile's under gemv crossover."""
+        return ("gemv_" if self.gemv_rows else "") + self.paths["decode"][-1].kernel
+
+    @property
+    def prompt_kernel(self):
+        """The kernel of the prompt rows past tile_rows, for the facts (prompt_kernels)."""
+        return self.paths["prompt"][-1].kernel
 
 
-_CONSTANTS = {}
+# A weight-only NVFP4 matrix's prompt arithmetics (PROMPTS): its values decoded to BF16 with FP32 sums or to FP16 with
+# FP16 sums, or rounded to FP8 rows and multiplied with FP8 activation rows.
+WEIGHT_ONLY = {"bf16": Arithmetic("bf16"), "fp16_acc": Arithmetic("fp16", sums="fp16"),
+               "fp8": Arithmetic("fp8", weights="fp8_rows")}
 
 
-def device_key(device):
-    """One name per device (cuda and cuda:0 alike), so a table made at load is the one a captured call finds."""
-    import torch
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    return str(device)
-
-
-def process_kept(device, name, tensor):
-    """`tensor`, kept by the process on `device` for every engine's matrices (a table, the shared buffers): named on
-    the device's memory (crit_plugins.memory's process), so a closed engine's close is measured without it
-    (crit_plugins.lifetime). `tensor` may be a callable that makes it. Returns the one the process keeps (another
-    copy of this code, an earlier engine's package's, may have kept it already: crit_plugins.memory's process)."""
-    from crit_plugins.memory import of
-    return of(device).process("quantized-projections", name, tensor)
-
-
-def constants(device):
-    """The quantizer's tables on `device`, made once (at load): E2M1 bounds, the ties that round up, the decode table.
-    The process keeps them for every engine (process_kept)."""
-    import torch
-    key = device_key(device)
-    if key not in _CONSTANTS:
-        _CONSTANTS[key] = {"bounds": torch.tensor(BOUNDS, dtype=torch.float32, device=device),
-                           "ties": torch.tensor(TIES_UP, dtype=torch.float32, device=device),
-                           "table": torch.tensor([*E2M1, *(-v for v in E2M1)], dtype=torch.float32, device=device)}
-        _CONSTANTS[key] = {name: process_kept(device, f"constants.{name}", table)
-                           for name, table in _CONSTANTS[key].items()}
-    return _CONSTANTS[key]
+def operands(format, activations, decode="prompt", prompt="bf16", exact=False):
+    """What a matrix stored in `format` multiplies in each phase: {phase: Arithmetic}, the order left to the path that
+    takes the rows. activations: the format's own (fp8, mxfp8, nvfp4: W8A8 and W4A4), or any other name for 16-bit ones
+    (weight only). decode: what decode rows multiply (DECODES). prompt: a weight-only NVFP4 matrix's prompt
+    arithmetic (PROMPTS). exact: prompt rows multiply what the decode rows do (the prompt tile)."""
+    own = format.split(":")[0]
+    rows = Arithmetic(own if activations == own else "bf16")
+    decoded = rows if decode == "prompt" else Arithmetic("bf16")
+    if exact:
+        rows = decoded
+    elif own == "nvfp4" and activations != own:
+        rows = WEIGHT_ONLY[prompt]
+    return {"decode": decoded, "prompt": rows}
 
 
 def _scalar(tensor, what):
@@ -161,9 +167,7 @@ NATIVE_AUTO = {"mx": True, "fp8_rows": True, "nvfp4": True, "bf16": True, "fp8_d
 # split) is that of PIN_ROWS for every call; 16-bit operands on fixed-tile-gemm (fixed tiles by design).
 PIN_ROWS = 8192
 MX_ACTIVATIONS = ("bf16", "mxfp8")   # MXFP8 matrices' activations: 16-bit (W8A16) or MXFP8's own (W8A8, group 32)
-MX_GROUP = 32
 GEMVS = ("auto", "mma", "fp4", "native", "triton", "crossover")
-TILE_ROWS = 64       # mma-rows' rows a call: longer tile calls go 64 rows at a time
 PROMPT_TILES = ("auto", 0, 64, 128, 192, 256)   # tile_rows: the most prompt rows a call sends through the tile
 # tile_rows "auto": by a matrix's prompt arithmetic, the prompt rows the tile takes before its prompt path is the
 # faster (measured on an RTX 5090 at 16 to 256 rows over 23 matrices of three models, 640 to 248320 rows: the tile
@@ -173,49 +177,52 @@ PROMPT_TILES = ("auto", 0, 64, 128, 192, 256)   # tile_rows: the most prompt row
 AUTO_TILES = {"weight_only": 64, "w4a4": 0, "w8a8": 0, "bf16": 0}
 
 # Buffers every matrix on a device shares, declared by the plugin's memory(): the decoded rows of a prompt GEMM (a
-# chunk of matrix rows at a time), mma-rows' quantized activations, its partial sums and its row tiles' counters.
+# chunk of matrix rows at a time), mma-rows' quantized activations, and the partial sums and tile counters of
+# decode-gemv's dot GEMV and of mma-rows' prompt tile.
 # Calls run in stream order (a projection at a time), as a model's forward makes them. Each buffer is made at its
 # first use, which is a matrix's load (it runs every path it takes once): a device whose matrices never decode a
 # chunk of rows or pin a GEMM holds neither's workspace.
 WORKSPACE_BYTES = 64 << 20
 SCRATCH_BYTES = (TILE_ROWS * 32768 * 2 + 15) // 16 * 16 + TILE_ROWS * 4   # tile activations of up to 32768 columns
-PARTIAL_BYTES = 64 << 20   # a 64-row tile call's partial sums for the splits plan() gives up to N of ~65536
+PARTIAL_BYTES = 64 << 20
 COUNTERS = 1 << 14
 GEMM_BYTES = 32 << 20      # the pinned prompt GEMMs' cuBLASLt workspace
 BUFFER_BYTES = WORKSPACE_BYTES + SCRATCH_BYTES + PARTIAL_BYTES + 4 * COUNTERS + GEMM_BYTES
-LANE_BYTES = 4 * COUNTERS  # a branch lane's own buffers (crit_plugins.branches): its decode calls' tile counters
+LANE_BYTES = 4 * COUNTERS  # a branch lane's own buffer (crit_plugins.branches): its calls' counters
 
 
 def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm="provider", gemv="auto",
-         decode="prompt", decode_rows=GEMV_ROWS, tile_rows="auto", fp8_activations="fp8", mx_activations="bf16",
+         decode="prompt", decode_rows=TILE_ROWS, tile_rows="auto", fp8_activations="fp8", mx_activations="bf16",
          fp8_block_layout="plain"):
-    """A Matrix on `device` (the weight's own unless given) from a checkpoint's tensors by role. Its decode rows (calls
-    of up to its decode_rows: `decode_rows`, 8 to GEMV_ROWS, or fewer where its GEMV takes fewer) take `decode` (DECODES: prompt, the prompt rows' activations; bf16, 16-bit ones) through `gemv`
-    (GEMVS: auto, by the matrix's arithmetic: FP8 16-bit decode rows on decode-gemv's dot GEMV, W4A4 ones on
-    mma-rows' block-scaled FP4 MMA, where those are here, every other matrix as mma; mma, mma-rows'
-    tensor-core tile where that kernel is here and takes the matrix (K a multiple of 32), else as native; native,
-    decode-gemv's CUDA GEMVs where that kernel is here, its Triton GEMV for
-    weight-only NVFP4 widths that are no multiple of 32; triton, the Triton NVFP4 GEMV; where no kernel is here,
-    cuBLASLt one row a call for quantized activations and the torch fallbacks for 16-bit ones); matrix.path names it.
-    On the tile, prompt calls of up to `tile_rows` rows (PROMPT_TILES) go through it too, 64 rows a call, where the
-    prompt arithmetic is the tile's (all but weight-only NVFP4 prompts in fp16_acc or fp8, and fixed-tile or pinned
-    prompt GEMMs, which keep every prompt row's bits their own way); a row then gets the same bits in any call of up
-    to matrix.invariant_rows rows. An nvfp4 matrix's prompt rows multiply `activations`
-    (ACTIVATIONS: nvfp4 for W4A4, bf16 for weight only), a weight-only one's in the `prompt` arithmetic (PROMPTS: the
-    matrix decoded to BF16 with FP32 accumulation, to FP16 with FP16 accumulation, or to FP8 rows against FP8
-    activation rows); bf16, mxfp8 and weight-only bf16-prompt nvfp4 ones through `gemm` (GEMMS: torch's, or the
-    fixed-tile GEMM); with `gemm` pinned, every format's prompt GEMMs through pinned cuBLASLt algorithms (_pin;
-    weight-only NVFP4 prompts in bf16 only); with `gemm` tile (gemv mma; weight-only NVFP4 prompts in bf16 only),
-    every prompt row through mma-rows' prompt tile with the decode rows' activations and plan, so each output has the
-    bits that row has as a decode row (matrix.gemm stays tile where the tile takes the matrix and the kernel has the
-    prompt tile, else provider: _finish); with `gemm` native, the quantized prompt GEMMs on crit's GEMMs accumulated
-    in the tensor cores (_native_plan: W8A8 FP8 and MXFP8 on fp8-block-rows' gemm-native, W4A4 NVFP4 on
-    int-block-experts'; not the declared order and not row invariant: a prompt row's bits may change with the prompt's
-    length), the others as provider. An mxfp8 matrix multiplies `mx_activations` (MX_ACTIVATIONS: bf16, or MXFP8's
-    own activations, each 32 inputs in E4M3 under a power of two: its prompt rows, and its decode rows with decode
-    prompt). awq and gptq matrices (INT4_FORMATS) load into crit's INT4 rows (format int4_zp, _int4) and multiply
-    16-bit activations: decode rows on the tile or decode-gemv's INT4 GEMV as `gemv` says, prompt rows on mma-rows'
-    prompt tile (each prompt row the bits it has on the decode tile)."""
+    """A Matrix on `device` (the weight's own unless given) from a checkpoint's tensors by role, with the paths its rows
+    take (Matrix.paths). By option:
+
+    gemv (GEMVS), the decode rows' kernel. auto: FP8 matrices' 16-bit rows on decode-gemv's dot GEMV, every other
+    matrix on mma-rows' tensor-core tile where that kernel is here and takes it (K a multiple of 32), quantized rows as
+    codes on its FP4 and FP8 MMAs. fp4: as auto without the dot GEMV. mma: the tile in BF16 alone. crossover:
+    decode-gemv's CUDA GEMV up to the measured crossover, the tile past it. native: the CUDA GEMV (weight-only NVFP4
+    widths that are no multiple of 32 on the Triton one). triton: the Triton NVFP4 GEMV. A matrix the tile does not take
+    goes as native; where no kernel is here, quantized rows go one a call through the prompt rows' GEMM and 16-bit ones
+    through torch.
+    decode_rows: the most rows of a decode call, 8 to TILE_ROWS, as far as the kernel takes so many (GEMV_ROWS or
+    TRITON_ROWS off the tile). decode (DECODES): what they multiply, the prompt rows' activations or 16-bit ones.
+    tile_rows (PROMPT_TILES): on the tile, the prompt calls it takes too, 64 rows a launch, where the prompt arithmetic
+    is the tile's (all but weight-only NVFP4 prompts in fp16_acc or fp8) and the prompt GEMM is not one that keeps a
+    prompt row's bits its own way.
+
+    activations (ACTIVATIONS): an nvfp4 matrix's, nvfp4 for W4A4 or bf16 for weight only; `prompt` (PROMPTS) is then its
+    prompt arithmetic: decoded to BF16 with FP32 sums, to FP16 with FP16 sums, or to FP8 rows against FP8 activation
+    rows. fp8_activations (FP8_ACTIVATIONS), mx_activations (MX_ACTIVATIONS): the same choice for fp8 and mxfp8 ones.
+
+    gemm (GEMMS), the prompt GEMM. provider: torch's (cuBLAS, cuBLASLt). native: crit's GEMMs accumulated in the tensor
+    cores (_native_plan; 16-bit operands on fixed-tile-gemm's, K split). pinned: those GEMMs in one configuration a
+    shape. pinned_cublaslt: cuBLASLt's with one algorithm a shape (_pin). fixed_tiles: fixed-tile-gemm's Triton GEMM for
+    16-bit operands. tile (gemv mma or fp4): mma-rows' prompt tile with the decode rows' activations and order. auto:
+    native or provider, as measured (_auto_gemm). Weight-only NVFP4 prompts take pinned, pinned_cublaslt and tile in
+    bf16 alone.
+
+    awq and gptq matrices (INT4_FORMATS) load into crit's INT4 rows (format int4_zp, _int4), weight only: decode rows on
+    the tile or decode-gemv's INT4 GEMV, prompt rows on mma-rows' prompt tile."""
     import torch
     from . import device_nvfp4
     if format not in FORMATS:
@@ -240,8 +247,8 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
         stored = tensors["qweight" if format in INT4_FORMATS else "weight"]
         gemm = _auto_gemm(_auto_kind(format, activations, prompt, fp8_activations, mx_activations),
                           *_stored_shape(tensors, format), torch.device(device) if device is not None else stored.device)
-    if not 8 <= decode_rows <= GEMV_ROWS:
-        raise ValueError(f"a decode call takes 8 to {GEMV_ROWS} rows, not {decode_rows}")
+    if not 8 <= decode_rows <= TILE_ROWS:
+        raise ValueError(f"a decode call takes 8 to {TILE_ROWS} rows, not {decode_rows}")
     if gemv not in GEMVS:
         raise ValueError(f"decode rows go through {', '.join(GEMVS)}, not {gemv!r}")
     if tile_rows not in PROMPT_TILES:
@@ -250,10 +257,6 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
         raise ValueError(f"fp8 activations are {', '.join(FP8_ACTIVATIONS)}, not {fp8_activations!r}")
     if mx_activations not in MX_ACTIVATIONS:
         raise ValueError(f"mxfp8 activations are {', '.join(MX_ACTIVATIONS)}, not {mx_activations!r}")
-    # mma-rows (auto: the dot GEMV and the FP4 MMA where they are; fp4: the FP4 MMA where it is, every other matrix on
-    # the tile; crossover: decode-gemv's GEMVs up to the measured crossover, the tile past it)
-    tile = gemv if gemv in ("auto", "mma", "fp4", "crossover") else None
-    gemv = "native" if tile else gemv
     weight = tensors["qweight" if format in INT4_FORMATS else "weight"]
     device = torch.device(device) if device is not None else weight.device
     device_nvfp4.prepare(device)   # the fallbacks' tables, before any call a graph may capture
@@ -272,54 +275,53 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
                format == "nvfp4" else None}
     if cuda:
         buffers(device)
-    if format in INT4_FORMATS:
-        matrix = _int4(tensors, format, device)
-        matrix.native = device_nvfp4.native(device) if gemv == "native" and matrix.group % 32 == 0 else None
-        matrix.path = "gemv" if matrix.native is not None else "torch"
-        return _finish(matrix, decode_rows, device, tile, tile_rows, modules)
-    if format == "bf16":
-        w = weight.to(device=device, dtype=torch.bfloat16).contiguous()
-        matrix = Matrix(format, w.shape[0], w.shape[1], {"weight": w})
-        matrix.gemm, matrix.decode, matrix.decode_rows = gemm, "bf16", GEMV_ROWS
-        matrix.native = device_nvfp4.native(device) if gemv == "native" and w.shape[1] % 8 == 0 else None
-        matrix.path = "gemv" if matrix.native is not None else "torch"
-        return _finish(matrix, decode_rows, device, tile, tile_rows, modules)
     if format == "fp8:block":
         return _fp8_block(tensors, device, gemm, decode_rows, modules, fp8_block_layout)
-    if format == "mxfp8":
-        w = weight.to(device).view(torch.float8_e4m3fn).contiguous()
-        exponents = tensors["scale"].to(device).view(torch.uint8).contiguous()
-        if w.shape[1] % 32 or tuple(exponents.shape) != (w.shape[0], w.shape[1] // 32):
-            raise ValueError(f"an mxfp8 matrix of {w.shape[0]} x {w.shape[1]} has {w.shape[0]} x {w.shape[1] // 32} "
-                             f"E8M0 scales (and a multiple of 32 columns), not {tuple(exponents.shape)}")
-        matrix = Matrix(format, w.shape[0], w.shape[1], {"weight": w, "scale": exponents}, mx_activations)
-        matrix.gemm, matrix.decode_rows = gemm, GEMV_ROWS
-        matrix.decode = decode if mx_activations == "mxfp8" else "bf16"   # MXFP8 values: exact in BF16
-        matrix.native = device_nvfp4.native(device)
-        matrix.path = "gemv" if matrix.native is not None else "torch"
-        return _finish(matrix, decode_rows, device, tile, tile_rows, modules)
-    if format.startswith("fp8"):
-        w = weight.to(device).view(torch.float8_e4m3fn).contiguous()
-        scale = tensors["scale"].to(device=device, dtype=torch.float32).reshape(-1)
-        if format == "fp8:channel" and scale.numel() != w.shape[0]:
-            raise ValueError(f"an fp8:channel matrix has one scale per output row ({w.shape[0]}), not {scale.numel()}")
-        if format == "fp8:tensor" and scale.numel() != 1:
-            raise ValueError("an fp8:tensor matrix has one scale")
-        if w.shape[0] % 16 or w.shape[1] % 16:
-            raise ValueError(f"an fp8 matrix multiplies through cuBLASLt, which takes rows and columns in multiples of "
-                             f"16, not {w.shape[0]} x {w.shape[1]}")
-        matrix = Matrix(format, w.shape[0], w.shape[1], {"weight": w, "scale": scale.expand(w.shape[0]).contiguous()},
-                        fp8_activations)
-        matrix.decode, matrix.decode_rows = decode, GEMV_ROWS
-        matrix.gemm = gemm if fp8_activations == "bf16" or gemm in ("pinned", "pinned_cublaslt", "tile", "native") \
-            else "provider"
-        matrix.native = device_nvfp4.native(device)
-        quantized = decode == "prompt" and fp8_activations == "fp8"
-        matrix.path = "gemv" if matrix.native is not None else "cublaslt" if quantized else "torch"
-        if tile == "auto" and not quantized and cuda and _dot_plan(matrix, device):
-            tile = None   # one kernel for every decode row; prompt rows take the prompt path
-        return _finish(matrix, decode_rows, device, tile, tile_rows, modules)
-    codes = weight.to(device).view(torch.uint8).contiguous()
+    own = {"fp8": fp8_activations, "mxfp8": mx_activations, "nvfp4": activations}.get(format.split(":")[0], "bf16")
+    m = PLACED[format](tensors, format, device, own, prompt)
+    m.modules = modules
+    m.decode = decode if m.activations != "bf16" else "bf16"
+    # fixed_tiles multiplies 16-bit operands; an INT4 matrix has crit's one prompt kernel
+    if format not in INT4_FORMATS and not (gemm == "fixed_tiles" and m.activations in ("fp8", "nvfp4")):
+        m.gemm = gemm
+    return _finish(m, device, gemv, decode_rows, tile_rows)
+
+
+def _bf16(tensors, format, device, activations, prompt):
+    import torch
+    w = tensors["weight"].to(device=device, dtype=torch.bfloat16).contiguous()
+    return Matrix(format, w.shape[0], w.shape[1], {"weight": w})
+
+
+def _mxfp8(tensors, format, device, activations, prompt):
+    import torch
+    w = tensors["weight"].to(device).view(torch.float8_e4m3fn).contiguous()
+    exponents = tensors["scale"].to(device).view(torch.uint8).contiguous()
+    if w.shape[1] % 32 or tuple(exponents.shape) != (w.shape[0], w.shape[1] // 32):
+        raise ValueError(f"an mxfp8 matrix of {w.shape[0]} x {w.shape[1]} has {w.shape[0]} x {w.shape[1] // 32} "
+                         f"E8M0 scales (and a multiple of 32 columns), not {tuple(exponents.shape)}")
+    return Matrix(format, w.shape[0], w.shape[1], {"weight": w, "scale": exponents}, activations)
+
+
+def _fp8(tensors, format, device, activations, prompt):
+    import torch
+    w = tensors["weight"].to(device).view(torch.float8_e4m3fn).contiguous()
+    scale = tensors["scale"].to(device=device, dtype=torch.float32).reshape(-1)
+    if format == "fp8:channel" and scale.numel() != w.shape[0]:
+        raise ValueError(f"an fp8:channel matrix has one scale per output row ({w.shape[0]}), not {scale.numel()}")
+    if format == "fp8:tensor" and scale.numel() != 1:
+        raise ValueError("an fp8:tensor matrix has one scale")
+    if w.shape[0] % 16 or w.shape[1] % 16:
+        raise ValueError(f"an fp8 matrix multiplies through cuBLASLt, which takes rows and columns in multiples of "
+                         f"16, not {w.shape[0]} x {w.shape[1]}")
+    return Matrix(format, w.shape[0], w.shape[1], {"weight": w, "scale": scale.expand(w.shape[0]).contiguous()},
+                  activations)
+
+
+def _nvfp4(tensors, format, device, activations, prompt):
+    import torch
+    from . import device_nvfp4
+    codes = tensors["weight"].to(device).view(torch.uint8).contiguous()
     rows, columns = codes.shape[0], codes.shape[1] * 2
     scales = tensors["scale"].to(device).view(torch.float8_e4m3fn)
     if columns % 16 or tuple(scales.shape) != (rows, columns // 16):
@@ -335,14 +337,9 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
         if prompt == "fp8":
             found["row_scale"] = device_nvfp4.row_scales(found["scale"], inverse)
             found["fp8_factor"] = (inverse / found["row_scale"]).contiguous()
-        matrix = Matrix(format, rows, columns, found, activations)
-        matrix.prompt, matrix.gemm, matrix.decode, matrix.decode_rows = prompt, gemm, "bf16", GEMV_ROWS
-        matrix.native = device_nvfp4.native(device) if gemv == "native" and columns % 32 == 0 else None
-        matrix.triton = device_nvfp4.triton(device) if matrix.native is None else None
-        matrix.path = "gemv" if matrix.native is not None else "triton" if matrix.triton is not None else "torch"
-        if matrix.triton is not None:
-            matrix.decode_rows = TRITON_ROWS
-        return _finish(matrix, decode_rows, device, tile, tile_rows, modules)
+        m = Matrix(format, rows, columns, found)
+        m.prompt = prompt
+        return m
     if "input_scale" not in tensors:
         raise ValueError("an nvfp4 matrix with nvfp4 activations needs the activations' input_scale")
     # W4A4: the codes as cuBLASLt reads them, the block scales once in its tiled layout (the decode GEMV reads that
@@ -352,23 +349,19 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
              "input_scale": _scalar(tensors["input_scale"], "input scale")}
     found["input_rcp"] = torch.tensor(1.0 / found["input_scale"], dtype=torch.float32, device=device)
     found["inverse_input"] = (inverse / found["input_scale"]).contiguous()   # the native GEMV's epilogue factor
-    matrix = Matrix(format, rows, columns, found, activations)
-    matrix.runs = _runs(found, rows, columns, device)
-    matrix.gemm = gemm if gemm in ("pinned", "pinned_cublaslt", "tile", "native") else "provider"
-    matrix.decode, matrix.decode_rows, matrix.triton = decode, GEMV_ROWS, None
-    matrix.native = device_nvfp4.native(device) if gemv == "native" and columns % 32 == 0 else None
-    matrix.path = "gemv" if matrix.native is not None else "cublaslt" if decode == "prompt" else "torch"
-    return _finish(matrix, decode_rows, device, tile, tile_rows, modules)
+    m = Matrix(format, rows, columns, found, activations)
+    m.runs = _runs(found, rows, columns, device)
+    return m
 
 
 def _fp8_block(tensors, device, gemm, decode_rows, modules, layout="plain"):
     """An fp8:block matrix (FP8 in b0 x b1 blocks of FP32 scales) stored as is, on crit's fp8-block-rows: W8A8
     against activations quantized per FP8_BLOCK_GROUP inputs by its declared quantizer (amax / 448). Decode rows (up
-    to decode_rows, 8 a job) on its declared rows; prompt rows on its declared staged GEMM (gemm-staged: every output
-    the bits of its row decoded, whatever rows share the call: prompt_exact), or, with prompt_gemm native (and auto),
-    its tensor-core GEMM (gemm-native-blocks: faster, not the declared order nor row invariant). The job tables are
-    made here, so a captured call copies nothing from the host. layout (FP8_BLOCK_LAYOUTS): plain, the codes as
-    stored; visit, each row's blocks of 32 stored once at load in the kernel core's visit order, which the rows and
+    to decode_rows, 8 a job) on its declared rows; prompt rows on its declared staged GEMM (gemm-staged: the same
+    order, so a prompt row has the bits of the row decoded), or, with prompt_gemm native (and auto), its tensor-core
+    GEMM (gemm-native-blocks: faster, its order following the call, so prompt_gemm pinned takes the staged one). The job
+    tables are made here, so a captured call copies nothing from the host. layout (FP8_BLOCK_LAYOUTS): plain, the codes
+    as stored; visit, each row's blocks of 32 stored once at load in the kernel core's visit order, which the rows and
     the staged GEMM read with the same bits (a visit's two blocks of a row one 64-byte piece: on an RTX 5090 the
     staged GEMM 1.08-1.53x faster at 32 to 128 tokens and 0.97-1.01x past 512, the decode rows 0.66-0.90x), for the
     staged prompt GEMM only (the native GEMM reads the plain codes: a native matrix stays plain)."""
@@ -389,53 +382,53 @@ def _fp8_block(tensors, device, gemm, decode_rows, modules, layout="plain"):
                          "where the kernel builds)")
     if layout not in FP8_BLOCK_LAYOUTS:
         raise ValueError(f"an fp8:block matrix's layout is {', '.join(FP8_BLOCK_LAYOUTS)}, not {layout!r}")
-    visit = layout == "visit" and gemm not in ("native", "pinned")
+    native = gemm == "native"
+    visit = layout == "visit" and not native
     if visit:
         w = module.to_visit_weights(w)
     table = module.matrix_table([(w, scale, b0, b1, 1.0, module.VISIT if visit else module.PLAIN)])
     m = Matrix("fp8:block", rows, columns, {"weight": w, "scale": scale, "table": table, "block": (b0, b1)}, "fp8")
     m.layout = "visit" if visit else "plain"
-    m.fb, m.decode, m.decode_rows = module, "prompt", min(decode_rows, GEMV_ROWS)
+    m.fb, m.modules, m.decode, m.decode_rows = module, modules, "prompt", min(decode_rows, GEMV_ROWS)
     m.row_jobs = {n: module.row_jobs([(0, list(range(a, min(a + 8, n))), list(range(a, min(a + 8, n))))
                                       for a in range(0, n, 8)], device) for n in range(1, m.decode_rows + 1)}
-    m.gemm_job = module.gemm_jobs([(0, 0, 1)], device)   # its count filled on the device before each prompt call
-    native = gemm in ("native", "pinned")
     m.gemm = "native" if native else "staged"
-    m.path, m.mma, m.mma_acts, m.tile_rows, m.gemv_rows, m.modules = "fp8-block-rows rows", None, None, 0, 0, modules
-    m.pinned = m.native_gemm = m.pin_rows = None
-    m.prompt_kernel = "fp8-block-rows gemm-native-blocks" if native else "fp8-block-rows gemm-staged"
-    m.prompt_invariant = m.prompt_exact = not native
-    m.invariant_rows = m.decode_rows
+    structure = "gemm-native-blocks" if native else "gemm-staged"
+    run = partial(_fp8_block_matmul, prompt=True)
+    _take(m, (_path(m, "decode", "fp8-block-rows rows", partial(_fp8_block_matmul, prompt=False), m.decode_rows,
+                    **order("fp8-block-rows", "rows")),),
+          (_path(m, "prompt", f"fp8-block-rows {structure}", run, **order("fp8-block-rows", structure)),))
     if device.type == "cuda":   # every launch once, at load: nothing compiles or allocates first inside a capture
         x = torch.zeros(m.decode_rows + 1, columns, dtype=torch.bfloat16, device=device)
-        for n in (1, m.decode_rows, m.decode_rows + 1):
-            _fp8_block_matmul(x[:n], m, None)
+        for n, prompt in ((1, False), (m.decode_rows, False), (m.decode_rows + 1, True)):
+            _fp8_block_matmul(x[:n], m, None, prompt)
     return m
 
 
-def _fp8_block_matmul(x, m, out_dtype):
+def _fp8_block_matmul(x, m, out_dtype, prompt):
     """y = x W^T of an fp8:block matrix: the rows quantized per FP8_BLOCK_GROUP, then its decode rows or prompt GEMM
     (the staged GEMM's activations in its visit order: the same codes and scales, each token's blocks of a visit one
     contiguous piece; on an RTX 5090 at 2,048 tokens 1.20x and 1.41x the plain order's speed on 5120 x 2560 and
     12288 x 5120, the GEMM's default tiles)."""
     import torch
+    from crit_plugins.device import prompt_job
     fb, table = m.fb, m.tensors["table"]
     n = x.shape[0]
-    staged = n > m.decode_rows and m.gemm == "staged"
+    staged = prompt and m.gemm == "staged"
     codes, scales = fb.quantize(x if x.dtype in (torch.float32, torch.bfloat16) else x.float(), FP8_BLOCK_GROUP,
                                 fb.AMAX, order=fb.VISIT if staged else fb.PLAIN)
-    if n <= m.decode_rows:
+    if not prompt:
         out = torch.empty(n, m.rows, dtype=torch.float32, device=x.device)
         fb.rows(table, m.row_jobs[n], m.rows, codes, scales, FP8_BLOCK_GROUP, out)
     else:
-        m.gemm_job.view(torch.int32)[2:3].fill_(n)
+        job = prompt_job(x.device, n)
         if m.gemm == "native":
             dtype = torch.float32 if out_dtype == torch.float32 else torch.bfloat16
             out = torch.empty(n, m.rows, dtype=dtype, device=x.device)
-            fb.gemm_native(table, m.gemm_job, m.rows, n, codes, scales, FP8_BLOCK_GROUP, out, mx=False)
+            fb.gemm_native(table, job, m.rows, n, codes, scales, FP8_BLOCK_GROUP, out, mx=False)
         else:
             out = torch.empty(n, m.rows, dtype=torch.float32, device=x.device)
-            fb.gemm_staged(table, m.gemm_job, m.rows, n, codes, scales, FP8_BLOCK_GROUP, out, order=fb.VISIT)
+            fb.gemm_staged(table, job, m.rows, n, codes, scales, FP8_BLOCK_GROUP, out, order=fb.VISIT)
     return out.to(out_dtype or torch.bfloat16)
 
 
@@ -462,46 +455,179 @@ def _runs(found, rows, columns, device):
     return runs
 
 
-def _finish(matrix, rows, device, tile, tile_rows, modules):
-    """The matrix with its decode rows capped at `rows` (the decode_rows option: calls of more rows are prompt rows),
-    on mma-rows' tile where `tile` (auto, mma) and the kernel take it (_tile_plan), and its invariant_rows:
-    the most rows a call takes with each row's bits those of the row alone; its Triton kernels compiled
-    (_warm_triton)."""
-    matrix.decode_rows = min(matrix.decode_rows, rows)
-    matrix.mma, matrix.tile_rows, matrix.modules = None, 0, modules
-    if getattr(matrix, "path", None) == "dot":
-        matrix.decode_rows = min(matrix.decode_rows, matrix.dot.DOT_ROWS)
-    if tile:
-        _tile_plan(matrix, device, tile_rows, tile in ("auto", "fp4", "crossover"))
-    matrix.gemv_rows = _crossover(matrix, device) if tile == "crossover" else 0
-    if matrix.gemv_rows:
-        matrix.path = "gemv_" + matrix.path
-    if getattr(matrix, "gemm", "provider") == "tile" and (
-            matrix.mma is None or getattr(matrix.mma, "mm_prompt", None) is None):
-        matrix.gemm = "provider"   # no decode tile for this matrix, or a kernel without the prompt tile: not exact
-    gemm = getattr(matrix, "gemm", "provider")
-    matrix.pinned = _pin(matrix, device) if gemm == "pinned_cublaslt" else None
-    matrix.native_gemm = _native_plan(matrix, device) if gemm in ("native", "pinned") else None
-    matrix.pin_rows = PIN_ROWS if gemm == "pinned" else None
-    if matrix.format == "int4_zp":
-        _int4_prompt_plan(matrix, device)
-    matrix.prompt_kernel = _prompt_kernel(matrix)
-    gemm = getattr(matrix, "gemm", "provider")
-    # A prompt row's bits the same at every prompt length (row_invariance prompt_rows), and those of the row decoded
-    # (prompt_exact): the fixed-tile, pinned (crit's in one configuration a shape, or cuBLASLt's pinned algorithms)
-    # and prompt-tile GEMMs keep them, cuBLAS(Lt)'s choice by the row count and the native GEMMs (the tuning's
-    # configuration by the token count) do not.
-    prompt_tile = matrix.prompt_kernel in ("mma-rows prompt-tile", "mma-rows fp4-prompt-tile")
-    matrix.prompt_invariant = gemm in ("fixed_tiles", "pinned", "pinned_cublaslt", "tile") or prompt_tile
-    matrix.prompt_exact = gemm == "tile" or (prompt_tile and matrix.mma is not None and not matrix.gemv_rows)
-    same = matrix.mma is not None and matrix.mma_acts["decode"] == matrix.mma_acts["prompt"]
-    matrix.invariant_rows = max(matrix.decode_rows, matrix.tile_rows) if same else matrix.decode_rows
-    if matrix.gemv_rows:   # a row's bits are the same in calls of up to the crossover, and in calls past it
-        matrix.invariant_rows = matrix.gemv_rows
+def _finish(m, device, gemv, decode_rows, tile_rows):
+    """The matrix with the kernels that take it, asked in order of preference (`gemv` for its decode rows, its gemm for
+    its prompt rows), the most rows a decode call takes (decode_rows: its kernel's, at most the option), its paths, and
+    every launch those can make run once."""
+    _gemvs(m, device, gemv)
+    # auto: FP8's 16-bit decode rows on the dot GEMV, one kernel for every decode row
+    dot = gemv == "auto" and m.format.startswith("fp8") and m.operands["decode"].activations == "bf16" and \
+        _dot_plan(m, device)
+    if gemv in ("auto", "mma", "fp4", "crossover") and not dot:
+        _tile_plan(m, device, tile_rows, codes=gemv != "mma")
+    m.decode_rows = min(m.gemv_takes if m.mma is None else TILE_ROWS, decode_rows)
+    if gemv == "crossover":
+        rows = _crossover(m, device)
+        # Core makes decode calls of up to DECODE_ROWS rows, so past a lower crossover a row's kernel, and with it its
+        # bits, would follow the rows beside it: for an engine that asks nothing of its decode rows' bits
+        m.gemv_rows = rows if rows >= DECODE_ROWS or allows("decode", "repeatable") else 0
+    if m.gemm == "tile" and getattr(m.mma, "mm_prompt", None) is None:
+        m.gemm = "provider"   # no decode tile for this matrix, or a kernel without the prompt tile
+    if m.gemm == "pinned_cublaslt":
+        m.pinned = _pin(m, device)
+    elif m.gemm in ("native", "pinned"):
+        m.native_gemm = _native_plan(m, device)
+        m.pin_rows = PIN_ROWS if m.gemm == "pinned" else None
+        m.chunks = _fp8_chunks(m, device) if m.gemm == "native" and m.prompt == "fp8" else None
+    if m.format == "int4_zp":
+        _int4_prompt_plan(m, device)
+    prompt = _prompt_paths(m)
+    _take(m, _decode_paths(m, prompt[-1]), prompt)
     if device.type == "cuda":
-        _warm_triton(matrix)
-        _warm_paths(matrix)
-    return matrix
+        _warm_triton(m)
+        _warm_paths(m)
+    return m
+
+
+def _gemvs(m, device, gemv):
+    """decode-gemv's GEMV for the decode rows the tile does not take: its CUDA one (m.native: of an FP8 or MXFP8 matrix
+    whatever `gemv` says, else unless it says triton, for K a multiple of 8 in BF16, of 32 in NVFP4 and in an INT4
+    group), or of a weight-only NVFP4 matrix the Triton one."""
+    from . import device_nvfp4
+    past = {"bf16": m.columns % 8, "nvfp4": m.columns % 32, "int4_zp": (m.group or 0) % 32}.get(m.format)
+    if past is None or (past == 0 and gemv != "triton"):
+        m.native = device_nvfp4.native(device)
+    if m.native is None and m.format == "nvfp4" and m.activations == "bf16":
+        m.triton = device_nvfp4.triton(device)
+        m.gemv_takes = GEMV_ROWS if m.triton is None else TRITON_ROWS
+
+
+def _take(m, decode, prompt):
+    """The matrix with its paths, and what follows from them: the most rows of a decode call whose rows keep the bits of
+    the row alone (call_rows), of a call in either phase (invariant_rows: past a decode call where the tile takes
+    short prompt calls with the decode rows' arithmetic), and the level of each phase's rows (levels)."""
+    m.paths = {"decode": tuple(_as_given(path, m) for path in decode),
+               "prompt": tuple(_as_given(path, m) for path in prompt)}
+    m.call_rows = m.invariant_rows = alike(decode, m.decode_rows)
+    if m.tile_rows and not m.gemv_rows and prompt[0].arithmetic == decode[-1].arithmetic:
+        m.invariant_rows = max(m.call_rows, m.tile_rows)
+    m.levels = levels(m.paths, m.call_rows)
+
+
+def _path(m, phase, kernel, run, rows=None, form=None, **how):
+    """A Path of the matrix for the phase's rows, multiplying what the phase does in the order `how` names."""
+    return Path(kernel, m.operands[phase]._replace(**how), run, rows, form)
+
+
+def _decode_paths(m, prompt):
+    """The decode rows' paths: mma-rows' tile, with a GEMV before it for the short calls gemv crossover gives one; a
+    GEMV alone where the tile does not take the matrix."""
+    tile = () if m.mma is None else (_tile_path(m, "decode", m.decode_rows),)
+    return tile if tile and not m.gemv_rows else (_gemv_path(m, prompt), *tile)
+
+
+def _gemv_path(m, prompt):
+    """The GEMV of the decode rows off the tile. Without a kernel, 16-bit rows go through torch one at a time, and
+    quantized ones one a call through the prompt rows' GEMM (`prompt`, their path at any length)."""
+    way = partial(_path, m, "decode", rows=m.gemv_rows or m.decode_rows)
+    if m.dot is not None:
+        return way("dot", _dot_rows, **order("decode-gemv", "gemv-triton", "dot", *m.dot_plan))
+    if m.native is not None:
+        return way("gemv", GEMV_RUNS[m.format], **order("decode-gemv", "gemv-cuda"))
+    if m.triton is not None:
+        return way("triton", GEMV_RUNS[m.format], **order("decode-gemv", "gemv-triton"))
+    if m.operands["decode"].activations in ("fp8", "nvfp4"):
+        return one_row_a_call(prompt, "cublaslt")
+    return way("torch", GEMV_RUNS[m.format], order=("torch", "decode"))
+
+
+# mma-rows' activations -> its decode tile's structure for them, and the path's name in the facts
+TILES = {"nvfp4_mma": ("fp4-tile", "mma_fp4"), "fp8_mma": ("fp8-tile", "mma_fp8")}
+TILE_KERNELS = ("mma", *(kernel for _, kernel in TILES.values()))
+
+
+def _tile_path(m, phase, rows):
+    acts = m.mma_acts[phase]
+    structure, kernel = TILES.get(acts, ("decode-tile", "mma"))
+    return _path(m, phase, kernel, partial(_tile, phase=phase), rows, _form(m, acts),
+                 **order("mma-rows", structure, m.splits))
+
+
+def _prompt_paths(m):
+    """The prompt rows' paths: the tile for calls of up to tile_rows rows, then the matrix's prompt GEMM."""
+    return ((_tile_path(m, "prompt", m.tile_rows),) if m.tile_rows else ()) + (_prompt_gemm(m),)
+
+
+def _prompt_gemm(m):
+    """The path of prompt calls of any length: the matrix's prompt GEMM (GEMMS), by what its rows multiply."""
+    way = partial(_path, m, "prompt")
+    rows = m.operands["prompt"]
+    if m.format == "int4_zp":
+        if m.prompt_tile is None:
+            return way("torch", _int4_prompt_values)
+        return way("mma-rows prompt-tile", _int4_prompt_tile, **order("mma-rows", "prompt-tile", m.prompt_tile[1]))
+    if m.gemm == "tile":
+        acts = m.mma_acts["decode"]
+        structure = "fp4-prompt-tile" if acts == "nvfp4_mma" else "prompt-tile"
+        return way(f"mma-rows {structure}", _prompt_tile, form=_form(m, acts), **order("mma-rows", structure, m.splits))
+    if m.native_gemm is not None:
+        kernel = NATIVE_KERNELS[m.native_gemm["kind"]]
+        form = NATIVE_FORM if m.native_gemm["kind"] == "fp8_rows" else None
+        if m.pin_rows:   # one configuration a shape, launched as for so many rows whatever the call's
+            return way(kernel + " pinned", _native_rows, m.pin_rows, form, order=(kernel, "as for", m.pin_rows))
+        return way(kernel, _native_rows, form=form)
+    if rows.sums == "fp16":
+        return way("provider", _fp16_rows)
+    if rows.weights == "fp8_rows":
+        return way("provider", _fp8_provider_rows) if m.chunks is None else \
+            way("fp8-block-rows gemm-native-channel", _fp8_native_rows)
+    if rows.activations in ("bf16", "mxfp8"):
+        return _sixteen_bit_gemm(m, way)
+    fp8 = rows.activations == "fp8"
+    if m.pinned is not None:
+        return way("pinned-gemm", _pinned_rows, **order("pinned-gemm", "lt-fp8" if fp8 else "lt-block"))
+    provider = way("provider", _scaled_fp8 if fp8 else _scaled_nvfp4)
+    # pinned: a matrix whose GEMM is not here still keeps each prompt row's bits its own
+    return one_row_a_call(provider, "provider, one row a call") if m.gemm.startswith("pinned") else provider
+
+
+def _sixteen_bit_gemm(m, way):
+    """The prompt GEMM of a matrix that multiplies 16-bit values, a BF16 one's as stored or another's decoded a chunk of
+    rows at a time (_sixteen_bit_rows): fixed-tile-gemm's under native (its CUDA GEMM with K split, the order following
+    the call), pinned (without the split) and fixed_tiles (its Triton GEMM), pinned-gemm's, or the provider's. Where the
+    kernel is not here, a prompt GEMM that keeps a row's bits its own multiplies one row at a time."""
+    structure = {"native": "cuda-mm-split", "pinned": "cuda-mm", "fixed_tiles": "mm"}.get(m.gemm)
+    if structure is not None and m.modules["tiles"] is not None:
+        m.tiles = {"split": m.gemm == "native", "cuda": m.gemm != "fixed_tiles"}
+        kernel, multiply, how = "fixed-tile-gemm", _tiles_gemm, order("fixed-tile-gemm", structure)
+    elif m.gemm in ("pinned", "fixed_tiles"):
+        kernel, multiply, how = "torch, one row a call", _row_gemm, {"order": ("torch", "one row a call")}
+    elif m.pinned is not None:
+        kernel, multiply, how = "pinned-gemm", _pinned_gemm, order("pinned-gemm", "lt-dense")
+    elif m.gemm == "pinned_cublaslt":
+        kernel, multiply, how = "provider, one row a call", _row_gemm, {"order": ("torch", "one row a call")}
+    else:
+        kernel, multiply, how = "provider", _bf16_gemm, {}
+    return way(kernel, partial(_sixteen_bit_rows, multiply=multiply), **how)
+
+
+def _as_given(path, m):
+    """`path` over the rows as the slot's caller gives them: an INT4 matrix's put in its stored order (act order), MXFP8
+    activations made their values (an E4M3 code times a power of two: exact in BF16) but for the native GEMM, which
+    quantizes them itself (the same codes)."""
+    if m.perm is not None:
+        return path._replace(run=partial(_in_stored_order, path.run))
+    if path.arithmetic.activations == "mxfp8" and path.run is not _native_rows:
+        return path._replace(run=partial(_as_values, path.run))
+    return path
+
+
+def _in_stored_order(run, x, m, out_dtype, **hook):
+    return run(x.index_select(1, m.perm), m, out_dtype, **hook)
+
+
+def _as_values(run, x, m, out_dtype, **hook):
+    return run(mx_values(x, m.modules["fp8_native"]), m, out_dtype, **hook)
 
 
 # The Triton launches warmed in this process, by what selects their compiled specialization.
@@ -513,11 +639,11 @@ def _warm_triton(m):
     calls will meet, so no request JIT-compiles one (and a captured chunk or round can hold them): the fixed-tile
     prompt GEMM over the widths it multiplies (the matrix's chunks, or the matrix), for each tile it picks and row
     counts divisible by 16 or not, into FP32 and the activations' dtype; the Triton GEMV at each row count it takes
-    (its tile autotuned per shape). The prompt decoders are warmed with the weight-only matrices (_warm_decoders);
+    (its tile autotuned per shape). The prompt decoders are compiled with the matrix's own paths (_warm_paths);
     mma-rows and decode-gemv's CUDA GEMVs are compiled ahead of time, cuBLASLt picks its kernels without compiling."""
     import torch
     from . import device_nvfp4
-    if _sixteen_bit(m) and _fixed_tiles(m) and m.modules["tiles"] is not None:
+    if m.tiles is not None:
         dtype = torch.bfloat16   # fixed-tile prompt GEMMs take BF16 rows
         weight = m.tensors["weight"] if m.format == "bf16" else None
         device = weight.device if weight is not None else next(t.device for t in m.tensors.values()
@@ -533,15 +659,15 @@ def _warm_triton(m):
             for rows in sorted({17, 32, 33, 96, 97, 112, max(17, first), max(32, first + 15)}):
                 big = -(-rows // 128) * columns >= 2 * sms
                 for out in (torch.float32, dtype):
-                    key = ("mm", width, m.columns, rows % 16 == 0, big, out, dtype, _split(m), _cuda(m), rows <= 32,
+                    key = ("mm", width, m.columns, rows % 16 == 0, big, out, dtype, *m.tiles.values(), rows <= 32,
                            rows <= 96)
                     if key in _WARMED:
                         continue
                     dense = weight if weight is not None else space[:width * m.columns].view(width, m.columns)
                     x = torch.zeros(rows, m.columns, dtype=dtype, device=dense.device)
-                    device_nvfp4.mm(x, dense, out, module=m.modules["tiles"], split=_split(m), cuda=_cuda(m))
+                    _tiles_gemm(x, dense, out, m)
                     _WARMED.add(key)
-    if getattr(m, "triton", None) is not None:
+    if m.triton is not None:
         t = m.tensors
         for rows in range(1, TRITON_ROWS + 1):
             for out in (torch.float32, torch.bfloat16):
@@ -559,66 +685,63 @@ WARM_ROWS = (65, 100, 128, 129, 200, 256, 384, 512, 768, 1024, 1536, 2048)
 
 
 def _warm_paths(m):
-    """Every call path of the matrix run once at load on zero activations: decode rows at every count it takes (the
-    tile's or the GEMVs' instances), the tile's prompt counts, and the prompt route over WARM_ROWS, into its default
-    output and FP32, so a request meets no first use (a Triton compile, cuBLAS/cuBLASLt picking and loading a kernel
-    for a shape, a CUDA module loaded on its first launch). Matrices of the same shape and arithmetic warm once."""
+    """Every call path of the matrix run once at load on zero activations: decode rows at every count a GEMV takes and at
+    the longer ones of the tile, the tile's prompt counts, and the prompt route over WARM_ROWS, into its default output
+    and FP32, so a request meets no first use (a Triton compile, cuBLAS/cuBLASLt picking and loading a kernel for a
+    shape, a CUDA module loaded on its first launch). Matrices of the same shape and arithmetic warm once."""
     import torch
-    key = (m.format, m.activations, getattr(m, "decode", None), getattr(m, "prompt", None), getattr(m, "gemm", None),
-           m.rows, m.columns, m.decode_rows, m.tile_rows, getattr(m, "path", None), getattr(m, "mma_plan", None),
-           tuple((a, b) for a, b, _ in (getattr(m, "runs", None) or ())))
+    key = (m.format, m.rows, m.columns, m.decode_rows, tuple((a, b) for a, b, _ in m.runs or ()),
+           *((phase, path.kernel, path.arithmetic, path.rows) for phase, paths in m.paths.items() for path in paths))
     if ("paths",) + key in _WARMED:
         return
     device = next(t.device for t in m.tensors.values() if isinstance(t, torch.Tensor))
-    counts = sorted(set(range(1, m.decode_rows + 1)) | {r for r in (17, 32, 33, 48, 64) if r <= m.tile_rows}
-                    | {r for r in WARM_ROWS if r > max(m.decode_rows, m.tile_rows)})
-    x = torch.zeros(counts[-1], m.columns, dtype=torch.bfloat16, device=device)
-    for rows in counts:
+    longer = (PROMPT_ROWS, 32, 33, 48, 64)
+    calls = [(rows, False) for rows in range(1, m.decode_rows + 1) if rows <= GEMV_ROWS or rows in longer]
+    calls += [(rows, True) for rows in longer if rows <= m.tile_rows]
+    calls += [(rows, True) for rows in WARM_ROWS if rows > m.tile_rows]
+    x = torch.zeros(max(rows for rows, _ in calls), m.columns, dtype=torch.bfloat16, device=device)
+    for rows, prompt in calls:
         for out in (None, torch.float32):
-            matmul(x[:rows], m, out)
+            matmul(x[:rows], m, out, prompt=prompt)
     _WARMED.add(("paths",) + key)
 
 
-def _tile_plan(matrix, device, tile_rows, fp4):
-    """Decode rows (and prompt rows up to tile_rows where the prompt arithmetic is the tile's) through mma-rows: every
-    value exact in BF16 and FP32 sums, the prompt rows' quantized activations (decode prompt) or 16-bit ones, a sum's
-    order fixed by the matrix and the device (mma-rows' plan, its K splits bounded by the shared partial buffer). With
-    `fp4` (gemv auto), W4A4 decode rows (decode prompt) go on the block-scaled FP4 MMA where the device has it
-    (mma-rows' nvfp4_mma: the activations' and the weights' E2M1 codes with their block scales, FP32 sums; K a
-    multiple of 128), one plan for every decode row count, and the tile then takes no prompt rows."""
-    module = matrix.modules["quantize"]
-    if module is None or not module.eligible(matrix.rows, matrix.columns):
+# The activations whose rows mma-rows multiplies as codes, on the instruction for them where the device has it: the
+# same quantized rows as the BF16 tile's, in a sum's order of their own (mma-rows' ACTS, TILES).
+CODES = {"nvfp4": ("nvfp4_mma", "fp4_mma"), "fp8_rows": ("fp8_mma", "fp8_mma")}
+
+
+def _tile_plan(m, device, tile_rows, codes):
+    """mma-rows for the decode rows (and the prompt rows up to tile_rows where the prompt arithmetic is the tile's),
+    where the kernel is here and takes the matrix: FP32 sums of the prompt rows' quantized activations (decode prompt)
+    or 16-bit ones, every value exact in BF16, in the matrix's own order (m.splits: mma-rows' order_splits). With
+    `codes` quantized rows go as codes on the FP4 MMA (W4A4; K a multiple of 128) or the FP8 MMA (W8A8) where the device
+    has it: CODES. Prompt rows that keep their decode rows' bits (gemm tile) hold W8A8 to the BF16 tile, whose sums its
+    prompt tile has."""
+    module = m.modules["quantize"]
+    if module is None or not module.eligible(m.rows, m.columns):
         return
-    weights = matrix.format if matrix.format in ("bf16", "mxfp8", "int4_zp") else "fp8" \
-        if matrix.format.startswith("fp8") else "nvfp4"
-    if weights == "int4_zp" and (matrix.group % 32 or matrix.columns % matrix.group):
+    weights = m.format.split(":")[0]   # mma-rows' names
+    if weights == "int4_zp" and (m.group % 32 or m.columns % m.group):
         return
-    quantized = (weights == "fp8" and matrix.activations == "fp8") or (weights == "nvfp4" and matrix.activations == "nvfp4")
-    prompt = ("fp8_rows" if weights == "fp8" else "nvfp4") if quantized else "bf16"
-    decode = prompt if matrix.decode == "prompt" else "bf16"
-    fp4 = fp4 and decode == "nvfp4" and matrix.columns % getattr(module, "FP4_STEP", 1 << 30) == 0 and \
-        module.fp4_mma(device)
-    if fp4:
-        decode = "nvfp4_mma"
-    if "bf16" != prompt and max(module.scratch_bytes(TILE_ROWS, matrix.columns),
-                                module.scratch_bytes(TILE_ROWS, matrix.columns, "nvfp4_mma") if fp4 else 0) \
+    prompt = {"fp8": "fp8_rows", "nvfp4": "nvfp4"}.get(m.activations, "bf16")   # MXFP8's own are 16-bit values here
+    decode = prompt if m.decode == "prompt" else "bf16"
+    if codes and decode in CODES and (decode == "nvfp4" and m.columns % module.FP4_STEP == 0 or
+                                      decode == "fp8_rows" and m.gemm != "tile"):
+        acts, there = CODES[decode]
+        decode = acts if getattr(module, there)(device) else decode
+    if prompt != "bf16" and max(module.scratch_bytes(TILE_ROWS, m.columns, acts) for acts in (prompt, decode)) \
             > SCRATCH_BYTES:
         return
-    groups, warps, splits = module.plan(matrix.rows, matrix.columns, weights, device,
-                                        acts="nvfp4_mma" if fp4 else "bf16")
-    while splits > 1 and module.partial_elements(TILE_ROWS, matrix.rows, splits) * 4 > PARTIAL_BYTES:
-        splits -= 1
-    if module.row_tiles(matrix.rows, 1, warps) > COUNTERS:
-        return
-    matrix.mma, matrix.mma_plan, matrix.mma_weights = module, (groups, warps, splits), weights
-    matrix.mma_acts = {"decode": decode, "prompt": prompt}
-    weight_only_other = weights == "nvfp4" and not quantized and getattr(matrix, "prompt", "bf16") != "bf16"
-    fixed = getattr(matrix, "gemm", "provider") in ("fixed_tiles", "pinned", "pinned_cublaslt", "tile")
+    m.mma, m.mma_weights = module, weights
+    m.splits = module.order_splits(m.rows, m.columns, weights, decode)
+    m.mma_acts = {"decode": decode, "prompt": decode if decode in TILES else prompt}
     if tile_rows == "auto":
-        tile_rows = AUTO_TILES["bf16" if weights == "bf16" else "w8a8" if prompt == "fp8_rows" else
-                               "w4a4" if prompt == "nvfp4" else "weight_only"]
-    matrix.tile_rows = 0 if weight_only_other or fixed or fp4 or weights == "int4_zp" else tile_rows
-    matrix.path = "mma_fp4" if fp4 else "mma"
+        tile_rows = AUTO_TILES["bf16" if weights == "bf16" else {"fp8_rows": "w8a8", "nvfp4": "w4a4"}.get(
+            prompt, "weight_only")]
+    own_way = m.gemm in ("fixed_tiles", "pinned", "pinned_cublaslt", "tile") or m.prompt != "bf16" or \
+        weights == "int4_zp"
+    m.tile_rows = 0 if own_way else tile_rows
 
 
 # gemv crossover: the decode GEMVs' structure in decode-gemv's sweep report (gemv-cuda, keyed by the same weights
@@ -662,15 +785,13 @@ def _crossover(m, device):
     0 (the tile for every decode call) where the matrix is not on the tile or has no CUDA GEMV here, where its decode
     rows take quantized activations (the GEMV's then go through torch's quantizer first, which the reports do not
     time), or where either report lacks the shape."""
-    if m.mma is None or getattr(m, "native", None) is None or m.mma_acts["decode"] != "bf16":
+    if m.mma is None or m.native is None or m.mma_acts["decode"] != "bf16":
         return 0
-    fmt = "fp8" if m.format.startswith("fp8") else m.format
-    gemv = _times(_report("decode-gemv"), GEMV_STRUCTURE, {"weights": TILE_WEIGHTS[fmt], "N": m.rows, "K": m.columns},
-                  device)
-    tile = _times(_report("mma-rows"), "decode-tile", {"weights": TILE_WEIGHTS[fmt], "N": m.rows, "K": m.columns},
-                  device)
+    key = {"weights": TILE_WEIGHTS[m.mma_weights], "N": m.rows, "K": m.columns}
+    gemv = _times(_report("decode-gemv"), GEMV_STRUCTURE, key, device)
+    tile = _times(_report("mma-rows"), "decode-tile", key, device)
     from crit_kernels import select
-    return select.crossover(gemv, tile, m.decode_rows)
+    return select.crossover(gemv, tile, min(m.decode_rows, GEMV_ROWS))
 
 
 def _dot_plan(m, device):
@@ -688,7 +809,7 @@ def _dot_plan(m, device):
     bn, bk, warps, split = module.fp8_dot_tile(m.rows, m.columns, sms)
     while split > 1 and module.dot_partial_elements(GEMV_ROWS, m.rows, split) * 4 > PARTIAL_BYTES:
         split //= 2
-    m.dot, m.dot_plan, m.path = module, (bn, bk, warps, split), "dot"
+    m.dot, m.dot_plan, m.gemv_takes = module, (bn, bk, warps, split), min(m.gemv_takes, module.DOT_ROWS)
     return True
 
 
@@ -721,7 +842,7 @@ def _pin(m, device):
     if m.format == "bf16":
         return {torch_dtype: get(fmt, m.rows, (t["weight"], None))
                 for torch_dtype, fmt in ((None, "bf16:bf16"), ("fp32", "bf16:fp32"))}
-    if m.format == "mxfp8" or (m.format.startswith("fp8") and m.activations == "bf16") or m.activations == "bf16":
+    if m.activations in ("bf16", "mxfp8"):   # decoded to 16-bit values a chunk of rows at a time
         return {n1 - n0: get("bf16:fp32", n1 - n0) for n0, n1 in row_chunks(m)}
     if m.format.startswith("fp8"):   # cuBLASLt lists no split-K-free algorithm with row scales: they go after
         return {"fp32": get("fp8e4m3:fp32", m.rows, (t["weight"], None))}
@@ -732,18 +853,12 @@ def _pin(m, device):
 
 
 def _native_kind(m):
-    """Which native prompt GEMM a matrix's prompt rows take with gemm native: fp8_rows (W8A8 FP8 matrices, each
-    activation row in E4M3 by its own scale as the provider path quantizes it: fp8-block-rows' generic path, the
-    32-element block sums of e4m3 MMAs times both scales on the CUDA cores), mx (MXFP8 matrices with MXFP8 activations:
-    fp8-block-rows' block-scaled kind::mxf8f6f4 MMAs on sm_120a), nvfp4 (W4A4 NVFP4 matrices: int-block-experts'
-    block-scaled kind::mxf4nvf4 MMAs), or None (the matrix's other prompt paths)."""
-    if m.format.startswith("fp8") and m.activations == "fp8":
-        return "fp8_rows"
-    if m.format == "mxfp8" and m.activations == "mxfp8":
-        return "mx"
-    if m.format == "nvfp4" and m.activations == "nvfp4":
-        return "nvfp4"
-    return None
+    """Which native prompt GEMM a matrix's prompt rows take with gemm native, its key in NATIVE_KERNELS: fp8_rows (W8A8
+    FP8 matrices, each activation row in E4M3 by its own scale as the provider path quantizes it: fp8-block-rows'
+    generic path, the 32-element block sums of e4m3 MMAs times both scales on the CUDA cores), mx (MXFP8 matrices with
+    MXFP8 activations: fp8-block-rows' block-scaled kind::mxf8f6f4 MMAs on sm_120a), nvfp4 (W4A4 NVFP4 matrices:
+    int-block-experts' block-scaled kind::mxf4nvf4 MMAs), or None (the matrix's other prompt paths)."""
+    return {"fp8": "fp8_rows", "mxfp8": "mx", "nvfp4": "nvfp4"}.get(m.activations)
 
 
 NATIVE_KERNELS = {"fp8_rows": "fp8-block-rows gemm-native", "mx": "fp8-block-rows gemm-native",
@@ -753,26 +868,24 @@ NATIVE_KERNELS = {"fp8_rows": "fp8-block-rows gemm-native", "mx": "fp8-block-row
 def _native_plan(m, device):
     """The matrix's native prompt GEMM (gemm native, _native_kind), or None where its kernel is not here or does not
     take the matrix (the provider path then serves, the same arithmetic in cuBLASLt's order): {kind, module, table
-    (the kernel's matrix table, holding the tensors' pointers: the matrix keeps them), jobs (one GemmJob, its count
-    written a call), ...}. Not the declared order and not row invariant: the tensor cores sum a CTA tile's blocks in
-    their own order, which the tuning and the prompt's length choose. W4A4's E4M3 block scales are read row major,
-    which the matrix keeps tiled (for cuBLASLt and the decode kernels): each call copies them into the shared
-    workspace first (an eighth of the codes' bytes), so matrices whose scales outgrow it keep the provider path; a
-    build with NATIVE_TILED_SCALES reads both scales tiled instead (no copy), and with NATIVE_COLUMN_SCALES takes
-    stacked matrices' inverse global scales as column scales."""
+    (the kernel's matrix table, holding the tensors' pointers: the matrix keeps them), ...}. Not the declared order
+    and not row invariant: the tensor cores sum a CTA tile's blocks in their own order, which the tuning and the
+    prompt's length choose. W4A4's E4M3 block scales are read row major, which the matrix keeps tiled (for cuBLASLt
+    and the decode kernels): each call copies them into the shared workspace first (an eighth of the codes' bytes), so
+    matrices whose scales outgrow it keep the provider path; a build with NATIVE_TILED_SCALES reads both scales tiled
+    instead (no copy), and with NATIVE_COLUMN_SCALES takes stacked matrices' inverse global scales as column scales."""
     import torch
     kind, t = _native_kind(m), m.tensors
     module = m.modules["fp4_native" if kind == "nvfp4" else "fp8_native"] if kind else None
     if module is None or m.columns % (64 if kind == "nvfp4" else 32):
         return None
-    jobs = torch.zeros(3, dtype=torch.int32, device=device)   # GemmJob: matrix 0, first row 0, count
     if kind == "fp8_rows":
         scales = t["scale"].reshape(m.rows, 1).contiguous()
         table = module.matrix_table([(t["weight"].view(torch.uint8), scales, 1, m.columns, 1.0)], device)
-        return {"kind": kind, "module": module, "table": table, "jobs": jobs, "keep": scales, "mx": False}
+        return {"kind": kind, "module": module, "table": table, "keep": scales, "mx": False}
     if kind == "mx":
         table = module.matrix_table([(t["weight"].view(torch.uint8), t["scale"], 1, MX_GROUP, 1.0)], device)
-        return {"kind": kind, "module": module, "table": table, "jobs": jobs, "mx": m.columns % 128 == 0}
+        return {"kind": kind, "module": module, "table": table, "mx": m.columns % 128 == 0}
     blocks = m.columns // 16
     tiles = math.ceil(m.rows / 128)
     inverse = t["inverse_rows"]
@@ -783,7 +896,7 @@ def _native_plan(m, device):
         columns = getattr(module, "NATIVE_COLUMN_SCALES", False) and not one
         table = module.matrix_table([(t["codes"], t["scale"].view(torch.uint8),
                                       0.25 * float(inverse[0]) if one else 0.25, False)], device)
-        return {"kind": kind, "module": module, "table": table, "jobs": jobs, "mx": True, "rows_inverse": not one,
+        return {"kind": kind, "module": module, "table": table, "mx": True, "rows_inverse": not one,
                 "tiled": module.TILED_ACTS | module.TILED_WEIGHTS, "columns": inverse if columns else None}
     if tiles * 128 * blocks > WORKSPACE_BYTES:
         return None
@@ -797,7 +910,7 @@ def _native_plan(m, device):
     # representation); one inverse global scale for every row goes in it too, each row's own (stacked matrices) on
     # the FP32 output.
     table = module.matrix_table([(t["codes"], rows, 0.25 * float(inverse[0]) if one else 0.25, False)], device)
-    return {"kind": kind, "module": module, "table": table, "jobs": jobs, "permuted": tiled, "target": target,
+    return {"kind": kind, "module": module, "table": table, "permuted": tiled, "target": target,
             "mx": True, "rows_inverse": not one, "tiled": 0, "columns": None}
 
 
@@ -805,175 +918,72 @@ def _native_rows(x, m, out_dtype):
     """Prompt rows through the matrix's native GEMM (_native_plan) into FP32, then out_dtype (BF16 by default): FP8
     rows quantized by the provider path's quantizer (each row in E4M3 by its own scale), MXFP8 rows by fp8-block-rows'
     MXFP8 quantizer (group 32), NVFP4 rows by mma-rows' quantizer at the input scale (the decode rows'); each row's global
-    scale (1 / its matrix's, stacked matrices' own) on the FP32 sums."""
+    scale (1 / its matrix's, stacked matrices' own) on the FP32 sums. Pinned, every launch is configured as for pin_rows
+    rows, the most a call then takes (its path's rows)."""
     import torch
+    from crit_plugins.device import prompt_job
     p, t = m.native_gemm, m.tensors
     tokens = x.shape[0]
-    pin = getattr(m, "pin_rows", None)
-    if pin and tokens > pin:   # pinned: pieces of PIN_ROWS rows, each row's bits its own
-        return torch.cat([_native_rows(x[r:r + pin], m, out_dtype) for r in range(0, tokens, pin)])
-    bound = pin or tokens      # the launch's token bound: the configuration's lookup and the grid
+    bound = m.pin_rows or tokens   # the launch's token bound: the configuration's lookup and the grid
     # BF16 out straight from the GEMM's epilogue (the FP32 sums rounded once, no cast after) where the build has it
     # and nothing multiplies the sums after (stacked W4A4 matrices' own inverse global scales do)
     direct = (out_dtype in (None, torch.bfloat16) and getattr(p["module"], "NATIVE_BF16_OUT", False)
               and (not p.get("rows_inverse") or p.get("columns") is not None))
     out = torch.empty(tokens, m.rows, dtype=torch.bfloat16 if direct else torch.float32, device=x.device)
-    p["jobs"][2:3].fill_(tokens)
-    jobs = p["jobs"].view(torch.uint8)
+    job = prompt_job(x.device, tokens)
     if p["kind"] == "fp8_rows":
         from crit_plugins.quantized import carried
         found = carried(x, NATIVE_FORM)   # from the kernel that made the rows (activation_form), or quantized here
         q, row_scale = quantized_fp8_rows(x, m.modules["quantize"]) if found is None else found
-        p["module"].gemm_native(p["table"], jobs, m.rows, bound, q.view(torch.uint8), row_scale.reshape(tokens, 1),
+        p["module"].gemm_native(p["table"], job, m.rows, bound, q.view(torch.uint8), row_scale.reshape(tokens, 1),
                                 m.columns, out, mx=False)
     elif p["kind"] == "mx":
         codes, scales = p["module"].quantize(_mx_input(x), MX_GROUP, p["module"].MX)
-        p["module"].gemm_native(p["table"], jobs, m.rows, bound, codes, scales, MX_GROUP, out, mx=p["mx"])
+        p["module"].gemm_native(p["table"], job, m.rows, bound, codes, scales, MX_GROUP, out, mx=p["mx"])
     else:
         # The decode rows' and the provider path's NVFP4 activations (mma-rows' quantizer, nvfp4_rows' bits; the
         # kernel's own quantize_nvfp4 rounds some blocks to other codes), their scales in the tiled layout.
         codes, blocked = quantized_nvfp4_rows(x, t["input_scale"], m.modules["quantize"])
         if p["tiled"]:   # read tiled by the kernel, with the matrix's own tiled scales
-            p["module"].gemm_native(p["table"], jobs, m.rows, bound, codes.view(torch.uint8), blocked.view(torch.uint8),
+            p["module"].gemm_native(p["table"], job, m.rows, bound, codes.view(torch.uint8), blocked.view(torch.uint8),
                                     t["input_scale"], out, int4=False, col_scale=p["columns"], tiled=p["tiled"])
         else:            # an older build: both scales row major (the matrix's copied into the workspace a call)
             p["target"].copy_(p["permuted"])
             tiles, blocks = math.ceil(tokens / 128), m.columns // 16
             scales = blocked.view(torch.uint8).view(tiles, blocks // 4, 32, 4, 4).permute(0, 3, 2, 1, 4) \
                 .reshape(tiles * 128, blocks)[:tokens]
-            p["module"].gemm_native(p["table"], jobs, m.rows, bound, codes.view(torch.uint8), scales,
+            p["module"].gemm_native(p["table"], job, m.rows, bound, codes.view(torch.uint8), scales,
                                     t["input_scale"], out, int4=False)
         if p["rows_inverse"] and p["columns"] is None:
             out.mul_(t["inverse_rows"][None, :])
     return out if direct else _out(out, out_dtype)
 
 
-def _mx_input(x):
-    import torch
-    return x if x.dtype in (torch.bfloat16, torch.float32) and x.is_contiguous() else x.to(torch.bfloat16).contiguous()
-
-
-def mx_codes(x):
-    """MXFP8 activation codes in torch, fp8-block-rows' quantize(kind=MX) at group 32 bit for bit: per 32 inputs the
-    shared scale 2^(floor(log2 amax) - 8) (clamped to 2^-127 .. 2^127; 1 for an all-zero group) and E4M3 codes of
-    value / scale, round to nearest even, saturating: (codes float8_e4m3fn [rows][cols], scales FP32 [rows][cols / 32])."""
-    import torch
-    v = x.float().reshape(x.shape[0], -1, MX_GROUP)
-    amax = v.abs().amax(-1)
-    _, e = torch.frexp(amax)
-    shared = torch.where(amax > 0, e - 9, torch.zeros_like(e)).clamp(-127, 127)
-    scale = torch.ldexp(torch.ones_like(amax), shared)
-    codes = (v / scale[..., None]).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
-    return codes.reshape(x.shape), scale
-
-
-def mx_values(x, module=None):
-    """Activation rows as MXFP8 values in BF16 (an E4M3 code times its group's power of two: exact), from
-    fp8-block-rows' quantizer (module) where it is here, else from mx_codes (the same bits)."""
-    import torch
-    if module is not None and x.is_cuda:
-        if hasattr(module, "quantized_values"):   # the values in one launch (a decode call makes them every time)
-            return module.quantized_values(_mx_input(x), MX_GROUP, module.MX)
-        codes, scale = module.quantize(_mx_input(x), MX_GROUP, module.MX)
-        codes = codes.view(torch.float8_e4m3fn)
-    else:
-        codes, scale = mx_codes(x)
-    values = codes.float().reshape(x.shape[0], -1, MX_GROUP) * scale[..., None]
-    return values.reshape(x.shape).to(torch.bfloat16)
-
-
-# ------------------------------------------------------------------------------------------------------ INT4 (AWQ, GPTQ)
-
-AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)   # nibble p of an AWQ word holds element AWQ_ORDER[p] (along the outputs)
-
-
-def _nibbles(words, order=None):
-    """int32 words [..., j] -> values 0..15 [..., 8 j + e], nibble p holding element order[p] (in sequence without)."""
-    import torch
-    w = words.to(torch.int64) & 0xFFFFFFFF
-    parts = [(w >> (4 * p)) & 15 for p in range(8)]
-    if order is not None:
-        placed = [None] * 8
-        for p, e in enumerate(order):
-            placed[e] = parts[p]
-        parts = placed
-    return torch.stack(parts, -1).reshape(*words.shape[:-1], -1)
-
-
-def repack_int4(tensors, format, device):
-    """An AWQ or GPTQ matrix's tensors in crit's INT4 rows, exactly: (codes uint8 [out][in / 2] (element 2i in the
-    low nibble of byte i), scales FP16 [out][in / group], zeros uint8 [out][in / group], group, perm int64 [in] or
-    None: with GPTQ's act order the inputs sorted by group (stable), a row's input k the checkpoint's input
-    perm[k]). decode-gemv's repack_awq / repack_gptq where that kernel is here, else the same bytes in torch."""
-    import torch
-    from . import device_nvfp4
-    qweight = tensors["qweight"].to(device)
-    qzeros = tensors["qzeros"].to(device)
-    scales = tensors["scales"].to(device=device, dtype=torch.float16)
-    if format == "awq":
-        k, n = qweight.shape[0], qweight.shape[1] * 8
-    else:
-        k, n = qweight.shape[0] * 8, qweight.shape[1]
-    groups = scales.shape[0]
-    if groups < 1 or k % groups or tuple(scales.shape) != (groups, n) or tuple(qzeros.shape) != (groups, n // 8):
-        raise ValueError(f"an {format} matrix of {n} x {k} has scales [{k} / group][{n}] and qzeros [{k} / group]"
-                         f"[{n // 8}], not {list(scales.shape)} and {list(qzeros.shape)}")
-    group = k // groups
-    if n % 8:
-        raise ValueError(f"an {format} matrix has a multiple of 8 outputs, not {n}")
-    offset = tensors.get("zero_offset", 1 if format == "gptq" else 0)
-    offset = int(offset.reshape(-1)[0]) if isinstance(offset, torch.Tensor) else int(offset)
-    g_idx = tensors.get("g_idx") if format == "gptq" else None
-    module = device_nvfp4.rows_kernel() if device.type == "cuda" else None
-    if module is not None and callable(getattr(module, "repack_awq", None)):
-        if format == "awq":
-            codes, s, z = module.repack_awq(qweight, qzeros, scales, group)
-            return codes, s, z, group, None
-        codes, s, z, perm = module.repack_gptq(qweight, qzeros, scales, group, g_idx=g_idx, zero_offset=offset)
-        return codes, s, z, group, perm
-    if format == "awq":   # the same bytes in torch: unpack, place, repack
-        q = _nibbles(qweight, AWQ_ORDER)                     # [k][n]
-        zeros = _nibbles(qzeros, AWQ_ORDER)                  # [groups][n]
-    else:
-        q = _nibbles(qweight.t().contiguous()).t()           # [k][n]: word j of output n holds inputs 8j..8j+7
-        zeros = _nibbles(qzeros) + offset
-    perm = None
-    if g_idx is not None:
-        g_idx = g_idx.to(device, torch.int64)
-        plain = torch.arange(k, device=device) // group
-        if not torch.equal(g_idx, plain):
-            perm = torch.sort(g_idx, stable=True).indices
-            if not torch.equal(g_idx[perm], plain):
-                raise ValueError("a gptq matrix's g_idx has groups that are not `group` inputs each")
-            q = q[perm]
-    rows = q.t().contiguous()                                # [n][k]
-    codes = (rows[:, 0::2] | (rows[:, 1::2] << 4)).to(torch.uint8)
-    return codes, scales.t().contiguous(), zeros.t().contiguous().to(torch.uint8), group, perm
-
-
-def _int4(tensors, format, device):
+def _int4(tensors, format, device, activations, prompt):
     """An awq or gptq matrix in crit's INT4 rows (repack_int4): Matrix format int4_zp, tensors codes, scales, zeros;
     group and perm (act order) on the matrix; weight only (16-bit activations)."""
     codes, scales, zeros, group, perm = repack_int4(tensors, format, device)
-    matrix = Matrix("int4_zp", codes.shape[0], codes.shape[1] * 2, {"codes": codes, "scales": scales, "zeros": zeros},
-                    "bf16")
-    matrix.stored, matrix.group, matrix.perm = format, group, perm
-    matrix.gemm, matrix.decode, matrix.decode_rows = "provider", "bf16", GEMV_ROWS
-    return matrix
+    m = Matrix("int4_zp", codes.shape[0], codes.shape[1] * 2, {"codes": codes, "scales": scales, "zeros": zeros})
+    m.group, m.perm = group, perm
+    return m
+
+
+# a matrix on the device from a checkpoint's tensors, by its stored format (load; fp8:block's is _fp8_block)
+PLACED = {"bf16": _bf16, "fp8:channel": _fp8, "fp8:tensor": _fp8, "mxfp8": _mxfp8, "nvfp4": _nvfp4, "awq": _int4,
+          "gptq": _int4}
 
 
 def _int4_prompt_plan(m, device):
     """An INT4 matrix's prompt rows on mma-rows' prompt tile (m.prompt_tile: (module, splits)), each decoded weight
-    serving 64 rows a CTA: the decode tile's plan where the matrix is on it (a prompt row then has its decode row's
-    bits), else the tile's own plan for the matrix; None where mma-rows is not here or does not take the matrix (the
-    torch fallback: the exact values a chunk of rows at a time, FP32 GEMMs)."""
+    serving 64 rows a CTA, in the matrix's order (a prompt row has its decode row's bits where those are on the decode
+    tile); None where mma-rows is not here or does not take the matrix (the torch fallback: the exact values a chunk
+    of rows at a time, FP32 GEMMs)."""
     module = m.modules["quantize"]
     m.prompt_tile = None
     if module is None or not callable(getattr(module, "mm_prompt", None)) or not module.eligible(m.rows, m.columns) \
             or m.group % 32 or m.columns % m.group:
         return
-    splits = m.mma_plan[2] if m.mma is not None else module.plan(m.rows, m.columns, "int4_zp", device)[2]
-    m.prompt_tile = (module, splits)
+    m.prompt_tile = (module, module.order_splits(m.rows, m.columns, "int4_zp"))
 
 
 def _int4_values(m, n0, n1):
@@ -986,38 +996,41 @@ def _int4_values(m, n0, n1):
     return (q - z) * t["scales"][n0:n1].float().repeat_interleave(g, 1)
 
 
-def _int4_matmul(x, m, out_dtype):
-    """x times an INT4 matrix: x's inputs in the rows' order (act order: x[:, perm]); decode rows on the tile or
-    decode-gemv's INT4 GEMV (gemv crossover: the GEMV up to its rows), prompt rows on the prompt tile; without the
-    kernels, the exact values in FP32 a chunk of rows at a time, each decode row on its own."""
+def _int4_gemv(x, m, out_dtype):
+    """Decode rows of an INT4 matrix off the tile: decode-gemv's INT4 GEMV, or without the kernel the exact values in
+    FP32, a chunk of matrix rows at a time, each row on its own."""
     import torch
     from . import device_nvfp4
-    if m.perm is not None:
-        x = x.index_select(1, m.perm)
-    if x.shape[0] <= m.decode_rows:
-        if x.shape[0] > m.gemv_rows and _tiled(x, m, "decode"):
-            return _tile(x, m, out_dtype, "decode")
-        x16 = x if x.dtype in (torch.bfloat16, torch.float16) else x.to(torch.bfloat16)
-        if m.native is not None:
-            dtype = torch.float32 if out_dtype == torch.float32 else torch.bfloat16
-            out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
-            t = m.tensors
-            m.native.gemv_int4(device_nvfp4._aligned(x16), t["codes"], t["scales"], t["zeros"], out, m.group)
-            return _out(out, out_dtype)
-        out = torch.empty(x.shape[0], m.rows, dtype=torch.float32, device=x.device)
-        for n0, n1 in device_nvfp4.chunks(m.rows, m.columns):
-            out[:, n0:n1] = device_nvfp4.one_row_at_a_time(x16.float(), _int4_values(m, n0, n1), torch.float32)
-        return _out(out, out_dtype)
-    if m.prompt_tile is not None:
-        module, splits = m.prompt_tile
-        dtype = out_dtype if out_dtype in (torch.float32, torch.float16) else torch.bfloat16
+    if m.native is not None:
+        dtype = torch.float32 if out_dtype == torch.float32 else torch.bfloat16
         out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
-        x16 = device_nvfp4._aligned(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
         t = m.tensors
-        scratch, partial = call_buffers(x.device, "scratch", "partial")
-        module.mm_prompt(x16, t["codes"], out, "int4_zp", t["scales"], None, "bf16", 1.0, False, splits, scratch,
-                         t["zeros"], m.group, **_prompt_parts(x.device, module, "bf16", partial))
+        m.native.gemv_int4(device_nvfp4._aligned(x), t["codes"], t["scales"], t["zeros"], out, m.group)
         return _out(out, out_dtype)
+    out = torch.empty(x.shape[0], m.rows, dtype=torch.float32, device=x.device)
+    for n0, n1 in device_nvfp4.chunks(m.rows, m.columns):
+        out[:, n0:n1] = device_nvfp4.one_row_at_a_time(x.float(), _int4_values(m, n0, n1), torch.float32)
+    return _out(out, out_dtype)
+
+
+def _int4_prompt_tile(x, m, out_dtype):
+    """Prompt rows of an INT4 matrix on mma-rows' prompt tile (_int4_prompt_plan)."""
+    import torch
+    from . import device_nvfp4
+    module, splits = m.prompt_tile
+    dtype = out_dtype if out_dtype in (torch.float32, torch.float16) else torch.bfloat16
+    out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
+    t = m.tensors
+    module.mm_prompt(device_nvfp4._aligned(x), t["codes"], out, "int4_zp", t["scales"], splits=splits, zeros=t["zeros"],
+                     group=m.group, partial=call_buffers(x.device, "partial")[0],
+                     counters=buffers(x.device)["counters"])
+    return _out(out, out_dtype)
+
+
+def _int4_prompt_values(x, m, out_dtype):
+    """Prompt rows of an INT4 matrix without the kernel: the exact values in FP32, a chunk of matrix rows at a time."""
+    import torch
+    from . import device_nvfp4
     flags = torch.backends.cuda.matmul
     before, flags.allow_tf32 = flags.allow_tf32, False   # FP32 products, not TF32
     try:
@@ -1028,27 +1041,6 @@ def _int4_matmul(x, m, out_dtype):
     finally:
         flags.allow_tf32 = before
     return _out(out, out_dtype)
-
-
-def _prompt_kernel(m):
-    """The kernel a matrix's prompt rows go through, for the facts (prompt_kernels)."""
-    gemm = getattr(m, "gemm", "provider")
-    if m.format == "int4_zp":
-        return "mma-rows prompt-tile" if m.prompt_tile is not None else "torch"
-    if m.native_gemm is not None:
-        return NATIVE_KERNELS[m.native_gemm["kind"]] + (" pinned" if getattr(m, "pin_rows", None) else "")
-    if gemm == "tile":
-        return "mma-rows fp4-prompt-tile" if m.mma_acts["decode"] == "nvfp4_mma" else "mma-rows prompt-tile"
-    if gemm == "pinned_cublaslt":
-        return "pinned-gemm" if m.pinned is not None else "provider, one row a call"
-    if _sixteen_bit(m) and _fixed_tiles(m):
-        return "fixed-tile-gemm" if m.modules["tiles"] is not None else "torch, one row a call"
-    if gemm == "pinned":
-        return "provider, one row a call"   # a quantized matrix whose crit GEMM is not here
-    if gemm == "native" and getattr(m, "prompt", None) == "fp8" and m.modules.get("fp8_native") is not None \
-            and m.columns % 32 == 0:
-        return "fp8-block-rows gemm-native-channel"
-    return "provider"
 
 
 # The structure each prompt arithmetic's native GEMM runs (prompt_gemm native), whose sweep report the selector reads:
@@ -1097,35 +1089,6 @@ def _auto_kind(format, activations, prompt, fp8_activations, mx_activations):
     return "bf16" if format == "bf16" else None
 
 
-def _sixteen_bit(m):
-    """The matrix's prompt rows multiply 16-bit operands: a BF16 matrix, or a weight-only one decoded to BF16 a chunk
-    at a time (MXFP8 with 16-bit activations, W8A16, W4A16 with prompt bf16)."""
-    if m.format == "bf16":
-        return True
-    if m.format == "mxfp8":
-        return m.activations != "mxfp8" or m.native_gemm is None
-    return m.activations == "bf16" and getattr(m, "prompt", "bf16") == "bf16"
-
-
-def _split(m):
-    """native's 16-bit prompt GEMMs take fixed-tile-gemm's split-K GEMM (mm_split: not row invariant, as native's
-    quantized GEMMs are not); fixed_tiles and pinned keep its row-invariant mm."""
-    return getattr(m, "gemm", "provider") == "native"
-
-
-def _cuda(m):
-    """native's and pinned's 16-bit prompt GEMMs take fixed-tile-gemm's CUDA GEMM where it is in the build (mm_cuda,
-    row invariant, for pinned; mm_cuda_split for native); fixed_tiles keeps the Triton mm's bits."""
-    return getattr(m, "gemm", "provider") in ("native", "pinned")
-
-
-def _fixed_tiles(m):
-    """16-bit prompt GEMMs on fixed-tile-gemm: prompt_gemm fixed_tiles and pinned (one row at a time through torch
-    where the kernel is not here, keeping the bits), and native where the kernel is here (torch's GEMM otherwise)."""
-    gemm = getattr(m, "gemm", "provider")
-    return gemm in ("fixed_tiles", "pinned") or (gemm == "native" and m.modules["tiles"] is not None)
-
-
 _BUFFERS = {}
 
 
@@ -1152,8 +1115,8 @@ class _Buffers(dict):
 def buffers(device):
     """The buffers every matrix on `device` shares in the current call's lane (crit_plugins.branches.lane):
     {name: tensor}, each made at its first use. Lane 0's take BUFFER_BYTES at most; a branch's lane runs decode calls,
-    whose only buffer here is the tile counters (LANE_BYTES; their scratch is the engine's lane scratch). The plugin's
-    memory() declares both."""
+    whose only buffer here is their counters (LANE_BYTES; what they compute in is the engine's lane scratch). The
+    plugin's memory() declares both."""
     from crit_plugins.branches import lane
     key = (device_key(device), lane())
     if key not in _BUFFERS:
@@ -1162,7 +1125,6 @@ def buffers(device):
 
 
 _SCRATCH = {}   # device -> the engines' scratches there (crit_plugins.memory's Scratch), the last made first
-CALL_BUFFERS = {"scratch": SCRATCH_BYTES, "partial": PARTIAL_BYTES}   # what a call only computes in, by name
 
 
 def use_scratch(device, scratch, use=True):
@@ -1175,16 +1137,18 @@ def use_scratch(device, scratch, use=True):
         held.insert(0, scratch)
 
 
-def call_buffers(device, *names):
-    """A call's scratch buffers by name, together ("scratch": mma-rows' tile activations, uint8; "partial": its
-    partial sums, FP32): taken from the engine's scratch by every call where an engine gave one (use_scratch), else
-    the device's shared buffers of those names."""
+def call_buffers(device, *names, partial=PARTIAL_BYTES):
+    """A call's scratch buffers by name, together, as two takes would overlap ("scratch": mma-rows' tile activations,
+    uint8; "partial": its partial sums, FP32, `partial` bytes): taken from the engine's scratch by every call where an
+    engine gave one (use_scratch), else the device's shared buffers of those names."""
+    if not names:
+        return []
     held = _SCRATCH.get(device_key(device))
     if not held:
         shared = buffers(device)
         return [shared[name] for name in names]
     import torch
-    found = held[0].take(*(CALL_BUFFERS[name] for name in names))
+    found = held[0].take(*(partial if name == "partial" else SCRATCH_BYTES for name in names))
     found = [found] if len(names) == 1 else found
     return [taken.view(torch.float32) if name == "partial" else taken for name, taken in zip(names, found)]
 
@@ -1196,11 +1160,11 @@ def row_chunks(m):
     return [(n, min(m.rows, n + step)) for n in range(0, m.rows, step)]
 
 
-def _decoded(x, m, decode, gemm, dtype=None, finish=None, out_dtype=None, default=None):
+def _decoded(x, m, decode, gemm, dtype=None, finish=None, out_dtype=None):
     """The prompt rows' product with the matrix decoded chunk by chunk (row_chunks): decode(n0, n1, out) writes rows
     [n0, n1) into the workspace view `out` (of `dtype`), gemm(x, out, n0, n1) multiplies them and finish(y, n0, n1)
-    applies the chunk's scales; each chunk's columns are written into the output (out_dtype, else `default`, else
-    the GEMM's), one rounding."""
+    applies the chunk's scales; each chunk's columns are written into the output (out_dtype, else the GEMM's), one
+    rounding."""
     import torch
     space = buffers(x.device)["workspace"]
     if dtype is not None:
@@ -1213,86 +1177,91 @@ def _decoded(x, m, decode, gemm, dtype=None, finish=None, out_dtype=None, defaul
         if finish is not None:
             y = finish(y, n0, n1)
         if len(ranges) == 1:
-            return _out(y, out_dtype, default or y.dtype)
+            return _out(y, out_dtype, y.dtype)
         if final is None:
-            final = torch.empty(x.shape[0], m.rows, dtype=out_dtype or default or y.dtype, device=x.device)
+            final = torch.empty(x.shape[0], m.rows, dtype=out_dtype or y.dtype, device=x.device)
         final[:, n0:n1].copy_(y)
     return final
 
 
-def _tile(x, m, out_dtype, phase):
+def _tile(x, m, out_dtype, phase, out=None, epilogue=None):
     """Rows through mma-rows (64 a call), in out_dtype (BF16 unless FP32 or FP16 is asked for), the activations as
     `phase` (decode or prompt) takes them; rows that carry themselves in the activations' form (_carried) as they
-    are, without the pre-pass."""
+    are, without the pre-pass. A call of more than 16 rows brings partial sums: the kernel may give it its prompt tile,
+    whose splits of K run in several CTAs. epilogue: mm_rows' own (fused_matmul: one call's rows, into its `out`)."""
     import torch
     from . import device_nvfp4
-    scratch, partial = call_buffers(x.device, "scratch", "partial")
-    counters = buffers(x.device)["counters"]
-    groups, warps, splits = m.mma_plan
     acts = m.mma_acts[phase]
-    dtype = out_dtype if out_dtype in (torch.float32, torch.float16) else torch.bfloat16
-    out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
+    if out is None:
+        dtype = out_dtype if out_dtype in (torch.float32, torch.float16) else torch.bfloat16
+        out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
     w, scales, row_scale, blocked, g = _tile_operands(m)
-    zp = {"zeros": m.tensors["zeros"], "group": m.group} if m.mma_weights == "int4_zp" else {}
+    more = {"zeros": m.tensors["zeros"], "group": m.group} if m.mma_weights == "int4_zp" else {}
+    if epilogue is not None:
+        more["epilogue"] = epilogue
     quantized = _carried(x, m, acts)
-    if quantized is None:
-        x16 = device_nvfp4._aligned(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
+    given = quantized[0] if quantized is not None else device_nvfp4._aligned(x)
+    sums = 0 if epilogue is not None else 4 * m.mma.partial_elements(min(x.shape[0], TILE_ROWS), m.rows, m.splits, acts)
+    takes = [name for name, taken in (("scratch", quantized is None and acts != "bf16"), ("partial", sums)) if taken]
+    more.update(zip(takes, call_buffers(x.device, *takes, partial=sums)))
+    if sums:
+        more["counters"] = buffers(x.device)["counters"]
     for r0 in range(0, x.shape[0], TILE_ROWS):
         r1 = min(x.shape[0], r0 + TILE_ROWS)
         if quantized is not None:
-            m.mma.mm_rows(quantized[0][r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked,
-                          groups, warps, splits, None, partial, counters, act_scale=quantized[1][r0:r1], **zp)
-        else:
-            m.mma.mm_rows(x16[r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked, groups,
-                          warps, splits, scratch, partial, counters, **zp)
+            more["act_scale"] = quantized[1][r0:r1]
+        m.mma.mm_rows(given[r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked,
+                      splits=m.splits, **more)
     return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
 
 
-QUANTIZED = {"fp8_rows": "fp8_rows"}   # mma-rows' activations -> the form rows carry them in (crit_plugins.quantized)
+# mma-rows' activations -> the form rows carry them in (crit_plugins.quantized), and the form the native prompt GEMM
+# reads its FP8 rows in
+QUANTIZED = {"fp8_rows": "fp8_rows", "fp8_mma": "fp8_codes"}
+NATIVE_FORM = "fp8_codes"
 
 
-NATIVE_FORM = "fp8_codes"              # and the form the native prompt GEMM reads its FP8 rows in
+def _form(m, acts):
+    """The form mma-rows' tiles read the matrix's rows in where they carry it, or None for rows it takes as they are."""
+    return QUANTIZED.get(acts) if acts in m.mma.QUANTIZED else None
 
 
 def _carried(x, m, acts):
     """(values, scale) of rows x that carry themselves as mma-rows' `acts` quantizes them (crit_plugins.quantized:
     written by the kernel that made the rows, the pre-pass's bits), where the matrix's build takes them; else None."""
     from crit_plugins.quantized import carried
-    form = QUANTIZED.get(acts)
-    if form is None or acts not in getattr(m.mma, "QUANTIZED", ()):
-        return None
-    found = carried(x, form)
+    form = _form(m, acts)
+    found = None if form is None else carried(x, form)
     if found is None or found[0].shape != (x.shape[0], m.columns) or found[0].stride(1) != 1 \
-            or found[0].stride(0) % 8 or found[0].data_ptr() % 16 or not found[1].is_contiguous():
+            or found[0].stride(0) * found[0].element_size() % 16 or found[0].data_ptr() % 16 \
+            or not found[1].is_contiguous():
         return None
     return found
 
 
 def activation_form(m, rows, prompt):
     """The form (crit_plugins.quantized.FORMS) a call of `rows` rows in that phase reads its rows in where they
-    carry it, or None where the call's path quantizes or multiplies the rows itself: matmul's routing, a matrix on
-    mma-rows' tiles whose activations there are quantized, or W8A8 prompt rows on the native GEMM."""
-    if getattr(m, "mma", None) is None or m.format in ("int4_zp", "fp8:block"):
-        return None
-    if prompt and rows <= m.decode_rows:
-        rows = m.decode_rows + 1   # a short prompt chunk is padded past the decode rows
-    if rows <= m.decode_rows:
-        acts = None if rows <= m.gemv_rows else m.mma_acts["decode"]
-    elif getattr(m, "gemm", "provider") == "tile":
-        acts = m.mma_acts["decode"]
-    elif rows > m.tile_rows:
-        plan = getattr(m, "native_gemm", None)   # _native_rows' FP8 rows, but for the pieces of pinned ones
-        return NATIVE_FORM if plan is not None and plan["kind"] == "fp8_rows" and not getattr(m, "pin_rows", None) else None
-    else:
-        acts = m.mma_acts["prompt"]
-    return QUANTIZED.get(acts) if acts in getattr(m.mma, "QUANTIZED", ()) else None
+    carry it, or None where its path quantizes or multiplies the rows itself: its path's (Path.form)."""
+    return pick(m.paths["prompt"], max(rows, PROMPT_ROWS)).form if prompt else pick(m.paths["decode"], rows).form
 
 
-# The fused hooks (crit_plugins.fused) a matrix's decode rows take on decode-gemv's dot GEMV: each the kernel core's
-# definition of the norms kernel's arithmetic, so a fused call has the separate calls' bits. The GEMV's act_mul
+def prepass(m, rows, prompt):
+    """Whether a call of `rows` rows in that phase quantizes rows that carry nothing in a launch of its own: a form
+    that activation_form names, unless mma-rows' tile quantizes them itself (its tuning's knob READS, per matrix and
+    row count)."""
+    if activation_form(m, rows, prompt) is None:
+        return False
+    if prompt:
+        return True
+    return not m.mma.owns_rows(rows, m.rows, m.columns, m.mma_weights, m.mma_acts["decode"], m.splits)
+
+
+# The fused hooks (crit_plugins.fused) a matrix's decode rows take, each the kernel core's definition of the norms
+# kernel's arithmetic, so a fused call has the separate calls' bits: all of HOOKS on decode-gemv's dot GEMV, and on
+# mma-rows' tiles those its mm_rows finishes a product with (its EPILOGUES: silu_gates and stream_sum). The GEMV's act_mul
 # prologue (the gated products silu_mul, gelu_mul, gelu_tanh_mul) is not offered: measured 2 to 4 times the plain
 # GEMV's time at decode shapes (every program makes the activations of its whole K range again), slower than the
-# separate act_mul launch it saves (wsl-evidence 2026-12-07-add-kernel-fusion-to-crit). The gated product is offered
+# separate act_mul launch it saves. The gated product is offered
 # as the gate|up product's epilogue instead (act_mul: its halves, each output column's gate and value in one program),
 # and a mix's gated stream sum as the up product's (stream_sum), and a gated-delta layer's decay and beta as its b|a
 # product's (softplus_decay), each where the GEMV has them (GROUPED_EPILOGUES).
@@ -1303,21 +1272,38 @@ ACT_CODES = {"silu": 0, "gelu": 1, "gelu_tanh": 2, "sigmoid": 3, "none": 4}   # 
 
 def fuses(m, hook, rows, prompt):
     """Whether a call of `rows` rows in that phase takes `hook` (HOOKS; NAME or (NAME, *shape)) in its own launch:
-    decode rows of an FP8 matrix on the dot GEMV (16-bit activations), which takes every decode row; prompt rows and
-    the other paths do the neighbour's work apart. act_mul, softplus_decay and stream_sum read the matrix's rows as
-    parts (the halves, ("stream_sum", streams)): a matrix of its own rows (none padded at load), the parts dividing
-    them and the GEMV's tile, the streams a count the GEMV takes."""
+    decode rows on mma-rows' tiles (silu_gates and stream_sum), and those of an FP8 matrix on the dot GEMV (16-bit
+    activations), which takes every decode row; prompt rows and the other paths do the neighbour's work apart.
+    act_mul, softplus_decay and stream_sum read the matrix's rows as parts (the halves, ("stream_sum", streams)): a
+    matrix of its own rows (none padded at load), the parts dividing them and the kernel's tile, the streams a count
+    the kernel takes."""
     name, shape = (hook, ()) if isinstance(hook, str) else (hook[0], tuple(hook[1:]))
-    if name not in HOOKS or prompt or rows > m.decode_rows or getattr(m, "path", None) != "dot":
+    if name not in HOOKS or prompt or rows > m.decode_rows:
+        return False
+    run = pick(m.paths["decode"], rows).kernel
+    if run in TILE_KERNELS:
+        if name not in m.mma.EPILOGUES:
+            return False
+        parts = int(shape[0]) if shape else 0
+        return name == "silu_gates" or (m.out_rows is None and parts in m.mma.STREAM_PARTS and
+                                        m.rows % (8 * parts) == 0)
+    if run != "dot":
         return False
     if name == "silu_gates":
         return True
-    if name not in getattr(m.dot, "GROUPED_EPILOGUES", ()) or getattr(m, "out_rows", None) is not None:
+    if name not in getattr(m.dot, "GROUPED_EPILOGUES", ()) or m.out_rows is not None:
         return False
     parts = 2 if name in ("act_mul", "softplus_decay") else (int(shape[0]) if shape else 0)
     if name == "stream_sum" and parts not in getattr(m.dot, "STREAM_PARTS", ()):
         return False
     return parts > 1 and m.rows % parts == 0 and m.dot_plan[0] % parts == 0
+
+
+def weights(m):
+    """The tensors a decode product of the matrix reads from end to end: its codes or values, then its scales where a row
+    has one a block (nvfp4, mxfp8, fp8:block, and int4_zp with its zero points)."""
+    names = ("codes" if "codes" in m.tensors else "weight", "scale", "scales", "zeros")
+    return [m.tensors[name] for name in names if name in m.tensors and m.tensors[name].numel() > m.rows]
 
 
 def fused_matmul(x, m, prologue=None, epilogue=None):
@@ -1330,7 +1316,6 @@ def fused_matmul(x, m, prologue=None, epilogue=None):
     (out_rows): its own rows' outputs, views of the padded call's (w's row stride the padded rows'; the epilogues
     over parts not offered)."""
     import torch
-    from . import device_nvfp4
     tokens = x.shape[0]
     if prologue is not None:
         raise ValueError(f"quantized-projections: no prologue {prologue}")
@@ -1358,65 +1343,38 @@ def fused_matmul(x, m, prologue=None, epilogue=None):
         raise ValueError("quantized-projections: a fused call takes BF16 rows of unit column stride")
     out = torch.empty(tokens, width, dtype=torch.float32 if name == "softplus_decay" else torch.bfloat16,
                       device=x.device)
-    device_nvfp4._warmed(("dot", m.rows, m.columns, x.dtype, out.dtype, epi is not None), "the FP8 dot GEMV")
-    partial = call_buffers(x.device, "partial")[0]
-    m.dot.gemv_fp8_dot(x, m.tensors["weight"], m.tensors["scale"], out, m.dot_plan, partial, epilogue=epi,
-                       **_dot_counters(x.device, m.dot))
+    pick(m.paths["decode"], tokens).run(x, m, None, out=out, epilogue=epi)
     if name in ("act_mul", "stream_sum"):
         return out
     if name == "softplus_decay":
         return out, w
-    rows = getattr(m, "out_rows", None)
-    if rows is not None and w is not None:
-        w = w[:, :rows - epilogue[1]] if rows > epilogue[1] else None
+    if m.out_rows is not None and w is not None:
+        w = w[:, :m.out_rows - epilogue[1]] if m.out_rows > epilogue[1] else None
     return out, w
 
 
-def matmul(x, m, out_dtype=None, prompt=False):
+def matmul(x, m, out_dtype=None, *, prompt):
     """y [tokens][rows] = x [tokens][columns] W^T, in BF16 (FP16 for a weight-only matrix's fp16_acc prompt rows,
     the format they accumulate in), or in out_dtype when given (FP32 for logits: every path accumulates in FP32, so
-    the sums are not rounded to 16 bits first). Up to the matrix's decode_rows rows are decode rows, more prompt rows;
-    up to its invariant_rows rows, each row's bits are those of the row alone. prompt: the rows are a prompt chunk,
-    which takes the prompt rows' arithmetic at every length: a chunk no longer than a decode call is padded past it
-    (zero rows, dropped from the result), so a short prompt's rows are those of the same rows in a longer prompt.
-    A matrix padded with zero rows at load (out_rows): its own rows, a view of the padded product (its row stride
-    the padded rows')."""
-    y = _matmul(x, m, out_dtype, prompt)
-    rows = getattr(m, "out_rows", None)
-    return y if rows is None else y[:, :rows]
-
-
-def _matmul(x, m, out_dtype=None, prompt=False):
+    the sums are not rounded to 16 bits first). The rows are BF16's (another type's are rounded to it, for every path
+    alike). prompt, the rows' phase, chooses the arithmetic and, with the number of rows, the path (Matrix.paths):
+    False, decode rows, up to the matrix's decode_rows; True, a prompt chunk of any length, one under PROMPT_ROWS rows
+    padded to them (zero rows, dropped from the result), so a short prompt's rows are those of the same rows in a longer
+    prompt. A matrix padded with zero rows at load (out_rows): its own rows, a view of the padded product (its row
+    stride the padded rows')."""
+    import torch
     if x.shape[-1] != m.columns:
         raise ValueError(f"activations of width {x.shape[-1]} for a matrix of {m.columns} columns")
-    if prompt and x.shape[0] <= m.decode_rows:
-        import torch
-        padded = torch.zeros(m.decode_rows + 1, x.shape[1], dtype=x.dtype, device=x.device)
-        padded[:x.shape[0]] = x
-        return _matmul(_padded_carry(x, padded), m, out_dtype)[:x.shape[0]]
-    if m.format == "int4_zp":
-        return _int4_matmul(x, m, out_dtype)
-    if m.format == "fp8:block":
-        return _fp8_block_matmul(x, m, out_dtype)
-    if m.format == "mxfp8" and m.activations == "mxfp8" and (
-            m.decode == "prompt" if x.shape[0] <= m.decode_rows else
-            m.native_gemm is None or (x.shape[0] <= m.tile_rows and _tiled(x, m, "prompt"))):
-        # MXFP8 activations as values (an E4M3 code times a power of two: exact in BF16) for the paths that multiply
-        # 16-bit rows; the native GEMM quantizes its own (the same codes).
-        x = mx_values(x, m.modules["fp8_native"])
-    if x.shape[0] <= m.decode_rows:
-        if x.shape[0] <= m.gemv_rows:   # gemv crossover: the GEMV's calls
-            return _decode_rows(x, m, out_dtype)
-        return _tile(x, m, out_dtype, "decode") if _tiled(x, m, "decode") else _decode_rows(x, m, out_dtype)
-    if getattr(m, "gemm", "provider") == "tile":
-        if _tiled(x, m, "decode"):
-            return _prompt_tile(x, m, out_dtype)
-        raise ValueError(f"prompt_gemm tile keeps a prompt row's bits those of the row decoded, on mma-rows' tiles, "
-                         f"which take no {x.dtype} activations for this matrix: give it the activations its decode rows "
-                         f"take, or choose another prompt_gemm")
-    if x.shape[0] <= m.tile_rows and _tiled(x, m, "prompt"):
-        return _tile(x, m, out_dtype, "prompt")
-    return _prompt_rows(x, m, out_dtype)
+    if x.dtype != torch.bfloat16:
+        x = x.to(torch.bfloat16)
+    rows = x.shape[0]
+    if prompt and rows < PROMPT_ROWS:
+        padded = torch.zeros(PROMPT_ROWS, m.columns, dtype=x.dtype, device=x.device)
+        padded[:rows] = x
+        y = compute(m.paths["prompt"], _padded_carry(x, padded), m, out_dtype)[:rows]
+    else:
+        y = compute(m.paths["prompt" if prompt else "decode"], x, m, out_dtype)
+    return y if m.out_rows is None else y[:, :m.out_rows]
 
 
 def _padded_carry(x, padded):
@@ -1424,7 +1382,7 @@ def _padded_carry(x, padded):
     zeros, and dropped)."""
     import torch
     from crit_plugins.quantized import attach, carried
-    for form in (*QUANTIZED.values(), NATIVE_FORM):
+    for form in {*QUANTIZED.values(), NATIVE_FORM}:
         found = carried(x, form)
         if found is not None:
             tensors = tuple(torch.zeros(padded.shape[0], *t.shape[1:], dtype=t.dtype, device=t.device) for t in found)
@@ -1435,27 +1393,27 @@ def _padded_carry(x, padded):
 
 
 def _prompt_tile(x, m, out_dtype):
-    """Prompt rows through mma-rows' prompt tile (gemm tile): the decode rows' activations and the matrix's plan, so
+    """Prompt rows through mma-rows' prompt tile (gemm tile): the decode rows' activations and the matrix's order, so
     every output has the bits the row has as a decode row; in out_dtype (BF16 unless FP32 or FP16 is asked for).
-    A tile's splits of K run in several CTAs where the shared partial sums hold them (_prompt_parts). Quantized
+    A tile's splits of K run in several CTAs where the partial sums hold them, so a short prompt or a narrow matrix
+    fills the GPU (the counters are used by one call at a time in stream order and left zero). Quantized
     activations go through the shared scratch, or the shared workspace where it holds more rows than the scratch
     (a call's buffer, which no other path of the call uses), as many rows a call as it holds (64 at least): each call
     reads the whole matrix again, and a short call cannot fill the GPU (a 2,048-row prompt of a 320 x 10240 FP8
     matrix in 192-row calls took 7.9 times one call's time)."""
     import torch
     from . import device_nvfp4
-    scratch, partial = call_buffers(x.device, "scratch", "partial")   # taken together: apart, they would overlap
-    _, _, splits = m.mma_plan
+    scratch, partial = call_buffers(x.device, "scratch", "partial")
     acts = m.mma_acts["decode"]
     dtype = out_dtype if out_dtype in (torch.float32, torch.float16) else torch.bfloat16
     out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
     w, scales, row_scale, blocked, g = _tile_operands(m)
     quantized = _carried(x, m, acts)
     if quantized is not None:   # the rows as their kernel quantized them: no pre-pass, no scratch, one call
-        m.mma.mm_prompt(quantized[0], w, out, m.mma_weights, scales, row_scale, acts, g, blocked, splits, None,
-                        act_scale=quantized[1], **_prompt_parts(x.device, m.mma, acts, partial))
+        m.mma.mm_prompt(quantized[0], w, out, m.mma_weights, scales, row_scale, acts, g, blocked, m.splits, None,
+                        act_scale=quantized[1], partial=partial, counters=buffers(x.device)["counters"])
         return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
-    x16 = device_nvfp4._aligned(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
+    x16 = device_nvfp4._aligned(x)
     if acts == "nvfp4_mma":   # the FP4 prompt tile's scratch: codes, then block scales of rows padded to 128
         row = m.columns // 2 + (m.columns // 16 + 3) // 4 * 4
         if x.shape[0] * row > SCRATCH_BYTES and WORKSPACE_BYTES > SCRATCH_BYTES:
@@ -1468,33 +1426,22 @@ def _prompt_tile(x, m, out_dtype):
         if x.shape[0] * row > SCRATCH_BYTES and WORKSPACE_BYTES > SCRATCH_BYTES:
             scratch = buffers(x.device)["workspace"].view(torch.uint8)
         step = max(TILE_ROWS, scratch.numel() // row // 16 * 16)
-    parts = _prompt_parts(x.device, m.mma, acts, partial)
+    counters = buffers(x.device)["counters"]
     for r0 in range(0, x.shape[0], step):
         r1 = min(x.shape[0], r0 + step)
-        m.mma.mm_prompt(x16[r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked, splits,
-                        scratch, **parts)
+        m.mma.mm_prompt(x16[r0:r1], w, out[r0:r1], m.mma_weights, scales, row_scale, acts, g, blocked, m.splits,
+                        scratch, partial=partial, counters=counters)
     return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
 
 
 def _dot_counters(device, module):
-    """The dot GEMV's tile counters (the decode tile's, used by one call at a time in stream order: left zero), with
-    which a call's parts of K are added in the GEMV's own launch, every output's bits unchanged (no reduce launch).
+    """The dot GEMV's tile counters (used by one call at a time in stream order: left zero), with which a call's parts
+    of K are added in the GEMV's own launch, every output's bits unchanged (no reduce launch).
     Nothing for a build whose gemv_fp8_dot does not take them."""
     code = getattr(getattr(module, "gemv_fp8_dot", None), "__code__", None)
     if code is None or "counters" not in code.co_varnames:
         return {}
     return {"counters": buffers(device)["counters"]}
-
-
-def _prompt_parts(device, module, acts, partial):
-    """mm_prompt's partial sums and counters (the call's partial buffer, taken with its scratch, and the decode
-    tile's counters, used by one call at a time in stream order: they are left zero), with which a tile's splits of K
-    run in several CTAs, every output's bits unchanged: a short prompt or a narrow matrix fills the GPU (the FP4
-    prompt tile's too). Nothing for a build whose mm_prompt does not take them."""
-    code = getattr(getattr(module, "mm_prompt", None), "__code__", None)
-    if code is None or "partial" not in code.co_varnames:
-        return {}
-    return {"partial": partial, "counters": buffers(device)["counters"]}
 
 
 def _tile_operands(m):
@@ -1513,193 +1460,159 @@ def _tile_operands(m):
     return t["codes"], t["scale"], t["inverse"], False, 1.0
 
 
-def _tiled(x, m, phase):
-    """Whether the tile takes these activations: BF16 ones, or FP32 ones it multiplies in BF16 (16-bit activations,
-    as the other paths take them); quantized activations of another type, and FP16 ones, take the other paths, which
-    quantize or multiply them as they are."""
-    import torch
-    return m.mma is not None and (x.dtype == torch.bfloat16 or (x.dtype == torch.float32 and m.mma_acts[phase] == "bf16"))
-
-
 def _out(y, out_dtype, dtype=None):
     import torch
     wanted = out_dtype or dtype or torch.bfloat16
     return y if y.dtype == wanted else y.to(wanted)
 
 
-def _decode_rows(x, m, out_dtype):
-    """Decode rows, each row in an order of its own: the GEMVs (on the prompt rows' quantized activations, or on the
-    16-bit ones), or without the kernel cuBLASLt one row a call (quantized activations) or the torch fallbacks."""
+def _dot_rows(x, m, out_dtype, out=None, epilogue=None):
+    """Decode rows of an FP8 matrix on decode-gemv's dot GEMV (_dot_plan), in BF16 or FP32; epilogue: the GEMV's own
+    (fused_matmul: into its `out`)."""
+    import torch
+    x = x if x.stride(-1) == 1 else x.contiguous()
+    if out is None:
+        dtype = torch.float32 if out_dtype == torch.float32 else torch.bfloat16
+        out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
+    m.dot.gemv_fp8_dot(x, m.tensors["weight"], m.tensors["scale"], out, m.dot_plan,
+                       call_buffers(x.device, "partial")[0], epilogue=epilogue, **_dot_counters(x.device, m.dot))
+    return out if out_dtype is None else _out(out, out_dtype)
+
+
+def _fp8_gemv(x, m, out_dtype):
+    """Decode rows of an FP8 or MXFP8 matrix on decode-gemv's CUDA GEMV, or one at a time through torch: 16-bit ones (an
+    MXFP8 matrix's own as their values), or W8A8's, each row in E4M3 by its own scale as the prompt rows, the row scale
+    on the sums."""
     import torch
     from . import device_nvfp4
-    if m.format == "bf16":
-        return _bf16_rows(x.to(torch.bfloat16), m, out_dtype or torch.bfloat16)
-    if m.path == "dot":
-        x16 = x if x.dtype in (torch.bfloat16, torch.float16) else x.to(torch.bfloat16)
-        x16 = x16 if x16.stride(-1) == 1 else x16.contiguous()
-        out = torch.empty(x.shape[0], m.rows, dtype=torch.float32 if out_dtype == torch.float32 else torch.bfloat16,
-                          device=x.device)
-        device_nvfp4._warmed(("dot", m.rows, m.columns, x16.dtype, out.dtype), "the FP8 dot GEMV")
-        m.dot.gemv_fp8_dot(x16, m.tensors["weight"], m.tensors["scale"], out, m.dot_plan,
-                           call_buffers(x.device, "partial")[0], **_dot_counters(x.device, m.dot))
-        return _out(out, out_dtype)
-    if m.path == "cublaslt":
-        return torch.cat([_prompt_rows(x[r:r + 1], m, out_dtype) for r in range(x.shape[0])])
+    t, scale = m.tensors, None
     dtype = torch.float32 if out_dtype == torch.float32 else torch.bfloat16   # BF16 out unless FP32 is asked for
+    if m.activations == "fp8" and m.decode == "prompt":
+        q, scale = quantized_fp8_rows(x, m.modules["quantize"])   # one kernel where mma-rows is here
+        x, dtype = q.to(torch.bfloat16), torch.float32
+    out = torch.empty(x.shape[0], m.rows, dtype=dtype, device=x.device)
+    device_nvfp4.gemv_fp8(x, t["weight"], t["scale"], out, m.native)
+    return _out(out if scale is None else out * scale[:, None], out_dtype)
+
+
+def _nvfp4_gemv(x, m, out_dtype):
+    """Decode rows of an NVFP4 matrix on decode-gemv's GEMVs, or one at a time through torch: 16-bit ones, or W4A4's as
+    the prompt rows quantize them (e2m1 x block scale, exact in BF16, over the input scale)."""
+    import torch
+    from . import device_nvfp4
     t = m.tensors
-    quantized = m.decode == "prompt" and m.activations in ("fp8", "nvfp4")
-    if not quantized:
-        x16 = x if x.dtype in (torch.bfloat16, torch.float16) else x.to(torch.bfloat16)
-    if m.format == "nvfp4" and m.activations == "bf16":
-        return _out(device_nvfp4.gemv(x16, t["codes"], t["scale"], t["inverse"], dtype=dtype, native=m.native,
+    dtype = torch.float32 if out_dtype == torch.float32 else torch.bfloat16
+    if m.activations == "bf16":
+        return _out(device_nvfp4.gemv(x, t["codes"], t["scale"], t["inverse"], dtype=dtype, native=m.native,
                                       triton=m.triton), out_dtype)
-    if m.format == "nvfp4":
-        # W4A4: the activations as the prompt rows quantize them (e2m1 x block scale, exact in BF16, over the input
-        # scale) or 16-bit; the weights' blocked scales as stored.
-        # The input scale folds into the GEMV's row factor (inverse_input: 1 / (global scale x input scale), made at
-        # load), so the GEMV's epilogue writes the output: no division or cast after it.
-        rows = nvfp4_values(x, t["input_scale"]) if quantized else x16
-        return _out(device_nvfp4.gemv(rows, t["codes"], t["scale"], t["inverse_input"] if quantized else
-                                      t["inverse_rows"], dtype=dtype, native=m.native, blocked=True), out_dtype)
-    out = torch.empty(x.shape[0], m.rows, dtype=torch.float32 if quantized else dtype, device=x.device)
-    if quantized:   # FP8: each row in E4M3 by its own scale, as the prompt rows; the row scale after the sum
-        q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])   # one kernel where mma-rows is here
-        device_nvfp4.gemv_fp8(q.to(torch.bfloat16), t["weight"], t["scale"], out, m.native)
-        return _out(out * row_scale[:, None], out_dtype)
-    device_nvfp4.gemv_fp8(x16, t["weight"], t["scale"], out, m.native)
-    return _out(out, out_dtype)
+    # The input scale folds into the GEMV's row factor (inverse_input: 1 / (global scale x input scale), made at
+    # load), so the GEMV's epilogue writes the output: no division or cast after it. The scales are the blocked ones.
+    factor = t["inverse_rows"]
+    if m.decode == "prompt":
+        x, factor = nvfp4_values(x, t["input_scale"]), t["inverse_input"]
+    return _out(device_nvfp4.gemv(x, t["codes"], t["scale"], factor, dtype=dtype, native=m.native, blocked=True),
+                out_dtype)
 
 
 def _pinned_rows(x, m, out_dtype):
-    """Prompt rows of a BF16, W8A8 or W4A4 matrix through its pinned GEMMs (_pin): every row's bits the same at any
-    row count, in any chunk and in a padded bucket. FP8 rows multiply into FP32, their row scales and the matrix's
-    column scales after, rounded once into the output; W4A4 runs take one over both global scales as their epilogue
-    factor and write their columns of one output. (Matrices decoded a chunk at a time take theirs in _chunk_gemm.)"""
+    """Prompt rows of a W8A8 or W4A4 matrix through its pinned GEMMs (_pin): every row's bits the same at any row count,
+    in any chunk and in a padded bucket. FP8 rows multiply into FP32, their row scales and the matrix's column scales
+    after, rounded once into the output; W4A4 runs take one over both global scales as their epilogue factor and write
+    their columns of one output. (16-bit operands multiply through _pinned_gemm.)"""
     import torch
     t, p = m.tensors, m.pinned
-    if m.format == "bf16":
-        x16 = x.to(torch.bfloat16).contiguous()
-        if out_dtype == torch.float32:
-            return p["fp32"].mm(x16, t["weight"])
-        return _out(p[None].mm(x16, t["weight"]), out_dtype)
-    if m.format.startswith("fp8") and m.activations == "fp8":
+    if m.activations == "fp8":
         q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])
         y = p["fp32"].mm(q, t["weight"]).mul_(row_scale[:, None])
         if out_dtype == torch.float32:
             return y.mul_(t["scale"][None, :])
         return torch.mul(y, t["scale"][None, :], out=torch.empty(y.shape, dtype=out_dtype or torch.bfloat16,
                                                                  device=y.device))
-    if m.format == "nvfp4" and m.activations == "nvfp4":
-        codes, scales = quantized_nvfp4_rows(x, t["input_scale"], m.modules["quantize"])
-        if m.runs is None:
-            y = p["whole"].mm(codes, t["weight"], scales, t["scale"])
-            return _out(y.mul_(t["inverse"] / t["input_scale"]), out_dtype)
-        out = "fp32" if out_dtype == torch.float32 else "bf16"
-        y = torch.empty(x.shape[0], m.rows, dtype=torch.float32 if out == "fp32" else torch.bfloat16, device=x.device)
-        for n0, n1, _ in m.runs:
-            p[n0, out].mm(codes, t["run_weights"][n0], scales, t["run_scales"][n0], t["run_alpha"][n0],
-                          out=y[:, n0:n1])
-        return _out(y, out_dtype)
-    raise AssertionError("decoded matrices multiply their chunks through _decoded")
+    codes, scales = quantized_nvfp4_rows(x, t["input_scale"], m.modules["quantize"])
+    if m.runs is None:
+        y = p["whole"].mm(codes, t["weight"], scales, t["scale"])
+        return _out(y.mul_(t["inverse"] / t["input_scale"]), out_dtype)
+    out = "fp32" if out_dtype == torch.float32 else "bf16"
+    y = torch.empty(x.shape[0], m.rows, dtype=torch.float32 if out == "fp32" else torch.bfloat16, device=x.device)
+    for n0, n1, _ in m.runs:
+        p[n0, out].mm(codes, t["run_weights"][n0], scales, t["run_scales"][n0], t["run_alpha"][n0], out=y[:, n0:n1])
+    return _out(y, out_dtype)
 
 
-def _one_row_a_call(x, m, out_dtype):
-    """Prompt rows of a pinned matrix where pinned-gemm is not here: one row a call through the provider's
-    path, whose GEMM then takes one algorithm for every row (correct, much slower)."""
-    import torch
-    return torch.cat([_provider_rows(x[r:r + 1], m, out_dtype) for r in range(x.shape[0])])
-
-
-def _prompt_rows(x, m, out_dtype):
-    if getattr(m, "native_gemm", None) is not None:
-        return _native_rows(x, m, out_dtype)
-    gemm = getattr(m, "gemm", "provider")
-    decoded = m.format == "mxfp8" or m.activations == "bf16"
-    if gemm == "pinned_cublaslt" and not decoded:
-        return _pinned_rows(x, m, out_dtype) if m.pinned is not None else _one_row_a_call(x, m, out_dtype)
-    if gemm == "pinned" and not decoded and m.format != "bf16":
-        return _one_row_a_call(x, m, out_dtype)   # crit's GEMM for this matrix is not here: one row a call
-    return _provider_rows(x, m, out_dtype)
-
-
-def _chunk_gemm(m, out_dtype):
-    """gemm(x, w, n0, n1) for a matrix decoded a chunk of rows at a time: the fixed-tile GEMM, the chunk's pinned GEMM
-    (or one row a call without pinned-gemm), or torch's; into out_dtype, FP32 for pinned ones."""
+def _sixteen_bit_rows(x, m, out_dtype, multiply):
+    """Prompt rows times 16-bit values: multiply(x, w, dtype, m), a GEMM with FP32 sums (_sixteen_bit_gemm), over a BF16
+    matrix as stored, or over a quantized one's values, each exact in BF16, decoded a chunk of rows at a time
+    (_decoded): MXFP8's whole values; W8A16's codes and W4A16's codes times their block scales, whose row (inverse
+    global) scale multiplies the sums after, as the decode GEMVs apply it (decode and prompt rows differ in order
+    only)."""
     import torch
     from . import device_nvfp4
-    gemm = getattr(m, "gemm", "provider")
-    if _fixed_tiles(m):
-        return lambda x, w, n0, n1: device_nvfp4.mm(x, w, out_dtype, module=m.modules["tiles"], split=_split(m), cuda=_cuda(m))
-    if gemm == "pinned_cublaslt" and m.pinned is not None:
-        return lambda x, w, n0, n1: m.pinned[n1 - n0].mm(x.contiguous(), w)
-    if gemm == "pinned_cublaslt":
-        return lambda x, w, n0, n1: device_nvfp4.one_row_at_a_time(x, w, torch.float32)
-    return lambda x, w, n0, n1: _bf16_gemm(x, w, out_dtype)
-
-
-def _provider_rows(x, m, out_dtype):
-    import torch
-    from . import device_nvfp4
-    if m.format == "bf16" and _fixed_tiles(m):
-        return device_nvfp4.mm(x.to(torch.bfloat16), m.tensors["weight"], out_dtype or torch.bfloat16,
-                               module=m.modules["tiles"], split=_split(m), cuda=_cuda(m))
+    t, dtype = m.tensors, out_dtype or torch.bfloat16
     if m.format == "bf16":
-        return _bf16_gemm(x.to(torch.bfloat16), m.tensors["weight"], out_dtype)
+        return _out(multiply(x, t["weight"], dtype, m), out_dtype)
     if m.format == "mxfp8":
-        t, x16 = m.tensors, x.to(torch.bfloat16)
-        fixed = _fixed_tiles(m)
-        return _decoded(x16, m, lambda n0, n1, out: device_nvfp4.decode_mxfp8(t["weight"][n0:n1], t["scale"][n0:n1], out),
-                        _chunk_gemm(m, out_dtype or torch.bfloat16 if fixed else out_dtype), out_dtype=out_dtype,
-                        default=torch.bfloat16)
-    if m.format.startswith("fp8") and m.activations == "bf16":
-        # W8A16: the E4M3 codes widened exactly to BF16 a chunk of rows at a time, FP32 sums, the row scale after.
-        t, x16 = m.tensors, x.to(torch.bfloat16)
-        return _decoded(x16, m, lambda n0, n1, out: out.copy_(t["weight"][n0:n1]), _chunk_gemm(m, torch.float32),
-                        finish=lambda y, n0, n1: y.mul_(t["scale"][None, n0:n1]), out_dtype=out_dtype,
-                        default=torch.bfloat16)
-    if m.format.startswith("fp8"):
-        q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])
-        if out_dtype in (None, torch.bfloat16):   # the scales in cuBLASLt's epilogue, BF16 out
-            return torch._scaled_mm(q, m.tensors["weight"].t(), scale_a=row_scale[:, None].contiguous(),
-                                    scale_b=m.tensors["scale"][None, :], out_dtype=torch.bfloat16)
-        one = torch.ones((), dtype=torch.float32, device=x.device)
-        y = torch._scaled_mm(q, m.tensors["weight"].t(), scale_a=one, scale_b=one, out_dtype=torch.float32)
-        return _out(y * row_scale[:, None] * m.tensors["scale"][None, :], out_dtype)
-    if m.activations == "bf16":
-        t = m.tensors
-        prompt = getattr(m, "prompt", "bf16")
-        if prompt == "fp8" and getattr(m, "gemm", "provider") == "native" and _fp8_chunks(m) is not None:
-            return _fp8_decoded_rows(x, m, out_dtype)
-        if prompt == "fp8":
-            q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])
-            scale_a = row_scale[:, None].contiguous()
-            return _decoded(q, m, lambda n0, n1, out: device_nvfp4.decode_fp8(t["codes"][n0:n1], t["scale"][n0:n1],
-                                                                             t["fp8_factor"][n0:n1], out,
-                                                                             m.modules["rows"]),
-                            lambda q, w8, n0, n1: torch._scaled_mm(q, w8.t(), scale_a=scale_a,
-                                                                   scale_b=t["row_scale"][n0:n1][None, :],
-                                                                   out_dtype=out_dtype or torch.bfloat16),
-                            torch.float8_e4m3fn, out_dtype=out_dtype)
-        if prompt == "fp16_acc":
-            flags = torch.backends.cuda.matmul
-            before = flags.allow_fp16_accumulation
-            flags.allow_fp16_accumulation = True
-            try:
-                return _decoded(x.to(torch.float16), m,
-                                lambda n0, n1, out: device_nvfp4.decode(t["codes"][n0:n1], t["scale"][n0:n1],
-                                                                        t["inverse"][n0:n1], out, m.modules["rows"]),
-                                lambda x, w, n0, n1: torch.mm(x, w.t()), torch.float16, out_dtype=out_dtype,
-                                default=torch.float16)
-            finally:
-                flags.allow_fp16_accumulation = before
-        # e2m1 x block scale is exact in BF16: the matrix's values decoded without the inverse global scale, which
-        # multiplies the FP32 sums after, as the decode GEMV applies it (decode and prompt rows differ in order only).
-        return _decoded(x.to(torch.bfloat16), m,
-                        lambda n0, n1, out: device_nvfp4.decode(t["codes"][n0:n1], t["scale"][n0:n1], t["ones"][n0:n1],
-                                                                out, m.modules["rows"]),
-                        _chunk_gemm(m, torch.float32),
-                        finish=lambda y, n0, n1: y.mul_(t["inverse"][None, n0:n1]), out_dtype=out_dtype,
-                        default=torch.bfloat16)
+        return _decoded(x, m, lambda n0, n1, out: device_nvfp4.decode_mxfp8(t["weight"][n0:n1], t["scale"][n0:n1], out),
+                        lambda x, w, n0, n1: multiply(x, w, dtype, m), out_dtype=dtype)
+    if m.format == "nvfp4":
+        after = t["inverse"]
+
+        def decode(n0, n1, out):
+            device_nvfp4.decode(t["codes"][n0:n1], t["scale"][n0:n1], t["ones"][n0:n1], out, m.modules["rows"])
+    else:
+        after = t["scale"]
+
+        def decode(n0, n1, out):
+            out.copy_(t["weight"][n0:n1])
+    return _decoded(x, m, decode, lambda x, w, n0, n1: multiply(x, w, torch.float32, m),
+                    finish=lambda y, n0, n1: y.mul_(after[None, n0:n1]), out_dtype=dtype)
+
+
+def _tiles_gemm(x, w, dtype, m):
+    """fixed-tile-gemm's GEMM, the one m.tiles names."""
+    from . import device_nvfp4
+    return device_nvfp4.mm(x, w, dtype, module=m.modules["tiles"], **m.tiles)
+
+
+def _pinned_gemm(x, w, dtype, m):
+    """The pinned GEMM of these matrix rows (_pin): a BF16 matrix's for the output type, a decoded chunk's by its rows,
+    in FP32."""
+    import torch
+    key = w.shape[0] if m.format != "bf16" else "fp32" if dtype == torch.float32 else None
+    return m.pinned[key].mm(x.contiguous(), w)
+
+
+def _row_gemm(x, w, dtype, m):
+    """torch's GEMM a row at a time (correct, much slower)."""
+    from . import device_nvfp4
+    return device_nvfp4.one_row_at_a_time(x, w, dtype)
+
+
+def _bf16_gemm(x, w, dtype, m=None):
+    """x [M][K] BF16 times w [N][K] BF16 through torch, in `dtype` (FP32 sums whatever it is; torch has no CPU kernel
+    for a BF16 GEMM into FP32, so on the CPU the BF16 values multiply in FP32)."""
+    import torch
+    if dtype == torch.bfloat16:
+        return torch.nn.functional.linear(x, w)
+    if not x.is_cuda:
+        return (x.float() @ w.float().t()).to(dtype)
+    return torch.mm(x, w.t(), out_dtype=dtype)
+
+
+def _scaled_fp8(x, m, out_dtype):
+    """W8A8 prompt rows through torch._scaled_mm (cuBLASLt): each row in E4M3 by its own scale."""
+    import torch
+    q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])
+    if out_dtype in (None, torch.bfloat16):   # the scales in cuBLASLt's epilogue, BF16 out
+        return torch._scaled_mm(q, m.tensors["weight"].t(), scale_a=row_scale[:, None].contiguous(),
+                                scale_b=m.tensors["scale"][None, :], out_dtype=torch.bfloat16)
+    one = torch.ones((), dtype=torch.float32, device=x.device)
+    y = torch._scaled_mm(q, m.tensors["weight"].t(), scale_a=one, scale_b=one, out_dtype=torch.float32)
+    return _out(y * row_scale[:, None] * m.tensors["scale"][None, :], out_dtype)
+
+
+def _scaled_nvfp4(x, m, out_dtype):
+    """W4A4 prompt rows through torch's block-scaled GEMMs (cuBLASLt)."""
+    import torch
     t = m.tensors
     codes, scales = quantized_nvfp4_rows(x, t["input_scale"], m.modules["quantize"])
     if out_dtype in (None, torch.bfloat16) and m.runs is not None:
@@ -1708,6 +1621,7 @@ def _provider_rows(x, m, out_dtype):
         import torch.nn.functional as F
         block, tensor = F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise
         swizzled, plain = F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE
+
         def run(n0, n1, factor):
             return F.scaled_mm(codes, t["weight"][n0:n1].t(), [scales, t["input_rcp"]], [block, tensor],
                                [t["run_scales"][n0], factor], [block, tensor], swizzle_a=[swizzled, plain],
@@ -1722,38 +1636,61 @@ def _provider_rows(x, m, out_dtype):
     return _out(y * (t["inverse"] / t["input_scale"]), out_dtype)
 
 
-def _fp8_chunks(m):
-    """Weight-only NVFP4 prompts in fp8 under native: one fp8-block-rows per-channel GEMM table a decoded chunk (the
-    chunk's FP8 rows in the shared workspace, its rows' scales), made on first use outside a capture; None where the
-    kernel is not here or the matrix's width is no multiple of 32."""
+def _fp16_rows(x, m, out_dtype):
+    """Weight-only NVFP4 prompt rows in fp16_acc: the matrix decoded to FP16, FP16 sums, FP16 out by default."""
     import torch
-    found = getattr(m, "fp8_chunk_plans", None)
-    if found is not None:
-        return found or None
-    module = m.modules.get("fp8_native")
+    from . import device_nvfp4
+    t, flags = m.tensors, torch.backends.cuda.matmul
+    before, flags.allow_fp16_accumulation = flags.allow_fp16_accumulation, True
+    try:
+        return _decoded(x.to(torch.float16), m,
+                        lambda n0, n1, out: device_nvfp4.decode(t["codes"][n0:n1], t["scale"][n0:n1],
+                                                                t["inverse"][n0:n1], out, m.modules["rows"]),
+                        lambda x, w, n0, n1: torch.mm(x, w.t()), torch.float16, out_dtype=out_dtype)
+    finally:
+        flags.allow_fp16_accumulation = before
+
+
+def _fp8_provider_rows(x, m, out_dtype):
+    """Weight-only NVFP4 prompt rows in fp8 through torch._scaled_mm: each activation row in E4M3 by its own scale, the
+    matrix decoded to FP8 rows a chunk at a time."""
+    import torch
+    from . import device_nvfp4
+    t, dtype = m.tensors, out_dtype or torch.bfloat16
+    q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])
+    scale_a = row_scale[:, None].contiguous()
+    return _decoded(q, m, lambda n0, n1, out: device_nvfp4.decode_fp8(t["codes"][n0:n1], t["scale"][n0:n1],
+                                                                     t["fp8_factor"][n0:n1], out, m.modules["rows"]),
+                    lambda q, w8, n0, n1: torch._scaled_mm(q, w8.t(), scale_a=scale_a,
+                                                           scale_b=t["row_scale"][n0:n1][None, :], out_dtype=dtype),
+                    torch.float8_e4m3fn, out_dtype=dtype)
+
+
+def _fp8_chunks(m, device):
+    """A weight-only NVFP4 matrix's prompt chunks in fp8 under native, {(n0, n1): (the FP8 rows' place in the shared
+    workspace, their scales, fp8-block-rows' per-channel GEMM table over both)}; None where the kernel is not here
+    or the matrix's width is no multiple of 32."""
+    import torch
+    module = m.modules["fp8_native"]
     if module is None or m.columns % 32:
-        m.fp8_chunk_plans = {}
         return None
-    t = m.tensors
-    device = t["codes"].device
-    space = buffers(device)["workspace"].view(torch.float8_e4m3fn)
-    plans = {}
+    space, found = buffers(device)["workspace"].view(torch.float8_e4m3fn), {}
     for n0, n1 in row_chunks(m):
         dense = space[:(n1 - n0) * m.columns].view(n1 - n0, m.columns)
-        scales = t["row_scale"][n0:n1].reshape(n1 - n0, 1).contiguous()
-        table = module.matrix_table([(dense.view(torch.uint8), scales, 1, m.columns, 1.0)], device)
-        plans[(n0, n1)] = (dense, scales, table, torch.zeros(3, dtype=torch.int32, device=device))
-    m.fp8_chunk_plans = plans
-    return plans
+        scales = m.tensors["row_scale"][n0:n1].reshape(n1 - n0, 1).contiguous()
+        found[n0, n1] = (dense, scales,
+                         module.matrix_table([(dense.view(torch.uint8), scales, 1, m.columns, 1.0)], device))
+    return found
 
 
-def _fp8_decoded_rows(x, m, out_dtype):
+def _fp8_native_rows(x, m, out_dtype):
     """Weight-only NVFP4 prompt rows in fp8 on crit's kernels: each activation row in E4M3 by its own scale (the
     provider path's codes), each chunk of the matrix decoded to FP8 rows (decode-gemv's decoder) and multiplied by
     fp8-block-rows' per-channel GEMM with both scales in its epilogue (BF16 out where the build has it)."""
     import torch
+    from crit_plugins.device import prompt_job
     from . import device_nvfp4
-    t, plans = m.tensors, m.fp8_chunk_plans
+    t, plans = m.tensors, m.chunks
     module = m.modules["fp8_native"]
     tokens = x.shape[0]
     q, row_scale = quantized_fp8_rows(x, m.modules["quantize"])   # one kernel where mma-rows is here
@@ -1761,11 +1698,10 @@ def _fp8_decoded_rows(x, m, out_dtype):
     direct = out_dtype in (None, torch.bfloat16) and getattr(module, "NATIVE_BF16_OUT", False)
     dtype = torch.bfloat16 if direct else torch.float32
     final = None if len(plans) == 1 else torch.empty(tokens, m.rows, dtype=dtype, device=x.device)
-    for (n0, n1), (dense, scales, table, jobs) in plans.items():
+    for (n0, n1), (dense, _, table) in plans.items():
         device_nvfp4.decode_fp8(t["codes"][n0:n1], t["scale"][n0:n1], t["fp8_factor"][n0:n1], dense, m.modules["rows"])
         out = torch.empty(tokens, n1 - n0, dtype=dtype, device=x.device)
-        jobs[2:3].fill_(tokens)
-        module.gemm_native(table, jobs.view(torch.uint8), n1 - n0, tokens, q8, scale_a, m.columns, out, mx=False)
+        module.gemm_native(table, prompt_job(x.device, tokens), n1 - n0, tokens, q8, scale_a, m.columns, out, mx=False)
         if final is None:
             final = out
         else:
@@ -1773,28 +1709,20 @@ def _fp8_decoded_rows(x, m, out_dtype):
     return final if direct else _out(final, out_dtype)
 
 
-def _bf16_gemm(x, w, out_dtype):
-    """x [M][K] BF16 times w [N][K] BF16 through torch, in BF16 or out_dtype (FP32 sums either way; torch has no CPU
-    kernel for a BF16 GEMM into FP32, so on the CPU the BF16 values multiply in FP32)."""
-    import torch
-    if out_dtype is None or out_dtype == torch.bfloat16:
-        return torch.nn.functional.linear(x, w)
-    if not x.is_cuda:
-        return (x.float() @ w.float().t()).to(out_dtype)
-    return torch.mm(x, w.t(), out_dtype=out_dtype)
-
-
-def _bf16_rows(x, m, dtype):
-    """Up to GEMV_ROWS rows times a BF16 matrix, each row's bits the same alone and beside the others: decode-gemv's
-    BF16 GEMV where that kernel is here, else one row at a time through torch (whose GEMM picks its kernel by the row
-    count)."""
+def _bf16_gemv(x, m, out_dtype):
+    """Decode rows of a BF16 matrix, each row's bits the same alone and beside the others: decode-gemv's BF16 GEMV where
+    that kernel is here, else one row at a time through torch (whose GEMM picks its kernel by the row count)."""
     import torch
     from . import device_nvfp4
-    native = getattr(m, "native", None)
-    out = torch.empty(x.shape[0], m.rows, dtype=torch.float32 if dtype == torch.float32 else torch.bfloat16,
+    out = torch.empty(x.shape[0], m.rows, dtype=torch.float32 if out_dtype == torch.float32 else torch.bfloat16,
                       device=x.device)
-    device_nvfp4.gemv_bf16(x, m.tensors["weight"], out, native)
-    return out if out.dtype == dtype else out.to(dtype)
+    device_nvfp4.gemv_bf16(x, m.tensors["weight"], out, m.native)
+    return _out(out, out_dtype)
+
+
+# a stored format -> how decode-gemv's GEMVs, or torch a row at a time, multiply its decode rows (_gemv_path)
+GEMV_RUNS = {"bf16": _bf16_gemv, "fp8:channel": _fp8_gemv, "fp8:tensor": _fp8_gemv, "mxfp8": _fp8_gemv,
+             "nvfp4": _nvfp4_gemv, "int4_zp": _int4_gemv}
 
 
 def dense(m):
@@ -1820,180 +1748,3 @@ def dense(m):
     values = decode_e2m1(codes)
     inverse = m.tensors["inverse"].reshape(-1)[:, None]
     return (values.view(m.rows, -1, 16) * scales[..., None]).reshape(m.rows, m.columns) * inverse
-
-
-def quantized_fp8_rows(x, module):
-    """fp8_rows' codes and scales, by mma-rows' quantizer in one kernel (module, the matrix's) where it is
-    here and x is BF16 (the same bits), else by fp8_rows."""
-    import torch
-    from . import device_nvfp4
-    module = module if x.dtype == torch.bfloat16 else None
-    if module is None:
-        return fp8_rows(x)
-    x = device_nvfp4._aligned(x)
-    q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
-    scale = torch.empty(x.shape[0], dtype=torch.float32, device=x.device)
-    module.quantize_fp8_rows(x, q, scale)
-    return q, scale
-
-
-def quantized_nvfp4_rows(x, input_scale, module):
-    """nvfp4_rows' codes and tiled block scales, by mma-rows' quantizer in one kernel (module, the matrix's)
-    where it is here and x is BF16 (the same bits), else by nvfp4_rows."""
-    import torch
-    from . import device_nvfp4
-    module = module if x.dtype == torch.bfloat16 else None
-    if module is None:
-        return nvfp4_rows(x, input_scale)
-    x = device_nvfp4._aligned(x)
-    tokens, columns = x.shape
-    codes = torch.empty(tokens, columns // 2, dtype=torch.uint8, device=x.device)
-    scales = torch.empty(math.ceil(tokens / 128) * 128 * math.ceil(columns / 64) * 4, dtype=torch.uint8,
-                         device=x.device)
-    module.quantize_nvfp4(x, input_scale, codes, scales)
-    return codes.view(torch.float4_e2m1fn_x2), scales.view(torch.float8_e4m3fn)
-
-
-def fp8_rows(x):
-    """Activation rows in E4M3, each by its own scale (absolute maximum / 448): (codes, scales [tokens])."""
-    import torch
-    x = x.float()
-    scale = (x.abs().amax(dim=-1) / E4M3_MAX).clamp(min=1e-12)
-    return (x / scale[:, None]).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn), scale
-
-
-def nvfp4_values(x, input_scale):
-    """Activation rows as nvfp4_rows quantizes them, as values: e2m1(code) * e4m3(block scale) in BF16 (exact: at most 6
-    significant bits), the value times input_scale ([tokens][columns])."""
-    import torch
-    codes, scale = _nvfp4_quantize(x, input_scale)
-    table = constants(x.device)["table"]
-    tokens, columns = codes.shape
-    values = table[codes.long()].view(tokens, -1, 16) * scale.float()[..., None]
-    return values.view(tokens, columns).to(torch.bfloat16)
-
-
-def _nvfp4_quantize(x, input_scale):
-    """E2M1 codes [tokens][columns] (uint8) and E4M3 block scales [tokens][columns / 16] of activation rows."""
-    import torch
-    x = x.float()
-    tokens, columns = x.shape
-    blocks = x.view(tokens, columns // 16, 16)
-    scale = (blocks.abs().amax(dim=-1) / E2M1_MAX * input_scale).clamp(max=E4M3_MAX).to(torch.float8_e4m3fn)
-    decoded = scale.float() / input_scale
-    scaled = torch.where(decoded[..., None] > 0, blocks / decoded[..., None].clamp(min=1e-30), torch.zeros_like(blocks))
-    return encode_e2m1(scaled.reshape(tokens, columns)), scale
-
-
-def nvfp4_rows(x, input_scale):
-    """Activation rows in NVFP4 under `input_scale`: (packed E2M1 codes [tokens][columns / 2], block scales in the
-    tiled layout). Each block of 16 values gets the E4M3 scale amax / 6 * input_scale; values divide by its decoded
-    value over input_scale and round to the nearest E2M1 magnitude, ties to the even code."""
-    import torch
-    codes, scale = _nvfp4_quantize(x, input_scale)
-    return pack_e2m1(codes).view(torch.float4_e2m1fn_x2), to_blocked(scale)
-
-
-def encode_e2m1(values):
-    """E2M1 codes (uint8 0..15) of values already in E2M1's range: nearest magnitude, ties to the even code."""
-    import torch
-    magnitude = values.abs().clamp(max=E2M1_MAX)
-    table = constants(values.device)
-    code = torch.bucketize(magnitude, table["bounds"].to(magnitude.dtype), right=False)
-    code = code + torch.isin(magnitude, table["ties"].to(magnitude.dtype)).to(code.dtype)
-    return (code | ((values < 0).to(code.dtype) << 3)).to(torch.uint8)
-
-
-def decode_e2m1(packed):
-    """Values of packed E2M1 bytes ([rows][columns / 2] uint8): [rows][columns] FP32."""
-    import torch
-    table = constants(packed.device)["table"]
-    low, high = (packed & 15).long(), (packed >> 4).long()
-    return torch.stack((table[low], table[high]), dim=-1).reshape(packed.shape[0], -1)
-
-
-def pack_e2m1(codes):
-    """Codes [rows][columns] into bytes [rows][columns / 2]: code 2i in the low nibble of byte i."""
-    return codes[:, 0::2] | (codes[:, 1::2] << 4)
-
-
-def to_blocked(scales):
-    """Block scales [rows][blocks] in the 128 x 4 tiled layout block-scaled cuBLASLt kernels read (zero padded)."""
-    import torch
-    rows, columns = scales.shape
-    row_tiles, column_tiles = math.ceil(rows / 128), math.ceil(columns / 4)
-    padded = torch.zeros(row_tiles * 128, column_tiles * 4, dtype=scales.dtype, device=scales.device)
-    padded[:rows, :columns] = scales
-    tiles = padded.view(row_tiles, 128, column_tiles, 4).permute(0, 2, 1, 3)
-    return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1, 32, 16).flatten()
-
-
-def from_blocked(blocked, rows, columns):
-    """The inverse of to_blocked: [rows][blocks]."""
-    row_tiles, column_tiles = math.ceil(rows / 128), math.ceil(columns / 4)
-    tiles = blocked.view(-1, 32, 4, 4).transpose(1, 2).reshape(row_tiles, column_tiles, 128, 4).permute(0, 2, 1, 3)
-    return tiles.reshape(row_tiles * 128, column_tiles * 4)[:rows, :columns]
-
-
-# Draft-only re-encoding: the formats a stored matrix may be re-encoded to, and from which stored formats.
-ENCODINGS = {"nvfp4": ("bf16", "fp8:channel", "fp8:tensor"), "fp8": ("bf16",)}
-
-
-def stored_bytes(tensors, format):
-    """The bytes a matrix's stored tensors take (what a pass multiplying it reads)."""
-    names = ("weight", "scale", "global_scale") if format == "nvfp4" else ("weight", "scale")
-    return sum(tensors[n].numel() * tensors[n].element_size() for n in names if n in tensors)
-
-
-def release(device):
-    """Torch's cached blocks nothing uses go back to the device (nothing happens on a host): the encoders' FP64 slices,
-    a load's warm-up, a stored copy its holder dropped. Torch's allocator would otherwise keep them reserved and cut
-    the next matrices out of them, which holds them for the engine's lifetime."""
-    import torch
-    if torch.device(device).type == "cuda":
-        torch.cuda.empty_cache()
-
-
-def row_padding(encode, rows, columns):
-    """The zero rows a 16-bit matrix of `rows` x `columns` takes so that `encode` holds it (fp8: rows up to a multiple
-    of 16, where its columns are one already), or 0: its products are its own rows all the same (matmul's view), each
-    the bits it has unpadded (an output row reads its weight row alone)."""
-    if str(encode).split(":")[0] == "fp8" and rows % 16 and not columns % 16:
-        return -rows % 16
-    return 0
-
-
-def encoding_problem(encode, rows, columns):
-    """Why a matrix of `rows` x `columns` is not held re-encoded to `encode`, or None: fp8 multiplies through
-    cuBLASLt, which takes rows and columns in multiples of 16; nvfp4 holds a block scale per 16 columns."""
-    base = str(encode).split(":")[0]
-    if base == "fp8" and (rows % 16 or columns % 16):
-        return (f"fp8 multiplies through cuBLASLt, which takes rows and columns in multiples of 16, not "
-                f"{rows} x {columns}")
-    if base == "nvfp4" and columns % 16:
-        return f"nvfp4 holds a block scale per 16 columns, not {columns} columns"
-    return None
-
-
-def reencode(tensors, format, encode, device=None):
-    """A draft-only matrix's stored tensors re-encoded to `encode`: (tensors, format) as load() takes them.
-
-    nvfp4: global scale g = FP32(6 * 448 / amax) over the matrix (1 for an all-zero one); per 16 values the E4M3 scale
-    e4m3(amax(block) * g / 6) and E2M1 codes e2m1(v * g / scale), round to nearest even, saturating at 448 and 6,
-    zero for a zero scale: nvfp4.py's quantize_row at g, code for code and byte for byte. fp8: per row the FP32 scale
-    amax / 448 (1 for an all-zero row) and E4M3 codes e4m3(v / scale), the same rounding (fp8:channel). The stored
-    values are taken exactly (FP64) and the encoders run on `device` (the weight's own unless given), a slice of rows
-    at a time."""
-    tensors, format = _encode(tensors, format, encode, device)
-    release(tensors["weight"].device)   # after the encoders returned: their last slices have no holder any more
-    return tensors, format
-
-
-def _encode(tensors, format, encode, device):
-    from crit_plugins.encodings import encode as encoded
-    if encode not in ENCODINGS:
-        raise ValueError(f"a draft-only matrix re-encodes to {', '.join(ENCODINGS)}, not {encode!r}")
-    if format not in ENCODINGS[encode]:
-        raise ValueError(f"a stored {format} matrix does not re-encode to {encode} "
-                         f"(from {', '.join(ENCODINGS[encode])}: re-encoding only makes a matrix smaller)")
-    return encoded(tensors, format, encode, device)

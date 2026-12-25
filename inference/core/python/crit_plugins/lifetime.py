@@ -22,9 +22,8 @@ torch's cache emptied, what of the load's is still there:
 What is the process's and outlives every engine is named and measured apart, never covered by a tolerance:
 
     the CUDA context, loaded modules and compiled kernels     outside torch's allocator: not measured at all
-    the capture stream's cuBLAS workspaces                    a pool of the process's (memory.pool(process=True))
     cuBLAS and cuBLASLt workspaces of torch's handles          freed by the check (they outlive the threads that made
-                                                              them; no graph Core captures uses them)
+                                                              them; a captured graph's lie in its own memory)
     tensors the process keeps for every engine                listed by name (memory.process(owner, name, tensor):
                                                               a plugin's constant tables, buffers shared by engines)
     ballast ranges (a test's share of the device taken away)  owner "ballast"
@@ -37,8 +36,8 @@ on the device: the device's readings do not tell two engines' memory apart, and 
 the objects it watched to the engine opened before it, whose judged close then names them.
 
 The report says what still holds memory: the ranges, givers and graphs by name, torch's bytes, and the plugin
-objects still alive with the references that keep them (held_by: the chain from a module global or an object
-the collector cannot see past, to the object). A close that did not return its memory is recorded on the device
+objects still alive, where the memory did not return with the references that keep them (held_by: the chain from a
+module global or an object the collector cannot see past, to the object). A close that did not return its memory is recorded on the device
 (memory.leaking) and, with CRIT_CLOSE_CHECK=raise (tests and checks), raises LeakingClose; otherwise it writes one
 line to stderr and returns (a close often runs on a failure's way out, where an exception would hide the first
 one). Either way the next load on the device measures the leaking close again (a holder may have let go since)
@@ -54,7 +53,6 @@ CHECK = "CRIT_CLOSE_CHECK"   # "raise": a close that does not return its memory 
 PROCESS_OWNERS = ("ballast",)   # elastic ranges of these owners are the process's (crit_plugins.memory's ballast)
 EXCLUDED = (
     "the CUDA context, loaded modules and compiled kernels (outside torch's allocator: not measured)",
-    "the capture stream's cuBLAS workspaces (a pool of the process's)",
     "cuBLAS and cuBLASLt workspaces of torch's handles (freed by the check)",
     "tensors the process keeps for every engine (memory.process, by name)",
     "ballast ranges (a test's share of the device)",
@@ -153,17 +151,10 @@ class Opened:
         state = memory.readings.torch()
         if state is None:
             return None
-        segments = [(found[0], found[1], found[2], len(found) > 3 and bool(found[3]),
-                     found[4] if len(found) > 4 else None) for found in memory.readings.segments()]
+        segments = [(found[0], found[1]) for found in memory.readings.segments()]
         allocated = reserved = 0
         by = {}
         held = set()   # the segments already set aside
-        for first, end, used, private, pool in segments:
-            if pool is not None and tuple(pool) in memory.process_pools:
-                name = memory.pools.get(tuple(pool), "process")
-                allocated, reserved = allocated + used, reserved + (end - first)
-                by[name] = by.get(name, 0) + (end - first)
-                held.add(first)
         storages = set()
         for name, tensor in memory.process_tensors.items():
             try:
@@ -177,8 +168,6 @@ class Opened:
             segment = next((s for s in segments if s[0] <= at < s[1]), None)
             if segment is None:
                 continue   # not torch's memory on this device
-            if segment[0] in held and segment[4] is not None and tuple(segment[4]) in memory.process_pools:
-                continue   # inside a pool already set aside
             allocated += _block(nbytes)
             by[name] = _block(nbytes)
             if segment[0] not in held:   # its segment is kept by the tensor: the process's while the tensor lives
@@ -205,13 +194,13 @@ class Opened:
             memory.readings.clear_workspaces()
         memory.readings.release()
         report = {"device": memory.device, "returned": None, "judged": not others, "excluded": list(EXCLUDED)}
-        # Each object is taken from its weak reference alone, so no list of ours is among what holds it.
-        report["objects"] = []
+        alive = []
         for name, ref in self.watched:
             found = ref()
             if found is not None:
-                report["objects"].append({"name": name, "type": type(found).__name__, "held_by": held_by(found)})
+                alive.append(({"name": name, "type": type(found).__name__}, ref))
             found = None
+        report["objects"] = [row for row, _ in alive]
         if others:
             report["message"] = (f"not judged: {len(others)} other engine(s) are open on {memory.device}, and its "
                                  "readings do not tell engines' memory apart")
@@ -239,6 +228,11 @@ class Opened:
                 report["tensors"] = self.tensors()
         leaks = bool(report["ranges"] or report["givers"] or report["graphs"]
                      or (report["torch"] and any(report["torch"]["grown"].values())))
+        if leaks:   # what holds an object takes a second to find in a large process: only a leak asks
+            for row, ref in alive:
+                found = ref()   # from its weak reference alone, so no list of ours is among what holds it
+                row["held_by"] = held_by(found) if found is not None else []
+                found = None
         report["returned"] = not leaks
         report["message"] = describe(report)
         return report

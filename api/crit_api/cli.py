@@ -231,18 +231,6 @@ def main(argv=None):
         return _serve(args, keys, tls)
 
 
-def plugin_cache():
-    """crit serve's folder for files its engines' plugins build again from the checkpoint (crit_core.engine's
-    PLUGIN_CACHE, read by the engine's host process, which inherits this environment): plugin-cache under crit's cache
-    home, so the next start reopens what this one built (an engine's packed experts, re-encoded tables) instead of
-    building it again. Plugins name their files by what they were built from, and crit_plugins.disk_cache bounds what
-    the machine keeps. A value the environment holds already stays (empty: no cache)."""
-    from crit_core import cache_home
-    from crit_core.engine import PLUGIN_CACHE
-    os.environ.setdefault(PLUGIN_CACHE, str(cache_home("plugin-cache")))
-    return os.environ[PLUGIN_CACHE]
-
-
 def started_line(start, seconds):
     """The line crit serve prints once the engine is ready: how long its start took from launch, and where the
     seconds went (crit_core.start.summary; crit_api.host.start_report's process, model files and Core's load), with a
@@ -262,19 +250,8 @@ def started_line(start, seconds):
     return line
 
 
-def captures():
-    """When crit serve's engines capture the graphs of their native rounds (crit_plugins.rounds.captures, read by the
-    engine's host process, which inherits this environment): "background" unless the environment says otherwise, so
-    the server is ready before them and decodes through the model's step() until they are done (/health's
-    core.rounds_held). "load" captures them before it is ready, as Eval's own engines do."""
-    os.environ.setdefault("CRIT_CAPTURES", "background")
-    return os.environ["CRIT_CAPTURES"]
-
-
 def _serve(args, keys, tls):
     gib = lambda value: None if value is None else round(value * GIB)
-    plugin_cache()
-    captures()
     try:
         options = dict(project=args.project, host_limit=gib(args.resident_ram_gib),
                        device_limit=gib(args.resident_vram_gib), timeout=args.timeout,

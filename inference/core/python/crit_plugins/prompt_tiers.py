@@ -441,14 +441,14 @@ class PromptTiers:
     """The host and disk tiers of a prompt cache (module description). host_bytes: the host arena's budget for host
     copies (0: none; with a disk the arena still holds the copies on their way to and from it, one device's worth);
     disk: a raw store (checkpoint storage's RawStore) or None; fingerprint: the engine's identity of its rows (a
-    string, or a callable such as LoadContext.fingerprint, asked at the tiers' first use); prefill: a callable
+    string, or a callable such as LoadContext.fingerprint, which says None until it knows); prefill: a callable
     (start, stop) -> the seconds prefilling those positions takes (StepBudget.prefill_seconds), or None (restore
     whenever the tiers hold more than the device); block_tokens: a block's positions."""
 
     def __init__(self, host_bytes=0, disk=None, fingerprint="", prefill=None, block_tokens=BLOCK_TOKENS):
         if int(host_bytes) < 0 or not (callable(fingerprint) or (isinstance(fingerprint, str) and fingerprint)):
             raise ValueError("a non-negative host budget and the engine's fingerprint of its rows (a string, or a "
-                             "callable such as LoadContext.fingerprint, asked at the tiers' first use)")
+                             "callable such as LoadContext.fingerprint)")
         if int(block_tokens) < 1:
             raise ValueError("a block holds a position or more")
         self.host_bytes, self.disk, self._fingerprint = int(host_bytes), disk, fingerprint
@@ -458,7 +458,7 @@ class PromptTiers:
         self.lru = OrderedDict()   # _name -> _Copy: the copies in host memory, least recently used first (a stand
         #                            and the block that ends where it stands share a key, never a name)
         self.reading = {}          # a source's name (a kept sequence, a mark's state copy) -> the job reading it
-        self.deferred = {}         # a kept sequence whose copy found no room yet -> (tokens, places): taken up again
+        self.deferred = {}         # a kept sequence whose copy found no room or no key yet -> (tokens, places)
         self.jobs = []             # jobs not yet settled
         self.arena, self.device, self._root = None, None, None
         self._marked, self._closed_flag, self._pace_thread, self._beside = 0, False, None, False
@@ -492,20 +492,26 @@ class PromptTiers:
 
     @property
     def fingerprint(self):
-        """The engine's fingerprint, resolved from a callable at the first use (once the engine has loaded)."""
+        """The engine's fingerprint: the string given, or what the callable given says, None while it does not know."""
         if callable(self._fingerprint):
-            self._fingerprint = str(self._fingerprint())
+            found = self._fingerprint()
+            if found is None:
+                return None
+            self._fingerprint = str(found)
         return self._fingerprint
+
+    def loaded(self):
+        """Whether the requests are the engine's own, the load's first warm requests over (DeviceMemory.serving)."""
+        from .memory import of
+        return bool(getattr(of(self.device), "serving", True)) if self.device is not None else True
 
     def serving(self):
         """Whether the tiers copy and restore yet. A callable fingerprint is an engine's (LoadContext.fingerprint): its
-        copies are keyed once its load is over (Core's DeviceMemory.serving, set once the warm requests ran), at the
-        cache's first call after it, so every engine of one package and checkpoint keys them at the same point of its
-        life, its kernels and decisions as the load left them; a warm request copies nothing. A string: always."""
-        if self._root is not None or not callable(self._fingerprint):
-            return True
-        from .memory import of
-        return bool(getattr(of(self.device), "serving", True)) if self.device is not None else True
+        copies are keyed once the engine has settled, with the captures left for after its load, so every engine of one
+        package and checkpoint keys them alike, whenever its first request comes. A sequence kept meanwhile is copied
+        then (deferred), a warm request's of the load is not. A string: always."""
+        return self._root is not None or not callable(self._fingerprint) or (self.loaded() and
+                                                                             self.fingerprint is not None)
 
     @property
     def root(self):
@@ -516,8 +522,8 @@ class PromptTiers:
 
     def _keyed(self):
         """The root, now; and how many of the engine's decisions this load measured (crit_plugins.decisions), which
-        the fingerprint covers, so a package that does not record its decisions keys its copies anew on every load
-        and a restart finds none of them (the telemetry says so)."""
+        the fingerprint covers: a later load that measures them again keys its copies anew and finds none of these (the
+        telemetry says so)."""
         from . import decisions
         try:
             self.measured = int(decisions.report().get("measured") or 0)
@@ -603,9 +609,9 @@ class PromptTiers:
         per call."""
         arena = self.arena
         if self._root is None and self.serving():
-            self._root = self._keyed()   # the first call once the engine serves
+            self._root = self._keyed()   # the first call once the engine has settled
         for sequence, (tokens, places) in list(self.deferred.items()):
-            self.spill(sequence, tokens, places)   # copies that found no room, while their sequences are kept
+            self.spill(sequence, tokens, places)   # copies that found no room or no key, while their sequences are kept
         if arena is None or not arena.pinned:
             return
         now = time.perf_counter()
@@ -675,6 +681,8 @@ class PromptTiers:
         self._start()
         self._settle()
         if not self.serving():
+            if self.loaded():
+                self.deferred[sequence] = (tokens, places)
             return
         tokens = tuple(tokens)
         if places is None:
@@ -1577,8 +1585,8 @@ class PromptTiers:
             if self.measured:
                 found["disk"]["restart"] = (
                     f"this load measured {self.measured} of the engine's decisions, which its fingerprint covers: "
-                    "the next load measures them again and finds none of these copies (a package that records its "
-                    "decisions, crit plugins decisions, keeps them across restarts)")
+                    "a load that measures them again, as the one after a first load does, finds none of these copies "
+                    "(a package that records its decisions, crit plugins decisions, never measures them)")
         return found
 
 

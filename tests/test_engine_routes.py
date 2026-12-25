@@ -18,11 +18,14 @@ for _folder in ("inference/core/python", "api", "../crit-eval", "kernels", "cli"
 from crit.engine import routes as routing
 from crit.engine.cli import (finish as routing_finish, main as engine_main, status as routing_status,
                              upgrade as routing_upgrade)
+from crit.engine import improve
 from crit.engine.routes import Engine, package_digest, package_files, route_digest
+from crit.engine.sources import from_candidate
 from crit.records import digest as digest_of, inventory, read_json, write_json
 from support.engines import selection
 from support.runs import with_plugins
 from support.serve import ADAPTER, SCRIPTED, ServeFixture, scripted_serving
+from test_run_plans import PlanFixture
 
 CAPABILITIES = ["prefill", "decode", "chat-json-v1", "chat-resident-v1", "chat-sampling-temperature-v1"]
 GPU = {"device": "NVIDIA GeForce RTX 5090", "compute_capability": "12.0"}
@@ -496,12 +499,15 @@ class StatusTests(Fixture):
 
     def test_a_pulled_routes_run_is_the_onto_run_that_starts_from_it(self):
         # A route a package made has no run of its own; crit run create --onto ENGINE starting from it is its run
-        # (no parent candidate), and a run that starts from another route, or from older bytes, is not.
+        # (no parent candidate), wherever the engine lay then. A run that starts from another route, from older bytes
+        # or from the route's portable part (a port to another GPU) is not.
         from crit.engine.cli import _route_run
         engine = self.newer_sampler()
         digest = engine.route("two@BF16")["digest"]
-        runs = {"run-b": {"route": "two@BF16", "digest": "0" * 64}, "run-a": {"route": "three@BF16", "digest": digest},
-                "run-c": {"route": "two@BF16", "digest": digest}}
+        runs = {"run-d": {"base": {"route": "two@BF16", "digest": digest}, "port": {"gpu": OTHER}},
+                "run-b": {"base": {"route": "two@BF16", "digest": "0" * 64}},
+                "run-a": {"base": {"route": "three@BF16", "digest": digest}},
+                "run-e": None, "run-c": {"folder": "/an/older/place", "base": {"route": "two@BF16", "digest": digest}}}
 
         class Runs:
             def __init__(self, workspace):
@@ -510,12 +516,12 @@ class StatusTests(Fixture):
             def list(self):
                 return {"runs": [{"run_id": run} for run in runs], "errors": []}
 
-            def get(self, run):
-                base = runs[run]
-                return {"folder": f"/runs/{run}", "run": {"spec": {"onto_engine": {
-                    "folder": str(engine.folder), "base": base}}}}
+            def directory(self, run_id):
+                return Path("/runs") / run_id
 
-        with patch("crit.run.store.RunStore", Runs):
+        with patch("crit.run.store.RunStore", Runs), \
+                patch("crit.run.records.load_run", lambda folder: {"spec": {"onto_engine": runs[folder.name]}
+                                                                   if runs[folder.name] else {}}):
             run, parent, folder, _ = _route_run(engine, "two@BF16", self.root / "workspace")
         self.assertEqual((run, parent, folder), ("run-c", None, Path("/runs/run-c")))
 
@@ -543,7 +549,6 @@ class FeedBackTests(Fixture):
         self.assertEqual(rows["one@BF16"]["improvements"], [], "status names no improvement without evidence")
 
     def test_a_measured_version_is_an_improvement_until_it_is_declined_without_new_evidence(self):
-        from crit.engine import improve
         from crit.measurements import FOLDER, MeasurementStore, measurement_key
         engine = self.with_newer_sampler({"kind": "package", "package_sha256": "a" * 64})
         kept = MeasurementStore(engine.folder / FOLDER)
@@ -553,9 +558,11 @@ class FeedBackTests(Fixture):
         self.assertEqual((offer["state"], [e["kind"] for e in offer["evidence"]]), ("measured", ["eval"]))
         rows = {row["route"]: row for row in routing_status(engine)["routes"]}
         self.assertEqual(rows["one@BF16"]["improvements"], ["plugins/toy-sampler from three@BF16"])
-        improve.log(engine, "one@BF16", {"record": "upgrade_finished", "outcome": "not_qualified", "plugins": [
-            {"plugin": offer["plugin"], "from": "three@BF16", "version": offer["version"],
-             "evidence_sha256": offer["evidence_sha256"]}]})
+        for line in ({"record": "upgrade_started", "plugins": [
+                         {"plugin": offer["plugin"], "from": "three@BF16", "version": offer["version"],
+                          "evidence_sha256": offer["evidence_sha256"]}]},
+                     {"record": "upgrade_finished", "outcome": "not_qualified"}):
+            improve.log(engine, "one@BF16", {"upgrade_id": "upgrade-1", **line})
         (offer,) = [o for o in improve.offers(engine, "one@BF16")["one@BF16"] if o["from"] == "three@BF16"]
         self.assertEqual(offer["state"], "declined")
         kept.record(measurement_key("ab", {"package_sha256": "a" * 64}, GPU, "c" * 64, {"crit": "x"}),
@@ -736,7 +743,6 @@ class CandidateRouteTests(ServeFixture, unittest.TestCase):
         return engine, added["route"]
 
     def test_an_improvement_feeds_back_as_a_candidate_of_the_routes_run(self):
-        from crit.engine import improve
         engine, route = self.fed_back()
         (offer,) = [o for o in improve.offers(engine, route)[route] if o["from"] == "two@BF16"]
         self.assertEqual((offer["state"], [e["kind"] for e in offer["evidence"]]), ("measured", ["eval", "ablation"]))
@@ -759,50 +765,30 @@ class CandidateRouteTests(ServeFixture, unittest.TestCase):
         self.assertIn("not on the candidate ladder", result["run"]["plan_refused"])
         self.assertTrue(result["run"]["plan"].endswith(".plan.json"))
         self.assertIn(f"plan --record {result['run']['plan']}", result["next"][0])
-        self.assertIsNone(started["candidate_id"])
+        # The plan, completed and recorded by hand, still names the upgrade.
+        self.assertEqual((plan["upgrade"], plan["upgrade_id"]), (route, started["upgrade_id"]))
+        waiting = routing_finish(engine, route, self.root / "runs")
+        self.assertEqual((waiting["outcome"], waiting["candidate_id"]), ("open", None))
+        self.assertIn("complete and recorded", waiting["next"])
 
     def test_the_sources_ablation_is_found_in_its_own_runs_workspace_whatever_run_the_upgrade_names(self):
         # An upgrade's --run names the target route's workspace; the source route's run lies where its kept
         # measurements say (here runs/), so its ablation is still the lever's measured change.
-        from crit.engine import improve
         engine, _ = self.fed_back()
         (row,) = improve.ablations(engine, "two@BF16", "toy-sampler", self.root / "another-workspace")
         self.assertEqual(row["in_engine"], {"decode": 0.12, "ttft": 0.02})
 
-    def test_a_plan_that_passes_becomes_the_candidate_and_a_spent_budget_needs_the_users_approval(self):
-        from crit.engine import improve
-        engine, route = self.fed_back()
-        calls = {}
-        with patch("crit.run.store.RunStore.plan", lambda store, run_id, data: calls.setdefault("plan", data)
-                   and {"plan_id": "plan-0009"}), \
-                patch("crit.run.store.RunStore.candidate", lambda store, run_id, source, proposal:
-                      calls.setdefault("candidate", (source, proposal)) and {"candidate_id": "candidate-0009"}):
-            with patch("crit.engine.cli.room", lambda store, run_id: f"{run_id}'s segment has used its 3 budgeted "
-                                                                      "candidates"):
-                spent = routing_upgrade(engine, route, None, None, self.root / "runs", "two@BF16")
-                self.assertNotIn("plan", calls, "no plan is recorded past the budget")
-                self.assertIn("--approved-by NAME", spent["next"][0])
-                with patch("crit.run.store.RunStore.resume", lambda store, *args: calls.setdefault("resume", args)):
-                    result = routing_upgrade(engine, route, None, None, self.root / "runs", "two@BF16", "Yan")
-        self.assertEqual(calls["resume"][3:], (True, 1), "one candidate, the user's approval confirming the stop")
-        self.assertEqual((result["run"]["plan_id"], result["run"]["candidate_id"]), ("plan-0009", "candidate-0009"))
-        self.assertEqual(result["run"]["resumed"]["approved_by"], "Yan")
-        source, proposal = calls["candidate"]
-        self.assertEqual((proposal["plan_id"], proposal["parent_candidate_id"]), ("plan-0009", self.a))
-        self.assertEqual(Path(source), Path(result["package"]))
-        started = improve.history(engine, route)[-1]
-        self.assertEqual((started["candidate_id"], started["approved_by"]), ("candidate-0009", "Yan"))
-        self.assertIn("--finish", result["next"][-1])
-
-    def test_finishing_moves_the_route_once_selected_or_records_that_it_did_not_qualify(self):
-        from crit.engine import improve
+    def test_an_upgrade_that_an_earlier_crit_started_is_finished(self):
+        # Its line names the plan and the candidate, or neither where crit run had refused the plan, and no id.
         engine, route = self.fed_back()
         before = engine.route(route)["digest"]
-        plugins = [{"plugin": "plugins/toy-sampler", "from": "two@BF16", "version": "v" * 64, "state": "measured",
-                    "evidence_sha256": "e" * 64}]
-        improve.log(engine, route, {"record": "upgrade_started", "run_id": self.run_id, "candidate_id": self.b,
-                                    "plan_id": None, "package_digest": "p" * 64, "from_digest": before,
-                                    "plugins": plugins})
+        improve.log(engine, route, {"record": "upgrade_started", "run_id": self.run_id, "plan_id": "plan-0002",
+                                    "candidate_id": self.b, "package_digest": "p" * 64, "from_digest": before,
+                                    "plugins": [{"plugin": "plugins/toy-sampler", "from": "two@BF16",
+                                                 "version": "v" * 64, "state": "measured",
+                                                 "evidence_sha256": "e" * 64}]})
+        candidate = read_json(self.directory / "candidates" / self.b / "candidate.json")
+        self.assertEqual(candidate["plan_id"], "plan-0002")
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = engine_main(["--store", str(self.root / "store"), "upgrade", "someone/grown", route, "--finish",
@@ -811,15 +797,6 @@ class CandidateRouteTests(ServeFixture, unittest.TestCase):
         opened = json.loads(out.getvalue())
         self.assertEqual(opened["outcome"], "open", "sealed and eligible, not selected yet")
         self.assertTrue(opened["next"].endswith(f"select --candidate {self.b}"), opened["next"])
-        from crit.run.store import RunStore
-        real = RunStore.get
-        with patch("crit.run.store.RunStore.get", lambda store, run_id: (lambda view: {**view, "candidates": [
-                {**c, "eligible": False} if c["candidate_id"] == self.b else c for c in view["candidates"]]})(
-                    real(store, run_id))):
-            result = routing_finish(engine, route, self.root / "runs")
-        self.assertEqual(result["outcome"], "not_qualified")
-        self.assertEqual(engine.route(route)["digest"], before, "the route stays as it was")
-        self.assertEqual(improve.declined(engine, route), {("plugins/toy-sampler", "v" * 64): "e" * 64})
         self.store.select(self.run_id, self.b)
         result = routing_finish(engine, route, self.root / "runs")
         self.assertEqual((result["outcome"], result["replaced"]), ("replaced", before))
@@ -827,33 +804,24 @@ class CandidateRouteTests(ServeFixture, unittest.TestCase):
         self.assertEqual((moved["origin"]["candidate_id"], moved["replaces"]), (self.b, before))
         self.assertEqual(moved["origin"]["improved_from"],
                          [{"plugin": "plugins/toy-sampler", "route": "two@BF16", "version": "v" * 64}])
+        (upgrade,) = improve.upgrades(engine, route)
+        self.assertEqual(upgrade["finished"]["outcome"], "replaced")
 
-    def test_an_upgrade_whose_plan_was_recorded_by_hand_finishes_on_the_candidate_its_plan_names(self):
-        # crit run refused the upgrade's plan, so the log names no candidate; the plan, completed and recorded later,
-        # records upgrade ROUTE, and its candidate is the one --finish moves the route onto.
-        from crit.engine import improve
-        from crit.engine.cli import _upgrade_candidate
-        folder = self.root / "hand"
-        for candidate, plan, upgrade in (("candidate-0001", "plan-0001", None), ("candidate-0002", "plan-0002", "r"),
-                                         ("candidate-0003", None, None)):
-            (folder / "candidates" / candidate).mkdir(parents=True)
-            (folder / "candidates" / candidate / "candidate.json").write_text(json.dumps({"plan_id": plan}))
-            if plan:
-                (folder / "plans" / plan).mkdir(parents=True)
-                (folder / "plans" / plan / "plan.json").write_text(json.dumps({"upgrade": upgrade} if upgrade else {}))
-        view = {"folder": str(folder), "candidates": [{"candidate_id": f"candidate-000{n}"} for n in (1, 2, 3)]}
-        self.assertEqual(_upgrade_candidate(view, "r"), "candidate-0002")
-        self.assertIsNone(_upgrade_candidate(view, "r", "candidate-0001"))
-        self.assertIsNone(_upgrade_candidate(view, "other"))
-        engine, route = self.fed_back()
-        improve.log(engine, route, {"record": "upgrade_started", "run_id": self.run_id, "candidate_id": None,
-                                    "plan_id": None, "package_digest": "p" * 64,
-                                    "from_digest": engine.route(route)["digest"], "plugins": []})
-        with self.assertRaisesRegex(ValueError, "no upgrade candidate recorded"):
-            routing_finish(engine, route, self.root / "runs")   # no plan of the run records the upgrade
-        with patch("crit.engine.cli._upgrade_candidate", lambda view, model, candidate=None: self.b):
-            result = routing_finish(engine, route, self.root / "runs")
-        self.assertEqual((result["outcome"], result["candidate_id"]), ("open", self.b))
+    def test_an_upgrades_candidates_are_those_built_from_its_plan(self):
+        from types import SimpleNamespace
+        run = SimpleNamespace(plans=[
+            {"plan_id": "plan-0001", "candidate_ids": ["candidate-0001"]},
+            {"plan_id": "plan-0002", "upgrade": "r", "candidate_ids": ["candidate-0002"]},   # an earlier crit's
+            {"plan_id": "plan-0003", "upgrade": "r", "upgrade_id": "upgrade-a",   # a draft, then its fix
+             "candidate_ids": ["candidate-0003", "candidate-0005"]},
+            {"plan_id": "plan-0004", "upgrade": "r", "upgrade_id": "upgrade-b", "candidate_ids": []}])
+        for started, made in (({"upgrade_id": "upgrade-a"}, ["candidate-0003", "candidate-0005"]),
+                              ({"upgrade_id": "upgrade-b"}, []),   # never another upgrade's
+                              ({"plan_id": "plan-0002"}, ["candidate-0002"]),
+                              ({"plan_id": None, "route": "r"}, ["candidate-0002"]),   # its plan recorded by hand
+                              ({"plan_id": None, "route": "other"}, [])):
+            with self.subTest(started=started):
+                self.assertEqual(improve.candidates(run, started), made)
 
     def test_the_runs_compiled_kernels_join_the_route(self):
         # crit plugins compile PACKAGE --out RUN_ROOT/compiled writes them beside a sealed package, which stays as it
@@ -905,13 +873,129 @@ class CandidateRouteTests(ServeFixture, unittest.TestCase):
         self.assertIn("Own route: this run is of a model someone/grown", request)
         self.assertIn("crit engine add someone/grown --workspace", request)
         self.assertIn("--replace", request)
-        from crit.engine.sources import from_candidate
         with patch("crit.run.store.RunStore.get", lambda store, run_id: {
                 **view, "errors": [], "state": {**view["state"], "selected_candidate_id": None}}):
             with self.assertRaisesRegex(ValueError, "no selected candidate"):
                 from_candidate(self.root / "runs", view["run"]["run_id"])
         with self.assertRaisesRegex(ValueError, "--from-engine.*--onto|not both"):
             self.store.create({**self.data, "origin_engine": {}, "onto_engine": onto})
+
+
+class RouteUpgradeTests(PlanFixture, unittest.TestCase):
+    """crit engine upgrade --run from its plan to the route it becomes, through crit run's own plan and candidates."""
+
+    def grown(self, **changes):
+        """An engine whose route one@BF16 is the run's first candidate and whose route two@BF16 holds a newer sampler,
+        which `changes` say was measured in its engine (none: only newer). Returns (engine, workspace)."""
+        first = self.first()["candidate_id"]
+        self.store.seal(self.run_id, first, "built")
+        engine = Engine.create(self.root / "engine", "someone/grown", GPU)
+        source = from_candidate(self.store.root, self.run_id, first)
+        engine.add(source["package"], "one@BF16", checkpoint=source["checkpoint"], limits=source["limits"],
+                   origin=source["origin"], gpu=GPU)
+        self.newer(engine, "a newer sampler")
+        report = self.root / "ablation-attempt-0009.json"
+        report.write_text("{}", encoding="utf-8")
+        rows = [{"path": str(report), "attempt": "attempt-0009", "verdict": "pays", "in_engine": changes, "alone": {}}]
+        ablations = patch("crit.engine.improve.ablations", lambda engine, route, plugin, workspace=None:
+                          rows if changes and route == "two@BF16" else [])
+        ablations.start()
+        self.addCleanup(ablations.stop)
+        return engine, self.store.root
+
+    def newer(self, engine, note):
+        """Route two@BF16 with other bytes of the sampler."""
+        other = package(self.root / note.replace(" ", "-"))
+        with open(other / "plugins" / "toy-sampler" / "plugin.py", "a", encoding="utf-8", newline="\n") as file:
+            file.write(f"\n# {note}\n")
+        held = "two@BF16" in engine.route_keys()
+        model = self.root / "models" / "two"
+        if not held:
+            checkpoint(model, "second synthetic model")
+        engine.add(other, "two@BF16", checkpoint={"model": "two@BF16", "path": str(model), "files": inventory(model)},
+                   limits={"kv_tokens": 4096, "vram_headroom_bytes": 1 << 30, "ram_headroom_bytes": 1 << 30}, gpu=GPU,
+                   origin={"kind": "package"}, replace=held)
+
+    def qualified(self, candidate_id):
+        """The candidate with every check, a benchmark and its seal."""
+        self.serve_checked(candidate_id)
+        folder = self.directory / "candidates" / candidate_id
+        checks = self.checks({"candidate_id": candidate_id}, read_json(folder / "package" / "manifest.json"))
+        self.store.append(self.run_id, candidate_id, "benchmark",
+                          self.benchmark_data(read_json(folder / "package" / "manifest.json"), checks))
+        self.store.seal(self.run_id, candidate_id, "completed")
+
+    def test_an_upgrade_from_its_plan_through_a_failed_draft_and_its_fix_to_the_route(self):
+        engine, runs = self.grown(decode=0.05, prefill=0.3)
+        before = engine.route("one@BF16")["digest"]
+        result = routing_upgrade(engine, "one@BF16", None, None, runs, "two@BF16")
+        self.assertEqual((result["run"]["plan_id"], result["run"]["candidate_id"]), ("plan-0002", "candidate-0002"),
+                         "crit run takes the plan and the proposal as they are")
+        self.assertEqual(self.store.next(self.run_id)["candidate"], "candidate-0002")
+        found = routing_finish(engine, "one@BF16", runs)
+        self.assertEqual((found["outcome"], found["candidate_id"]), ("open", "candidate-0002"))
+        self.assertIn("not sealed yet", found["next"])
+        self.package({"candidate_id": "candidate-0002"})
+        self.store.seal(self.run_id, "candidate-0002", "check_failed", {"message": "the fixture's serve --check"})
+        found = routing_finish(engine, "one@BF16", runs)
+        self.assertEqual(found["outcome"], "open", "a failed draft is not the upgrade's verdict: its plan takes a fix")
+        self.assertIn("same plan", found["next"])
+        fix = self.candidate(plan_id="plan-0002", parent_candidate_id="candidate-0001")["candidate_id"]
+        self.qualified(fix)
+        found = routing_finish(engine, "one@BF16", runs, "candidate-0002")   # the upgrade that draft was made for
+        self.assertTrue(found["next"].endswith(f"select --candidate {fix}"), found["next"])
+        self.store.select(self.run_id, fix)
+        found = routing_finish(engine, "one@BF16", runs)
+        route = engine.route("one@BF16")
+        self.assertEqual((found["outcome"], found["replaced"], route["origin"]["candidate_id"]),
+                         ("replaced", before, fix))
+        again = routing_finish(engine, "one@BF16", runs)
+        self.assertEqual((again["outcome"], again["candidate_id"]), ("replaced", fix))
+        self.assertIn("closed already", again["detail"])
+        self.assertEqual(engine.route("one@BF16")["added_at"], route["added_at"], "nothing is moved twice")
+
+    def test_an_upgrade_is_never_told_by_another_ones_candidate(self):
+        engine, runs = self.grown(decode=0.05, prefill=0.3)
+        first = routing_upgrade(engine, "one@BF16", None, None, runs, "two@BF16")["run"]
+        self.on_ladder(first["candidate_id"])   # sealed built: it cannot qualify
+        self.assertEqual(routing_finish(engine, "one@BF16", runs)["outcome"], "not_qualified")
+        tried = improve.declined(engine, "one@BF16")
+        self.assertEqual([plugin for plugin, _ in tried], ["plugins/toy-sampler"])
+        self.newer(engine, "the newest sampler")
+        with patch("crit.engine.improve.ablations", lambda *args, **options: []):
+            second = routing_upgrade(engine, "one@BF16", None, None, runs, "two@BF16")
+        self.assertIn("changes no KPI by more than its noise", second["run"]["plan_refused"])
+        found = routing_finish(engine, "one@BF16", runs)
+        self.assertEqual((found["outcome"], found["candidate_id"]), ("open", None), "the first one's is not its own")
+        self.assertEqual(improve.declined(engine, "one@BF16"), tried)
+        with self.assertRaisesRegex(ValueError, "no upgrade that made candidate-0009"):
+            routing_finish(engine, "one@BF16", runs, "candidate-0009")
+
+    def test_a_route_that_moved_on_is_not_put_back_by_an_older_upgrade(self):
+        engine, runs = self.grown(decode=0.05, prefill=0.3)
+        made = routing_upgrade(engine, "one@BF16", None, None, runs, "two@BF16")["run"]["candidate_id"]
+        self.qualified(made)
+        self.store.select(self.run_id, made)
+        moved = package(self.root / "moved")
+        (moved / "plugins" / "toy-kv" / "plugin.py").open("a", encoding="utf-8").write("\n# another change\n")
+        engine.add(moved, "one@BF16", origin={"kind": "package"}, gpu=GPU, replace=True)
+        with self.assertRaisesRegex(ValueError, "one@BF16 has moved on since this upgrade started"):
+            routing_finish(engine, "one@BF16", runs)
+
+    def test_a_spent_budget_takes_an_upgrade_only_with_the_users_approval(self):
+        self.recreate(candidate_budget=1)
+        engine, runs = self.grown(decode=0.05, prefill=0.3)
+        refused = routing_upgrade(engine, "one@BF16", None, None, runs, "two@BF16")
+        self.assertIn("candidate budget", refused["run"]["refused"])
+        self.assertIn("--approved-by NAME", refused["next"][0])
+        self.assertEqual(improve.history(engine, "one@BF16"), [], "nothing started")
+        self.assertEqual(len(self.store.get(self.run_id)["state"]["plans"]), 1)
+        result = routing_upgrade(engine, "one@BF16", None, None, runs, "two@BF16", "Yan")
+        self.assertEqual((result["run"]["candidate_id"], result["run"]["resumed"]["approved_by"]),
+                         ("candidate-0002", "Yan"))
+        self.assertEqual(self.store.get(self.run_id)["segment"]["limits"]["candidate_budget"], 1)
+        (started,) = improve.history(engine, "one@BF16")
+        self.assertEqual(started["approved_by"], "Yan")
 
 
 if __name__ == "__main__":

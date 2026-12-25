@@ -13,4 +13,4 @@ those services.
 
 [gpu_runtime.h](../../../include/crit/gpu_runtime.h) is a header for native sources that should build on CUDA and
 on ROCm's HIP: with `CRIT_CORE_HIP` defined it maps the CUDA runtime names it lists to their HIP equivalents.
-device-expert-cache's kernels include it. Written against ROCm 6.4 and not yet built on an AMD toolchain.
+No source in crit includes it today. Written against ROCm 6.4 and not yet built on an AMD toolchain.

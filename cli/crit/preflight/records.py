@@ -15,6 +15,8 @@ from pathlib import Path
 import subprocess
 import time
 
+from crit_core.model import open_model
+
 from ..cli import ROOT, checkout
 
 FOLDER = "preflight"      # RUN/preflight/KEY/: the run's reports
@@ -66,16 +68,9 @@ def crit_commit(root=ROOT):
 
 
 def checkpoint_revision(model):
-    """The checkpoint's revision: a digest of its config.json, its index and every weight file's name and size (its
-    headers name the tensors; their bytes are the run's resolve to hash). A new download of the model changes it."""
-    model = Path(model)
-    digest = hashlib.sha256()
-    for name in ("config.json", "model.safetensors.index.json", "hf_quant_config.json"):
-        if (model / name).is_file():
-            digest.update(name.encode() + b"\0" + (model / name).read_bytes() + b"\0")
-    for path in sorted(model.rglob("*.safetensors")):
-        digest.update(f"{path.relative_to(model).as_posix()}:{path.stat().st_size}\n".encode())
-    return digest.hexdigest()[:12]
+    """The checkpoint's revision: Core's identity of it (ModelSource.identity: its config, and every weight file's
+    place, size, time and header; their bytes are the run's resolve to hash). A new download of the model changes it."""
+    return open_model(model).identity[:12]
 
 
 def key(model, root=ROOT):
@@ -147,11 +142,13 @@ def brief(root, model=None):
 
 
 def cuttable(model):
-    """Whether the preflight can cut the checkpoint: a folder with a config.json and safetensors weight files, beside
-    it or where its index names them (in a subfolder too), the files the cut reads (cut.shards)."""
-    from .cut import shards
-    model = Path(model)
-    return model.is_dir() and (model / "config.json").is_file() and bool(shards(model))
+    """Whether the preflight can cut the checkpoint (cut.checkpoint); not one that is gone, or whose files Core cannot
+    read."""
+    from .cut import checkpoint
+    try:
+        return bool(checkpoint(model).weight_files())
+    except (OSError, ValueError):
+        return False
 
 
 def now():

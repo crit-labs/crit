@@ -564,8 +564,8 @@ def test_each_owner_launches_in_workspaces_of_its_own(fused, monkeypatch):
     if fused:
         monkeypatch.setattr(pk, "FUSED_PARTIALS", 0)
         monkeypatch.setattr(pk, "FUSED_SERIAL", RING)
-    monkeypatch.setattr(pk, "_workspaces", {})
-    monkeypatch.setattr(pk, "_fused_workspaces", {})
+    held = (pk._rings if fused else pk._partials).held
+    held.clear()
     cache = Cache("bf16", 2, 128, 128, 16, [700, 700])
     q = _q(8, 8, 128, 3).to(torch.bfloat16)
     rows = torch.arange(2, dtype=torch.int32, device=dev)
@@ -573,7 +573,6 @@ def test_each_owner_launches_in_workspaces_of_its_own(fused, monkeypatch):
 
     def launch():
         return pk.attend(q, cache.k, cache.v, "bf16", cache.tables, rows, starts, firsts, 4, 16, fused=fused, **CUDA)
-    held = pk._fused_workspaces if fused else pk._workspaces
     want = launch()
     with pk.owner("a"):
         a = launch()
@@ -584,6 +583,7 @@ def test_each_owner_launches_in_workspaces_of_its_own(fused, monkeypatch):
     assert len({held[key][0].data_ptr() for key in held}) == 3   # three workspaces, none shared
     pk.release("a")
     assert sorted(str(key[1]) for key in held) == ["None", "b"]
+    pk.release("b")
 
 
 @pytest.mark.kernels_ci
@@ -593,8 +593,8 @@ def test_a_graph_captured_before_the_workspace_grows_still_replays_its_own_bits(
     # whose blocks no other tensor may take (a replay would read them, and write over that tensor).
     if fused:   # every fused launch fused (not the window launch and its merge)
         monkeypatch.setattr(pk, "FUSED_PARTIALS", 0)
-    monkeypatch.setattr(pk, "_workspaces", {})   # the module's workspaces as before any launch
-    monkeypatch.setattr(pk, "_fused_workspaces", {})
+    held = (pk._rings if fused else pk._partials).held
+    held.clear()   # the module's workspaces as before any launch
     cache = Cache("bf16", 4, 256, 256, 16, [3100, 3100, 3100, 3100])
 
     def launcher(columns, rows):
@@ -612,18 +612,17 @@ def test_a_graph_captured_before_the_workspace_grows_still_replays_its_own_bits(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         small()
-    held = pk._fused_workspaces if fused else pk._workspaces
-    before = [t.numel() for t in held[next(iter(held))]]
+    before, = held[next(iter(held))]
     _, large = launcher(64, 4)
     large()
-    assert [t.numel() for t in held[next(iter(held))]] != before   # it grew
+    assert held[next(iter(held))][0] is before and len(held[next(iter(held))]) == 2   # it grew, and keeps the first
     torch.cuda.synchronize()
-    junk = [torch.full((n,), float("nan"), device=dev) for n in before]   # the sizes a freed workspace would give back
+    junk = torch.full((before.numel(),), float("nan"), device=dev)   # the size a freed workspace would give back
     out.zero_()
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, want)
-    assert all(torch.isnan(t).all() for t in junk)   # and other tensors keep their values
+    assert torch.isnan(junk).all()   # and other tensors keep their values
 
 
 # -- the fused launch's serial form (one program a tile, walking its splits in turn) --------------------------------------

@@ -45,6 +45,7 @@ SPLIT_TOKENS, CHUNK, PIECE_TOKENS, PIECE_ROWS and PIECE_PARTITIONS are defaults 
 5090), as the kernel's own partitions, piece and tiles are where the engine has not tuned it (crit kernels sweep).
 """
 from crit_plugins.device import capturing
+from crit_plugins.memory import lasting
 import itertools
 import math
 import sys
@@ -107,19 +108,23 @@ def asked_prompt_reader(prompt_reader, reader="split", flashinfer="off", kernels
     where it is crit's own of reader split (a token's bits follow its own positions, whatever the chunk) and the
     decode's reduction where the prompt reader would be a flash prompt chunk, FlashInfer's or torch's (their sums
     follow the chunk); exact (and declared, which no reader keeps: the loader then says so), the decode's reduction, a
-    prompt row the bits of the same token decoded. An option set to prefill or decode is that reader."""
+    prompt row the bits of the same token decoded. In torch (no kernel loaded) decode rows asked above repeatable take
+    the decode's reduction too: beside a prompt reader torch reads a window's tokens in one product (exactness()). An
+    option set to prefill or decode is that reader."""
     if prompt_reader != "auto":
         return prompt_reader
     from crit_plugins.kernels import asks
-    asked = asks("prompt")
+    asked, rows = asks("prompt"), "prompt"
     if asked in (None, "repeatable"):
-        return "prefill"
-    if asked == "row-exact" and reader in ("split", "auto") and flashinfer == "off" and kernels_loaded:
+        asked, rows = asks("decode"), "decode"
+        if kernels_loaded or asked in (None, "repeatable"):
+            return "prefill"
+    elif asked == "row-exact" and reader in ("split", "auto") and flashinfer == "off" and kernels_loaded:
         return "prefill"
     if int8_qk:
-        raise ValueError(f"prompt_reader decode (auto, for the {asked} prompt rows the configuration's exactness "
+        raise ValueError(f"prompt_reader decode (auto, for the {asked} {rows} rows the configuration's exactness "
                          "asks) reads prompt rows as decode rows, and int8_qk is the prompt reader's (INT8 query-key "
-                         "products): turn int8_qk off or ask repeatable prompt rows")
+                         f"products): turn int8_qk off or ask repeatable {rows} rows")
     return "decode"
 
 
@@ -184,7 +189,7 @@ class OwnedKernels:
         kernels, key = self._kernels, self._key
 
         def owned(*args, **kwargs):
-            with kernels.owner(key):
+            with kernels.owner(key, lasting):
                 return found(*args, **kwargs)
         return owned
 
@@ -401,21 +406,20 @@ class DeviceAttention:
         reader, where crit's kernel reads the pages: decode rows row-exact (the split-KV reader, or a flash tile:
         a column's bits the same alone, in any window, in a step and in a round) unless FlashInfer decodes them
         (another reduction than a round's: repeatable); prompt rows row-exact through reader split's prompt reader
-        and repeatable through a flash prompt chunk or FlashInfer's prefill, whose sums follow the chunk. On the torch
-        path through a prompt reader (no kernel, mode torch, or the CPU) a decode row is its own call (torch's SDPA
-        over its own positions, or the window rows' FP32 online softmax, one row and column at a time): row-exact,
-        unless FlashInfer decodes it; a prompt chunk is one SDPA over the chunk's queries, whose sums may follow the
-        chunk's length: repeatable. sparse_partitions other than PIECE_PARTITIONS reads a decode row's listed blocks
-        in another partition count than a prompt row's: a prompt row then keeps its own bits (row-exact), not the
-        decoded token's."""
+        and repeatable through a flash prompt chunk or FlashInfer's prefill, whose sums follow the chunk. Beside a
+        prompt reader in torch (no kernel, mode torch, or the CPU) a step reads a row's tokens in one product, whose
+        sums may follow their number, a decode window's as a prompt chunk's, and a round reads them in another
+        reduction (windows_torch): repeatable. sparse_partitions other than PIECE_PARTITIONS reads a decode row's
+        listed blocks in another partition count than a prompt row's: a prompt row then keeps its own bits
+        (row-exact), not the decoded token's."""
         if self.prompt_reader == "decode":
             return {"decode": "row-exact",
                     "prompt": "exact" if self.sparse_partitions == PIECE_PARTITIONS else "row-exact"}
-        library = self.flashinfer_workspace is not None
-        decode = "repeatable" if library and self.decode == "flashinfer" else "row-exact"
         if self.kernels is None or self.mode == "torch" or not str(self.device).startswith("cuda"):
-            return {"decode": decode, "prompt": "repeatable"}
-        return {"decode": decode, "prompt": "repeatable" if library or self.flash not in (False, "auto") else "row-exact"}
+            return {"decode": "repeatable", "prompt": "repeatable"}
+        library = self.flashinfer_workspace is not None
+        return {"decode": "repeatable" if library and self.decode == "flashinfer" else "row-exact",
+                "prompt": "repeatable" if library or self.flash not in (False, "auto") else "row-exact"}
 
     def close(self):
         self.flashinfer_workspace = None
@@ -505,6 +509,68 @@ class DeviceAttention:
             return self._forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse)
         finally:
             self._sinks, self._sliding, self._bias = None, 0, None
+
+    def forward_span(self, layer, queries, keys, values, pool, batch, scale=None, sliding=0):
+        """attention:span: a row's tokens attend its sequence's positions before the row, in the pool, and every
+        token of the row itself, whichever side it lies on, from `keys` and `values` ([tokens][kv_heads][dim], a
+        token's own and not written to the pool). sliding: the window (0: none; a sliding pool's own where none is
+        given), which ends at the row's first position and covers it: every token of the row sees the same last
+        sliding - 1 positions before the row, and the whole row however wide. Returns out [tokens][heads][value dim]
+        in the queries' dtype. A row's bits are its own: one softmax a row over its gathered positions (torch's SDPA)
+        on every device and page type. A SpanBatch (one span over the pool's prompt table) runs crit's prompt
+        reader instead where it serves the pool (captures_span), which a captured graph replays at any position."""
+        torch = _torch()
+        if keys.shape != (queries.shape[0], pool.kv_heads, pool.head_dim) or \
+                values.shape != (queries.shape[0], pool.kv_heads, pool.value_dim):
+            raise ValueError(f"a span's keys and values are one row a query token, [{queries.shape[0]}]"
+                             f"[{pool.kv_heads}][{pool.head_dim} and {pool.value_dim}]")
+        ring = int(getattr(pool, "sliding", 0) or 0)
+        sliding = int(sliding or 0) or ring
+        if sliding < 0 or (ring and sliding > ring):
+            raise ValueError(f"a window of {sliding} positions over a pool that keeps {ring or 'every position'}")
+        scale = scale if scale is not None else queries.shape[-1] ** -0.5
+        heads = queries.shape[1]
+        out = queries.new_empty(queries.shape[0], heads, pool.value_dim)
+        if batch.prompt and self.captures_span(pool, heads, queries.dtype):
+            q = self._queries(queries, pool)
+            fresh = tuple(self._queries(rows, pool) for rows in (keys, values))
+            pages = pool.layer_pages(layer)
+            scaled = len(pages) == 4
+            return self.kernels.prefill(
+                q, pages[0], pages[1], pool.dtype, pool.prompt_table[0], batch.frontier_t, pool.page,
+                key_scales=pages[2] if scaled else None, value_scales=pages[3] if scaled else None,
+                multipliers=pool.scale_values[pool.layers[layer]] if pool.dtype == "fp8" else (1.0, 1.0), scale=scale,
+                out=out, fresh=fresh, sliding=sliding, visible=True, **self._prompt_kernel(pool, q, out))
+        if capturing():
+            raise RuntimeError("a span is gathered on the host here: it runs outside a capture (captures_span)")
+        for r in range(batch.rows):
+            sequence, first, count, position = batch.row(r)
+            k, v = keys[first:first + count], values[first:first + count]
+            start = max(0, position - sliding + 1) if sliding else 0
+            if start < position:
+                before = pool.gather(layer, sequence, position, start)
+                k, v = torch.cat([before[0], k.to(before[0].dtype)]), torch.cat([before[1], v.to(before[1].dtype)])
+            q = queries[first:first + count].transpose(0, 1).unsqueeze(0).to(k.dtype)
+            found = torch.nn.functional.scaled_dot_product_attention(
+                q, k.transpose(0, 1).unsqueeze(0), v.transpose(0, 1).unsqueeze(0).to(k.dtype), scale=scale,
+                enable_gqa=heads != k.shape[1])
+            out[first:first + count] = found[0].transpose(0, 1).to(out.dtype)
+        return out
+
+    def captures_span(self, pool, heads, dtype):
+        """Whether forward_span reads a SpanBatch over `pool` through crit's prompt reader, `heads` query heads of
+        `dtype`: one launch over device tensors, capture-safe. Else the span is gathered on the host."""
+        torch = _torch()
+        if self.kernels is None or self.mode == "torch" or not str(self.device).startswith("cuda") or \
+                getattr(pool, "prompt_table", None) is None or pool.dtype not in kv_pages.KERNEL_KINDS or \
+                pool.value_dim != pool.head_dim or \
+                dtype != (torch.float16 if pool.dtype == "fp16" else torch.bfloat16):
+            return False
+        q = torch.empty(0, heads, pool.head_dim, dtype=dtype, device=self.device)
+        if not self._split_reads(pool, q):
+            return False
+        chosen = self._prompt_kernel(pool, q, q)
+        return chosen["flash"] is False or (chosen["flash"] == "cuda" and chosen.get("splits") == 1)
 
     def _forward(self, layer, queries, pool, batch, scale=None, blocks=None, block_size=None, parents=None, lse=False):
         """queries [tokens][heads][dim] of a StepBatch or RoundBatch over the pool's KV (written for this step
@@ -731,26 +797,30 @@ class DeviceAttention:
         return self._latent_kernels
 
     def _latent_torch(self, layer, q, pool, batch, rank, scale, sinks, out, found):
-        """Latent attention in FP32 torch from each row's gathered rows."""
+        """Latent attention in FP32 torch from each row's gathered rows: a row's tokens in one product, or, with
+        prompt_reader "decode", each in one of its own over the positions it sees: the same bits alone, in a window
+        and in a prompt chunk."""
         torch = _torch()
         for r in range(batch.rows):
             sequence, first, count, position = batch.row(r)
             rows, _ = pool.gather(layer, sequence, position + count)
-            c = rows[:, 0].float()                                                      # [n][R + P]
-            qq = q[first:first + count].float()                                         # [count][heads][R + P]
-            s = torch.einsum("thd,nd->thn", qq, c) * scale
-            n = torch.arange(position + count, device=q.device)
-            seen = n[None, :] <= position + torch.arange(count, device=q.device)[:, None]
-            s = s.masked_fill(~seen[:, None, :], float("-inf"))
-            if sinks is not None:
-                s = torch.cat([s, sinks.float().view(1, -1, 1).expand(count, -1, 1)], dim=-1)
-            total = torch.logsumexp(s, dim=-1)
-            p = torch.exp(s - total[..., None])
-            if sinks is not None:
-                p = p[..., :-1]
-            out[first:first + count] = torch.einsum("thn,nr->thr", p, c[:, :rank]).to(out.dtype)
-            if found is not None:
-                found[first:first + count] = total
+            many = 1 if self.prompt_reader == "decode" else count                       # the tokens of a product
+            for at in range(0, count, many):
+                span = slice(first + at, first + at + many)
+                c = rows[:position + at + many, 0].float()                              # [n][R + P]
+                s = torch.einsum("thd,nd->thn", q[span].float(), c) * scale             # [many][heads][n]
+                n = torch.arange(c.shape[0], device=q.device)
+                seen = n[None, :] <= position + at + torch.arange(many, device=q.device)[:, None]
+                s = s.masked_fill(~seen[:, None, :], float("-inf"))
+                if sinks is not None:
+                    s = torch.cat([s, sinks.float().view(1, -1, 1).expand(many, -1, 1)], dim=-1)
+                total = torch.logsumexp(s, dim=-1)
+                p = torch.exp(s - total[..., None])
+                if sinks is not None:
+                    p = p[..., :-1]
+                out[span] = torch.einsum("thn,nr->thr", p, c[:, :rank]).to(out.dtype)
+                if found is not None:
+                    found[span] = total
 
     def reader(self, pool, q, special=False):
         """What reads a step's window rows over this pool: "flashinfer" (its decode and prefill over 16-bit and FP8
@@ -842,20 +912,19 @@ class DeviceAttention:
 
     def _prompt_windows(self, table, batch, device):
         """The bucket as window rows of up to 64 columns over the prompt table, their first positions from
-        batch.frontier_t on the device (made once a bucket, outside a capture)."""
+        batch.frontier_t on the device (made once a bucket)."""
         torch = _torch()
         key = (batch.bucket, str(device))
         found = self._prompt_rows.get(key)
         if found is None:
-            if capturing():
-                raise RuntimeError("a prompt bucket's window rows are made outside a capture: run it eagerly first")
             columns = min(64, batch.bucket)
             count = -(-batch.bucket // columns)
-            starts = torch.arange(count, dtype=torch.int32, device=device) * columns
-            counts = torch.tensor([min(columns, batch.bucket - r * columns) for r in range(count)], dtype=torch.int32,
-                                  device=device)
-            found = self._prompt_rows[key] = (torch.zeros(count, dtype=torch.int32, device=device), starts, counts,
-                                              starts.long(), columns)
+            with lasting():
+                starts = torch.arange(count, dtype=torch.int32, device=device) * columns
+                counts = torch.tensor([min(columns, batch.bucket - r * columns) for r in range(count)],
+                                      dtype=torch.int32, device=device)
+                rows, offsets = torch.zeros(count, dtype=torch.int32, device=device), starts.long()
+            found = self._prompt_rows[key] = (rows, starts, counts, offsets, columns)
         rows, starts, counts, offsets, columns = found
         return Windows(table, rows, starts, counts, batch.frontier_t + offsets, columns)
 
@@ -1030,15 +1099,14 @@ class DeviceAttention:
                           sliding=self._sliding, bias=self._bias, origin=origin)
 
     def _warm(self, layer, queries, pool, lse):
-        """Compile at load what a step's rows launch. The first eager call over a pool and query geometry (a
-        prompt chunk's or a round's warm-up, or Core's first request: an engine makes them all at load) launches the
-        split-KV reader once for each query tile a window row of 1 .. pool.window columns gets (_launch_columns),
-        and with prompt_reader decode each tile a prompt piece of 1 .. 64 tokens gets in its fused launch, one row
-        over the dump page; with crit's prompt reader, the launch a prompt row gets (_prefill_rows:
-        one token over the dump page, and again with fresh rows where the pool keeps them), which compiles the
-        kernel for every tuned block size a row's length can read. A request's window rows of any width and length
-        and its prompt rows of any length then compile nothing (draft trees and block lists aside: their launches
-        compile at their first step: block lists compile at their first call, which is the load's, in _warm_blocks)."""
+        """Compile at load what a step's rows launch. The first eager call over a pool and query geometry (one of
+        Core's warm requests: a score, a prompt past the captured buckets) launches the split-KV reader once for each
+        query tile a window row of 1 .. pool.window columns gets (_launch_columns), and with prompt_reader decode each
+        tile a prompt piece of 1 .. 64 tokens gets in its fused launch, one row over the dump page; with crit's prompt
+        reader, the launch a prompt row gets (_prefill_rows: one token over the dump page, and again with fresh rows
+        where the pool keeps them), which compiles the kernel for every tuned block size a row's length can read. A
+        request's window rows of any width and length and its prompt rows of any length then compile nothing (draft
+        trees aside, whose launches compile at their first step; block lists have _warm_blocks)."""
         q = self._queries(queries, pool)
         bias = self._bias
         key = (str(q.device), tuple(q.shape[1:]), q.dtype, pool_identity(pool), bool(lse), self._sinks is not None,
@@ -1102,12 +1170,11 @@ class DeviceAttention:
                 self._chunk(layer, q, pool, table, 0, scale, out, found, fresh, bias=self._bias)
 
     def _warm_blocks(self, layer, queries, pool, blocks, block_size, lse):
-        """Compile at load what a step's block-sparse rows launch. The first call with block lists over a pool, query
-        geometry and list width (an engine's first prompt or round with a sparse attention runs at load, in its
-        warm-ups or Core's warm requests) launches the block-list reader and its merge once for each query tile a
-        window row of 1 .. 64 columns gets (_launch_columns), one row over the dump page with no block: the tiles a
-        prompt piece or a decode row of any width takes past the budget then compile nothing on a request (a long
-        prompt's first steps past the budget launched the kernel at widths no short prompt had)."""
+        """Compile at load what a step's block-sparse rows launch. The first eager call with block lists over a pool,
+        query geometry and list width (one of Core's warm requests) launches the block-list reader and its merge once
+        for each query tile a window row of 1 .. 64 columns gets (_launch_columns), one row over the dump page with no
+        block: the tiles a prompt piece or a decode row of any width takes past the budget then compile nothing on a
+        request (a long prompt's first steps past the budget launched the kernel at widths no short prompt had)."""
         q = self._queries(queries, pool)
         k = int(blocks.shape[-1])
         key = ("blocks", str(q.device), tuple(q.shape[1:]), q.dtype, pool_identity(pool), bool(lse), self._sinks is not None, k,
@@ -1548,7 +1615,8 @@ def _flashinfer_kept(device):
 
 def _windows_of(pool, rows, device):
     """Windows of host rows (sequence, first token, count, first position), their tables and metadata in one copy to
-    the device each, their partials packed by their tokens. Not under a capture (host values)."""
+    the device each, which waits for nothing the device still runs, their partials packed by their tokens. Not under a
+    capture (host values)."""
     torch = _torch()
     if capturing():
         raise RuntimeError("window rows' metadata crosses from the host: a captured step reads its window rows "
@@ -1564,7 +1632,7 @@ def _windows_of(pool, rows, device):
     offsets = [sum(counts[:i]) for i in range(len(rows))]
     meta = torch.tensor([[first, count, position, offset] for (_, first, count, position), offset in zip(rows, offsets)],
                         dtype=torch.int64)
-    grid, meta = grid.to(device), meta.to(device)
+    grid, meta = grid.to(device, non_blocking=True), meta.to(device, non_blocking=True)
     widest = max(counts)
     # Launch widths in powers of two (fewer kernel variants); a column's bits do not depend on its launch's width.
     return Windows(grid, torch.arange(len(rows), dtype=torch.int32, device=device), meta[:, 0].to(torch.int32),

@@ -1,14 +1,15 @@
 # row-ops
 
 The row operations between a model technique's matrix products, one Triton kernel a call (two where a reduction spans
-programs), for any model plugin whose techniques run them: each head vector shortened to an L2 length (times a
-learned scale and a per-token factor), a row's few values times a small matrix (a bias a token computes for the
-positions behind it), an attention's rows times a sink factor and a sigmoid output gate, scaled adds (a convolution
-joined to its input), a token's hashed n-grams as table rows and a value row gated by the signed square root of each
-residual stream's dot product with a key (hashed n-gram rows), softmax attention of learned queries over a token's normed summary rows (a residual that
-attends over depth), gated joins of a row and a message row with their low-rank gates inside, attention of a few
-queries over a span of a row's cached positions without a causal mask, and a grouped causal convolution over a row's
-block of positions whose taps are a base kernel plus values the row computes (a block drafter's dynamic convolution).
+programs), for any model plugin whose techniques run them: each head vector shortened to an L2 length (times a learned
+scale and a per-token factor), a row's few values times a small matrix (a bias a token computes for the positions behind
+it), an attention's rows times a sink factor and a sigmoid output gate, scaled adds (a convolution joined to its input),
+a token's hashed n-grams as table rows and a value row gated by the signed square root of each residual stream's dot
+product with a key (hashed n-gram rows), softmax attention of learned queries over a token's normed summary rows (a
+residual that attends over depth), gated joins of a row and a message row with their low-rank gates inside, attention of
+a few queries over a span of a row's cached positions without a causal mask, and a grouped causal convolution over a
+row's block of positions whose taps are a base kernel plus values the row computes (a block drafter's dynamic
+convolution).
 
 **Why it exists.** In torch each of these is a chain of small kernels (casts, squares, sums, sigmoids, products), and a
 decode round runs them in every layer; torch's own row reductions also do not keep a row's bits across row counts.
@@ -38,8 +39,7 @@ tolerances. No function names a model: a call gives the shapes.
 ## Knobs
 
 The launch constants are knobs (`kernel.json`), read per call shape from the build's tuning (`_crit_tuning.py`: a
-sweep's table, or the defaults). The defaults are the constants these kernels had when the techniques kept them beside
-their code, so an untuned build launches what those launched. A structure whose programs reduce looks its knobs up by
+sweep's table, or the defaults). A structure whose programs reduce looks its knobs up by
 its shape key alone and marks the ones that set a summation order (`"order": true`), so a row keeps its bits at every
 row count; the elementwise structures may pick their speed knobs by row count.
 
@@ -67,10 +67,10 @@ technique falls back to.
 ## Numerics
 
 Against the FP64 references (`crit_kernels.contracts`): FP32 arithmetic plus one rounding of a 16-bit output for the
-clips, small products, sink gates and scaled adds; the technique's own rows bit for bit for the n-gram hash
-(integer arithmetic); 1e-3 and FP32 arithmetic plus one 16-bit rounding for the root gate (its dot product's FP32
-sum through the square root), whose bits are also those of its technique's torch form (casts, product, row_sum's
-pairwise adds written out in the kernel, torch's root) and fused-norms' sigmoid_mul; 2e-5 for the summary mix (FP32 out); 1e-4 for a gated join with its
-gates given, 2e-2 of the largest value through low-rank gates (a BF16 rounding of a gate row may fall the other way);
-the attention tolerance for span attention (BF16 probabilities times BF16 values, FP32 sums); 2e-5 for the dynamic
-convolution (FP32 products, a value's few taps added in tap order whatever the knobs).
+clips, small products, sink gates and scaled adds; the technique's own rows bit for bit for the n-gram hash (integer
+arithmetic); 1e-3 and FP32 arithmetic plus one 16-bit rounding for the root gate (its dot product's FP32 sum through the
+square root), whose bits are also those of its technique's torch form (casts, product, row_sum's pairwise adds written
+out in the kernel, torch's root) and fused-norms' sigmoid_mul; 2e-5 for the summary mix (FP32 out); 1e-4 for a gated
+join with its gates given, 2e-2 of the largest value through low-rank gates (a BF16 rounding of a gate row may fall the
+other way); the attention tolerance for span attention (BF16 probabilities times BF16 values, FP32 sums); 2e-5 for the
+dynamic convolution (FP32 products, a value's few taps added in tap order whatever the knobs).

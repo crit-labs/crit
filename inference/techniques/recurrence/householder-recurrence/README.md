@@ -14,11 +14,11 @@ value and beta; the decay on the first row and 0 after it; the query on the last
 every `steps`-th output. What the plugin adds is the bookkeeping that counts tokens where the state counts sub-tokens:
 
 - The state lives in a pool of its own whose rows hold `steps` times the tokens. A verify window of w + 1 tokens is
-  a row of steps Ã— (w + 1) sub-tokens, so `accept(sequence, n)` keeps steps Ã— n of them and a round's commit keeps
-  steps Ã— n_emitted columns.
+  a row of steps × (w + 1) sub-tokens, so `accept(sequence, n)` keeps steps × n of them and a round's commit keeps
+  steps × n_emitted columns.
 - The causal convolution before the recurrence reads real tokens, so its window lives in a second pool (one unit
   state, the convolution's channels) that counts tokens as the model does.
-- Each batch a forward reads has a sub-token twin (a step's rows, a captured round's rows Ã— columns, a captured
+- Each batch a forward reads has a sub-token twin (a step's rows, a captured round's rows × columns, a captured
   prompt chunk's bucket and count, each times `steps`), made once a step and shared by the layers.
 
 The model's block calls `householder(steps)` before its pools are made. A pool made without steps (a model's
@@ -28,7 +28,7 @@ declared convolution windows, heads = keys = values = 1) is the plain pool.
 
 `steps` (the block sets its own), and recurrent-state-recovery's `prompt_rows`, `exact_rows`, `chunk_fp32`,
 `prefill`, `scan`, `commit`, `kernels` and `elastic`. `exact_rows` counts sub-tokens: a prompt chunk of n tokens is
-steps Ã— n of them.
+steps × n of them.
 
 ## Exactness
 

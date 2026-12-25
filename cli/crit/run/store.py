@@ -1,4 +1,9 @@
-"""Single-writer run coordinator; records are data, never executable recipes."""
+"""Single-writer run coordinator; records are data, never executable recipes.
+
+A command that records something goes through RunStore._recording: under the run's lease, only where the one table lets
+it start (crit.run.state.COMMANDS), its record written with the event that tells it (crit.run.events). Where a run
+stands is computed from those when somebody asks (crit.run.state.RunState), and stored nowhere.
+"""
 from contextlib import contextmanager
 from datetime import timedelta
 import functools
@@ -14,25 +19,21 @@ from ..cli import checkout, installed
 from ..lease import exclusive_lease, lease, lease_owner, read_lease_owner, release_dead_lease  # noqa: F401
 from ..records import retry_denied, utc_now, verification_scope
 from .records import (
-    DEFAULT_EXACTNESS, HEADROOM_REASONS, LIFECYCLES, LINEAGE, MAX_CANDIDATES, SAFETY_WINDOW_MINUTES, STOP_REASONS, WEIGHTS, amendment,
-    attempt_process_cap,
+    DEFAULT_EXACTNESS, HEADROOM_REASONS, LINEAGE, SAFETY_WINDOW_MINUTES, STOP_REASONS, WEIGHTS, amendment,
+    attempt_path, attempt_process_cap,
     candidate_projection, exactness_setting, quality_mode, quality_terms, user_quality_budget, digest, evidence, file_sha,
-    header, headroom_record, ident,
-    ineligibility, inputs, inventory, keys, load_run, now, number, read_candidates, read_json, record,
-    request_spec, safe_path, segment, text, timestamp, validate_attempt_reservation, validate_attempt_result,
+    headroom_record, ident,
+    inputs, inventory, keys, load_run, now, number, read_json, record,
+    request_spec, safe_path, text, timestamp, validate_attempt_reservation, validate_attempt_result,
     validate_spec, verify_inventory, write_json,
 )
-from . import cost, hub, ladder, plans, recon, replay
+from . import cost, events, hub, ladder, plans, recon, replay
 from .onto import describe_onto, onto_terms, store_base
+from .state import RunState, complete, next_step
 
 ROOT = Path(__file__).resolve().parents[3]
 # The folders the repository publishes (its .gitignore allowlist, which a test holds this to) and the ones it keeps
 # for retention: no run root lies inside them.
-# The run's phase in its segment (state.json `phase`): the segment's own state only. A candidate's state is its
-# lifecycle (and crit.run.state), the stop's reason is stopping_reason. Older runs stored a candidate lifecycle or a
-# stop reason as the phase; get() reads those as building and stopped.
-PHASES = {"awaiting_agent", "running", "discovering", "building", "finished", "failed", "launch_failed", "expired",
-          "stopped"}
 PUBLISHED = ("inference", "kernels", "models", "tests", "docs", "eval", "cli", "api", "mcp", "smoke", ".github")
 PROTECTED = PUBLISHED + ("tools", "archive")
 
@@ -92,17 +93,6 @@ def amendments(root, segment_id):
     """The quality-term amendments of the run's segments up to segment_id, in order."""
     return [s["amendment"] for s in (read_json(p) for p in sorted((root / "segments").glob("segment-*.json")))
             if "amendment" in s and s["segment_id"] <= segment_id]
-
-
-def described(model_path):
-    """Whether the model has description files (tokenizer, templates, config): a folder, or a weight file whose
-    metadata derives them (a GGUF, crit_core.model.open_model)."""
-    from crit_core.model import ModelSourceError, open_model
-    try:
-        source = open_model(model_path)
-    except ModelSourceError:   # no such path, or a folder of two formats: a folder is one by its files
-        return Path(model_path).is_dir()
-    return source.folder is not None or bool(source.derived)
 
 
 def engine_package(folder, model_path, configuration, what, device_file=None, launchable=True):
@@ -248,7 +238,7 @@ def run_device_file(run):
 def store_operation(method):
     """A RunStore operation as one verification scope (crit.records.verification_scope): however many of its
     projections read a candidate, it walks and hashes the candidate's retained inventories once, and the next
-    operation verifies them again. An operation run inside another (select reads the run with get) is part of it."""
+    operation verifies them again. An operation run inside another (select ends with get) is part of it."""
     @functools.wraps(method)
     def scoped(*args, **kwargs):
         with verification_scope():
@@ -284,118 +274,54 @@ class RunStore:
             raise ValueError("Unknown run")
         return path
 
-    def _recording(self, run_id):
-        """The run's folder for a command that records or changes something: never a replay's (replay.py)."""
+    @contextmanager
+    def _recording(self, run_id, command=None, **asked):
+        """The run as a command that records something finds it (crit.run.state.RunState), under its lease, the events
+        added that a writer which ended early left out: never a replay (replay.py), and only where the table lets
+        `command` start (RunState.require)."""
         root = self.directory(run_id)
         replay.refuse(root)
-        return root
+        with lease(root):
+            complete(root)
+            at = RunState(root)
+            if command is not None:
+                at.require(command, **asked)
+            yield at
 
     @store_operation
     def get(self, run_id):
-        root = self.directory(run_id)
-        run = load_run(root)
-        state = read_json(safe_path(root, "state.json"))
-        header(state, "run_state", run_id, {"revision", "updated_at", "current_segment_id", "phase", "candidates", "baseline_candidate_id",
-            "proposed_candidate_id", "selected_candidate_id", "target_satisfied", "budget", "stopping_reason", "critique", "opportunities", "cleanup", "message"},
-            {"plans"})
-        number(state["revision"], "state revision", 1, 2 ** 31, integer=True)
-        timestamp(state["updated_at"], "state update")
-        if state["phase"] in STOP_REASONS:
-            state["phase"] = "stopped"
-        elif state["phase"] in LIFECYCLES:
-            state["phase"] = "building"
-        if state["phase"] not in PHASES:
-            raise ValueError("Unknown run phase")
-        keys(state["budget"], {"segments", "attempts", "segment_attempts", "remaining_seconds"})
-        for value in state["budget"].values():
-            number(value, "budget projection", 0, 2 ** 31, integer=True)
-        if not isinstance(state["opportunities"], list):
-            raise ValueError("Ranked opportunities require a list")
-        if state["critique"] is not None:
-            text(state["critique"], "critique", 16000)
-        bounds = segment(root, run, state["current_segment_id"])
-        candidates, errors = read_candidates(root, run)
-        expected_summaries = [{"candidate_id": c["candidate_id"], "telemetry_revision": c["revision"]} for c in candidates]
-        if state["candidates"] != expected_summaries:
-            errors.append({"file": "state.json", "error": "Candidate summaries/revisions are stale; coordinator refresh required"})
-        if state["cleanup"] not in {"owned", "external", "settled", "unresolved"} or state["stopping_reason"] not in STOP_REASONS | {None}:
-            raise ValueError("Invalid run cleanup/stopping projection")
-        for key in ("baseline_candidate_id", "proposed_candidate_id", "selected_candidate_id"):
-            if state[key] is not None:
-                ident(state[key], "candidate")
-        by_id = {c["candidate_id"]: c for c in candidates}
-        selected = by_id.get(state["selected_candidate_id"])
-        # Always derive selection satisfaction from valid retained bytes, including missing/mutated artifacts.
-        state["target_satisfied"] = bool(selected and selected["target_satisfied"])
+        """The run as its records say it stands now (crit run ... show): its request, where it is, its candidates with
+        what the table lets start on each, and the records that are damaged."""
+        at = RunState(self.directory(run_id))
+        state, errors = at.view(), list(at.errors)
         if state["stopping_reason"] == "satisfied" and not state["target_satisfied"]:
-            errors.append({"file": "state.json", "error": "Selected artifact no longer satisfies this run"})
-        remaining = max(0, (timestamp(bounds["deadline_at"], "deadline") - utc_now()).total_seconds())
-        state["budget"]["remaining_seconds"] = round(remaining)
-        if not remaining and state["phase"] in {"awaiting_agent", "running", "discovering", "building"}:
-            state["phase"] = "expired"
-        prompt_path = safe_path(root, f"segments/{bounds['segment_id']}/agent_request.md")
+            errors.append({"file": f"candidates/{state['selected_candidate_id']}",
+                           "error": "Selected artifact no longer satisfies this run"})
+        brief = safe_path(at.root, f"segments/{at.bounds['segment_id']}/agent_request.md")
         # The run's rung-unreachable state, and what it means for certification (crit.run.ladder).
-        unreachable = ladder.unreachable(root)
-        # Each candidate's state and the operations the run's transition table lets start in it (crit.run.state)
-        from .state import candidate_state
-        states = {c["candidate_id"]: candidate_state(root, run, c["candidate_id"]) for c in candidates}
-        return {"run": run, "state": state, "segment": bounds, "candidates": candidates, "errors": errors,
-                "folder": str(root), "prompt": prompt_path.read_text(encoding="utf-8"),
-                "ladder": {"rung_unreachable": unreachable, "certified": ladder.uncertified(root)},
-                "candidate_states": {cid: {"state": row["state"], "allowed": row["allowed"]}
-                                     for cid, row in states.items()}}
+        ladder_state = {"rung_unreachable": at.standing["rung_unreachable"], "certified": ladder.uncertified(at.root)}
+        names = [c["candidate_id"] for c in at.candidates]
+        return {"run": at.run, "state": state, "segment": at.bounds, "candidates": at.candidates, "errors": errors,
+                "folder": str(at.root), "prompt": brief.read_text(encoding="utf-8"), "ladder": ladder_state,
+                "candidate_states": {cid: {"state": at.candidate(cid)["state"], "allowed": at.allowed(cid)}
+                                     for cid in names}}
 
     @store_operation
     def list(self):
+        """The store's runs, newest first, each with where it is; one whose records are damaged is in `errors`."""
         items, errors = [], []
         for path in sorted(self.root.glob("run-*/run.json"), reverse=True):
             try:
-                data = self.get(path.parent.name)
-                items.append({"run_id": data["run"]["run_id"], "created_at": data["run"]["created_at"],
-                              "model_path": data["run"]["spec"]["model_path"], "phase": data["state"]["phase"]})
+                at = RunState(self.directory(path.parent.name))
+                items.append({"run_id": at.run["run_id"], "created_at": at.run["created_at"],
+                              "model_path": at.run["spec"]["model_path"], "phase": at.phase})
             except (ValueError, OSError, KeyError, TypeError, RecursionError) as exc:
                 errors.append({"file": path.parent.name, "error": str(exc)})
-        return {"runs": items[:100], "errors": errors}
+        return {"runs": items, "errors": errors}
 
-    def _state(self, root, **changes):
-        run = load_run(root)
-        path = safe_path(root, "state.json")
-        state = read_json(path) if path.exists() else record("run_state", run["run_id"], revision=0,
-            current_segment_id="segment-0001", phase="awaiting_agent", candidates=[], baseline_candidate_id=None,
-            proposed_candidate_id=None, selected_candidate_id=None, target_satisfied=False, budget={}, stopping_reason=None,
-            critique=None, opportunities=[], cleanup="external", message="")
-        state.update(changes)
-        candidates, errors = read_candidates(root, run)
-        if errors:
-            # Recoverable partial publication is retained and reported, not deleted.
-            state["message"] = "; ".join(error["error"] for error in errors)[:8000]
-        state["candidates"] = [{"candidate_id": c["candidate_id"], "telemetry_revision": c["revision"]} for c in candidates]
-        sealed = [c for c in candidates if c["sealed"]]
-        state["baseline_candidate_id"] = sealed[0]["candidate_id"] if sealed else None
-        selected = next((c for c in candidates if c["candidate_id"] == state["selected_candidate_id"]), None)
-        state["target_satisfied"] = bool(selected and selected["target_satisfied"])
-        state["plans"] = plans.summaries(root, run)
-        segments = sorted((root / "segments").glob("segment-*.json"))
-        attempts = self.attempts(root)
-        bounds = segment(root, run, state["current_segment_id"])
-        state["budget"] = {"segments": len(segments), "attempts": len(attempts),
-            "segment_attempts": sum(a["segment_id"] == bounds["segment_id"] for a in attempts),
-            "remaining_seconds": max(0, round((timestamp(bounds["deadline_at"], "deadline") - utc_now()).total_seconds()))}
-        state["revision"] += 1
-        state["updated_at"] = now()
-        write_json(path, state)
-
-    def _event(self, root, event_type, candidate_id=None, detail=None, reference=None):
-        run = load_run(root)
-        state = read_json(root / "state.json")
-        events = safe_path(root, "events")
-        event_id = next_id(events, "event", ".json")
-        value = record("event", run["run_id"], event_id=event_id, sequence=int(event_id.split("-")[1]),
-            recorded_at=now(), segment_id=state["current_segment_id"], candidate_id=candidate_id,
-            event_type=event_type, reference=reference, detail=detail or {})
-        write_json(events / (event_id + ".json"), value, immutable=True)
-
-    def _segment(self, root, run, action, minutes, attempt_limit, candidates=None, amend=None):
+    @staticmethod
+    def _bounds(root, run, action, minutes, attempt_limit, candidates=None, amend=None):
+        """The record of the segment that opens now."""
         limits = {key: value for key, value in run["spec"]["resource_limits"].items() if key != "candidate_budget"}
         if candidates is None and action == "start":
             candidates = run["spec"]["resource_limits"].get("candidate_budget")
@@ -405,20 +331,21 @@ class RunStore:
         limits |= {"candidate_budget": number(candidates, "Candidate budget", 1, 64, integer=True),
                    "budget_minutes": number(minutes, "Safety window", 1, SAFETY_WINDOW_MINUTES, integer=True)}
         limits["attempt_limit"] = number(attempt_limit, "Attempt limit", 1, 1000, integer=True)
-        segment_id = next_id(root / "segments", "segment", ".json")
         started = utc_now()
-        bounds = record("segment", run["run_id"], segment_id=segment_id, action=action, started_at=started.isoformat(),
+        return record("segment", run["run_id"], segment_id=next_id(root / "segments", "segment", ".json"),
+            action=action, started_at=started.isoformat(),
             deadline_at=(started + timedelta(minutes=minutes)).isoformat(), request_sha256=run["request_sha256"],
             limits=limits, dependency_scope="Local construction dependencies; preserve source, notices and exact identities outside publication",
             **({"amendment": amendment(amend)} if amend else {}))
-        write_json(root / "segments" / (segment_id + ".json"), bounds, immutable=True)
-        folder = root / "segments" / segment_id
-        folder.mkdir()
+
+    def _open(self, root, run, bounds):
+        """Open the segment `bounds` describes: its brief first, then the record that opens it."""
+        folder = root / "segments" / bounds["segment_id"]
+        folder.mkdir(exist_ok=True)
         prompt = self.prompt(root, run, bounds)
-        (folder / "agent_request.md").write_text(prompt, encoding="utf-8", newline="\n")
-        if action == "start":
-            (root / "agent_request.md").write_text(prompt, encoding="utf-8", newline="\n")
-        return bounds
+        for path in (folder, root) if bounds["action"] == "start" else (folder,):
+            (path / "agent_request.md").write_text(prompt, encoding="utf-8", newline="\n")
+        events.publish(root, f"segments/{bounds['segment_id']}.json", bounds)
 
     @store_operation
     def create(self, data, origin=None, onto=None):
@@ -455,41 +382,10 @@ class RunStore:
                 spec["onto_engine"] = store_base(spec["onto_engine"], root)
                 validate_spec(spec)
             run = record("run", run_id, created_at=now(), spec=spec, request_sha256=digest(spec))
-            write_json(root / "run.json", run, immutable=True)
-            bounds = self._segment(root, run, "start", spec["resource_limits"]["budget_minutes"], spec["resource_limits"]["attempt_limit"])
-            self._state(root, current_segment_id=bounds["segment_id"])
-            self._event(root, "run_created", detail={"request_sha256": run["request_sha256"]})
+            self._open(root, run, self._bounds(root, run, "start", spec["resource_limits"]["budget_minutes"],
+                                               spec["resource_limits"]["attempt_limit"]))
+            events.publish(root, "run.json", run)   # last: a run is there once its first segment is
         return self.get(run_id)
-
-    def _active(self, root):
-        run = load_run(root)
-        state = read_json(root / "state.json")
-        bounds = segment(root, run, state["current_segment_id"])
-        if state["stopping_reason"] or utc_now() >= timestamp(bounds["deadline_at"], "deadline"):
-            raise ValueError("Segment is closed/expired; explicit Resume is required")
-        return run, state, bounds
-
-    def attempts(self, root):
-        """Every attempt reservation the run retains, validated against its segment, and its result where it settled
-        (crit serve checks them before it serves a candidate)."""
-        paths = list((root / "candidates").glob("candidate-*/attempts/attempt-*/reservation.json"))
-        paths += list((root / "segments").glob("segment-*/attempts/attempt-*/reservation.json"))
-        result = []
-        run = load_run(root)
-        for path in paths:
-            safe_path(root, path.relative_to(root).as_posix())
-            value = validate_attempt_reservation(root, run, read_json(path))
-            owner = f"candidates/{value['candidate_id']}" if value["candidate_id"] else f"segments/{value['segment_id']}"
-            if path.relative_to(root).as_posix() != f"{owner}/attempts/{value['attempt_id']}/reservation.json":
-                raise ValueError("Reservation owner/path mismatch")
-            outcome_path = safe_path(root, f"{owner}/attempts/{value['attempt_id']}/result.json")
-            if outcome_path.exists():
-                validate_attempt_result(root, run["run_id"], value, read_json(outcome_path))
-            result.append(value)
-        for segment_id in {value["segment_id"] for value in result}:
-            if sum(value["segment_id"] == segment_id for value in result) > segment(root, run, segment_id)["limits"]["attempt_limit"]:
-                raise ValueError("Retained attempts exceed their authorized segment cap")
-        return result
 
     @store_operation
     def resume(self, run_id, minutes=None, attempt_limit=64, external_cleanup_confirmed=False, candidates=None, amend=None):
@@ -497,37 +393,18 @@ class RunStore:
         this segment on."""
         if type(external_cleanup_confirmed) is not bool:
             raise ValueError("External cleanup confirmation requires a boolean")
-        root = self._recording(run_id)
-        with lease(root):
-            run = load_run(root)
-            previous = read_json(root / "state.json")
-            for reservation in self.attempts(root):
-                owner = (f"candidates/{reservation['candidate_id']}" if reservation["candidate_id"] else f"segments/{reservation['segment_id']}")
-                path = safe_path(root, f"{owner}/attempts/{reservation['attempt_id']}/result.json")
-                if not path.exists() or read_json(path).get("cleanup_settled") is not True:
-                    raise ValueError(f"Unsettled process ownership blocks Resume: {owner}/attempts/{reservation['attempt_id']} has "
-                                     "no settled result; record its actual outcome and cleanup with `crit run ... settle` first")
-            if previous["cleanup"] != "settled" and external_cleanup_confirmed is not True:
-                raise ValueError("Confirm that the external agent has stopped before Resume")
-            if previous["cleanup"] == "owned":
-                raise ValueError("Stop the owned runner before Resume")
-            existing, errors = read_candidates(root, run)
-            if errors or any(not c["sealed"] for c in existing):
-                raise ValueError("Retain and seal unfinished candidate outcomes before Resume")
-            self._event(root, "segment_closed", detail={"cleanup": "settled", "external_user_confirmation": external_cleanup_confirmed,
-                "previous_segment_id": previous["current_segment_id"]})
-            if amend:
-                amendment(amend)
-            bounds = self._segment(root, run, "resume", minutes, attempt_limit, candidates, amend)
-            self._state(root, current_segment_id=bounds["segment_id"], phase="awaiting_agent", stopping_reason=None, cleanup="external", message="")
-            self._event(root, "segment_resumed", detail={"segment_id": bounds["segment_id"]})
+        with self._recording(run_id, "resume", agent_stopped=external_cleanup_confirmed) as at:
+            bounds = self._bounds(at.root, at.run, "resume", minutes, attempt_limit, candidates, amend)
+            events.append(at.root, "segment_closed", detail={
+                "cleanup": "settled", "external_user_confirmation": external_cleanup_confirmed,
+                "previous_segment_id": at.bounds["segment_id"]})
+            self._open(at.root, at.run, bounds)
         return self.get(run_id)
 
     @store_operation
     def freeze_inputs(self, run_id, data):
-        root = self._recording(run_id)
-        with lease(root):
-            run, _, _ = self._active(root)
+        with self._recording(run_id, "resolve") as at:
+            root, run = at.root, at.run
             keys(data, {"hardware_manifest", "environment_manifest", "case_manifests"})
             if set(data["case_manifests"]) != {c["case_id"] for c in run["spec"]["cases"]}:
                 raise ValueError("Case identities differ from request")
@@ -556,55 +433,18 @@ class RunStore:
                 data = {**data, "origin_checkpoint": hub.checkpoint_match(run["spec"]["origin_engine"], model_rows)}
             value = record("run_inputs", run_id, created_at=now(), request_sha256=run["request_sha256"], model_manifest=model_rows, **data)
             value["manifest_sha256"] = digest(value)
-            write_json(root / "inputs.json", value, immutable=True)
-            self._state(root, phase="building")
-            self._event(root, "inputs_frozen", reference={"path": "inputs.json", "sha256": file_sha(root / "inputs.json")})
-        return value
-
-    def _refresh(self, root, candidate_id):
-        projection = candidate_projection(root, load_run(root), candidate_id)
-        path = safe_path(root, f"candidates/{candidate_id}/telemetry.json")
-        try:
-            previous = read_json(path)["revision"] if path.exists() else 0
-            number(previous, "projection revision", 0, 2 ** 31, integer=True)
-        except (ValueError, OSError, KeyError, TypeError):
-            state = read_json(root / "state.json")
-            previous = next((c["telemetry_revision"] for c in state["candidates"] if c["candidate_id"] == candidate_id), 0)
-        revision = previous + 1
-        write_json(path, projection | {"revision": revision})
-
-    def _publish(self, root, candidate_id, relative, value):
-        folder = safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}")
-        if safe_path(folder, "seal.json").exists():
-            raise ValueError("Sealed candidate is immutable; allocate a new candidate")
-        # Validate projected semantics with the proposed record before exclusive publication.
-        path = safe_path(root, f"candidates/{candidate_id}/{relative}")
-        candidate_projection(root, load_run(root), candidate_id, {path.relative_to(root).as_posix(): value})
-        write_json(path, value, immutable=True)
-        self._published(root, candidate_id, path, value)
-        return value
-
-    def _published(self, root, candidate_id, path, value):
-        self._refresh(root, candidate_id)
-        self._state(root)
-        self._event(root, value["record_kind"], candidate_id, reference={"path": path.relative_to(root).as_posix(), "sha256": file_sha(path)})
+            return events.publish(root, "inputs.json", value)
 
     @staticmethod
-    def _segment_candidates(root, bounds):
-        """The candidates the segment's budget has spent: those on the candidate ladder in it."""
-        return sum(found == bounds["segment_id"] for found in ladder.counted(root).values())
-
-    @staticmethod
-    def _spent(budget):
-        """The refusal once the segment's candidate budget is used."""
-        return ValueError(f"This segment's candidate budget ({budget} candidates on the candidate ladder) is used; "
-                          "stop, or Resume with more candidates")
+    def _publish(at, relative, value):
+        """Write a candidate's record with its event, once the candidate's records add up with it."""
+        candidate_projection(at.root, at.run, value["candidate_id"], {relative: value})
+        return events.publish(at.root, relative, value)
 
     @store_operation
     def candidate(self, run_id, source, proposal):
-        root = self._recording(run_id)
-        with lease(root):
-            run, _, bounds = self._active(root)
+        with self._recording(run_id, "candidate") as at:
+            root, run, bounds = at.root, at.run, at.bounds
             resolved = inputs(root, run)
             keys(proposal, {"label", "rationale", "strategy", "configuration", "store_decisions"},
                  {"parent_candidate_id", "origin_candidate_id", "weights", "lineage", "plan_id", "lever_fates"})
@@ -625,11 +465,6 @@ class RunStore:
                             "parent_candidate_id": plans.load(root, run, proposal["plan_id"])["parent_candidate_id"]}
             plan = plans.check_link(root, run, proposal["plan_id"], proposal["parent_candidate_id"])
             plans.check_fates(plan, proposal.get("lever_fates", {}))
-            if len(list((root / "candidates").glob("candidate-*"))) >= MAX_CANDIDATES:
-                raise ValueError("Candidate limit exceeded")
-            budget = bounds["limits"].get("candidate_budget")
-            if budget is not None and self._segment_candidates(root, bounds) >= budget:
-                raise self._spent(budget)
             source = Path(source).absolute()
             if root.is_relative_to(source):
                 raise ValueError("Source folder must not contain its run")
@@ -638,16 +473,6 @@ class RunStore:
                 raise ValueError("Candidate needs complete retained source")
             # The model recon's sampling, chat template and stop tokens are frozen into every candidate.
             frozen, recon_ref = recon.load(root, run)
-            if frozen is None and described(run["spec"]["model_path"]):
-                raise ValueError(f"Run recon before the first candidate: crit run --id {run_id} recon writes "
-                                 f"{recon.RECON_JSON}, then finish {recon.RECON_MD}")
-            # recon.md's drafting, prefill arithmetic and placement plans are written before any candidate.
-            missing = recon.unfinished(root) if frozen is not None else []
-            if missing:
-                raise ValueError(f"Finish {recon.RECON_MD} before the candidate: " + ", ".join(missing) + " (still TODO "
-                                 "or missing). The prefill arithmetic plan names each matrix group's prompt activation "
-                                 "format and, in preserve, its quality measurement (crit eval run --quality-mode "
-                                 "preserve --attribute-drift)")
             configuration, extensions = proposal["configuration"], proposal.get("extensions", {})
             if frozen is not None:
                 if not isinstance(configuration, dict) or configuration.get("recon", frozen) != frozen:
@@ -699,10 +524,7 @@ class RunStore:
                 publish_directory(staged, folder)
             # The agent may have prepared the candidate's work folder before creating it.
             (root / "work" / candidate_id).mkdir(exist_ok=True)
-            self._refresh(root, candidate_id)
-            self._state(root)
-            self._event(root, "candidate_created", candidate_id, detail={"parent_candidate_id": value["parent_candidate_id"], "rationale": value["rationale"],
-                                                                         **({"plan_id": value["plan_id"]} if "plan_id" in value else {})})
+            events.note(root, f"candidates/{candidate_id}/candidate.json", value)
         return value
 
     @store_operation
@@ -711,50 +533,37 @@ class RunStore:
         priorities crit computes. Never changed afterwards; a revision is a new plan that supersedes it. check: run
         the same checks and return the record crit would store, writing nothing (the only plan command a replay
         takes; there the parent's Eval status is the one the replay rendered again)."""
-        root = self.directory(run_id)
         if check:
-            if isinstance(data, dict) and data.get("retroactive") is True and (root / replay.MARKER).is_file():
+            at = RunState(self.directory(run_id))
+            if isinstance(data, dict) and data.get("retroactive") is True and replay.is_replay(at.root):
                 raise ValueError("A replay decides the next plan before any code: its plan is never retroactive, so "
                                  "leave retroactive out")
-            with lease(root):
-                run = load_run(root)
-                bounds = segment(root, run, read_json(safe_path(root, "state.json"))["current_segment_id"])
-                value = plans.build(root, run, bounds, data, replay.status_for(root))
+            with lease(at.root):
+                value = plans.build(at.root, at.run, at.bounds, data, replay.status_for(at.root))
             return {"checked": True, "recorded": False, **value}
-        replay.refuse(root)
-        with lease(root):
-            run, _, bounds = self._active(root)
+        with self._recording(run_id, "plan") as at:
+            root, run, bounds = at.root, at.run, at.bounds
             value = plans.build(root, run, bounds, data)
             # The same request recorded again while the first is still open (plan --record run twice: no candidate
             # built from it yet) is the plan already recorded, not a new one.
             def asked(plan):   # what a plan's payload asked (its own fields, not crit's)
                 return digest({key: plan[key] for key in plans.FIELDS | plans.OPTIONAL if key in plan})
-            for summary in plans.summaries(root, run):
+            for summary in at.plans:
                 if (summary["segment_id"] == bounds["segment_id"] and summary["superseded_by"] is None
                         and summary["candidate_id"] is None
                         and asked(plans.load(root, run, summary["plan_id"])) == asked(value)):
                     raise ValueError(f"This plan is recorded already, as {summary['plan_id']}: build from it, or record "
                                      f"a revision that supersedes it (supersedes {summary['plan_id']})")
             plan_id = next_id(safe_path(root, "plans"), "plan")
-            value = record("plan", run_id, plan_id=plan_id, **value)
-            path = safe_path(root, f"plans/{plan_id}/plan.json")
-            write_json(path, value, immutable=True)
-            self._state(root)
-            self._event(root, "plan_recorded", reference={"path": f"plans/{plan_id}/plan.json", "sha256": file_sha(path)},
-                        detail={"plan_id": plan_id, "decision": value["decision"], "parent_candidate_id": value["parent_candidate_id"],
-                                "supersedes": value["supersedes"], "priorities": value["priorities"],
-                                **({"retroactive": True} if value.get("retroactive") else {})})
-        return value
+            return events.publish(root, f"plans/{plan_id}/plan.json", record("plan", run_id, plan_id=plan_id, **value))
 
     @store_operation
     def plan_draft(self, run_id, path):
         """crit run ... plan --draft: write the next plan's skeleton to `path` (refusing to overwrite a file) and
         return it with the facts crit computes for it (plans.draft)."""
-        root = self.directory(run_id)
-        with lease(root):
-            run = load_run(root)
-            bounds = segment(root, run, read_json(safe_path(root, "state.json"))["current_segment_id"])
-            value = plans.draft(root, run, bounds)
+        at = RunState(self.directory(run_id))
+        with lease(at.root):
+            value = plans.draft(at.root, at.run, at.bounds)
         path = Path(path)
         if path.exists():
             raise ValueError(f"{path} exists: plan --draft writes a new skeleton, so name another file")
@@ -764,52 +573,38 @@ class RunStore:
     @store_operation
     def next(self, run_id):
         """crit run ... next: the run's one next step (crit.run.state)."""
-        from .state import next_step
         return next_step(self, run_id)
 
     @store_operation
     def rung_unreachable(self, run_id, candidate_id, scope, reason):
         """Record that Eval refused to measure the run's model when crit run ... eval asked it to measure the
-        candidate (`scope`: its rung's Eval): the run's rung-unreachable state (crit.run.ladder.UNREACHABLE). The
+        candidate (`scope`: its rung's Eval): the run's rung-unreachable state (crit.run.ladder.unreachable). The
         first refusal stands; a later one returns it."""
-        root = self._recording(run_id)
-        with lease(root):
-            path = safe_path(root, ladder.UNREACHABLE)
-            if path.is_file():
-                return read_json(path)
-            ident(candidate_id, "candidate")
-            state = read_json(safe_path(root, "state.json"))
-            value = record("rung_unreachable", run_id, candidate_id=candidate_id, scope=scope,
-                           segment_id=state["current_segment_id"], reason=text(str(reason)[:4000], "Eval's refusal", 4000),
-                           recorded_at=now())
-            write_json(path, value, immutable=True)
-            self._event(root, "rung_unreachable", candidate_id, detail={"reason": value["reason"], "scope": scope},
-                        reference={"path": ladder.UNREACHABLE, "sha256": file_sha(path)})
-        return value
+        with self._recording(run_id) as at:
+            if at.standing["rung_unreachable"] is None:
+                events.append(at.root, "rung_unreachable", ident(candidate_id, "candidate"),
+                              {"reason": text(str(reason)[:4000], "Eval's refusal", 4000), "scope": scope})
+            return ladder.unreachable(at.root)
 
     @store_operation
     def rung_reachable(self, run_id, candidate_id):
-        """Clear the run's rung-unreachable record when crit run ... eval finds Eval can measure the run's model
-        again and the record stands no candidate on the ladder (crit.run.ladder.unused_unreachable): Eval's refusal
-        was the environment's, fixed since. Returns the cleared record, or None where it stays (or there is none)."""
-        root = self._recording(run_id)
-        with lease(root):
-            if not ladder.unused_unreachable(root):
+        """Withdraw Eval's recorded refusal when crit run ... eval finds Eval can measure the run's model again and it
+        stands no candidate on the ladder (crit.run.ladder.unused_unreachable): it was the environment's, fixed since.
+        Returns the refusal, or None where it stays (or there is none)."""
+        with self._recording(run_id) as at:
+            if not ladder.unused_unreachable(at.root):
                 return None
-            path = safe_path(root, ladder.UNREACHABLE)
-            value = read_json(path)
-            path.unlink()
-            self._event(root, "rung_reachable", candidate_id,
-                        detail={"reason": value["reason"], "recorded_at": value["recorded_at"]})
-        return value
+            found = at.standing["rung_unreachable"]
+            events.append(at.root, "rung_reachable", candidate_id,
+                          {"reason": found["reason"], "recorded_at": found["recorded_at"]})
+            return found
 
     @store_operation
     def plan_outcome(self, run_id, candidate_id, attempt_id):
         """After a retained Eval attempt of a candidate created from a plan: the plan's forecast next to what Eval
         measured, at plans/PLAN_ID/outcomes/ATTEMPT.json. None when the candidate has no plan."""
-        root = self._recording(run_id)
-        with lease(root):
-            run = load_run(root)
+        with self._recording(run_id) as at:
+            root, run = at.root, at.run
             candidate = read_json(safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}/candidate.json"))
             if candidate.get("plan_id") is None:
                 return None
@@ -818,19 +613,13 @@ class RunStore:
             reference = {"path": result.relative_to(root).as_posix(), "sha256": file_sha(result)}
             value = plans.outcome(run, plan, candidate_id, attempt_id, reference, plans.read_status(result),
                                   candidate.get("lever_fates"))
-            path = safe_path(root, f"plans/{plan['plan_id']}/outcomes/{attempt_id}.json")
-            write_json(path, value, immutable=True)
-            self._event(root, "plan_outcome_recorded", candidate_id,
-                        reference={"path": path.relative_to(root).as_posix(), "sha256": file_sha(path)},
-                        detail={"plan_id": plan["plan_id"], "flags": [flag["kpi"] for flag in value["flags"]]})
-        return value
+            return events.publish(root, f"plans/{plan['plan_id']}/outcomes/{attempt_id}.json", value)
 
     @store_operation
     def recon(self, run_id, force=False, drafters=(), data=None):
-        root = self._recording(run_id)
-        with lease(root):
-            value = recon.write(root, load_run(root), force, drafters, data)
-            self._event(root, "model_recon", reference={"path": recon.RECON_JSON, "sha256": file_sha(root / recon.RECON_JSON)})
+        with self._recording(run_id) as at:
+            value = recon.write(at.root, at.run, force, drafters, data)
+            events.append(at.root, "model_recon", reference=recon.RECON_JSON)
         return value
 
     @store_operation
@@ -848,12 +637,9 @@ class RunStore:
 
     @store_operation
     def package(self, run_id, candidate_id, source, recipe):
-        root = self._recording(run_id)
-        with lease(root):
-            run, _, _ = self._active(root)
-            folder = safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}")
-            if (folder / "seal.json").exists():
-                raise ValueError("Sealed candidate is immutable")
+        with self._recording(run_id, "package", candidate=ident(candidate_id, "candidate")) as at:
+            root, run = at.root, at.run
+            folder = safe_path(root, f"candidates/{candidate_id}")
             candidate = read_json(folder / "candidate.json")
             keys(recipe, {"build"})
             source = Path(source).absolute()
@@ -898,28 +684,27 @@ class RunStore:
                 if destination.exists():
                     if not manifest_path.exists() or read_json(manifest_path) != value:
                         raise ValueError("Package already exists with different or incomplete contents; retain it and use a new candidate")
-                    # An identical retry finishes projections without replacing published bytes.
+                    # An identical retry replaces no published bytes.
                     candidate_projection(root, run, candidate_id)
                 else:
                     write_json(staged / "manifest.json", value, immutable=True)
                     publish_directory(staged, destination)
-            self._published(root, candidate_id, manifest_path, value)
+            events.note(root, manifest_path.relative_to(root).as_posix(), value)
         return value
 
     @store_operation
     def append(self, run_id, candidate_id, kind, data):
-        root = self._recording(run_id)
-        with lease(root):
-            load_run(root)  # Result publication grants no new process execution.
-            candidate = read_json(safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}/candidate.json"))
-            if kind not in {"check", "benchmark"}:
-                raise ValueError("Append requires check or benchmark")
+        if kind not in {"check", "benchmark"}:
+            raise ValueError("Append requires check or benchmark")
+        with self._recording(run_id, "record", candidate=ident(candidate_id, "candidate")) as at:
+            root = at.root
+            candidate = read_json(safe_path(root, f"candidates/{candidate_id}/candidate.json"))
             directory = root / "candidates" / candidate_id / ("checks" if kind == "check" else "benchmarks")
             if kind == "benchmark" and isinstance(data, dict) and not data.get("checks"):
                 data = {**data, "checks": self._case_checks(root, candidate_id, data.get("case_id"), data.get("package_sha256"))}
             record_id = next_id(directory, kind, ".json")
             value = record(kind, run_id, candidate_id=candidate_id, segment_id=candidate["segment_id"], **{kind + "_id": record_id}, **data)
-            return self._publish(root, candidate_id, f"{directory.name}/{record_id}.json", value)
+            return self._publish(at, f"candidates/{candidate_id}/{directory.name}/{record_id}.json", value)
 
     @staticmethod
     def _case_checks(root, candidate_id, case_id, package_sha256):
@@ -934,233 +719,139 @@ class RunStore:
 
     @store_operation
     def reserve(self, run_id, candidate_id, operation, seconds=None):
-        root = self._recording(run_id)
-        with lease(root):
-            run, _, bounds = self._active(root)
-            if candidate_id:   # the one transition table (crit.run.state): where this operation may start
-                from .state import candidate_state, refusal
-                refused = refusal(operation, candidate_state(root, run, candidate_id))
-                if refused:
-                    raise ValueError(refused)
+        with self._recording(run_id) as at:
+            root, run, bounds = at.root, at.run, at.bounds
             cap = attempt_process_cap(bounds, candidate_id, operation)
-            if sum(a["segment_id"] == bounds["segment_id"] for a in self.attempts(root)) >= bounds["limits"]["attempt_limit"]:
-                raise ValueError("Segment attempt limit exhausted")
-            # The candidate ladder: a candidate's rung says whether Eval measures it at all.
-            if operation == "eval" and candidate_id and ladder.scope_of(root, candidate_id) == "none":
-                raise ValueError(f"{candidate_id} is on the candidate ladder's first rung: {ladder.SCOPES['none']}")
-            # A candidate's first Eval spends one of the segment's budgeted candidates unless it already counts; later
-            # Evals of it (a resume, a partial rerun) cost nothing more.
-            budget = bounds["limits"].get("candidate_budget")
-            if (operation == "eval" and budget is not None and candidate_id not in ladder.counted(root)
-                    and self._segment_candidates(root, bounds) >= budget):
-                raise self._spent(budget)
-            window = (timestamp(bounds["deadline_at"], "deadline") - utc_now()).total_seconds()
-            limit = window if cap is None else cap
+            at.require(operation, candidate=candidate_id)
+            limit = at.remaining if cap is None else cap
             seconds = limit if seconds is None else number(seconds, "Process deadline", .001, max(.001, limit))
-            owner = f"candidates/{ident(candidate_id, 'candidate')}" if candidate_id else f"segments/{bounds['segment_id']}"
-            directory = safe_path(root, owner + "/attempts")
-            attempt_id = next_id(directory, "attempt")
+            owner = f"candidates/{candidate_id}" if candidate_id else f"segments/{bounds['segment_id']}"
+            attempt_id = next_id(safe_path(root, owner + "/attempts"), "attempt")
             reserved = utc_now()
             package_path = safe_path(root, owner + "/package/manifest.json")
             value = record("attempt_reservation", run_id, segment_id=bounds["segment_id"], candidate_id=candidate_id, attempt_id=attempt_id,
                 operation=operation, reserved_at=reserved.isoformat(), deadline_at=min(reserved + timedelta(seconds=seconds), timestamp(bounds["deadline_at"], "deadline")).isoformat(),
                 inputs_manifest_sha256=inputs(root, run)["manifest_sha256"] if candidate_id else None,
                 package_sha256=digest(read_json(package_path)) if package_path.exists() else None, cost={"unit": "attempt", "amount": 1})
-            written = directory / attempt_id / "reservation.json"
+            relative = attempt_path(value) + "/reservation.json"
             try:
                 if candidate_id:
-                    self._publish(root, candidate_id, f"attempts/{attempt_id}/reservation.json", value)
-                else:
-                    validate_attempt_reservation(root, run, value, bounds=bounds)
-                    write_json(written, value, immutable=True)
-                    self._state(root, phase="running" if operation == "agent" else "discovering", **({"cleanup": "owned"} if operation == "agent" else {}))
-                    self._event(root, "agent_reserved", reference={"path": f"{owner}/attempts/{attempt_id}/reservation.json", "sha256": file_sha(written)})
+                    return self._publish(at, relative, value)
+                validate_attempt_reservation(root, run, value, bounds=bounds)
+                return events.publish(root, relative, value)
             except BaseException:
-                self._retract_reservation(root, candidate_id, owner, attempt_id, written)
+                self._retract(root, relative)
                 raise
-        return value
 
     @store_operation
     def eval_started(self, run_id, reservation, journal, resumes=None):
         """The run's event for an Eval attempt that starts measuring: its reservation, the journal it writes and the
         earlier attempt's journal it resumes (crit run ... eval --resume)."""
-        root = self._recording(run_id)
-        with lease(root):
-            owner = f"candidates/{reservation['candidate_id']}/attempts/{reservation['attempt_id']}"
-            reserved = safe_path(root, owner + "/reservation.json")
-            resumed = None
-            if resumes is not None:
-                resumes = Path(resumes)
-                resumed = {"path": resumes.relative_to(root).as_posix(), "sha256": file_sha(resumes)}
-            self._event(root, "eval_resumed" if resumed else "eval_started", reservation["candidate_id"],
-                        detail={"attempt_id": reservation["attempt_id"],
-                                "journal": Path(journal).relative_to(root).as_posix(), "resumes": resumed},
-                        reference={"path": f"{owner}/reservation.json", "sha256": file_sha(reserved)})
+        with self._recording(run_id) as at:
+            resumed = None if resumes is None else {"path": Path(resumes).relative_to(at.root).as_posix(),
+                                                    "sha256": file_sha(Path(resumes))}
+            events.append(at.root, "eval_resumed" if resumed else "eval_started", reservation["candidate_id"],
+                          {"attempt_id": reservation["attempt_id"],
+                           "journal": Path(journal).relative_to(at.root).as_posix(), "resumes": resumed},
+                          attempt_path(reservation) + "/reservation.json")
 
-    def _retract_reservation(self, root, candidate_id, owner, attempt_id, path):
-        """Remove a reservation that reserve() could not finish publishing. No process was started for it, and
-        an event that already references it keeps it (the reservation was observable)."""
-        if not path.exists():
-            return
-        reference = f"{owner}/attempts/{attempt_id}/reservation.json"
-        for event in sorted((root / "events").glob("event-*.json")):
-            try:
-                if (read_json(event).get("reference") or {}).get("path") == reference:
-                    return
-            except (OSError, ValueError):
-                return  # unreadable history: keep the reservation and let the operator settle it
+    @staticmethod
+    def _retract(root, relative):
+        """Remove a reservation whose event could not be written: no process was started for it. With its event it was
+        observable, so it stays, as one does that cannot be removed: for the operator to settle."""
+        path = safe_path(root, relative)
         try:
-            path.chmod(0o600)
-            path.unlink()
-            path.parent.rmdir()
-        except OSError:
-            return
-        try:
-            if candidate_id:
-                self._refresh(root, candidate_id)
-            self._state(root)
+            if path.exists() and all(events.subject(event) != relative for event in events.read(root)):
+                path.chmod(0o600)
+                path.unlink()
+                path.parent.rmdir()
         except (OSError, ValueError):
             pass
 
     @store_operation
     def settle(self, run_id, reservation, data):
-        root = self._recording(run_id)
-        with lease(root):
-            candidate_id = reservation["candidate_id"]
-            owner = f"candidates/{candidate_id}" if candidate_id else f"segments/{reservation['segment_id']}"
-            path = safe_path(root, f"{owner}/attempts/{reservation['attempt_id']}/reservation.json")
-            if read_json(path) != reservation:
+        """Record how an attempt ended. One that ended without proof that its processes were gone (cleanup_settled
+        false) is settled again once they are, with the same outcome: its result stays as it is and cleanup.json adds
+        the proof."""
+        with self._recording(run_id, "record", candidate=reservation["candidate_id"]) as at:
+            folder = attempt_path(reservation)
+            if read_json(safe_path(at.root, f"{folder}/reservation.json")) != reservation:
                 raise ValueError("Reservation changed")
             keys(data, {"outcome", "ended_at", "exit_code", "cleanup_settled", "logs", "failure"})
-            value = record("attempt_result", run_id, **{k: reservation[k] for k in ("segment_id", "candidate_id", "attempt_id")}, **data)
-            if candidate_id:
-                self._publish(root, candidate_id, f"attempts/{reservation['attempt_id']}/result.json", value)
-            else:
-                validate_attempt_reservation(root, load_run(root), reservation)
-                validate_attempt_result(root, run_id, reservation, value)
-                write_json(path.with_name("result.json"), value, immutable=True)
-                phase = ("finished" if reservation["operation"] == "agent" else "building") if value["outcome"] == "completed" else value["outcome"]
-                cleanup = ("settled" if reservation["operation"] == "agent" else "external") if value["cleanup_settled"] else "unresolved"
-                self._state(root, phase=phase, cleanup=cleanup, message=value["failure"] or ("Runner ended; inspect candidate gates" if reservation["operation"] == "agent" else ""))
-                self._event(root, "agent_settled", detail={"outcome": value["outcome"], "cleanup_settled": value["cleanup_settled"]})
-        return value
-
-    def _unmeasured_cases(self, root, folder, candidate_id):
-        """While the segment runs, a completed seal waits for a benchmark of every run case: `select` needs one, and a
-        sealed candidate takes no new measurement. A stopped segment refuses `measure`, so there an Eval alone seals."""
-        if read_json(root / "state.json").get("stopping_reason") is not None:
-            return
-        measured = {s.get("case_id") for s in read_json(folder / "telemetry.json").get("series") or []}
-        missing = [c["case_id"] for c in load_run(root)["spec"]["cases"] if c["case_id"] not in measured]
-        if missing:
-            raise ValueError(f"Measure {', '.join(missing)} before sealing {candidate_id} as completed (crit run ... "
-                             f"check --candidate {candidate_id} --from-eval, then crit run ... measure --candidate "
-                             f"{candidate_id}): select needs every case's benchmark, and a sealed candidate takes no "
-                             "new measurement. Where measure refuses it (its checks keep its benchmarks exploratory), "
-                             f"seal it built (--lifecycle built): crit run ... next names the seal it takes")
+            owner = {key: reservation[key] for key in ("segment_id", "candidate_id", "attempt_id")}
+            relative, value = f"{folder}/result.json", record("attempt_result", run_id, **owner, **data)
+            settled = safe_path(at.root, relative)
+            if settled.is_file() and not read_json(settled)["cleanup_settled"]:
+                if data["cleanup_settled"] is not True or data["outcome"] != read_json(settled)["outcome"]:
+                    raise ValueError(f"{folder} is settled as {read_json(settled)['outcome']}: settling it again only "
+                                     "says that its processes are gone (the same outcome, cleanup_settled true)")
+                relative = f"{folder}/cleanup.json"
+                if safe_path(at.root, relative).is_file():
+                    return read_json(safe_path(at.root, relative))
+                value = record("attempt_cleanup", run_id, **owner, settled_at=now())
+            if reservation["candidate_id"]:
+                return self._publish(at, relative, value)
+            validate_attempt_reservation(at.root, at.run, reservation)
+            if value["record_kind"] == "attempt_result":
+                validate_attempt_result(at.root, run_id, reservation, value)
+            return events.publish(at.root, relative, value)
 
     @store_operation
     def seal(self, run_id, candidate_id, lifecycle, failure=None):
-        root = self._recording(run_id)
-        with lease(root):
-            folder = safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}")
-            outcome_path = safe_path(folder, "outcome.json")
-            seal_path = safe_path(folder, "seal.json")
-            if outcome_path.exists():
-                outcome = read_json(outcome_path)
-                if digest({key: outcome[key] for key in ("lifecycle", "failure")}) != digest({"lifecycle": lifecycle, "failure": failure}):
+        """Close a candidate: its outcome, then the seal, which lists every file it holds. A seal that ended between
+        the two, or before the seal's event, is finished by the same command (`failure` may then be left out);
+        nothing sealed is written again."""
+        with self._recording(run_id) as at:
+            folder = f"candidates/{ident(candidate_id, 'candidate')}"
+            outcome = safe_path(at.root, f"{folder}/outcome.json")
+            if outcome.exists():
+                closed = read_json(outcome)
+                if lifecycle != closed["lifecycle"] or digest(failure) not in {digest(None), digest(closed["failure"])}:
                     raise ValueError("Candidate outcome already exists with different lifecycle/failure")
             else:
-                # the one transition table (crit.run.state): never beside a running attempt, never twice
-                from .state import candidate_state, refusal
-                refused = refusal("seal", candidate_state(root, load_run(root), candidate_id), strict=False)
-                if refused:
-                    raise ValueError(refused)
-                if lifecycle == "completed":
-                    self._unmeasured_cases(root, folder, candidate_id)
-                outcome = record("candidate_outcome", run_id, candidate_id=candidate_id, lifecycle=lifecycle, failure=failure, closed_at=now())
-            if seal_path.exists():
-                # A retry repairs only run projections/history, never a sealed inventory.
-                candidates, errors = read_candidates(root, load_run(root))
-                if not any(c["candidate_id"] == candidate_id for c in candidates):
-                    error = next((e["error"] for e in errors if e["file"] == f"candidates/{candidate_id}"), "invalid candidate")
-                    raise ValueError("Cannot retry an invalid seal: " + error)
-                value = read_json(seal_path)
-            else:
-                if outcome_path.exists():
-                    self._published(root, candidate_id, outcome_path, outcome)
-                else:
-                    self._publish(root, candidate_id, "outcome.json", outcome)
-                revision = read_json(folder / "telemetry.json")["revision"]
-                value = record("candidate_seal", run_id, candidate_id=candidate_id, sealed_at=now(), telemetry_revision=revision, files=inventory(folder))
-                # A killed writer can leave its temporary hard link behind. Keep it
-                # outside the inventory that this very record seals.
-                write_json(seal_path, value, immutable=True, temporary_directory=safe_path(root, "work"))
-            self._state(root)
-            self._event(root, "candidate_sealed", candidate_id)
-        return value
+                at.require("seal", candidate=candidate_id, lifecycle=lifecycle)
+                self._publish(at, f"{folder}/outcome.json", record(
+                    "candidate_outcome", run_id, candidate_id=candidate_id, lifecycle=lifecycle, failure=failure,
+                    closed_at=now()))
+            seal = safe_path(at.root, f"{folder}/seal.json")
+            if seal.exists():
+                damage = next((e["error"] for e in at.errors if e["file"] == folder), None)
+                if damage:
+                    raise ValueError("Cannot retry an invalid seal: " + damage)
+                return read_json(seal)
+            value = record("candidate_seal", run_id, candidate_id=candidate_id, sealed_at=now(),
+                           files=inventory(seal.parent))
+            # A killed writer can leave its temporary hard link behind. Keep it
+            # outside the inventory that this very record seals.
+            return events.publish(at.root, f"{folder}/seal.json", value, temporary_directory=safe_path(at.root, "work"))
 
     @store_operation
     def select(self, run_id, candidate_id):
-        root = self._recording(run_id)
-        with lease(root):
-            data = self.get(run_id)
-            candidate = next((c for c in data["candidates"] if c["candidate_id"] == candidate_id), None)
-            if not candidate:
-                raise ValueError("Select requires a sealed eligible candidate")
-            if not candidate["eligible"]:
-                reasons = ineligibility(data["run"], candidate)
-                raise ValueError(f"Select requires a sealed eligible candidate; {candidate_id} is not eligible" +
-                                 (": " + "; ".join(reasons) if reasons else ""))
-            self._state(root, selected_candidate_id=candidate_id)
-            self._event(root, "candidate_selected", candidate_id)
+        with self._recording(run_id, "select", candidate=candidate_id) as at:
+            events.append(at.root, "candidate_selected", candidate_id)
         return self.get(run_id)
 
     @store_operation
     def stop(self, run_id, reason, critique=None, opportunities=None, cleanup="external", message="", headroom=None):
         if reason not in STOP_REASONS or cleanup not in {"external", "settled", "unresolved"}:
             raise ValueError("Invalid stopping reason or cleanup state")
-        root = self._recording(run_id)
-        with lease(root):
-            data = self.get(run_id)
-            # An attempt still reserved may still own an engine's processes, and the stop removes the plugin cache
-            # that engine has mapped: its actual outcome is settled first.
-            for reservation in self.attempts(root):
-                owner = (f"candidates/{reservation['candidate_id']}" if reservation["candidate_id"]
-                         else f"segments/{reservation['segment_id']}")
-                at = f"{owner}/attempts/{reservation['attempt_id']}"
-                if not safe_path(root, f"{at}/result.json").exists():
-                    raise ValueError(f"{at} is reserved and has no result: wait for it, or stop its process and "
-                                     f"record its actual outcome and cleanup (crit run ... settle --reservation "
-                                     f"{at}/reservation.json --record result.json) before the stop")
-            headroom = headroom_record(headroom, reason)
-            if reason == "satisfied" and not data["state"]["target_satisfied"]:
-                raise ValueError("Selection has not satisfied every fixed target/gate")
-            if reason in {"satisfied", "search_exhausted", "blocked", "budget_exhausted"}:
-                text(critique, "Whole-engine critique", 16000)
-            if opportunities is not None and not isinstance(opportunities, list):
-                raise ValueError("Opportunities require ranked structured entries")
-            run = load_run(root)
-            bounds = segment(root, run, data["state"]["current_segment_id"])
-            budget = bounds["limits"].get("candidate_budget")
-            if budget is not None:
-                used = self._segment_candidates(root, bounds)
-                if reason == "budget_exhausted" and used < budget:
-                    raise ValueError(f"Only {used} of {budget} budgeted candidates are on the candidate ladder; build "
-                                     "the next rung's candidate")
-                # Stopping early is itself a plan: neither decode nor prefill is needed any more.
-                if reason == "search_exhausted" and used < budget:
-                    plans.require_stop_plan(root, run, bounds)
+        headroom = headroom_record(headroom, reason)
+        if reason in {"satisfied", "search_exhausted", "blocked", "budget_exhausted"}:
+            text(critique, "Whole-engine critique", 16000)
+        if opportunities is not None and not isinstance(opportunities, list):
+            raise ValueError("Opportunities require ranked structured entries")
+        with self._recording(run_id, "stop", reason=reason) as at:
+            root = at.root
             newest = plans.newest_eval(root) if reason in HEADROOM_REASONS else None
             if newest is not None and "context_decode" in plans.extract(plans.read_status(newest))["kpis"]:
                 missing = [kpi for kpi in plans.CONTEXT if kpi not in {row["kpi"] for row in headroom["kpis"]}]
                 if missing:
                     raise ValueError(f"{reason} requires an account of {', '.join(missing)}: the newest Eval "
                                      f"({newest.relative_to(root).as_posix()}) measured the long-context curve")
-            self._state(root, phase="stopped", stopping_reason=reason, critique=critique, opportunities=opportunities or [], cleanup=cleanup, message=message)
-            self._event(root, "run_stopped", detail={"reason": reason, "cleanup": cleanup, "critique": critique, "opportunities": opportunities or [],
-                                                        "headroom": headroom})
-            # What the run's engines kept to load sooner (served.run_cache: an expert store of tens of gigabytes)
+            events.append(root, "run_stopped", detail={"reason": reason, "cleanup": cleanup, "critique": critique,
+                                                       "opportunities": opportunities or [], "headroom": headroom,
+                                                       "message": message})
+            # What the run's engines kept to load sooner (served.Served's cache: an expert store of tens of gigabytes)
             # goes with the run's last segment; a resumed run's first load builds it again.
             shutil.rmtree(root / ".plugin-cache", ignore_errors=True)
             # What the run learned about crit, from its records as they stand at its end (crit.runs.backlog).
@@ -1171,36 +862,31 @@ class RunStore:
     @store_operation
     def feedback(self, run_id, summary, slot=None, plugin=None, kernel=None, check=None):
         """crit run ... feedback: the agent's item about crit (kind toolkit), appended to feedback.jsonl."""
-        root = self._recording(run_id)
-        with lease(root):
+        with self._recording(run_id) as at:
             from crit.runs.backlog import toolkit
-            return toolkit(root, run_id, summary, slot=slot, plugin=plugin, kernel=kernel, check=check)
+            return toolkit(at.root, run_id, summary, slot=slot, plugin=plugin, kernel=kernel, check=check)
 
     @store_operation
     def cost(self, run_id, transcripts, agent=None, prices=None, until=None, idle=None):
         """Write cost.json: the run's wall and active time, agent tokens and API price per candidate (cost.py)."""
-        root = self._recording(run_id)
-        with lease(root):
-            run = load_run(root)
-            candidates, _ = read_candidates(root, run)
-            return cost.write(root, run, candidates, transcripts, agent, prices, until, idle)
+        with self._recording(run_id) as at:
+            return cost.write(at.root, at.run, at.candidates, transcripts, agent, prices, until, idle)
 
     @store_operation
     def recover(self, run_id):
+        """Release the lease of a writer that has exited (crit.lease) and add the events it left out, if any."""
         root = self.directory(run_id)
         with lease(root, recover=True):
-            for folder in sorted((root / "candidates").glob("candidate-*")):
-                if not safe_path(folder, "seal.json").exists():
-                    self._refresh(root, folder.name)
-            self._state(root)
-            self._event(root, "projection_recovered")
+            if not replay.is_replay(root):
+                complete(root)
         return self.get(run_id)
 
     def prompt(self, root, run, bounds):
         """The run's brief (agent_request.md): this run's facts and the user's terms only. How to build an engine is
         AGENTS.md's, and the order of the steps is crit run ... next's, so the brief repeats neither."""
         correctness = run["spec"]["correctness"]
-        amended = amendments(root, bounds["segment_id"])
+        # The segment opens with its record, so its own amendment is still in `bounds` alone.
+        amended = [*amendments(root, bounds["segment_id"]), *([bounds["amendment"]] if "amendment" in bounds else [])]
         quality_budget, exactness, match = quality_terms(correctness, amended)
         user_budget = user_quality_budget(correctness, amended)
         mode = quality_mode(correctness)

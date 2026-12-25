@@ -67,6 +67,18 @@
       ],
       "exactness": "row-exact"
     },
+    "whole-law": {
+      "what": "every probability of whole rows (laws): the head's raw outputs capped and over a temperature, each row's largest value and id, its weights exp(x - max) in BF16, their sum and the law's entropy, in three launches over segments of 16,384 logits",
+      "call": "laws",
+      "rows": [
+        1,
+        65535
+      ],
+      "key": [
+        "vocab"
+      ],
+      "exactness": "row-exact"
+    },
     "spread-law": {
       "what": "the full law spread over PARTS blocks a row of a cooperative launch (where the device runs one and the occupancy API says the grid fits; else full-law): the 1,024 threads as virtual threads, every per-thread sum and warp tree the one-block law's, the cross-warp steps through slots in scratch and a per-row barrier, so the full law's bits; CRIT_SAMPLING_ONE_BLOCK=1 takes full-law",
       "call": "sample",

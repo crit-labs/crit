@@ -5,14 +5,11 @@ each call, no global flag read or set) through batched matrix products over chun
 added in route order in FP32, so a token's result does not depend on the rows beside it; no host synchronization, so a
 call at a fixed token count captures in a CUDA graph (rounds:experts, and prompts:experts: a captured prompt chunk's
 padding, ids -1 as the model masks them, adds exactly nothing, whatever its rows hold)."""
+from crit_plugins.device import capturing
+from crit_plugins.memory import lasting
 from crit_plugins.primitives import check_activation, gate_product, gated
 
 from .prefill import reference
-
-
-def capturing():
-    import torch
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
 def check_routes(x, ids, weights):
@@ -103,8 +100,9 @@ class ReferenceExperts:
             count = max(found) + 1
             if len(found) != count:
                 raise KeyError(f"layer {layer} lacks experts {sorted(set(range(count)) - set(found))[:8]}")
-            gate_up = torch.stack([found[e][0] for e in range(count)])
-            down = torch.stack([found[e][1] for e in range(count)])
+            with lasting():
+                gate_up = torch.stack([found[e][0] for e in range(count)])
+                down = torch.stack([found[e][1] for e in range(count)])
             self.stacked[layer] = gate_up, down
             for e in range(count):   # the loaded matrices live on as views of the stack: no second copy
                 self.loaded[(layer, e)] = (gate_up[e], down[e])

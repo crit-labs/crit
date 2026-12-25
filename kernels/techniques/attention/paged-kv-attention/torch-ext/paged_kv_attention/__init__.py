@@ -50,7 +50,7 @@ and stages, the merge's warps and partitions a turn, a fused launch's value spli
 (warps) and "prefill" (its blocks and warps are order knobs: a GPU with warpgroup MMA may multiply another tile with
 another instruction). A knob of 0 keeps the rule described here; a warps knob never turns a tile of 64 rows or more
 into four warps on a GPU whose tensor cores take that as warpgroup MMA. Past the first call of a shape nothing is
-allocated but an `out` the caller does not give (the partials live in a workspace that grows outside a capture only,
+allocated but an `out` the caller does not give (the partials live in the module's workspace, one an owner (owner()),
 or in the caller's), and nothing waits for the host.
 
 Prompt chunks (prefill): one sequence's chunk of queries at positions position.. over its positions up to each query's
@@ -80,11 +80,9 @@ launch merges its partials, in a launch of its own (_gate_kernel) on the fused l
 EPILOGUES names what attend's launches take (crit_plugins.fused's attention hooks).
 """
 EPILOGUES = ("sigmoid_mul",)
-import contextlib
 import ctypes
 import functools
 import math
-import threading
 from typing import NamedTuple
 
 import torch
@@ -92,12 +90,14 @@ import triton
 
 from crit_kcore import attention_softmax, fit
 from crit_kcore.load import HAS_GDC, programmatic_enabled
+from crit_kcore.workspace import Workspace, current, owner
 
 from . import _crit_cuda, _crit_tuning, _flash, _kernels, _low
 
 
 # The decode round's kernels (round_slots, write, sparse, merge) launch as programmatic dependents where the device
-# has it: each waits for the kernel before it, then lets the next start (tests and A/Bs set False).
+# has it: each lets the next one start, then waits for the one before it (crit_kcore.load's gdc_relay; tests and A/Bs set
+# False).
 PDL = True
 _PDL_DEVICES = {}
 
@@ -174,52 +174,21 @@ def _refuse_flash_derive(derive, flash):
                          "default one: the flash structures (flash=True, flash='cuda') take key pages")
 
 
-_workspaces = {}
-# Workspaces a launch outgrew. A CUDA graph captured over one keeps its pointers and replays into it, so a module
-# workspace is never freed once replaced: freed, its blocks would go to other tensors, which a replay then reads
-# and overwrites (garbage attention, NaN logits).
-_retired = []
-
-
-def _retire(found):
-    if found is not None:
-        _retired.append((getattr(_owner, "key", None), found))
-
-
-# Who launches (owner()): the module's workspaces are one a device and owner. A launch writes its partials, a fused
-# launch its ring of states and sync words, a prompt chunk in passes its state, and reads them back, so two launches in
-# flight over one workspace (two engines of a process on two streams, their captured graphs replayed side by side)
-# would read each other's. Launches of one owner run one at a time; different owners never share a workspace.
-_owner = threading.local()
-
-
-@contextlib.contextmanager
-def owner(key):
-    """Launches inside this block take module workspaces of their own, apart from every other owner's and from the
-    launches outside any block (key: any hashable; None: the module's own). A graph captured inside replays into its
-    owner's workspaces. release(key) drops them once nothing of that owner replays any more."""
-    before = getattr(_owner, "key", None)
-    _owner.key = key
-    try:
-        yield
-    finally:
-        _owner.key = before
+# The module's workspaces, one a device and owner (crit_kcore.workspace's owner()).
+_partials = Workspace(torch.float32, 4096)           # a window launch's partials
+_rings = Workspace(torch.float32, 4096)              # a fused launch's split states, or a serial one's running outputs
+_syncs = Workspace(torch.int32, 1024, zeros=True)    # its sync words, zero between launches
+_states = Workspace(torch.float32)                   # the state a prompt chunk in passes carries from pass to pass
+_unread = Workspace(torch.float32, zeros=True)       # what the pointers a launch does not read point to
 
 
 def release(key):
-    """Drop an owner's module workspaces, its dummy and its ragged prompt plans (its captured graphs must be gone:
-    they replay into them), so an engine's close leaves nothing of it on the device."""
-    for held in (_workspaces, _fused_workspaces, _states, _dummies):
-        for at in [at for at in held if at[1] == key]:
-            del held[at]
+    """Drop an owner's workspaces and its ragged prompt plans (its captured graphs must be gone: they replay into
+    them), so an engine's close leaves nothing of it on the device."""
+    for held in (_partials, _rings, _syncs, _states, _unread):
+        held.release(key)
     for at in [at for at in _ragged_plans if at[0] == key]:
         del _ragged_plans[at]
-    _retired[:] = [(k, found) for k, found in _retired if k != key]
-
-
-def _held(device):
-    """The key of the current owner's workspace on a device."""
-    return (str(device), getattr(_owner, "key", None))
 
 
 @functools.lru_cache(maxsize=4096)
@@ -315,17 +284,9 @@ def _codes(pages, kind, device):
     return pages
 
 
-_dummies = {}   # (device, owner) -> its dummy: an owner's, released with its workspaces (release())
-
-
 def _dummy(device):
-    """A one-float tensor for the pointers a launch does not read (no scales, no tree, no lse), the current owner's
-    (owner()): an engine's goes with its close, never kept by the process for the next."""
-    key = _held(device)
-    found = _dummies.get(key)
-    if found is None:
-        found = _dummies[key] = torch.zeros(1, dtype=torch.float32, device=device)
-    return found
+    """A one-float tensor for the pointers a launch does not read (no scales, no tree, no lse)."""
+    return _unread.take(device, 1)
 
 
 def _split_key(head_dim, value_dim, kv_heads, kind):
@@ -498,33 +459,14 @@ def workspace_floats(tokens, heads, partitions, value_dim):
 
 def _workspace(device, tokens, heads, parts, dv, given=None):
     """Partials for tokens x heads x parts: outputs, maxima and sums, in `given` (one FP32 tensor of
-    workspace_floats or more) or in a module workspace that grows outside a capture only (the one it replaces is kept:
-    graphs captured over it replay into it)."""
-    need = tokens * heads * parts
-    if given is not None:
-        if given.dtype != torch.float32 or given.numel() < need * (dv + 2):
-            raise ValueError(f"attend's workspace holds {given.numel()} floats; this launch needs {need * (dv + 2)} "
-                             "(workspace_floats)")
-        return given[:need * dv], given[need * dv:need * (dv + 1)], given[need * (dv + 1):need * (dv + 2)]
-    found = _workspaces.get(_held(device))
-    if found is None or found[1].numel() < need:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("paged_kv_attention.attend: run a launch of this size once before capturing it (its "
-                               "partials' workspace is allocated outside the capture)")
-        size = max(need, 4096)
-        _retire(found)
-        found = (torch.empty(size * dv, dtype=torch.float32, device=device),
-                 torch.empty(size, dtype=torch.float32, device=device),
-                 torch.empty(size, dtype=torch.float32, device=device))
-        _workspaces[_held(device)] = found
-    po, pm, pl = found
-    if po.numel() < need * dv:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("paged_kv_attention.attend: run a launch of this size once before capturing it")
-        _retire(found)
-        po = torch.empty(need * dv, dtype=torch.float32, device=device)
-        _workspaces[_held(device)] = (po, pm, pl)
-    return po, pm, pl
+    workspace_floats or more) or in the module's."""
+    need, floats = tokens * heads * parts, workspace_floats(tokens, heads, parts, dv)
+    if given is None:
+        given = _partials.take(device, floats)
+    elif given.dtype != torch.float32 or given.numel() < floats:
+        raise ValueError(f"attend's workspace holds {given.numel()} floats; this launch needs {floats} "
+                         "(workspace_floats)")
+    return given[:need * dv], given[need * dv:need * (dv + 1)], given[need * (dv + 1):floats]
 
 
 def attend(q, key_pages, value_pages, kind, tables, rows, starts, firsts, columns, page, *, counts=None,
@@ -1015,7 +957,6 @@ class _Params(ctypes.Structure):
 
 
 _cuda_libs = {}
-_fused_workspaces = {}
 
 
 def _cuda_lib(device, B=0, L=0, **variant):
@@ -1086,21 +1027,6 @@ def _cuda_converts(lib, structure, hq, hkv, page, rows, fresh=False):
     out = (ctypes.c_int * _PLAN_FIELDS)()
     err = lib.crit_cw_plan(structure, hq, hkv, int(page), int(rows), int(bool(fresh)), -1, out)
     return None if err else (out[1], out[3], bool(out[7]))
-
-
-_states = {}
-
-
-def _state(device, count):
-    """The two-pass prompt chunk's state buffer (FP32, `count` values), kept a device and owner and grown, never
-    shrunk: a captured chunk's graph holds its address, so the one a larger chunk replaces is kept (retired), not
-    freed."""
-    found = _states.get(_held(device))
-    if found is None or found.numel() < count:
-        _retire(found)
-        found = torch.empty(count, dtype=torch.float32, device=device)
-        _states[_held(device)] = found
-    return found
 
 
 def _cuda_launch(lib, structure, entry, params, device, grid):
@@ -1366,7 +1292,7 @@ def _fused_workspace(device, chains, rows, dvp, parts):
     the tiles' running states (FP32, needed only where a tile has more splits than a group) and its sync words (zero
     between launches: each launch leaves them so). The group and the ring's depth are scheduling only (the fold order
     is the splits'): a group of up to FUSED_GROUP splits, shrunk where the ring would not fit FUSED_WORKSPACE. Returns
-    (group, depth, slots, run, sync), from a module workspace that grows outside a capture only."""
+    (group, depth, slots, run, sync), from the module's workspaces."""
     group = max(1, min(FUSED_GROUP, 16, parts))   # the kernel folds 16 states a group at most
     depth = FUSED_DEPTH
 
@@ -1376,25 +1302,8 @@ def _fused_workspace(device, chains, rows, dvp, parts):
     while group > 1 and 4 * sum(floats(group, depth)) > FUSED_WORKSPACE:
         group //= 2
     ring, run = floats(group, depth)
-    buffer, sync = _fused_buffers(device, ring + run, 2 + (1 + depth) * chains)
+    buffer, sync = _rings.take(device, ring + run), _syncs.take(device, 2 + (1 + depth) * chains)
     return group, depth, buffer[:ring], buffer[ring:ring + run], sync
-
-
-def _fused_buffers(device, floats, words):
-    """A fused launch's module workspace of `floats` FP32 and `words` sync words or more (the ring's states and running
-    states, a serial launch's running outputs): one a device and owner, grown outside a capture only, the one it
-    replaces kept (graphs captured over it replay into it). The sync words are zero between launches."""
-    found = _fused_workspaces.get(_held(device))
-    if found is None or found[0].numel() < floats or found[1].numel() < words:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("paged_kv_attention.attend: run a fused launch of this size once before capturing it "
-                               "(its workspace is allocated outside the capture)")
-        size = max(floats, 4096, found[0].numel() if found else 0)
-        _retire(found)
-        found = (torch.empty(size, dtype=torch.float32, device=device),
-                 torch.zeros(max(words, 1024, found[1].numel() if found else 0), dtype=torch.int32, device=device))
-        _fused_workspaces[_held(device)] = found
-    return found
 
 
 def _cuda_serial(lib, device, d, dv, hq, hkv, page, k_kind, columns, rows, fresh, length):
@@ -1482,7 +1391,7 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
         floats = tiles * split * R * hkv * serial[5]
         if floats:
             fits = workspace is not None and workspace.dtype == torch.float32 and workspace.numel() >= floats
-            P.run = (workspace if fits else _fused_buffers(device, floats, 0)[0]).data_ptr()
+            P.run = (workspace if fits else _rings.take(device, floats)).data_ptr()
         P.tiles = tiles
     elif fused:
         dvp = dv // split
@@ -1540,7 +1449,7 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
 
 
 def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multipliers, scale, out, lse, fresh, first,
-                  sinks=None, sliding=0, splits=None, workspace=None, bias=None, segments=None):
+                  sinks=None, sliding=0, splits=None, workspace=None, bias=None, segments=None, visible=False):
     """prefill(..., flash="cuda"): the chunk as one row of T columns through the CUDA flash tile, its positions split on
     the device over SPLITS programs a tile (merged), or with one split read in one range and written directly."""
     T, hq, d = q.shape
@@ -1581,6 +1490,9 @@ def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multip
         flags |= CUDA_FLAGS["sinks"]
         P.sinks = sinks.data_ptr()
     P.window = sliding
+    if visible:   # the window counts from the row's last position there: every token sees the same ones before the row
+        flags |= CUDA_FLAGS["visible"]
+        P.window = sliding + T - 1 if sliding else 0
     if bias is not None:
         flags |= CUDA_FLAGS["bias"]
         P.bias, P.extent = bias.data_ptr(), int(bias.shape[2])
@@ -1616,7 +1528,7 @@ def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multip
             c_entry = _cuda_plan(lib16, _CUDA_PREFILL, hq, hkv, page, T, fresh=True)[0]
             need = tiles * hkv * warps * 32 * (4 * (d // 8) + 4)
             if workspace is None:
-                state = _state(device, need)
+                state = _states.take(device, need)
             else:
                 fits = workspace.numel() >= need and workspace.dtype == torch.float32
                 state = workspace.view(-1)[:need] if fits else None
@@ -1636,7 +1548,7 @@ def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multip
         # the pass's (keys, values, key scales, value scales, table), the state carried from pass to pass.
         if not one or bias is not None:
             raise ValueError("segments read one range (splits 1), without a bias")
-        P.state = _state(device, tiles * hkv * warps * 32 * (4 * (d // 8) + 4)).data_ptr()
+        P.state = _states.take(device, tiles * hkv * warps * 32 * (4 * (d // 8) + 4)).data_ptr()
         for i, (lo, hi, make) in enumerate(segments):
             skp, svp, sks, svs, stab = make()
             P.kp, P.vp, P.ks, P.vs = skp.data_ptr(), svp.data_ptr(), sks.data_ptr(), svs.data_ptr()
@@ -1655,7 +1567,8 @@ def _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multip
 def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scales=None, value_scales=None,
             multipliers=(1.0, 1.0), scale=None, out=None, lse=None, int8_qk=False, fresh=None, flash=False,
             decoded=None,
-            sinks=None, sliding=0, splits=None, workspace=None, derive=None, bias=None):
+            sinks=None, sliding=0, splits=None, workspace=None, derive=None, bias=None,
+            visible=False):
     """A prompt chunk of one sequence: q [T][heads][dim] at positions position.. (their keys and values written),
     table [pages] int32 -> out [T][heads][dim] in q's dtype (and lse [T][heads] FP32 when given), causal. position: an
     int, or a one-element int64 device tensor read on the device (one launch for every position: a captured graph of
@@ -1682,7 +1595,16 @@ def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scale
     values: fresh (None, values) or (None, values, first)); key_pages and key_scales None; not with int8_qk or flash.
 
     bias (flash "cuda"): FP32 [T][heads][extent], contiguous: each token's scores for the positions 0 .. extent - 1
-    behind its own (a distance bias, as attend() takes it), added after the scale."""
+    behind its own (a distance bias, as attend() takes it), added after the scale.
+
+    visible (flash False, or "cuda" with splits 1): a span, tokens computed together that all see each other: every
+    token sees the whole chunk, later tokens too, and the positions before it. With sliding W every token sees the same
+    last W - 1 positions before the chunk, and the whole chunk however long. The chunk's own keys and values are
+    `fresh`, which the pages need not hold."""
+    if visible and (flash not in (False, "cuda") or (flash and splits != 1) or int8_qk or derive is not None or
+                    bias is not None or fresh is None or len(fresh) > 2):
+        raise ValueError("a visible chunk is read in one range (flash False, or \"cuda\" with splits 1) with its own rows "
+                         "fresh, without int8_qk, derived keys or a distance bias")
     if bias is not None:
         if flash != "cuda" or int8_qk or derive is not None:
             raise ValueError("a prompt chunk's distance bias reads the CUDA flash tile (flash \"cuda\"), without "
@@ -1729,7 +1651,7 @@ def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scale
     else:
         fk = fv = q
     if flash == "cuda" and not int8_qk:
-        if k_kind == PACKED and decoded is not False and not torch.cuda.is_current_stream_capturing():
+        if k_kind == PACKED and decoded is not False and not visible and not torch.cuda.is_current_stream_capturing():
             # The rows the chunk reads decoded once (in segments past the buffer), then the 16-bit tile over them:
             # within a segment the bits of the tile's nvfp4 form, which decodes every block again in every query tile.
             reads = _reads(position, T, first, fresh is not None, table.shape[0] * page)
@@ -1739,28 +1661,45 @@ def prefill(q, key_pages, value_pages, kind, table, position, page, *, key_scale
             if found is not None:
                 return found
         return _prefill_cuda(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multipliers, scale, out, lse,
-                             fresh, first, sinks, sliding, splits, workspace, bias)
+                             fresh, first, sinks, sliding, splits, workspace, bias, visible=visible)
     if flash:
         return _prefill_flash(q, kp, vp, kind, k_kind, table, position, page, ks, vs, multipliers, scale, out, lse,
                               int8_qk, fresh, first, sinks, sliding)
     first_t = torch.is_tensor(first)
     args = (q, kp, vp, ks, vs, table, out, lse if lse is not None else ks, position if on_device else table, fk, fv,
-            first if first_t else table, sinks if sinks is not None else ks, sliding, T,
+            first if first_t else table, sinks if sinks is not None else ks,
+            sliding + T - 1 if visible and sliding else sliding, T,
             0 if on_device else int(position), 0 if first_t else int(first),
             float(scale if scale is not None else d ** -0.5), k_mult, float(multipliers[1]),
             q.stride(0), q.stride(1), out.stride(0), out.stride(1), fk.stride(0), fv.stride(0))
     fixed = dict(HQ=hq, HKV=hkv, G=hq // hkv, D=d, PAGE=page, KIND=k_kind, HW_FP8=_hardware_fp8(device),
                  INT8_QK=int8_qk, LSE=lse is not None, POS_T=on_device, FRESH=fresh is not None, FIRST_T=first_t,
-                 SINKS=sinks is not None,
+                 SINKS=sinks is not None, **({"VISIBLE": True} if visible else {}),
                  **({} if derived is None else dict(DERIVE=True, DW=has_weight, ROT=derived.rotary_dim)))
     key = {"D": d, "HQ": hq, "HKV": hkv, "PAGE": int(page), "KIND": k_kind, "INT8": int(bool(int8_qk))}
-    _launch(_kernels._prefill_kernel, "prefill", key, T, lambda tuned: (
-        (triton.cdiv(T, tuned["BLOCK_M"]), hq), args,
-        dict(fixed, BLOCK_M=tuned["BLOCK_M"], BLOCK_N=tuned["BLOCK_N"] or _prefill_block(d, derived is None),
-             num_warps=tuned["WARPS"],
-             # A derived chunk holds a block of rows, their partners and keys in FP32: one stage (speed only, the same bits)
-             num_stages=1 if derived is not None else tuned["STAGES"] or (3 if int8_qk else 2))))
+
+    def call(tuned):
+        return ((triton.cdiv(T, tuned["BLOCK_M"]), hq), args,
+                dict(fixed, BLOCK_M=tuned["BLOCK_M"], BLOCK_N=tuned["BLOCK_N"] or _prefill_block(d, derived is None),
+                     num_warps=tuned["WARPS"],
+                     # A derived chunk holds a block of rows, their partners and keys in FP32: one stage (speed only,
+                     # the same bits)
+                     num_stages=1 if derived is not None else tuned["STAGES"] or (3 if int8_qk else 2)))
+    knobs = _knobs("prefill", key, T)
+    if visible and d > 256 and not knobs["BLOCK_N"]:
+        # Untuned, a span of wide heads steps 32 positions at 32 rows a tile: the same shared memory as 64 rows by 16,
+        # twice the programs and half the reads of a sequence's rows. On an RTX 5090, 256 tokens of 16 heads of 512 over
+        # 10,000 FP8 positions take 1.08 ms, against 1.70 at the chunk's defaults (stepped down to fit).
+        knobs = {**knobs, "BLOCK_N": 32, "BLOCK_M": min(32, int(knobs["BLOCK_M"]))}
+    # A 512-wide head's pages and fresh rows, each a loop of its own, pass an SM's shared memory at the default knobs
+    fit.fitted(lambda tuned: _crit_tuning.launch(_kernels._prefill_kernel, "prefill", key, tuned, call),
+               knobs, _low_smaller, PREFILL_FITTED,
+               (tuple(sorted(key.items())), tuple(sorted((name, value) for name, value in fixed.items())), q.dtype,
+                device.index), "prefill" in (getattr(_crit_tuning, "SELECTED", None) or ()))
     return out
+
+
+PREFILL_FITTED = {}   # (geometry, knobs) -> the prefill knobs that fit the device's shared memory (crit_kcore.fit)
 
 
 def shares_blocks(kind, dim, value_dim, heads, kv_heads, page, dtype, device):
@@ -1894,8 +1833,7 @@ def _ragged_plan(device, block_m, starts, counts, positions, firsts):
     """The block map ([blocks][2] int32: the row, its block) and metadata ([rows][4] int64: first token, tokens, first
     position, first fresh position) of a ragged prompt launch, made once a set of rows (every layer of a step takes
     the same) and kept for the last 64 sets, the current owner's (release() drops them)."""
-    key = (getattr(_owner, "key", None), str(device), int(block_m), tuple(starts), tuple(counts), tuple(positions),
-           tuple(firsts))
+    key = (current(), str(device), int(block_m), tuple(starts), tuple(counts), tuple(positions), tuple(firsts))
     found = _ragged_plans.get(key)
     if found is None:
         blocks = [(r, b) for r, n in enumerate(counts) for b in range(-(-int(n) // block_m))]
@@ -2061,9 +1999,9 @@ LOW_FITTED = {}
 
 
 def _low_smaller(knobs):
-    """The low-prefill knobs one step smaller in shared memory: a pipeline stage fewer (STAGES 0 is two), else half
-    the rows a tile (on GPUs without warpgroup MMA a row's bits do not follow the tile), or None at one stage and 32
-    rows."""
+    """The low-prefill or prefill knobs one step smaller in shared memory: a pipeline stage fewer (STAGES 0 is two),
+    else half the rows a tile (on GPUs without warpgroup MMA a row's bits do not follow the tile), or None at one stage
+    and 32 rows."""
     stages = int(knobs["STAGES"]) or 2
     if stages > 1:
         return {**knobs, "STAGES": stages - 1}

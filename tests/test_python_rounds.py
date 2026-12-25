@@ -368,7 +368,7 @@ class PythonRoundTests(unittest.TestCase):
         # captured, it left torch's host cache unable to flush at the next capture (CUDA's invalid argument).
         import gc
         import weakref
-        from crit_plugins.rounds import capture_stream
+        from crit_plugins.graphs import capture_stream
         seen = []
 
         class Watched(Toy):
@@ -431,10 +431,6 @@ class PythonRoundTests(unittest.TestCase):
         self.assertEqual(results[True], results[False])
         self.assertEqual(results[False][0][:33], truth[0][:33])
         self.assertEqual(len(results[False][0]), 33)   # every copy accepted: 1 + 8 rounds x 5 tokens, capped at 33
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 @unittest.skipIf(torch is None or not torch.cuda.is_available() or not os.environ.get("CRIT_CORE_STEP_LIBRARY"),
@@ -536,3 +532,7 @@ class NativeRoundTests(unittest.TestCase):
         self.assertEqual(native_out, python_out)
         self.assertGreater(python_steps, 10)
         self.assertEqual(native_steps, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

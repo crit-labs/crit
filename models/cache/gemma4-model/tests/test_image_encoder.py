@@ -18,6 +18,7 @@ try:
     import transformers
 except ImportError:
     transformers = None
+from crit_core.model import open_model
 
 HERE = Path(__file__).resolve().parents[1]
 PROCESSOR = {"do_convert_rgb": True, "do_normalize": False, "do_rescale": True, "do_resize": True,
@@ -109,7 +110,8 @@ class EncoderTests(unittest.TestCase):
 
     def block(self, model, folder):
         """The technique's block over the reference's tensors, as the composed model hands them: its checkpoint,
-        its decoder's prefix and width, the whole checkpoint's config and folder, and this layout's `images`."""
+        its decoder's prefix and width, the whole checkpoint's config and description files, and this layout's
+        `images`."""
         tensors = dict(model.state_dict())
 
         class Checkpoint:
@@ -127,7 +129,7 @@ class EncoderTests(unittest.TestCase):
         (Path(folder) / "preprocessor_config.json").write_text(json.dumps(PROCESSOR), encoding="utf-8")
         composed = SimpleNamespace(torch=torch, device=torch.device("cpu"), prefix="model.language_model.",
                                    ck=Checkpoint(), hidden=48,
-                                   whole=SimpleNamespace(config=model.config.to_dict(), folder=folder))
+                                   whole=SimpleNamespace(config=model.config.to_dict(), json=open_model(folder).json))
         cls = technique().INPUTS[SPEC["block"]]
         self.assertIsNone(cls.serves(composed, SPEC))
         return cls(composed, SPEC), cls.device_bytes(composed, SPEC)

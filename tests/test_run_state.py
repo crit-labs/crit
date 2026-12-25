@@ -3,9 +3,12 @@ next plan's skeleton with the facts crit computes for it."""
 import contextlib
 import io
 import json
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from support.runs import RunFixture
+from crit.run import state
 from crit.run.cli import main
 from crit.run.records import digest, file_sha, now, read_json
 
@@ -25,8 +28,7 @@ class NextStepTests(RunFixture, unittest.TestCase):
         plan_id = self.first_plan()
         self.assertEqual(self.step()["step"], "candidate")
         self.assertIn(plan_id, self.step()["why"])
-        candidate = self.store.candidate(self.run_id, self.root, self.proposal(plan_id=plan_id)) \
-            if False else self.candidate(plan_id=plan_id, lever_fates={})
+        candidate = self.candidate(plan_id=plan_id, lever_fates={})
         cid = candidate["candidate_id"]
         self.assertEqual((self.step()["step"], self.step()["candidate"]), ("build", cid))
         package = self.package(candidate)
@@ -83,67 +85,79 @@ class NextStepTests(RunFixture, unittest.TestCase):
 
 
 class ReadyPlanTests(unittest.TestCase):
-    """Which recorded plan next builds from: a plan whose candidates never reached the ladder is no longer ready once
-    a plan recorded after it has put its candidate there (a run that changed course from the same parent)."""
+    """Which recorded plans a candidate can still be built from (RunState.ready), the newest of which next names: a
+    plan whose candidates never reached the ladder is behind the run once a plan recorded after it has put its
+    candidate there (a run that changed course from the same parent)."""
 
-    def plan_step(self, plans, counted):
-        from unittest.mock import patch
-        from crit.run import state
-        summaries = [{"plan_id": plan_id, "segment_id": "segment-0001", "parent_candidate_id": parent,
-                      "decision": "build", "superseded_by": None, "candidate_id": cid,
-                      "candidate_ids": [cid] if cid else []}
-                     for plan_id, parent, cid in plans]
-        step = lambda name, command, why, *rest: {"step": name, "why": why}   # noqa: E731 - the step's shape
-        with patch("crit.run.ladder.counted", lambda root: counted), \
-                patch("crit.run.plans.summaries", lambda root, run: summaries), \
-                patch("crit.run.ladder.uncertified", lambda root: None):
-            return state._plan_step(step, None, None, {"segment_id": "segment-0001", "limits": {"candidate_budget": 9}})
+    def at(self, plans, counted=(), stopped=None):
+        """A run whose plans are (id, candidate, changes over a build plan of the open segment)."""
+        at = state.RunState("run")
+        vars(at).update(
+            plans=[{"plan_id": plan_id, "segment_id": "segment-0002", "parent_candidate_id": None, "decision": "build",
+                    "superseded_by": None, "candidate_id": cid, "candidate_ids": [cid] if cid else [], **changes}
+                   for plan_id, cid, changes in plans],
+            counted=dict.fromkeys(counted, "segment-0002"), standing={"stopping_reason": stopped},
+            bounds={"segment_id": "segment-0002", "deadline_at": "2999-01-01T00:00:00.000Z",
+                    "limits": {"candidate_budget": 9}})
+        return at
 
-    def test_a_plan_a_later_plan_moved_past_is_not_named_again(self):
-        # plan-0002's two candidates failed their checks; plan-0003, from the same parent, reached the ladder.
-        found = self.plan_step([("plan-0001", None, "candidate-0002"), ("plan-0002", "candidate-0002", "candidate-0004"),
-                                ("plan-0003", "candidate-0002", "candidate-0009")],
-                               {"candidate-0002": "segment-0001", "candidate-0009": "segment-0001"})
-        self.assertEqual(found["step"], "plan", found["why"])
+    def test_a_plan_is_ready_until_it_or_a_later_one_has_a_candidate_on_the_ladder(self):
+        first, second, third = ("plan-0001", "candidate-0001", {}), ("plan-0002", "candidate-0002", {}), \
+            ("plan-0003", None, {})
+        for plans, counted, ready in (
+                ([first, second, third], ["candidate-0001"], ["plan-0002", "plan-0003"]),   # a draft's plan: its fix
+                ([first, second, third], ["candidate-0002"], ["plan-0003"]),
+                ([first, second], ["candidate-0002"], []),
+                ([first, ("plan-0002", None, {"decision": "stop"})], [], []),
+                ([("plan-0002", None, {"superseded_by": "plan-0003"}), third], [], ["plan-0003"]),
+                ([("plan-0001", None, {"segment_id": "segment-0001"}), third], [], ["plan-0003"])):
+            with self.subTest(plans=plans, counted=counted):
+                self.assertEqual([plan["plan_id"] for plan in self.at(plans, counted).ready], ready)
+        self.assertEqual(self.at([third], stopped="budget_exhausted").ready, [], "a stopped run builds nothing")
 
-    def test_a_plan_recorded_after_the_newest_on_the_ladder_is_ready(self):
-        found = self.plan_step([("plan-0001", None, "candidate-0002"), ("plan-0002", "candidate-0002", None)],
-                               {"candidate-0002": "segment-0001"})
-        self.assertEqual(found["step"], "candidate")
-        self.assertIn("plan-0002", found["why"])
+    def test_next_builds_the_newest_ready_plan_or_plans(self):
+        with patch("crit.run.ladder.uncertified", lambda root: None), \
+                patch.object(state.RunState, "refusal", lambda *args, **asked: None):
+            # plan-0002's candidate failed its checks; plan-0003, from the same parent, reached the ladder.
+            passed = self.at([("plan-0002", "candidate-0004", {}), ("plan-0003", "candidate-0009", {})],
+                             ["candidate-0009"])
+            self.assertEqual(next(state._planning(passed)).name, "plan")
+            found = next(state._planning(self.at([("plan-0001", "candidate-0002", {}), ("plan-0002", None, {})],
+                                                 ["candidate-0002"])))
+        self.assertEqual(found.name, "candidate")
+        self.assertIn("plan-0002", found.why)
 
 
-class TransitionTableTests(RunFixture, unittest.TestCase):
-    """The one transition table (crit.run.state.OPERATIONS): every state has a legal action, next names only commands
-    the table allows in the candidate's state, and every operation refuses outside its states with the table's reason;
-    an interrupted attempt (an ablate's, unsettled) holds every other operation until it is settled."""
+class CommandTableTests(RunFixture, unittest.TestCase):
+    """The one table of commands (crit.run.state.COMMANDS): every state of a candidate has a legal action, next names
+    only commands the table lets start, and every operation refuses outside its states with the table's reason; an
+    interrupted attempt (an ablate's, unsettled) holds every other operation until it is settled."""
 
-    def test_every_state_has_a_legal_action_and_each_step_is_one_the_table_allows(self):
-        from crit.run import state
+    def test_every_state_has_a_legal_action_and_each_step_is_a_command_of_the_table(self):
         for name in state.CANDIDATE_STATES:
             with self.subTest(state=name):
                 legal = [op for op, states in state.OPERATIONS.items() if name in states]
                 # running waits or settles, sealed plans from it: neither starts an operation on the candidate
-                self.assertTrue(legal or name in state.NEVER, name)
+                self.assertTrue(legal or name in {"running", "sealed"}, name)
                 self.assertIn(name, state.WHY)
-                row = {"candidate": "candidate-0009", "state": name, "detail": "fixture"}
+                at = SimpleNamespace(candidate=lambda cid: {"candidate": cid, "state": name, "detail": "fixture"})
                 for op in state.OPERATIONS:
-                    refused = state.refusal(op, row)
+                    self.assertIn(state._state_takes, state.COMMANDS[op])
+                    refused = state._state_takes(at, state.Asked(op, "candidate-0009"))
                     self.assertEqual(refused is None, name in state.OPERATIONS[op], (op, name))
                     if refused:
                         self.assertIn(state.WHY[name].split(":")[0].format(cid="candidate-0009", detail="fixture"),
                                       refused)
-        for step, op in state.STEP_OPERATION.items():
-            self.assertIn(op, state.OPERATIONS, step)
+        for step, command in state.STEPS.items():
+            self.assertIn(command, {None, *state.COMMANDS}, step)
 
     def test_next_names_a_command_the_table_allows_on_the_open_candidate(self):
-        from crit.run import state
         self.resolve()
         cid = self.candidate(plan_id=self.first_plan(), lever_fates={})["candidate_id"]
         found = self.store.next(self.run_id)
         row = found["state"]["candidates"][0]
         self.assertEqual((found["step"], row["state"]), ("build", "created"))
-        self.assertIsNone(state.refusal(state.STEP_OPERATION[found["step"]], row))
+        self.assertIsNone(state.RunState(self.directory).refusal(state.STEPS[found["step"]], candidate=cid))
         # show lists the same state and the operations the table allows in it
         self.assertEqual(self.store.get(self.run_id)["candidate_states"][cid],
                          {"state": "created", "allowed": ["build", "seal"]})

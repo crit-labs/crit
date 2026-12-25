@@ -39,10 +39,6 @@ TOP = ("pre_projection.weight", "post_projection.weight", "model.norm.weight", "
 ELEMENT = {"nvfp4": 0.5 + 1 / 16, "fp8": 1.0, "bf16": 2.0}
 
 
-def text_config(companion):
-    return companion.config.get("text_config") or companion.config
-
-
 def sources(text, target_kinds):
     """{layer type: the target layer whose keys and values the drafter's layers of that type read}: the target's last
     layer of each type. KeyError naming a type the target has none of."""
@@ -114,7 +110,7 @@ class AssistantHead:
         # The model and its layers weakly: the round driver and the drafter keep this head, and a strong reference back
         # would hold a closed model's device memory until a later collection.
         self.m, self.rows, self.widest, self.cols = weakref.proxy(model), rows, widest, widest + 1
-        text = text_config(companion)
+        text = companion.text
         self.hidden, self.heads = int(text["hidden_size"]), int(text["num_attention_heads"])
         self.eps = float(text.get("rms_norm_eps", 1e-6))
         self.types = list(text["layer_types"])
@@ -183,8 +179,9 @@ class AssistantHead:
         frontier = view.frontier[:rows]
         # The attention reads the keys before the pending position: a query row at P - 1 reads positions up to it
         # (a sliding layer its last window); the query turns at P.
-        self.batch.fill(rows, 0, (frontier - 1).clamp(min=0), tokens[:, None])
+        batch = self.batch.fill(rows, 0, (frontier - 1).clamp(min=0), tokens[:, None], fresh=True)
         logits, h = step(self.per, self.top, self.heads, self.m.embedded(tokens), h, self._ops(rows, frontier))
+        batch.release()
         return logits[..., :self.m.vocabulary], h
 
     # -- the draft head (draft:head-device) ------------------------------------------------------------------------------
@@ -237,7 +234,8 @@ class AssistantDrafter:
     def fits(config, shape):
         """None where the companion's config reads this model: as wide a backbone, no ordered embeddings, a
         vocabulary that holds the model's, the target layer types its layers read; else why not."""
-        text = config.get("text_config") or config
+        from crit_core.model.config import text_section
+        text = text_section(config)
         if int(config.get("backbone_hidden_size") or 0) != shape.hidden:
             return f"its backbone is {config.get('backbone_hidden_size')} wide, the model {shape.hidden}"
         if config.get("use_ordered_embeddings"):

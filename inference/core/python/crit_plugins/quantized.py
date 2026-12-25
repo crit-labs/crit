@@ -18,9 +18,11 @@ know the form, or whose path takes the rows as they are, reads y.
 - A producer (a norms plugin's device form) takes `quantize=form` on the functions that can attach it and lists the
   forms in its `quantize` attribute (a tuple; absent or empty: none).
 - A consumer (a projections plugin) has `activation_form(matrix, rows, prompt) -> form or None`: the form a call of
-  that many rows in that phase would read the rows in. Its matmul reads carried(x, form).
-- The model plugin between them asks the consumer, passes the form to the producer where it lists it, and keeps
-  the attribute across its own reshapes and row slices (carry, rows).
+  that many rows in that phase would read the rows in. Its matmul reads carried(x, form). Where a product can
+  quantize plain rows inside its own launch, `prepass(matrix, rows, prompt) -> bool` says whether the call would launch
+  a quantizer of its own; without it, every call that names a form does.
+- The step program between them (crit_plugins.joins) asks the consumer, passes the form to the producer where it lists
+  it, and keeps the attribute across reshapes and row slices (carry, rows).
 
 Rows written in place after the producer's call no longer match what they carry: torch's in-place operations move
 the tensor's version, and carried() then gives None.

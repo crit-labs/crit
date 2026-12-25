@@ -217,6 +217,55 @@ def input_scale(matrix):
     return found[0] if all(s is not None for s in found) and len({float(s) for s in found}) == 1 else None
 
 
+def padded_inter(format, hidden, inter):
+    """The inter width an nvfp4 expert is stored at for the kernel's FP4 tensor cores, which take widths of whole
+    128-value blocks: `inter`, or the next multiple of 128 (704 stored as 768) where hidden is one."""
+    return -(-inter // BLOCK) * BLOCK if format == "nvfp4" and hidden % BLOCK == 0 and inter % ALIGN == 0 else inter
+
+
+def padded(gate_up, down, inter):
+    """An nvfp4 expert's stored matrices (load()'s) widened to `inter`: rows of zero codes after gate's and after up's,
+    zero codes after each of down's rows. The added rows give a zero intermediate and the added inputs weigh nothing,
+    so the block computes the same function."""
+    import torch
+
+    def grown(value, rows, columns):
+        value = torch.as_tensor(value)
+        value = value if value.dtype == torch.uint8 else value.contiguous().view(torch.uint8)
+        out = torch.zeros(rows, columns, dtype=torch.uint8, device=value.device)
+        out[:value.shape[0], :value.shape[1]] = value
+        return out
+
+    def scales(value, rows):   # one a matrix, or one a row: the added rows' any finite one
+        value = torch.as_tensor(value)
+        if value.numel() == 1:
+            return value
+        return torch.cat([value.reshape(-1), value.new_ones(rows - value.numel())])
+    halves = []
+    for stored in _parts(gate_up):
+        stored = _stored(stored)
+        rows = torch.as_tensor(stored["weight"]).shape[0]
+        count = 1 if isinstance(gate_up, (tuple, list)) else 2
+        for half in range(count):   # a stacked matrix is gate's rows, then up's
+            part = slice(half * rows // count, (half + 1) * rows // count)
+            shared = torch.as_tensor(stored["global_scale"])
+            halves.append({**stored, "weight": grown(stored["weight"][part], inter, stored["weight"].shape[1]),
+                           "scale": grown(stored["scale"][part], inter, stored["scale"].shape[1]),
+                           "global_scale": scales(shared if shared.numel() == 1 else shared.reshape(-1)[part], inter)})
+    if not isinstance(gate_up, (tuple, list)):
+        gate, up = halves
+        both = gate["global_scale"], up["global_scale"]
+        gate_up = {**gate, "weight": torch.cat([gate["weight"], up["weight"]]),
+                   "scale": torch.cat([gate["scale"], up["scale"]]),
+                   "global_scale": both[0] if both[0].numel() == 1 else torch.cat(both)}
+    else:
+        gate_up = tuple(halves)
+    down = _stored(down)
+    rows = down["weight"].shape[0]
+    return gate_up, {**down, "weight": grown(down["weight"], rows, inter // 2),
+                     "scale": grown(down["scale"], rows, inter // 16)}
+
+
 def _stacked_shape(values, what):
     """The shape of tensors `values` stacked by rows (one tensor's own)."""
     if len(values) == 1:
@@ -491,7 +540,7 @@ def _table(device, which):
             values = [math.ldexp(1.0, b - 127) for b in range(255)] + [float("nan")]
         from crit_plugins.memory import of   # the process's, for every engine on the device (crit_plugins.lifetime)
         _TABLES[key] = of(device).process("grouped-experts", f"decode.{which}",
-                                          torch.tensor(values, dtype=torch.float32, device=device))
+                                          lambda: torch.tensor(values, dtype=torch.float32, device=device))
     return _TABLES[key]
 
 

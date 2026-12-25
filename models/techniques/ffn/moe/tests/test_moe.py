@@ -14,160 +14,98 @@ class TechniqueTests(unittest.TestCase):
         for kind, names in entry["provides"].items():
             self.assertEqual(sorted(getattr(module, kind.upper())), sorted(names))
 
-    def test_the_shared_rows_join_the_combine_wherever_one_experts_call_takes_the_steps_rows(self):
-        # Context.experts_fuse: the gated add in the experts' combine for any step the experts slot takes in one call,
-        # an experts:phases plugin's decode rounds and whole prompt steps included; a step it takes in two calls
-        # (decode rows and a prompt chunk apart) adds the shared rows after, through the norms' gated_add
+    def test_the_experts_take_a_steps_rows_in_as_few_calls_as_their_plugin_allows(self):
+        # The block in the step program (crit_plugins.program) over stand-ins of its plugins. One call takes a decode
+        # step's rows or a prompt chunk's, and there the experts add the shared rows themselves. An experts:phases plugin
+        # or an expert cache is told the phase, and takes a step of decode rows and a prompt chunk in two calls, whose
+        # rows the shared ones join after.
         import torch
+        from importlib import import_module
+        from types import SimpleNamespace
         from crit.models import mounted
+        from crit_plugins.program import Program
         moe = mounted("moe")
-        calls, adds, hooks, fused = [], [], [], {"gated_add"}
+        blocks = import_module("..template.blocks", moe.__package__)
+        calls, bf16 = [], torch.bfloat16
 
-        class Experts:
-            def forward(self, slot, h, ids, weights, prompt=None, rows=None, epilogue=None):
-                calls.append((h.shape[0], prompt, epilogue is not None))
-                hooks.append(None if epilogue is None else epilogue[0])
-                if epilogue is None:
-                    return torch.zeros(h.shape[0], 4)
-                y, gate = epilogue[1]()
-                return y.to(epilogue[3])
+        class Projections:
+            def matmul(self, x, matrix, out_dtype=None, prompt=False):
+                return (x.float() @ matrix.T).to(out_dtype or x.dtype)
 
         class Norms:
-            def gated_add(self, routed, shared, logits, activation, out_dtype):
-                adds.append(activation)
-                return (routed + shared.float()).to(out_dtype)
+            fusable = ("gated_add",)
 
-        class Router:
-            typed = False
+            def gated_add(self, x, y, gate=None, activation="none", out_dtype=None):
+                calls.append(f"add {activation}")
+                return self.joined(x, y, gate).to(out_dtype)
 
-            def select(self, logits, top, bias=None):
-                return torch.zeros(logits.shape[0], top, dtype=torch.int64), torch.ones(logits.shape[0], top)
-
-        class Model:
-            offload, phased_experts = False, True
-            experts, norms, router = Experts(), Norms(), Router()
-        Model.torch = torch
-
-        class Batch:
-            round, prompt, rows_t = True, False, None
-
-        class Context:
-            def __init__(self, prompt, groups):
-                self.prompt, self.groups, self.batch = prompt, groups, Batch()
-
-            def beside(self, fn, *args):
-                class Now:
-                    join = staticmethod(lambda: fn(*args))
-                return Now()
-
-            def mm(self, h, matrix):
-                return h[:, :matrix]
-
-            takes_routes = False
-
-            def experts_fuse(self, slot, hook):
-                return hook in fused
-
-        block = moe.MoE.__new__(moe.MoE)
-        block.m, block.slot, block.router, block.top, block.bias, block.fp32_weights = Model(), 3, 4, 2, None, False
-        block.shared_gate = 1
-
-        class Shared:
-            def forward(self, h, ctx):
-                return h + 1
-        block.shared = Shared()
-        h = torch.zeros(5, 4, dtype=torch.bfloat16)
-        for prompt, groups, want in ((False, [(0, 5, False)], [(5, False, True)]),
-                                     (True, [(0, 5, True)], [(5, True, True)]),
-                                     (True, [(0, 2, False), (2, 3, True)], [(2, False, False), (3, True, False)])):
-            calls.clear()
-            adds.clear()
-            out = block.forward(h, Context(prompt, groups))
-            self.assertEqual(calls, want)
-            self.assertEqual(adds, [] if want[0][2] else ["sigmoid"])
-            self.assertTrue(torch.equal(out.float(), torch.ones(5, 4)))
-        # where the call after the block takes routes (a streams residual's stream_add_norm) and the experts hand
-        # them over, a decode call asks for routes; a prompt call, or experts that do not hand them, the gated add
-        fused.add("routes")
-        for prompt, takes, want in ((False, True, "routes"), (True, True, "gated_add"), (False, False, "gated_add")):
-            hooks.clear()
-            ctx = Context(prompt, [(0, 5, prompt)])
-            ctx.takes_routes = takes
-            block.forward(h, ctx)
-            self.assertEqual(hooks, [want])
-        fused.discard("routes")
-        hooks.clear()
-        ctx = Context(False, [(0, 5, False)])
-        ctx.takes_routes = True
-        block.forward(h, ctx)
-        self.assertEqual(hooks, ["gated_add"])
-
-    def test_a_decode_call_hands_the_experts_the_router_logits_where_both_plugins_take_that(self):
-        # MoE._route: a decode call whose experts plugin takes route= (takes_routes) and whose router gives its rule
-        # in device form (device_rule) passes the router's logits, bias and rule instead of routes, with routes() as
-        # the fallback (the same ids and weights), an experts:phases plugin's decode call included; a prompt call, a
-        # router without a device rule for these logits, an experts plugin without takes_routes and an expert cache
-        # (offload) get routes as before.
-        import torch
-        from crit.models import mounted
-        moe = mounted("moe")
-        calls = []
-
-        class Experts:
-            takes_routes = True
-
-            def forward(self, slot, h, ids, weights, route=None, prompt=None, rows=None):
-                calls.append((ids is None, route))
-                return torch.zeros(h.shape[0], 4)
+            @staticmethod
+            def joined(x, y, gate):
+                return x.float() + (1.0 if gate is None else 1 / (1 + torch.exp(-gate.float()))) * y.float()
 
         class Router:
             typed = True
-            rule = (True, False, True, 0.0, 0.0, 1.0, 1)
 
             def select(self, logits, top, bias=None, weights_dtype=None):
-                return torch.full((logits.shape[0], top), 7), torch.ones(logits.shape[0], top)
+                assert weights_dtype == bf16
+                weights, ids = logits.float().softmax(-1).topk(top, dim=-1)
+                return ids, weights
 
-            def device_rule(self, logits, top, bias=None, weights_dtype=None):
-                return (None, self.rule) if self.rule is not None else None
+        class Experts:
+            def __init__(self, fused):
+                self.fused = fused
 
-        class Model:
-            offload, phased_experts = False, False
-            experts, router = Experts(), Router()
-        Model.torch = torch
+            def fuses(self, layer, hook, prompt=False):
+                return self.fused and hook == "gated_add"
 
-        class Batch:
-            round, prompt, rows_t = True, False, None
+            def forward(self, layer, x, ids, weights, prompt=None, rows=None, epilogue=None):
+                calls.append((x.shape[0], prompt, epilogue and epilogue[0]))
+                found = x.float() * (weights * (ids + 1)).sum(-1, keepdim=True)
+                if epilogue is None:
+                    return found
+                _, asked, activation, dtype = epilogue
+                assert activation == "sigmoid"
+                return Norms.joined(found, *asked()).to(dtype)
 
-        class Context:
-            def __init__(self, prompt):
-                self.prompt, self.groups, self.batch = prompt, [(0, 3, prompt)], Batch()
+        g = torch.Generator().manual_seed(3)
+        router, gate_up, down, gate = (torch.randn(*shape, generator=g) for shape in ((4, 8), (32, 8), (8, 16), (1, 8)))
+        h = torch.randn(5, 8, generator=g).to(bf16)
+        decode, prompt, mixed = [(0, 5, False)], [(0, 5, True)], [(0, 2, False), (2, 5, True)]
 
-            def mm(self, h, matrix):
-                return h[:, :matrix]
+        class Shared:
+            def forward(self, h, ctx):
+                return ctx.mm(ctx.mm(h, gate_up)[:, :16], down)
 
-        block = moe.MoE.__new__(moe.MoE)
-        block.m, block.slot, block.router, block.top, block.bias, block.fp32_weights = Model(), 3, 4, 2, None, False
-        block.shared = None
-        h = torch.zeros(3, 4, dtype=torch.bfloat16)
-        for phased in (True, False):   # an experts:phases plugin's decode call: one call over every row
-            calls.clear()
-            Model.phased_experts = phased
-            block.forward(h, Context(False))
-            (no_ids, route), = calls
-            self.assertTrue(no_ids)
-        logits, bias, rule, top, select = route
-        self.assertEqual((tuple(logits.shape), bias, rule, top), ((3, 4), None, Router.rule, 2))
-        ids, weights = select()
-        self.assertTrue(torch.equal(ids, torch.full((3, 2), 7)))
-        for change in ("prompt", "rule", "experts", "offload"):
-            calls.clear()
-            prompt = change == "prompt"
-            Router.rule = None if change == "rule" else (True, False, True, 0.0, 0.0, 1.0, 1)
-            Experts.takes_routes = change != "experts"
-            Model.offload = change == "offload"
-            block.forward(h, Context(prompt))
-            self.assertEqual(calls, [(False, None)], change)
+        def rows(groups, offload=False, phased=False, fused=True):
+            del calls[:]
+            facts = {"experts": ["experts:fused", *["experts:offload"] * offload]}
+            slots = {"projections": Projections(), "norms": Norms(), "router": Router(), "experts": Experts(fused)}
+            program = Program(slots, lambda slot: facts.get(slot, ()), "cpu")
+            program.eager = True   # recorded, as in a capture
+            m = SimpleNamespace(torch=torch, program=program, offload=offload, phased_experts=phased, **{
+                slot: program.faces[slot] for slot in ("norms", "router", "experts")})
+            block = moe.MoE.__new__(moe.MoE)
+            block.m, block.slot, block.router, block.shared, block.shared_gate = m, 3, router, Shared(), gate
+            block.top, block.bias, block.fp32_weights = 2, None, False
+            ctx = blocks.Context(m, SimpleNamespace(round=False, positions_t=None), groups, None)
+            found = ctx.run(block.forward, h, ctx)
+            self.assertEqual(program.again, 0)
+            return found, list(calls)
 
+        want, apart = rows(decode, fused=False)
+        self.assertEqual(apart, [(5, None, None), "add sigmoid"])
+        for groups, made, launches in (
+                (decode, {}, [(5, None, "gated_add")]),
+                (prompt, {}, [(5, None, "gated_add")]),
+                (mixed, {}, [(5, None, "gated_add")]),
+                (decode, {"phased": True}, [(5, False, "gated_add")]),
+                (prompt, {"phased": True}, [(5, True, "gated_add")]),
+                (mixed, {"phased": True}, [(2, False, None), (3, True, None), "add sigmoid"]),
+                (decode, {"offload": True}, [(5, False, "gated_add")])):
+            with self.subTest(groups=groups, **made):
+                found, seen = rows(groups, **made)
+                self.assertEqual(seen, launches)
+                self.assertTrue(torch.equal(found, want))
 
     def test_an_experts_plugin_that_keeps_stores_restores_a_layer_instead_of_loading_it(self):
         # load_experts asks the experts plugin to restore the layer's store for what it is packed from (the
@@ -210,10 +148,10 @@ class TechniqueTests(unittest.TestCase):
 
         first = model()
         self.assertEqual(moe.MoE._kept_key(layer(first), "cuda"), moe.MoE._kept_key(layer(first), "cuda"))
-        self.assertEqual(identities, ["layers.2.mlp.experts."])   # read once a model, its digest the key's
+        identities.clear()
         layer(first).load_experts()
         self.assertEqual(loads, [2])
-        self.assertEqual(len(identities), 1)
+        self.assertEqual(identities, ["layers.2.mlp.experts."])   # thousands of names: read once
         (facts,) = kept.values()
         self.assertEqual(facts, {"draft_experts": "stored bf16, re-encoded to nvfp4", "decoded": False})
         again = model()
@@ -276,6 +214,7 @@ class TechniqueTests(unittest.TestCase):
         class Whole(Matrices):
             expert_parts = None
         self.assertEqual(load(AtOnce(), Whole()), each)
+
 
 if __name__ == "__main__":
     unittest.main()

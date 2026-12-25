@@ -1,0 +1,47 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "diffusion-gemma-model",
+  "title": "The model plugin of DiffusionGemma checkpoints",
+  "description": "A decoder that writes its reply a canvas of tokens at a time, denoising the whole canvas over several passes. A prompt and every finished canvas run through it causally, as Gemma 4's text decoder does (blocks between two RMSNorms each, attention with query, key and value norms at scale 1, sliding-window layers beside full ones of another head shape and rotary table, a mixture of experts beside a GELU-gated MLP, scaled embeddings, logits capped by a tanh); a canvas runs through the same weights with its tokens seeing each other, a scalar a layer of its own, and the expected embeddings of the pass before added to its rows. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:diffusion_gemma"
+    ],
+    [
+      "attention:span"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "sources": {
+    "core": "../../core/model-template"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "expert-tensors",
+    "experts-reference",
+    "fused-norms",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "topk-router",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create",
+  "provides": [
+    "decoding:canvas",
+    "captures:model"
+  ]
+}

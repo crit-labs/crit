@@ -2,7 +2,7 @@
 
 The authoritative native interface is [crit/core.h](../include/crit/core.h)
 with the parts it includes from [crit/core/](../include/crit/core);
-the current source version is 0.33.0. [CONTRACTS.json](CONTRACTS.json) records
+the current source version is 0.34.0. [CONTRACTS.json](CONTRACTS.json) records
 its ownership responsibilities and those of the
 [component libraries](#component-libraries); it is documentation, not a wire ABI.
 
@@ -11,8 +11,10 @@ bounded admission, resource accounting, commit/publication, cancellation and
 retirement. Every model callback returns with its work done. An optional
 [mixed batch quota](../src/runtime/README.md#mixed-token-work-batches)
 lets one `execute()` group hold prefill and decode rows; reported token work must
-fit every row's grant. Scoring uses an
-[exclusive FIFO barrier](../src/runtime/README.md#scoring).
+fit every row's grant. Waiting requests are admitted by
+[priority](../src/runtime/README.md#request-priority), the oldest first among equal
+values, and scoring is an [exclusive barrier](../src/runtime/README.md#scoring) no
+request overtakes.
 
 Borrowed progress storage stays valid until commit. The core copies and charges
 accepted tokens and publishes only after successful model commit. A grouped

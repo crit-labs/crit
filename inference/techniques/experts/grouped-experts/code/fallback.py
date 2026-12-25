@@ -36,8 +36,8 @@ def _constants(device):
     key = str(device)
     if key not in _CONSTANTS:
         from crit_plugins.memory import of   # the process's, for every engine on the device (crit_plugins.lifetime)
-        _CONSTANTS[key] = {"e2m1": of(device).process("grouped-experts", "fallback.e2m1",
-                                                      torch.tensor(E2M1, dtype=torch.float32, device=device))}
+        _CONSTANTS[key] = {"e2m1": of(device).process("grouped-experts", "fallback.e2m1", lambda: torch.tensor(
+            E2M1, dtype=torch.float32, device=device))}
     return _CONSTANTS[key]
 
 

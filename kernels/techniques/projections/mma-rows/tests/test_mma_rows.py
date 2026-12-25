@@ -1,12 +1,16 @@
-"""mma-rows against an FP64 reference of the stored values: every weight format within FP32 accumulation, with and
-without splits of K, each row's bits the same alone and among up to 63 others (and whatever `groups` and `warps`), the
-quantized activations the bits of torch quantizers written as a prompt's are, and the calls captured in a CUDA graph
-(the split counters left zero for the next replay; up to kFoldRows rows a row tile's last CTA adds the parts, the
-bits of the split sums' launch past them); a build with other knobs than the defaults takes its plan from the
-tuning and gives the default build's bits for the same plan.
+"""mma-rows' mm_rows, the row tile and for long calls the prompt tile: every weight format on every activation and
+instruction against an FP64 reference of the stored values; a row's bits the same alone and among up to 63 others, and in
+every configuration of the tuning's knobs; which calls the prompt tile runs;
+a sum its splits' chains added in order; the activations' quantizers against torch's, and rows quantized by the
+pre-pass, by the tile itself (READS 2) or by the caller to the same bits; calls captured in a CUDA graph.
 
 The kernel is built for this GPU by crit_kernels.build (default knobs; the cache is CRIT_KERNEL_CACHE)."""
+import contextlib
 import math
+import os
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 import torch
@@ -17,9 +21,53 @@ mr = kbuild.load("mma-rows")
 dev = torch.device("cuda")
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
                     dtype=torch.float64)
+INPUT_SCALE = 300.0
+# (weights, activations, blocked scales): on the BF16 MMA, and the quantized rows as codes where the device has the MMAs
 FORMATS = [("nvfp4", "bf16", False), ("nvfp4", "bf16", True), ("nvfp4", "nvfp4", True), ("fp8", "bf16", False),
            ("fp8", "fp8_rows", False), ("mxfp8", "bf16", False), ("bf16", "bf16", False)]
-INPUT_SCALE = 300.0
+CODES = [kind for kind, there in ((("fp8", "fp8_mma", False), mr.fp8_mma(dev)),
+                                  (("nvfp4", "nvfp4_mma", True), mr.fp4_mma(dev))) if there]
+KINDS = FORMATS + CODES
+QUANTIZING = [kind for kind in KINDS if kind[1] != "bf16"]
+# Every way a tuning runs a call (TILE, HOIST, READS, COLS), one build; index 0 is the defaults, whose values are rules.
+# LINES: activations read a cache line a quad, which 16-bit rows have; the last, LONG: the prompt tile for every call of
+# more than 16 rows, which W8A8 rows on the FP8 MMA do not have.
+STRUCTURES = {"fp8_mma": "fp8-tile", "nvfp4_mma": "fp4-tile"}
+KNOBS = [{"TILE": 16, "HOIST": 1, "READS": 1, "COLS": 1}, {"TILE": 128, "HOIST": 2, "READS": 1, "COLS": 2},
+         {"TILE": 64, "HOIST": 2, "READS": 2, "COLS": 1}, {"TILE": 32, "HOIST": 1, "READS": 2, "COLS": 2}, {"HOIST": 4}]
+LINES = [{"TILE": 32, "HOIST": 2, "READS": 3, "COLS": 1}, {"TILE": 16, "HOIST": 1, "READS": 3, "COLS": 2}]
+LONG = {"HOIST": 1, "READS": 1, "COLS": 8}
+CONFIGS = {"decode-tile": [*KNOBS, *LINES, LONG], "fp8-tile": KNOBS, "fp4-tile": [*KNOBS, LONG]}
+tiles = kbuild.load("mma-rows", configs=CONFIGS)
+COUNTERS = 1 << 14   # quantized-projections' shared counters
+
+
+def configurations(acts):
+    """The configurations of that build for calls with these activations, as configured() counts them."""
+    return range(1 + len(CONFIGS[STRUCTURES.get(acts, "decode-tile")]))
+
+
+@contextlib.contextmanager
+def configured(acts, index):
+    """The build of every configuration, its `index`th for calls with these activations."""
+    structure = STRUCTURES.get(acts, "decode-tile")
+    kbuild.select(tiles, structure, index)
+    try:
+        yield tiles
+    finally:
+        kbuild.select(tiles, structure, -1)
+
+
+@contextlib.contextmanager
+def switches(**values):
+    """The environment's capture-time switches (crit_kcore/load.cuh), CRIT_PDL and CRIT_OWN here."""
+    kept = {name: os.environ.get(name) for name in values}
+    os.environ.update({name: str(value) for name, value in values.items()})
+    try:
+        yield
+    finally:
+        for name, value in kept.items():
+            os.environ.pop(name) if value is None else os.environ.__setitem__(name, value)
 
 
 def to_blocked(scales):
@@ -27,8 +75,8 @@ def to_blocked(scales):
     rt, ct = math.ceil(rows / 128), math.ceil(columns / 4)
     padded = torch.zeros(rt * 128, ct * 4, dtype=scales.dtype, device=scales.device)
     padded[:rows, :columns] = scales
-    tiles = padded.view(rt, 128, ct, 4).permute(0, 2, 1, 3)
-    return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1, 32, 16).flatten()
+    blocks = padded.view(rt, 128, ct, 4).permute(0, 2, 1, 3)
+    return blocks.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1, 32, 16).flatten()
 
 
 def matrix(weights, n, k, blocked=False, seed=5):
@@ -62,22 +110,48 @@ def activations(m, k, seed=8):
     return torch.randn(m, k, generator=torch.Generator().manual_seed(seed)).to(dev, torch.bfloat16)
 
 
-def buffers(m, n, k, splits=1, groups=1, warps=4):
-    """scratch, partial and counters for a call (counters zero)."""
-    scratch = torch.empty(mr.scratch_bytes(m, k), dtype=torch.uint8, device=dev)
-    partial = torch.empty(max(1, mr.partial_elements(m, n, splits)), dtype=torch.float32, device=dev)
-    counters = torch.zeros(mr.row_tiles(n, 1, warps), dtype=torch.int32, device=dev)   # tiles of 64 rows take one group
-    return scratch, partial, counters
+def scratch(m, k, acts):
+    return torch.empty(max(16, mr.scratch_bytes(m, k, acts)), dtype=torch.uint8, device=dev)
 
 
-def call(x, stored, weights, acts="bf16", blocked=False, dtype=torch.float32, groups=1, warps=4, splits=1, out=None,
-         bufs=None):
+def sums(rows, n, splits, acts="bf16"):
+    """The partial sums and counters a call of `rows` rows for a matrix of n rows takes (none up to 16 rows, or for one
+    split)."""
+    elements = mr.partial_elements(rows, n, splits, acts)
+    return {"partial": torch.empty(elements, device=dev),
+            "counters": torch.zeros(COUNTERS, dtype=torch.int32, device=dev)} if elements else {}
+
+
+def call(x, stored, weights, acts="bf16", blocked=False, dtype=torch.float32, splits=1, out=None, space=None, module=mr,
+         **more):
+    """mm_rows' outputs; more: its act_scale, epilogue, glu, and partial and counters (sums() unless given)."""
     w, scales, row_scale = stored
-    m, n, k = x.shape[0], w.shape[0], x.shape[1]
-    out = torch.empty(m, n, dtype=dtype, device=dev) if out is None else out
-    scratch, partial, counters = bufs or buffers(m, n, k, splits, groups, warps)
-    return mr.mm_rows(x, w, out, weights, scales, row_scale, acts, INPUT_SCALE, blocked, groups, warps, splits, scratch,
-                      partial, counters)
+    out = torch.empty(x.shape[0], w.shape[0], dtype=dtype, device=dev) if out is None else out
+    space = scratch(*x.shape, acts) if space is None else space
+    return module.mm_rows(x, w, out, weights, scales, row_scale, acts, INPUT_SCALE, blocked, splits=splits,
+                          scratch=space, **{**sums(x.shape[0], w.shape[0], splits, acts), **more})
+
+
+def on_prompt_tile(run):
+    """Whether run()'s product went to the prompt tile, by its kernel's name."""
+    for _ in range(5):   # the profiler now and then misses a launch
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as found:
+            run()
+            torch.cuda.synchronize()
+        ran = {tile for event in found.events() for tile in ("row_kernel", "prompt") if tile in event.name}
+        if ran:
+            assert len(ran) == 1, ran
+            return ran == {"prompt"}
+    pytest.skip("the profiler shows no launches here")
+
+
+def same(got, want):
+    kind = {2: torch.int16, 4: torch.int32}[want.element_size()]
+    return got.dtype == want.dtype and torch.equal(got.contiguous().view(kind), want.contiguous().view(kind))
+
+
+def steps_of(weights, acts, k):
+    return math.ceil(k / {"fp8_mma": mr.FP8_STEP, "nvfp4_mma": mr.FP4_STEP}.get(acts, mr.VALUES[weights]))
 
 
 # The quantizers as torch writes a prompt's (a division by a Python constant is a product with its FP32 reciprocal).
@@ -112,62 +186,151 @@ def nvfp4_values(x, input_scale):
     return values.view(t, k).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("fmt", [f for f in FORMATS if f[1] == "bf16"])
+def multiplied(x, acts):
+    """The values a call multiplies, in FP64."""
+    if acts in mr.QUANTIZED:
+        q, scale = fp8_rows(x)
+        return q.double() * scale.double()[:, None]
+    return nvfp4_values(x, INPUT_SCALE).double() / INPUT_SCALE if acts != "bf16" else x.double()
+
+
+def quantized_rows(x, acts):
+    """The rows as a caller hands them over quantized for these activations, each E4M3 value in BF16 (fp8_rows) or its
+    code (fp8_mma), and their scales."""
+    q, scale = torch.empty(x.shape, dtype=torch.uint8, device=dev), torch.empty(x.shape[0], device=dev)
+    mr.quantize_fp8_rows(x, q, scale)
+    return (q.view(torch.float8_e4m3fn).to(torch.bfloat16) if acts == "fp8_rows" else q), scale
+
+
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("shape", [(96, 256), (1000, 5120), (130, 2048), (40, 640), (72, 96), (300, 1056)])
-def test_every_format_multiplies_by_its_stored_values(fmt, shape):
-    weights, acts, blocked = fmt
+def test_every_kind_multiplies_the_stored_values(kind, shape):
+    weights, acts, blocked = kind
     n, k = shape
+    if acts == "nvfp4_mma" and k % mr.FP4_STEP:
+        pytest.skip("K a multiple of 128")
     stored, values = matrix(weights, n, k, blocked)
-    steps = math.ceil(k / mr.VALUES[weights])
+    steps = steps_of(weights, acts, k)
     for rows in (1, 7, 16, 64):
         x = activations(rows, k)
-        exact = x.double() @ values.t().to(dev)
-        magnitude = x.double().abs() @ values.abs().t().to(dev)
-        for splits in sorted({1, min(3, steps), min(32, steps)}):
-            found = call(x, stored, weights, acts, blocked, splits=splits).double()
-            assert bool(((found - exact).abs() <= magnitude * 2e-5 + 1e-30).all()), (weights, rows, splits)
+        q = multiplied(x, acts)
+        exact, magnitude = q @ values.t().to(dev), q.abs() @ values.abs().t().to(dev)
+        for splits in sorted({1, min(3, steps), min(16, steps), min(32, steps)}):
+            found = call(x, stored, *kind, splits=splits).double()
+            assert bool(((found - exact).abs() <= magnitude * 2e-5).all()), (rows, splits)
 
 
-@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("shape", [(1000, 2048), (130, 1152)])
 @pytest.mark.parametrize("splits", [1, 3])
-def test_a_row_keeps_its_bits_alone_and_among_up_to_64_and_whatever_the_groups_and_warps(fmt, splits):
-    weights, acts, blocked = fmt
-    n, k = 1000, 2048
-    stored, _ = matrix(weights, n, k, blocked)
+def test_a_row_keeps_its_bits_alone_among_others_and_in_every_configuration(kind, shape, splits):
+    n, k = shape
+    stored, _ = matrix(kind[0], n, k, kind[2])
     x = activations(64, k)
-    alone = torch.cat([call(x[r:r + 1].clone(), stored, weights, acts, blocked, splits=splits) for r in range(64)])
+    alone = torch.cat([call(x[r:r + 1].clone(), stored, *kind, splits=splits) for r in range(64)])
     for rows in list(range(2, 18)) + [23, 31, 32, 33, 47, 64]:
-        for groups, warps in ((1, 4), (2, 4), (1, 1), (2, 2)):
-            part = call(x[:rows], stored, weights, acts, blocked, groups=groups, warps=warps, splits=splits)
-            assert torch.equal(part, alone[:rows]), (weights, acts, rows, groups, warps, splits)
+        for first in (0, 1, 64 - rows):
+            part = call(x[first:first + rows].clone(), stored, *kind, splits=splits)
+            assert same(part, alone[first:first + rows]), (rows, first)
+    for index in configurations(kind[1]):
+        with configured(kind[1], index) as module:
+            for rows in (1, 2, 5, 8, 9, 16, 17, 40, 64):
+                got = call(x[:rows], stored, *kind, splits=splits, module=module)
+                assert same(got, alone[:rows]), (index, rows)
+                got = call(x[:rows], stored, *kind, splits=splits, module=module, partial=None, counters=None)
+                assert same(got, alone[:rows]), (index, rows, "no buffers")
 
 
-@pytest.mark.parametrize("shape", [(272, 8192, 16), (257, 2048, 8), (1000, 1024, 3), (64, 512, 2)])
-@pytest.mark.parametrize("rows", [1, 3, 8, 16, 33, 64])
-def test_the_splits_sums_are_added_in_split_order(shape, rows):
-    """BF16 weights and FP32 outputs take no scale: an output is its splits' partial sums ([split][row][N], each one
-    CTA's chain) added from the first on, whatever the tile and the row count."""
-    n, k, splits = shape
-    stored, _ = matrix("bf16", n, k)
-    x = activations(rows, k, seed=rows)
-    bufs = buffers(rows, n, k, splits)
-    out = call(x, stored, "bf16", splits=splits, bufs=bufs)
-    parts = bufs[1][:splits * rows * n].view(splits, rows, n)
-    want = parts[0].clone()
-    for s in range(1, splits):
-        want += parts[s]
-    assert torch.equal(out.view(torch.int32), want.view(torch.int32))
-    assert not parts[1:].eq(0).all() and not bufs[2].any()
-    whole = call(x, stored, "bf16")
-    assert torch.allclose(out, whole, rtol=1e-3, atol=1e-3) and not torch.equal(out, whole)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_long_call_takes_the_prompt_tile_where_the_gpu_has_no_warp_for_every_chain(kind):
+    # 4 splits in 3 columns of rows: 24 chains a multiprocessor for the wide matrix, 16 warps there for them.
+    weights, acts, blocked = kind
+    k, splits = 1024, 4
+    wide = 32 * torch.cuda.get_device_properties(dev).multi_processor_count
+    x = activations(24, k)
+    for n in (wide, 64):
+        stored, _ = matrix(weights, n, k, blocked)
+        alone = torch.cat([call(x[r:r + 1].clone(), stored, *kind, splits=splits) for r in range(24)])
+        for rows, more, there in ((24, {}, n == wide and acts != "fp8_mma"), (16, {}, False),
+                                  (24, {"partial": None, "counters": None}, False)):   # its splits would run one by one
+            found = []
+            ran = on_prompt_tile(lambda: found.append(call(x[:rows], stored, *kind, splits=splits, **more)))
+            assert ran == there, (n, rows, more)
+            assert same(found[-1], alone[:rows]), (n, rows, more)
+        assert acts == "fp8_mma" or not mr.owns_rows(24, wide, k, weights, acts, splits)
+        gates, out = torch.empty(24, n - 8, device=dev), torch.empty(24, 8, dtype=torch.bfloat16, device=dev)
+        assert not on_prompt_tile(lambda: call(x, stored, *kind, splits=splits, out=out,   # which finishes no product
+                                               epilogue=("silu_gates", 8, 1.0, 1.0, gates)))
 
 
-def test_16_bit_outputs_round_the_fp32_result_once():
-    stored, _ = matrix("nvfp4", 300, 1024)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_sum_is_its_splits_chains_added_in_order(kind):
+    # With scales of one an output is the sum itself, and a split's chain the sum of the call on its steps of K alone.
+    weights, acts, blocked = kind
+    for n, k, splits in ((272, 8192, 16), (64, 1024, 3), (1000, 2048, 2)):
+        (w, scales, row_scale), _ = matrix(weights, n, k, False)
+        x, more = activations(9, k), {}
+        if acts in mr.QUANTIZED:
+            x, more = quantized_rows(x, acts)[0], {"act_scale": torch.ones(9, device=dev)}
+        steps = steps_of(weights, acts, k)
+        step, splits = k // steps, min(splits, steps)
+
+        def columns(rows, lo, hi):
+            """What covers the inputs lo .. hi of [n][anything a multiple of K takes]."""
+            rows = rows.view(n, -1)
+            return rows[:, lo * rows.shape[1] // k:hi * rows.shape[1] // k].contiguous()
+
+        def run(lo, hi, splits):
+            part = None if scales is None else columns(scales, lo, hi)
+            return mr.mm_rows(x[:, lo:hi].contiguous(), columns(w, lo, hi), torch.empty(9, n, device=dev), weights,
+                              to_blocked(part) if blocked else part, None if row_scale is None else torch.ones_like(row_scale),
+                              acts, 1.0, blocked, splits=splits, scratch=scratch(9, hi - lo, acts), **more)
+
+        bounds = [s * steps // splits * step for s in range(splits + 1)]
+        want = run(0, bounds[1], 1)
+        for lo, hi in zip(bounds[1:], bounds[2:]):
+            want += run(lo, hi, 1)
+        assert same(run(0, k, splits), want), (n, k, splits)
+        assert not same(run(0, k, 1), want), (n, k, splits)
+
+
+def test_an_older_plugin_s_call_gives_the_same_bits():
+    # The copies of quantized-projections and gguf-projections in engines built with crit 0.33 and before: a plan, whose
+    # splits they lower until the partial sums of 64 rows fit 64 MB, a buffer of partial sums, counters (sized by the
+    # matrix, or quantized-projections' shared ones), and the call with all of them, of up to 64 prompt rows too.
+    for weights, acts, blocked in (kind for kind in KINDS if kind[1] != "fp8_mma"):
+        n, k = 1000, 2048
+        stored, _ = matrix(weights, n, k, blocked)
+        instruction = "nvfp4_mma" if acts == "nvfp4_mma" else "bf16"
+        groups, warps, splits = mr.plan(n, k, weights, dev, acts=instruction)
+        assert splits == mr.order_splits(n, k, weights, instruction)
+        w, scales, row_scale = stored
+        for rows in (5, 40):
+            x = activations(rows, k)
+            want = torch.cat([call(x[r:r + 1].clone(), stored, weights, acts, blocked, splits=splits) for r in range(rows)])
+            for partial, counters in ((max(1, mr.partial_elements(16, n, splits)), mr.row_tiles(n, 1, warps)),
+                                      (16 << 20, COUNTERS)):
+                partial = torch.empty(partial, device=dev)
+                counters = torch.zeros(counters, dtype=torch.int32, device=dev)
+                by_place = mr.mm_rows(x, w, torch.empty_like(want), weights, scales, row_scale, acts, INPUT_SCALE,
+                                      blocked, groups, warps, splits, scratch(rows, k, acts), partial, counters)
+                by_name = mr.mm_rows(x, w, torch.empty_like(want), weights, scales, row_scale, acts, INPUT_SCALE,
+                                     blocked, groups=groups, warps=warps, splits=splits, scratch=scratch(rows, k, acts),
+                                     partial=partial, counters=counters)
+                assert same(by_place, want) and same(by_name, want), (weights, acts, rows)
+                assert not counters.any()
+    for n in range(16, 45000, 16):   # no matrix's splits are lowered
+        for weights, acts in (("nvfp4", "nvfp4_mma"), ("bf16", "bf16")):
+            assert mr.partial_elements(64, n, mr.order_splits(n, 16384, weights, acts)) * 4 <= 64 << 20
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_16_bit_outputs_round_the_fp32_result_once(kind):
+    stored, _ = matrix(kind[0], 300, 1024, kind[2])
     x = activations(5, 1024)
-    full = call(x, stored, "nvfp4")
-    assert torch.equal(call(x, stored, "nvfp4", dtype=torch.bfloat16), full.to(torch.bfloat16))
-    assert torch.equal(call(x, stored, "nvfp4", dtype=torch.float16), full.to(torch.float16))
+    full = call(x, stored, *kind)
+    for dtype in (torch.bfloat16, torch.float16):
+        assert same(call(x, stored, *kind, dtype=dtype), full.to(dtype))
 
 
 def test_the_quantizers_give_the_torch_quantizers_bits():
@@ -194,72 +357,109 @@ def test_the_quantizers_give_the_torch_quantizers_bits():
     assert torch.equal(blocked, to_blocked(want_scales.view(torch.uint8)))
 
 
+@pytest.mark.skipif(not (shutil.which("nvcc") or os.environ.get("CUDA_HOME")), reason="needs nvcc")
+def test_the_quantizers_quotient_is_the_rounded_divisions_at_every_value(tmp_path):
+    nvcc = shutil.which("nvcc") or os.path.join(os.environ["CUDA_HOME"], "bin", "nvcc")
+    here = Path(__file__).resolve().parent
+    major, minor = torch.cuda.get_device_capability()
+    arch, binary = f"{major}{minor}" + ("a" if major >= 9 else ""), tmp_path / "quotient_tests"
+    subprocess.run([nvcc, "-O3", "-std=c++20", "--expt-relaxed-constexpr", f"-gencode=arch=compute_{arch},code=sm_{arch}",
+                    "-I", str(here.parent / "mma_rows_cuda"), "-I", str(here.parents[3] / "core" / "include"),
+                    str(here / "quotient_tests.cu"), "-o", str(binary)], check=True)
+    run = subprocess.run([str(binary)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
 def test_quantized_activations_multiply_as_the_quantizers_values():
     n, k = 500, 2048
     x = activations(16, k, seed=4) * 3
     stored, _ = matrix("fp8", n, k)
     q, s = fp8_rows(x)
     want = call(q.to(torch.bfloat16), stored, "fp8") * s[:, None]
-    assert torch.equal(call(x, stored, "fp8", "fp8_rows"), want)
+    assert same(call(x, stored, "fp8", "fp8_rows"), want)
     stored, _ = matrix("nvfp4", n, k, blocked=True)
     want = call(nvfp4_values(x, INPUT_SCALE), stored, "nvfp4", blocked=True) * (1.0 / INPUT_SCALE)
-    assert torch.equal(call(x, stored, "nvfp4", "nvfp4", blocked=True), want)
+    assert same(call(x, stored, "nvfp4", "nvfp4", blocked=True), want)
 
 
-def quantized_values(x):
-    """The rows as mm_rows' FP8 pre-pass writes them: each E4M3 value in BF16, and the rows' scales."""
-    q, scale = torch.empty(x.shape, dtype=torch.uint8, device=dev), torch.empty(x.shape[0], device=dev)
-    mr.quantize_fp8_rows(x, q, scale)
-    return q.view(torch.float8_e4m3fn).to(torch.bfloat16), scale
+@pytest.mark.parametrize("kind", QUANTIZING)
+def test_rows_the_tile_quantizes_itself_have_the_pre_passs_bits(kind):
+    owned = 0
+    for n, k in ((272, 8192), (500, 2048), (96, 2176), (1024, 256), (64, 128)):
+        stored, _ = matrix(kind[0], n, k, kind[2])
+        rows = activations(16, k, seed=n) * 3
+        rows[1] = 0.0            # a zero row: the scale's floor
+        rows[3, :70] = 0.0       # zero blocks
+        rows[4, 5] = float("inf")
+        rows[6, k - 1] = float("nan")
+        steps = steps_of(kind[0], kind[1], k)
+        for m in (*range(1, 10), 16):
+            for splits in sorted({1, min(4, steps), min(16, steps)}):
+                with switches(CRIT_OWN=0):
+                    want = call(rows[:m], stored, *kind, splits=splits)
+                    assert not mr.owns_rows(m, n, k, kind[0], kind[1], splits)
+                for index in configurations(kind[1]):
+                    with configured(kind[1], index) as module:
+                        for pdl in (1, 0):
+                            with switches(CRIT_PDL=pdl):
+                                got = call(rows[:m], stored, *kind, splits=splits, module=module)
+                            assert torch.equal(got.isnan(), want.isnan()), (n, k, m, splits, index, pdl)
+                            assert same(got.nan_to_num(7.0), want.nan_to_num(7.0)), (n, k, m, splits, index, pdl)
+                        owned += module.owns_rows(m, n, k, kind[0], kind[1], splits)
+    assert owned
 
 
+@pytest.mark.parametrize("kind", [kind for kind in KINDS if kind[1] in mr.QUANTIZED])
 @pytest.mark.parametrize("n, k, splits", [(500, 2048, 1), (272, 8192, 16), (1024, 256, 1), (96, 2048, 4)])
-def test_rows_the_caller_quantized_keep_the_pre_passs_bits_without_a_scratch(n, k, splits):
-    assert "fp8_rows" in mr.QUANTIZED
-    stored, _ = matrix("fp8", n, k)
+def test_rows_the_caller_quantized_keep_the_pre_passs_bits_without_a_scratch(kind, n, k, splits):
+    weights, acts, _ = kind
+    stored, _ = matrix(weights, n, k)
     w, scales, row_scale = stored
     for m in (1, 5, 8, 16, 40):
         x = activations(m, k, seed=m) * 3
         x[0, :7] = 0.0
         if m > 1:
             x[1] = 0.0   # a zero row: the scale's floor
-        want = call(x, stored, "fp8", "fp8_rows", splits=splits)
-        values, scale = quantized_values(x)
-        _, partial, counters = buffers(m, n, k, splits)
-        for dtype in (torch.float32, torch.bfloat16):
-            out = torch.empty(m, n, dtype=dtype, device=dev)
-            mr.mm_rows(values, w, out, "fp8", scales, row_scale, "fp8_rows", splits=splits, partial=partial,
-                       counters=counters, act_scale=scale)
-            assert torch.equal(out, want.to(dtype)), (m, dtype)
+        want = call(x, stored, *kind, splits=splits)
+        rows, scale = quantized_rows(x, acts)
+        for index in configurations(acts):
+            with configured(acts, index) as module:
+                for dtype in (torch.float32, torch.bfloat16):
+                    out = torch.empty(m, n, dtype=dtype, device=dev)
+                    module.mm_rows(rows, w, out, weights, scales, row_scale, acts, splits=splits, act_scale=scale,
+                                   **sums(m, n, splits, acts))
+                    assert same(out, want.to(dtype)), (m, dtype, index)
     with pytest.raises(RuntimeError, match="act_scale"):   # only FP8 rows come quantized
-        mr.mm_rows(values, w, out, "fp8", scales, row_scale, "bf16", act_scale=scale)
+        mr.mm_rows(quantized_rows(x, "fp8_rows")[0], w, out, weights, scales, row_scale, "bf16", act_scale=scale)
     with pytest.raises(RuntimeError, match="act_scale"):
-        mr.mm_rows(values, w, out, "fp8", scales, row_scale, "fp8_rows", act_scale=scale[:1])
+        mr.mm_rows(rows, w, out, weights, scales, row_scale, acts, act_scale=scale[:1])
 
 
-@pytest.mark.parametrize("fmt", FORMATS)
-def test_a_captured_call_replays_the_eager_bits(fmt):
-    weights, acts, blocked = fmt
-    stored, _ = matrix(weights, 640, 1024, blocked)
-    for rows, splits in ((1, 1), (3, 4), (16, 2), (40, 2)):   # 3 rows: the tiles' last CTAs add the parts
-        static = activations(rows, 1024)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_captured_call_replays_the_eager_bits(kind):
+    stored, _ = matrix(kind[0], 640, 1024, kind[2])
+    last = configurations(kind[1])[-1]
+    for rows, splits, own, index in ((1, 1, 1, 0), (3, 2, 1, 0), (3, 2, 0, 0), (16, 2, 1, 0), (40, 2, 1, 0), (40, 2, 1, last),
+                                     (64, 4, 1, last)):
+        static, space, more = activations(rows, 1024), scratch(rows, 1024, kind[1]), sums(rows, 640, splits, kind[1])
         out = torch.empty(rows, 640, dtype=torch.float32, device=dev)
-        bufs = buffers(rows, 640, 1024, splits)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            call(static, stored, weights, acts, blocked, splits=splits, out=out, bufs=bufs)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            call(static, stored, weights, acts, blocked, splits=splits, out=out, bufs=bufs)
-        for seed in (21, 22):   # twice: the counters are back at zero after a replay
+        with switches(CRIT_OWN=own), configured(kind[1], index) as module:
+            how = {"splits": splits, "out": out, "space": space, "module": module, **more}
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                call(static, stored, *kind, **how)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                call(static, stored, *kind, **how)
+        for seed in (21, 22):
             fresh = activations(rows, 1024, seed=seed)
             static.copy_(fresh)
             graph.replay()
             torch.cuda.synchronize()
-            assert torch.equal(out, call(fresh, stored, weights, acts, blocked, splits=splits)), (weights, acts, rows)
-        assert int(bufs[2].abs().sum()) == 0
+            assert same(out, call(fresh, stored, *kind, splits=splits)), (rows, own, index)
+        assert not more or not more["counters"].any()
 
 
 def test_it_refuses_what_it_cannot_read():
@@ -273,208 +473,67 @@ def test_it_refuses_what_it_cannot_read():
     with pytest.raises(RuntimeError, match="16-byte boundaries"):
         mr.mm_rows(torch.zeros(2, 264, dtype=torch.bfloat16, device=dev)[:, 4:].contiguous().as_strided((2, 256), (260, 1)),
                    w, out[:2], "nvfp4", scales, inverse)
-    with pytest.raises(RuntimeError, match="FP8 rows"):
-        mr.mm_rows(activations(2, 256), w, out[:2], "nvfp4", scales, inverse, acts="fp8_rows")
+    for acts in ("fp8_rows", "fp8_mma", "nvfp4_mma"):   # FP8 rows on NVFP4 weights; the FP4 MMA on row-major scales
+        with pytest.raises(RuntimeError, match="activations 0 BF16"):
+            mr.mm_rows(activations(2, 256), w, out[:2], "nvfp4", scales, inverse, acts=acts)
     with pytest.raises(RuntimeError, match="row scale"):
         mr.mm_rows(activations(2, 256), w, out[:2], "nvfp4", scales, None)
     with pytest.raises(RuntimeError, match="x's device"):
         mr.mm_rows(activations(2, 256), w, out[:2], "nvfp4", scales, inverse.cpu())
-    with pytest.raises(RuntimeError, match="partial and counters"):
-        mr.mm_rows(activations(2, 256), w, out[:2], "nvfp4", scales, inverse, splits=2)
+    with pytest.raises(RuntimeError, match="1 to 32 splits"):
+        mr.mm_rows(activations(2, 256), w, out[:2], "nvfp4", scales, inverse, splits=33)
     with pytest.raises(RuntimeError, match="scratch"):
         mr.mm_rows(activations(2, 256), w, out[:2], "nvfp4", scales, inverse, acts="nvfp4", input_scale=3.0)
+    if mr.fp4_mma(dev):
+        with pytest.raises(RuntimeError, match="multiple of 128"):
+            call(activations(2, 96), matrix("nvfp4", 64, 96, True)[0], "nvfp4", "nvfp4_mma", True)
 
 
 def test_the_sums_order_is_the_matrixs_alone():
-    # plan()'s splits, the order of every output's sum, come from the matrix only (order_splits): the shipped
-    # table's count for the shape (orders.ORDERS), else the rule; the same on every device and in every tuning, so two
-    # GPUs and two tunings give the same bits.
-    ORDERS = mr.ORDERS
-    for n, k, weights in ((34816, 5120, "nvfp4"), (5120, 17408, "nvfp4"), (16384, 5120, "fp8"), (96, 5120, "bf16"),
-                          (248320, 2560, "fp8"), (2560, 640, "nvfp4"), (44032, 7168, "nvfp4"), (7168, 22016, "nvfp4")):
-        groups, warps, splits = mr.plan(n, k, weights)
-        assert (groups, warps, splits) == mr.plan(n, k, weights)
-        assert splits == mr.order_splits(n, k, weights)
-        assert groups in (1, 2) and 1 <= warps <= 4
-        steps = math.ceil(k / mr.VALUES[weights])
-        assert 1 <= splits <= min(32, max(1, steps // 2))
-        if (weights, "bf16", n, k) in ORDERS:
-            assert splits == ORDERS[(weights, "bf16", n, k)]
-            continue
-        tiles = mr.row_tiles(n, 1, mr.WARPS)
-        assert tiles * splits >= min(mr.ORDER_CTAS, tiles * max(1, steps // 2), tiles * 32)
-    for (weights, mma, n, k), splits in ORDERS.items():   # every shipped count is one the kernel takes
-        acts = "nvfp4_mma" if mma == "fp4" else "bf16"
-        assert mr.plan(n, k, weights, acts=acts)[2] == splits
-        steps = k // mr.FP4_STEP if mma == "fp4" else math.ceil(k / mr.VALUES[weights])
-        assert splits == 1 or 2 * splits <= steps
-    with pytest.raises(ValueError, match="multiple of 32"):
-        mr.plan(100, 200, "nvfp4")
+    # The most splits that leave each chain of the matrix a warp of its own in 170 CTAs of 16, then the fewest whose
+    # chains are no longer. An engine's bits depend on it: a change here changes every engine's outputs.
+    for weights, acts, n, k, splits in (
+            ("fp8", "fp8_mma", 12288, 2048, 3), ("fp8", "fp8_mma", 9216, 2048, 4), ("fp8", "fp8_mma", 17408, 5120, 2),
+            ("fp8", "fp8_mma", 2048, 4096, 8), ("fp8", "fp8_mma", 272, 8192, 16), ("fp8", "fp8_mma", 320, 10240, 14),
+            ("fp8", "fp8_mma", 8192, 256, 1), ("nvfp4", "nvfp4_mma", 6656, 19968, 5), ("nvfp4", "nvfp4_mma", 39936, 6656, 1),
+            ("nvfp4", "nvfp4_mma", 2560, 2560, 10), ("nvfp4", "bf16", 34816, 5120, 1), ("nvfp4", "bf16", 5120, 17408, 7),
+            ("nvfp4", "bf16", 320, 10240, 10), ("bf16", "bf16", 96, 5120, 14), ("bf16", "bf16", 1, 2560, 10),
+            ("int4_zp", "bf16", 4096, 11008, 8)):
+        assert mr.order_splits(n, k, weights, acts) == splits, (weights, acts, n, k)
+        assert splits <= steps_of(weights, acts, k)
+    for refused in ((100, 200, "nvfp4", "bf16"), (64, 96, "nvfp4", "nvfp4_mma"), (64, 256, "nvfp4", "fp8_mma"),
+                    (64, 256, "fp8", "nvfp4_mma"), (64, 256, "int8", "bf16")):
+        with pytest.raises(ValueError):
+            mr.order_splits(*refused)
 
 
-FP4 = pytest.mark.skipif(not mr.fp4_mma(dev), reason="no FP4 MMA on this device or build (the sm_120 family)")
-
-
-def fp4_call(x, stored, splits=1, warps=4, out=None, dtype=torch.float32, bufs=None):
-    w, scales, row_scale = stored
-    m, n, k = x.shape[0], w.shape[0], x.shape[1]
-    out = torch.empty(m, n, dtype=dtype, device=dev) if out is None else out
-    if bufs is None:
-        scratch = torch.empty(mr.scratch_bytes(m, k, "nvfp4_mma"), dtype=torch.uint8, device=dev)
-        partial = torch.empty(max(1, mr.partial_elements(m, n, splits)), dtype=torch.float32, device=dev)
-        counters = torch.zeros(mr.row_tiles(n, 1, warps), dtype=torch.int32, device=dev)
-        bufs = scratch, partial, counters
-    return mr.mm_rows(x, w, out, "nvfp4", scales, row_scale, "nvfp4_mma", INPUT_SCALE, True, 1, warps, splits, *bufs)
-
-
-@FP4
-@pytest.mark.parametrize("shape", [(96, 256), (1000, 5120), (130, 2048), (300, 1152)])
-def test_the_fp4_mma_multiplies_the_quantized_activations_by_the_stored_values(shape):
-    n, k = shape
-    stored, values = matrix("nvfp4", n, k, True)
-    steps = k // mr.FP4_STEP
-    for rows in (1, 7, 16, 33, 64):
-        x = activations(rows, k)
-        q = nvfp4_values(x, INPUT_SCALE).double()
-        exact = q @ values.t().to(dev) / INPUT_SCALE
-        magnitude = q.abs() @ values.abs().t().to(dev) / INPUT_SCALE
-        for splits in sorted({1, min(3, steps), min(32, steps)}):
-            found = fp4_call(x, stored, splits=splits).double()
-            assert bool(((found - exact).abs() <= magnitude * 2e-5 + 1e-30).all()), (rows, splits)
-        bf16 = call(x, stored, "nvfp4", "nvfp4", True).double()   # the same activations as BF16 values
-        assert float((found - bf16).abs().max() / bf16.abs().max()) < 1e-5
-
-
-@FP4
-@pytest.mark.parametrize("splits", [1, 3])
-def test_on_the_fp4_mma_a_row_keeps_its_bits_alone_and_among_up_to_64(splits):
-    n, k = 1000, 2048
-    stored, _ = matrix("nvfp4", n, k, True)
-    x = activations(64, k)
-    alone = torch.cat([fp4_call(x[r:r + 1].clone(), stored, splits=splits) for r in range(64)])
-    for rows in list(range(2, 18)) + [23, 31, 32, 33, 47, 64]:
-        for warps in (4, 2, 1):
-            assert torch.equal(fp4_call(x[:rows], stored, splits=splits, warps=warps), alone[:rows]), (rows, warps)
-        for first in (1, 64 - rows):
-            assert torch.equal(fp4_call(x[first:first + rows].clone(), stored, splits=splits),
-                               alone[first:first + rows]), (rows, first)
-
-
-@FP4
-def test_the_fp4_mma_captures_with_its_pre_pass_and_refuses_what_it_cannot_read():
-    n, k = 512, 4096
-    stored, _ = matrix("nvfp4", n, k, True)
-    x = activations(9, k)
-    scratch = torch.empty(mr.scratch_bytes(9, k, "nvfp4_mma"), dtype=torch.uint8, device=dev)
-    partial = torch.empty(mr.partial_elements(9, n, 4), dtype=torch.float32, device=dev)
-    counters = torch.zeros(mr.row_tiles(n, 1, 4), dtype=torch.int32, device=dev)
-    out = torch.empty(9, n, dtype=torch.bfloat16, device=dev)
-    fp4_call(x, stored, splits=4, out=out, bufs=(scratch, partial, counters))
-    expected = out.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fp4_call(x, stored, splits=4, out=out, bufs=(scratch, partial, counters))
-    for _ in range(3):
-        out.zero_()
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(out, expected)
-    assert not counters.any()
-    w, scales, row_scale = stored
-    with pytest.raises(RuntimeError):   # row-major scales
-        mr.mm_rows(x, w, out, "nvfp4", scales, row_scale, "nvfp4_mma", INPUT_SCALE, False, 1, 4, 1, scratch, partial,
-                   counters)
-    small = matrix("nvfp4", 64, 96, True)[0]
-    with pytest.raises((RuntimeError, ValueError)):   # K no multiple of 128
-        fp4_call(activations(4, 96), small)
-    with pytest.raises(ValueError):
-        mr.plan(64, 96, "nvfp4", dev, acts="nvfp4_mma")
-    assert mr.plan(34816, 5120, "nvfp4", dev, acts="nvfp4_mma")[0] == 1
-
-
-# Knobs other than the defaults (one build for every structure). The decode tile's and the FP4 MMA's plan comes from
-# them (groups and warps, speed only; the splits are the sums' order, never a knob); HOIST and the prompt
-# tile's warps, rows a CTA, parts, stages, weights ahead and row groups a warp only change when loads run and which
-# outputs a CTA computes, never an output's chain.
-OTHER_KNOBS = {"decode-tile": {"GROUPS": 2, "WARPS": 2},
-               "fp4-tile": {"WARPS": 2, "HOIST": 4},
+# Knobs other than the defaults in one build for every structure: they change when loads run and which outputs a CTA
+# computes, never an output's chain.
+OTHER_KNOBS = {"decode-tile": {"TILE": 32, "HOIST": 2, "READS": 2, "COLS": 2},
+               "fp8-tile": {"TILE": 16, "HOIST": 1, "READS": 1}, "fp4-tile": {"HOIST": 4, "COLS": 2},
                "prompt-tile": {"PW": 4, "PT": 32, "PK": 2, "PS": 2, "PF": 0, "PR": 2}}
 
 
-def test_other_knobs_plan_from_the_tuning_and_keep_the_default_bits():
+def test_other_knobs_keep_the_default_bits():
     other = kbuild.load("mma-rows", knobs=OTHER_KNOBS)
     assert other is not mr
-    # the tuning's groups and warps; the splits are the matrix's (order_splits), which no knob reaches
-    assert other.plan(1000, 2048, "nvfp4") == (2, 2, mr.order_splits(1000, 2048, "nvfp4"))
-    assert other.plan(1000, 96, "bf16") == (2, 2, 1)   # splits capped at the matrix's steps
-    for weights, acts, blocked in FORMATS:
+    for kind in KINDS:
+        weights, acts, blocked = kind
         stored, _ = matrix(weights, 1000, 2048, blocked)
         x = activations(64, 2048)
         w, scales, row_scale = stored
         for rows in (1, 5, 16, 40, 64):
-            want = call(x[:rows], stored, weights, acts, blocked, groups=2, warps=2, splits=3)
-            got = torch.empty_like(want)
-            scratch = torch.empty(mr.scratch_bytes(rows, 2048), dtype=torch.uint8, device=dev)
-            partial = torch.empty(mr.partial_elements(rows, 1000, 3), dtype=torch.float32, device=dev)
-            counters = torch.zeros(mr.row_tiles(1000, 1, 2), dtype=torch.int32, device=dev)
-            other.mm_rows(x[:rows], w, got, weights, scales, row_scale, acts, INPUT_SCALE, blocked, 2, 2, 3, scratch,
-                          partial, counters)
-            assert torch.equal(got, want), (weights, acts, rows)
-            prompt = torch.empty_like(want)
-            other.mm_prompt(x[:rows], w, prompt, weights, scales, row_scale, acts, INPUT_SCALE, blocked, 3, scratch)
-            assert torch.equal(prompt, want), ("prompt", weights, acts, rows)
+            want = call(x[:rows], stored, *kind, splits=3)
+            assert same(call(x[:rows], stored, *kind, splits=3, module=other), want), (kind, rows)
+            if kind in CODES:   # the FP8 MMA has no prompt tile, the FP4 MMA's has knobs of its own
+                continue
+            prompt, space = torch.empty_like(want), scratch(rows, 2048, acts)
+            other.mm_prompt(x[:rows], w, prompt, weights, scales, row_scale, acts, INPUT_SCALE, blocked, 3, space)
+            assert same(prompt, want), ("prompt", kind, rows)
             assert other.prompt_ctas(rows, 1000, 2048, weights, acts, 3, 1 << 20, 64) == 2 * other.prompt_ctas(
                 rows, 1000, 2048, weights, acts, 3)   # PK 2: two CTAs a tile
             prompt.zero_()
-            other.mm_prompt(x[:rows], w, prompt, weights, scales, row_scale, acts, INPUT_SCALE, blocked, 3, scratch,
+            other.mm_prompt(x[:rows], w, prompt, weights, scales, row_scale, acts, INPUT_SCALE, blocked, 3, space,
                             partial=torch.empty(1 << 20, dtype=torch.float32, device=dev),
                             counters=torch.zeros(64, dtype=torch.int32, device=dev))
-            assert torch.equal(prompt, want), ("prompt in parts", weights, acts, rows)
-    if mr.fp4_mma(dev):
-        assert other.plan(1024, 2048, "nvfp4", dev, acts="nvfp4_mma") == (
-            1, 2, mr.order_splits(1024, 2048, "nvfp4", "nvfp4_mma"))
-        stored, _ = matrix("nvfp4", 1024, 2048, True)
-        x = activations(16, 2048)
-        for rows in (1, 9, 16):
-            want = fp4_call(x[:rows], stored, splits=4, warps=2)
-            w, scales, row_scale = stored
-            got = torch.empty_like(want)
-            bufs = (torch.empty(mr.scratch_bytes(rows, 2048, "nvfp4_mma"), dtype=torch.uint8, device=dev),
-                    torch.empty(mr.partial_elements(rows, 1024, 4), dtype=torch.float32, device=dev),
-                    torch.zeros(mr.row_tiles(1024, 1, 2), dtype=torch.int32, device=dev))
-            other.mm_rows(x[:rows], w, got, "nvfp4", scales, row_scale, "nvfp4_mma", INPUT_SCALE, True, 1, 2, 4, *bufs)
-            assert torch.equal(got, want), ("fp4", rows)
-
-
-# The staged decode tile (decode-tile's SW and SPF, picked per matrix and row count): one build holding every staged
-# configuration, select() running each. Its outputs keep the register tile's bits (the same MMAs in the same order) at
-# every row count it takes (1 to 16), for every format and quantization, any groups, warps and splits, K with a partial
-# last step and N past the last full tile.
-STAGED = [{"SW": 4}, {"SW": 4, "SPF": 1}, {"SW": 8}, {"SW": 8, "SPF": 1}]
-
-
-@pytest.mark.parametrize("shape", [(1000, 2048), (130, 1056)])
-def test_the_staged_tile_keeps_the_register_tiles_bits(shape):
-    n, k = shape
-    staged = kbuild.load("mma-rows", configs={"decode-tile": STAGED})
-    try:
-        for weights, acts, blocked in FORMATS:
-            stored, _ = matrix(weights, n, k, blocked)
-            x = activations(16, k)
-            w, scales, row_scale = stored
-            steps = math.ceil(k / mr.VALUES[weights])
-            for groups, warps, splits in ((1, 4, 1), (2, 1, min(3, steps)), (1, 2, steps)):
-                alone = torch.cat([call(x[r:r + 1].clone(), stored, weights, acts, blocked, groups=groups, warps=warps,
-                                        splits=splits) for r in range(16)])
-                for index in range(1, len(STAGED) + 1):
-                    kbuild.select(staged, "decode-tile", index)
-                    for rows in range(1, 17):
-                        got = torch.empty(rows, n, dtype=torch.float32, device=dev)
-                        scratch, partial, counters = buffers(rows, n, k, splits, groups, warps)
-                        staged.mm_rows(x[:rows], w, got, weights, scales, row_scale, acts, INPUT_SCALE, blocked, groups,
-                                       warps, splits, scratch, partial, counters)
-                        assert torch.equal(got, alone[:rows]), (weights, acts, STAGED[index - 1], groups, warps,
-                                                                splits, rows)
-                        assert not bool(counters.any())
-    finally:
-        kbuild.select(staged, "decode-tile", -1)
+            assert same(prompt, want), ("prompt in parts", kind, rows)

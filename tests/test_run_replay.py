@@ -73,7 +73,7 @@ class ReplayTests(PlanFixture, unittest.TestCase):
                      "only this folder, crit and crit-eval"):
             self.assertIn(line, brief)
         view = RunStore(self.out / "replay-1", self.store.project).get(self.run_id)
-        self.assertEqual((view["errors"], view["state"]["phase"]), ([], "awaiting_agent"))
+        self.assertEqual((view["errors"], view["state"]["phase"]), ([], "building"))
         self.assertEqual([c["candidate_id"] for c in view["candidates"]], [self.parent])
         # The run itself is untouched, and a second replay into the same folder is refused.
         self.assertEqual(sorted(p.name for p in (self.directory / "plans").iterdir()), ["plan-0001", "plan-0002"])

@@ -2,9 +2,9 @@
 
 Keep structured output (finite choices, JSON objects, JSON-schema/regex/EBNF grammars) exact under
 probability-correct speculative decoding. Matchers, masked sampling and the compiler are Core's
-[structured-output service](../../../core/src/constraints/README.md); this entry joins a Core `TokenMatcher` with a
-raw-logit model state into the `ProbabilityState` that [sampled speculation](../../speculation/mtp-decode/README.md) drafts,
-verifies and repairs.
+[structured-output service](../../../core/src/constraints/README.md); this entry states the law
+[sampled speculation](../../speculation/mtp-decode/README.md) must draft, verify and repair with under a constraint, as a
+host reference, and supplies the plugin that masks constrained rows on the device.
 
 ## When to use it
 
@@ -13,14 +13,13 @@ needs only Core's matcher and the sampler plugin: mask the row to `matcher.allow
 
 ## How it works
 
-`constrained_logits` applies mtp-decode's temperature/top-k/top-p/min-p `Distribution` to the allowed ids only
-and scatters it back to the full vocabulary. Masking precedes the filters; filtering first could discard every
+`constrained_law` applies the temperature, top-k, top-p and min-p rules to the allowed ids only and gives every
+other id of the vocabulary no mass. Masking precedes the filters; filtering first could discard every
 valid token. Greedy ties choose the smallest original id.
 
-`ConstrainedProbabilityState` owns one `LogitState` and one `TokenMatcher`. `append` checks the token on a private
-matcher copy before touching the model; `rewind` repairs both to the same frontier; `fork` copies both. A failed
-model append or rewind poisons the state and the branch must be retired. After EOS the matcher allows only EOS,
-keeping terminal verification defined.
+The matcher and the model state move together: check a token on a copy of the matcher before the model reads it, rewind
+both to the same frontier, and copy both for a branch. A branch whose model step failed is dropped, not retried. After
+EOS the matcher allows only EOS, which keeps terminal verification defined.
 
 ## What the code supplies
 
@@ -67,17 +66,19 @@ read. The host form, the staged masks and the round form draw by the same rule.
 Inside captured decode rounds (`rounds:sampler`) it is token-sampling's round
 form (option `rounds`, as token-sampling's) with each round slot's mask staged
 beside its rules: `stage(slot, params)` keeps the slot's `allowed` words in a
-device buffer at a fixed address, and a round masks every logits row of a
-constrained slot before the law (predictions and log-probabilities) and cuts
+device buffer at a fixed address, and a round reads every logits row of a
+constrained slot under them (predictions and log-probabilities) and cuts
 its drafts, so the slot emits one token a round, its column 0's, under the
 allowed set Core staged. `stage_mask(slot, allowed)` replaces only the slot's
 set (one copy of its bitmask words), which Core's step engine calls between two
 rounds once the request's matcher took the last round's token
 ([native decode rounds](../../../core/src/runtime/README.md#native-decode-rounds)).
 An unconstrained slot's words hold every token of the vocabulary and a staged
-set's bits past it are cleared, so a round finds each column's block in the
-words alone: three launches (an AND with each bit's value, a compare, the
-fill), whatever the slots stage.
+set's bits past it are cleared, so the words alone say what a slot allows,
+whatever the slots stage. In a sampled round on the CUDA sampler its law reads
+them with the logits (`Rows::allowed`), so a mask costs no launch and no copy of
+the logits. The torch law, a greedy round's argmax and the log-probabilities read
+rows masked before them: an AND with each bit's value, a compare and the fill.
 So selecting token-constraints keeps captured rounds for every request: the
 round driver's `Rounds.masks` is true with it, and a model plugin binds a
 constrained request at width 0.
@@ -97,6 +98,6 @@ restore the matcher with accepted KV/recurrent state.
 
 ## Costs and validation
 
-Every `next()` reads the matcher's allowed set (Core walks the vocabulary's piece trie, or hits its allowed-set cache for a repeated state) and every append copies matcher history. Empty
+Every position reads the matcher's allowed set (Core walks the vocabulary's piece trie, or hits its allowed-set cache for a repeated state) and every append copies matcher history. Empty
 support throws; it never falls back to unconstrained generation. No model
 or device speed qualification.

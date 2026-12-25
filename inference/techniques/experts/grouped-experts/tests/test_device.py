@@ -9,7 +9,6 @@ without the kernel).
 Tolerances: max |out - FP64| <= 5e-3 x max |FP64| for 16-bit activations (the BF16 intermediate is what the
 reference rounds too; FP32 sums), 3e-2 for W4A4 (an FP32 intermediate a rounding away from an E2M1 boundary takes the
 other code)."""
-from pathlib import Path
 import sys
 
 from crit_plugins.testing import PluginTestCase
@@ -168,62 +167,58 @@ class DeviceExpertsTests(PluginTestCase):
                     self.assertLess(err, 3e-2 if activations == "nvfp4" else 5e-3, (fmt, activations, kernel))
 
     def test_a_kept_store_is_restored_whole_for_the_same_key_only(self):
-        # keep() writes a loaded layer's store into the host's cache (context.cache); a later plugin restores the same
-        # bytes, format and declared activations for the same key, and nothing for another key or without a cache.
-        import os
-        from pathlib import Path
-        import tempfile
-        from types import SimpleNamespace
-        from unittest import mock
+        # keep() keeps a loaded layer's store in the start's cache (context.prepared); a later start restores the same
+        # bytes, format and declared activations for the same key, read on demand or ahead of it (after: the start whose
+        # order it follows), and nothing for another key, other options or without a cache.
         torch = self.torch
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
-                "CRIT_PLUGIN_CACHE_LEDGER": str(Path(folder) / "ledger.json"), "CRIT_DISK_FLOOR_GIB": "0"}):
-            context = SimpleNamespace(cache=Path(folder) / "cache", device=self.device())
-            options = {"activations": "nvfp4", "kernel": False}
-            first = self.assemble(USE, options, context=context)["experts"]
-            self.experts("nvfp4", "nvfp4", False, into=first)
-            key = {"tensors": [["layers.3.mlp.experts.0.gate_proj.weight", "model.safetensors", 1, 2, 3, 4]]}
-            self.assertTrue(first.keep(3, key, {"draft_experts": "stored bf16"}))
-            first.kept_written()   # written on the plugin's own thread
-            store, fmt = first._own(3)
-            again = self.assemble(USE, options, context=context)["experts"]
-            self.assertIsNone(again.restore(3, {**key, "count": 7}))
-            self.assertEqual(again.restore(3, key), {"draft_experts": "stored bf16"})
-            restored, restored_fmt = again._own(3)
-            self.assertEqual(restored_fmt, fmt)
-            self.assertTrue(torch.equal(restored.cpu(), store.cpu()))
-            self.assertEqual(again.declared, first.declared)
-            x, ids, w = self.routes(5, 3, 6, 2)
-            self.assertTrue(torch.equal(again.forward(3, x, ids, w), first.forward(3, x, ids, w)))
-            none = self.assemble(USE, options, context=SimpleNamespace(cache=None, device=self.device()))["experts"]
-            self.assertIsNone(none.restore(3, key))
-            self.assertFalse(none.keep(3, key))
+        cache, options = self.cache_folder(), {"activations": "nvfp4", "kernel": False}
+        start = self.started(cache)
+        first = self.assemble(USE, options, context=start)["experts"]
+        key = {"tensors": [["layers.3.mlp.experts.0.gate_proj.weight", "model.safetensors", 1, 2, 3, 4]]}
+        self.assertIsNone(first.restore(3, key))
+        self.experts("nvfp4", "nvfp4", False, into=first)
+        self.assertTrue(first.keep(3, key, {"draft_experts": "stored bf16"}))
+        start.prepared.wait()   # written on a thread of its own
+        store, fmt = first._own(3)
+        x, ids, w = self.routes(5, 3, 6, 2)
+        for after in (None, start):
+            with self.subTest(ahead=after is not None):
+                again = self.assemble(USE, options, context=self.started(cache, after))["experts"]
+                self.assertIsNone(again.restore(3, {**key, "count": 7}))
+                self.assertEqual(again.restore(3, key), {"draft_experts": "stored bf16"})
+                restored, restored_fmt = again._own(3)
+                self.assertEqual(restored_fmt, fmt)
+                self.assertTrue(torch.equal(restored.cpu(), store.cpu()))
+                self.assertEqual(again.declared, first.declared)
+                self.assertTrue(torch.equal(again.forward(3, x, ids, w), first.forward(3, x, ids, w)))
+                self.assertIsNone(again.restore(3, key), "a layer that is loaded is not restored over")
+        other = self.assemble(USE, {**options, "activations": "bf16"}, context=self.started(cache))["experts"]
+        self.assertIsNone(other.restore(3, key))
+        none = self.assemble(USE, options, context=self.started())["experts"]
+        self.experts("nvfp4", "nvfp4", False, into=none)
+        self.assertIsNone(none.restore(4, key))
+        self.assertFalse(none.keep(3, key))
 
     def test_keep_writes_a_layer_packed_into_a_staging_buffer_from_there(self):
         # _own() packs a host-packed layer into a staging buffer on its way to the device; keep() writes the layer's
         # file from that buffer (no copy of it), and says the buffer is free again once the file is written.
-        import os
         import threading
-        from pathlib import Path
-        import tempfile
-        from types import SimpleNamespace
-        from unittest import mock
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
-                "CRIT_PLUGIN_CACHE_LEDGER": str(Path(folder) / "ledger.json"), "CRIT_DISK_FLOOR_GIB": "0"}):
-            context = SimpleNamespace(cache=Path(folder) / "cache", device=self.device())
-            experts = self.assemble(USE, {"activations": "nvfp4", "kernel": False}, context=context)["experts"]
-            self.experts("nvfp4", "nvfp4", False, into=experts)
-            store, _ = experts._own(3)
-            staged = store.cpu().clone()
-            staged[0, 0] ^= 1   # other bytes than the store's: the file comes from here
-            written = threading.Event()
-            written.set()
-            experts.layers[3]["host"] = staged, written
-            key = {"tensors": [["layers.3.mlp.experts.0.gate_proj.weight", "model.safetensors", 1, 2, 3, 4]]}
-            self.assertTrue(experts.keep(3, key))
-            experts.kept_written()
-            self.assertTrue(written.is_set())
-            self.assertEqual(experts._kept_path(key).read_bytes(), staged.numpy().tobytes())
+        cache = self.cache_folder()
+        start = self.started(cache)
+        experts = self.assemble(USE, {"activations": "nvfp4", "kernel": False}, context=start)["experts"]
+        self.experts("nvfp4", "nvfp4", False, into=experts)
+        store, _ = experts._own(3)
+        staged = store.cpu().clone()
+        staged[0, 0] ^= 1   # other bytes than the store's: the file comes from here
+        written = threading.Event()
+        written.set()
+        experts.layers[3]["host"] = staged, written
+        key = {"tensors": [["layers.3.mlp.experts.0.gate_proj.weight", "model.safetensors", 1, 2, 3, 4]]}
+        self.assertTrue(experts.keep(3, key))
+        start.prepared.wait()
+        self.assertTrue(written.is_set())
+        found, _ = self.started(cache).prepared.find("grouped-experts", experts._kept_key(key))
+        self.assertTrue(self.torch.equal(found["store"].cpu(), staged))
 
     def test_a_staging_buffer_is_given_out_again_once_keeps_write_of_it_is_done(self):
         import threading
@@ -321,7 +316,7 @@ class DeviceExpertsTests(PluginTestCase):
             def synchronize(self):
                 pass
         import contextlib
-        empty_like = torch.empty_like
+        empty_like, start = torch.empty_like, self.started(self.cache_folder())
         at_once = made[2]
         at_once.device = made[3].device = "cuda:0"   # a device's store, made here in host memory
         with mock.patch("crit_plugins.memory.lock_host", return_value=True), \
@@ -333,17 +328,10 @@ class DeviceExpertsTests(PluginTestCase):
             later = made[3]
             later.load_layer(3, layer, "nvfp4", later=True)
             self.assertIsNotNone(later._packing)
-            import os
-            import tempfile
-            folder = Path(tempfile.mkdtemp())
-            self.addCleanup(__import__("shutil").rmtree, folder, True)
-            later.cache = folder
-            with mock.patch.dict(os.environ, {"CRIT_PLUGIN_CACHE_LEDGER": str(folder / "ledger.json"),
-                                              "CRIT_DISK_FLOOR_GIB": "0"}):
-                self.assertTrue(later.keep(3, {"tensors": "k"}))
-                self.assertIsNotNone(later._packing, "keep() writes the store once it is packed, not waiting here")
-                later.kept_written()
-            self.assertEqual(next(folder.rglob("*.store")).read_bytes(), want.numpy().tobytes())
+            later.prepared = start.prepared
+            self.assertTrue(later.keep(3, {"tensors": "k"}))
+            self.assertIsNotNone(later._packing, "keep() writes the store once it is packed, not waiting here")
+            start.prepared.wait()
             self.assertTrue(torch.equal(later._own(3)[0], want))
             self.assertIsNone(later._packing)
             packing = sys.modules[type(later).__module__].bundles
@@ -366,46 +354,10 @@ class DeviceExpertsTests(PluginTestCase):
             self.assertIs(at_once.layers[3]["store"], found["store"])
             self.assertFalse(torch.equal(found["store"], want))
             at_once._drop_staging()
+        found, _ = self.started(start.cache).prepared.find("grouped-experts", later._kept_key({"tensors": "k"}))
+        self.assertTrue(torch.equal(found["store"].cpu(), want))
         with self.assertRaisesRegex(ValueError, "both carry input_scale"):   # gate and up of two input scales
             made[1].load_layer(4, [((layer[0][0][0], stored("nvfp4", I, H, g, 301.0)), layer[0][1])], "nvfp4")
-
-    def test_stores_read_ahead_are_the_stores_restore_reads(self):
-        # restore_ahead() reads the kept stores of the layers it is given on a thread of its own; restore() then takes
-        # each as read (the same bytes, format and facts), and a layer whose key differs is restored as before.
-        import os
-        from pathlib import Path
-        import tempfile
-        from types import SimpleNamespace
-        from unittest import mock
-        torch = self.torch
-        if not str(self.device()).startswith("cuda"):
-            self.skipTest("reads ahead go to a CUDA device")
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
-                "CRIT_PLUGIN_CACHE_LEDGER": str(Path(folder) / "ledger.json"), "CRIT_DISK_FLOOR_GIB": "0"}):
-            context = SimpleNamespace(cache=Path(folder) / "cache", device=self.device())
-            options = {"activations": "nvfp4", "kernel": False}
-            first = self.assemble(USE, options, context=context)["experts"]
-            self.experts("nvfp4", "nvfp4", False, into=first)
-            keys = {layer: {"tensors": [[f"layers.{layer}.mlp.experts.0.gate_proj.weight", "m.safetensors", 1, 2, 3,
-                                         4]]} for layer in (3, 4)}
-            self.assertTrue(first.keep(3, keys[3], {"draft_experts": None}))
-            first.kept_written()
-            store, fmt = first._own(3)
-            again = self.assemble(USE, options, context=context)["experts"]
-            self.assertEqual(again.restore_ahead([(3, keys[3]), (4, keys[4])]), 2)
-            self.assertIsNone(again.restore(4, keys[4]), "no store was kept for layer 4")
-            self.assertEqual(again.restore(3, keys[3]), {"draft_experts": None})
-            restored, restored_fmt = again._own(3)
-            self.assertEqual(restored_fmt, fmt)
-            self.assertTrue(torch.equal(restored.cpu(), store.cpu()))
-            x, ids, w = self.routes(5, 3, 6, 2)
-            self.assertTrue(torch.equal(again.forward(3, x, ids, w), first.forward(3, x, ids, w)))
-            other = self.assemble(USE, options, context=context)["experts"]
-            other.restore_ahead([(3, {**keys[3], "count": 7})])
-            self.assertIsNone(other.restore(3, {**keys[3], "count": 7}))
-            self.assertEqual(other.restore(3, keys[3]), {"draft_experts": None}, "another key: read as before")
-            other.close()
-            again.close()
 
     def test_the_declared_arithmetic_matches_the_fp64_reference_and_keeps_its_bits(self):
         torch = self.torch
@@ -683,40 +635,6 @@ class DeviceExpertsTests(PluginTestCase):
                 self.assertTrue(torch.equal(normed, expected) and torch.equal(streams, kept))
                 self.assertTrue(torch.equal(found.join(), want))
 
-    def test_a_decode_call_routes_its_tokens_in_the_layer_launch_and_others_through_select(self):
-        # forward(route=(logits, bias, rule, top, select)): a decode call the one-launch layer runs routes its tokens
-        # there (select not called) and gives forward's bits over the ids and weights it wrote; a prompt call, and a
-        # call past the layer's routes, take select()'s routes (the kernel test holds the routes to the route
-        # launch's bits).
-        torch = self.torch
-        self.with_kernel()
-        probe = self.assemble(USE)["experts"]
-        if not probe.kernel.fp4_available() or not hasattr(probe.kernel, "routes_in_layer"):
-            self.skipTest("no block-scaled FP4 tensor cores or no routed layer launch here")
-        experts = self.experts("nvfp4", "nvfp4", True, E=64, seed=21, arithmetic="fp4")
-        self.assertTrue(experts.takes_routes)
-        for tokens, prompt, routed in ((1, False, True), (4, False, True), (4, True, False), (9, False, False)):
-            with self.subTest(tokens=tokens, prompt=prompt):
-                x, _, _ = self.routes(tokens, 8, 64, 22)
-                g = torch.Generator().manual_seed(tokens)
-                logits = torch.randn(tokens, 64, generator=g).bfloat16().to(x.device)
-                calls = []
-
-                def select():
-                    calls.append(1)
-                    return torch.topk(logits.float(), 8).indices, torch.full((tokens, 8), 0.125, device=x.device)
-                rule = (True, False, True, 0.0, 0.0, 1.0, 1)
-                out = experts.forward(3, x, None, None, prompt=prompt, route=(logits, None, rule, 8, select))
-                self.assertEqual(len(calls), 0 if routed else 1)
-                if routed:
-                    from crit_kernels.build import load
-                    ids, w = load("topk-routing").route(logits, 8, None, True, False, True,
-                                                         weights_dtype=torch.bfloat16)
-                    self.assertTrue(torch.equal(out, experts.forward(3, x, ids, w)))
-                else:
-                    ids, w = select()
-                    self.assertTrue(torch.equal(out, experts.forward(3, x, ids, w, prompt=prompt)))
-
     def test_an_ungated_relu2_block_matches_the_fp64_reference_on_every_path(self):
         # relu2 blocks hold the up rows alone (crit_plugins.primitives: gated false); the torch fallback took them
         # through the gated split before the table's tier test named it
@@ -864,37 +782,33 @@ class DeviceExpertsTests(PluginTestCase):
             torch.cuda.synchronize()
             self.assertTrue(torch.equal(found, torch.cat(parts)), f"tail {tail} of step {step}")
 
-    def test_an_eager_call_of_a_captured_shape_leaves_the_captures_workspace_alone(self):
-        # A capture's workspace lives in the graph memory pool the engine's captures share: an eager call of the same
-        # shape (a score of a captured bucket's tokens) runs elsewhere, with the bits the capture gives, and keeps no
-        # workspace of its own past the call
+    def test_calls_are_captured_at_once(self):
+        # captures:experts: a captured call's store and workspace lie outside the graphs, whose replays would write over
+        # them; a prompt-sized call of fewer tokens runs in the leading rows of a larger one's workspace, its launches
+        # over its own items; and an eager call of a captured shape in the capture's workspace, with its bits
+        import torch
         from crit_plugins import kernels
-        torch = self.torch
         if self.device() != "cuda":
             self.skipTest("CUDA graphs")
         self.addCleanup(kernels.use_quality_mode, None)
-        kernels.use_quality_mode("speed")
-        E, T, top = 16, 300, 8
-        experts = self.experts("nvfp4", "nvfp4", True, E=E, seed=46, layer=1, arithmetic="auto")
-        x, ids, w = self.routes(T, top, E, 50, holes=False)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                out = experts.forward(1, x, ids, w, prompt=True)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph.replay()
-        torch.cuda.synchronize()
-        expected = out.clone()
-        keys = set(experts.workspaces)
-        captured = experts.workspaces[next(k for k in keys if k[0] == T)]
-        captured.y.fill_(7.0)
-        found = experts.forward(1, x, ids, w, prompt=True)
-        torch.cuda.synchronize()
-        self.assertTrue(torch.equal(found, expected))
-        self.assertTrue(bool((captured.y == 7.0).all()))
-        self.assertEqual(set(experts.workspaces), keys)
+        cases = [("bf16", "bf16", "tensor", None), ("fp8:channel", "bf16", "auto", "speed"),
+                 ("nvfp4", "nvfp4", "tensor", None), ("nvfp4", "nvfp4", "auto", "speed")]
+        if self.assemble(USE)["experts"].kernel is not None:
+            cases.append(("nvfp4", "nvfp4", "declared", None))
+            if torch.cuda.get_device_capability()[0] == 12:   # (the kernel is asked inside a capture first)
+                cases.insert(0, ("nvfp4", "auto", "fp4-row", "speed"))
+        for format, activations, arithmetic, mode in cases:
+            for kernel in self.paths() if arithmetic == "tensor" else [True]:
+                with self.subTest(format=format, arithmetic=arithmetic, kernel=kernel):
+                    kernels.use_quality_mode(mode)
+                    experts = self.experts(format, activations, kernel, E=16, seed=46, layer=1, arithmetic=arithmetic)
+                    calls = [(prompt, self.routes(tokens, 8, 16, 50 + tokens, holes=False))
+                             for tokens, prompt in ((900, True), (300, True), (140, False), (9, False), (1, False))]
+                    self.assertCapturesAtOnce(*[
+                        lambda call=call, prompt=prompt: experts.forward(1, *call, prompt=prompt) for prompt, call in calls])
+                    sizes = [k[0] for k in experts.workspaces]
+                    self.assertEqual((sizes.count(900), sizes.count(1)), (1, 1))
+                    self.assertEqual(experts.passing, [], "a captured graph's workspace is kept")
 
     def test_a_w4a16_layer_and_a_w4a4_layer_of_one_shape_keep_their_own_prompt_workspaces(self):
         # In quality mode speed a W4A4 layer's prompt rows run the FP4 tensor cores in 64-route tiles, while a W4A16
@@ -1113,19 +1027,19 @@ class PromptItemsTests(PluginTestCase):
     def test_auto_follows_the_sweep_report_and_takes_fp4_tile_without_one(self):
         import sys
         experts = self.assemble(USE)["experts"]
-        module = sys.modules[type(experts).__module__]
+        module = sys.modules[type(experts).__module__].prompt_items
 
         def report(prompt_us, tile_us):
             entries = lambda us: [{"shape": {"gate_up": g, "hidden": 256, "inter": 128}, "rows": r, "tuned_us": us}  # noqa: E731
                                   for g in (1, 0) for r in (1024, 4096)]
             return {"structures": {"fp4-prompt": entries(prompt_us), "fp4-tile": entries(tile_us)}}
-        real = module._report
-        self.addCleanup(setattr, module, "_report", real)
+        real = module.report
+        self.addCleanup(setattr, module, "report", real)
         cases = ((None, (64, True)), (report(10.0, 7.0), (64, True)), (report(7.0, 10.0), (32, False)))
         for found, want in cases:
-            module._report = lambda device, found=found: found
+            module.report = lambda device, found=found: found
             self.assertEqual(experts._prompt_items(4096, 8, 128, 256, 128, "fp4-row"), want, found)
-        module._report = lambda device: report(10.0, 7.0)
+        module.report = lambda device: report(10.0, 7.0)
         self.assertEqual(experts._prompt_items(4096, 8, 128, 256, 128, "tensor"), (None, False))   # BF16: the kernel's
         self.assertEqual(experts._prompt_items(4, 8, 128, 256, 128, "fp4-row"), (None, False))       # decode rows
         self.assertEqual(experts._prompt_items(4096, 8, 128, 256, 128, "fp4-row"), (64, True))
@@ -1135,7 +1049,7 @@ class PromptItemsTests(PluginTestCase):
             chosen = self.assemble(USE, {"prompt_items": asked})["experts"]
             self.assertEqual(chosen._prompt_items(4096, 8, 128, 256, 128, "fp4"), want, asked)
         # experts fp4-wide takes: the fp4 arithmetic, hidden and inter multiples of 256, from 16 routes an expert
-        module._report = lambda device: None
+        module.report = lambda device: None
         if experts.kernel is not None:
             for tokens, inter, arithmetic, want in ((256, 512, "fp4", (128, False)), (255, 512, "fp4", (64, True)),
                                                     (4096, 384, "fp4", (64, True)), (4096, 512, "fp4-row", (64, True))):

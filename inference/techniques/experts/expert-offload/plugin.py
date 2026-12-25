@@ -18,6 +18,7 @@ def create(context, options, parts):
             "cpu_tier": import_module(f"{tier.__name__}.cpu_tier"),
             "tier_bundles": import_module(f"{tier.__name__}.bundles"),
             "grouped_bundles": import_module(f"{grouped.__name__}.bundles"),
+            "prompt_items": import_module(f"{grouped.__name__}.prompt_items"),
             "reference": import_module(f"{prefill.__name__}.reference"),
             "gguf": gguf_experts, "arithmetic": arithmetic, "quantized": Path(quantized.__path__[0]), "folder": HERE}
     return offload.ExpertOffload(parts["expert_source"], parts.get("placement"), options, code, context)

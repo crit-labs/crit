@@ -34,16 +34,18 @@ release is out, naming the version it shipped in.
 | `inference/starters/` | The plugin engine walkthrough |
 | `models/` | Model plugins: the core they extend (`core/model-template`, and `core/python`, crit-models), the model techniques (`techniques/`) and the finished model plugins (`cache/`) |
 | `kernels/` | Kernel inspection/retention, the `crit_kernels` package behind `crit kernels`, integration examples |
-| `eval/` | Common evaluation suite, preparation, reference scoring and comparisons |
-| `cli/` | The `crit` command, run records, process trees and runtime ownership |
+| `eval/` | A pointer to [crit-eval](https://github.com/crit-labs/crit-eval), the evaluation suite's own repository |
+| `cli/` | The `crit` command, run records, engines of routes, process trees and runtime ownership |
 | `api/` | `crit serve`, the OpenAI-compatible API |
+| `mcp/` | `crit mcp`, the commands as MCP tools |
+| `smoke/` | `crit smoke`, the quick checks of a served engine |
 | `tests/` | Host and native fixtures |
 | `docs/` | Usage and interface reference |
 
 Model-specific code, including Eval adapters for real models, belongs in engine
 projects. Techniques and execution policies stay optional; Inference entries follow the
 [authoring contract](../inference/README.md). Changes to Eval's suite, protocol,
-reference or timing must keep a comparable identity and state their effect on existing
+reference or timing go to crit-eval and must keep a comparable identity and state their effect on existing
 results. Keep caches, builds, credentials and run data outside product folders, and
 never run `git clean` on a workspace holding retained runs.
 
@@ -138,15 +140,16 @@ and installs the wheel from a clean snapshot:
 mkdir -p build/package-source
 git archive HEAD | tar -x -C build/package-source
 python -B -c "import os; from setuptools.build_meta import build_sdist, build_wheel; os.chdir('build/package-source'); build_sdist('../dist'); build_wheel('../dist')"
-python -m pip install build/dist/crit-0.33.0-py3-none-any.whl
+python -m pip install build/dist/crit-0.34.0-py3-none-any.whl
 ```
 
-The `crit` wheel holds `crit`, `crit_api`, `crit_kernels`, `crit_mcp` and `crit_smoke`, and
-Inference, the plugin library, as package data at `crit/library/inference`: every technique's and base plugin's
-folder whole, without Inference's native `CMakeLists.txt` and `examples/`, which build against a checkout's `core/`.
-Core's `crit_core` and `crit_plugins` are the `crit-core` wheel (`inference/core/python`), and crit Eval is its own
-distribution, `crit-eval`. crit depends on `tokenizers`, `jinja2`, `crit-core` and `crit-eval`. Core's native SDK is
-a separate CMake project, and Eval's suite data ship in the source checkout. crit finds its library in the checkout it
+The `crit` wheel holds `crit`, `crit_api`, `crit_kernels`, `crit_mcp` and `crit_smoke`, and the library as package
+data under `crit/library/`: `inference/techniques` (every technique's and base plugin's folder whole), `models` (the
+models core, the model techniques and the finished model plugins), `kernels` (the kernel templates) and `guides` (the
+guides `crit mcp` serves). Core's `crit_core` and `crit_plugins` are the `crit-core` wheel (`inference/core/python`),
+`crit_models` is the `crit-models` wheel (`models/core/python`), and crit Eval is its own distribution, `crit-eval`,
+which carries its suite. crit depends on `tokenizers`, `jinja2`, `mcp`, `crit-core`, `crit-models` and `crit-eval`.
+Core's native SDK and Inference's native code are CMake projects of the checkout, in no wheel. crit finds its library in the checkout it
 runs from (`inference/`, installed with `-e .` or not), else in the copy its wheel ships, so an engine's plugins are
 built from `python -m pip install .` as from a checkout: `crit plugins list|check|test|add` and `crit inference` act
 on the installed library, and a crit without it says its install is broken. `crit run` keeps its records against a

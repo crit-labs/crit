@@ -157,10 +157,6 @@ class CoreFullSpeedTests(unittest.TestCase):
         self.assertEqual(asked.call_count, 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 READ_THROTTLING = """
 import ctypes, sys
 from ctypes import wintypes
@@ -196,3 +192,7 @@ class FullSpeedTest(unittest.TestCase):
             self.assertIn(int(out[2]), (machine.THROTTLE_EXECUTION_SPEED | machine.THROTTLE_IGNORE_TIMER_RESOLUTION,
                                         machine.THROTTLE_EXECUTION_SPEED))
             self.assertEqual(int(out[3]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

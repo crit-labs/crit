@@ -9,6 +9,419 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-25
+
+### Overview
+
+crit 0.34.0 makes engines decode faster and start sooner, for every model at once. A step is now a program: Core records
+the calls a model's blocks make, joins those that one launch can do, runs independent work on a second stream and keeps
+every bit. Matrix products of decode rows are one launch of one kernel whatever their format, up to 64 rows a call, small
+launches read the next product's weights ahead, and Core launches the next round before the one it waits for has ended.
+On an RTX 5090 Qwen4-35B-A3B decodes at 321 tokens a second without drafts instead of 218 and Muse Glimmer 1.5 30B at 89
+instead of 84, and a drafted round of four Muse Glimmer requests takes 22.7 ms instead of 57.2. Loads read their files
+ahead, keep what plugins make from them and what an engine timed, and capture each graph in one run of its Python: from
+the third start on Qwen4 opens after 9.0 s instead of 15.5 to 16.6 and Muse Glimmer after 4.3 to 4.8 instead of 12.2 to
+12.4, with 1.9 GiB of host memory instead of 17.5. FP8 rows are summed in another order than before, so a model with 4-bit
+activations writes other greedy replies than on 0.33.0, as close to the BF16 model as before.
+
+New is a kind of model: DiffusionGemma, which writes a reply a canvas of tokens at a time, denoised over several passes.
+Core has one description of a checkpoint, which every command, engine and kernel sweep reads, so models in subfolders,
+without an index or as a GGUF file work wherever they failed or were read in part. `crit run` works out where a run
+stands from its records instead of storing it, `crit plugins update` leaves the copies it would break, the same kernel
+source always compiles to the same code, and the docs are shorter and state today's crit. An engine package that holds
+plugin copies from an earlier crit keeps running; `crit plugins update` brings it the new speed. crit 0.34.0 ships with
+crit-eval 0.10.5, which measures models that write canvases.
+
+### Added
+
+- diffusion-gemma-model, the model plugin of DiffusionGemma checkpoints (`model_type` `diffusion_gemma`, text only): a
+  reply is written a canvas of tokens at a time, the whole canvas denoised over several passes, with every prompt and
+  finished canvas read causally by the same weights. Each pass follows transformers' logits on a small checkpoint. The
+  engine streams a canvas at a time and takes no drafter, structured output or forced calls.
+- Models core: a layout's `canvas` names the rule a canvas of output tokens is written by, a model technique's
+  `CANVASES` ([entropy-canvas](models/techniques/canvases/entropy-canvas/README.md) is the first), and sandwich reads a
+  scalar of its own for a canvas's rows (`span_scalar`).
+- Core: a model plugin that writes canvases provides `decoding:canvas` and states `constraints: false`; its engine
+  declares no structured output and refuses a constraint. Its texts are scored as noised canvases (score path
+  `denoise`, `crit_core.canvas`).
+- Core: decode passes. A step model whose info() gives `decode_pass_steps` may take that many steps in a row to compute
+  a row's output tokens together (a canvas of tokens denoised pass by pass); the request's facts list the steps each
+  round took (`passes`), which crit serve's telemetry and Eval's adapter pass on: such a reply's decode rounds are its
+  passes, and its decode counts its first token too.
+- softmax-attention: `attention:span` (`forward_span`), bidirectional attention inside a row: each token attends its
+  sequence's KV before the row and every token of its own row, whose keys and values never enter the pool, with a
+  sliding window anchored at the row's start. The attention block runs it on a StepBatch of spans (`span`).
+- crit fit prices a model that writes canvases by the pass: the longer of its weights read and a canvas of arithmetic,
+  and the tokens a second that gives where every canvas takes all its passes.
+- paged-kv-attention: `prefill(..., visible=True)`, a prompt chunk whose tokens all see each other (a canvas), in the
+  Triton chunk and the CUDA tile. A Triton prompt chunk whose tiles pass the GPU's shared memory at the default knobs
+  (512-wide heads with fresh rows on FP8 pages) steps down to one that fits instead of failing.
+  A visible chunk of heads past 256 wide steps 32 positions at 32 rows a tile (untuned): DiffusionGemma's five full
+  attention layers take 6 ms a pass over 10,000 tokens instead of 13.
+- token-sampling: `laws`, every probability of whole rows of a head's outputs in three launches: the capped, tempered
+  values, each row's most likely token, entropy and BF16 weights.
+- Core: the step program (`crit_plugins.program`; [docs/PLUGINS.md](docs/PLUGINS.md#the-step-program)). A model's blocks
+  call the slots' functions one after another inside a run, and Core records the calls, joins those whose plugins can do
+  them in one launch, runs independent work on a second stream and launches the rest in their order, with the bits of the
+  separate calls. Only a pass that a graph keeps is recorded: in one that runs its Python every time (an offload engine's
+  prompt chunk, a constrained row's step), recording takes longer than joining saves. A step's program reads as a list
+  (`Program.log`); `CRIT_JOINS=0` launches every call apart, and `1` records every pass. A new function or join is an entry
+  in `crit_plugins.calls` or a rule in `crit_plugins.joins`.
+- Core: weights read ahead (`crit_plugins.read_ahead`; [docs/PLUGINS.md](docs/PLUGINS.md#captured-rounds)). While a
+  round's small functions run, launches beside them bring the matrices of its next products into the GPU's L2 cache;
+  nothing waits for them, and every bit stays. It pays where those functions take a good part of the round and costs
+  where the products alone keep the memory busy, as they do from some number of tokens on. So the round driver times a
+  few of its rounds both ways and records up to how many tokens a round reads ahead (the measured decision
+  `read-ahead:<mode>`). A projections plugin names what its products read (the new fact `projections:weights`,
+  `weights(matrix)`). On an RTX 5090 a Qwen4-35B-A3B step takes 2,951 us instead of 3,078, its drafted rounds of up to
+  16 tokens 2 to 6% less and Muse Glimmer 1.5 30B's 2 to 4% less, with the same tokens; Muse Glimmer's rounds of 32 to
+  64 tokens would take 7 to 8% longer and leave it out. `CRIT_READ_AHEAD` `0` or `1` settles it by hand.
+- Core: rounds launched ahead ([native decode rounds](inference/core/src/runtime/README.md#native-decode-rounds)). Core
+  launches the rows' next round shortly before the one it waits for ends, so the device goes from one to the next
+  instead of standing still while the host reads tokens: 5 to 7 us between two rounds on an RTX 5090 instead of 69 to
+  109. It does so once a request's pauses have added up to the time of one round, the most a round run for nothing after
+  a stop token can cost. A token of a 1,024-token reply takes Qwen4-35B-A3B 2.7% less time without drafts (3,108 us
+  instead of 3,193) and the same with them, Muse Glimmer 1.5 30B 0.8% less without and 1.4% less with them; two requests
+  at once take 0.8 to 2.0% less; the same tokens. A reply that ends at a stop token streams its last token as before and
+  is done up to one round later. The model template's engines do it; a model plugin of its own passes `ahead=True` to
+  `native_rounds`, and its `commit` then hears of no native round but a constrained row's. Telemetry counts them
+  (`core.native_rounds_ahead`).
+- Core: one description of a checkpoint, so no part of crit keeps a rule of its own for where a model keeps something
+  ([model sources](inference/core/python/crit_core/model/README.md#model-sources)). `open_model(path)` also gives every
+  tensor of every weight file (`tensors`), how each weight matrix is stored (`matrices`: its shape, its format under the
+  name engines and kernels use, its scales, and `None` for what is not stored), the quantization config wherever the
+  model states it (`quantization`), a description file as an object (`json`) and a digest that tells two models apart
+  (`identity`). Every layout is a test (tests/support/layouts.py): shards in a subfolder, a draft layer in a file of its
+  own, files without an index, a nested config, a lone GGUF, a scale that is not stored. A test refuses code that opens
+  a checkpoint's files itself, but for the few files it lists with their reasons (tests/test_one_definition.py).
+- Core: a matrix's paths (`crit_plugins.arithmetic`; [docs/PLUGINS.md](docs/PLUGINS.md#a-matrixs-paths)). A projections
+  plugin lists once, for each matrix, the paths its rows can take: the kernel, the values it multiplies and the order it
+  adds them in, which the kernel's kernel.json states (`crit_plugins.kernels.order`). The path a call takes, the rows a
+  decode call may hold, the facts' `row_invariance` and the plugin's `exactness()` are read off that list and no longer
+  kept beside it, in quantized-projections, gguf-projections and projections-dense. Every product keeps its bits (2,600
+  combinations of weight format and options compared). `PluginTestCase.assertPathsCompute` holds each path to what it
+  says: a row's bits alone and among others, and the same bits from paths of one arithmetic.
+
+### Changed
+
+- Decoding and starting as a whole, before the changes below and with them, on an RTX 5090, by turns, each engine with
+  its own crit's plugins:
+
+  | A round of | Before | Now | Launches before | now |
+  | --- | --- | --- | --- | --- |
+  | Qwen4-35B-A3B, one request without drafts | 4.5 ms | 3.1 | 1,358 | 1,083 |
+  | one request with 5 drafts | 8.1 | 6.4 | 2,098 | 1,549 |
+  | two requests | 9.0 | 7.7 | 2,107 | 1,593 |
+  | three | 12.1 | 9.0 | 3,150 | 1,678 |
+  | four | 12.6 | 9.2 | 3,484 | 1,631 |
+  | Muse Glimmer 1.5 30B, one request without drafts | 11.8 ms | 11.1 | 1,050 | 999 |
+  | one request with 15 drafts | 16.2 | 15.5 | 1,847 | 1,605 |
+  | two requests | 35.8 | 19.8 | 2,822 | 1,546 |
+  | three | 46.6 | 21.7 | 3,239 | 1,546 |
+  | four | 57.2 | 22.7 | 3,657 | 1,546 |
+
+  Replies of 1,024 tokens without drafts come at 321 tokens a second instead of 218 (Qwen4) and at 89 instead of 84
+  (Muse Glimmer). From the third start on Qwen4 is open after 9.0 s instead of 15.5 to 16.6, Muse Glimmer after 4.3 to
+  4.8 instead of 12.2 to 12.4.
+- What a plugin makes from the checkpoint's tensors is kept for later starts in one store of Core's
+  (`LoadContext.prepared`, `crit_plugins.prepared`): a safetensors file a key in the plugin cache, written while the
+  load goes on and read back ahead of the load by its reader. grouped-experts' packed layers and quantized-projections'
+  re-encoded matrices each had a file format, a reader and a writer of their own; they are made once more after this
+  update. Qwen4 35B-A3B opens after 9.0 s on an RTX 5090 instead of 13.0. `load.start.prepared` counts every plugin's
+  files, which quantized-projections' fact `kept_encodings` did for its own.
+- A load reads its files ahead of itself (`LoadContext.reads`, `crit_plugins.load_reads`). A thread of Core's reads them
+  past the page cache into at most three locked buffers and copies each tensor to the device on a stream of its own, in
+  the order the engine's last start with the same plugin cache and drafter took them, which its start record keeps. A
+  first start goes by the list of tensors the model template hands over. The template had read every weight into host
+  memory before the loads copied it from there. On an RTX 5090 Muse Glimmer 1.5 30B opens after 4.7 s instead of 10.2
+  to 11.7, and its start takes 1.9 GiB of host memory instead of 17.6; the first start of Qwen4 35B-A3B takes 32.8 s
+  instead of 36.6. The template's `Checkpoint.prefetch` is gone, and expert-offload's `host_fill`, which only that read.
+- A kernel knows which instructions the device's code has (the FP8 and FP4 tensor cores, the E2M1 conversion) from the
+  loaded code itself (`instructions()`, `crit_kcore/instructions.cuh`). grouped-experts, mma-rows and decode-gemv had
+  launched a small kernel to find out and waited for it, which a call inside a graph's capture cannot do.
+- A choice that an engine's plugins time (how long a prompt step is, whether weights are read ahead, which rounds are
+  worth their width, who computes a missed expert) and that the package's record does not hold is timed once on a
+  machine, not at every start. A start that builds nothing leaves its measurements in crit's cache
+  (`crit_core.start_record`, one file an engine under `start-records`), and the engine's later starts choose from them
+  (source `kept`): Qwen4 35B-A3B opens 1.7 s sooner on an RTX 5090 and Muse Glimmer 1.5 30B 1.6 s, and a near-tie falls
+  the same way at every start. The same file holds the sizes of the engine's largest steps, which later starts already
+  took over; a changed kernel or tuning table is another engine to it now, as changed Core code was. `crit run serve
+  --check` counts a kept choice as one the package's record lacks. A configuration with `"decisions": null` times
+  everything at every load.
+- The records a kernel reads its work from (tables of matrices and of jobs, packed on the host) reach the device through
+  one core block, `crit_kcore.records.device_bytes`. fp8-block-rows, int-block-experts and decode-gemv each had a copy
+  of it, which waited for the work queued before it.
+- Every engine that crit serves starts its process with one environment (`crit_api.residency.host_environment`): crit
+  serve's engines, crit run's (`eval`, `measure`, `ablate`, `serve`, `profile`, `record-routes`, `switch-check`), crit
+  bench's and the preflight's. Only `crit serve` and `crit run serve` had captured the rounds after the engine opened;
+  the others captured them in the load, and `switch-check` and `crit bench` kept no plugin files, so they judged an
+  engine loaded in another way than a user's. Each waits for the captures before its first request
+  (`ServedEngine.warmed`), and `switch-check` compares replies asked after them. No command sets variables in its own
+  process for the engine's to inherit: `ServedEngine` takes them (`plugin_cache`, `variables`), and
+  `crit.run.served.serve` hands `ready` the served engine with its port.
+- quantized-projections states what its rows keep by what computes them: `fp8:block` matrices' rows `declared`, the
+  order fp8-block-rows declares (stated `row-exact` and `exact` before); decode rows under a `gemv: crossover` below 8
+  rows `repeatable`, so an engine that asks more of them keeps the tile for every row; and prompt rows that take the
+  decode rows' own call `exact`. Its pinned FP8 prompt GEMM reads rows a norm wrote in FP8, as the native one does, and
+  rows handed over in another type than BF16 multiply as their BF16 values on every path.
+- The tool-call syntax `<|tool_call>call:NAME{key:VALUE}<tool_call|>` and the thought channel `<|channel>thought ...
+  <channel|>` are registered formats (`named-braces`, `thought-channel`, crit_core.text), found from the model's chat
+  template, since a second model family writes them. They were gemma4-model's own (`tools.py`), which an engine
+  package that holds a copy of that plugin still uses.
+- grouped-experts and expert-offload (experts held whole on the device): in quality mode speed, W4A4 NVFP4 experts whose
+  inter is no multiple of 128 (DiffusionGemma's 704) are stored widened with zeros to the next one, so their rows run
+  on the FP4 tensor cores instead of the BF16 ones. A DiffusionGemma pass took
+  33 to 37 ms instead of 43 to 46.
+- expert-offload runs FP4 prompt calls in the items grouped-experts would choose (its code/prompt_items.py, now shared):
+  128-route items where the experts take them, in place of 32-route ones, and in quality mode speed it keeps route rows
+  in BF16 until they are summed where the engine asks its prompt rows row-exact or less. A DiffusionGemma pass takes
+  20.5 to 24.5 ms instead of 27 to 29.
+- A model that writes canvases runs each pass as one captured graph: attention over the canvas through the prompt
+  reader (`captures_span`, `SpanBatch`), the head and the embedding table read once a pass, the canvas's reading in
+  token-sampling's `laws`. A DiffusionGemma pass (26B-A4B, NVFP4, RTX 5090) takes 27 to 29 ms instead of 77 to 81,
+  the padded experts included. `canvases` is a path of `plain_steps`: an engine that cannot capture its passes says why.
+- fixed-tile-gemm and fp8-block-rows ship tunings for GPUs of capability 12.0: the matrices of a 2,816-wide Gemma (its
+  router, projections and head) at 16 to 8,192 rows. The router's product of 128 rows takes 9 us instead of 40 on an RTX
+  5090; the FP8 projections gain most at few rows (at 128, 13 to 41% less time a call, the head's 262,144 x 2,816 aside).
+- The sandwich residual and parallel-moe make fewer launches with the same bits: a layer's scalar and the router's scaled
+  rows are one operation each, the dense and routed rows are summed by the norms' `gated_add`, and the sandwich's norms
+  write the rows a block's matrices read also in FP8, as pre-norm's do. A DiffusionGemma pass has
+  1,796 launches instead of 2,096.
+- expert-offload's prompt chunks are captured where every expert is on the device (`prompts:experts`); a plugin may
+  answer `round_problems(prompt=True)` for its prompt form alone.
+- README: a section on engines that serve several models ("One engine, many models"): what a route is, how engines built
+  one by one become one engine, and what one address does and does not do. Its case studies report no greedy decode.
+- Docs: every guide, technique, kernel and Core page was read against the code. docs/PLUGINS.md says how to combine
+  engines and no longer describes the `graphs` slot, docs/SERVING.md lists everything `crit serve` serves, and 14
+  technique pages describe the plugins and Core's round driver instead of native code crit removed.
+- docs/PLUGINS.md is half as long: it says what a plugin's author does (rules, calls, options, checks) and links the
+  module's own description for how each part works. Every section keeps its place and its link.
+- docs/SERVING.md is two fifths shorter: tables for the facts, telemetry, metrics, dialects and capabilities, and the
+  contract between crit serve's host and Core's adapter as one table of capabilities, whose details
+  `crit_core.serving` says.
+- docs/RUN_RECORDS.md is a fifth shorter, and the serving check and the profile have sections of their own.
+- The technique and kernel pages are about a quarter shorter: what a reader looks up (options, knobs, calls, measured
+  costs) is in tables, and each states today's code and numbers. kernels/TEMPLATES.md's worked example is gemv-cuda, and
+  it documents `retired` and `retired_knobs`.
+- docs/CONTRIBUTION_CRITERIA.md: a doc says what is true now, and the changelog holds what changed. Past states, build
+  stories and the README's list of toolkit fixes from the engine of routes run are out of the docs.
+- docs/README.md is the front page of the docs: how crit's parts fit together and where each guide is. The README links
+  it instead of listing the guides itself.
+- Every option of the library's plugins has a description in its `plugin.json`.
+- mma-rows: every kernel lets the launch after it in right after its own wait, as crit's other kernels do. A Qwen4-35B-A3B
+  step takes 4,389 us instead of 4,503 on an RTX 5090 (no drafter, the same tokens), a drafted round of six rows 7,896
+  instead of 7,953; Muse Glimmer's step, on the FP4 tensor cores, is unchanged.
+- The kernels' pdl gate also fails a function that waits on the kernel before it and never lets the one after it in.
+- Core makes launches of a captured graph's copies and fills before the graph is instantiated, one for several that
+  follow one another: a copy node of 4 bytes cost a round 3 to 12 us on an RTX 5090, a small launch costs about one. It
+  holds for every graph Core's drivers capture (rounds, prompt chunks, a plugin's own passes). A Qwen4-35B-A3B step takes
+  4,327 us instead of 4,399, a drafted round of six rows 7,569 instead of 7,645 and a Muse Glimmer step about 11,610
+  instead of 11,686, the same tokens. `CRIT_GRAPH_COPIES=0` keeps the nodes.
+- A constraint's mask is read by the sampling law itself: token-sampling's `verify` and `sample` take each request's
+  allowed tokens as a bitmask (`allowed`), and token-constraints hands its slots' words over instead of writing a masked
+  copy of every row's logits before the law. Four launches fewer a round, constrained or not: on an RTX 5090 one row's
+  draw takes 21.5 us instead of 22.9, six rows' 27.3 instead of 32.8, a drafted round's 28.4 instead of 32.5, the same
+  tokens. Another sampler, or a round whose rows the law does not process, keeps the masked copy.
+- token-sampling: the full law's kernels take their barrier counters from the law kernel before them, which zeroes each
+  row's with its verdict, instead of from a memset of their own: one launch fewer a draw, 3.2 us less on an RTX 5090 (one
+  row the fast path settles: 22.9 us instead of 26.1).
+- token-sampling stages a round slot's rules from pinned memory, so staging one waits for that slot's last copy and no
+  longer for the work the device still has queued.
+- mma-rows: a decode call is one launch of one kernel, the row tile, for every weight format and instruction. A CTA takes
+  whole rows of the matrix and its warps the parts of their sums, which meet in its shared memory instead of in a buffer
+  that a last CTA or a second launch adds up. W8A8 rows multiply as codes on the FP8 MMA (acts `fp8_mma`, compute
+  capability 8.9 on; the block-scaled one at twice the rate on the RTX 50 series), a small call's rows are quantized in
+  the product's own launch, and a product of any format finishes a streams mix's gates or gated sum itself (`epilogue`:
+  `silu_gates`, `stream_sum`) with the separate kernels' bits. quantized-projections' `gemv: auto` and gguf-projections
+  take all of it. Rules on the call's shape and the GPU's size (matrix rows a CTA, weights loaded before the wait, who
+  quantizes, columns of rows) replace the 95 configurations tuned for GPUs of capability 12.0. A tuning that names the
+  old tiles' knobs still loads, and an engine whose own copy of quantized-projections or gguf-projections is from an
+  earlier crit runs on the new tile unchanged. On an RTX 5090:
+
+  | | Step before | now | Launches before | now |
+  | --- | --- | --- | --- | --- |
+  | Qwen4-35B-A3B, one row, no drafter | 4,307 us | 3,587 | 1,216 | 932 |
+  | Qwen4-35B-A3B, a drafted round of six rows | 7,555 | 6,704 | 2,081 | 1,509 |
+  | Muse Glimmer 1.5 30B, one row | 11,618 | 11,491 | 974 | 922 |
+
+  FP8 decode rows, and matrices whose rule for the splits of K changed, sum in another order than in the last version,
+  as close to the FP64 product; engines built with an earlier crit run these kernels too. Given the last version's
+  operands, 1,078 of the 1,087 kernel calls in a decode step of a Qwen4-35B-A3B engine write the same bits, and nine FP8
+  products write 10 other numbers, off by 1.6e-4 of their row's largest value at most. The model's 4-bit activations
+  magnify such rounding: its greedy replies are others than on the last version (39 of 39, half of them within 12
+  tokens). Over 72 texts its decode rows are as far from the last version's (KL 0.063) as those were from the same
+  tokens' prompt rows (0.063), and as close to the BF16 model's as before (0.0665 and 0.0668). Muse Glimmer 1.5 30B
+  writes the same tokens.
+- mma-rows' row tile reads 16-bit activation rows a cache line at a time where a CTA reads many of them: the four lanes
+  of a quad share a line and exchange its pieces (`crit_kcore`'s `quad_exchange`; knob READS), with the same bits. Its
+  weights, which a step reads once, leave the L2 before those rows do (`ldg16_once`). On an RTX 5090 a Muse Glimmer 1.5
+  30B engine whose own copies are from crit 0.31.0 takes 3% less a step than on that version, as much a drafted round of
+  one or two requests, and 2 to 3% more a round of three or four until its copies are the library's (`crit plugins add
+  --update` for those it changed, then `crit plugins update`): then 60.7 ms become 23.0.
+- mma-rows: a decode call of more than 16 rows runs on the prompt tile, with the same bits, where the GPU has no warp for
+  every split of every column of 8 rows at once (knob COLS). That tile reads a weight once for 64 rows, the row tile once
+  for 16. On an RTX 5090 a 6656 x 19968 NVFP4 matrix takes 64 rows of 16-bit activations in 145 us instead of 238, and
+  quantized ones in 74 instead of 143. `mm_rows` takes `partial` and `counters` for such a call (`partial_elements`).
+- A step's decode rows take one call a matrix where the matrix's kernel takes them in one, instead of calls of 16 rows for
+  every matrix. A projections plugin says how many rows a call of each matrix takes (the new fact `projections:call-rows`,
+  `call_rows(matrix)`), and Core's `RowGroups` cuts the rows for each matrix by it. In quantized-projections `decode_rows`
+  is 64 by default (8 to 64), and a call's arithmetic follows its `prompt` alone, never its number of rows. Drafted
+  rounds of several requests gain by it, with the same bits (the table above).
+- grouped-experts no longer routes a decode step's tokens in the experts' own launch: every block of that launch did the
+  whole selection again before it could start, which took longer than topk-routing's launch before it does. A
+  Qwen4-35B-A3B step takes 2.2% less time on an RTX 5090, the same tokens. Gone are the plugin's `takes_routes` and
+  `forward(route=)`, topk-router's `device_rule` and the kernel's `fp4_layer_routed`. An engine whose own copy of the
+  plugin is from an earlier crit asks whether the kernel has it and routes apart.
+- sparse-indexer's CUDA select reads on the device how many keys a token sees: a token whose keys lie in one slice has
+  its list from the first launch, and the second does nothing. On an RTX 5090 one token with 1,000 valid keys and room
+  for 50,000 takes 4.6 us instead of 11.3, and with every key valid 13.2 instead of 12.5. A Qwen4-35B-A3B step without
+  drafts takes 1.1% less time, a drafted round 0.4 to 0.6% less.
+- The norms write a step's rows quantized only where that spares a product its quantizing launch (a projections plugin's
+  `prepass`); a product that quantizes them as it loads them gets them plain, and the norm may join another launch. With
+  the routing above a Qwen4-35B-A3B step takes 3,453 us instead of 3,588 on an RTX 5090 (3.8% less), the same tokens.
+- model-template's blocks no longer ask the plugins what shares a launch; the step program does. Gone are `Context.quantize`,
+  `fuses`, `experts_fuse`, `attention_fuses` and `takes_routes`, `ctx.mm`'s `prologue=` and `epilogue=`, and the
+  template's `rows` module (`crit_plugins.row_groups`): a block of an engine's own that used them only drops them when
+  its package takes the new template. Qwen4-35B-A3B and Muse Glimmer 1.5 30B keep their tokens; a Qwen4 step and its
+  prompts keep their speed, a Muse Glimmer step launches 883 kernels instead of 922 in the same time and its prompts run
+  about 1.5% faster.
+- A product's join is weighed against its reader: the calls stay apart where a matrix that reads the joined rows would then
+  launch a quantizing pre-pass (a projections plugin's `prepass`), so the streams' mixes join their gates and their gated
+  sum in FP8 engines too.
+- fused-norms and paged-kv-attention: a small kernel that loads nothing ahead lets the launch after it in before it
+  waits for the one before it (`crit_kcore.load.gdc_relay`), so the next product's first weights are in flight while a
+  chain of small kernels runs. Of the Qwen4 step above, 142 us are this; the pdl gate accepts both orders.
+  kernels/TEMPLATES.md says what makes a kernel fast that a step launches hundreds of times.
+- The kernel core has Triton's compiled arithmetic for CUDA kernels (`crit::kcore::triton` in `epilogue.cuh`: its
+  exponential, division, sigmoid and erf), so a CUDA product gives a fused-norms call's bits.
+- token-constraints writes an unconstrained slot's mask only where a constrained request held the slot before, and leaves
+  out the mask for a view that says its rows take none (`constrained` False: a canvas's).
+- A canvas's passes follow one another without the host between them: the next pass is staged while the last one runs and
+  starts before the step returns. The expected embeddings a pass is conditioned on read only the tokens above 2^-24 of the
+  most likely one's probability (about 10,000 of DiffusionGemma's 262,144; less than 2e-4 of a position's law is left
+  out), and a canvas that settles makes none. A DiffusionGemma pass takes 20 ms instead of 23 greedy and 23.5 instead of
+  26 sampled, and crit Eval's sampled decode is about 875 tok/s instead of 774 (4 to 5% of that is fewer passes).
+- Core captures a round, a prompt chunk and a plugin's own pass in one run of its Python; it ran each eagerly first. The
+  plugins say that their calls may be captured before any ran (the new fact `captures:<slot>`), and Core checks at every
+  capture that the pass left nothing of its own in the graphs' memory. An engine with a plugin that lacks the fact, an
+  older package's copy say, is captured as before. On an RTX 5090 Qwen4-35B-A3B with its drafter captures its 32 rounds
+  and 10 prompt chunks in 6.7 s instead of 9.5 and starts in about 40 s instead of 44.
+- What a plugin's call keeps for its later calls it makes in `crit_plugins.memory.lasting()`, a kernel module in the
+  kernel core's new `Workspace` ([what a captured call keeps](docs/PLUGINS.md#what-a-captured-call-keeps)): a tensor made
+  inside a capture lies where the graphs captured before it write. `PluginTestCase.assertCapturesAtOnce` tests a plugin
+  for it, `context.scratch` grows inside a capture too, and `memory.process` takes a callable.
+- An engine whose experts lie in host memory reads a prompt with less of the device waiting for Python: a pass makes each
+  chunk's batch once instead of once a layer, the places of its attention windows cross without a wait, and a prompt
+  product finds the job its kernel reads in a table on the device (`crit_plugins.device.prompt_job`) instead of launching
+  a kernel that writes the row count into one, 354 launches a chunk on Qwen4. With the experts in host memory a prompt of
+  8,192 tokens takes Qwen4 2.38 s instead of 2.52, one of 512 tokens 0.53 s instead of 0.55.
+- One module captures for the round driver, the prompt graphs and a plugin's own passes (`crit_plugins.graphs`).
+  `Captures` takes no `warmups` any more: no run before the capture is needed.
+- `crit run`: where a run stands is stored nowhere. Every command works it out from the run's events and records
+  (`crit.run.events`, `crit.run.state`), and one table says what each command asks of the run before it writes; `show`,
+  `next` and every refusal come from it ([states](docs/RUN_RECORDS.md#states)). A run writes no `state.json`,
+  `telemetry.json` or `rung_unreachable.json` any more, and those of an earlier crit's run are ignored. A record whose
+  writer ended before its event gets the event from the next command that writes. Read by the new code, the 125
+  candidates of 53 recorded runs stand where they stood.
+- `crit run ... next` names the seal of every candidate still open after a stop, before the hand-off.
+
+### Fixed
+
+- A restarted engine finds the prompt states an earlier start kept on disk whenever its first request comes. `crit
+  serve` captures the rounds after the engine opened, which still loads kernels and times choices; the states were filed
+  under the engine's fingerprint as it stood at the first request, so a request during the captures filed them where a
+  later start did not look. They are filed once the captures are done, those kept meanwhile too.
+- An engine's close looks for what keeps its plugin objects alive only where memory did not come back. It searched the
+  whole process for each such object at every close, a second and more apiece with transformers loaded: the tests of
+  llama-qwen3-model take 182 s on an RTX 5090 instead of 502.
+- An engine whose round captures fail after it opened says so in its facts (`plain_steps`), so `crit run serve --check`
+  fails its `fallbacks` check with the reason. It decoded every token through step(), several times slower, and only the
+  engine host's error output told.
+- A request cancelled while one of its captured prompt chunks ran ended the engine: every other request failed with "a
+  captured prompt chunk settled its state, and Core discarded it", and crit serve loaded the engine again. It now ends
+  alone, and nothing of it is kept for later prompts.
+- On Linux, stopping an engine could fail with "Process group retirement timed out" at once: a process of the machine that
+  ended while crit read its state in /proc counted as a live part of the stopped engine.
+- householder-recurrence: a captured prompt chunk took which of its tokens are padding from the chunk its graph was
+  captured with, so the recurrence's outputs and states were wrong for a chunk with other padding.
+- Kernel builds: the same source compiles to the same code. nvcc's `--split-compile` gave it other code from one build to
+  the next, up to 22% slower a launch (a product of mma-rows 2.8 or 3.4 us on an RTX 5090), so an engine's kernels were
+  not the ones its sweep timed. The option and `CRIT_KERNEL_SPLIT` are gone. On 12 cores mma-rows' whole shipped table
+  builds as fast as before (43.6 s), decode-gemv's in 29.9 s instead of 23.9.
+- `crit kernels sweep --shapes` names the field a shape lacks ("decode-tile is tuned by weights, N, K; the shape ...
+  gives no weights"); it ended with the bare name of the field.
+- Core's source stamp leaves out the documentation beside its source: an edited README no longer makes a built
+  crit_core_steps library count as another source's and refuse to load.
+- The `reference` extra installs: it pinned crit-eval 0.10.3, beside a crit that needs 0.10.4.
+- Kernel sweeps, gates and the workbench find a model's matrices whatever its layout: they take them from Core's
+  description of the checkpoint. In a checkpoint whose shards lie in a subfolder they found none, and tuned the kernels
+  of its NVFP4 experts for BF16 ones. They took MXFP8 matrices for FP8 ones with a scale a row, left out the lookup
+  table a head is tied to and a GGUF's unquantized matrices, and counted a table's shards as matrices. decode-gemv's and
+  mma-rows' benches now time a model's MXFP8 matrices too.
+- crit's commands read a checkpoint through Core's description of it, whatever its layout. `crit fit` takes a GGUF file,
+  and a Hugging Face repository whose shards lie in a subfolder, where it failed, or whose quantization config is a file
+  of its own, which it priced as unquantized. The preflight's cut leaves out a publisher's second copy of the weights
+  (`consolidated*`), which it took for more of the model, and its report is asked for anew where a weight file was
+  written again under the same name and size. `crit plugins offload` goes by the experts' own tensors, not by what the
+  config says was quantized: it sizes AWQ's and GPTQ's as the bundles an engine keeps them in (`int4_zp`, 7% smaller at
+  groups of 128), and refuses a format no bundle holds. `crit diff` and `crit models diff` say that they need a
+  checkpoint folder where they are given a GGUF.
+- An engine's template and its drafters read a checkpoint through Core's description of it too, whatever its layout, and
+  a load reads the headers once: 0.1 to 0.7 s less for checkpoints of 90,000 to 375,000 tensors. Over a GGUF a shortlist
+  (`draft_vocab`, `head_vocab`) keeps every special token of the file's tokenizer; it kept the end tokens alone.
+- quantized-projections: a plan whose prompt activations its engine could not serve is refused before the load however
+  the checkpoint spells its matrices. NVFP4 ones in compressed-tensors' spelling (`weight_packed`) went unseen, so such
+  a plan failed after the whole load; the shards of an n-gram table counted as FP8 matrices, so a plan of a Qwen4
+  checkpoint that serves was refused. The prices of an engine's matrices count those stored in FP32 too.
+- A plugin that needs a stored format (`stored:nvfp4`, ...) finds it where a checkpoint states its quantization in the
+  text section of its config or in `hf_quant_config.json` alone; both counted as `stored:plain`.
+- A copy of a prompt's states that an engine keeps on disk is read back only over the weights it was made with. The
+  engine fingerprint it is filed under covered no weight file at all where a checkpoint keeps them in a subfolder or is
+  a lone GGUF file, and could not tell a checkpoint from a fine-tune with the same names, shapes and config; it now
+  takes `open_model(model).identity`, each file's modification time with it.
+- Core opens checkpoints it refused or read in part: a folder of several safetensors files without an index, a draft
+  layer in a file whose name does not say `mtp`, and a quantization config only a multimodal release's text section
+  states, which crit Eval's ceiling and reference took for none. An MXFP8 matrix of 32 inputs is no longer read as one
+  with a scale a row.
+- `crit engine upgrade`, `crit engine port` and a run's onto record name `crit run serve --check`; they named a
+  `crit serve --check` that does not exist.
+- grouped-experts' benchmark finds the shapes of a checkpoint that names its routes a token `top_k_experts`, or whose
+  experts the plugin pads to a multiple of 128 (DiffusionGemma: both), so a shipped tuning for them is no longer dropped,
+  and it checks a gate and up product's first row where the packed rows hold it.
+- A mixture-of-experts model whose experts all fit on the device beside expert-offload loads again: the experts'
+  memory goes through the placement plugin's plan, which Core makes before the plugins that place tensors of their own.
+  The load was refused for device memory no plan named.
+- quantized-projections: an engine that asks its prompt rows `row-exact` loads with FP8 block matrices (`fp8:block`).
+  `prompt_gemm: pinned`, which `auto` takes at that level, runs them on fp8-block-rows' staged GEMM; it ran the native
+  one, which keeps `repeatable` only, so Core refused the engine.
+- quantized-projections: with `prompt_gemm: tile` an MXFP8 matrix's prompt rows multiply what its decode rows do, as
+  every other format's. With `decode_activations: bf16` they multiplied MXFP8 activations beside 16-bit decode rows,
+  while the engine's facts said that a prompt row has the bits of the row decoded.
+- softmax-attention and partitioned-attention state what their rows keep where torch reads them, without crit's
+  kernel. A step multiplies a decode window at once there, as it does a prompt chunk, so both are `repeatable`; decode
+  rows were stated `row-exact`. `prompt_reader: auto` takes `decode` there for a configuration that asks `row-exact`
+  decode rows. Latent attention in torch reads each token on its own with `prompt_reader: decode`, so its rows keep
+  the `row-exact` and `exact` stated for them.
+- `crit plugins update` leaves a copy that shares code with one the engine changed, and names it. It replaced the model
+  techniques beside a changed model-template, whose names they import, and the engine no longer loaded. `crit plugins
+  add --update` for the changed plugins, then `crit plugins update`, brings such an engine to the library.
+- An attempt settled without proof that its processes were gone is settled again once they are (`crit run ... settle`,
+  the same outcome with `cleanup_settled` true), and `crit run ... next` names that. It could not be: its candidate
+  stayed open, `next` named a seal that was then refused, and the run could not be resumed.
+- `crit run ... plan` takes a parent whose Eval stopped once it is sealed, whatever closed it. It asked for the Eval's
+  resume unless the seal said `eval_failed`, and a sealed candidate takes none, so the run could not go on.
+- `crit engine upgrade --run` makes the upgrade's candidate. Once crit run had taken its plan it failed on its own
+  proposal, which gave the plan's levers no fate and stated `store_decisions` false. What crit run refuses, plan or
+  proposal, stays beside the package, ready to be completed.
+- `crit engine upgrade --finish` judges an upgrade by its own candidates: each upgrade has an id, in the engine's log
+  and in its plan (`upgrade_id`). It went by the candidate logged at the start, or by the run's newest whose plan names
+  the route. So a failed draft was the upgrade's verdict even where its fix qualified, an upgrade whose plan was refused
+  could be closed by an earlier one's candidate, which declined plugins nobody had tried, and an upgrade from an older
+  version of the route took back what the route had gained since (it is refused now). Asked again, it says how the
+  upgrade ended.
+- A pulled route's run is found by the route and its digest: also after the engine's folder moved, and in a workspace of
+  more than 100 runs.
+
 ## [0.33.0] - 2026-12-22
 
 ### Overview

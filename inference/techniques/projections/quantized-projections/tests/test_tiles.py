@@ -70,22 +70,24 @@ class TileTests(PluginTestCase):
                     m = plugin.load(self.stored(format, n, k), format)
                     self.assertEqual(m.path, "mma")
                     most = plugin.facts()["row_invariance"]["rows"]
-                    self.assertEqual(most, 16 if options.get("decode_activations") == "bf16" else 128)
+                    apart = options.get("decode_activations") == "bf16"   # prompt rows in activations of their own
+                    self.assertEqual((plugin.call_rows(m), most), (64, 64 if apart else 128))
                     x = torch.randn(most, k, generator=self.g).cuda().to(torch.bfloat16)
-                    alone = torch.cat([plugin.matmul(x[r:r + 1].clone(), m, torch.float32,
-                                                     prompt=long_call(x[r:r + 1].clone(), plugin)) for r in range(most)])
-                    for rows in (2, 3, 8, 15, 16, 17, 31, 64, 65, 100, most):
-                        if rows <= most:
-                            self.assertTrue(torch.equal(plugin.matmul(x[:rows], m, torch.float32,
-                                                                      prompt=long_call(x[:rows], plugin)), alone[:rows]),
-                                            (format, options, rows))
+                    alone = torch.cat([plugin.matmul(x[r:r + 1].clone(), m, torch.float32, prompt=False)
+                                       for r in range(most)])
+                    for rows in (2, 3, 8, 15, 16, 17, 31, 33, 64, 65, 100, most):
+                        for prompt in (False,) if apart else (False, True):
+                            if rows <= most:
+                                self.assertTrue(torch.equal(plugin.matmul(x[:rows], m, torch.float32, prompt=prompt),
+                                                            alone[:rows]), (format, options, rows, prompt))
         self.assertIn("prompts:projections", self.registry()["quantized-projections"]["provides"])
 
     def test_a_speed_configuration_s_decode_rows_keep_their_bits_at_every_offset_with_outlier_activations(self):
         """W4A4 matrices decoding 16-bit rows (decode_activations bf16) with pinned prompt GEMMs: a 27B's FP8 head
         (248,320 x 5,120, W8A16), a stacked NVFP4 gate/up with two global scales on blocked scales (W4A16) and a BF16
         96-row matrix; activations with outlier channels and per-row scales, as hidden states have. Every row of a
-        call of k = 1..16 rows at every offset of a 24-row window, into FP32 and BF16, equals the row alone."""
+        call of k = 1..16 rows at every offset of a 24-row window and of longer ones up to 64 rows, into FP32 and BF16,
+        equals the row alone."""
         torch = self.torch
         self.tile_here()
         plugin = self.assemble(options={"decode_activations": "bf16", "prompt_gemm": "pinned"},
@@ -96,20 +98,32 @@ class TileTests(PluginTestCase):
         for format, stored in (("fp8:channel", head), ("nvfp4", gate_up), ("bf16", self.stored("bf16", 96, 5120))):
             m = plugin.load(stored, format)
             self.assertEqual(m.path, "mma")
-            x = torch.randn(24, 5120, generator=self.g)
+            x = torch.randn(70, 5120, generator=self.g)
             x[:, torch.randperm(5120, generator=self.g)[:8]] *= 60.0
-            x = (x * (torch.rand(24, 1, generator=self.g) * 3 + 0.2)).cuda().to(torch.bfloat16)
+            x = (x * (torch.rand(70, 1, generator=self.g) * 3 + 0.2)).cuda().to(torch.bfloat16)
+            calls = [(k, first) for k in range(1, 17) for first in range(0, 24 - k + 1)]
+            calls += [(k, first) for k in (17, 24, 33, 50, 64) for first in (0, 3, 70 - k)]
             for out in (torch.float32, None):
-                alone = torch.cat([plugin.matmul(x[r:r + 1].clone(), m, out,
-                                                 prompt=long_call(x[r:r + 1].clone(), plugin)) for r in range(24)])
-                for k in range(1, 17):
-                    for first in range(0, 24 - k + 1):
-                        if not torch.equal(plugin.matmul(x[first:first + k].clone(), m, out,
-                                                         prompt=long_call(x[first:first + k].clone(), plugin)), alone[first:first + k]):
-                            self.fail(f"{format}: rows {first}..{first + k - 1} of a {k}-row call differ from the "
-                                      f"rows alone ({out or 'default'} out)")
+                alone = torch.cat([plugin.matmul(x[r:r + 1].clone(), m, out, prompt=False) for r in range(70)])
+                for k, first in calls:
+                    if not torch.equal(plugin.matmul(x[first:first + k].clone(), m, out, prompt=False),
+                                       alone[first:first + k]):
+                        self.fail(f"{format}: rows {first}..{first + k - 1} of a {k}-row call differ from the "
+                                  f"rows alone ({out or 'default'} out)")
             del m
-        self.assertEqual(plugin.facts()["row_invariance"], {"rows": 16, "prompt_rows": True, "prompt_exact": False})
+        self.assertEqual(plugin.facts()["row_invariance"], {"rows": 64, "prompt_rows": True, "prompt_exact": False})
+
+    def test_rows_of_another_type_multiply_as_their_bf16_values_on_every_path(self):
+        torch = self.torch
+        self.tile_here()
+        x = torch.randn(80, 1024, generator=self.g).cuda()
+        for options in ({"activations": "bf16"}, {}, {"prompt_gemm": "tile", "gemv": "fp4"}):
+            plugin = self.assemble(options=options, context=OnCuda())["projections"]
+            m = plugin.load(self.stored("nvfp4", 512, 1024), "nvfp4")
+            for rows, prompt in ((40, False), (40, True), (80, True)):
+                want = plugin.matmul(x[:rows].to(torch.bfloat16), m, torch.float32, prompt=prompt)
+                self.assertTrue(torch.equal(plugin.matmul(x[:rows], m, torch.float32, prompt=prompt), want),
+                                (options, rows, prompt))
 
     def test_auto_tile_rows_follow_each_matrix_s_prompt_arithmetic_and_the_facts_take_the_fewest(self):
         self.tile_here()
@@ -119,12 +133,14 @@ class TileTests(PluginTestCase):
         for (format, options), tile in expected.items():
             plugin = self.assemble(options=dict(options), context=OnCuda())["projections"]
             m = plugin.load(self.stored(format, 1024, 1024), format)
-            self.assertEqual((m.tile_rows, plugin.facts()["row_invariance"]["rows"]), (tile, max(16, tile)),
+            self.assertEqual((m.tile_rows, plugin.facts()["row_invariance"]["rows"]), (tile, max(64, tile)),
                              (format, options))
-        mixed = self.assemble(options={"activations": "bf16"}, context=OnCuda())["projections"]
-        mixed.load(self.stored("nvfp4", 1024, 1024), "nvfp4")
-        mixed.load(self.stored("fp8:channel", 1024, 1024), "fp8:channel")
-        self.assertEqual(mixed.facts()["row_invariance"]["rows"], 16)   # the fewest: the FP8 matrix's decode rows
+        mixed = self.assemble(options={"decode_activations": "bf16", "gemv": "auto"}, context=OnCuda())["projections"]
+        tiled = mixed.load(self.stored("nvfp4", 1024, 1024), "nvfp4")
+        dotted = mixed.load(self.stored("fp8:channel", 1024, 1024), "fp8:channel")
+        self.assertEqual((tiled.path, dotted.path), ("mma", "dot"))
+        self.assertEqual((mixed.call_rows(tiled), mixed.call_rows(dotted)), (64, 16))
+        self.assertEqual(mixed.facts()["row_invariance"]["rows"], 16)   # the fewest: the FP8 matrix's
 
     def test_other_models_shapes_keep_rows_and_agree_with_the_prompt_path(self):
         """Shapes of a 33B NVFP4 dense model (hidden 7168) and of a hybrid MoE's dense projections (hidden 2560: FP8
@@ -189,16 +205,20 @@ class TileTests(PluginTestCase):
 
     def test_rows_that_carry_themselves_quantized_multiply_to_the_same_bits_without_the_pre_pass(self):
         """crit_plugins.quantized: rows carrying their FP8 form (as the kernel that made them writes it) go to the
-        tiles as they are, for decode rows and prompt chunks, and those past the tiles to the native GEMM as codes, where
-        activation_form names the form; the outputs are the bits of the same rows without it."""
-        torch = self.torch
+        tiles as they are, for decode rows and prompt chunks, as codes on the FP8 MMA (gemv auto, where the device has
+        it) and those past the tiles to the native GEMM as codes, where activation_form names the form; the outputs are
+        the bits of the same rows without it."""
         self.tile_here()
+        for gemv in ("mma", "auto"):
+            with self.subTest(gemv=gemv):
+                self.carried_rows(self.assemble(options={"gemv": gemv}, context=OnCuda())["projections"])
+
+    def carried_rows(self, plugin):
+        torch = self.torch
         from crit_plugins import quantized
-        plugin = self.assemble(context=OnCuda())["projections"]
         n, k = 1024, 2048
         m = plugin.load(self.stored("fp8:channel", n, k), "fp8:channel")
-        if "fp8_rows" not in getattr(m.mma, "QUANTIZED", ()):
-            self.skipTest("the installed mma-rows takes no quantized rows")
+        decode = {"fp8_rows": "fp8_rows", "fp8_mma": "fp8_codes"}[m.mma_acts["decode"]]
         self.assertIsNone(plugin.activation_form(plugin.load(self.stored("bf16", 96, k), "bf16"), 8, False))
         used = []
         real = self.matrices._carried
@@ -214,7 +234,8 @@ class TileTests(PluginTestCase):
                 form = plugin.activation_form(m, rows, prompt)
                 if form is None:
                     continue
-                self.assertEqual(form, "fp8_codes" if prompt and rows > m.tile_rows else "fp8_rows")
+                native = prompt and rows > m.tile_rows
+                self.assertEqual(form, "fp8_codes" if native else decode)
                 codes = torch.empty(rows, k, dtype=torch.uint8, device="cuda")
                 scale = torch.empty(rows, dtype=torch.float32, device="cuda")
                 m.mma.quantize_fp8_rows(x, codes, scale)
@@ -222,11 +243,62 @@ class TileTests(PluginTestCase):
                 del used[:]
                 carrying = quantized.attach(x.clone(), form, (values, scale))
                 self.assertTrue(torch.equal(plugin.matmul(carrying, m, prompt=prompt), want), (rows, prompt))
-                self.assertTrue(any(used) or form == "fp8_codes", (rows, prompt))
+                self.assertTrue(any(used) or native, (rows, prompt))
                 # the product reads what the rows carry, not the rows
                 other = quantized.attach(x.clone(), form, (torch.zeros_like(values), scale))
                 self.assertFalse(plugin.matmul(other, m, prompt=prompt).any(), (rows, prompt))
-        self.assertEqual(plugin.activation_form(m, 8, False), "fp8_rows")
+        self.assertEqual(plugin.activation_form(m, 8, False), decode)
+
+    def test_the_tiles_finish_gates_and_stream_sums_with_the_separate_calls_bits(self):
+        """projections:fused on mma-rows' tiles: a mix's gates (silu_gates, a matrix padded at load among them) and its
+        gated stream sum in the product's launch, each output the bits of fused-norms' call after the plain product,
+        for every format; prompt rows, other stream counts and the option fusion off take none."""
+        torch = self.torch
+        self.tile_here()
+        from crit_kernels import build as kbuild
+        norms, n, k = kbuild.load("fused-norms"), 1024, 2048
+        for format, options in CASES:
+            plugin = self.assemble(options=options, context=OnCuda())["projections"]
+            m = plugin.load(self.stored(format, n, k), format)
+            if "stream_sum" not in getattr(m.mma, "EPILOGUES", ()):
+                self.skipTest("the installed mma-rows finishes no products")
+            for rows in (1, 5, 16):
+                with self.subTest(format=format, options=options, rows=rows):
+                    x = torch.randn(rows, k, generator=self.g).cuda().to(torch.bfloat16)
+                    plain = plugin.matmul(x, m, prompt=False)
+                    self.assertTrue(plugin.fuses(m, "silu_gates", rows, False))
+                    act, weights = plugin.matmul(x, m, prompt=False, epilogue=("silu_gates", 1000, 4.0, 2.0))
+                    want = norms.silu_gates(plain, 1000, 4.0, 2.0)
+                    self.assertTrue(torch.equal(act, want[0]) and torch.equal(weights, want[1]))
+                    for s in (2, 4):
+                        streams = torch.randn(rows, s, n // s, generator=self.g).cuda().to(torch.bfloat16)
+                        self.assertTrue(plugin.fuses(m, ("stream_sum", s), rows, False))
+                        got = plugin.matmul(x, m, prompt=False, epilogue=("stream_sum", streams, "sigmoid", 1.0 / s))
+                        self.assertTrue(torch.equal(got, norms.stream_sum(streams, plain.view(rows, s, n // s), "sigmoid",
+                                                                          1.0 / s)), s)
+            self.assertFalse(plugin.fuses(m, ("stream_sum", 3), 1, False))
+            self.assertFalse(plugin.fuses(m, "stream_sum", 1, False))   # its streams unsaid
+            self.assertFalse(plugin.fuses(m, "act_mul", 1, False))
+            self.assertFalse(plugin.fuses(m, "silu_gates", 1, True))
+            with self.assertRaisesRegex(Exception, "fus"):
+                plugin.matmul(x, m, prompt=True, epilogue=("silu_gates", 1000, 4.0, 2.0))
+        off = self.assemble(options={"fusion": "off"}, context=OnCuda())["projections"]
+        self.assertFalse(off.fuses(off.load(self.stored("fp8:channel", 64, 128), "fp8:channel"), "silu_gates", 1, False))
+
+    def test_a_pre_pass_is_named_where_the_tile_does_not_quantize_the_rows_itself(self):
+        """prepass (what a neighbour's launch can save a product): a quantized matrix's decode rows where the tile
+        leaves them to the pre-pass, none where it quantizes them, none for rows multiplied as they are."""
+        self.tile_here()
+        plugin = self.assemble(context=OnCuda())["projections"]
+        quantized = plugin.load(self.stored("fp8:channel", 64, 128), "fp8:channel")
+        plain = plugin.load(self.stored("bf16", 96, 128), "bf16")
+        if not hasattr(quantized.mma, "owns_rows"):
+            self.skipTest("the installed mma-rows quantizes by a pre-pass alone")
+        for owns in (False, True):
+            with patch.object(quantized.mma, "owns_rows", lambda *call: owns):
+                self.assertEqual(plugin.prepass(quantized, 4, False), not owns)
+                self.assertTrue(plugin.prepass(quantized, 40, True))   # a prompt's rows: the pre-pass
+                self.assertFalse(plugin.prepass(plain, 4, False))
 
     def test_fp8_prompt_rows_with_16_bit_activations_multiply_the_exact_weights(self):
         """fp8_activations bf16 (W8A16): the E4M3 weights widened exactly to BF16, FP32 sums, the row scale after, on
@@ -279,15 +351,16 @@ class TileTests(PluginTestCase):
 
     def test_a_weight_only_matrix_s_prompt_decoder_is_compiled_at_load(self):
         """The Triton decoder its prompt rows past the tile use runs once at load: a first prompt there pays no
-        compile, and a captured prompt chunk can hold it."""
+        compile."""
         torch = self.torch
         if self.nvfp4.rows_kernel() is None:
             self.skipTest("the Triton decoder comes with decode-gemv, not here")
         for prompt, dtype in (("bf16", torch.bfloat16), ("fp16_acc", torch.float16)):
-            self.nvfp4._WARM.discard(("decode", dtype))
             plugin = self.assemble(options={"activations": "bf16", "prompt": prompt}, context=OnCuda())["projections"]
-            plugin.load(self.stored("nvfp4", 512, 1024), "nvfp4")
-            self.assertIn(("decode", dtype), self.nvfp4._WARM, prompt)
+            with patch.object(self.nvfp4, "decode", wraps=self.nvfp4.decode) as decode, \
+                    patch.object(self.matrices, "_WARMED", set()):   # whatever another test loaded
+                plugin.load(self.stored("nvfp4", 512, 1024), "nvfp4")
+            self.assertIn(dtype, {call.args[3].dtype for call in decode.call_args_list}, prompt)
 
     def test_after_load_no_request_compiles_a_triton_kernel(self):
         """Every path's Triton kernels (prompt decoders, fixed-tile prompt GEMM, Triton GEMV) are compiled at load for

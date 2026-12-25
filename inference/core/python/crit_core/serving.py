@@ -124,7 +124,7 @@ REOPEN_STEP = 16
 # engine built from plugins (crit_plugins.Assembly.facts), so a client sees which ones the loaded engine runs.
 # decode_via_prompt: a score may decode its continuation through the model's prompt arithmetic (crit smoke tells a
 # decode gap's rounding from a fault by it); prefill_continuation: a score may take its continuation rows from one
-# prefill chunked as that decode runs (crit smoke compares the two). plain_steps: the paths (rounds, prompts) the
+# prefill chunked as that decode runs (crit smoke compares the two). plain_steps: the paths (rounds, prompts, canvases) the
 # model runs through step() instead of a captured graph, each with the driver's reasons (a fallback, as a kernel's).
 ENGINE_FACTS = ("speculative", "plain", "draft_width", "bytes_per_pass", "host_bytes_per_pass", "draft_bytes_per_step",
                 "draft_ms", "kv_bytes_per_token", "prompt_activations", "prompt_cache", "plugins", "kernels", "matrices",
@@ -137,7 +137,9 @@ DRAFT_FACTS = ("accepted", "drafted", "verify_ms", "draft_ms")
 EXPERT_FACTS = ("expert_reads", "expert_hits")
 # and, of a request that carried a predicted reply, the drafts that came from it and those the target accepted.
 PREDICTION_FACTS = ("prediction_drafted", "prediction_accepted")
-REQUEST_FACTS = DRAFT_FACTS + EXPERT_FACTS + PREDICTION_FACTS
+# and, of a model that writes canvases, the passes each canvas took.
+PASS_FACTS = ("passes",)
+REQUEST_FACTS = DRAFT_FACTS + EXPERT_FACTS + PREDICTION_FACTS + PASS_FACTS
 # The activation formats crit-eval prices a quantized matrix group's prompt GEMMs at (its ceiling.ACTIVATIONS).
 PROMPT_ACTIVATIONS = ("bf16", "fp16_acc", "fp8", "stored")
 TOP_LOGPROBS = 20  # the most alternatives per token a request asks for (OpenAI's top_logprobs range)
@@ -237,11 +239,12 @@ def kept_special_ids(text, tool_format=None):
 
 def forces_calls(text, tool_format=None):
     """Whether ResidentChat can force calls (chat-tool-choice-v1) in the package's `tool_format`, else the format the
-    model's chat template teaches: it writes grammars for the formats crit registers, and only when the tokenizer
-    spells their markers as text, since a grammar cannot write a special token."""
+    model's chat template teaches: it writes grammars for formats crit registers, those that have one, and only when
+    the tokenizer spells their markers as text, since a grammar cannot write a special token."""
     from crit_core.text.tools import FORMATS, format_markers
     format = tool_format if tool_format is not None else template_tool_format(text)
-    return isinstance(format, str) and format in FORMATS and not special_marker_ids(text, format_markers(format))
+    return (isinstance(format, str) and format in FORMATS and FORMATS[format][5] is not None
+            and not special_marker_ids(text, format_markers(format)))
 
 
 def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=None, images=False, concurrent=False,
@@ -322,7 +325,7 @@ def engine_facts(engine):
             # The paths the model runs through step() on a GPU, where a captured graph would (crit_plugins.policy
             # PLAIN_PATHS), each with the driver's reasons: a fallback, which crit run's serve check refuses unplanned.
             if isinstance(value, dict) and value and all(
-                    k in ("rounds", "prompts") and isinstance(v, list) and v and all(isinstance(r, str) for r in v)
+                    k in ("rounds", "prompts", "canvases") and isinstance(v, list) and v and all(isinstance(r, str) for r in v)
                     for k, v in value.items()):
                 out[key] = {k: list(v) for k, v in value.items()}
         elif key == "exactness":
@@ -740,8 +743,9 @@ class ResidentChat:
         ByteGrammar::load(artifact) masking every position, a stop token only where the grammar is complete), so the
         reply is the calls; one with `constraints` takes the request's response_format as constraint, {"type":
         "json_object"} or a json_schema or grammar type with its compiled "grammar" (docs/SERVING.md). timing may add accepted (drafts accepted in each round), verify_ms and
-        draft_ms (device time in verify passes and draft steps), and expert_reads and expert_hits (the decode's routed
-        expert reads and those the device's expert cache served), which crit serve reports in its telemetry."""
+        draft_ms (device time in verify passes and draft steps), expert_reads and expert_hits (the decode's routed
+        expert reads and those the device's expert cache served), and passes (the passes each canvas of a model that
+        writes canvases took), which crit serve reports in its telemetry."""
         raise NotImplementedError
 
     def score_tokens(self, ids, continuation, top_k, cancelled, prompt_rows):
@@ -1183,21 +1187,27 @@ class ResidentChat:
             content, calls = reply.finish(cut=len(tokens) >= output_tokens or looped())
             pieces = [content]
         n = len(tokens)
-        decode = timing.get("decode_tokens", n - 1)
+        # A model that writes canvases computes every token after the prefill, the first one too, and its rounds are the
+        # passes over its canvases.
+        passes = [int(p) for p in timing.get("passes") or ()]
+        most = n if passes else n - 1
+        decode = timing.get("decode_tokens", most)
         telemetry = {"prompt_tokens": prompt_tokens, "output_tokens": n,
                      "prefill_tokens": int(timing.get("prefill_tokens", prompt_tokens)), "prefill_ms": timing["prefill_ms"],
-                     "decode_tokens": min(int(decode), n - 1) if n > 1 else None,
-                     "decode_ms": timing["decode_ms"] if n > 1 else None,
+                     "decode_tokens": min(int(decode), most) if most > 0 else None,
+                     "decode_ms": timing["decode_ms"] if most > 0 else None,
                      "ttft_ms": timing["first_token_ms"], "missing": {}}
-        if n <= 1:
+        if most <= 0:
             telemetry["missing"]["decode"] = "the reply has a single token"
+        elif passes:
+            telemetry.update(decode_rounds=sum(passes), passes=passes)
         elif timing.get("rounds"):
             telemetry["decode_rounds"] = min(int(timing["rounds"]), n)
             if isinstance(timing.get("accepted"), list) and len(timing["accepted"]) == telemetry["decode_rounds"]:
                 telemetry["accepted"] = [int(a) for a in timing["accepted"]]
                 if isinstance(timing.get("drafted"), list) and len(timing["drafted"]) == len(telemetry["accepted"]):
                     telemetry["drafted"] = [int(d) for d in timing["drafted"]]
-        if n > 1:
+        if most > 0:
             telemetry.update({key: float(timing[key]) for key in ("verify_ms", "draft_ms")
                               if isinstance(timing.get(key), (int, float)) and not isinstance(timing[key], bool)})
             # The decode's routed expert reads and those the device's expert cache served (Eval's memory tiers).

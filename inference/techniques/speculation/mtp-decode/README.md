@@ -1,11 +1,10 @@
-# Copy proposals and complete greedy speculative execution
+# Copy proposals and the greedy verify of a speculative round
 
-Propose draft tokens by copying continuations of repeated token windows, verify
-them against the target with greedy acceptance, and repair state so only accepted
-tokens are published. The entry also supplies a native greedy loop, a
-distribution-preserving sampled loop and adaptive draft budgets. The legacy
-`mtp-decode` ID is kept for compatibility; there are no learned multi-token
-predictor heads or trained draft models here.
+Propose draft tokens by copying continuations of repeated token windows, verify them against the target with greedy
+acceptance, and repair state so only accepted tokens are published. The entry supplies the host reference of both, and
+the plugin that drafts copies and verifies chains on the device inside captured rounds. Despite its ID the entry holds
+no learned multi-token predictor head and no trained draft model (a checkpoint's own MTP layer is the model plugin's
+draft head, which this plugin's `override` option can draft with).
 
 ## When to use it
 
@@ -54,24 +53,25 @@ conditioned on rejected tokens are discarded.
 The plugin's device form (`draft:device`, [device_drafts.py](code/device_drafts.py)) keeps each round slot's tokens
 (prompt and outputs, the pending token last) in a ring on the device and computes `PromptCopyIndex.propose_matched`'s
 copy for every row at once in torch: the longest continuation of the context's last `window` tokens among their 64 most
-recent occurrences (outputs needing `history_window` matching tokens), the most recent of equally long ones, and how
-far back the match goes, over the ring's last `capacity - (widest + 1)` positions (a round's commit writes up to
-`widest + 1` positions past its frontier, and fewer again after a truncation, never into the searched span). A slot's history starts at `seed(slot, tokens)` (the prompt and the first output token),
-which the model calls after the round driver binds the slot. `commit_round` writes the round's emitted tokens into the ring from the device's counts, so
-copies need no host between rounds (Core's native rounds). The copies equal the host index's wherever the sequence
-fits that span (`capacity`, default 16,384 tokens). Without `override` (0, the default) the plugin proposes copies alone and never asks the model's draft head: a
-checkpoint's draft layer is not used at all, so a model plugin that loads one refuses this selection
-(`uses_head` is False). For the draft layer's chain alone select `greedy-head-drafter`. With `override` the model's draft head drafts the chain
-(`head_chain`) and a copy matching at least `override` tokens replaces its first drafts. The override is a bet that
-the copy is right where the head is not: a short match occurs by chance in a long context (a few common tokens recur
-throughout code, markup and prose), and the copy then replaces drafts the head had right, so a round that would have
-accepted its whole chain accepts nothing. Measure the threshold, never guess it: serve the engine with the override
-off and at a few lengths on prompts long enough to repeat themselves (`crit run ... ablate --data EVAL_DATA --set
-mtp-decode.override=N`, whose Eval cases include long tool-call and agent prompts) and keep the one that pays there
-and on the held-out prompts. A copied draft is drawn from no
-law: in sampled rounds its column's law is cleared and the verify takes the target's own draw there.
-[device_verify.py](code/device_verify.py) is this entry's verify for every row of a round (chain-verifier's
-`verify:device`): it writes each row's emitted tokens and counts, and the round driver advances its own state.
+recent occurrences (outputs needing `history_window` matching tokens), the most recent of equally long ones, and how far
+back the match goes, over the ring's last `capacity - (widest + 1)` positions (a round's commit writes up to `widest +
+1` positions past its frontier, and fewer again after a truncation, never into the searched span). A slot's history
+starts at `seed(slot, tokens)` (the prompt and the first output token), which the model calls after the round driver
+binds the slot. `commit_round` writes the round's emitted tokens into the ring from the device's counts, so copies need
+no host between rounds (Core's native rounds). The copies equal the host index's wherever the sequence fits that span
+(`capacity`, default 16,384 tokens). Without `override` (0, the default) the plugin proposes copies alone and never asks
+the model's draft head: a checkpoint's draft layer is not used at all, so a model plugin that loads one refuses this
+selection (`uses_head` is False). For the draft layer's chain alone select `greedy-head-drafter`. With `override` the
+model's draft head drafts the chain (`head_chain`) and a copy matching at least `override` tokens replaces its first
+drafts. The override is a bet that the copy is right where the head is not: a short match occurs by chance in a long
+context (a few common tokens recur throughout code, markup and prose), and the copy then replaces drafts the head had
+right, so a round that would have accepted its whole chain accepts nothing. Measure the threshold, never guess it: serve
+the engine with the override off and at a few lengths on prompts long enough to repeat themselves (`crit run ... ablate
+--data EVAL_DATA --set mtp-decode.override=N`, whose Eval cases include long tool-call and agent prompts) and keep the
+one that pays there and on the held-out prompts. A copied draft is drawn from no law: in sampled rounds its column's law
+is cleared and the verify takes the target's own draw there. [device_verify.py](code/device_verify.py) is this entry's
+verify for every row of a round (chain-verifier's `verify:device`): it writes each row's emitted tokens and counts, and
+the round driver advances its own state.
 
 ## A predicted reply
 
@@ -103,8 +103,10 @@ five more).
 
 | File | Supplies |
 | --- | --- |
-| [prompt_copy.py](code/prompt_copy.py) | `PromptCopyIndex`, `CopyBatch`, `propose_batch` (charges `requests * (shared_width + 1)` target positions, drafts stay ragged) |
+| [prompt_copy.py](code/prompt_copy.py) | `PromptCopyIndex`, `CopyBatch`, `propose_batch` (charges `requests * (shared_width + 1)` target positions, drafts stay ragged), `hold_prediction`, `RecallStore` |
 | [implementation.py](code/implementation.py) | `verify`, `CommitPlan`, `commit(plan, apply)` |
+| [device_drafts.py](code/device_drafts.py) | The device form's drafts: `head_chain`, `HistoryCopies`, `override` |
+| [device_verify.py](code/device_verify.py) | `accept_chain`: `verify` for every row of a captured round |
 
 ## What the engine supplies
 
@@ -160,23 +162,22 @@ the column count break near ties. See
 Measure `(proposal + verification + repair + publication) / emitted tokens`. For
 MoE targets streaming experts from host memory, verification loads the union of
 the drafts' experts, so rejected drafts add transfer time. Zero draft budget is
-ordinary decoding. Target forks add their real KV/logit/state cost (a shared
-partial KV page may need COW space).
+ordinary decoding.
 
 Python fixtures (`tests/test_reusable_techniques.py`, `tests/test_techniques.py`)
-cover proposals and verification on synthetic targets: trained-model quality, device
-completion and performance are unqualified. The approach follows
+cover proposals and verification on synthetic targets, and the plugin's own tests
+([tests](tests)) its device form in captured rounds; neither measures acceptance on a
+trained model. The approach follows
 [Leviathan, Kalman and Matias](https://arxiv.org/abs/2211.17192).
 
 ## Sampled requests
 
-A sampled request's drafts are verified by rejection sampling: accept draft `x` at position `i` with probability
-`min(1, p_i[x] / q_i[x])`, on rejection draw the correction from the normalized `max(p_i - q_i, 0)`, and after
-all accepts draw a bonus. This preserves the target distribution, not the seeded token sequence.
-[token-sampling](../../sampling/token-sampling/README.md) supplies the predictions under which the greedy accept rule is this
-rule, on the device and in its Python mirror; [device-speculative-round](../device-speculative-round/README.md)'s
-Core's round driver's width policy `rate` (`crit_plugins.rounds`) chooses the draft width per round from measured
-acceptance, and
+A sampled request's drafts are verified by rejection sampling: accept draft `x` at position `i` with probability `min(1,
+p_i[x] / q_i[x])`, on rejection draw the correction from the normalized `max(p_i - q_i, 0)`, and after all accepts draw
+a bonus. This preserves the target distribution, not the seeded token sequence.
+[token-sampling](../../sampling/token-sampling/README.md) supplies the predictions under which the greedy accept rule is
+this rule, on the device and in its Python mirror; Core's round driver's width policy `rate` (`crit_plugins.rounds`)
+chooses the draft width per round from measured acceptance, and
 [hidden-state-drafters](../hidden-state-drafters/README.md)' confidence cuts shorten a draft by its drafter's own
 confidence.
 

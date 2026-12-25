@@ -33,6 +33,5 @@ drafter's logits, next row and greedy chain from the same target keys, values an
 and under another spelling its layout's `names` map back; the engine finds the folder beside the checkpoint and plans
 it as its draft head; on a GPU drafting from it replies the plain greedy tokens.
 
-Promoted from the 2026-11-25 Gemma 4 build's engine (the 2026-11-24 build wrote the same), reworked to the library's
-standard: the folder comes from the models core (it was a path in the engine's layout), its byte counts from the
-formats' sizes (they were ratios), its arithmetic one function for the device head and the reference.
+The folder comes from the models core, its byte counts from the formats' sizes, and its arithmetic is one function for the
+device head and the reference.

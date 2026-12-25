@@ -172,6 +172,9 @@ class _Runtime(_Requests):
                              cancelled, None, decode_via_prompt, priority)
         if replay is not None:
             raise NativeError("a replay is its own continuation: it takes no constraint or inputs")
+        if constraint is not None and self.facts.get("constraints") is False:
+            raise NativeError("the engine writes its replies in canvases, tokens computed together: it takes no "
+                              "constraint, which follows a reply token by token")
         holder = _Attached(None if constraint is None else self._matcher(constraint), inputs, prompt_cache, prediction)
         stopped = cancelled
         try:
@@ -546,11 +549,11 @@ def core_source():
 
 def source_digest(core):
     """The source stamp of Core's source folder `core`, as CMakeLists.txt computes it into the library: SHA-256 of the
-    lines "PATH SHA256" (each ending in a newline) of every file under STEP_SOURCE_FOLDERS and of STEP_SOURCE_FILES,
-    by relative path, sorted."""
+    lines "PATH SHA256" (each ending in a newline) of every file under STEP_SOURCE_FOLDERS but their documentation
+    (*.md, which no build reads) and of STEP_SOURCE_FILES, by relative path, sorted."""
     core = Path(core)
     paths = [f.relative_to(core).as_posix() for folder in STEP_SOURCE_FOLDERS for f in (core / folder).rglob("*")
-             if f.is_file()] + list(STEP_SOURCE_FILES)
+             if f.is_file() and f.suffix != ".md"] + list(STEP_SOURCE_FILES)
     lines = "".join(f"{path} {hashlib.sha256((core / path).read_bytes()).hexdigest()}\n" for path in sorted(paths))
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
@@ -667,7 +670,7 @@ class _StepCallbacks(ctypes.Structure):
 
 
 _LAUNCH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)
-_WAIT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+_WAIT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)   # StepRounds' wait and running
 _LAUNCH_PACKED = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
                                   ctypes.c_uint32)
 
@@ -681,7 +684,8 @@ class _StepRounds(ctypes.Structure):
                 ("logprobs", ctypes.c_void_p), ("top_ids", ctypes.c_void_p), ("top_logprobs", ctypes.c_void_p),
                 ("top", ctypes.c_uint32), ("boundary", ctypes.POINTER(ctypes.c_uint32)), ("masks", ctypes.c_uint32),
                 ("buckets", ctypes.POINTER(ctypes.c_int32)), ("max_buckets", ctypes.c_uint32),
-                ("launch_packed", _LAUNCH_PACKED)]
+                ("launch_packed", _LAUNCH_PACKED), ("number", ctypes.POINTER(ctypes.c_uint64)),
+                ("half_bytes", ctypes.c_uint64), ("running", _WAIT), ("ahead", ctypes.c_uint32)]
 
 
 class NativeRounds:
@@ -724,23 +728,36 @@ class NativeRounds:
     Packed rounds (ragged verify, crit_plugins.rounds): `buckets` the address of the engine's int32 array of max_rows
     entries, read with the widths before each round: r rows run the packed round buckets[r - 1] (an index below
     max_buckets) through launch_packed(user, rows, width, logprobs, bucket), -1 the rectangular one through launch.
-    cuda()'s packed_graphs ({logprobs: {(rows, width, bucket): CUgraphExec}}) registers them."""
+    cuda()'s packed_graphs ({logprobs: {(rows, width, bucket): CUgraphExec}}) registers them.
+
+    Numbered results (`number` an address, 0: none; crit_plugins.round_results writes them): the block and the
+    log-probability buffers lie in two halves of host memory, `half_bytes` apart, and each round writes into the half
+    its number's parity names, then its number into the first of that half's own words (`number`: the first half's),
+    beside the round's times on the device (StepRounds::number). Core waits for the number instead of the stream, with
+    running(user) (1: the rounds' stream has work left, 0: none, negative: it failed) asked while one is overdue.
+    `ahead`: Core may launch the rows' next round before the one it waits for ends (StepRounds::ahead says when it
+    does), and calls the model's commit() only after a round that ran a constrained row; launched_ahead counts those
+    rounds."""
 
     def __init__(self, launch, wait, user, block, row_stride, entry_bytes, max_rows, widths, widest, keep=(),
                  telemetry=0, counters=0, logprobs=0, top_ids=0, top_logprobs=0, top=0, stage=None, buckets=0,
-                 max_buckets=0, launch_packed=None):
+                 max_buckets=0, launch_packed=None, number=0, half_bytes=0, running=None, ahead=False):
         if entry_bytes not in (4, 8) or max_rows < 1 or not widths or widest < 0:
             raise ValueError("native rounds: entries of 4 or 8 bytes, the widths' array and the widest round")
         if top and not (logprobs and top_ids and top_logprobs):
             raise ValueError("native rounds that rank alternatives give their log-probabilities, ids and values")
         if telemetry and (telemetry < 3 + widest + 1 or telemetry + 1 + counters > row_stride):
             raise ValueError("native rounds: the words lie past the widest round's tokens and inside the block's rows")
+        if ahead and not number or number and not (half_bytes and running is not None):
+            raise ValueError("native rounds that number their results give half_bytes and running; rounds launched "
+                             "ahead number theirs")
         self._widths = ctypes.cast(int(widths), ctypes.POINTER(ctypes.c_int32))
         self._slots = (ctypes.c_uint64 * max_rows)()
         self._last = (ctypes.c_uint32 * 3)()
-        self._runs = (ctypes.c_uint64 * 3)()
+        self._runs = (ctypes.c_uint64 * 4)()
         self._boundary = (ctypes.c_uint32 * 1)()
         self._launch, self._wait, self._keep, self._launch_packed = launch, wait, keep, launch_packed
+        self._running = running if running is not None else _WAIT()
         if bool(buckets) != bool(launch_packed is not None and max_buckets):
             raise ValueError("native packed rounds give their buckets' array, its bucket count and launch_packed")
         self._buckets = ctypes.cast(int(buckets), ctypes.POINTER(ctypes.c_int32)) if buckets else None
@@ -748,12 +765,15 @@ class NativeRounds:
                                   int(counters), int(widest), self._widths, self._slots, self._last, self._runs,
                                   int(logprobs or 0), int(top_ids or 0), int(top_logprobs or 0), int(top),
                                   self._boundary, 1 if stage is not None else 0, self._buckets, int(max_buckets),
-                                  launch_packed if launch_packed is not None else _LAUNCH_PACKED())
+                                  launch_packed if launch_packed is not None else _LAUNCH_PACKED(),
+                                  ctypes.cast(int(number), ctypes.POINTER(ctypes.c_uint64)) if number else None,
+                                  int(half_bytes), self._running, 1 if ahead else 0)
         self.max_rows, self._handles, self._close = max_rows, {}, None
         self._reopen = self._closer = None
         self.stage = stage
-        # The result block as Core reads it, for a constrained slot's token (emitted).
-        self._block = ctypes.cast(int(block), ctypes.POINTER(ctypes.c_int64 if entry_bytes == 8 else ctypes.c_int32))
+        # The result block as Core reads it, for a constrained slot's token (emitted), in each half.
+        entries = ctypes.POINTER(ctypes.c_int64 if entry_bytes == 8 else ctypes.c_int32)
+        self._blocks = [ctypes.cast(int(block) + half * int(half_bytes), entries) for half in range(2 if number else 1)]
         self._stride = int(row_stride)
         # The slots the captures of these rounds called (the round driver's): Core's loader counts a request's native
         # rounds as calls of them, as it counts a Python replay.
@@ -803,10 +823,15 @@ class NativeRounds:
         """(native rounds Core ran, the rows they ran, the rounds of them in the log-probability form)."""
         return int(self._runs[0]), int(self._runs[1]), int(self._runs[2])
 
+    @property
+    def launched_ahead(self):
+        """The native rounds Core launched before the round it waited for had ended."""
+        return int(self._runs[3])
+
     @classmethod
     def cuda(cls, library, stream, graphs, block, row_stride, entry_bytes, max_rows, max_width, widths, widest,
              telemetry=0, counters=0, logprobs=0, top_ids=0, top_logprobs=0, top=0, logprob_graphs=None, stage=None,
-             packed_graphs=None, buckets=0, max_buckets=0):
+             packed_graphs=None, buckets=0, max_buckets=0, number=0, half_bytes=0, ahead=False):
         lib = ctypes.CDLL(str(Path(library).resolve()))
         lib.crit_rounds_cuda_open.restype = ctypes.c_void_p
         lib.crit_rounds_cuda_open.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64),
@@ -832,6 +857,7 @@ class NativeRounds:
         user, tables = opened(graphs, logprob_graphs)
         launch = _LAUNCH(ctypes.cast(lib.crit_rounds_cuda_launch, ctypes.c_void_p).value)
         wait = _WAIT(ctypes.cast(lib.crit_rounds_cuda_wait, ctypes.c_void_p).value)
+        running = _WAIT(ctypes.cast(lib.crit_rounds_cuda_running, ctypes.c_void_p).value)
         packed, launch_packed = (), None
         if packed_graphs:
             def bucket_table(found):
@@ -856,7 +882,7 @@ class NativeRounds:
                      keep=(lib, tables, packed), telemetry=telemetry, counters=counters, logprobs=logprobs,
                      top_ids=top_ids, top_logprobs=top_logprobs, top=top, stage=stage,
                      buckets=buckets if packed_graphs else 0, max_buckets=max_buckets if packed_graphs else 0,
-                     launch_packed=launch_packed)
+                     launch_packed=launch_packed, number=number, half_bytes=half_bytes, running=running, ahead=ahead)
         rounds._closer = lambda user: (lambda: lib.crit_rounds_cuda_close(user))
         rounds._close = rounds._closer(user)
         if not packed_graphs:   # reopen(): rectangular rounds only
@@ -879,8 +905,10 @@ class NativeRounds:
 
     def emitted(self, slot):
         """The tokens the last round emitted in `slot`, from its result block."""
-        at = slot * self._stride
-        return [int(self._block[at + 3 + t]) for t in range(int(self._block[at]))]
+        block, at = self._blocks[0], slot * self._stride
+        if len(self._blocks) == 2 and self.struct.number[self.struct.half_bytes // 8] > self.struct.number[0]:
+            block = self._blocks[1]
+        return [int(block[at + 3 + t]) for t in range(int(block[at]))]
 
     @property
     def last(self):
@@ -922,7 +950,9 @@ StepRow = namedtuple("StepRow", "session prefill_tokens output_tokens token_work
 # and "prefill_pass_steps" may work on a span of the prompt over several steps (layer by layer, say) and report no
 # prompt token consumed until the pass ends: each such step reports the span as pass_tokens, the step that ends the
 # pass reports its tokens as prompt_tokens (they may exceed that step's grant by the pass), and Core fails an engine
-# whose row passes more than prefill_pass_steps steps in a row.
+# whose row passes more than prefill_pass_steps steps in a row. A model whose info() gives "decode_pass_steps" may
+# report a decode row with no tokens for that many steps in a row (the passes over a canvas of output tokens) and their
+# tokens together in the step that ends them; the request's facts list the steps each took ("passes").
 StepResult = namedtuple("StepResult",
                         "prompt_tokens tokens prefill_complete reused_prompt_tokens token_work logprobs drafted "
                         "pass_tokens",
@@ -1071,11 +1101,15 @@ class StepEngine(_Runtime):
         info()                 facts as a Python engine's (implementation, stop_tokens, sampling, speculative, replay,
                                ...) plus Core's settings: "vocabulary" and "context" (required), "max_concurrency",
                                "max_pending", "max_batch_tokens", "prefill_chunk", "prefill_pass_tokens" and
-                               "prefill_pass_steps" (prefill passes: StepResult), "batch_policy", "max_row_tokens",
-                               "token_logprobs", "max_top_logprobs", "scoring" (STEP_SETTINGS)
+                               "prefill_pass_steps" (prefill passes: StepResult), "decode_pass_steps" (decode
+                               passes: StepResult), "batch_policy", "max_row_tokens",
+                               "token_logprobs", "max_top_logprobs", "scoring" (STEP_SETTINGS);
+                               "constraints" false: a model whose rows take no allowed set (StepRow.allowed), of
+                               which generate() refuses a constraint
         open(request)          a session for a StepRequest
         step(rows)             one StepResult per StepRow, computed together
-        commit(decisions)      optional: Core's StepDecision per row of the last step
+        commit(decisions)      optional: Core's StepDecision per row of the last step (of a native round's rows only
+                               where it matters: NativeRounds)
         retire(session, finish) optional: "length", "stop", "cancelled", "failed" or "preempted"
         pressure(open), held(session)  with "replay_exact" (preemption by replay, core/src/runtime/README.md): the
                                bytes the model lacks for the next step of `open`, (session, tokens its sequence
@@ -1159,7 +1193,7 @@ class StepEngine(_Runtime):
         library = library or step_library()
         if not library:
             raise NativeError("Core's runtime is its crit_core_steps library, which is not built: run `crit core build`, "
-                              f"or build Core (core/README.md) and set {STEP_LIBRARY} to the "
+                              f"or build Core (inference/core/README.md) and set {STEP_LIBRARY} to the "
                               "library")
         self._load(library)
         self.library, self.path = self.path, None   # Eval takes it from the facts' native_libraries
@@ -1606,37 +1640,39 @@ class StepEngine(_Runtime):
             rounds.ask_step()
 
     def telemetry(self):
-        """The engine's work so far, for crit serve's /health and Eval (docs/PLUGINS.md): what its plugins report
-        (the assembly's telemetry(), crit_plugins.Assembly) and Core's own counters ("core": steps and rows, native
-        rounds included, the native rounds alone, those of them in the log-probability form, the prompt tokens the
-        steps computed and their rows consumed ("prompt_tokens": a caller reads a prefill's rate from it while the
-        request runs; a prefill pass's tokens count in the step that ends the pass, and "pass_steps" are the steps
-        in which a row worked on a pass and consumed nothing), and the seconds the Python steps took, the model's
-        step included). A probed engine (STEP_PROBE) adds "probe": per kind of step
-        ("prompt": any row prefills, else "decode") the steps probed, the slowest one's seconds with its device work
-        finished and its parts ("slowest_parts": the host seconds of its begin frames and of the model's step, and
-        what was left, its end frames with the device work still queued), the least free device memory at a step's peak (torch's reservations; CUDA only), the device
-        allocations the steps made and the most one made ("allocations", "most_allocations": 0 for steps that only
-        replay captured graphs; CUDA only), and "recent": the
-        last PROBE_RECENT steps' [seconds, free bytes at the peak or None, the bytes outside the engine then or None
-        (crit_plugins.memory's other(): the driver, other programs)], so a caller can judge the steps of one request
-        (those past the count it read before) by the engine's memory alone. Probing waits
-        on the device at every step's start and end, so only checks turn it on; Core's native rounds are not probed.
-        It may run on another thread while the engine steps (docs/PLUGINS.md, Facts and telemetry: a plugin's
-        telemetry() reads its counters and does not wait on the device)."""
+        """The engine's work so far, for crit serve's /health and Eval (docs/PLUGINS.md): what its plugins report (the
+        assembly's telemetry(), crit_plugins.Assembly) and Core's own counters ("core": steps and rows, native rounds
+        included, the native rounds alone, those of them in the log-probability form and those launched ahead of the
+        round Core waited for ("native_rounds_ahead"), the prompt tokens the steps computed and their rows consumed
+        ("prompt_tokens": a caller reads a prefill's rate from it while the request runs; a prefill pass's tokens count
+        in the step that ends the pass, and "pass_steps" are the steps in which a row worked on a pass and consumed
+        nothing), and the seconds the Python steps took, the model's step included). A probed engine (STEP_PROBE) adds
+        "probe": per kind of step ("prompt": any row prefills, else "decode") the steps probed, the slowest one's
+        seconds with its device work finished and its parts ("slowest_parts": the host seconds of its begin frames and
+        of the model's step, and what was left, its end frames with the device work still queued), the least free device
+        memory at a step's peak (torch's reservations; CUDA only), the device allocations the steps made and the most
+        one made ("allocations", "most_allocations": 0 for steps that only replay captured graphs; CUDA only), and
+        "recent": the last PROBE_RECENT steps' [seconds, free bytes at the peak or None, the bytes outside the engine
+        then or None (crit_plugins.memory's other(): the driver, other programs)], so a caller can judge the steps of
+        one request (those past the count it read before) by the engine's memory alone. Probing waits on the device at
+        every step's start and end, so only checks turn it on; Core's native rounds are not probed. It may run on
+        another thread while the engine steps (docs/PLUGINS.md, Facts and telemetry: a plugin's telemetry() reads its
+        counters and does not wait on the device)."""
         with self._scope():
             found = dict(self._telemetry() or {}) if self._telemetry is not None else {}
         counted = self._counted
-        native = self.rounds.runs if getattr(self, "rounds", None) is not None else (0, 0, 0)
+        rounds = getattr(self, "rounds", None)
+        native, ahead = (rounds.runs, rounds.launched_ahead) if rounds is not None else ((0, 0, 0), 0)
         found["core"] = {**(found.get("core") or {}), "steps": counted["steps"] + native[0],
                          "rows": counted["rows"] + native[1], "native_rounds": native[0],
-                         "native_logprob_rounds": native[2], "prompt_tokens": counted["prompt_tokens"],
+                         "native_logprob_rounds": native[2], "native_rounds_ahead": ahead,
+                         "prompt_tokens": counted["prompt_tokens"],
                          "pass_steps": counted["pass_steps"],
                          "step_seconds": round(counted["step_s"], 6)}
-        if getattr(getattr(self, "rounds", None), "later", None) is not None:
+        if getattr(rounds, "later", None) is not None:
             # rounds whose graphs are captured after the engine opened: held (every decode step through step())
             # until all are
-            found["core"]["rounds_held"] = bool(self.rounds.held)
+            found["core"]["rounds_held"] = bool(rounds.held)
         if counted.get("nonfinite_requests"):   # requests failed for logits that were not finite
             found["core"]["nonfinite_requests"] = counted["nonfinite_requests"]
         if counted.get("drafts"):   # the drafting of the requests served so far (count_drafts)

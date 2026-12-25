@@ -96,7 +96,7 @@ def onto_terms(run, root, workspace):
             f"layer it was measured with ({', '.join(port['dropped']) or 'none'}). Keep the plugins as they are; sweep "
             "this GPU's kernel tuning (crit kernels sweep --out into the package, named by configuration "
             "kernel_tuning), record its decisions again (crit plugins decisions), compile what it compiles, then "
-            "crit serve --check and a certified Eval. Once a candidate is selected, crit engine add "
+            "crit run serve --check and a certified Eval. Once a candidate is selected, crit engine add "
             f"{onto['engine']} --workspace \"{workspace}\" --run {run['run_id']} keeps it as {port['becomes']}, the "
             "route's version for this GPU, beside the original.\n")
     if onto.get("own"):
@@ -105,7 +105,7 @@ def onto_terms(run, root, workspace):
             f"{base['route']} ({base['digest'][:12]}), exported as a plain plugin package at {root / onto['package']}. "
             "Its candidates start from it: an upgrade package crit engine upgrade ENGINE MODEL OUT wrote (a plugin "
             "another route improved) is a candidate whose parent is that route, with the evidence the offer names. "
-            "Its plugin tests, crit serve --check and a certified Eval measure it; once a candidate is selected, "
+            "Its plugin tests, crit run serve --check and a certified Eval measure it; once a candidate is selected, "
             f"crit engine add {onto['engine']} --workspace \"{workspace}\" --run {run['run_id']} --replace moves the "
             "route onto it (the route records the digest it replaces).\n")
     others = sorted(set(onto["routes"]) - {base["route"]})

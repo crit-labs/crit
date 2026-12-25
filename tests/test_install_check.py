@@ -116,16 +116,16 @@ class CoreBuildRuntimeTests(unittest.TestCase):
 
     def test_the_build_makes_them_and_says_which(self):
         from crit import core
-        from crit_plugins import host, native, rounds
+        from crit_plugins import extensions, host, native
         with patch.object(native, "core_libraries", return_value={"crit_host": None, "crit_alloc": "no compiler"}), \
-                patch.object(rounds, "core_extensions", return_value={"crit_round_clock": True,
-                                                                      "crit_round_steps": False}), \
+                patch.object(extensions, "core_extensions", return_value={"crit_round_clock": True,
+                                                                          "crit_round_steps": False}), \
                 patch.object(host, "handoff_module") as handoff, patch("sys.stderr") as err:
             self.assertEqual(core.runtime(), ["crit_host", "crit_round_clock", "crit_host_handoff"])
         handoff.assert_called_once_with()
         self.assertIn("crit_round_clock", "".join(c.args[0] for c in err.write.call_args_list))
         with patch.object(native, "core_libraries", side_effect=RuntimeError("no compiler")), \
-                patch.object(rounds, "core_extensions", side_effect=RuntimeError("no torch")):
+                patch.object(extensions, "core_extensions", side_effect=RuntimeError("no torch")):
             self.assertEqual(core.runtime(), [])
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(core, "source", return_value=(Path(folder), Path(folder))), \
@@ -176,7 +176,8 @@ class StepSourceTests(unittest.TestCase):
                 native.check_source(self.library("1" * 64), path, self.CORE)
 
     def test_the_digest_follows_every_source_file(self):
-        # A changed, added or removed file under include/ or src/, or a changed step_settings.json, is other source.
+        # A changed, added or removed file under include/ or src/, or a changed step_settings.json, is other source;
+        # documentation beside them is not.
         import shutil
         with tempfile.TemporaryDirectory() as folder:
             core = Path(folder) / "core"
@@ -193,6 +194,8 @@ class StepSourceTests(unittest.TestCase):
             (core / "src" / "added.cpp").write_bytes(b"")
             seen.add(native.source_digest(core))
             (core / "src" / "added.cpp").unlink()
+            (core / "src" / "notes.md").write_bytes(b"documentation")   # no build reads it: the same source
+            self.assertIn(native.source_digest(core), seen)
             settings = core / native.STEP_SOURCE_FILES[0]
             settings.write_bytes(settings.read_bytes() + b" ")
             seen.add(native.source_digest(core))

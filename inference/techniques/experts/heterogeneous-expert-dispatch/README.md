@@ -8,19 +8,12 @@ a host reference and an engine's device kernel share. Each is an optional ingred
 
 ## When to use it
 
-Use it when routed experts do not all fit on the device and the engine must
-decide placement, split work between host and device, or read some experts from a
-cache and others from their original source. Recon's placement scenario prices one
-plain pass per miss source from the probe (misses copied over the host link, misses
-computed on the CPU from host memory, and the two split, which share host memory's
-read rate rather than add up); where the CPU's bound is the lower one, plan
-the host share from the first candidate and measure the split on the target machine:
-each path alone and both running together, since a link copy and the CPU's arithmetic
-read the same host memory. Those bounds assume even routing, the pessimistic case: the
-cache's hit rate under real routing moves decode more than the split does. Choose by actual memory pressure and
-operation costs: static placement can be simple and effective, a cache may adapt
-better to route locality, and a source-aware projection avoids duplicated work
-from splitting an operation.
+Use it when routed experts do not all fit on the device and the engine must decide placement, split work between host
+and device, or read some experts from a cache and others from their original source. Recon's placement scenario prices
+one plain pass per miss source from the probe: misses copied over the host link, computed on the CPU from host memory,
+and the two split, which share host memory's read rate rather than add up. Where the CPU's bound is the lower one, plan
+the host share from the first candidate and measure the split on the target machine. Those bounds assume even routing,
+the pessimistic case: the cache's hit rate under real routing moves decode more than the split does.
 
 ## How it works
 
@@ -79,15 +72,11 @@ and weights; an engine's device routing kernel (a fused MoE kernel from
 | `renormalize`, `renormalize_epsilon`, `renormalize_floor` | Divide the selected weights by `max(sum + epsilon, floor)` |
 | `scaling` | Multiply every final weight |
 
-Ties keep the lower expert ID, and the lower group index. IDs come back in selection
-order. The defaults, softmax over the top-k raw logits, are the kernel's previous
-behavior bit for bit. The same fields describe, for example, Mixtral's renormalized
-softmax, Qwen-MoE's `norm_topk_prob`, GPT-OSS's and Llama 4's scoring after
-selection, and DeepSeek-V3's sigmoid with a correction bias, eight groups ranked by
-their two best values, renormalization and 2.5x scaling (GLM-4.5 and Kimi K2 use the
-same form with one group). The host fixtures check each against the transformers
-router class it names, in crit's supported transformers range (`>=5.20,<6`, the
-`reference` extra).
+Ties keep the lower expert ID, and the lower group index. IDs come back in selection order. The defaults are softmax
+over the top-k raw logits. The same fields describe, for example, Mixtral's renormalized softmax, Qwen-MoE's
+`norm_topk_prob`, GPT-OSS's and Llama 4's scoring after selection, and DeepSeek-V3's sigmoid with a correction bias,
+eight groups ranked by their two best values, renormalization and 2.5x scaling. The host fixtures check each against the
+transformers router class it names, in crit's supported transformers range (`>=5.20,<6`, the `reference` extra).
 
 `routing_from_config` reads Core's `scoring_func`, `norm_topk_prob`,
 `routed_scaling_factor`, `n_group`, `topk_group` and `topk_method`. A field the
@@ -102,44 +91,42 @@ and sigmoid (for example `sqrtsoftplus`), and a renormalization floor stored und
 config key Core does not parse (Ernie 4.5's `moe_norm_min`), which the engine passes
 as `renormalize_floor`.
 
-
 ## The plugin on CUDA
 
-The experts slot's device form splits a layer between the device and
-[host-expert-tier](../host-expert-tier/README.md)'s CPU tier by the slot table an expert cache's plan writes
-([experts:bundles](../../../../docs/PLUGINS.md#device-extensions)): a slot >= 0 is the device part's, -2 the CPU's. One post kernel (crit's kernel `cpu-routes`) lists the layer's -2
-routes in route order, writes their expert keys, tokens and the tokens' FP32 rows into a
-slot of a handoff (Core's `crit_plugins.host`, [the handoffs' protocol](../../../core/python/crit_plugins/host/README.md))
-and posts it (or answers it itself when the layer has none); the host's service thread runs the tier's C handler
-(`crit_tier_serve`) on the host's worker pool; the stream joins (the capturable join the host measured cheaper on
-the device) and a scatter kernel copies the CPU's rows into the device
-part's route rows, which its combine then sums in route order. One post and one join a layer: the next layer's input
-needs this layer's sum, so a decode step cannot join less often; a layer with no CPU routes pays its post kernel and a
-join that passes at once. `post(layer, x, ids, slots)` posts early, right after the slot table is known and before the
-link's fills, so the CPU computes while the link copies; `forward` then only joins. All of it captures in a CUDA graph
-and replays with new routes and splits.
+The experts slot's device form splits a layer between the device and [host-expert-tier](../host-expert-tier/README.md)'s
+CPU tier by the slot table an expert cache's plan writes
+([experts:bundles](../../../../docs/PLUGINS.md#device-extensions)): a slot >= 0 is the device part's, -2 the CPU's.
 
-Both parts compute host-expert-arithmetic's declared integer block order (NVFP4 W4A4, INT4 W4A8; the device experts'
-`declared` arithmetic), so a token's bits never depend on which part computed which route: the plugin's tests check
-random admission quotas against the all-device result bit for bit, eagerly and in replayed graphs. The device part is
-an object with `route_outputs(layer, x, ids, store, slots)` and `combine(y, ids, weights)` (the experts plugin's
-`experts:routes`). By default (`device_part: auto`) it is `KernelRoutes`, crit's grouped-experts kernel in its
-declared arithmetic, reading the CPU tier's bundles where they are (both use the experts:bundles layout); where the
-kernel does not build, `DeclaredRoutes`, the declared order in torch one route at a time (exact, far too slow to
-serve), and the facts say which runs and why. A prompt chunk sends no route to the CPU (an expert cache stages its
-misses), so it need not match the CPU's bits: with `prompt_arithmetic: tensor` a call past `max_tokens` without -2
-routes runs the kernel's tensor arithmetic (BF16 tensor cores, W4A4 for NVFP4 bundles) instead of the integer order,
-the prompt path's time where the declared order bounds prefill. Its rows differ from the decode rows' in the last
-bits, which a `speed` engine's honesty bound allows and a `preserve` engine's exact one does not, so the option's
-default `auto` is `tensor` only where the engine asks `repeatable` prompt rows
-([exactness](../../../../docs/PLUGINS.md#exactness)) and the device kernel is there; decode rows and
-any call with CPU routes keep the declared order. `forward_bundles` takes a cache's store and slot
-table; `forward` uses the plugin's own: the first `resident` experts of each layer in a device store, the rest on the
-CPU. `quota_table(tokens)` measures, with the loaded experts on this machine, a layer's time with k misses copied over
-the link, j computed on the CPU (plus the join) and both at once, and returns
-[device-expert-cache](../device-expert-cache/README.md)'s split.py quota table (link misses per miss count) for the
-cache's admission: the share is measured per shape, never a constant. Without the native CPU tier or the CUDA build the
-CPU routes are computed on the host after a synchronization (the same bits, not capturable), and the facts say so.
+- **Post.** One kernel (`cpu-routes`) lists the layer's -2 routes in route order, writes their expert keys, tokens and
+  the tokens' FP32 rows into a slot of a handoff (Core's `crit_plugins.host`, [the handoffs'
+  protocol](../../../core/python/crit_plugins/host/README.md)) and posts it. `post(layer, x, ids, slots)` posts early,
+  right after the slot table is known and before the link's fills, so the CPU computes while the link copies; `forward`
+  then only joins.
+- **Serve.** The host's service thread runs the tier's C handler (`crit_tier_serve`) on the host's worker pool.
+- **Join.** The stream joins, and a scatter kernel copies the CPU's rows into the device part's route rows, which its
+  combine then sums in route order. One post and one join a layer; a layer with no CPU routes pays its post kernel and a
+  join that passes at once. All of it captures in a CUDA graph and replays with new routes and splits.
+
+Both parts compute host-expert-arithmetic's declared integer block order (NVFP4 W4A4, INT4 W4A8), so a token's bits
+never depend on which part computed which route. The device part is an object with `route_outputs(layer, x, ids, store,
+slots)` and `combine(y, ids, weights)` (`experts:routes`):
+
+| `device_part` | Runs |
+| --- | --- |
+| `auto`, the kernel built | `KernelRoutes`: crit's grouped-experts kernel in its declared arithmetic, over the CPU tier's bundles where they are |
+| `auto`, no kernel | `DeclaredRoutes`: the declared order in torch one route at a time, exact and far too slow to serve; the facts say why |
+
+A prompt chunk sends no route to the CPU (an expert cache stages its misses), so it need not match the CPU's bits: with
+`prompt_arithmetic: tensor` a call past `max_tokens` without -2 routes runs the kernel's tensor arithmetic instead of
+the integer order, much faster. Its rows differ from the decode rows' in the last bits, so the default `auto` is
+`tensor` only where the engine asks `repeatable` prompt rows ([exactness](../../../../docs/PLUGINS.md#exactness)).
+
+`forward_bundles` takes a cache's store and slot table; `forward` uses the plugin's own: the first `resident` experts of
+each layer in a device store, the rest on the CPU. `quota_table(tokens)` measures, with the loaded experts on this
+machine, a layer's time with k misses copied over the link, j computed on the CPU (plus the join) and both at once, and
+returns [device-expert-cache](../device-expert-cache/README.md)'s split.py quota table for the cache's admission.
+Without the native CPU tier or the CUDA build the CPU routes are computed on the host after a synchronization (the same
+bits, not capturable), and the facts say so.
 
 ## What the engine supplies
 
@@ -155,13 +142,12 @@ For the device router and shared expert: a kernel that implements the model's
 `Routing` (checked against `route` on the model's parameterization), and its owners
 retained until the stream settles.
 
-For measured dispatch: a complete current `CalibrationKey` (model content,
-representation, workload, implementation and hardware topology, including shapes,
-route multiplicity, residency, concurrency, CPU threads and transfer settings).
-Selection rejects a different key; invalidate samples when inputs change or
-timings drift. Measure warmed lanes under representative simultaneous traffic,
-with upload samples covering the real copy grouping, not only total bytes. Where a lane-cost model does not fit, record the measured choice once
-(`crit_plugins.decisions.settle`) so every load of the package replays it.
+For measured dispatch: a complete current `CalibrationKey` (model content, representation, workload, implementation and
+hardware topology, including shapes, route multiplicity, residency, concurrency, CPU threads and transfer settings).
+Selection rejects a different key; invalidate samples when inputs change or timings drift. Measure warmed lanes under
+representative simultaneous traffic, with upload samples covering the real copy grouping, not only total bytes. Where a
+lane-cost model does not fit, record the measured choice once (`crit_plugins.decisions.settle`) so every load of the
+package replays it.
 
 `HostMemoryCosts` takes explicit peak-byte tables (CPU scratch by occurrence
 count, pinned staging by upload bytes, per-expert and per-upload loader bytes and
@@ -294,13 +280,13 @@ between two identical requests. A miss the host computes is not admitted to the
 device cache, so the miss rate rises with the host share; weigh that against the
 transfer it saves.
 
-**In the exactness setting `relaxed` the split need not be exact.** Eval passes an output
-difference that parts at a near-tie there ([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)), which is all that rounding
-apart on two processors can cause. So host workers may compute misses with their own
-fastest rows (8-bit activations on integer dot products, for example, where the device
-runs 4-bit ones), and prompt chunks may put an expert on the host because it is not
-resident. Measure such a split against the exact one: it pays when the host's faster rows
-or the saved copies outweigh the drift, which the run's quality budget judges.
+**In the exactness setting `relaxed` the split need not be exact.** Eval passes an output difference that parts at a
+near-tie there
+([forks](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#forks-in-the-relaxed-setting)), which is
+all that rounding apart on two processors can cause. So host workers may compute misses with their own fastest rows
+(8-bit activations on integer dot products, for example, where the device runs 4-bit ones), and prompt chunks may put an
+expert on the host because it is not resident. Measure such a split against the exact one: it pays when the host's
+faster rows or the saved copies outweigh the drift, which the run's quality budget judges.
 
 **Host work inside a captured decode.** To run the host share mid-graph, post it
 through one of the host's handoffs (Core's `crit_plugins.host`;
@@ -309,50 +295,36 @@ doorbell protocol, measured join choice, release and failure answering.
 
 ## Costs and validation
 
-**The CUDA form, for scale only** (one RTX 5090 and a Ryzen 5 9600 under WSL2, 2.78 MB NVFP4 experts of hidden 2560
-and inter 640, the device part left out since it is the same in every split): a layer's post, join (the poll kernel,
-2.7-2.9 µs measured against 40-44 µs for the stream wait) and scatter with nothing for the CPU cost 5.4 µs. A captured
-round of 48 layers at 3.5 misses a layer took 23.3 ms with every miss copied over the link (~104-114 µs an expert),
-20.1 ms with one miss a layer on the CPU and 17.8 ms with two, at one token an expert; at four tokens an expert 23.5,
-21.0 and 27.5 ms. The CPU tier there computes an expert in 135-206 µs at one token and 300-360 µs at four (5 threads,
-bundles read in place), so the share that pays moves with the tokens an expert has: `quota_table(tokens)` measures it
-there as link misses for 1-4 misses a layer of [0, 0, 1, 2] at one token an expert, [0, 1, 1, 2] at two and [1, 1, 2, 2]
-at four.
-The scatter reads mapped host memory only in blocks that have rows to copy: reads over the link serialize, and one read
-of the status word in each of a grid's blocks cost 0.78 ms a layer before.
+**The CUDA form, for scale only** (one RTX 5090 and a Ryzen 5 9600 under WSL2, 2.78 MB NVFP4 experts, the device part
+left out): a layer's post, join and scatter with nothing for the CPU cost 5.4 µs. A captured round of 48 layers at 3.5
+misses a layer:
 
-Placement feasibility is not a throughput model. Splitting can gain from overlap
-but adds transfers, launches and reduction; mixed sources can add irregular access
-or slower fallback reads. Measure miss bytes and complete operation time. Host
-execution of missed experts reads the same DRAM as concurrent host-to-device
-copies, so measure host latency while those copies run. Spin barriers across host
-workers stall when one thread is descheduled; leave cores for the launching
-thread. Choose the host share of each pass's misses from measurements on the target
-machine, never a fixed fraction: host workers add per-expert compute time until they
-saturate host DRAM bandwidth, the device pays each miss's transfer at the measured
-host-to-device rate (`crit eval probe`), and past the share where host time exceeds
-the transfer it replaces, decode slows down. Sweep the share on the mixed suite. Where
-the first CPU read of host memory registered with the device is slow (seen under
-WSL2), touch every page once at load. (For scale only: on
-one machine with 6 Ryzen 5 9600 cores, an engine with 3.1 MB NVFP4 experts reached
-about 36 GB/s with six threads, near the host's DRAM rate, and gained most with about
-60% of its misses on the CPU, while a second engine on the same machine measured its
-CPU path slower than the transfer. The same CPU can be worth a large share for one
-model and none for another.)
+| Misses a layer on the CPU | One token an expert | Four tokens an expert |
+| --- | --- | --- |
+| 0 (all over the link, ~104-114 µs an expert) | 23.3 ms | 23.5 ms |
+| 1 | 20.1 ms | 21.0 ms |
+| 2 | 17.8 ms | 27.5 ms |
+
+The CPU tier there computes an expert in 135-206 µs at one token and 300-360 µs at four, so the share that pays moves
+with the tokens an expert has.
+
+Placement feasibility is not a throughput model. Splitting can gain from overlap but adds transfers, launches and
+reduction. Host execution of missed experts reads the same DRAM as concurrent host-to-device copies, so measure host
+latency while those copies run, and choose the host share from measurements on the target machine, never a fixed
+fraction: past the share where host time exceeds the transfer it replaces, decode slows down. Spin barriers across host
+workers stall when one thread is descheduled; leave cores for the launching thread. Where the first CPU read of host
+memory registered with the device is slow (seen under WSL2), touch every page once at load. The share is the model's as
+much as the machine's: on one machine an engine with 3.1 MB NVFP4 experts gained most with about 60% of its misses on
+the CPU, and a second engine measured its CPU path slower than the transfer.
 
 Measured prefix planning is quadratic in route count and prices one
 operation, not future cache warmth. Common errors: treating occurrence capacity as
 cache capacity, applying weights twice, remapping IDs modulo cache size, and
 aliasing scratch with live content.
 
-[Routing fixtures](../../../../tests/test_expert_routing.py)
-check the host reference against hand-worked cases and, when transformers is
-installed, against the Mixtral, Qwen2/Qwen3-MoE, GPT-OSS, Llama 4, DeepSeek-V2/V3,
-GLM-4.5, MiniMax-M2, Ernie 4.5 and LongCat-Flash router classes, each built from a
-minimal config with an identity gate so the fixture sets the logits, plus the config
-mapping. Host fixtures cover placement feasibility, duplicate occurrences,
-ordered combination, staging demands, exact fallback and single activation
-preparation. [Measured policy fixtures](../../../../tests/test_measured_expert_policies.py)
-cover stale identities, nonlinear curves, overlap, capacity limits, memory
-admission and unchanged weighted results across splits. None validates mixed
-cache/stock expert kernels, full-model quality or a CPU/GPU speedup.
+[Routing fixtures](../../../../tests/test_expert_routing.py) check the host reference against hand-worked cases and,
+when transformers is installed, against its router classes. Host fixtures cover placement feasibility, duplicate
+occurrences, ordered combination, staging demands, exact fallback and single activation preparation, and the [measured
+policy fixtures](../../../../tests/test_measured_expert_policies.py) stale identities, nonlinear curves, overlap,
+capacity limits and memory admission. None validates mixed cache/stock expert kernels, full-model quality or a CPU/GPU
+speedup.

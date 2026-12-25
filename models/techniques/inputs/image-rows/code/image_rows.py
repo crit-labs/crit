@@ -73,8 +73,8 @@ class ImageRows:
             return "the checkpoint stores no image encoder"
         if not isinstance(model.whole.config.get(spec.get("section", "vision_config")), dict):
             return "the checkpoint's config has no entry of its image encoder"
-        if processor_config(model.whole.folder) is None:
-            return "the checkpoint's folder has no image processor config (preprocessor_config.json)"
+        if processor_config(model.whole) is None:
+            return "the checkpoint has no image processor config (preprocessor_config.json)"
         return None
 
     @classmethod
@@ -101,7 +101,7 @@ class ImageRows:
         if not isinstance(self.tokens["image"], int):
             raise ValueError(f"model-template: image rows take the config's {names['image']}, the placeholder "
                              "token an image's rows stand at")
-        self.settings = processor_config(whole.folder)
+        self.settings = processor_config(whole)
         base = self.base(model, spec)
         tower, projector = base + spec.get("tower", "vision_tower."), base + spec.get("projector", "embed_vision.")
 

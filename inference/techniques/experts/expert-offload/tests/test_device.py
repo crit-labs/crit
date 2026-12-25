@@ -21,12 +21,12 @@ USE = {"expert_source": "expert-tensors"}
 HIDDEN, INTER, EXPERTS, LAYERS = 256, 128, 8, 2
 
 
-def stored(generator):
+def stored(generator, inter=INTER):
     def matrix(rows, cols, input_scale):
         return {"weight": torch.randint(0, 256, (rows, cols // 2), dtype=torch.uint8, generator=generator),
                 "scale": torch.randint(0x28, 0x48, (rows, cols // 16), dtype=torch.uint8, generator=generator),
                 "global_scale": torch.rand(rows, generator=generator) * 100 + 50, "input_scale": torch.tensor(input_scale)}
-    return matrix(2 * INTER, HIDDEN, 10.0), matrix(HIDDEN, INTER, 2.5)
+    return matrix(2 * inter, HIDDEN, 10.0), matrix(HIDDEN, inter, 2.5)
 
 
 def weight_only(matrices):
@@ -49,17 +49,17 @@ class OffloadDeviceTests(PluginTestCase):
         self.addCleanup(setattr, device, "headroom", device.headroom)
         device.headroom = 0
 
-    def offload(self, count=EXPERTS, **options):
+    def offload(self, count=EXPERTS, inter=INTER, **options):
         use, context = dict(options.pop("use_options", {})), options.pop("context", None)
         experts = self.assemble(USE, {"workers": 3, "pin": False, "max_tokens": 16, **options}, use_options=use,
                                 context=context)
         experts = experts["experts"]
         self.addCleanup(experts.close)
-        experts.begin(LAYERS, count, "nvfp4", HIDDEN, INTER)
+        experts.begin(LAYERS, count, "nvfp4", HIDDEN, inter)
         generator = torch.Generator().manual_seed(4)
         for layer in range(LAYERS):
             for e in range(count):
-                experts.load(layer, e, *stored(generator), "nvfp4")
+                experts.load(layer, e, *stored(generator, inter), "nvfp4")
         return experts
 
     def kv_pool(self, tokens):
@@ -91,6 +91,15 @@ class OffloadDeviceTests(PluginTestCase):
         out = fits.forward(0, x, ids, weights, prompt=long_route_call(ids, fits))
         self.assertEqual(tuple(out.shape), (4, HIDDEN))
         self.assertEqual(fits.facts()["expert_offload"]["tier"], "device")
+
+    def test_the_experts_the_device_holds_are_planned_with_the_placement(self):
+        experts = self.assemble({**USE, "placement": "device-placement"}, {})["experts"]
+        self.addCleanup(experts.close)
+        plans, plan = [], experts.placement.plan
+        experts.placement = type("Placement", (), {"plan": lambda self, tensors, budget:
+                                                   plans.append(tensors) or plan(tensors, budget)})()
+        experts.begin(LAYERS, EXPERTS, "nvfp4", HIDDEN, INTER)
+        self.assertEqual(plans, [{"expert_stores": sum(store.numel() for store in experts.stores.values())}])
 
     def test_keep_routes_leaves_each_tokens_last_routes_out_in_every_tier(self):
         whole = self.offload()
@@ -155,6 +164,55 @@ class OffloadDeviceTests(PluginTestCase):
         self.assertEqual(offloaded.exactness(), {"decode": "row-exact", "prompt": "exact"})
         kernels.use_quality_mode("preserve")
         self.assertEqual(self.offload()._tensor(1), "tensor")
+
+    def test_experts_of_no_whole_128_wide_blocks_are_stored_padded_for_the_fp4_tensor_cores(self):
+        # 192 wide in speed: stored 256 wide with zeros on the device, the rows of the FP4 tensor cores and close to
+        # the tensor arithmetic's over the experts as they are; a cache tier keeps the checkpoint's width.
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("preserve")
+        plain = self.offload(inter=192)
+        self.assertEqual((plain.shape[4], plain.padded), (192, None))
+        kernels.use_quality_mode("speed")
+        wide = self.offload(inter=192)
+        if not wide.kernel.fp4_available():
+            self.skipTest("no block-scaled FP4 tensor cores here")
+        self.assertEqual((wide.shape[4], wide.padded), (256, (192, 256)))
+        self.assertEqual(self.offload(inter=192, tier="ram", misses="link").shape[4], 192)
+        rng = random.Random(41)
+        for tokens in (4, 37):
+            x, ids, weights = self.routes(rng, tokens=tokens)
+            got, want = (e.forward(1, x, ids, weights, prompt=long_route_call(ids, e)) for e in (wide, plain))
+            self.assertLess(float((got - want).abs().max() / want.abs().max()), 3e-2)
+        facts = wide.facts()["expert_offload"]
+        self.assertEqual(facts["decode_arithmetic"], "fp4")
+        self.assertIn("256 wide", facts["reasons"]["padded"])
+
+    def test_fp4_prompt_calls_run_in_the_items_grouped_experts_would_choose(self):
+        # W4A4 experts whole on the device in speed: a prompt call's items change none of its bits, and where the engine
+        # lets prompt rows be row-exact its routes are rounded to BF16 before they are summed; decode rows keep theirs.
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        kernels.use_quality_mode("speed")
+        rng, found = random.Random(43), {}
+        x, ids, weights = self.routes(rng, tokens=200)
+        for level in ("exact", "row-exact"):
+            kernels.use_exactness({"decode": "row-exact", "prompt": level})
+            experts = self.offload(tier="device")
+            experts.open()
+            if not experts.kernel.fp4_available():
+                self.skipTest("no block-scaled FP4 tensor cores here")
+            found[level] = experts.forward(1, x, ids, weights, prompt=True).clone()
+            self.assertIn(experts.facts()["expert_offload"]["prompt_items"]["200"]["structure"], ("fp4-tile", "fp4-wide"))
+            self.assertEqual(experts.exactness(), {"decode": "row-exact", "prompt": level})
+            self.assertTrue(torch.equal(bits(experts.forward(1, x[:3], ids[:3], weights[:3], prompt=False)),
+                                        bits(found["exact"][:3])), level)
+        slots = torch.arange(EXPERTS, dtype=torch.int32, device="cuda")
+        plain = experts.part.combine(experts.part.route_outputs(1, x, ids, experts.stores[1], slots, "fp4"), ids, weights)
+        self.assertTrue(torch.equal(bits(found["exact"]), bits(plain)))
+        apart = (found["row-exact"] - plain).abs().max() / plain.abs().max()
+        self.assertTrue(0 < float(apart) < 1e-2, float(apart))
 
     def test_in_quality_mode_speed_weight_only_prompt_rows_run_fp4_at_each_routes_scale_where_row_exact(self):
         # NVFP4 experts without input scales (W4A16) in speed, prompt rows asked row-exact (speed's level): a prompt
@@ -726,10 +784,6 @@ class OffloadDeviceTests(PluginTestCase):
         self.assertEqual(offloaded.routes(), want)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 GGUF_FORMATS = {0: ("Q8_0", "Q2_0"), 1: ("IQ2_XXS", "Q8_0")}   # each layer its own formats, as GGUF files have
 
 
@@ -881,3 +935,7 @@ class GgufOffloadTests(PluginTestCase):
                 self.assertTrue(torch.equal(bits(got), bits(fits.forward(layer, x, ids, weights,
                                                                          prompt=long_route_call(ids, fits)))), (layer, tokens))
         self.assertGreater(tier.stats()["routes"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

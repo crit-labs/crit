@@ -15,10 +15,6 @@ class TechniqueTests(unittest.TestCase):
             self.assertEqual(sorted(getattr(module, kind.upper())), sorted(names))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PhaseTests(unittest.TestCase):
     """A looped layer's gates take the fused kernel for every decode row, a step's beside prompt rows too (they took
     the GEMMs whenever the step held a prompt row, so a decode row's bits followed what shared its step)."""
@@ -46,3 +42,7 @@ class PhaseTests(unittest.TestCase):
         residual.ops = None
         self.assertEqual(residual.exactness(), {"decode": None, "prompt": None})
         self.assertEqual(residual._fused_rows(messages, gates, ctx([(0, 20, False)])), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

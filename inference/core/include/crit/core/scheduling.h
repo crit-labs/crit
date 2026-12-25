@@ -1,6 +1,7 @@
 #pragma once
 #include "crit/core/model.h"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -8,8 +9,8 @@
 
 namespace crit::core {
 // These identities are logical, never physical allocation or graph-cache keys.
-// All callback methods run on the one engine worker and return with their work done; deadlines
-// cannot preempt a stuck callback. No callback may call this Engine.
+// All callback methods run on the one engine worker and return with their work done, but for a step the model began
+// ahead of Core (Model::begun); deadlines cannot preempt a stuck callback. No callback may call this Engine.
 struct RequestKey {
     std::uint64_t request = 0, generation = 0;
     std::uint32_t lane = 0;
@@ -82,5 +83,13 @@ public:
     virtual std::uint64_t pressure(std::span<const Occupancy>) { return 0; }
     // The bytes preempting the session would release; zero: Core never preempts it.
     virtual std::uint64_t held(const Session&) { return 0; }
+    // For a model that works ahead of Core, given once, before any request. repeats() says, while the model runs a
+    // group of decode rows, whether the same rows' next step is the next group as things stand: every open request is
+    // one of them, and none has come, been cancelled or stopped meanwhile. The model may then begin that step at once,
+    // if every row goes on whatever this group gives it.
+    virtual void listen(std::function<bool()> repeats) { (void)repeats; }
+    // Whether the model has begun the session's next step. While any session's is begun, Core's next group is those
+    // rows; a request that ends or is cancelled before retires as ever, and what its row was given is dropped.
+    virtual bool begun(const Session&) const { return false; }
 };
 }

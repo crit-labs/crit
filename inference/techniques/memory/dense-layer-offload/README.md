@@ -5,9 +5,10 @@ placing each layer, as a unit, on the device, in a streaming slot or on the host
 planner predicts each placement's decode step from measured rates (the device's
 bandwidth from `crit eval probe`, the pinned upload bandwidth and the host's GEMV
 rate on this machine) and the engine times the leading candidates for a few real steps
-and keeps the measured fastest. Host layers run on the CPU with AVX2 or AVX-512
-BF16 GEMVs over all cores; streamed layers are uploaded into two device staging slots
-ahead of their use while the layers before them compute.
+and keeps the measured fastest. The entry supplies the planner; running a plan is the
+engine's: host layers on the CPU with AVX2 or AVX-512 BF16 GEMVs over all cores, streamed
+layers uploaded into two device staging slots ahead of their use while the layers before
+them compute.
 
 ## When to use it
 
@@ -35,9 +36,9 @@ synchronized once, and afterwards copied back.
 `bytes / host_gbs` plus one activation round trip. Candidates are all resident when
 that fits, host execution of what does not fit, and streaming of it with two slots of
 the largest streamed layer taken from the budget; resident layers are chosen by time
-saved per byte. The fastest prediction ranks them and `select_measured` times every
-candidate within a slack of it and keeps the measured fastest, so a wrong rate can
-reorder candidates but never picks a slower plan than one that was measured.
+saved per byte. `candidates` returns them fastest prediction first. Time every candidate
+within a slack of the fastest for a few real steps and keep the measured fastest, so a
+wrong rate can reorder candidates but never picks a slower plan than one that was measured.
 
 ## Worked example
 

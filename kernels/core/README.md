@@ -27,6 +27,12 @@ transaction counts, griddepcontrol), `WGMMA` (sm_90a), `TCGEN05` (sm_100 family 
 (cvt.rn.f16x2.e2m1x2: family and specific targets from 10.0), `BLOCK_SCALED_MMA` (sm_120a, sm_121a). Guard an
 instruction with `#if`, pick a path with `if constexpr`.
 
+## instructions (`instructions.cuh`)
+
+What the macros above said of the code a device runs, for a kernel's host code: `instructions()` is a bit each of
+`kFp8Mma`, `kBlockScaledMma` and `kE2m1Conversion`. It reads the loaded code's attributes and launches nothing, so it
+may be asked inside a graph's capture; a kernel launched there to write the answer is recorded and does not run.
+
 ## formats (`formats.cuh`, `python/crit_kcore/formats.py`)
 
 Exact decoders of what crit's kernels read, in `crit::kcore`: 16-bit pairs (`pack_bf16x2`, `bf16_lo/hi`,
@@ -55,13 +61,13 @@ Layouts: `blocked_scale_offset` (cuBLASLt's 128 x 4 tiles), `scale_offset` (row 
 
 ## mma (`mma.cuh`)
 
-One wrapper per tensor-core instruction, its fragment layout in the header's comment (`mma_gid`, `mma_tig`,
-`mma_c_row`, `mma_c_col`, `quad_transpose` for 16-byte row reads): mma.sync m16n8k16 BF16/FP16 and m16n8k8 BF16 (8.0),
-s8 m16n8k16 / k32 (8.0, an exact-sum `_zero` form), E4M3 m16n8k32 (8.9, accumulating and `_zero`), and the sm_120a
-block-scaled kinds: `mma_nvf4_m16n8k64` (E2M1, UE4M3 per 16: NVFP4), `mma_mxf4_m16n8k64` (E2M1, UE8M0 per 32) and
-`mma_mxf8_e4m3_m16n8k32` (E4M3, UE8M0 per 32), the lane supplying the scales of A row gid + 8 (tig & 1) and of B
-column gid. A wrapper the target lacks traps. `tests/mma_tests.cu` packs fragments by the documented layouts and
-checks each instruction's exact result.
+One wrapper per tensor-core instruction, its fragment layout in the header's comment (`mma_gid`, `mma_tig`, `mma_c_row`,
+`mma_c_col`, `quad_transpose` for 16-byte row reads, `quad_exchange` for a quad that reads a cache line together):
+mma.sync m16n8k16 BF16/FP16 and m16n8k8 BF16 (8.0), s8 m16n8k16 / k32 (8.0, an exact-sum `_zero` form), E4M3 m16n8k32
+(8.9, accumulating and `_zero`), and the sm_120a block-scaled kinds: `mma_nvf4_m16n8k64` (E2M1, UE4M3 per 16: NVFP4),
+`mma_mxf4_m16n8k64` (E2M1, UE8M0 per 32) and `mma_mxf8_e4m3_m16n8k32` (E4M3, UE8M0 per 32), the lane supplying the
+scales of A row gid + 8 (tig & 1) and of B column gid. A wrapper the target lacks traps. `tests/mma_tests.cu` packs
+fragments by the documented layouts and checks each instruction's exact result.
 
 Warpgroup and 5th-generation MMA, built and assembled for their targets but not run here (no sm_90 or sm_100 device):
 `wgmma_desc`, `wgmma_fence` / `wgmma_commit` / `wgmma_wait<N>` and `Wgmma<N>::bf16<TA, TB>` (m64nNk16, N 8 to 256,
@@ -71,29 +77,30 @@ layouts after CUTLASS (BSD-3-Clause). A kernel that adopts them should add a dev
 
 ## load (`load.cuh`, `python/crit_kcore/load.py`)
 
-Moves bytes, changes no value: `smem_u32`; `ldg16` (zeros when invalid), `ld_stream16` / `ld_stream8`
-(L1::no_allocate) and `ld16<STREAM>` / `ld8<STREAM>` for a STREAM knob; cp.async (`cp_async16`: .cg with zero fill,
-`cp_async_ca<4|8|16>`, `cp_async_commit`, `cp_async_wait<N>`) and `CpAsyncRing<STAGES>` (the multistage ring:
-`slot`, `commit`, `wait`); `ldmatrix_x1/x2/x4` and `_trans`; the shared-memory swizzles (`swizzle<B, M, S>`,
-`swizzle_128b/64b/32b`, the TMA's modes); mbarriers (`mbarrier_init`, `fence_barrier_init`, `mbarrier_arrive`,
-`mbarrier_arrive_expect_tx`, `mbarrier_wait`, and `cp_async_mbarrier_arrive`: a thread's cp.async copies completing an
-mbarrier as TMA copies do), a block's registers shared out unevenly (`registers_dec<N>` / `registers_inc<N>`,
-setmaxnreg, sm_90a and sm_120a: copying warps lend theirs to computing ones), the TMA (`tma_load_1d`, `tma_load_2d`, `tma_load_3d`, `tma_store_2d` with
-`fence_proxy_async`, `tma_store_commit` / `tma_store_wait`, `tma_prefetch_map`) and the host's `make_tensor_map_2d`
-and `make_tensor_map_3d` (a slot store's matrices, one a bundle; cuTensorMapEncodeTiled through the runtime's entry point); programmatic dependent launch (`griddep_wait`,
-`griddep_launch_dependents`, `griddep_start`: the two at a kernel's top, always safe; host `launch_programmatic`; a
-kernel that reads before its wait reads only what no kernel of a run writes, names itself in kernel.json's
-`loads_before_wait`, and the pdl gate holds its SASS to that).
-Triton: `grouped_tile` (the grouped program order of an output's tiles, for L2 reuse), and programmatic dependent
-launch as `gdc_wait` / `gdc_launch_dependents` with `HAS_GDC` (no-ops where Triton has no griddepcontrol;
-[Kernels that fuse](../TEMPLATES.md#kernels-that-fuse)). Ablation switches (`switch_on(name)`, CUDA and `crit_kcore.load.switch_on`, Python: on
-unless the environment variable is "0", read at each launch, so one process can capture a round each way):
-`CRIT_PDL=0` turns every programmatic launch off (`programmatic_enabled`); `CRIT_FOLD=0` makes a split product add
-its parts in a launch of their own again (mma-rows' decode tiles, decode-gemv's dot path); `CRIT_MERGE=0` runs work
-merged into one launch as its separate launches again (grouped-experts' plan beside its FP4 and FP8 inputs);
-`CRIT_PERSISTENT=0` runs a persistent launch's work (`tasks.cuh`) as the launches it replaces (grouped-experts' FP4
-layer).
-Forms after CUTLASS (BSD-3-Clause) and FlashInfer (Apache-2.0), written from the PTX ISA.
+Moves bytes, changes no value: `smem_u32`; `ldg16` (zeros when invalid) and `ldg16_once`, whose lines leave the caches
+first (weights a step reads once, beside rows many CTAs read); `ld_stream16` / `ld_stream8` (L1::no_allocate) and
+`ld16<STREAM>` / `ld8<STREAM>` for a STREAM knob; cp.async (`cp_async16`: .cg with zero fill, `cp_async_ca<4|8|16>`,
+`cp_async_commit`, `cp_async_wait<N>`) and `CpAsyncRing<STAGES>` (the multistage ring: `slot`, `commit`, `wait`);
+`ldmatrix_x1/x2/x4` and `_trans`; the shared-memory swizzles (`swizzle<B, M, S>`, `swizzle_128b/64b/32b`, the TMA's
+modes); mbarriers (`mbarrier_init`, `fence_barrier_init`, `mbarrier_arrive`, `mbarrier_arrive_expect_tx`,
+`mbarrier_wait`, and `cp_async_mbarrier_arrive`: a thread's cp.async copies completing an mbarrier as TMA copies do), a
+block's registers shared out unevenly (`registers_dec<N>` / `registers_inc<N>`, setmaxnreg, sm_90a and sm_120a: copying
+warps lend theirs to computing ones), the TMA (`tma_load_1d`, `tma_load_2d`, `tma_load_3d`, `tma_store_2d` with
+`fence_proxy_async`, `tma_store_commit` / `tma_store_wait`, `tma_prefetch_map`) and the host's `make_tensor_map_2d` and
+`make_tensor_map_3d` (a slot store's matrices, one a bundle; cuTensorMapEncodeTiled through the runtime's entry point);
+programmatic dependent launch (`griddep_wait`, `griddep_launch_dependents`, `griddep_start`: the two in that order; host
+`launch_programmatic`; a kernel that reads before its wait reads only what no kernel of a run writes, names itself in
+kernel.json's `loads_before_wait`, and the pdl gate holds its SASS to that). Triton: `grouped_tile` (the grouped program
+order of an output's tiles, for L2 reuse), and programmatic dependent launch as `gdc_wait` / `gdc_launch_dependents`
+with `HAS_GDC` (no-ops where Triton has no griddepcontrol) and `gdc_relay`, the start of a small kernel that loads
+nothing ahead (it lets the next one in, then waits; [Kernels that fuse](../TEMPLATES.md#kernels-that-fuse)). Ablation
+switches (`switch_on(name)`, CUDA and `crit_kcore.load.switch_on`, Python: on unless the environment variable is "0",
+read at each launch, so one process can capture a round each way): `CRIT_PDL=0` turns every programmatic launch off
+(`programmatic_enabled`); `CRIT_FOLD=0` makes a split product add its parts in a launch of their own again
+(decode-gemv's dot path); `CRIT_OWN=0` quantizes a product's rows in a launch of their own again (mma-rows);
+`CRIT_MERGE=0` runs work merged into one launch as its separate launches again (grouped-experts' plan beside its FP4 and
+FP8 inputs); `CRIT_PERSISTENT=0` runs a persistent launch's work (`tasks.cuh`) as the launches it replaces
+(grouped-experts' FP4 layer). Forms after CUTLASS (BSD-3-Clause) and FlashInfer (Apache-2.0), written from the PTX ISA.
 
 ## device (`device.cuh`)
 
@@ -141,10 +148,8 @@ A mixture-of-experts router row's top-k, a warp per token row (`route_row<PER>`,
 `route_row_any` picks PER from the experts; `route_per`): softmax or sigmoid scores before or after the selection, a
 correction bias that changes the selection only, renormalization (divide by max(sum + epsilon, floor)), scaling, and
 the weights rounded to BF16 or FP16 (`RouteRule`); the logits FP32, BF16 or FP16; the selection by `warp_argmax`
-(larger key, then the lower id; a NaN row picks the lowest ids at weight 0). Users: topk-routing's launch and
-grouped-experts' one-launch layer, which routes its decode tokens itself (no route launch before it): the same ids and
-weights bit for bit. `tests/routing_tests.cu` checks it against an FP64 reference of every rule and route_row_any
-against route_row at PER 32.
+(larger key, then the lower id; a NaN row picks the lowest ids at weight 0). User: topk-routing's launch.
+`tests/routing_tests.cu` checks it against an FP64 reference of every rule and route_row_any against route_row at PER 32.
 
 ## radix (`radix.cuh`, `python/crit_kcore/radix.py`)
 
@@ -166,7 +171,9 @@ m16n8 accumulator into a row-major matrix, 16-bit pairs as one store, cut at the
 kernels they replace: `act_mul(g, u, ACT)` (a gated product), `silu_gates(x, inverse)` (a mix's activation and its
 scaled input), `gated_add`, `sigmoid_torch` (torch's sigmoid on CUDA, bit for bit) and `softplus_decay(x, bias, rate)`
 (a gated linear-attention layer's log-decay, torch's softplus), so a GEMV's prologue or epilogue gives fused-norms'
-bits.
+bits. A CUDA kernel takes those bits from `crit::kcore::triton` (`epilogue.cuh`): `activation(g, act)` and
+`stream_term` are Triton's own instructions for `act` and `stream_sum` (its approximate reciprocal and exponential, its
+libdevice's `erf`), which nvcc's math functions do not reproduce.
 
 ## scan (`scan_columns.cuh`, `scan_stage.cuh`, `scan_chunk.cuh`)
 
@@ -212,6 +219,25 @@ geometry, and keeps what it found in the caller's cache. A sweep's selection (`s
 configuration that does not fit fails and the sweep drops it. latent-attention's launches and paged-kv-attention's
 low-prefill use it. Tests: `tests/test_fit.py` (host).
 
+## workspace (`python/crit_kcore/workspace.py`)
+
+The buffers a kernel module's launches share: partials, a ring of states, what a chunk's passes hand on. Two launches in
+flight over one buffer would read each other's, so there is one a device and owner: `with owner(key, lasting):` names the
+owner of the launches inside (an engine's reader), and `Workspace(dtype, least, zeros).take(device, count)` gives its
+buffer. A captured graph replays into the buffer it was captured over, so an outgrown one stays until the module's
+`release(key)`, and none is made inside a capture, whose memory the engine's other graphs write: `lasting` is the block it
+is made in (`crit_plugins.memory.lasting`), and without one a captured launch that needs a new buffer raises. A kernel
+that keeps tensors between launches uses these instead of a dictionary of its own. paged-kv-attention and
+latent-attention do. Tests: `tests/test_workspace.py`.
+
+## records (`python/crit_kcore/records.py`)
+
+`device_bytes(packed, device)`: the structs a kernel reads its work from (a table of matrices, of jobs), packed on the
+host, as a tensor on the device. The copy goes behind the work the stream has queued and the call does not wait for it,
+so an engine that makes a table a matrix loads on while its weights are copied. It refuses inside a capture, whose
+replays would read the host's bytes again. fp8-block-rows, int-block-experts and decode-gemv use it. Tests:
+`tests/test_records.py`.
+
 ## exl3 (`exl3.cuh`)
 
 The EXL3 trellis format's decoder: `exl3_value<CB>` (a 16-bit state's FP16 value in the 3INST, MCG or MUL1
@@ -233,8 +259,9 @@ d l / 8, exact); an optional last argument `grid` reads an IQ2 or IQ1 format's g
 blocks' fields are read by 16-bit loads at an even address (IQ1_M's scales by one 8-byte load at an 8-byte aligned
 one), byte by byte otherwise; `block_bytes`, `block_values`, `two_scales`, `has_min`, `two_mins` and `supported` by
 GGUF type id.
-Formats: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4 (their own IQ grids, in `gguf_grids.cuh` beside IQ3_S's, and IQ4 values). gguf-rows' tests check every format's decoded values against the format's own reference
-decoder bit for bit. With it, `reduce.cuh`'s `lane_at32` and `fold32`: the 32-lane halving tree (the warp's xor
+Formats: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, Q1_0 and Q2_0 (the IQ1 to IQ3 grids are in `gguf_grids.cuh`). gguf-rows'
+tests check every format's decoded values against the format's own reference decoder bit for bit. With it, `reduce.cuh`'s `lane_at32` and `fold32`: the 32-lane halving tree (the warp's xor
 butterfly) folded by one thread from finished lanes as they come, a binary counter of six partial sums, the bits of the
 butterfly, for a GEMM that keeps a warp-wide declared order.
 

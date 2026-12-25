@@ -52,6 +52,24 @@ class DeviceCopyTests(PluginTestCase):
                 view.frontier += view.n_emitted
                 drafter.commit_round(view)
 
+    def test_a_round_is_captured_at_once(self):
+        # captures:drafter: a copy from the history, and the commit that adds the round's tokens to it
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        drafter = self.assemble(options={"window": 2, "history_window": 4, "capacity": 256})["drafter"]
+        drafter.reserve(2, 4, 50, "cuda")
+        view = round_view(2, 4, "greedy", "cuda")
+        for slot in range(2):
+            drafter.seed(slot, [1, 2, 3, 4, 5, 1, 2])
+            view.frontier[slot] = 6
+
+        def round_():
+            drafter.draft(view)
+            drafter.commit_round(view)
+            return view.drafts
+        found, = self.assertCapturesAtOnce(round_)
+        self.assertEqual(found.output.tolist(), [[3, 4, 5, 1]] * 2)
+
     def test_it_provides_draft_prediction(self):
         manifest = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text(encoding="utf-8"))
         self.assertIn("draft:prediction", manifest["provides"])

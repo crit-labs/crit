@@ -1,10 +1,10 @@
 """householder-recurrence against the plain pooled recurrence it runs over sub-tokens: a token of `steps` updates has
 the bits of its steps sub-token rows run as one row of the plain pool (decode, a prompt chunk, a prompt chunk then
 decoding), the convolution's window counts tokens (the plain window pool's bits), a captured round keeps its accepted
-tokens' states and windows as decoding them does, and without steps it is the plain recurrence (the slot's reference
-over the token-by-token recurrence)."""
+tokens' states and windows as decoding them does, a captured prompt chunk's padding changes neither, and without steps it
+is the plain recurrence (the slot's reference over the token-by-token recurrence)."""
 from crit_plugins import StepBatch
-from crit_plugins.device import DECODE, PREFILL, RoundBatch
+from crit_plugins.device import DECODE, PREFILL, PromptBatch, RoundBatch
 from crit_plugins.testing import PluginTestCase
 
 STEPS = 3
@@ -22,7 +22,7 @@ class HouseholderTests(PluginTestCase):
         self.dev = self.device()
         g = torch.Generator().manual_seed(7)
         self.kh, self.h, self.dk, self.dv = (2, 6, 64, 64) if self.dev == "cuda" else (1, 2, 8, 4)
-        T = 24   # tokens
+        T = 128   # tokens
         n = STEPS * T
         # a token's sub-tokens: keys, values and betas of each update; the decay on the first, the query on the last
         first = (torch.arange(n) % STEPS == 0).float()[:, None]
@@ -38,12 +38,12 @@ class HouseholderTests(PluginTestCase):
         self.geometry = {"keys": self.dk, "values": self.dv, "epsilon": 1e-6, "query_scale": self.dk ** -0.5,
                          "normalize_keys": True, "normalize_queries": True}
 
-    def plugins(self, widest=0):
+    def plugins(self, widest=0, **options):
         """(householder plugin and pool, plain plugin and its pool of sub-tokens, plain window pool)."""
-        mine = self.assemble()["recurrence"]
+        mine = self.assemble(options=options)["recurrence"]
         mine.householder(STEPS)
         pool = mine.pool([0], self.h, self.dk, self.dv, self.dev, 4, widest, (24, 4), self.kh, 1)
-        plain = self.assemble()["recurrence"]
+        plain = self.assemble(options=options)["recurrence"]
         states = plain.pool([0], self.h, self.dk, self.dv, self.dev, 4, STEPS * (widest + 1) - 1, None, self.kh, 1)
         windows = plain.pool([0], 1, 1, 1, self.dev, 4, widest, (24, 4), None, 1)
         for p in (pool, states, windows):
@@ -126,3 +126,64 @@ class HouseholderTests(PluginTestCase):
                     self.assertSame(rows[STEPS * i + STEPS - 1:STEPS * i + STEPS], decoded[i][STEPS - 1:STEPS])
                 self.assertSame(after[0], again[0])
                 self.assertSame(after[1], again[1])
+
+    def test_a_captured_prompt_chunk_keeps_its_real_tokens_alone(self):
+        """A chunk of fewer tokens than its bucket, whose padding rows hold values, replayed from a graph captured over
+        padding alone: the eager chunk's outputs, state and window, and close to those of its tokens without padding."""
+        torch = self.torch
+        if self.dev != "cuda":
+            self.skipTest("CUDA graphs")
+        from crit_plugins.prompt_graphs import PromptGraphs
+
+        def graphs(plugin, pool):
+            return PromptGraphs(lambda batch: (
+                plugin.convolve(0, self.x[:batch.bucket], self.weight, None, pool, batch),
+                plugin.forward(0, *self.sub_rows(0, batch.bucket), pool, batch, self.geometry)),
+                device=self.dev, buckets=(16, 128), pools=(pool,))
+        for options in ({}, {"exact_rows": 16, "prefill": "fp32"}):   # the scan, and the chunked kernel, which masks
+            mine, pool, *_ = self.plugins(**options)
+            eager, epool, *_ = self.plugins(**options)
+            plain, ppool, *_ = self.plugins(**options)
+            captured, called = graphs(mine, pool), graphs(eager, epool)
+            self.assertEqual(captured.prepare(), [16, 128])
+            at = 0
+            for bucket, count in ((16, 10), (128, 70), (16, 1), (128, 128)):
+                with self.subTest(options=options, bucket=bucket, count=count):
+                    x, y = (t.clone() for t in captured.run("a", at, [0] * count))
+                    ex, ey = called.run_eager("a", at, [0] * count, bucket)
+                    self.assertSame(x[:count], ex[:count])
+                    self.assertSame(y[:STEPS * count], ey[:STEPS * count])
+                    batch = StepBatch.build([("a", at, count, PREFILL)], self.dev)
+                    plain.convolve(0, self.x[:count], self.weight, None, ppool, batch)
+                    py = plain.forward(0, *self.sub_rows(0, count), ppool, batch, self.geometry)
+                    ppool.accept("a", count)
+                    self.assertTrue(torch.allclose(y[:STEPS * count], py, rtol=1e-3, atol=1e-3), "beside no padding")
+                    self.assertSame(pool.state(0, "a"), epool.state(0, "a"))
+                    self.assertSame(pool.window(0, "a"), epool.window(0, "a"))
+                    self.assertTrue(torch.allclose(pool.state(0, "a"), ppool.state(0, "a"), rtol=1e-3, atol=1e-3))
+                    at += count
+
+    def test_rounds_and_prompt_chunks_are_captured_at_once(self):
+        # captures:recurrence: a round's sub-token tables lie outside its graph, a chunk's flags go with its pass
+        torch, width = self.torch, 2
+        mine, pool, *_ = self.plugins(widest=width)
+        batch, chunk = RoundBatch(1, width, self.dev), PromptBatch(128, self.dev)
+        self.tokens(mine, pool, 0, 4, PREFILL)
+        pool.bind(0, "a")
+        frontier, columns = (torch.full(shape, 4, device=self.dev) for shape in ((1,), (1, width + 1)))
+
+        def rounds(w):
+            batch.fill(1, w, frontier, columns)
+            found = (mine.convolve(0, self.x[4:5 + w], self.weight, None, pool, batch),
+                     mine.forward(0, *self.sub_rows(4, w + 1), pool, batch, self.geometry))
+            batch.release()
+            return found
+
+        def prompt():
+            chunk.derive()
+            found = (mine.convolve(0, self.x, self.weight, None, pool, chunk),
+                     mine.forward(0, *self.sub_rows(0, 128), pool, chunk, self.geometry))
+            chunk.release()
+            return found
+        self.assertCapturesAtOnce(prompt, lambda: rounds(2), lambda: rounds(0),
+                                  ready=lambda: pool.stage_prompt(chunk.fill(128, None, 0, [], derive=False)))

@@ -39,20 +39,25 @@ def test_pdl_records_and_checks():
     records = gates.prewait(gates.PDL_CONTROL)
     assert [(r[0], gates.function_name(r[1]), r[2]) for r in records] == [
         ("120a", "control_writes_early", "0x0020"), ("120a", "control_loads_early", "0x0020"),
-        ("120a", "control_declared", "0x0010"), ("120a", "control_lost", "0x0000"), ("120a", "control_never_waits", None)]
+        ("120a", "control_declared", "0x0010"), ("120a", "control_lost", "0x0000"), ("120a", "control_holds_next", "0x0000"),
+        ("120a", "control_never_waits", None)]
     assert records[1][3] == [("0x0010", "@P0 LDG.E.128 R4, desc[UR4][R2.64]")] and records[0][4][0][0] == "0x0010"
     failures, lost = gates.check_pdl(records, gates.PDL_CONTROL_DECLARED)
-    assert [f.split(":")[0] for f in failures[:2]] == ["sm_120a control_writes_early", "sm_120a control_loads_early"]
-    assert "control_gone" in failures[2] and len(failures) == 3
+    assert [f.split(":")[0] for f in failures[:3]] == ["sm_120a control_writes_early", "sm_120a control_loads_early",
+                                                       "sm_120a control_holds_next"]
+    assert "control_gone" in failures[3] and len(failures) == 4
     assert len(lost) == 1 and lost[0].startswith("sm_120a control_lost")
     # A load before the wait passes only where the function is declared; a function with no wait is not read
     assert gates.check_pdl(records[2:3], {"control_declared": "weights"}) == ([], [])
     assert len(gates.check_pdl(records[2:3], {})[0]) == 1
-    assert gates.check_pdl(records[4:], {}) == ([], [])
+    assert gates.check_pdl(records[5:], {}) == ([], [])
+    # A function that waits lets the launch after it in, at its top or once its inputs are read
+    assert [r[5] for r in records] == [True, True, True, True, False, False]
+    assert "never lets the launch after it in" in gates.check_pdl(records[4:5], {})[0][0]
     # Template instances of one function make one line, with their count; each ELF's architecture is its own
     twice = gates.prewait(gates.PDL_CONTROL + gates.PDL_CONTROL.replace("sm_120a", "sm_90a"))
     failures, lost = gates.check_pdl(twice + twice, gates.PDL_CONTROL_DECLARED)
-    assert len(failures) == 5 and "in 2 of its 2 builds" in failures[0] and failures[2].startswith("sm_90a")
+    assert len(failures) == 7 and "in 2 of its 2 builds" in failures[0] and failures[3].startswith("sm_90a")
 
 
 def _with_includes(paths):

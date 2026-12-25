@@ -1,0 +1,22 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 0.0,
+  "embed_scale": "sqrt_hidden",
+  "logit_softcap": "final_logit_softcapping",
+  "defaults": {"norm_topk_prob": true, "scoring_func": "softmax", "final_logit_softcapping": 30.0},
+  "names": [
+    ["^model\\.encoder\\.language_model\\.layers\\.(\\d+)\\.", "model.layers.\\1.causal."],
+    ["^model\\.decoder\\.", "model."]
+  ],
+  "residual": {"block": "sandwich", "scalar": "causal.layer_scalar", "span_scalar": "layer_scalar"},
+  "mixers": {
+    "full_attention": {"block": "attention", "prefix": "self_attn.", "scale": 1.0, "value_norm": true,
+                       "head_dim": "global_head_dim", "kv_heads": "num_global_key_value_heads"},
+    "sliding_attention": {"block": "attention", "prefix": "self_attn.", "scale": 1.0, "value_norm": true}
+  },
+  "ffn": {"block": "auto", "prefix": "mlp.", "routed": "parallel-moe"},
+  "canvas": {"block": "entropy-canvas", "prefix": "self_conditioning.", "length": "canvas_length"},
+  "unread": [
+    {"names": "^model\\.encoder\\.(vision_tower|embed_vision)\\.", "reason": "the image encoder: the engine takes text only"}
+  ]
+}

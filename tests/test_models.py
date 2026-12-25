@@ -235,7 +235,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(models.pattern("model.layers.12.mlp.experts.3.up_proj.weight"),
                          "model.layers.N.mlp.experts.N.up_proj.weight")
         self.assertEqual(models.pattern("model.attn_res.queries.7"), "model.attn_res.queries.N")
-        self.assertEqual(models.rename("a.wq.weight", [["\\.wq\\.", ".q_proj."]]), "a.q_proj.weight")
 
 
 @unittest.skipIf(torch is None, "torch and transformers")

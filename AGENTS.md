@@ -123,7 +123,8 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
   Take the slots' plugins from crit's library and crit-hub (`crit plugins list --model MODEL --device cuda` lists
   what fits and the slots nothing fits; `crit plugins add`; `crit plugins status ENGINE/plugins` says which copies the
   library has changed since and which the engine changed, and `crit plugins update` brings the unchanged ones up
-  to the library). Put your own device code inside a plugin where it pays, keep each
+  to the library, but for those that share code with a changed one; `crit plugins add ID --update` replaces a changed
+  one too). Put your own device code inside a plugin where it pays, keep each
   plugin's tests against its reference passing (`crit plugins test`) and declare the devices it runs on. A model
   plugin you write tests on a small random checkpoint with every part the real one ships (its draft layers too), in
   unittest files `test*.py` in its own `tests/` folder: `serve --check` runs every plugin's tests and fails a plugin
@@ -132,9 +133,10 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
 - **The slots do the work.** Core's loader refuses an engine whose model plugin never called a computing slot or
   never asked the placement plugin where its tensors live: a slot's arithmetic lives in that slot's plugin.
 - **Every engine batches.** The model plugin's `step(rows)` computes many requests' prompt chunks and decode rows at
-  once and declares `max_concurrency` of 2 or more. A row's tokens never depend on the rows beside it: split decode
-  rows at `crit_plugins.device.invariant_rows(projections)` and pass each prompt chunk to `matmul` with `prompt=True`,
-  so a short prompt is not multiplied as decode rows ([row invariance](docs/PLUGINS.md#row-invariance)). It
+  once and declares `max_concurrency` of 2 or more. A row's tokens never depend on the rows beside it: multiply through
+  Core's `RowGroups` (`crit_plugins.row_groups`), which cuts decode rows into calls each matrix takes and passes each
+  prompt chunk alone with `prompt=True`, so a short prompt is not multiplied as decode rows
+  ([row invariance](docs/PLUGINS.md#row-invariance)). It
   serves token log-probabilities with 20 alternatives, fixed-text scores and, when the selection drafts, plain
   decoding on request.
 - **Rounds and prompt chunks in graphs.** Decode rounds go through Core's round driver (`crit_plugins.rounds`,
@@ -391,8 +393,7 @@ How to judge a round:
   Hardware and shape tuning is fine for every length: Eval draws held-out and long-context lengths per run. A
   content-dependent choice needs a general corpus unrelated to Eval and a held-out check in several languages and
   domains, both stated in the proposal; a residency profile from `device-expert-cache`'s `corpus.json` meets this.
-- **Never train or fine-tune a drafter.** Use the checkpoint's drafter, a published companion drafter as released,
-  as released.
+- **Never train or fine-tune a drafter.** Use the checkpoint's drafter or a published companion drafter, as released.
 - **Long jobs.** Downloads, `crit eval reference`, Evals and builds take minutes to hours. Run each as a background
   command your harness tracks and wakes you on (never a detached `nohup`, `setsid` or `wsl ... &`, never a sleep
   loop), and never end a turn without such a wake pending. While one holds the GPU, do the next round's CPU work. An

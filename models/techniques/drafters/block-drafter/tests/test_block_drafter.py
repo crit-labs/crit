@@ -65,16 +65,12 @@ class RingTests(unittest.TestCase):
             self.assertTrue(torch.equal(ring[int(a):int(b) + 1], full[first:last + 1]), at)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PhaseTests(unittest.TestCase):
     """The head multiplies a prompt chunk's rows as one prompt call however few they are (a short chunk's cache rows
-    have the bits of the same rows in a longer chunk), and a round's draft rows in decode calls up to the decode
-    rows."""
+    have the bits of the same rows in a longer chunk), and a round's draft rows in one call too: a decode call up to the
+    rows the matrix takes in one."""
 
-    def test_a_prompt_chunks_rows_are_one_prompt_call_at_every_count(self):
+    def test_rows_are_one_call_at_every_count(self):
         try:
             import torch
         except ImportError:
@@ -85,10 +81,8 @@ class PhaseTests(unittest.TestCase):
         calls = []
 
         class Rows:
-            decode_rows = 8
-
-            def rows(self, count):
-                return [(f, min(f + 8, count), False) for f in range(0, count, 8)]
+            def most(self, matrix):
+                return 8
 
             def matmul(self, x, matrix, groups):
                 calls.append(groups)
@@ -104,3 +98,7 @@ class PhaseTests(unittest.TestCase):
             calls.clear()
             head._mm(torch.zeros(n, 4), None)
             self.assertEqual(calls, [want], n)
+
+
+if __name__ == "__main__":
+    unittest.main()

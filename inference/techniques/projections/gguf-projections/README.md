@@ -13,8 +13,9 @@ core's decoders.
 
 ## Formats
 
-Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, Q1_0 and Q2_0 (`crit_core.model.gguf_blocks.TYPES`): a matrix's rows as the file stores
-them, uint8 `[N][row bytes]`, or a stack of experts `[E][N][row bytes]` (`matmul_experts`). A GGUF file's dense
+Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, Q1_0 and Q2_0 (`crit_core.model.gguf_blocks.TYPES`): a matrix's rows as the file
+stores them, uint8 `[N][row bytes]`, or a stack of experts `[E][N][row bytes]` (`matmul_experts`). A GGUF file's dense
 tensors (F32, F16, BF16) load as `bf16`. Other GGUF types are refused.
 
 ## Use
@@ -68,10 +69,8 @@ and which matrices to stack are the model plugin's: this plugin multiplies rows 
   [mma-rows](../../../../kernels/techniques/projections/mma-rows/README.md) where it builds and K is a multiple of 32, decode
   rows on its BF16 decode tile and prompt rows on its prompt tile with the decode tile's bits (the pair
   quantized-projections' `prompt_gemm` tile runs for a safetensors checkpoint's BF16 matrices), both at the K splits
-  mma-rows' plan gives the matrix (cut where a decode call's partial sums would pass 16 MiB); else, and on a CPU
-  device, prompt rows one row a call like decode rows (slower). The facts' `dense_paths` say which: `tile`, `rows` or
-  `torch`. On an RTX 5090 a decode row of the Flash-Next GGUF's dense shapes takes 2.8-10.8 us on the tile at the
-  plan's splits, against 3.4-21.1 us through torch; one split of K ran a 4 x 10240 row in 25.5 us.
+  mma-rows gives the matrix; else, and on a CPU device, prompt rows one row a call like decode rows (slower). The
+  facts' `dense_paths` say which: `tile`, `rows` or `torch`.
 
 ## Host form
 
@@ -87,6 +86,6 @@ the fallback runs the host-decoded values; dense tensors and refusals. On the CP
 F32, F16 and BF16 matrices loaded under preserve mode's exactness keep every row's bits in prompt chunks of any
 length, decode calls of one or three rows and `prompt=True` calls, the plugin states `exact` prompt rows (Core's
 loader takes it; with `dequantize` it states `repeatable` and is refused), and the tile path's calls reach mma-rows'
-`mm_rows` and `mm_prompt` at the plan's K splits (fewer where the partial sums would pass 16 MiB). model-template's
+`mm_rows` and `mm_prompt` at the matrix's K splits. model-template's
 `GgufDenseDecoderTests` loads a GGUF engine with F32 matrices in preserve mode. On CUDA (RTX 5090) the same tests run
 the tile path: every row's bits the same in prompt chunks and decode calls.
