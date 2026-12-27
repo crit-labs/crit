@@ -93,8 +93,8 @@ class RunView:
     @cached_property
     def events(self):
         """The run's events in order; one that does not read is noted and left out."""
-        found = (self.json(path.relative_to(self.folder).as_posix()) for path in
-                 sorted(self.folder.glob("events/event-*.json")))
+        from crit.run.events import files
+        found = (self.json(path.relative_to(self.folder).as_posix()) for path in files(self.folder))
         return [event for event in found if event is not None]
 
     def state(self):

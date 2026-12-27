@@ -16,17 +16,18 @@ from pathlib import Path
 
 from crit_plugins.steps import CORE
 
-from .blocks import canvas_blocks, input_blocks, library
+from .blocks import canvas_blocks, input_blocks, library, seam_blocks
 from .canvas import CanvasModel
+from .loop import problems as loop_problems
 from .model import ComposedModel
 from .residual import DEFAULT
 
 SCHEMA = "crit-model-layout-v1"
 LAYOUT = "layout.json"   # a model plugin's layout, beside its plugin.json
 KEYS = {"schema", "norm_offset", "mixers", "ffn", "draft", "pre_norm",
-        "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "logit_multiplier", "routed_if", "requires",
+        "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "logit_multiplier", "logit_scale", "routed_if", "requires",
         "names", "expert_caps", "mlp_clamp", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images",
-        "canvas"}
+        "canvas", "loop"}
 
 # The options every composed model reads, with their defaults: this core's plugin.json declares the same
 # (tests/test_plugin.py holds them equal), and a model plugin takes them by extending it.
@@ -108,17 +109,21 @@ def check(layout, where="layout", blocks=None, residuals=None):
     residual = layout.get("residual", {"block": DEFAULT})
     if not isinstance(residual, dict) or residual.get("block") not in residuals:
         problems.append(f"{where}: residual names how blocks join the residual ({', '.join(sorted(residuals))})")
+    if layout.get("loop") is not None:
+        problems += [f"{where}: {problem}" for problem in loop_problems(layout["loop"], seam_blocks())]
     before = layout.get("before", [])
     if not isinstance(before, list) or not all(isinstance(spec, dict) and spec.get("block") in known - {"auto"}
                                                and isinstance(spec.get("layers"), (str, list)) for spec in before):
         problems.append(f"{where}: before lists blocks that add rows into the residual before a layer, each {{block, "
                         "layers: the layers' numbers from 1 or the config key that lists them}}")
     names = layout.get("names", [])
-    if not isinstance(names, list) or not all(isinstance(rule, list) and len(rule) in (2, 3)
+    if not isinstance(names, list) or not all(isinstance(rule, list) and len(rule) in (2, 3, 4)
                                               and all(isinstance(part, str) for part in rule[:2])
-                                              and (len(rule) == 2 or isinstance(rule[2], int)) for rule in names):
+                                              and all(isinstance(part, int) for part in rule[2:])
+                                              and rule[3:] != [0] for rule in names):
         problems.append(f"{where}: names lists [pattern, replacement] rules that rename the checkpoint's tensors to the "
-                        "names the blocks read ([pattern, replacement, shift]: the first group's number shifted)")
+                        "names the blocks read ([pattern, replacement, shift, parts]: the first group's number "
+                        "shifted, then divided)")
     else:
         for rule in names:
             pattern = rule[0]

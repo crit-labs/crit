@@ -2,6 +2,7 @@
 compose() reads with the same defaults, a layout naming what no technique gives is refused, prompt spans follow the
 timed cost model within the budget and the room, and row groups multiply each prompt chunk alone and one-token rows
 in calls of at most invariant_rows."""
+import functools
 import importlib
 import json
 import os
@@ -120,6 +121,7 @@ class LayoutTests(PluginTestCase):
                                    ({}, {"window": "compress_window"}, 64), ({}, {"window": 32}, 32), ({}, {}, 0)):
             stand_in = SimpleNamespace(_layer_spec=lambda layer, spec=spec: spec, kinds=["full_attention"],
                                        setting=lambda key, c=config: c.get(key, defaults.get(key)))
+            stand_in.window_of = functools.partial(shape.Shape.window_of, stand_in)
             self.assertEqual(shape.Shape._window(stand_in, 0), want, spec)
         stand_in.setting, stand_in._layer_spec = (lambda key: None), (lambda layer: {"window": "missing"})
         with self.assertRaisesRegex(ValueError, "config's missing"):
@@ -1189,7 +1191,7 @@ class ExactnessTests(PluginTestCase):
         self.assertEqual(model.exactness(), {"decode": "repeatable", "prompt": "repeatable"})
 
     def test_every_library_block_states_its_levels_or_is_named_glue(self):
-        # Each block and residual of crit's library techniques, and the core's transformers fallback, either states its
+        # Each block, residual and seam of crit's library techniques, and the core's transformers fallback, either states its
         # levels (exactness()) or is named in blocks.GLUE, one or the other; drafters are exempt (their rows are drafts).
         from crit.models import mounted
         techniques = HERE.parents[1] / "techniques"
@@ -1199,7 +1201,7 @@ class ExactnessTests(PluginTestCase):
         for entry in sorted(techniques.glob("*/*/entry.json")):
             spec = json.loads(entry.read_text(encoding="utf-8"))
             module = mounted(spec["source"])
-            for kind in ("blocks", "residuals"):
+            for kind in ("blocks", "residuals", "seams"):
                 for name in spec["provides"].get(kind, ()):
                     with self.subTest(technique=spec["id"], block=name):
                         states = callable(getattr(getattr(module, kind.upper())[name], "exactness", None))

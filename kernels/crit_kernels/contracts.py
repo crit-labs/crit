@@ -168,7 +168,7 @@ def experts(x, ids, weights, gate_up, down, activation="silu", inputs=None, inte
 
 def routing(logits, top, bias=None, softmax=True, before=False, renormalize=False, epsilon=0.0, floor=0.0,
             scaling=1.0):
-    """Expert selection in FP64, heterogeneous-expert-dispatch's Routing (routing.py, route) for rows of logits: the
+    """Expert selection in FP64, topk-router's Routing (routing.py, route) for rows of logits: the
     selection on the scores (before: softmax or sigmoid of every logit) or on the raw logits, plus the correction bias
     (the selection only), ties to the lower id; the weights the chosen scores (before), the softmax over the chosen
     logits, or their sigmoids; renormalize divides them by max(sum + epsilon, floor), then scaling -> (ids int64
@@ -318,7 +318,7 @@ CONTRACTS = {c.id: c for c in (
     Contract("causal-conv", causal_conv, Close(1e-4, 1e-4), "FP32 products and sums, the SiLU's expf"),
     Contract("sampling", _from_file("inference/techniques/sampling/token-sampling/code/sampling.py", "law"),
              Bits("the sampling law's draws (sampling.py law, select)")),
-    Contract("cpu-route-handoff", None, Bits("heterogeneous-expert-dispatch's host path (DeviceDispatch, ext None)"),
+    Contract("cpu-route-handoff", None, Bits("expert-offload's host path (DeviceDispatch, ext None)"),
              "the CPU routes, payloads and combined rows bit for bit, checked in the plugin's device tests"),
     Contract("head-clip", _from_file("models/techniques/mixers/relative-attention/code/reference.py", "head_clip"),
              _NORMS, "", _NORM_VARIANTS),
@@ -334,17 +334,17 @@ CONTRACTS = {c.id: c for c in (
              Close(1e-3, 2.0 ** -8 + 1e-4), "the dot product's FP32 sum through the square root, one 16-bit rounding"),
     Contract("summary-mix", _from_file("models/techniques/residuals/block-attention/code/reference.py", "summary_mix"),
              Close(2e-5, 2e-5)),
-    Contract("pair-norm", _from_file("models/techniques/residuals/block-attention/code/reference.py", "pair_norm"),
+    Contract("pair-norm", _from_file("models/techniques/seams/pass-messages/code/reference.py", "pair_norm"),
              _NORMS),
-    Contract("gated-join", _from_file("models/techniques/residuals/block-attention/code/reference.py", "gated_join"),
+    Contract("gated-join", _from_file("models/techniques/seams/pass-messages/code/reference.py", "gated_join"),
              Close(1e-4, 1e-4), "f and a given", (("low-rank", Close(0.0, 0.0, 2e-2)),)),
     Contract("span-attention", _from_file("models/techniques/drafters/block-drafter/code/reference.py",
                                           "span_attention"), _ATTENTION, "the span's keys and values as stored (BF16)"),
     Contract("dynamic-conv", _from_file("models/techniques/drafters/dflash-drafter/code/reference.py", "dynamic_conv"),
              Close(2e-5, 2e-5), "FP32 products, the taps added in tap order"),
-    Contract("expert-residency", None, Bits("device_cache.LayerDirectory's plans (device-expert-cache)"),
+    Contract("expert-residency", None, Bits("device_cache.LayerDirectory's plans (expert-offload)"),
              "the slot tables, copies and counters plan for plan, the slots' bundles byte for byte, checked against "
-             "the host twin in device-expert-cache's tests"),
+             "the host twin in expert-offload's tests"),
 )}
 
 

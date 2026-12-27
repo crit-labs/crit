@@ -25,8 +25,9 @@ LAUNCHER = ROOT / "tests" / "run_crit.py"
 PLUGIN = "projections-dense"   # a plain plugin on torch's CPU tensors, whose tests take seconds
 BUILD = "import sys; from setuptools.build_meta import build_wheel; build_wheel(sys.argv[1])"
 # This process's variables less the ones that would put this checkout's sources first, with CUDA hidden.
+# (-1: an empty value unsets the variable on Windows, where the GPU would then be seen.)
 ENVIRONMENT = {**{name: value for name, value in os.environ.items() if name not in {"PYTHONPATH", "PYTHONHOME"}},
-               "CUDA_VISIBLE_DEVICES": "", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
+               "CUDA_VISIBLE_DEVICES": "-1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
 
 
 def run(command, **options):

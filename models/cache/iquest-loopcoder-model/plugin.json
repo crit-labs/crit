@@ -1,0 +1,43 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "iquest-loopcoder-model",
+  "title": "The model plugin of IQuest-Coder Loop checkpoints",
+  "description": "A pre-norm decoder of grouped-query softmax attention and a SwiGLU MLP whose whole stack runs loop_num times over the same weights; a later pass reads the first pass's keys and values of the whole text and its own last loop_window_size, joined by a gate a head. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:iquestloopcoder"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "captures:model",
+    "taps:hidden-states"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "sources": {
+    "core": "../../core/model-template"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "fused-norms",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create"
+}

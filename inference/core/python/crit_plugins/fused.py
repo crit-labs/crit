@@ -143,6 +143,12 @@ def hook_name(hook):
     return hook if isinstance(hook, str) else hook[0]
 
 
+def kernel_bits(norms, name):
+    """Whether the norms' function `name` gives the bits of the kernel core's definition of it (crit_kcore), so a
+    kernel that computes it in a launch of its own gives the bits of the norms' call."""
+    return name in (getattr(norms, "fusable", ()) or ())
+
+
 def fusable(norms, projections_facts):
     """The hooks an engine may fuse: those its norms plugin lists in `fusable`, where its projections plugin provides
     `projections:fused` (its facts); () otherwise."""

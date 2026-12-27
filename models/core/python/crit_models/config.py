@@ -11,8 +11,9 @@ rules as one object. A family that spells a field its own way adds its key to co
 rule. Every rule reads values only where it evaluates them and raises ConfigError for a value of the wrong type.
 """
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
+import re
 from pathlib import Path
 from types import MappingProxyType
 
@@ -37,6 +38,8 @@ SLIDING_LAYER_ID_KEYS = tuple(_KEYS["sliding_layer_ids"])
 SLIDING_WINDOW_KEYS = tuple(_KEYS["sliding_window"])
 ROUTED_SCALING_KEYS = tuple(_KEYS["routed_scaling_factor"])
 LAYER_PASS_KEYS = tuple(MappingProxyType(dict(entry)) for entry in _KEYS["layer_passes"])
+LOOP_WORDS, LOOP_LAYOUT_KEYS, LOOP_SILENT_KEYS = (tuple(_KEYS["loop_settings"][name])
+                                                  for name in ("words", "layout", "silent"))
 LAYER_TYPE_NAMES = MappingProxyType(dict(_KEYS["layer_type_names"]))
 # Configs that spell their layers' types as one string, a letter a layer: (key, {letter: layer type}).
 LAYER_TYPE_PATTERNS = tuple((entry["key"], MappingProxyType(dict(entry["letters"])))
@@ -157,41 +160,101 @@ def _sliding_window(config, source):
     return _first(config, SLIDING_WINDOW_KEYS, _integer, source)[0]
 
 
-def _layer_passes(config, source):
-    """((start, end, passes), ...): the spans of layers a looped decoder runs more than once (LAYER_PASS_KEYS), in
-    order, without overlaps and inside the layers; () where the config has none. A spec whose start and end keys are
-    null loops the whole stack, [0, num_hidden_layers)."""
+def _spec_keys(spec):
+    # The config keys a layer_passes entry reads beside its passes and window: its span's numbers.
+    return [spec[name] for name in ("start", "end", "before", "layers", "after") if spec.get(name)]
+
+
+_LOOP_KEYS = frozenset(key for spec in LAYER_PASS_KEYS
+                       for key in (spec["object"], spec.get("window"), *(() if spec["object"] else
+                                                                         (*_spec_keys(spec), spec["passes"]))) if key)
+_LOOP_NAME = re.compile(rf"(?:^|_)(?:{'|'.join(LOOP_WORDS)})(?:_|$)", re.IGNORECASE)
+
+
+def _whole_layers(section, source):
+    """A text section whose layers are decoder layers: itself, or, where its family counts a layer's attention and
+    MLP as a layer each (a layer_passes entry's `halves`, the MLP's name in layer_types), with every layer count
+    halved and the types of the attention halves alone, as its tensors are numbered."""
+    for spec in LAYER_PASS_KEYS:
+        name, keys = spec.get("halves"), _spec_keys(spec)
+        key = next((key for key in LAYER_TYPE_KEYS if key in section), None)
+        types = _strings(section, key, source) if name and key and keys[0] in section else None
+        if not types or name not in types:
+            continue
+        if len(types) % 2 or any((kind == name) != bool(i % 2) for i, kind in enumerate(types)):
+            _fail(source, key, f"counts a layer's attention and {name} apart; it does not list them in turn")
+        found = {**section, key: types[::2]}
+        for count in ("num_hidden_layers", *keys):
+            layers = _integer(section, count, source)
+            if layers is not None and layers % 2:
+                _fail(source, count, f"counts {layers} halves of layers")
+            if layers is not None:
+                found[count] = layers // 2
+        return MappingProxyType(found)
+    return section
+
+
+def _loop_settings(config, source):
+    """{key: value} of the config's loop settings a layout states the meaning of (config_keys.json loop_settings).
+    A key that speaks of a loop and that crit does not know, with a value that says something (not null, false, 0, 1
+    or empty), is refused: read as a plain decoder, or with another loop's rule, the checkpoint is another model."""
+    unknown = [key for key, value in config.items()
+               if isinstance(key, str) and _LOOP_NAME.search(key) and value not in (None, False, 0, 1, "", [], {})
+               and key not in _LOOP_KEYS and key not in LOOP_LAYOUT_KEYS and key not in LOOP_SILENT_KEYS]
+    if unknown:
+        _fail(source, unknown[0], "a loop setting crit does not know"
+              + (f" (nor {', '.join(unknown[1:])})" if unknown[1:] else "")
+              + ": the layers a token runs cannot be told without it (config_keys.json layer_passes and loop_settings "
+                "say which are known)")
+    return {key: config[key] for key in LOOP_LAYOUT_KEYS if config.get(key) not in (None, False)}
+
+
+def _loop_spans(config, source):
+    """((start, end, passes, window), ...): _layer_passes' spans, each with the positions its later passes keep the
+    keys and values of (None: every position, as a first pass does)."""
+    _loop_settings(config, source)   # refuses the settings no rule here knows
     spans, layers = [], None
     for spec in LAYER_PASS_KEYS:
-        whole = spec["start"] is None and spec["end"] is None
+        keys = _spec_keys(spec)
+        found = spec["object"] or (keys[0] if keys else spec["passes"])
         if spec["object"] is None:   # the config's own keys
-            value, label = (config, "") if (spec["passes"] if whole else spec["start"]) in config else (None, "")
+            value, label = (config, "") if found in config else (None, "")
         else:
             value, label = _object(config, spec["object"], source), spec["object"] + "."
         if value is None:
             continue
-        passes = _integer(value, spec["passes"], source, label + spec["passes"])
-        if whole:
-            layers = _layer_count(config, source) if layers is None else layers
-            start, end = 0, layers
+        numbers = [_integer(value, key, source, label + key) for key in (*keys, spec["passes"])]
+        if None in numbers:
+            _fail(source, found, "needs " + (f"{', '.join(keys)} and " if keys else "") + spec["passes"])
+        *numbers, passes = numbers
+        if layers is None:
+            layers = _layer_count(config, source)
+        if spec.get("layers"):
+            before, inside, after = numbers
+            if layers and before + inside + after != layers:
+                _fail(source, spec["layers"], f"{before} layers before the loop, {inside} in it and {after} after it "
+                                              f"are not the {layers} layers")
+            start, end = before, before + inside
         else:
-            start = _integer(value, spec["start"], source, label + spec["start"])
-            end = _integer(value, spec["end"], source, label + spec["end"])
-        if start is None or end is None or passes is None:
-            keys = [key for key in (spec["start"], spec["end"], spec["passes"]) if key]
-            _fail(source, spec["object"] or keys[0], "needs " + (f"{', '.join(keys[:-1])} and " if keys[1:] else "")
-                  + keys[-1])
-        spans.append((start, end, passes))
-    if not spans:
-        return ()
-    layers = _layer_count(config, source) if layers is None else layers
-    spans.sort()
-    for i, (start, end, passes) in enumerate(spans):
+            start, end = numbers if keys else (0, layers)
+        if end is None:
+            _fail(source, found, "loops the whole stack of a config without num_hidden_layers")
+        window = _integer(value, spec["window"], source, label + spec["window"]) if spec.get("window") else None
+        spans.append((start, end, passes, window or None))
+    spans.sort(key=lambda span: span[:3])
+    for i, (start, end, passes, _) in enumerate(spans):
         if not (0 <= start < end) or (layers and end > layers) or passes < 1 or \
                 (i and start < spans[i - 1][1]):
             _fail(source, "layer passes", f"span [{start}, {end}) x {passes} is empty, overlaps another or lies "
                                           f"outside the {layers} layers")
     return tuple(spans)
+
+
+def _layer_passes(config, source):
+    """((start, end, passes), ...): the spans of layers a looped decoder runs more than once (LAYER_PASS_KEYS), in
+    order, without overlaps and inside the layers; () where the config has none. A spec without keys of a span loops
+    the whole stack, [0, num_hidden_layers)."""
+    return tuple(span[:3] for span in _loop_spans(config, source))
 
 
 def _passes_of(config, source):
@@ -202,6 +265,12 @@ def _passes_of(config, source):
         for index in range(start, min(end, layers)):
             runs[index] = passes
     return runs
+
+
+def _windowed_passes(config, source):
+    # {layer: (passes, window)} of the later passes that keep the keys and values of their last positions alone.
+    return {index: (passes - 1, window) for start, end, passes, window in _loop_spans(config, source)
+            if window and passes > 1 for index in range(start, end)}
 
 
 def attention_shape(config, source=CONFIG_NAME):
@@ -260,18 +329,21 @@ def kv_elements_per_token(config, source=CONFIG_NAME):
 
     Multi-head latent attention (kv_lora_rank) caches the latent plus one shared rope key per layer. Full-attention
     layers cache their own geometry (attention_geometry), one tensor where their keys equal their values. A layer a
-    looped decoder runs several times (layer_passes) keeps a cache for each pass.
+    looped decoder runs several times (layer_passes) keeps a cache for each pass, except where its later passes keep
+    a window of their last positions (fixed_state_bytes counts those).
     """
     config = _mapping_of(config, source)
     layers = _integer(config, "num_hidden_layers", source)
     rank = _integer(config, "kv_lora_rank", source)
+    runs = _passes_of(config, source)
+    for index, (later, _) in _windowed_passes(config, source).items():   # a window's keys do not grow (fixed_state_bytes)
+        runs[index] -= later
     if rank and layers:
-        return layers * (rank + (_integer(config, "qk_rope_head_dim", source) or 0))
+        return sum(runs) * (rank + (_integer(config, "qk_rope_head_dim", source) or 0))
     shape = attention_shape(config, source)
     if not shape:
         return None
     full, _, head_dim, kv_heads = shape
-    runs = _passes_of(config, source)
     types = _layer_types(config, source)
     if types and any(count > 1 for count in runs):
         full = sum(count for kind, count in zip(types, runs) if kind in ("full_attention", "attention"))
@@ -286,7 +358,7 @@ def fixed_state_bytes(config, kv_bytes_per_element, source=CONFIG_NAME, sliding=
     convolution window of linear_conv_kernel_dim - 1, default kernel 4), the Mamba-2 recurrence of "mamba" layers
     (FP32 state, BF16 convolution window of conv_kernel - 1) and, with `sliding`, the KV cache of sliding_attention
     layers at kv_bytes_per_element (one window; without it, a caller that prices the rings itself: an EngineSpec's
-    kv_ring_bytes). Layer kinds come from layer_types (or the sliding layers' ids); the linear_* sizes are
+    kv_ring_bytes) and of the later passes of a loop that keep a window. Layer kinds come from layer_types (or the sliding layers' ids); the linear_* sizes are
     read only for linear_attention layers and the sliding window only for sliding_attention layers. A layer a looped
     decoder runs several times (layer_passes) keeps its state once a pass."""
     element = kv_bytes_per_element
@@ -318,8 +390,20 @@ def fixed_state_bytes(config, kv_bytes_per_element, source=CONFIG_NAME, sliding=
         hk = _integer(config, "linear_num_key_heads", source) or hv
         conv = max(0, (_integer(config, "linear_conv_kernel_dim", source) or 4) - 1) * (2 * hk * dk + hv * dv)
         total += linear * (hv * dk * dv * 4 + conv * 2)
+    later = _windowed_passes(config, source) if sliding else {}
     sliding = count("sliding_attention") if sliding else 0
     head_dim = _head_dim(config, source)   # crit eval computes it for every config
+    # The positions the later passes of a loop keep of full-attention layers (config_keys.json layer_passes: window)
+    kept = sum(passes * window for index, (passes, window) in later.items()
+               if not types or types[index] in ("full_attention", "attention"))
+    if kept:
+        rank = _integer(config, "kv_lora_rank", source)
+        shape = None if rank else attention_geometry(config, source)
+        if rank:
+            total += int(kept * (rank + (_integer(config, "qk_rope_head_dim", source) or 0)) * element)
+        elif shape:
+            heads, width, tensors = shape[FULL_ATTENTION]
+            total += int(kept * tensors * heads * width * element)
     window = _sliding_window(config, source) if sliding else None
     if window and head_dim:
         kv_heads = _integer(config, "num_key_value_heads", source) or _integer(config, "num_attention_heads", source)
@@ -489,7 +573,8 @@ class Architecture:
     """A ModelConfig (`config`) with the mechanism sections its text section states, and the rules over them. Every
     field of the ModelConfig reads through it (architecture.hidden_size is config.hidden_size). rope_by_layer_type
     holds one RopeLayer per entry of a rope object keyed by layer type, in file order; layer_passes the looped spans
-    ((start, end, passes), ...)."""
+    ((start, end, passes), ...) and loop_settings the (key, value) pairs of the loop's settings whose meaning a layout
+    states."""
     config: ModelConfig
     rope: RopeConfig = field(default_factory=RopeConfig)
     rope_by_layer_type: tuple = ()
@@ -501,6 +586,7 @@ class Architecture:
     linear: LinearAttentionConfig | None = None
     num_nextn_predict_layers: int | None = None
     layer_passes: tuple = ()
+    loop_settings: tuple = ()
 
     def __getattr__(self, name):
         if name.startswith("__") or name == "config":
@@ -535,7 +621,9 @@ def architecture(config, source=CONFIG_NAME):
         return config
     if not isinstance(config, ModelConfig):
         config = parse_model_config(config, source)
-    section, where = config.section, config.source
+    section, where = _whole_layers(config.section, config.source), config.source
+    if section is not config.section:
+        config = replace(config, section=section, num_hidden_layers=_integer(section, "num_hidden_layers", where))
     rope, rope_by_layer_type = _rope(section, where)
     return Architecture(config=config, rope=rope, rope_by_layer_type=rope_by_layer_type,
                         sliding_window=_sliding_window(section, where),
@@ -543,7 +631,8 @@ def architecture(config, source=CONFIG_NAME):
                         layer_types=_layer_types(section, where) or (),
                         moe=_moe(section, where), mla=_mla(section, where), linear=_linear(section, where),
                         num_nextn_predict_layers=_integer(section, "num_nextn_predict_layers", where),
-                        layer_passes=_layer_passes(section, where))
+                        layer_passes=_layer_passes(section, where),
+                        loop_settings=tuple(_loop_settings(section, where).items()))
 
 
 __all__ = ["Architecture", "ConfigError", "FULL_ATTENTION", "LINEAR_ATTENTION", "LinearAttentionConfig", "MlaConfig",

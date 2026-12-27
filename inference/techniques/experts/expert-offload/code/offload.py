@@ -8,10 +8,10 @@ The decision tree, at begin() (sizes) and open() (after the model's own pools, w
                       in every byte left
               disk    host memory does not: a store file read on the host at a queue depth, a host tier of the
                       memory that is free holding what the device cache evicts, the cache in front of both
-    misses    cpu     the CPU tier computes every miss beside the device (nvfp4 W4A4 / int4 bundles, the native tier
-                      on the host's pool and the host's in-stream handoff, Core's crit_plugins.host) while the link copies it into the cache beside the round: it
-                      serves from the next round, in the slot of the expert routed longest ago (policy recent). The
-                      device's rows then take the CPU's integer order
+    misses    cpu     the CPU tier computes every miss beside the device (on the host's pool, posted and joined in
+                      the stream: Core's crit_plugins.host) while the link copies it into the cache beside the
+                      round: it serves from the next round, in the slot of the expert routed longest ago (policy
+                      recent). The device's rows then take the CPU's integer order
               link    every miss copied into a cache slot before its layer reads it (the clock picks the slot), the
                       device's rows in the kernel's tensor arithmetic
     short     a prompt chunk of fewer routes than a layer has experts, where the CPU tier computes decode misses
@@ -22,29 +22,30 @@ The decision tree, at begin() (sizes) and open() (after the model's own pools, w
               model that runs a span of a prompt layer by layer (stages_prompts tells it to) brings each layer's
               experts over the link once for the span, however many chunks and steps it takes
 
-Nothing here is new arithmetic: the cache is device-expert-cache's ExpertCache, the store expert-tensors' BundleStore,
-the CPU tier host-expert-tier's CpuTier behind heterogeneous-expert-dispatch's DeviceDispatch, the rows grouped-experts'
-kernel (KernelRoutes), or for experts a GGUF checkpoint stores (format "gguf": each layer's formats as the file has
-them, gguf_experts.py) gguf-rows' kernel over the bundles in their slots (GgufRoutes) and, for their misses, its
-declared order on the host (GgufCpuTier)."""
+The parts it runs, each behind one interface, and where a new one goes:
+
+    a store      expert_store.Store: BundleStore (the ram tier), file_store.FileStore (the disk tier)
+    a residency  device_residency.POLICIES: what the cache (expert_cache.ExpertCache) keeps
+    a format     formats.stored(): the tensors of a checkpoint, or a GGUF's rows as the file has them; each names its
+                 bundles, its kernel's rows (grouped-experts, gguf-rows) and its CPU tier, which
+                 device_dispatch.DeviceDispatch posts to and joins
+
+decide.py holds the decisions made from numbers alone, pricing.py the times they are made from, store_files.py where
+a store file is kept. Nothing here is new arithmetic."""
 import hashlib
 import json
 import os
 from pathlib import Path
 
 from crit_plugins import primitives
+from crit_plugins.arithmetic import ALONE, DECLARED, kept
 from crit_plugins.memory import COPIES   # the cache's rank in the device's eviction order: copies, whose loss costs speed
 
-GIB = 1 << 30
-# Files of a package's plugins that make a bundle what it is (the model plugin's reading of the checkpoint, the experts
-# plugins' packing): a store in the host's cache is keyed by them.
-CODE_SUFFIXES = (".py", ".json", ".cu", ".cuh", ".c", ".cc", ".cpp", ".h", ".hpp")
-# Filesystems a store file is not kept on unasked: every miss would read it over a network or a VM's file bridge.
-REMOTE_FILESYSTEMS = ("9p", "drvfs", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "virtiofs")
-CPU_FORMATS = ("nvfp4", "int4")
-# The formats whose misses the CPU tier computes: its own bundles' (native), and a GGUF's experts as stored (in torch,
-# gguf_experts.GgufCpuTier: gguf-rows' declared order on the host, joined after a synchronization)
-MISS_FORMATS = CPU_FORMATS + ("gguf",)
+from . import cpu_bundles, device_dispatch, expert_cache, expert_store, pricing, store_files
+from .decide import CPU_WINS, GIB, MISS_FORMATS, cache_slots, choose_misses, choose_tier, diagnosis
+from .file_store import FileStore
+from .formats import stored
+
 PROFILE_KIND = "expert-offload-routing"
 
 
@@ -52,254 +53,6 @@ def host_available_bytes():
     """Host memory available now, as Core reads it (crit_plugins.host): 0 where the OS does not say."""
     from crit_plugins.host import memory_bytes
     return memory_bytes()["available"]
-
-
-# The slots whose plugins' code makes an expert store's bytes: the model plugin reads the checkpoint's experts and
-# hands them to load(), the expert source holds them, the experts plugin packs them.
-PACKING_SLOTS = ("model", "expert_source", "experts")
-
-
-def packing_folders(plugins, configuration):
-    """The folders of code under `plugins` (a package's plugins folder) that make an expert store's bytes: the
-    PACKING_SLOTS plugins the configuration's selection names and, through their plugin.json sources, every folder
-    of code they import (another plugin's folder with its own sources too), resolved, in order. None where the
-    selection does not name a plugin of each of those slots, or one of them is not in the package."""
-    use = ((configuration or {}).get("plugins") or {}).get("use") or {}
-    wanted = [use.get(slot) for slot in PACKING_SLOTS]
-    if not all(isinstance(name, str) and name for name in wanted):
-        return None
-    found = {}
-    for manifest in sorted(Path(plugins).rglob("plugin.json")):
-        if "__pycache__" in manifest.parts:
-            continue
-        try:
-            name = json.loads(manifest.read_text(encoding="utf-8")).get("id")
-        except (OSError, ValueError):
-            continue
-        found.setdefault(name, manifest.parent.resolve())
-    if not all(name in found for name in wanted):
-        return None
-    folders, todo = [], [found[name] for name in wanted]
-    while todo:
-        folder = todo.pop(0)
-        if folder in folders:
-            continue
-        folders.append(folder)
-        try:
-            sources = json.loads((folder / "plugin.json").read_text(encoding="utf-8")).get("sources") or {}
-        except (OSError, ValueError):
-            sources = {}
-        todo += [(folder / relative).resolve() for relative in sources.values() if isinstance(relative, str)]
-    return folders
-
-
-def choose_tier(total_bytes, device_free, device_needs, host_free, margin, ram_headroom, forced="auto"):
-    """device, ram or disk for experts of `total_bytes`: on the device when they fit beside the model's own needs and
-    the margin, in host memory when it holds them beside its headroom, else in a file."""
-    if forced != "auto":
-        return forced
-    if device_free is not None and total_bytes + device_needs + margin <= device_free:
-        return "device"
-    if total_bytes + ram_headroom <= host_free:
-        return "ram"
-    return "disk"
-
-
-def _filesystem(folder):
-    """The type of the filesystem `folder` is on, from /proc/mounts (its longest mount point); None where that
-    cannot be read (not Linux)."""
-    try:
-        mounts = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    folder, best = Path(folder).resolve(), (-1, None)
-    for line in mounts:
-        fields = line.split()
-        if len(fields) >= 3 and (folder == Path(fields[1]) or Path(fields[1]) in folder.parents):
-            best = max(best, (len(fields[1]), fields[2]))
-    return best[1]
-
-
-def cache_slots(free, margin, bundle_bytes):
-    """Own slots of a device expert cache in every byte the device has free past the margin (a scratch slot beside)."""
-    return max(0, (int(free) - int(margin)) // int(bundle_bytes) - 1)
-
-
-# The CPU tier takes the misses where it computes a missed expert in under this share of the time the link copies
-# one: beside the CPU tier every device row runs the declared order, slower than the tensor cores', and the tier
-# needs its threads awake, so at equal times the link serves a round sooner and starts no slower after a pause.
-# A short prompt chunk's misses go by the same share (the cache's prompt_cpu).
-CPU_WINS = 0.8
-
-
-def choose_misses(format, cpu_ready, forced="auto", measured=None):
-    """cpu or link. The link where the CPU tier does not compute the format or is not built here (the native tier
-    and the in-stream join), or where it is asked for. Else, on auto, whichever serves a missed expert sooner on
-    this machine: measured {"cpu": us, "link": us} a missed expert (the tier computing it, the link copying it),
-    the CPU tier where it takes under CPU_WINS of the link's time; without a measurement, and where it is asked
-    for, the CPU tier."""
-    if forced == "link" or format not in MISS_FORMATS or not cpu_ready:
-        return "link"
-    if forced == "cpu" or not measured:
-        return "cpu"
-    return "cpu" if measured["cpu"] < CPU_WINS * measured["link"] else "link"
-
-
-def diagnosis(telemetry):
-    """One line on what bounds the engine's experts, from its telemetry: hit rate, where misses went, who holds the
-    device's memory (Core's census of it, crit_plugins.memory), the next lever."""
-    cache = telemetry.get("expert_cache") or {}
-    tier, path = telemetry.get("tier"), telemetry.get("misses")
-    if tier == "device":
-        return "every expert on the device: experts cost only the device's expert rows"
-    reads, hits = cache.get("reads", 0), cache.get("hits", 0)
-    if not reads:
-        return f"{tier} tier, misses {path}: no decode routes yet"
-    rate = hits / reads
-    cpu = (telemetry.get("cpu_routes") or {}).get("routes", 0)
-    fills = cache.get("fills", 0)
-    line = (f"{tier} tier: hits {rate:.1%} of {reads:,} expert reads over {cache.get('slots', 0):,} slots; misses "
-            f"{fills:,} copied over the link" + (f", {cpu:,} routes on the CPU" if path == "cpu" else ""))
-    device = telemetry.get("device")
-    if device:   # the cache is what the model leaves: its share of the device is the experts' first lever
-        holders = ", ".join(f"{plugin} {held / GIB:.1f}" for plugin, held in device.get("holders") or ())
-        line += (f"; of the device's {device['total'] / GIB:.1f} GiB the cache holds {device['cache'] / GIB:.1f}, the "
-                 f"model's weights, pools and workspaces {device['model'] / GIB:.1f}"
-                 + (f" ({holders})" if holders else "") + f", {device['free'] / GIB:.1f} are "
-                 f"free (a GiB more for the cache is {GIB // device['bundle']:,} slots)")
-        tensors = ", ".join("".join(f"[{n}]" for n in found["shape"]) + f" {found['dtype']} "
-                            f"{found['bytes'] / GIB:.1f} of {found['plugin']}" for found in device.get("tensors") or ())
-        if tensors:   # by shape: a table a pass gathers rows of, or a pool sized past what is served, shows here
-            line += f"; its largest tensors: {tensors}"
-    if rate < 0.8:
-        line += ("; next lever: more slots (device memory the model can do without: tables it can read from the "
-                 "host, pools sized past what it serves, weights held wider than stored), then more copies a round "
-                 "(swaps); crit plugins offload --trace replays both in seconds")
-    return line
-
-
-class FileStore:
-    """A bundle store file read on the host (the disk tier), with a bounded host tier between it and the device.
-
-    read(keys, into) fills a host buffer with the bundles the device cache is about to copy up. With host_bytes the
-    store keeps as many bundles in host memory of its own and each bundle is held once: the device cache hands a
-    bundle it evicts back (retain(), which the cache calls because `retains` is set), and a bundle read for a cache
-    slot leaves the host tier as it goes up. The device's slots and the host's then add up to what is kept off the
-    file, where copies on both sides would hold the same experts twice. The file is read past the OS's page cache
-    (the host tier is the copy) from a few threads at once (Core's crit_plugins.host reads), so a drive works at a
-    queue depth instead of one page fault at a time. Without host_bytes the reads are buffered and the page cache is
-    the host copy, as before, still at a queue depth. No device mapping (mapped False: a device expert cache over it
-    plans eagerly and cannot be captured)."""
-
-    mapped = False
-    DEPTH = 8
-
-    def __init__(self, layout, layers, experts, path, host_bytes=0):
-        self.layout = dict(layout)
-        self.bundle_bytes = int(layout["bundle_bytes"])
-        self.layers, self.experts = int(layers), int(experts)
-        self.keys = self.layers * self.experts
-        self.compressed = ()
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
-        self._fd = os.open(self.path, flags, 0o644)
-        os.ftruncate(self._fd, self.keys * self.bundle_bytes)
-        self.complete = False
-        self.slots = min(self.keys, max(0, int(host_bytes)) // self.bundle_bytes)
-        self.retains = self.slots > 0     # the device cache hands its evicted bundles back
-        self._host = None                 # [slots][bundle_bytes], made at the first bundle kept
-        self._where = {}                  # key -> host slot, the bundle kept longest first
-        self._free = list(range(self.slots))
-        self._reads = None
-        self.counted = {"host_hits": 0, "file_reads": 0, "retained": 0, "dropped": 0}
-
-    def region(self):
-        """A file tier holds no region the device reads in place: RuntimeError, as the link's trials expect."""
-        raise RuntimeError("a file tier's bundles live in its file: the device cannot read them in place")
-
-    def put(self, layer, expert, bundle, compressed=None):
-        data = bundle.detach().contiguous().cpu().numpy().tobytes() if hasattr(bundle, "numpy") else bytes(bundle)
-        if len(data) != self.bundle_bytes:
-            raise ValueError(f"a bundle is {self.bundle_bytes} bytes, not {len(data)}")
-        if self._reads is not None:   # a load after the first read: the readers open the file again
-            self._reads.close()
-            self._reads = None
-        at = (layer * self.experts + expert) * self.bundle_bytes
-        if hasattr(os, "pwrite"):
-            os.pwrite(self._fd, data, at)
-        else:   # Windows: the loads come one at a time
-            os.lseek(self._fd, at, os.SEEK_SET)
-            os.write(self._fd, data)
-
-    def _reader(self):
-        if self._reads is None:
-            from crit_plugins.host import current
-            os.fsync(self._fd)
-            if self.retains and hasattr(os, "posix_fadvise"):   # the loads' pages: the host tier is the copy now
-                os.posix_fadvise(self._fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            self._reads = current().reads("expert-offload", self.path, depth=self.DEPTH, direct=self.retains)
-        return self._reads
-
-    def _arena(self):
-        if self._host is None:
-            import torch
-            self._host = torch.empty(self.slots, self.bundle_bytes, dtype=torch.uint8)
-        return self._host
-
-    def read(self, keys, into, keep=False):
-        """The bundles of `keys` into the rows of `into` (a host uint8 tensor). A bundle the host tier holds comes
-        from it, and leaves it unless keep (a prompt's ring slot, which the cache does not keep either); the others
-        are read from the file, all at once."""
-        requests = []
-        for i, key in enumerate(keys):
-            key = int(key)
-            slot = self._where.get(key)
-            if slot is None:
-                requests.append((key * self.bundle_bytes, memoryview(into[i].numpy())))
-                continue
-            into[i].copy_(self._host[slot])
-            self.counted["host_hits"] += 1
-            if not keep:
-                del self._where[key]
-                self._free.append(slot)
-        if requests:
-            self._reader().read(requests)
-            self.counted["file_reads"] += len(requests)
-
-    def retain(self, keys, rows):
-        """Bundles the device cache evicts (rows: their bytes on the host, [n][bundle_bytes]) into the host tier,
-        the bundles kept there longest leaving for them."""
-        if not self.retains:
-            return
-        host = self._arena()
-        for key, row in zip(keys, rows):
-            key = int(key)
-            if key in self._where:
-                continue
-            if self._free:
-                slot = self._free.pop()
-            else:
-                slot = self._where.pop(next(iter(self._where)))
-                self.counted["dropped"] += 1
-            host[slot].copy_(row)
-            self._where[key] = slot
-            self.counted["retained"] += 1
-
-    def stats(self):
-        found = {**self.counted, "host_slots": self.slots, "host_held": len(self._where)}
-        if self._reads is not None:
-            found["reads"] = self._reads.stats()
-        return found
-
-    def close(self):
-        if self._reads is not None:
-            self._reads.close()
-            self._reads = None
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
-        self._host = None
 
 
 class ExpertOffload:
@@ -324,7 +77,7 @@ class ExpertOffload:
         self.misses = None
         self.miss_times = None     # {"cpu": us, "link": us} a missed expert, measured at open() where misses is auto
         self.miss_source = None    # "measured" in this process, or "recorded" in the package's decisions
-        self.miss_trials = None    # each timed batch's microseconds a missed expert, the uncounted first included
+        self.miss_trials = None    # the host's prices of the whole layers those come from, microseconds
         self.link_us = None        # microseconds the link takes a bundle, measured at open() (a mapped store on CUDA)
         self.link_trials = None    # each timed batch's microseconds a bundle over the link, the uncounted first included
         self.activation = "silu"   # the blocks' gate (activate): silu; gelu_tanh, softcapped_silu or clamped_silu
@@ -332,11 +85,12 @@ class ExpertOffload:
         self.reasons = {}
         self.bundle_layout = None
         self.padded = None         # (the checkpoint's inter, the wider one the device tier's bundles store: begin())
-        self.formats = None        # gguf: {layer: (gate_up type, down type)}, as the checkpoint stores each layer
+        self.stored = None         # the experts' stored format (formats.stored), from begin()
         self.a4 = None             # nvfp4: the routed layers' experts carry their input scales (W4A4)
         self.a4_layers = {}        # nvfp4 layer -> whether its experts carry input scales (W4A4) or not (W4A16)
         self.resident = {}         # layer -> device store [experts][bundle_bytes]: layers kept whole on the device
         self.link_layers = []      # W4A16 layers beside W4A4 ones: the cache's link layers (their misses over the link)
+        self.top = None            # the routes a decode row takes (begin)
         self.decode_routes = None  # the most routes a decode round makes in a layer (begin: decode_rows x top)
         self.stores = {}           # device tier: layer -> device store [experts][bundle_bytes]
         self.store = None          # ram / disk tier: the host store
@@ -400,18 +154,6 @@ class ExpertOffload:
     def _option(self, name):
         return self.settings.get(name, self.options[name])
 
-    def bundles(self, format):
-        """The bundle code for a format: the CPU tier's for its formats (the device and the CPU read one layout),
-        grouped-experts' for the rest."""
-        return self.code["tier_bundles"] if format in CPU_FORMATS else self.code["grouped_bundles"]
-
-    def layout_of(self, format, hidden, inter):
-        if format == "gguf":
-            return self.code["gguf"].layout(self.formats, hidden, inter)
-        if not self.gated:   # an ungated block (relu2): its bundles hold the up rows alone
-            return self.bundles(format).layout(format, hidden, inter, gated=False)
-        return self.bundles(format).layout(format, hidden, inter)
-
     def begin(self, layers, experts, format, hidden, inter, device_bytes=0, identity=None, device="cuda",
               formats=None, decode_rows=None, top=None, host_bytes=0):
         """Before the loads: the routed experts' geometry (layers counts every layer whose experts load(), a draft
@@ -427,19 +169,14 @@ class ExpertOffload:
         from crit_plugins.memory import of
         if self.shape is not None:
             raise ValueError("begin() once, before the first load()")
+        self.top = int(top) if top else None
         if decode_rows and top:
             self.decode_routes = int(decode_rows) * int(top)
-        if format == "gguf":
-            self.formats = {int(k): tuple(v) for k, v in dict(formats or {}).items()}
-            if sorted(self.formats) != list(range(int(layers))):
-                raise ValueError(f"GGUF experts take the formats of every layer 0 .. {int(layers) - 1}, not of "
-                                 f"{sorted(self.formats)}")
-        elif formats is not None:
-            raise ValueError("formats are a GGUF checkpoint's (format gguf)")
+        self.stored = stored(format, self.code, layers, formats)
         self.device = torch.device(device)
         self.memory = of(self.device)
         self.shape = (int(layers), int(experts), format, int(hidden), int(inter))
-        self.bundle_layout = self.layout_of(format, hidden, inter)
+        self.bundle_layout = self.stored.layout(hidden, inter, self.gated)
         size = int(self.bundle_layout["bundle_bytes"])
         sizes = self.bundle_layout.get("sizes") or {layer: size for layer in range(int(layers))}
         total = int(experts) * sum(sizes.values())
@@ -460,7 +197,7 @@ class ExpertOffload:
         if kept and self.tier != "ram":   # the kept store is not this engine's: its memory goes first
             getattr(self.source, "drop_kept", lambda: None)()
         if self.tier == "device" and wide != inter:
-            padded = self.layout_of(format, hidden, wide)
+            padded = self.stored.layout(hidden, wide, self.gated)
             if free is None or int(experts) * int(layers) * int(padded["bundle_bytes"]) + int(device_bytes) + margin <= free:
                 self.padded = (int(inter), wide)
                 self.shape, self.bundle_layout = (*self.shape[:4], wide), padded
@@ -482,8 +219,8 @@ class ExpertOffload:
             self.store = self.source.open_store(self.bundle_layout, self.store_layers, int(experts),
                                                 str(self.device), path=path,
                                                 identity=self._identity(identity) if path else None,
-                                                kept=self._content(identity) + [self._code()])
-            if getattr(self.store, "kept", False) and self.store.sealed:
+                                                kept=self._content(identity) + [store_files.code_digest(self.context)])
+            if self.store.kept and self.store.sealed:
                 self.reasons["store"] = "kept in host memory from the engine built before this one for the model"
         else:
             if path is None:
@@ -491,30 +228,12 @@ class ExpertOffload:
             given = int(self._option("host_tier_mib"))
             room = max(0, host_available_bytes() - host_bytes - (int(self._option("ram_headroom_mib")) << 20))
             self.store = FileStore(self.bundle_layout, self.store_layers, experts, path,
-                                   host_bytes=room if given < 0 else given << 20)
+                                   host_bytes=room if given < 0 else given << 20, identity=self._identity(identity))
             self.reasons["host_tier"] = (
                 f"{self.store.slots} of {self.store.keys} experts kept in host memory between the file and the "
                 "device cache, each expert held once" if self.store.retains
                 else "no host tier: the OS's page cache holds what was read from the file")
         return self.tier
-
-    def _check_store(self, path, identity):
-        """A store_path names a complete store file of this checkpoint and layout: it is opened as it is, never
-        rebuilt (a store that does not match is refused, not overwritten)."""
-        store = self.code["store"]
-        layers, experts = self.store_layers, self.shape[1]
-        layout = store.store_layout(self.bundle_layout, getattr(self.source, "csf", None))
-        want = {"kind": store.BUNDLES, "layers": layers, "experts": experts, **store._jsonable(layout),
-                "identity": store._jsonable(self._identity(identity))}
-        index = Path(str(path) + ".json")
-        try:
-            found = json.loads(index.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            raise ValueError(f"store_path {path} has no readable index ({index.name}): build the store with store_dir")
-        if found != want or path.stat().st_size != layers * experts * int(self.bundle_layout["bundle_bytes"]):
-            differ = sorted(k for k in set(found) | set(want) if found.get(k) != want.get(k))
-            raise ValueError(f"store_path {path} holds another store (index differs in {', '.join(differ) or 'size'}): "
-                             "it is opened only as it is, never rebuilt")
 
     def _identity(self, identity):
         if identity is not None:
@@ -535,10 +254,16 @@ class ExpertOffload:
     def _store_path(self, identity):
         given = self._option("store_path")
         if given:
-            self._check_store(Path(given).expanduser(), identity)
+            disk = self.tier == "disk"
+            layout = self.bundle_layout if disk else expert_store.store_layout(self.bundle_layout,
+                                                                               getattr(self.source, "csf", None))
+            want = (FileStore if disk else expert_store.BundleStore).index(layout, self.store_layers, self.shape[1],
+                                                                           self._identity(identity))
+            store_files.check_named(Path(given).expanduser(), want, self.store_layers * self.shape[1]
+                                    * int(want.get("pitch", layout["bundle_bytes"])))
             return str(Path(given).expanduser())
         experts = self.shape[1]
-        parts = self._content(identity)
+        parts = self._content(identity) + (["disk tier"] if self.tier == "disk" else [])   # a layout of its own
 
         def key(parts):
             return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -551,76 +276,18 @@ class ExpertOffload:
         cache = getattr(self.context, "cache", None)
         if cache is None:
             return None
-        path = Path(cache) / "expert-offload" / f"experts-{key(parts + [self._code()])}.bin"
-        nbytes = self.store_layers * experts * int(self.bundle_layout["bundle_bytes"])
-        return str(path) if self._cached(path, nbytes) else None
+        path = Path(cache) / "expert-offload" / f"experts-{key(parts + [store_files.code_digest(self.context)])}.bin"
+        size = int(self.bundle_layout["bundle_bytes"])
+        nbytes = self.store_layers * experts * (FileStore.pitch_of(size) if self.tier == "disk" else size)
+        kept, self.reasons["store"] = store_files.keep_at(path, nbytes)
+        return str(path) if kept else None
 
     def _content(self, identity):
         """What the store's bundles hold, beside the plugin code that packs them: the checkpoint and the experts'
         geometry and format."""
         layers, experts, format, hidden, inter = self.shape
         parts = [self._identity(identity), layers, experts, format, hidden, inter]
-        if self.formats is not None:   # another quantization of the checkpoint is another store
-            parts.append(sorted(self.formats.items()))
-        return parts
-
-    def _code(self):
-        """A digest of the code that makes the store's bytes (CODE_SUFFIXES): the package's plugins in the slots
-        PACKING_SLOTS (the model plugin that reads the experts, the expert source, this experts plugin) and every
-        folder of code they take as sources, their tests apart. A store another model plugin read or another
-        experts plugin packed is another store; a candidate that changes only other plugins (a sampler, a graphs
-        plugin) reopens it. Where the selection does not name those plugins, every plugin's code. Empty outside a
-        package."""
-        package = getattr(self.context, "package", None)
-        plugins = Path(package) / "plugins" if package is not None else None
-        if plugins is None or not plugins.is_dir():
-            return ""
-        folders = packing_folders(plugins, (getattr(self.context, "configuration", None) or {}))
-        digest = hashlib.sha256()
-        for folder in folders or [plugins]:
-            for path in sorted(p for p in folder.rglob("*") if p.suffix in CODE_SUFFIXES and p.is_file()
-                               and "__pycache__" not in p.parts
-                               and (not folders or "tests" not in p.relative_to(folder).parts)):
-                digest.update(path.relative_to(plugins).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
-        return digest.hexdigest()
-
-    def _cached(self, path, nbytes):
-        """Whether the store is kept at `path` in the host's cache. Files a build left unfinished (no index) are
-        removed first. A store already there is reopened; a new one is written only where the folder is on a local
-        disk and the machine's plugin cache ledger (crit_plugins.disk_cache) makes room for it: under its cap, with
-        its floor of free space left, the least recently used stores of any run removed first. That ledger alone
-        retires a checkpoint's other stores (built by other plugin code or in another layout): two candidates whose
-        model plugins differ each reopen their own, where removing the other at every load rebuilt both from the
-        checkpoint by turns. Otherwise the store is built in host memory, as without a cache, and the reason says
-        why."""
-        from crit_plugins import disk_cache
-        folder = path.parent
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-            for other in sorted(folder.glob("experts-*.bin")):
-                index = Path(str(other) + ".json")
-                if other != path and not index.is_file():   # a build that did not finish
-                    disk_cache.forget(other)
-                    other.unlink(missing_ok=True)
-            index = Path(str(path) + ".json")
-            if path.is_file() and index.is_file():
-                disk_cache.touch(path, [index])
-                self.reasons["store"] = f"reopened from the host's cache ({path}) where it is complete"
-                return True
-            kind = _filesystem(folder)
-            if kind in REMOTE_FILESYSTEMS:
-                self.reasons["store"] = (f"built in host memory at every load: the host's cache ({folder}) is on a "
-                                         f"{kind} filesystem; name a folder on a local disk with store_dir")
-                return False
-            admitted, reason = disk_cache.admit(path, nbytes, [index])
-            if not admitted:
-                self.reasons["store"] = f"built in host memory at every load: {reason}"
-                return False
-        except OSError as error:
-            self.reasons["store"] = f"built in host memory at every load: the host's cache is not usable ({error})"
-            return False
-        self.reasons["store"] = f"kept in the host's cache ({path}, {nbytes / GIB:.1f} GiB): later loads reopen it"
-        return True
+        return parts + self.stored.content()
 
     @property
     def store_layers(self):
@@ -634,31 +301,27 @@ class ExpertOffload:
 
     # -- loads ------------------------------------------------------------------------------------------------------
     def layout(self, format, hidden, inter):
-        return self.layout_of(format, hidden, inter)
+        found = self.stored if self.stored is not None else stored(format, self.code, 0, None)
+        return found.layout(hidden, inter, self.gated)
 
     def pack(self, gate_up, down, format, layer=None):
-        if format == "gguf":
-            return self.code["gguf"].pack(gate_up, down, self.bundle_layout, layer)
         if self.padded is not None:
             gate_up, down = self.code["grouped_bundles"].padded(gate_up, down, self.padded[1])
-        if not self.gated:
-            return self.bundles(format).pack(gate_up, down, format, gated=False)
-        return self.bundles(format).pack(gate_up, down, format)
+        found = self.stored if self.stored is not None else stored(format, self.code, 0, None)
+        return found.pack(gate_up, down, layer, self.bundle_layout, self.gated)
 
     def read_ahead(self):
-        """Starts reading a complete store file into host memory on a thread (device-expert-cache's
-        BundleStore.read_ahead), for the model to call once its own reads from the drive are done: the store's read
+        """Starts reading a complete store file into host memory on a thread (BundleStore.read_ahead), for the model to call once its own reads from the drive are done: the store's read
         then runs beside the model's other loads (its matrices onto the device) instead of at open(), and does not
         contend with the model's reads (beside the trunk's read ahead, a warm start took 94 to 170 s instead of 55).
         Returns whether it started."""
-        ahead = getattr(self.store, "read_ahead", None)
-        return self.tier == "ram" and callable(ahead) and bool(ahead())
+        return self.store is not None and bool(self.store.read_ahead())
 
     @property
     def complete(self):
         """A store file reopened whole, or a kept store an earlier engine sealed: the loads may be skipped (the model
         still calls begin() and open())."""
-        return bool(getattr(self.store, "complete", False) or getattr(self.store, "sealed", False))
+        return self.store is not None and bool(self.store.complete or self.store.sealed)
 
     def load(self, layer, expert, gate_up, down, format="bf16"):
         """One expert's stored tensors, as the experts slot's load() takes them: its bundle into the tier's store."""
@@ -677,11 +340,9 @@ class ExpertOffload:
         if self.tier == "device":
             row = self.stores[int(layer)][int(expert)]
             row.copy_(bundle.to(self.device).view(-1)[:row.numel()])
-        elif not self.complete and format == "gguf":   # an outsized layer's bundle in pieces of a slot each
-            for where, piece in self.code["gguf"].pieces(bundle, self.bundle_layout, layer):
-                self.store.put(where, int(expert), piece)
         elif not self.complete:
-            self.store.put(int(layer), int(expert), bundle)
+            for where, piece in self.stored.pieces(bundle, self.bundle_layout, int(layer)):
+                self.store.put(where, int(expert), piece)
         self.loaded += 1
         if not self.loaded % 64:
             self._working("expert store: experts packed", self.loaded, self.shape[0] * self.shape[1])
@@ -765,8 +426,7 @@ class ExpertOffload:
             own = self.bundle_layout.get("sizes") or {}
             held = sum(experts * max(size, int(own.get(layer, size))) for layer in whole)
             slots = max(1, slots - -(-held // size) - 1)
-        if hasattr(self.store, "working"):   # the store's seal reads a store file in: it says how far it is
-            self.store.working = self._working
+        self.store.working = self._working   # the store's seal reads a store file in: it says how far it is
         self.core = self._leave(slots, whole)   # before anything reads the store's region: that seals it
         for layer in whole:
             at = [layer] + list(self.bundle_layout.get("pieces", {}).get(layer, ()))
@@ -791,7 +451,7 @@ class ExpertOffload:
         device_name = torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else "cpu"
         self.link_trials = decisions.settle(
             "expert-offload", "link", key={"device": device_name, "bundle_bytes": size},
-            measure=lambda: self._link_trials(size), decide=lambda found: found)
+            measure=lambda: pricing.link_trials(self, size), decide=lambda found: found)
         self.link_us = min(self.link_trials[1:]) if self.link_trials else None
         cpu_ready = self._cpu(format, hidden, inter)
         # Over the link every miss takes a slot, so a plan keeps a layer's experts beside the prompt ring's: a cache
@@ -806,7 +466,7 @@ class ExpertOffload:
 
         def timed_misses():
             decisions.settle("expert-offload", "miss_times", key=times_key,
-                             measure=lambda: self._miss_times(layers, experts, hidden, size) or {},
+                             measure=lambda: pricing.miss_times(self, layers, experts, hidden, size) or {},
                              decide=lambda found: None)
             row = decisions.settled("expert-offload", "miss_times")
             return row["measurement"] or None, (row["source"] if row["measurement"] else None)
@@ -821,7 +481,7 @@ class ExpertOffload:
             # (crit_plugins.decisions): a package that carries its record decides the same in every process.
             self.misses = decisions.settle(
                 "expert-offload", "misses", key=times_key,
-                measure=lambda: self._miss_times(layers, experts, hidden, size) or {},
+                measure=lambda: pricing.miss_times(self, layers, experts, hidden, size) or {},
                 decide=lambda found: choose_misses(format, True, "auto", found or None))
             row = decisions.settled("expert-offload", "misses")
             self.miss_times, self.miss_source = row["measurement"] or None, row["source"]
@@ -831,11 +491,11 @@ class ExpertOffload:
                 self.miss_times, self.miss_source = timed_misses()
         if self.miss_times:
             times = self.miss_times
-            parts = (f" ({times['compute']:.0f} to compute it, {times['handoff']:.0f} for its layer's rows to reach "
-                     "the host and come back)" if "handoff" in times else "")
+            parts = (f" ({times['compute']:.0f} for one more of the layer, {times['handoff']:.0f} once a layer)"
+                     if "handoff" in times else "")
             self.reasons["misses"] = (
-                f"a missed expert takes the CPU tier {times['cpu']:.0f} us{parts} and the link "
-                f"{times['link']:.0f} us here ({self.miss_source}): "
+                f"a missed expert adds {times['cpu']:.0f} us{parts} to its layer on the CPU tier and "
+                f"{times['link']:.0f} us over the link here ({self.miss_source}): "
                 + ("every miss on the CPU tier; the link copies it into the cache beside the round"
                    if self.misses == "cpu" else "every miss copied over the link"))
         if self.misses == "link" and self.dispatch is not None:
@@ -843,7 +503,6 @@ class ExpertOffload:
             self.dispatch.tier.close()
             self.dispatch = None
         self.part = self._part(format, hidden, inter, declared=self.misses == "cpu")
-        cache_code = self.code["cache"]
         # Beside the CPU tier the cache follows the routing (recent, or ranked); over the link every miss is copied
         # on the step's path and the clock picks its slot.
         self.policy = self._option("policy") if self.misses == "cpu" else "clock"
@@ -864,7 +523,7 @@ class ExpertOffload:
                 f"the CPU tier's integer order is W4A4: they are in the cache, each miss admitted at once from a "
                 f"reserve of {reserve:,} slots a round ({bound}) and copied over the link before the layer reads it; "
                 "the CPU tier computes the other layers' misses")
-        self.cache = cache_code.ExpertCache(
+        self.cache = expert_cache.ExpertCache(
             self.store_layers, experts, self.bundle_layout, slots, self.device, self.store, lend, policy=self.policy,
             cpu_tier=self.misses == "cpu", record_routes=int(self._option("record_routes")),
             period=int(self._option("swap_period")), max_swaps=swaps, burst_swaps=4 * swaps,
@@ -904,7 +563,6 @@ class ExpertOffload:
         nothing is pinned (reasons["pinned"] says why)."""
         layers, experts = self.shape[0], self.shape[1]
         size = int(self.bundle_layout["bundle_bytes"])
-        leave = getattr(self.store, "leave", None)
         share, core, why = float(self._option("pinned")), [], None
         path = self._profile_path(self._option("profile"))
         if share > 0:
@@ -915,22 +573,22 @@ class ExpertOffload:
                        "CPU tier on the store, which is sealed by then)")
             elif path is None or not path.is_file():
                 why = "no profile names the experts to pin"
-            elif leave is None or getattr(self.store, "path", None) is None:
+            elif not self.store.mapped or self.store.path is None:
                 why = "the store has no file to read a pinned expert from: every expert stays in host memory"
             else:
                 ranked = self._read_profile(path)
                 if not isinstance(ranked, dict):
-                    ranked = {"keys": self.code["cache"].residency_profile_keys(ranked, layers, experts)}
+                    ranked = {"keys": expert_cache.residency_profile_keys(ranked, layers, experts)}
                 gone = set(whole)
-                room = slots - self.code["cache"].ring_for(slots, experts, 0, bool(self._option("elastic"))) - 1
+                room = slots - expert_cache.ring_for(slots, experts, 0, bool(self._option("elastic"))) - 1
                 core = [int(k) for k in ranked["keys"]
                         if int(k) // experts not in gone][:max(0, min(int(share * slots), room))]
                 if not core:
                     why = f"the cache's {slots:,} slots hold no core beside its prompt ring"
-        if leave is not None and (core or whole):
+        if core or whole:
             pieces = (self.bundle_layout or {}).get("pieces") or {}
             stored = [where for layer in whole for where in [layer] + list(pieces.get(layer, ()))]
-            left = leave(core + [where * experts + e for where in stored for e in range(experts)])
+            left = self.store.leave(core + [where * experts + e for where in stored for e in range(experts)])
             if core and not set(core) <= left:
                 core, why = [], "the store was sealed before the core was decided: every expert stays in host memory"
         if core:
@@ -944,14 +602,12 @@ class ExpertOffload:
         """A store reopened whole needs no load(): each nvfp4 layer's activations (W4A4 where its bundles carry their
         input scales, else W4A16) are read from its first expert's bundle, as a load() of it would declare them."""
         layers, experts, format, hidden, inter = self.shape
-        if format != "nvfp4" or not self.complete or not getattr(self.store, "mapped", False):
+        if format != "nvfp4" or not self.complete:
             return
-        bundles = self.code["tier_bundles"]
         for layer in range(layers):
             if layer not in self.a4_layers:
-                peek = getattr(self.store, "peek", None)    # from the file: the store is not sealed by it
-                first = peek(layer, 0) if peek is not None else None
-                gate_up, down = bundles.globals_of(first if first is not None else self.store.bundle(layer, 0),
+                first = self.store.peek(layer, 0)    # from the file: the store is not sealed by it
+                gate_up, down = cpu_bundles.globals_of(first if first is not None else self.store.bundle(layer, 0),
                                                    self.bundle_layout)
                 self.a4_layers[layer] = gate_up > 0 and down > 0
 
@@ -1051,7 +707,7 @@ class ExpertOffload:
     def _load_kernel(self):
         if self.kernel is not None or self.device.type != "cuda":
             return
-        name = "gguf-rows" if self.shape[2] == "gguf" else "grouped-experts"
+        name = self.stored.kernel
         try:
             from crit_plugins.kernels import load_kernel
             self.kernel, self.kernel_reason = load_kernel(name, folder=self.code["folder"]), None
@@ -1062,31 +718,28 @@ class ExpertOffload:
                                f"({self.kernel_reason or 'it does not build on this machine'})")
 
     def _part(self, format, hidden, inter, declared=False):
-        if format == "gguf":   # gguf-rows over the slots (the CPU tier's GGUF rows are its declared order)
-            return self.code["gguf"].GgufRoutes(self.kernel, self.bundle_layout, activation=self.activation,
-                                                caps=self.caps)
-        dispatch = self.code["dispatch"]
-        # A call's route rows are scratch (the engine's: Core's): the prompt chunk sizes a server meets cost the
-        # largest call's rows, not a set each, in bytes every other plugin's calls compute in too.
-        scratch = getattr(self.context, "scratch", None)
-        if scratch is None:
-            scratch = self._scratch = self._scratch or self.memory.scratch("expert-offload")
-        part = dispatch.KernelRoutes(self.kernel, self.bundle_layout, self.code["grouped_bundles"].kernel_layout,
-                                     format, hidden, inter, a4=self.a4, scratch=scratch, activation=self.activation,
-                                     caps=self.caps)
+        part = self.stored.rows(self)
         part.decode_arithmetic = "declared" if declared else self._tensor()
         return part
+
+    def scratch(self):
+        """Scratch for the rows of a call: the engine's (Core's), which the prompt chunk sizes a server meets grow to
+        the largest call's, not a set each, and every other plugin's calls compute in too; else one of its own."""
+        found = getattr(self.context, "scratch", None)
+        if found is None:
+            found = self._scratch = self._scratch or self.memory.scratch("expert-offload")
+        return found
 
     def _cpu_possible(self, format):
         """Whether the CPU tier may compute this engine's misses at all: a format it computes, misses not pinned to
         the link, a store it reads bundles of in place (mapped, in the slot layout)."""
-        return (format in MISS_FORMATS and self._option("misses") != "link" and getattr(self.store, "mapped", False)
-                and not getattr(self.store, "compressed", ())
-                and self.activation in primitives.computes("gguf" if format == "gguf" else "cpu"))
+        return (format in MISS_FORMATS and self._option("misses") != "link" and self.store.mapped
+                and not self.store.compressed
+                and self.activation in self.stored.tier_gates())
 
     def _cpu(self, format, hidden, inter):
         """Whether the CPU tier and its in-stream join are built here (then self.dispatch holds them)."""
-        o, c = self.options, self.code
+        o = self.options
         if format == "nvfp4" and not self.a4:
             self.reasons["misses"] = "the CPU tier's integer order is W4A4: these nvfp4 experts carry no input scales"
             return False
@@ -1096,23 +749,16 @@ class ExpertOffload:
                 else (f"the CPU tier computes {' and '.join(primitives.computes('cpu'))} blocks, and these are "
                       f"{self.activation}'s") if self.activation not in primitives.computes("cpu")
                 else "misses pinned to the link" if self._option("misses") == "link"
-                else "a file tier's misses are read on the host" if not getattr(self.store, "mapped", False)
+                else "a file tier's misses are read on the host" if not self.store.mapped
                 else "the store keeps scale components compressed (the expert source's csf_scales), which the CPU "
                      "tier does not read in place")
-            if self._option("misses") == "cpu" and getattr(self.store, "compressed", ()):
+            if self._option("misses") == "cpu" and self.store.compressed:
                 raise ValueError("misses: cpu over a store that keeps its scales compressed (the expert source's "
                                  "csf_scales): the CPU tier reads bundles in place in the slot layout. Leave "
                                  "csf_scales empty, or let the misses go over the link")
             return False
         try:
-            if format == "gguf":   # in torch, gguf-rows' declared order with the kernel's splits on this device
-                gguf = c["gguf"]
-                tier = gguf.GgufCpuTier(self.bundle_layout, self.shape[1],
-                                        gguf.tier_splits(self.kernel, self.bundle_layout, self.device),
-                                        activation=self.activation, caps=self.caps)
-            else:
-                tier = c["cpu_tier"].CpuTier(hidden, inter, format, c["arithmetic"], c["quantized"], native=True,
-                                             workers=o["workers"], pin=o["pin"], gated=self.gated)
+            tier = self.stored.tier(self)
         except Exception as error:  # noqa: BLE001 - misses over the link, in facts' reasons
             self.reasons["misses"] = f"the native CPU tier does not build: {str(error).splitlines()[0]}"
             return False
@@ -1120,7 +766,7 @@ class ExpertOffload:
         host, _ = self.store.region()
         flat = host.view(-1)
         size = int(self.bundle_layout["bundle_bytes"])
-        left = getattr(self.store, "left", ())   # held on the device alone: never a miss, and not in host memory
+        left = self.store.left   # held on the device alone: never a miss, and not in host memory
         # The layers kept whole on the device (W4A16 beside W4A4) are never the tier's: it computes W4A4 experts, and
         # those layers' bundles carry no input scales.
         served = [layer for layer in range(layers) if layer not in self.resident and layer not in self.link_layers]
@@ -1137,13 +783,13 @@ class ExpertOffload:
                 raise
             self.reasons["misses"] = f"the CPU tier does not take these experts: {str(error).splitlines()[0]}"
             return False
-        ext, reason = c["dispatch"].extension() if tier.native else (None, None)
+        ext, reason = device_dispatch.extension() if tier.native else (None, None)
         if ext is None and tier.native:
             tier.close()
             self.reasons["misses"] = f"the in-stream join does not build: {reason}"
             return False
         part = self._part(format, hidden, inter, declared=True)
-        self.dispatch = c["dispatch"].DeviceDispatch(
+        self.dispatch = device_dispatch.DeviceDispatch(
             self.device, hidden, inter, format, tier, part, ext, experts, set(served),
             max_tokens=int(o["max_tokens"]), prompt_arithmetic=self._asked_arithmetic(),
             owner="expert-offload")
@@ -1156,102 +802,6 @@ class ExpertOffload:
         # (choose_misses), unless misses pins one.
         self.reasons["misses"] = "every miss on the CPU tier; the link copies it into the cache beside the round"
         return True
-
-    def _miss_times(self, layers, experts, hidden, size, count=64, trials=5):
-        """{"cpu": us, "link": us, "compute": us, "handoff": us} a missed expert on this machine as the engine will
-        serve it. compute: the CPU tier computing `count` experts spread over the store for one token each, the
-        fastest of `trials` batches of the same experts after one that is not counted. link: the link copying a
-        bundle to the device as open() timed it before the tier existed (_link_trials). handoff: the rows' way to
-        the host and back (_handoff_us), which a decode layer with a miss on the CPU tier pays and a copy does not.
-        cpu: compute and handoff, a decode layer's miss (its layer misses one expert or two). The fastest batch is
-        what each side can do: other work on the host only ever slows one. The first batch is the experts' first use: it wakes the tier's threads and brings the
-        store's pages in (a store just built or reopened pays that once an expert, several times a miss's own time).
-        The batch is larger than the processor's caches, so the tier reads each expert from host memory again, as
-        a miss does. None where either cannot be timed (no mapped store on a CUDA device)."""
-        import time
-        import torch
-        if not self.link_trials or self.dispatch is None:
-            return None
-        tier = self.dispatch.tier
-        held = sorted(tier.entries)   # the experts the tier computes: not a layer kept whole
-        if not held:
-            return None
-        total = len(held)
-        count = min(count, total if tier.native else 8)   # a tier in torch: a few experts time it
-        x = torch.randn(1, hidden, generator=torch.Generator().manual_seed(0))
-        token = torch.zeros(count, dtype=torch.int32)
-        keys = torch.tensor([held[(i * 9973) % total] for i in range(count)], dtype=torch.int32)
-        cpu = []
-        for trial in range(trials + 1):
-            started = time.perf_counter()
-            tier.compute(keys, token, x)
-            cpu.append((time.perf_counter() - started) * 1e6 / count)
-        tier.reset_stats()
-        link = self.link_trials if len(self.link_trials) <= 12 else self.link_trials[:6] + self.link_trials[-6:]
-        self.miss_trials = {"cpu": [round(t, 1) for t in cpu], "link": [round(t, 1) for t in link]}
-        compute, handoff = min(cpu[1:]), self._handoff_us(hidden)
-        return {"cpu": compute + handoff, "link": min(self.link_trials[1:]), "compute": compute, "handoff": handoff}
-
-    def _handoff_us(self, hidden, trials=16):
-        """The microseconds a layer's rows take to reach the host and its answer to come back to the device on this
-        machine: what a decode layer pays before the CPU tier's first missed expert of it is computed and after its
-        last (the device stops for the host, the host for the device), and a copy over the link never does (it is
-        one more operation in the device's order). The median of `trials` turns of one row after two that are not
-        counted: a latency as a layer typically pays it, tens of microseconds where the device is the machine's own,
-        most of a millisecond where it is reached through a virtual machine."""
-        import time
-        import torch
-        x = torch.zeros(1, hidden, dtype=torch.bfloat16, device=self.device)
-        found = []
-        for trial in range(trials + 2):
-            torch.cuda.synchronize(self.device)
-            started = time.perf_counter()
-            x.float().cpu().to(self.device)
-            torch.cuda.synchronize(self.device)
-            found.append((time.perf_counter() - started) * 1e6)
-        return sorted(found[2:])[trials // 2]
-
-    def _link_trials(self, size, count=64, seconds=1.0, most=256):
-        """The microseconds the link takes to bring one bundle from the store to the device on this machine, as
-        the cache's fills read it: batches of the same `count` bundles spread over the store, one after another,
-        the first counted in the list and never used (the bundles' first use brings the store's pages in for the
-        host and for the device, which a served copy does not pay again). The link's time is the fastest of the
-        others. A device left idle while the engine loaded has its link at its lowest speed and brings it up only
-        under load, a fraction of a second later (an RTX 5090: 3.5 GiB/s for 0.2 to 0.4 s, then 25): its first
-        batches agree with each other at a seventh of the rate it serves misses at, with the device at work. So
-        the batches go on until four have run since the rate last doubled, for `seconds` after the first at
-        most, `most` batches at most: no early agreement ends them. None without a store the device reads in
-        place on a CUDA device."""
-        import time
-        import torch
-        try:
-            _, mapped = self.store.region()
-        except RuntimeError:   # a store the device cannot read in place (a file tier says so)
-            return None
-        if mapped is None or self.device.type != "cuda":
-            return None
-        flat, total = mapped.view(-1), self.shape[0] * self.shape[1]
-        left = getattr(self.store, "left", ())   # held on the device alone: not in host memory
-        keys = [key for key in (((7 + i) * 9973) % total for i in range(count)) if key not in left]
-        if not keys:
-            return None
-        target = torch.empty(len(keys), size, dtype=torch.uint8, device=self.device)
-        found, began, woke = [], None, None
-        while len(found) < most and (began is None or len(found) < 5 or time.perf_counter() - began < seconds):
-            torch.cuda.synchronize(self.device)
-            started = time.perf_counter()
-            for i, key in enumerate(keys):
-                target[i].copy_(flat[key * size:(key + 1) * size], non_blocking=True)
-            torch.cuda.synchronize(self.device)
-            found.append((time.perf_counter() - started) * 1e6 / len(keys))
-            if began is None:
-                began = time.perf_counter()   # the first batch brought the pages in: the clock starts after it
-            elif 2 * found[-1] < max(found[1:]) and (woke is None or 2 * found[-1] < found[woke]):
-                woke = len(found) - 1         # the link came up: four more batches at its speed
-            if woke is not None and len(found) - woke > 4:
-                break
-        del target
-        return found
 
     def prompts(self):
         """What a prompt costs these experts, from what was measured here: whether a chunk brings its layers'
@@ -1335,8 +885,7 @@ class ExpertOffload:
     def _eager_after_others(self):
         """Whether a decode plan now runs outside a capture after other plans of the cache's round."""
         import torch
-        recent = getattr(self.cache, "_recent", None)
-        if recent is None or not recent.listed or not recent.calls:
+        if not self.cache.residency.mid_round():
             return False
         return not (self.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
 
@@ -1353,8 +902,8 @@ class ExpertOffload:
         rows'), declared where it asks exact or declared (the CPU's integer order, the decode rows' bits) and where it
         asks nothing, as before the option had auto."""
         chosen = self._option("prompt_arithmetic")
-        if self.shape is not None and self.shape[2] == "gguf":
-            return "declared"   # gguf-rows' prompt rows are its decode rows' order: the CPU tier's
+        if self.stored is not None and self.stored.one_order:
+            return "declared"   # its prompt rows are its decode rows' order: the CPU tier's
         if chosen == "auto":
             chosen = "tensor" if self.asked in ("repeatable", "row-exact") else "declared"
         return chosen
@@ -1404,12 +953,12 @@ class ExpertOffload:
         prompt row the bits of the same route decoded (exact). Before open() its rows are the host form's (run(): the
         reference block a token at a time in Python floats, a prompt token as its decode): row-exact and exact."""
         if self.misses is None:
-            return {"decode": "row-exact", "prompt": "exact"}
+            return kept(ALONE, ALONE)
         if self.misses == "cpu":
-            return {"decode": "declared", "prompt": "declared" if self._prompt_arithmetic() == "declared" else "row-exact"}
+            return kept(DECLARED, DECLARED if self._prompt_arithmetic() == "declared" else ALONE)
         apart = self._row_prompts() and (not self.a4 or False in self.a4_layers.values())   # fp4-row prompt rows
         apart = apart or self._half(self._tensor(None, True))   # or their routes rounded to BF16
-        return {"decode": "row-exact", "prompt": "row-exact" if apart else "exact"}
+        return kept(ALONE, ALONE._replace(order="the prompt rows'") if apart else ALONE)
 
     def _items(self, tokens, top, slots, arithmetic):
         """{"items": (width, tile, half)} of a prompt call of FP4 or FP8 rows, as grouped-experts runs it: the items its
@@ -1417,7 +966,7 @@ class ExpertOffload:
         the kernel's own."""
         choice = self.code["prompt_items"]
         _, _, format, hidden, inter = self.shape
-        if format == "gguf" or not self.speed:
+        if self.stored.one_order or not self.speed:
             return {}
         wide = choice.takes_wide(self.kernel, self.bundle_layout, hidden, inter, arithmetic)
         chosen, why = choice.choose("auto", tokens, top, slots, hidden, inter, arithmetic, wide, self.device)
@@ -1530,9 +1079,9 @@ class ExpertOffload:
                 steps = self.memory.steps()
                 out["elastic"] = {"slots": self.cache.backed_slots(), "shrinks": self.shrinks,
                                   "headroom_bytes": steps["headroom"], "arena_bytes": steps["arena"]}
-        if getattr(self.store, "left", None):    # experts in one place: what the host store does not hold
+        if self.store is not None and self.store.left:    # experts in one place: what the host store does not hold
             out["host_store"] = {"left": len(self.store.left), "left_bytes": int(self.store.left_bytes)}
-        if isinstance(self.store, FileStore):   # the disk tier: the host tier's hits, the file's reads
+        if self.tier == "disk":   # the host tier's hits, the file's reads
             out["file_store"] = self.store.stats()
         if self.dispatch is not None:
             out["cpu_routes"] = self.dispatch.status()
@@ -1593,7 +1142,7 @@ class ExpertOffload:
             self.cache.close()
             self.cache = None
         if self.store is not None:
-            if getattr(self.store, "kept", False):   # its keeper's: it stays for the next engine
+            if self.store.kept:   # its keeper's: it stays for the next engine
                 self.store.working = None
             else:
                 self.store.close()

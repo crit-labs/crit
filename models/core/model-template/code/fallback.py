@@ -95,9 +95,10 @@ class TransformersBlock:
 
     def exactness(self):
         """The level of the module's rows (the module's description: Exactness)."""
+        from crit_plugins.arithmetic import ALONE, CALL, kept
         if self.m.rows_alone:
-            return {"decode": "row-exact", "prompt": "exact"}
-        return {"decode": "repeatable", "prompt": "repeatable"}
+            return kept(ALONE, ALONE)
+        return kept(CALL, CALL)
 
     def forward(self, h, ctx):
         return ctx.compute(self._rows, h)

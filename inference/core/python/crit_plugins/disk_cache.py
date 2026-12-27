@@ -214,8 +214,8 @@ class Writes:
         with self._lock:
             if self._thread is None:
                 self._queue = queue.Queue(maxsize=self.queued)
-                self._thread = threading.Thread(target=self._run, args=(self._queue,), name=self.name, daemon=True)
-                self._thread.start()
+                from crit_plugins.host import current
+                self._thread = current().background("crit", self.name).serve(self._run, self._queue)
                 _writes.add(self)
             found = self._queue
         found.put((Path(path), write, done, failed))
@@ -259,7 +259,7 @@ class Writes:
             _writes.discard(self)
         if thread is not None:
             found.put(None)
-            thread.join()
+            thread.exception()   # waits for its end
 
 
 _writes = set()   # the Writes whose thread runs: their writes end before the interpreter does

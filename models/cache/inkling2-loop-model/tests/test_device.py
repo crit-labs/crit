@@ -69,7 +69,7 @@ class LoopedTests(t.Layout):
 
 
     def test_a_decode_row_beside_prompt_chunks_keeps_the_bits_it_has_alone(self):
-        # block-attention: a looped layer's decode rows take row-ops' fused gates in a step beside prompt rows too
+        # pass-messages: a looped layer's decode rows take row-ops' fused gates in a step beside prompt rows too
         # (they took the GEMM gates whenever the step held a prompt row): a request decoding one token a step while
         # another prompt prefills in chunks beside it scores every token with the bits it has decoding alone.
         if self.device != "cuda":
@@ -77,8 +77,8 @@ class LoopedTests(t.Layout):
         import threading
         # One step for both: a captured chunk, a prompt run layer by layer and a round would each run their rows apart.
         engine = self.load(prefill_chunk=16, prompt_buckets="", passes="off", rounds=False)
-        residual = engine.model.residual
-        if residual.ops is None:
+        seam = engine.model.loop.seam
+        if seam.ops is None:
             self.skipTest("row-ops did not build here")
         (prompt,), (long,) = self.prompts(1, 9), self.prompts(1, 300)
 
@@ -100,7 +100,7 @@ class LoopedTests(t.Layout):
                 worker.join()
             return tokens, rows
 
-        mixed, fused_rows = [], residual._fused_rows
+        mixed, fused_rows = [], seam._fused_rows
 
         def spied(messages, gates, ctx):
             found = fused_rows(messages, gates, ctx)
@@ -108,11 +108,11 @@ class LoopedTests(t.Layout):
                 mixed.append(found)   # decode rows fused in a step beside prompt rows
             return found
         alone = scored()
-        residual._fused_rows = spied
+        seam._fused_rows = spied
         try:
             beside = scored(long)
         finally:
-            residual._fused_rows = fused_rows
+            seam._fused_rows = fused_rows
         self.assertTrue(mixed, "no step held the request's decode row beside the prompt's chunks")
         self.assertEqual(beside, alone)
 

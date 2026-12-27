@@ -182,7 +182,7 @@ class NemotronHHostTierTests(NemotronHTests):
 
 @unittest.skipIf(torch is None, "torch")
 class NemotronHCpuTierTests(NemotronHHostTierTests):
-    """The same W4A4 experts behind the same device cache, their misses computed on the CPU tier (host-expert-tier's
+    """The same W4A4 experts behind the same device cache, their misses computed on the CPU tier (expert-offload's
     relu2 rows, the declared integer order) while the device rows take the same declared order: the engine answers
     as transformers does, and its rounds count reads and hits."""
     plugin_options = {**ROUTER, "expert-offload": {"tier": "ram", "misses": "cpu", "settings": "offload.json"}}

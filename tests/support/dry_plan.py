@@ -326,7 +326,7 @@ def _shapes_only(real):
 
 def _csf_shapes_only(real):
     """crit_plugins.device.csf_decode over meta tensors: the decoded scales' dtype and shape, no values (its arithmetic
-    is tested on real values, device-expert-cache's tests/test_csf.py). The decode's dozen tensor operations cost
+    is tested on real values, expert-offload's tests/test_csf.py). The decode's dozen tensor operations cost
     3 ms a call on meta tensors, and a checkpoint with CSF scales decodes one per expert matrix: 74,000 calls, 110 s
     of the 112 s its plan took."""
     def decode(fixed, exceptions=None):

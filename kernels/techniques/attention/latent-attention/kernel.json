@@ -2,10 +2,10 @@
   "schema": "crit-kernel-v1",
   "id": "latent-attention",
   "family": "attention",
-  "title": "Latent (MLA) attention in Triton: decode tokens and verify windows of every query head over a paged cache of compressed rows (a latent and a rotary key a position, the latent the value too), split over KV partitions and merged, with sinks",
+  "title": "Latent (MLA) attention in Triton: decode tokens and verify windows of every query head over a paged cache of compressed rows (a latent and a rotary key a position, the latent the value too), split over KV partitions and merged, with sinks, sliding windows and block lists (a sparse indexer's picks)",
   "package": "latent_attention",
   "language": "triton",
-  "launches": ["_fused_kernel", "_merge_kernel", "_prompt_kernel", "_window_kernel"],
+  "launches": ["_fused_kernel", "_listed_fused_kernel", "_listed_kernel", "_merge_kernel", "_prompt_kernel", "_window_kernel"],
   "capabilities": ["8.0", "8.6", "8.9", "9.0", "10.0", "11.0", "12.0"],
   "operations": ["latent-attention"],
   "structures": {
@@ -54,6 +54,52 @@
       "bits_of": "window",
       "yardstick": {"library": "FlashInfer BatchMLAPagedAttentionWrapper with causal prompt rows"},
       "bench": "bench.py:Fused"
+    },
+    "listed": {
+      "what": "decode rows whose tokens each see their listed KV blocks alone (attend(blocks=): a sparse indexer's picks at blocks of one position): a tile of one token's query heads over the positions of its list, read as one run in list order in pieces b, b + PARTS, ... of PIECE positions, the states merged in partition order",
+      "call": "attend",
+      "rows": [1, 64],
+      "tune_rows": [1, 2, 4, 8],
+      "key": ["R", "P", "H", "PAGE", "KIND"],
+      "exactness": "row-exact",
+      "knobs": {
+        "BLOCK_M": {"values": [16, 32, 64, 128], "default": 64, "what": "query heads of a token a program (at most the heads)"},
+        "PIECE": {"values": [16, 32, 64], "default": 16, "order": true, "what": "listed positions a piece: the unit a partition takes and its softmax's block"},
+        "PARTS": {"values": [0, 1, 2, 4, 8, 16, 32, 64, 128], "default": 0, "order": true, "what": "partitions a list's pieces go to, piece i to i mod PARTS (0: the window structure's rule, at most the list's pieces)"},
+        "WARPS": {"values": [2, 4, 8], "default": 4, "what": "warps a program"},
+        "STAGES": {"values": [1, 2, 3], "default": 2, "what": "Triton's pipeline stages over the pieces"},
+        "VSPLIT": {"values": [1, 2, 4], "default": 2, "what": "programs sharing a tile, each with R / VSPLIT of the output columns (each computes the scores)"}
+      },
+      "yardstick": {"library": "FlashInfer BatchMLAPagedAttentionWrapper over each token's listed rows gathered into pages of their own (index_select)"},
+      "bench": "bench.py:Listed"
+    },
+    "listed-prompt": {
+      "what": "a prompt chunk whose tokens each see their listed KV blocks alone (prefill(blocks=)): a tile of one token's query heads over its list in order, one online softmax, the output written directly (no partitions)",
+      "call": "prefill",
+      "rows": [1, 1048576],
+      "tune_rows": [64, 512, 2048],
+      "key": ["R", "P", "H", "PAGE", "KIND"],
+      "exactness": "row-exact",
+      "knobs": {
+        "BLOCK_M": {"values": [16, 32, 64, 128], "default": 64, "what": "query heads of a token a program (at most the heads)"},
+        "PIECE": {"values": [16, 32, 64], "default": 16, "order": true, "what": "listed positions a piece: the softmax's block"},
+        "WARPS": {"values": [2, 4, 8], "default": 4, "what": "warps a program"},
+        "STAGES": {"values": [1, 2, 3], "default": 2, "what": "Triton's pipeline stages over the pieces"},
+        "VSPLIT": {"values": [1, 2, 4], "default": 2, "what": "programs sharing a tile, each with R / VSPLIT of the output columns (each computes the scores)"}
+      },
+      "yardstick": {"library": "none: no library reads latent rows through a list a token; the torch fallback's masked softmax"},
+      "bench": "bench.py:ListedPrompt"
+    },
+    "listed-fused": {
+      "what": "a prompt chunk over block lists in the listed structure's reduction (attend(blocks=, fused=True)): each program folds its token's partitions as the merge does, at the listed structure's knobs, so a prompt token has the bits of the same position decoded, with no partials",
+      "call": "attend",
+      "rows": [1, 1048576],
+      "tune_rows": [64, 512, 2048],
+      "key": ["R", "P", "H", "PAGE", "KIND"],
+      "exactness": "exact",
+      "bits_of": "listed",
+      "yardstick": {"library": "none: as listed-prompt"},
+      "bench": "bench.py:ListedFused"
     }
   }
 }

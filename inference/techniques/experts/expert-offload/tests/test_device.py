@@ -299,6 +299,8 @@ class OffloadDeviceTests(PluginTestCase):
         # than a layer has experts sends its missed routes to the CPU tier when they cost less there than their
         # experts over the link, by the times open() measured (also with the misses pinned to the CPU tier): the
         # bits are the same either way, nothing is admitted, and the CPU's way borrows no ring.
+        from crit_plugins import decisions
+        decisions.use_record(None)   # open() measures here, whatever an earlier test's engine settled
         offloaded = self.offload(tier="ram", misses="cpu")
         offloaded.open()
         if offloaded.misses != "cpu":
@@ -306,6 +308,8 @@ class OffloadDeviceTests(PluginTestCase):
         self.assertEqual(set(offloaded.miss_times), {"cpu", "link", "compute", "handoff"})
         self.assertAlmostEqual(offloaded.miss_times["cpu"],
                                offloaded.miss_times["compute"] + offloaded.miss_times["handoff"])
+        self.assertEqual(set(offloaded.miss_trials), {"held", "link", "cpu_held", "cpu", "cpu_more"})
+        self.assertEqual(offloaded.telemetry()["expert_offload"]["cpu_routes"]["routes"], 0, "the priced rounds are not counted")
         self.assertIn("short", offloaded.facts()["expert_offload"]["prompts"])
         rng, cache = random.Random(9), offloaded.cache
 
@@ -567,15 +571,21 @@ class OffloadDeviceTests(PluginTestCase):
         self.assertNotIn("pools", elastic.facts()["expert_offload"]["reasons"])
 
     def test_a_disk_tier_reads_misses_from_its_file(self):
-        with tempfile.TemporaryDirectory() as folder:
-            fits = self.offload()
-            disk = self.offload(tier="disk", store_dir=folder, misses="link")
-            disk.open()
-            self.assertEqual((disk.tier, disk.misses), ("disk", "link"))
-            self.assertTrue(disk.round_problems())   # misses read on the host: no captured rounds
-            x, ids, weights = self.routes(random.Random(5))
-            self.assertTrue(torch.equal(bits(disk.forward(1, x, ids, weights, prompt=long_route_call(ids, disk))), bits(fits.forward(1, x, ids, weights, prompt=long_route_call(ids, fits)))))
-            disk.close()
+        fits = self.offload()
+        x, ids, weights = self.routes(random.Random(5))
+        want = bits(fits.forward(1, x, ids, weights, prompt=long_route_call(ids, fits)))
+        for host_tier, in_stream in ((-1, True), (0, False)):   # rows of host memory to exchange with, or none
+            with self.subTest(host_tier=host_tier), tempfile.TemporaryDirectory() as folder:
+                disk = self.offload(tier="disk", store_dir=folder, misses="link", host_tier_mib=host_tier)
+                self.addCleanup(disk.close)
+                disk.open()
+                self.assertEqual((disk.tier, disk.misses), ("disk", "link"))
+                self.assertEqual(disk.store.stats()["in_stream"], in_stream, disk.store.why_not)
+                self.assertEqual(not disk.round_problems(), in_stream)   # misses read on the host: no captured rounds
+                for _ in range(2):
+                    self.assertTrue(torch.equal(bits(disk.forward(1, x, ids, weights, prompt=long_route_call(ids, disk))),
+                                                want))
+                disk.close()
 
     def test_the_hosts_cache_keeps_the_store_between_loads(self):
         # No store_dir: the store goes to the host's plugin cache (context.cache, which crit run gives every run), so

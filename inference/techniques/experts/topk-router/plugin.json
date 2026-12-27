@@ -1,8 +1,8 @@
 {
   "schema": "crit-plugin-v1",
   "id": "topk-router",
-  "title": "Top-k expert routing from one routing description (heterogeneous-expert-dispatch)",
-  "description": "heterogeneous-expert-dispatch's Routing and its host reference: softmax or sigmoid scores before or after selection, a per-expert correction bias that only changes the selection, group limits, renormalization and scaling, ties to the lower expert id. The reference a device routing kernel is checked against; its device form runs the same rule over a step's router logits, through crit's kernel topk-routing (one launch, a warp per token row; built on this GPU, tuned or default knobs) where it builds and the rule has no group limit, in torch otherwise; capture-safe (no host synchronization; a captured round's or prompt chunk's junk rows of NaN logits still pick valid distinct experts, with weights 0: rounds:router, prompts:router).",
+  "title": "Top-k expert routing from one routing description",
+  "description": "Routing (code/routing.py) and its host reference: softmax or sigmoid scores before or after selection, a per-expert correction bias that only changes the selection, group limits, renormalization and scaling, ties to the lower expert id. The reference a device routing kernel is checked against; its device form runs the same rule over a step's router logits, through crit's kernel topk-routing (one launch, a warp per token row; built on this GPU, tuned or default knobs) where it builds and the rule has no group limit, in torch otherwise; capture-safe (no host synchronization; a captured round's or prompt chunk's junk rows of NaN logits still pick valid distinct experts, with weights 0: rounds:router, prompts:router).",
   "fills": [
     "router"
   ],
@@ -73,7 +73,7 @@
     }
   ],
   "sources": {
-    "dispatch": "../heterogeneous-expert-dispatch/code"
+    "routes": "code"
   },
   "entry": "plugin.py:create",
   "defines": {

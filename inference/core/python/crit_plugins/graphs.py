@@ -175,8 +175,7 @@ class CudaCapture:
         return memory_of(device).pool(name, label)
 
     def free(self, device):
-        import torch
-        return int(torch.cuda.mem_get_info(device)[0])
+        return memory_of(device).free()
 
     @contextmanager
     def capturing(self, device):
@@ -184,12 +183,12 @@ class CudaCapture:
         settled on both sides. Gives taken(): the device memory the block's work holds more than before it."""
         import torch
         torch.cuda.synchronize(device)
-        allocated, reserved = torch.cuda.memory_allocated(device), torch.cuda.memory_reserved(device)
+        memory = memory_of(device)
+        before = memory.torch()
         stream, current = capture_stream(device), torch.cuda.current_stream(device)
         stream.wait_stream(current)
         with torch.cuda.stream(stream):
-            yield lambda: max(torch.cuda.memory_allocated(device) - allocated,
-                              torch.cuda.memory_reserved(device) - reserved, 0)
+            yield lambda: max(0, *(held - before[name] for name, held in memory.torch().items() if name != "unused"))
         current.wait_stream(stream)
         torch.cuda.synchronize(device)
 

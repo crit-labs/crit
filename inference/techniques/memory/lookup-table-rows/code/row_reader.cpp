@@ -1,7 +1,7 @@
 // lookup-table-rows' native row reader for its device form (device_rows.py), built at load by torch's extension
 // builder (row_reader.py); host code only. A table of fixed-size rows over one or more files (each holding the next
 // rows in id order) opened for random access (POSIX_FADV_RANDOM: no read-ahead), the rows a gather needs read with
-// positioned reads by a persistent pool of threads that take rows from an atomic counter (no lock per row), rows asked
+// positioned reads by a persistent set of the host's threads (threads.h) that take rows from an atomic counter (no lock per row), rows asked
 // for twice read once, an optional least-recently-used cache of hot rows that prefetch() fills in the background, and
 // calls serialized (one gather, or one slice of a prefetch batch, at a time: a gather never waits behind a whole cold
 // prefetch). A gather that fails inside a host function zero-fills its rows and marks the reader failed; the mark
@@ -29,11 +29,14 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "threads.h"   // the host's threads (crit_plugins.host's INCLUDE)
+
 namespace {
+
+namespace host = crit::host;
 
 struct File {
   int fd = -1;
@@ -48,7 +51,7 @@ struct Job {
 class Reader {
  public:
   Reader(const std::vector<std::string>& paths, const std::vector<int64_t>& offsets, const std::vector<int64_t>& rows,
-         int64_t row_bytes, int64_t threads, int64_t cache_rows)
+         int64_t row_bytes, int64_t threads, int64_t cache_rows, host::ThreadsRef on)
       : row_bytes_(static_cast<size_t>(row_bytes)), cache_rows_(static_cast<size_t>(cache_rows)) {
     if (paths.empty() || paths.size() != offsets.size() || paths.size() != rows.size() || row_bytes < 1 || threads < 1)
       throw std::invalid_argument("row reader: files, their offsets and row counts, a row size and threads");
@@ -79,8 +82,8 @@ class Reader {
       cache_.resize(cache_rows_ * row_bytes_);
       for (size_t s = 0; s < cache_rows_; ++s) free_.push_back(s);
     }
-    for (int64_t t = 1; t < threads; ++t) pool_.emplace_back([this] { serve(); });
-    prefetcher_ = std::thread([this] { prefetch_loop(); });
+    for (int64_t t = 1; t < threads; ++t) pool_.emplace_back(on, host::Role::reads, [this] { serve(); });
+    prefetcher_ = host::Helper(on, host::Role::background, [this] { prefetch_loop(); });
   }
 
   ~Reader() {
@@ -318,7 +321,7 @@ class Reader {
   size_t row_bytes_, cache_rows_;
   bool advised_ = true;
   // the pool
-  std::vector<std::thread> pool_;
+  std::vector<host::Helper> pool_;
   std::mutex work_mutex_;
   std::condition_variable wake_, done_;
   const std::vector<Job>* jobs_ = nullptr;
@@ -337,7 +340,7 @@ class Reader {
   std::atomic<uint64_t> hits_{0}, prefetched_{0}, reads_{0}, failures_{0};
   std::atomic<bool> failed_{false};
   // prefetch
-  std::thread prefetcher_;
+  host::Helper prefetcher_;
   std::mutex prefetch_mutex_;
   std::condition_variable prefetch_wake_, prefetch_done_;
   std::vector<int64_t> pending_;
@@ -368,9 +371,12 @@ void CUDART_CB run_site(void* data) {
 
 class Handle {
  public:
+  // start, join: crit_plugins.host's native_threads.
   Handle(std::vector<std::string> paths, std::vector<int64_t> offsets, std::vector<int64_t> rows, int64_t row_bytes,
-         int64_t threads, int64_t cache_rows)
-      : reader_(std::make_shared<Reader>(paths, offsets, rows, row_bytes, threads, cache_rows)) {}
+         int64_t threads, int64_t cache_rows, int64_t start, int64_t join)
+      : reader_(std::make_shared<Reader>(paths, offsets, rows, row_bytes, threads, cache_rows,
+                                         host::ThreadsRef{reinterpret_cast<host::ThreadsRef::Start>(start),
+                                                          reinterpret_cast<host::ThreadsRef::Join>(join)})) {}
 
   void gather(torch::Tensor ids, torch::Tensor out) {
     TORCH_CHECK(ids.device().is_cpu() && ids.scalar_type() == torch::kInt64 && ids.is_contiguous(), "ids: int64 CPU");
@@ -425,7 +431,7 @@ class Handle {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   pybind11::class_<Handle>(m, "Reader")
       .def(pybind11::init<std::vector<std::string>, std::vector<int64_t>, std::vector<int64_t>, int64_t, int64_t,
-                          int64_t>())
+                          int64_t, int64_t, int64_t>())
       .def("gather", &Handle::gather)
       .def("prefetch", &Handle::prefetch)
       .def("drain", &Handle::drain)

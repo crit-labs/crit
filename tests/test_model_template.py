@@ -16,7 +16,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-for _folder in ("inference/core/python", "cli", "kernels"):   # crit_kernels: the exactness levels Core holds an engine to
+# kernels: crit_kernels, the exactness levels Core holds an engine to
+for _folder in ("inference/core/python", "models/core/python", "cli", "kernels"):
     sys.path.insert(0, str(ROOT / _folder))
 
 from crit_models import testing as t  # noqa: E402
@@ -737,7 +738,8 @@ class SparseStreamsTests(q4.StreamsTests):
         want = self.engine.score(ids, 1, "prefill").target
         seen = []
         scores = mixer._scores
-        mixer._scores = lambda q, keys: seen.append(tuple(q.shape[:1]) + tuple(keys.shape[:1])) or scores(q, keys)
+        mixer._scores = lambda q, keys, *rest: (seen.append(tuple(q.shape[:1]) + tuple(keys.shape[:1]))
+                                              or scores(q, keys, *rest))
         mixer.score_bytes = 1
         try:
             found = self.engine.score(ids, 1, "prefill").target

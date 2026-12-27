@@ -8,13 +8,13 @@ hot rows, and returns them in request order with counters for what it read. RowP
 as soon as the token exists and lets the step that reads them wait only for rows still in flight.
 """
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import mmap
 import os
 import threading
 
-from crit_plugins.files import pread
+from crit_plugins.files import opened, pread
+from crit_plugins.host import current
 
 
 @dataclass(frozen=True)
@@ -54,13 +54,13 @@ class RowTable:
         if workers < 1 or cache_rows < 0:
             raise ValueError("workers is at least 1 and cache_rows not negative")
         self.region = region
-        self._fd = os.open(region.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        self._fd = opened(region.path)
         end = region.offset + region.rows * region.row_bytes
         if os.fstat(self._fd).st_size < end:
             os.close(self._fd)
             raise ValueError(f"{region.path} holds fewer bytes than the table's {end}")
         self.advice = advise_random(self._fd, region.offset, end - region.offset)
-        self._pool = ThreadPoolExecutor(workers) if workers > 1 else None
+        self._pool = current().readers("lookup-table-rows", "rows", workers) if workers > 1 else None
         self._lock = threading.Lock()   # seek-and-read where the platform has no positioned read
         self._cache, self._cache_rows = OrderedDict(), cache_rows
         self.reads = self.bytes_read = self.hits = 0
@@ -111,7 +111,7 @@ class RowTable:
 class RowPrefetch:
     """Draft-time prefetch over a RowTable: start(rows) begins reading a token's rows the moment the token exists (a
     draft step's output) and returns a ticket; wait(ticket) returns the rows, blocking only for rows still in flight.
-    One service thread takes every queued request at once and gathers them in one batch, so consecutive draft tokens
+    One thread of the host's (a background lane) takes every queued request at once and gathers them in one batch, so consecutive draft tokens
     share the disk's parallelism. Requests finish in order; the table is this prefetcher's alone while it lives."""
 
     def __init__(self, table):
@@ -121,8 +121,7 @@ class RowPrefetch:
         self._issued = self._finished = 0
         self._stop = False
         self.requests = self.batches = self.ready_when_waited = 0
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
+        self._serving = current().background("lookup-table-rows", "prefetch").once(self._serve)
 
     def start(self, rows):
         rows = list(rows)
@@ -180,4 +179,4 @@ class RowPrefetch:
         with self._cv:
             self._stop = True
             self._cv.notify_all()
-        self._thread.join()
+        self._serving.result()

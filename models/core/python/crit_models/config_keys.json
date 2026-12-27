@@ -1,5 +1,5 @@
 {
-  "about": "Which config.json keys spell each mechanism field, in the order they are tried (crit_models.config loads it). A family that spells a field its own way adds its key here, never a branch in a reader. sliding_layer_ids: the layers that attend a sliding window (the layer kinds of a config without layer_types). sliding_window: the window's size. routed_scaling_factor: the factor the routed experts' weights are scaled by. layer_passes: objects naming a span of layers [start, end) that runs `passes` times in a row with the same weights, each pass with its own state (a looped decoder): the object's key (null: the keys are the config's own) and its keys of the three numbers (start and end null: the whole stack loops, [0, num_hidden_layers)). layer_type_names: a family's own names of the layer types in layer_types, read as the names they stand for. layer_type_patterns: a config that spells its layers' types as one string, a letter a layer (the key, and each letter's layer type), read where it lists none (layer_types). full_attention_*: the geometry of full-attention layers where it differs from the other attention layers' (num_key_value_heads, head_dim), and a flag that their keys and values are one cached tensor. draft_layers: the draft (MTP, next-n) layers a checkpoint declares beside its decoder. activation: the blocks' activation. expert_hidden: a latent width the routed experts run in, between a down and an up projection of the hidden row. moe_intermediate_size: a routed expert's MLP width.",
+  "about": "Which config.json keys spell each mechanism field, in the order they are tried (crit_models.config loads it). A family that spells a field its own way adds its key here, never a branch in a reader. sliding_layer_ids: the layers that attend a sliding window (the layer kinds of a config without layer_types). sliding_window: the window's size. routed_scaling_factor: the factor the routed experts' weights are scaled by. layer_passes: objects naming a span of layers [start, end) that runs `passes` times in a row with the same weights, each pass with its own state (a looped decoder): the object's key (null: the keys are the config's own) and its keys of the three numbers (start and end null: the whole stack loops, [0, num_hidden_layers); before, layers and after instead of start and end: how many layers run before the span, in it and after it, which together are all of them), and, where the later passes keep the keys and values of their last positions alone, the key of that window, and, where the family counts a decoder layer as two (its attention, then its MLP), the name layer_types gives the second (halves): a config that lists it has its counts halved and its types read a layer. loop_settings: how a config key that speaks of a loop is told apart: `words` are the parts of a name that say so; such a key is one of layer_passes, one whose meaning a model plugin's layout states (`layout`: a layout that loops names it), one that changes nothing a reader needs (`silent`: training, or what the tensors' shapes say), or refused, since a loop read as a plain decoder is another model. layer_type_names: a family's own names of the layer types in layer_types, read as the names they stand for. layer_type_patterns: a config that spells its layers' types as one string, a letter a layer (the key, and each letter's layer type), read where it lists none (layer_types). full_attention_*: the geometry of full-attention layers where it differs from the other attention layers' (num_key_value_heads, head_dim), and a flag that their keys and values are one cached tensor. draft_layers: the draft (MTP, next-n) layers a checkpoint declares beside its decoder. activation: the blocks' activation. expert_hidden: a latent width the routed experts run in, between a down and an up projection of the hidden row. moe_intermediate_size: a routed expert's MLP width.",
   "experts": [
     "num_experts",
     "num_local_experts",
@@ -53,11 +53,70 @@
     },
     {
       "object": null,
+      "start": "loop_core_start",
+      "end": "loop_core_end",
+      "passes": "loop_num_passes"
+    },
+    {
+      "object": null,
       "start": null,
       "end": null,
       "passes": "total_ut_steps"
+    },
+    {
+      "object": null,
+      "start": null,
+      "end": null,
+      "passes": "num_loops"
+    },
+    {
+      "object": null,
+      "start": null,
+      "end": null,
+      "passes": "loop_num",
+      "window": "loop_window_size"
+    },
+    {
+      "object": null,
+      "before": "loop_prelude_layers",
+      "layers": "loop_layers",
+      "after": "loop_coda_layers",
+      "passes": "loop_cycles",
+      "window": "loop_swa_window"
+    },
+    {
+      "object": null,
+      "before": "n_input_layers",
+      "layers": "n_recurrent_layers",
+      "after": "n_output_layers",
+      "passes": "n_recurrent_loops",
+      "halves": "mlp"
     }
   ],
+  "loop_settings": {
+    "words": [
+      "loop",
+      "loops",
+      "looped",
+      "recurrent",
+      "recurrence",
+      "recursion",
+      "recursive",
+      "ut",
+      "cycle",
+      "cycles",
+      "passes"
+    ],
+    "layout": [
+      "skip_loop_final_norm",
+      "recurrent_kv_cache_mode"
+    ],
+    "silent": [
+      "loop_loss_weights",
+      "loop_gate_rank",
+      "num_loop_layers"
+    ]
+  },
   "layer_type_names": {
     "hybrid": "full_attention",
     "hybrid_sliding": "sliding_attention"

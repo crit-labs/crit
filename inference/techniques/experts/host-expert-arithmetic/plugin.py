@@ -20,6 +20,9 @@ crit_plugins.kernels.asks)."""
 import os
 from pathlib import Path
 
+from crit_plugins.arithmetic import ALONE, CALL, DECLARED, kept, row_invariance
+from crit_plugins.exactness import lowest
+
 from .arithmetic import implementation as arithmetic
 from .quantized import nvfp4
 
@@ -204,7 +207,7 @@ class HostProjections:
 
     def facts(self):
         rows = self._rows()
-        found = {"row_invariance": {"decode_rows": True, "prompt_rows": not self.native_prompts},
+        found = {"row_invariance": row_invariance(True, self.exactness()["prompt"] or kept(prompt=ALONE)["prompt"]),
                  "cpu_rows": f"native {rows.int_isa()}" if rows else
                  "torch, the declared order" + (f" ({self.reason})" if self.reason else "")}
         if self.cuda_rows is not None:   # CUDA matrices: decode rows declared, prompt rows by prompt_gemm
@@ -222,12 +225,11 @@ class HostProjections:
         in an order torch chooses: a row's bits its own (row-exact), and a prompt row those of the same row decoded
         (exact). None for both phases before a matrix is loaded."""
         if not self.loaded:
-            return {"decode": None, "prompt": None}   # no rows computed yet
-        if self.native_prompts:
-            prompt = "repeatable"
-        else:
-            prompt = "exact" if "bf16" in self.loaded else "declared"
-        return {"decode": "row-exact" if "bf16" in self.loaded else "declared", "prompt": prompt}
+            return kept()   # no rows computed yet
+        formats = [kept(ALONE, ALONE)] if "bf16" in self.loaded else []
+        if self.loaded != {"bf16"}:
+            formats.append(kept(DECLARED, CALL if self.native_prompts else DECLARED))
+        return lowest(formats)
 
 
 def create(context, options, parts):

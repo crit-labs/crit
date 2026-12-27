@@ -1822,6 +1822,19 @@ class CrossSiteTests(RawBodies, DialectFixture, unittest.TestCase):
         self.assertEqual(response.status, 403)
         self.assertTrue(json.loads(self.call("GET", "/health")[1])["loaded"])
 
+    def test_a_refused_client_reads_its_answer_while_it_still_sends_its_body(self):
+        body = b"x" * 200000
+        head = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://example.com\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n")
+        with socket.create_connection(self.server.server_address[:2], timeout=30) as connection:
+            connection.sendall(head)
+            connection.recv(1, socket.MSG_PEEK)   # the server has answered, its body unread
+            for start in range(0, len(body), 50000):
+                connection.sendall(body[start:start + 50000])
+                time.sleep(.05)   # a reset would arrive before the next part
+            data = b"".join(iter(lambda: connection.recv(65536), b""))
+        self.assertEqual(data.split(b" ", 2)[1], b"403")
+
     def test_a_host_that_is_not_loopback_is_refused(self):
         data = self.raw(b"GET /v1/models HTTP/1.1\r\nHost: attacker.example:8000\r\nConnection: close\r\n\r\n")
         self.assertEqual(data.split(b" ", 2)[1], b"403")

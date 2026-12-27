@@ -37,13 +37,13 @@ pinned memory by a copy node, the reader's gather runs as a host node (cudaLaunc
 copy node, so the graph itself asks the host for its rows. The stream waits for the gather (prefetch of what is known
 ahead makes it a copy from memory); work of the graph that does not need the rows does not overlap it.
 """
-from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 import contextlib
 import os
 import threading
 
-from crit_plugins.files import pread, read_into, uncache
+from crit_plugins.files import opened, pread, read_into, uncache
+from crit_plugins.host import current, mapped as pages
 from crit_plugins.memory import lasting
 
 try:
@@ -70,11 +70,11 @@ class _Site:
 
 
 class _PythonReader:
-    """Python threads reading rows with pread, a bounded hot-row cache; the fallback of the native reader."""
+    """The host's reader threads reading rows with pread, a bounded hot-row cache; the fallback of the native reader."""
 
     def __init__(self, files, row_bytes, threads, cache_rows):
         self.files, self.row_bytes = files, row_bytes
-        self.fds = [os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)) for path, _, _ in files]
+        self.fds = [opened(path) for path, _, _ in files]
         for fd, (_, offset, rows) in zip(self.fds, files):
             if hasattr(os, "posix_fadvise"):
                 os.posix_fadvise(fd, offset, rows * row_bytes, os.POSIX_FADV_RANDOM)
@@ -83,7 +83,7 @@ class _PythonReader:
             self.first.append(total)
             total += rows
         self.total = total
-        self.pool = ThreadPoolExecutor(threads)
+        self.pool = current().readers("lookup-table-rows", "rows", threads)
         self.cache, self.cache_rows = OrderedDict(), cache_rows
         self.lock = threading.Lock()
         self.counts = [0, 0, 0, 0]
@@ -188,23 +188,19 @@ def _on(device):
 
 
 class _Reading:
-    """from_resident's read of a table's rows, on a thread of its own: wait() waits for it and raises what failed."""
+    """from_resident's read of a table's rows, on a thread of the host's: wait() waits for it and raises what failed."""
 
     def __init__(self, work):
-        self.failure = None
+        self._done = current().background("lookup-table-rows", "read").once(work)
 
-        def run():
-            try:
-                work()
-            except BaseException as failure:  # noqa: BLE001 - raised where the rows are first used (wait)
-                self.failure = failure
-        self.thread = threading.Thread(target=run, name="lookup-table-rows-read", daemon=True)
-        self.thread.start()
+    def failure(self):
+        """What the read failed with, or None; waits for its end."""
+        return self._done.exception()
 
     def wait(self):
-        self.thread.join()
-        if self.failure is not None:
-            raise RuntimeError(f"the table's rows were not read: {self.failure}") from self.failure
+        failure = self.failure()
+        if failure is not None:
+            raise RuntimeError(f"the table's rows were not read: {failure}") from failure
 
 
 class _Part:
@@ -217,7 +213,7 @@ class _Part:
         self.native_unavailable = None   # why the Python reader serves where the native one was wanted
         self._mapping = self._registered = None
         self._reading = None   # from_resident's read, until the rows are first used (rows_u8)
-        self._joining = None   # _join_later's write: (thread, stop)
+        self._joining = None   # _join_later's write: (its Future, stop)
         self._host_at = None   # where the registered range starts, where it is not the mapping's first byte
         self._sites = {}
         self._captured = []   # sites a captured graph reads: out of the eager ring for the graph's life
@@ -244,24 +240,23 @@ class _Part:
 
     def from_tensor(self, rows):
         import torch
-        memory = self.owner._need_memory()
         data = rows.detach().contiguous().view(-1).view(torch.uint8).cpu()
         nbytes = data.numel()
         if nbytes % self.row_bytes or not nbytes:
             raise ValueError(f"the tensor holds {nbytes} bytes, not whole rows of {self.row_bytes}")
-        self._mapping = memory.map_anonymous(nbytes)
-        memory.host_tensor(self._mapping.address, nbytes).copy_(data)
+        self._mapping = pages.map_anonymous(nbytes)
+        pages.host_tensor(self._mapping.address, nbytes).copy_(data)
         self._view(nbytes, read_only=False)
 
     def from_mapped(self, path, rows):
-        self._mapping = self.owner._need_memory().map_file(path)
+        self._mapping = pages.map_file(path)
         self._view(rows * self.row_bytes, read_only=True)
 
     def into_memory(self, nbytes):
         """A fresh region of host memory for `nbytes` of rows, returned as a flat uint8 tensor to fill in order; then
         held(nbytes) makes it the part's rows."""
-        self._mapping = self.owner._need_memory().map_anonymous(nbytes)
-        return self.owner.memory.host_tensor(self._mapping.address, nbytes)
+        self._mapping = pages.map_anonymous(nbytes)
+        return pages.host_tensor(self._mapping.address, nbytes)
 
     def held(self, nbytes):
         self._view(nbytes, read_only=False)
@@ -282,9 +277,8 @@ class _Part:
         if kept and self._file_resident(str(joined), 0, rows):
             return
         nbytes = rows * self.row_bytes
-        memory = self.owner._need_memory()
-        self._mapping = memory.map_anonymous(nbytes)
-        out = memoryview(self.owner.memory.host_tensor(self._mapping.address, nbytes).numpy())
+        self._mapping = pages.map_anonymous(nbytes)
+        out = memoryview(pages.host_tensor(self._mapping.address, nbytes).numpy())
         spans = [(path, offset, rows * self.row_bytes) for path, offset, rows in files]
         self.rows_count, self.mode = rows, "mapped"
 
@@ -293,8 +287,8 @@ class _Part:
             # the page cache's copy dropped as read, the rows held here
             read_into(spans, out, cached=False)
             # registered from this thread in relaxed capture mode: a graph the load captures meanwhile is not failed
-            relaxed = getattr(memory, "relaxed_capture", None) if self.device.type == "cuda" else None
-            with relaxed() if relaxed is not None else contextlib.nullcontext(), _on(self.device):
+            relaxed = pages.relaxed_capture() if self.device.type == "cuda" else contextlib.nullcontext()
+            with relaxed, _on(self.device):
                 self._view(nbytes, read_only=False)
         self._reading = _Reading(read)
         if joined is not None and not kept:
@@ -311,98 +305,81 @@ class _Part:
         import hashlib
         import json
         from pathlib import Path
-        from crit_plugins import disk_cache
+        from crit_plugins.prepared import File
         identity = [[str(Path(p).resolve()), int(o), int(r), os.stat(p).st_size, os.stat(p).st_mtime_ns]
                     for p, o, r in files] + [self.row_bytes, JOINED_VERSION]
         path = Path(cache) / f"rows-{hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]}.bin"
         try:
             if path.is_file() and path.stat().st_size == sum(rows for _, _, rows in files) * self.row_bytes:
-                disk_cache.touch(path, [])
-                return path, True
+                return path, File(path).held()
         except OSError:
             pass
         return path, False
 
     def _join_later(self, path, rows):
         """Writes `rows` (the part's memory, in order) as the joined file `path` on a thread once the load is over
-        (crit_plugins.memory's served: the device serves), within crit_plugins.disk_cache's cap and free-space floor,
-        so the next load maps it (_joined); close() ends the write, which then leaves no file. Each piece is synced
+        (crit_plugins.memory's served: the device serves), within the machine's cap and free-space floor for
+        kept files (crit_plugins.prepared.File), so the next load maps it (_joined); close() ends the write, which then leaves no file. Each piece is synced
         and dropped from the OS's page cache once written (where it takes such advice): the part keeps its own copy,
         and a MoE engine's first start held its 19 GiB of n-gram rows twice."""
         from crit_plugins.memory import of
         served, stop, reading = of(self.device).served, threading.Event(), self._reading
 
         def write():
-            from crit_plugins import disk_cache
+            from crit_plugins.prepared import File
             while not served.wait(1.0):
                 if stop.is_set():
                     return
-            if reading is not None:   # the rows it writes, read whole
-                reading.thread.join()
-                if reading.failure is not None:
-                    return
-            part = path.with_suffix(f".{os.getpid()}.part")
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if not disk_cache.admit(path, len(rows), [])[0]:
-                    return
-            except OSError:
+            if reading is not None and reading.failure() is not None:   # the rows it writes, read whole
                 return
-            try:
-                with open(part, "wb") as out:
-                    for at in range(0, len(rows), JOIN_PIECE):
-                        if stop.is_set():
-                            raise OSError("the table closed before its joined file was written")
-                        out.write(rows[at:at + JOIN_PIECE])
-                        if hasattr(os, "posix_fadvise"):   # on the disk and out of the cache before the next piece
-                            out.flush()
-                            os.fdatasync(out.fileno())
-                            uncache(out.fileno(), at, JOIN_PIECE)
-                os.replace(part, path)
-            except OSError:
-                part.unlink(missing_ok=True)
-                disk_cache.forget(path)
-        thread = threading.Thread(target=write, name="lookup-table-rows-join", daemon=True)
-        self._joining = (thread, stop)
-        thread.start()
+
+            def fill(out):
+                for at in range(0, len(rows), JOIN_PIECE):
+                    if stop.is_set():
+                        raise OSError("the table closed before its joined file was written")
+                    out.write(rows[at:at + JOIN_PIECE])
+                    if hasattr(os, "posix_fadvise"):   # on the disk and out of the cache before the next piece
+                        out.flush()
+                        os.fdatasync(out.fileno())
+                        uncache(out.fileno(), at, JOIN_PIECE)
+            with contextlib.suppress(OSError):   # no file then: the next load joins the rows again
+                File(path).write(len(rows), fill)
+        self._joining = (current().background("lookup-table-rows", "join").once(write), stop)
 
     def _file_resident(self, path, offset, rows):
-        """The rows in the file's own pages, mapped read-only, faulted in at once (host_memory.populate) and
+        """The rows in the file's own pages, mapped read-only, faulted in at once (Core's mapped.populate) and
         registered for the device to read; False where they cannot be (no CUDA device, a device that registers no
         read-only memory, an OS without the advice), and from_resident copies them."""
-        memory = self.owner._need_memory()
-        if self.device.type != "cuda" or not hasattr(memory, "populate") or \
-                not memory.read_only_supported(self.device.index or 0):
+        if self.device.type != "cuda" or not pages.read_only_supported(self.device.index or 0):
             return False
         import os
         page, nbytes = os.sysconf("SC_PAGE_SIZE"), rows * self.row_bytes
         first = offset // page * page
         size = -(-(offset + nbytes) // page) * page - first
-        mapping = memory.map_file(path)
+        mapping = pages.map_file(path)
         try:
-            if first + size > -(-mapping.size // page) * page or not memory.populate(mapping.address + first, size):
+            if first + size > -(-mapping.size // page) * page or not pages.populate(mapping.address + first, size):
                 mapping.close()
                 return False
-            registered = memory.register(mapping.address + first, size, read_only=True)
+            registered = pages.register(mapping.address + first, size, read_only=True)
         except BaseException:
             mapping.close()
             raise
         self._mapping, self._registered, self._host_at = mapping, registered, mapping.address + first
         self.rows_count = rows
-        view = memory.device_tensor(registered, size, self.device)[offset - first:offset - first + nbytes]
+        view = pages.device_tensor(registered, size, self.device)[offset - first:offset - first + nbytes]
         self.rows_u8, self.mode = view.view(rows, self.row_bytes), "mapped"
         return True
 
     def _view(self, nbytes, read_only):
-        memory = self.owner.memory
         self.rows_count = nbytes // self.row_bytes
         if self.device.type == "cuda":
             index = self.device.index or 0
-            self._registered = memory.register(self._mapping.address, self._mapping.size,
-                                               read_only=read_only and memory.read_only_supported(index))
-            view = memory.device_tensor(self._registered, nbytes, self.device)
+            self._registered = pages.register(self._mapping.address, self._mapping.size,
+                                               read_only=read_only and pages.read_only_supported(index))
+            view = pages.device_tensor(self._registered, nbytes, self.device)
         else:
-            view = memory.host_tensor(self._mapping.address, nbytes)
+            view = pages.host_tensor(self._mapping.address, nbytes)
         self.rows_u8, self.mode = view.view(self.rows_count, self.row_bytes), "mapped"
 
     def from_files(self, files):
@@ -410,7 +387,8 @@ class _Part:
         native = row_reader.native() if owner.use_native else None
         paths, offsets, counts = [f[0] for f in files], [f[1] for f in files], [f[2] for f in files]
         if native is not None:
-            self.reader = native.Reader(paths, offsets, counts, self.row_bytes, owner.readers, owner.cache_rows)
+            self.reader = native.Reader(paths, offsets, counts, self.row_bytes, owner.readers, owner.cache_rows,
+                                        *current().native_threads)
             self.native = True
         else:
             self.reader = _PythonReader(files, self.row_bytes, min(owner.readers, 32), owner.cache_rows)
@@ -513,18 +491,20 @@ class _Part:
 
     def close(self):
         if self._reading is not None:   # the read ends before the memory it fills goes
-            self._reading.thread.join()
+            self._reading.failure()
             self._reading = None
         if self._joining is not None:   # the joined file's write ends before the memory it writes goes
-            thread, stop = self._joining
+            joining, stop = self._joining
             self._joining = None
             stop.set()
-            thread.join()
+            failure = joining.exception()
+            if failure is not None:
+                raise failure
         if self.mode == "file" and not self.native and self.reader is not None:
             self.reader.close()
         self.reader, self._sites, self.rows_u8 = None, {}, None
         if self._registered is not None:
-            self.owner.memory.unregister(self._host_at or self._mapping.address)
+            pages.unregister(self._host_at or self._mapping.address)
             self._registered = self._host_at = None
         if self._mapping is not None:
             self._mapping.close()
@@ -672,20 +652,15 @@ class Table:
 
 
 class HostRows:
-    def __init__(self, readers=64, cache_rows=262144, ring=4, memory=None, native=True, gguf_kernel=None,
+    def __init__(self, readers=64, cache_rows=262144, ring=4, native=True, gguf_kernel=None,
                  rows="bf16", cache=None):
         self.readers, self.cache_rows, self.ring = int(readers), int(cache_rows), int(ring)
-        self.memory, self.use_native = memory, native
+        self.use_native = native
         table_encoding.held(rows, None, None, 0)   # checked now: an unknown encoding fails at the plugin's creation
         self.encoding = rows   # how a table stored in 16 or 32 bits is held (table_encoding)
         self.cache = cache     # the folder a file table held otherwise than stored is re-encoded into, or None
         self.gguf_kernel = gguf_kernel   # () -> gguf-rows' package or None: loaded at the first GGUF table
         self.tables, self.last = [], None
-
-    def _need_memory(self):
-        if self.memory is None:
-            raise ValueError("a table in host memory needs the host-memory module (host_memory.py)")
-        return self.memory
 
     @staticmethod
     def _sizes(width, dtype, format):
@@ -782,7 +757,7 @@ class HostRows:
         or for a reader into files of the host's cache. Returns the Table."""
         import torch
         device = torch.device(device)
-        # Host memory regions map through libc (host_memory), which Windows does not have: there a table the plan
+        # Host memory regions map through libc (crit_plugins.host.mapped), which Windows does not have: there a table the plan
         # holds in host memory is read from its files instead.
         resident = resident and os.name != "nt"
         stored = held_name(format, dtype if format is None else None)
@@ -873,14 +848,14 @@ class HostRows:
 
     def _encoded_files(self, files, width, dtype, format, held):
         """A file table re-encoded once into files of the host's cache (`cache`), reopened by later loads while its
-        source files are unchanged, each kept within crit_plugins.disk_cache's cap and free-space floor: ([files of
-        each part], scale, note), or (None, 1.0, why not)."""
+        source files are unchanged, each kept within the machine's cap and free-space floor for kept files
+        (crit_plugins.prepared.File): ([files of each part], scale, note), or (None, 1.0, why not)."""
         import hashlib
         import json
         from pathlib import Path
         if self.cache is None:
             return None, 1.0, "no folder for re-encoded tables (the run's cache, or the plugin's directory option)"
-        from crit_plugins import disk_cache
+        from crit_plugins.prepared import File
         identity = [[str(Path(p).resolve()), int(o), int(r), os.stat(p).st_size, os.stat(p).st_mtime_ns]
                     for p, o, r in files] + [str(dtype), int(width), format, str(held), ENCODED_VERSION]
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
@@ -889,26 +864,23 @@ class HostRows:
         count = sum(rows for _, _, rows in files)
         paths = [folder / f"table-{key}.{i}.bin" for i in range(len(sizes))]
         index = folder / f"table-{key}.json"
-        found = [[(str(path), 0, count)] for path in paths]
+        found, table = [[(str(path), 0, count)] for path in paths], File(paths[0], paths[1:] + [index])
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            if index.is_file() and all(path.is_file() for path in paths):
-                disk_cache.touch(paths[0], paths[1:] + [index])
+            if table.held():
                 return found, float(json.loads(index.read_text(encoding="utf-8"))["scale"]), f"reopened from {folder}"
-            admitted, reason = disk_cache.admit(paths[0], count * sum(sizes), paths[1:] + [index])
-            if not admitted:
-                return None, 1.0, reason
-            handles = [open(path, "wb") for path in paths]
-            try:
+            scale = None
+
+            def fill(*parts):
+                nonlocal scale
+                *parts, about = parts
                 scale = table_encoding.encoded(table_encoding.file_chunks(files, width, dtype), format, held,
-                                               [lambda rows, h=h: h.write(rows.cpu().numpy().tobytes())
-                                                for h in handles])
-            finally:
-                for handle in handles:
-                    handle.close()
-            index.write_text(json.dumps({"identity": identity, "scale": scale}), encoding="utf-8")
+                                               [lambda rows, part=part: part.write(rows.cpu().numpy().tobytes())
+                                                for part in parts])
+                about.write(json.dumps({"identity": identity, "scale": scale}).encode())
+            kept, reason = table.write(count * sum(sizes), fill)
+            if not kept:
+                return None, 1.0, reason
         except OSError as error:
-            disk_cache.forget(paths[0])
             return None, 1.0, f"the host's cache is not usable ({error})"
         return found, scale, f"re-encoded into {folder}"
 

@@ -1,13 +1,11 @@
 """token-constraints' device form: constrained rows masked before Core's law, the same tokens as the host form's
 select(), in a step and staged for a CUDA graph (masks at a fixed address, refilled before each launch)."""
-import importlib.util
 import random
 
 from crit_plugins import Allowed
 from crit_plugins.testing import PluginTestCase
 
 VOCABULARY = 70
-STAGED = importlib.util.find_spec("triton") is not None   # the staged form's kernels are Triton's
 
 
 class ConstrainedDeviceTests(PluginTestCase):
@@ -49,8 +47,6 @@ class ConstrainedDeviceTests(PluginTestCase):
     def test_staged_masks_replay_from_a_cuda_graph_with_new_masks(self):
         if self.dev != "cuda":
             self.skipTest("CUDA graphs need CUDA")
-        if not STAGED:
-            self.skipTest("the staged form's kernels are Triton's, which this host does not have")
         torch = self.torch
         staged = self.sampler.staged(6, "cuda", VOCABULARY)
         logits, params = self.case(100)
@@ -72,14 +68,14 @@ class ConstrainedDeviceTests(PluginTestCase):
         logits[0, VOCABULARY + 3] = 50.0                      # a padding column, the largest value
         allowed = Allowed.of([4, 9], VOCABULARY)
         self.assertIn(int(self.sampler.sample(logits.to(self.dev), [{"allowed": allowed}])[0]), (4, 9))
-        if self.dev == "cuda" and STAGED:
+        if self.dev == "cuda":
             staged = self.sampler.staged(1, "cuda", VOCABULARY)
             staged.set([{"allowed": allowed}])
             self.assertIn(int(staged.sample(logits.cuda())[0]), (4, 9))
 
     def test_staged_masks_keep_unconstrained_rows_inside_the_vocabulary_and_clear_stale_rows(self):
-        if self.dev != "cuda" or not STAGED:
-            self.skipTest("staged masks are a CUDA step's, their kernels Triton's")
+        if self.dev != "cuda":
+            self.skipTest("staged masks are a CUDA step's")
         torch = self.torch
         staged = self.sampler.staged(2, "cuda", VOCABULARY)
         logits = torch.full((2, VOCABULARY + 26), -5.0, device="cuda")

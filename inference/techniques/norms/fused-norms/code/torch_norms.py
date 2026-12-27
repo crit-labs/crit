@@ -12,6 +12,8 @@ graph captures each call; results are new tensors unless `out` is given (then wr
 """
 import math
 
+from crit_plugins.arithmetic import ALONE, kept
+
 STYLES = ("half", "interleaved")
 LAYOUTS = ("halves", "interleaved")
 GATES = ("silu", "sigmoid")
@@ -386,4 +388,4 @@ COMPOSED = ("silu_gates", "gated_add")
 # layout (elementwise steps, torch's rms_norm one row at a time, the CPU's sigmoid and softplus from exp: the
 # conformance's rows_alone and odd_layouts hold them to it on the CPU and on CUDA), and a decode row and a prompt row
 # run the same calls, so a prompt row has the bits of the same row decoded: exact, beside row-exact decode rows.
-EXACTNESS = {"decode": "row-exact", "prompt": "exact"}
+EXACTNESS = kept(ALONE, ALONE)

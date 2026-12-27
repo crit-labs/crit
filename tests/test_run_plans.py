@@ -2001,7 +2001,7 @@ class RoundAccountTests(PlanFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "candidate 1 starts with the CPU expert tier"):
             self.store.plan(self.run_id, first)
         tier = {**lever("cpu-tier"), "kind": "requirement", "serves": "recon's starting design", "changes": {}}
-        recorded = self.store.plan(self.run_id, {**first, "levers": [{**tier, "provider": "inference:host-expert-tier"}]})
+        recorded = self.store.plan(self.run_id, {**first, "levers": [{**tier, "provider": "inference:expert-offload"}]})
         self.assertEqual(recorded["inputs"]["cpu_tier"]["floors_ms"], {"link": 20.0, "cpu": 12.0, "split": 10.0})
         rejected = {"kpi": "decode", "gap": "placement:cpu", "answer": "rejected", "detail": "layers measured slower",
                     "evidence": self.evidence("cpu-layers.json")}

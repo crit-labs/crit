@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(crit_inference VERSION 0.34.0 LANGUAGES CXX)
+project(crit_inference VERSION 0.35.0 LANGUAGES CXX)
 # The fixtures of Inference's native code (what plugins build at load) and of its host references. Inference uses Core only through its public SDK
 # (crit::core); Core never builds or includes Inference code.
 find_package(Threads REQUIRED)
@@ -8,7 +8,7 @@ option(CRIT_INFERENCE_CUDA "Build Inference's CUDA reference kernels and their f
 option(CRIT_INFERENCE_INSTALLED_CORE "Use an installed Core SDK (CMAKE_PREFIX_PATH) instead of this checkout's core/" OFF)
 if(NOT TARGET crit::core)
   if(CRIT_INFERENCE_INSTALLED_CORE)
-    find_package(critCore 0.34.0 CONFIG REQUIRED)
+    find_package(critCore 0.35.0 CONFIG REQUIRED)
   else()
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/core" "${CMAKE_CURRENT_BINARY_DIR}/core")
   endif()
@@ -126,13 +126,13 @@ crit_inference_test(crit_host_int 60 crit_host_int_tests)
 # The host's worker pool, which is Core's (crit_plugins.host builds it on the machine at first use): its source is
 # compiled here for the fixtures that run on it.
 set(_core_host ${CMAKE_CURRENT_SOURCE_DIR}/core/python/crit_plugins/host)
-add_library(crit_host_pool STATIC ${_core_host}/pool.cpp)
+add_library(crit_host_pool STATIC ${_core_host}/pool.cpp ${_core_host}/threads.cpp)
 target_include_directories(crit_host_pool PUBLIC ${_core_host})
 target_link_libraries(crit_host_pool PUBLIC Threads::Threads)
 target_compile_features(crit_host_pool PUBLIC cxx_std_20)
 crit_inference_warnings(crit_host_pool)
 # A CPU expert tier over the integer rows: one layer's CPU routes on the host's pool.
-set(_host_tier ${INFERENCE}/techniques/experts/host-expert-tier/code)
+set(_host_tier ${INFERENCE}/techniques/experts/expert-offload/code)
 add_library(crit_host_tier STATIC ${_host_tier}/host_tier.cpp ${_host_tier}/tier_capi.cpp)
 target_include_directories(crit_host_tier PUBLIC ${_host_tier})
 target_link_libraries(crit_host_tier PUBLIC crit_host_nvfp4 crit_host_pool Threads::Threads)

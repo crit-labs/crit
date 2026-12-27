@@ -163,6 +163,7 @@ bool Handoff::serve_ready(std::size_t i) {
     store(v.ready, 0);
     if(failed()) return answer(i, Status::failed), true;
     if(released_.load(std::memory_order_acquire)) return answer(i, released), true;
+    Service::instance().claim();   // the host's helpers leave the cores the job runs on
     struct Busy {   // the watch reads how long this job has run
         std::atomic<std::int64_t>& since;
         explicit Busy(std::atomic<std::int64_t>& s) : since(s) {
@@ -236,7 +237,8 @@ Service& Service::instance() {
 }
 
 void Service::configure(int cpu, Pin pin, std::chrono::microseconds idle_after, std::chrono::microseconds idle_sleep,
-                        std::chrono::milliseconds job_budget) {
+                        std::chrono::milliseconds job_budget, Claim claim) {
+    claim_.store(claim, std::memory_order_release);
     job_budget_ms_.store(job_budget.count(), std::memory_order_release);
     pin_.store(pin, std::memory_order_release);
     cpu_.store(cpu, std::memory_order_release);

@@ -1,8 +1,7 @@
 # cpu-routes
 
-A routed layer's CPU share joined inside a CUDA stream, captured graphs included. crit's heterogeneous-expert-dispatch
-plugin (`inference/techniques/experts/heterogeneous-expert-dispatch`) loads it for its in-stream CPU tier, and expert-offload through the
-same code. Where it does not build, the plugin's host path serves the CPU tier outside the stream.
+A routed layer's CPU share joined inside a CUDA stream, captured graphs included. crit's expert-offload
+plugin (`inference/techniques/experts/expert-offload`) loads it for its CPU tier. Where it does not build, the plugin's host path serves the CPU tier outside the stream.
 
 - **Post**: one kernel lists the routes the slot table sends to the CPU tier (slot -2) in route order, with their
   expert keys, their tokens in first-use order and those tokens' rows. It writes them into a slot of one of the
@@ -14,7 +13,7 @@ same code. Where it does not build, the plugin's host path serves the CPU tier o
 - **One post and one join a layer**: the next layer's input needs this layer's sum, so a decode step cannot join less
   often. A layer with no CPU routes costs its post kernel and a join that passes at once.
 
-The payload is host-expert-tier's InputLayout: a header {count, tokens, route capacity, token capacity} (uint32),
+The payload is the CPU tier's InputLayout (expert-offload's `host_tier.h`): a header {count, tokens, route capacity, token capacity} (uint32),
 experts int32 [routes], token int32 [routes], x FP32 [tokens][hidden] and out FP32 [routes][hidden], each part
 64-byte aligned. The rows are BF16-rounded FP32, the declared arithmetic's input, so a token's codes are the same
 whatever dtype carries it.
@@ -47,4 +46,4 @@ set the layer's time.
 `tests/test_cpu_routes.py`, over a slot in pinned host memory: a post lists the CPU routes, their keys, tokens and
 rows, raises ready and counts the job; a post without CPU routes answers the slot itself; a scatter copies a served
 slot's rows and writes NaN rows where the CPU failed; captured posts and scatters replay new routes. The full join over
-Core's handoff and the CPU tier is heterogeneous-expert-dispatch's and expert-offload's device tests.
+Core's handoff and the CPU tier is in expert-offload's device tests (`tests/test_dispatch.py`).

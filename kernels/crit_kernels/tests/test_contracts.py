@@ -94,7 +94,7 @@ def test_attention_is_the_softmax_definition_and_merges_to_itself():
 
 
 def test_experts_are_the_techniques_moe_block():
-    ref = _module("inference/techniques/experts/expert-streamed-prefill/code/reference.py")
+    ref = _module("inference/techniques/experts/experts-reference/code/reference.py")
     g = torch.Generator().manual_seed(2)
     E, H, I = 3, 8, 4
     gu = [torch.randn(2 * I, H, generator=g, dtype=torch.float64) for _ in range(E)]
@@ -112,7 +112,7 @@ def test_experts_are_the_techniques_moe_block():
 @pytest.mark.parametrize("softmax,before,renormalize,bias", [(True, False, False, False), (True, True, True, True),
                                                              (False, True, True, False), (False, False, False, True)])
 def test_routing_is_the_techniques_route(softmax, before, renormalize, bias):
-    ref = _module("inference/techniques/experts/heterogeneous-expert-dispatch/code/routing.py")
+    ref = _module("inference/techniques/experts/topk-router/code/routing.py")
     g = torch.Generator().manual_seed(3)
     logits = torch.randn(5, 16, generator=g, dtype=torch.float64)
     logits[2, 3] = logits[2, 9]   # a tie: the lower id first

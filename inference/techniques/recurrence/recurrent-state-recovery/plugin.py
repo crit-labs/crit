@@ -7,6 +7,8 @@ option), or through the column scan where they are at most exact_rows tokens lon
 not build."""
 from pathlib import Path
 
+from crit_plugins.arithmetic import ALONE, CALL, kept
+
 from .recurrence import chunked_prefill as recurrence
 from .recurrence import device_states
 from .recurrence.slot import RecurrenceSlot, check_state, geometry_of, steps_of
@@ -19,7 +21,7 @@ class ChunkedRecurrence(RecurrenceSlot):
     two-pass chunked prefill."""
     # the host form: a token alone is its own (row-exact); a prompt's chunks sum the state in another order than the
     # tokens decoded one by one (repeatable)
-    HOST_EXACTNESS = {"decode": "row-exact", "prompt": "repeatable"}
+    HOST_EXACTNESS = kept(ALONE, CALL)
 
     def __init__(self, chunk_size, exact_rows=device_states.DEFAULT_EXACT_ROWS, commit="deferred", kernels=True,
                  folder=HERE, prefill="auto", scan="pool-delta-pipe", decode="scan"):

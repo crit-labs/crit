@@ -234,7 +234,8 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
     With `check`, crit first runs the package's plugin tests (crit plugins test, cached by files and environment;
     `plugin_tests` False leaves them out), then the standard serving checks (crit.run.checks.serve_checks), stops the
     engine, keeps their report as candidates/ID/logs/serve-check-ATTEMPT.json and records a functional check per case:
-    the one check a candidate passes before its rung's Eval or its seal. With
+    the one check a candidate passes before its rung's Eval or its seal. What the engine's own plugins do beside
+    crit's systems is in the report as a hint (crit.run.checks.systems_item). With
     `smoke` (the default) the report adds crit smoke (_smoke): the engine's quality components at the run's context
     and at a quarter of it, in a minute or two each. With `data` too (crit-eval's prepared data for the run's model), the report adds crit-eval's gate pre-check
     (crit_eval.run.precheck): honesty of short replies and of one long reply, the request history around them, the
@@ -261,6 +262,9 @@ def serve(store, run_id, candidate_id, host="127.0.0.1", port=8000, seconds=None
     external = candidate_spec(folder) is not None
     with attempt.running() as log:
         tested = _plugin_tests(folder, log) if check and plugin_tests and not external else []
+        if check and not external:
+            from .checks import systems_item
+            tested.append(systems_item(folder / "package", log))
         variables = dict(variables or {})
         if check and not external:
             # Every host the check starts probes its Core steps (a warm start's and a reload's too): the full-context

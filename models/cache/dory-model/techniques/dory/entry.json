@@ -1,0 +1,49 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "dory",
+  "category": "mixers",
+  "summary": "Dory's layers on the unit sphere (nGPT) and its loop: norm-1 rows, queries, keys and block outputs, blocks that move the row by a learned rate a channel, and passes that start from the last one's row and the row before the loop",
+  "provides": {
+    "blocks": [
+      "sphere-attention",
+      "sphere-swiglu"
+    ],
+    "residuals": [
+      "sphere"
+    ],
+    "seams": [
+      "reinject"
+    ]
+  },
+  "source": "dory",
+  "needs_sources": [
+    "template",
+    "attention"
+  ],
+  "path": "models/cache/dory-model/techniques/dory/README.md",
+  "code_path": "models/cache/dory-model/techniques/dory/code",
+  "code_files": [
+    {
+      "path": "models/cache/dory-model/techniques/dory/code/dory.py",
+      "purpose": "The block, residual and seam classes and their registries (BLOCKS, RESIDUALS, SEAMS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "down_proj",
+      "gate_proj",
+      "lambda_1",
+      "lambda_2",
+      "s_gate",
+      "sqk",
+      "suv_gate",
+      "suv_up",
+      "up_proj"
+    ],
+    "config": [
+      "initializer_range",
+      "ngpt_alpha_init"
+    ],
+    "layout": []
+  }
+}

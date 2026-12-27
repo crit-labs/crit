@@ -1,10 +1,10 @@
 # block-attention
 
-Attention residuals over blocks of layers, with a looped span of layers run several times, its later passes restarted and gated by the last pass's messages.
+Attention residuals over blocks of layers, each block of a layer reading an attention over the rows the blocks before it left.
 
 ## How it works
 
-Attention residuals over blocks of layers, with the layers of a looped span run several times (layer passes).
+Attention residuals over blocks of layers.
 
 The layers are grouped in blocks of `block` (the config's n_layers_per_attn_res_block): at a block's first layer
 the row so far becomes one more block summary, and the layer's own sum starts again from its attention's output.
@@ -18,17 +18,12 @@ query (FP32):
     r = a at a block's first layer (h joins the summaries), else h + a
     y = conv_after_ffn(ffn(norm(mix(blocks, r, ffn_query))));  the layer's row: r + y
 
-A looped span's later passes start again from the row and summaries before the span, and each of its layers
-takes messages from the pass before: one attention over that pass's own summaries and last row by four learned
-queries a layer (the query, key, value and FFN messages), each joined to its input by a gate,
-
-    gate(x, m) = (1 - tanh(forget(g))) * x + tanh(gain(g)) * m,   g = down([rms(x), rms(m)])
-
-The last row is the head's input: mix(blocks, h, final query), then the final norm. Each pass of a looped layer is
-a layer of its own here (its own KV and convolution windows: shape.py's layer applications). Tensor names are
-transformers' (a layout's names rules rename a checkpoint's own); the mixer is a relative-attention block, whose
-post convolutions the residual runs. Layout keys (beside `block`): embed_norm (the embedding's norm, after the
-lookup), block (the config key of the block size).
+The last row is the head's input: mix(blocks, h, final query), then the final norm. A layer of a
+loop's later pass may take rows of the pass before into its inputs
+([pass-messages](../../seams/pass-messages/README.md)), after the mixes and before the norms. Tensor names are
+transformers' (a layout's names rules rename a checkpoint's own); the mixer is a relative-attention block, whose post
+convolutions the residual runs. Layout keys (beside `block`): embed_norm (the embedding's norm, after the lookup),
+block_key (the config key of the block size).
 
 ## Use it
 

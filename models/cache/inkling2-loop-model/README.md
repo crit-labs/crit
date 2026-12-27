@@ -9,6 +9,6 @@ A finished model plugin, built once and kept: `crit plugins add inkling2-loop-mo
 | File | What it holds |
 | --- | --- |
 | [plugin.json](plugin.json) | The model types it serves (`needs`), the slots its step calls (`requires`, `requires_when`), and the core it extends, whose options it takes |
-| [layout.json](layout.json) | The architecture: the model technique of each layer kind and FFN (`auto`, `block-attention`, `relative-attention`; `auto`: `moe` on the layers the config routes, `swiglu` elsewhere), the residual, the draft layer, the config values the reference assumes where config.json is silent, and the rules that rename the checkpoint's tensors to the names the techniques read |
+| [layout.json](layout.json) | The architecture: the model technique of each layer kind and FFN (`auto`, `block-attention`, `pass-messages`, `relative-attention`; `auto`: `moe` on the layers the config routes, `swiglu` elsewhere), the residual, the draft layer, the config values the reference assumes where config.json is silent, and the rules that rename the checkpoint's tensors to the names the techniques read |
 | [plugin.py](plugin.py) | The plugin's three functions, the core's over this layout |
 | [tests/](tests) | A small random checkpoint of the architecture served by an engine of this plugin, against the reference's log-probabilities and greedy choices |

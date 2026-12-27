@@ -94,12 +94,14 @@ pybind11::dict measure(std::int64_t device, std::int64_t joins, std::int64_t rep
 // cpu: the logical CPU the service thread is pinned to (< 0: none) by `pin`, the address of a C function
 // int(int cpu) that pins the calling thread (the pool's crit_host_pin_thread; 0: no pinning).
 // job_budget_ms: the longest a handoff's job may run before the service's watch fails the handoff and releases the
-// device's waits (0: no watch).
+// device's waits (0: no watch). claim: the address of a C function void() called as a job comes (threads.h's
+// crit_host_claim_cores; 0: none).
 void service(std::int64_t cpu, std::int64_t pin, std::int64_t idle_after_us, std::int64_t idle_sleep_us,
-             std::int64_t job_budget_ms) {
+             std::int64_t job_budget_ms, std::int64_t claim) {
     ch::Service::instance().configure(int(cpu), reinterpret_cast<ch::Service::Pin>(pin),
                                       std::chrono::microseconds(idle_after_us), std::chrono::microseconds(idle_sleep_us),
-                                      std::chrono::milliseconds(job_budget_ms));
+                                      std::chrono::milliseconds(job_budget_ms),
+                                      reinterpret_cast<ch::Service::Claim>(claim));
 }
 
 }  // namespace

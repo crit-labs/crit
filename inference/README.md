@@ -18,8 +18,7 @@ Use [Core](core/README.md) for lifecycle, requests and resources,
 substitute for code an entry claims to supply), and [Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md)
 to measure the engine; NLL, perplexity and KL code is in
 [Eval measurements](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md). [crit serve](../docs/SERVING.md)
-never selects an Inference technique. Engines can adapt artifact-loading and
-expert-residency while preserving content identity, byte ownership and drain-before-release.
+never selects an Inference technique. Engines can adapt artifact-loading while preserving content identity, byte ownership and drain-before-release.
 
 ## Find the useful entry
 
@@ -37,18 +36,11 @@ leaves to the engine.
 | Partition a long attention sequence | [partitioned-attention](techniques/attention/partitioned-attention/README.md) | Interleaved ownership, stable partial reduction, head-major scatter; serves on CUDA: split-KV partitions merged by log-sum-exp on one GPU |
 | Execute low-bit projections | [quantized-projections](techniques/projections/quantized-projections/README.md) | Host codecs of grouped integers, row-scaled FP8 and NVFP4; on CUDA stored BF16, FP8, MXFP8, NVFP4 and INT4 matrices on crit's kernels (mma-rows, decode-gemv, fixed-tile-gemm, pinned-gemm and others), each decode row's bits the same alone and batched |
 | Run a GGUF checkpoint's matrices as stored | [gguf-projections](techniques/projections/gguf-projections/README.md) | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, Q1_0 and Q2_0 matrices read from the file's stored rows, decode rows on crit's kernel gguf-rows at the stored bits, prompt rows dequantized for cuBLAS or with the decode rows' bits |
-| Plan an expert cache's leases, admission and banks on the host | [expert-residency](techniques/experts/expert-residency/README.md) | Byte-cache leases, complete bundles, phase-aware admission, bank sizing and copy planning, on the host |
-| Plan expert residency inside decode graphs | [device-expert-cache](techniques/experts/device-expert-cache/README.md) | Ready `ExpertCache` (the `experts:cache` device form): CUDA directory, miss copies, admission limits and the CPU/link split, a prompt ring, lent KV pages, profile warm start, prefetch, offline policy replay |
 | Write a model plugin by picking and configuring blocks | [model-template](../models/core/model-template/README.md) | The core every model plugin extends: the finished ones of [models/cache](../models/cache/README.md) (Llama, Qwen2, Qwen3 and their mixtures of experts; Qwen3-Next, Qwen3.5 and their MTP layers; DeepSeek V3; Qwen4Exp; Gemma 4 and DiffusionGemma; Muse Glimmer; Nemotron-H; NemoChonk; GLM-5.3-Flash; a looped decoder), and an engine's own: attention, block-sparse indexed attention, latent attention, gated-delta, hashed n-gram rows, SwiGLU and MoE blocks over the other slots and over one pre-norm residual stream or several mixed streams, the checkpoint's MTP layer as the device draft head, on the serving contracts (exact rows, prompt spans timed at load within the cancel grace and the device's room, every device tensor planned, captured rounds and prompt chunks, the prompt cache) |
 | Serve a mixture of experts larger than the device, with no engine code for its experts | [expert-offload](techniques/experts/expert-offload/README.md) | One plugin in the experts slot, called as for experts that fit: places the routed experts (device, host memory, a file), keeps the experts routed last in a device cache that takes every byte the device has free while the engine serves, computes misses on the CPU tier while the link copies them in beside the round, stages prompt chunks, says what it decided; `crit plugins offload` gives its options and replays routing traces |
 | Run routed experts in their stored format on the device | [grouped-experts](techniques/experts/grouped-experts/README.md) | Routed SwiGLU experts over bundles in a slot store, every stored format (bf16, fp8, nvfp4, int4, mxfp4), the routes grouped by expert on the device; one function for decode rows and prompt chunks (crit's kernel [grouped-experts](../kernels/techniques/experts/grouped-experts/README.md), torch fallback) |
-| Read prompts through routed experts kept in host memory | [expert-streamed-prefill](techniques/experts/expert-streamed-prefill/README.md) | Chunk size from the measured rate curve, layer double-buffered expert copies, the FP64 reference and the grouped projection's contract (`operations.json`); streamed.py runs a prompt's routed layers through an experts plugin's `forward_bundles` in chunks at the measured knee (no plugin runs it yet) |
-| Choose expert execution sources | [heterogeneous-expert-dispatch](techniques/experts/heterogeneous-expert-dispatch/README.md) | Placement plans, measured CPU/device splits, one routing description with its host reference; serves on CUDA: the expert cache's CPU routes (slot -2) computed by the CPU tier and joined inside the stream, the split never changing a bit |
 | Compute NVFP4 experts on the CPU with the device's bits | [host-expert-arithmetic](techniques/experts/host-expert-arithmetic/README.md) | Declared FP32 orders and exact integer block rows, scalar oracles, AVX2/AVX-512 (VNNI) paths, matching CUDA functions, scale hook; serves the projections slot on the CPU |
-| Compute a layer's CPU share of experts on a pinned pool | [host-expert-tier](techniques/experts/host-expert-tier/README.md) | Ready `HostExpertTier` on the host's worker pool (Core's): integer rows with the device's bits, declared SwiGLU and quantizer, handoff payload, telemetry; serves the experts slot on the CPU and joins a CUDA engine's -2 routes inside the stream (heterogeneous-expert-dispatch) |
-| Join asynchronous contributions | [async-expert-contributions](techniques/experts/async-expert-contributions/README.md) | Receipt-based join, source retention, ordered reduction |
 | Serve a dense model larger than device memory | [dense-layer-offload](techniques/memory/dense-layer-offload/README.md) | A planner over measured rates: which layers stay on the device, stream or run on the host; the engine runs the plan |
-| Fetch file-backed experts | [ssd-expert-materialization](techniques/experts/ssd-expert-materialization/README.md) | Checked reads, a host tier fed by device evictions, read-ahead, upload handoff; every expert in one file as an engine's bundle store |
 | Read embedding or n-gram table rows from disk | [lookup-table-rows](techniques/memory/lookup-table-rows/README.md) | Random-access advice, exact parallel row reads, hot-row cache; on CUDA tables in registered host memory or files, gathered inside captured graphs |
 | Draft by copying text that repeats | [mtp-decode](techniques/speculation/mtp-decode/README.md) | Copy drafts from a request's own tokens (`draft:device`), the reply it predicts (`draft:prediction`) or earlier requests (`recall`), and the greedy verify of a round, on the host and inside captured rounds |
 | Sample tokens on the device, and verify sampled drafts | [token-sampling](techniques/sampling/token-sampling/README.md) | Core's whole law over the full vocabulary (penalties, top-k/p, min-p), rejection-sampling verify predictions; `rounds:sampler` for captured rounds (draft draws with sparse laws, rejection-sampling predictions, emitted-token log-probabilities) |
@@ -68,7 +60,7 @@ justify the cost; the answer may be no new code.
 ```text
 crit inference list
 crit inference search "exact fallback" --json
-crit inference show heterogeneous-expert-dispatch
+crit inference show expert-offload
 crit inference check
 ```
 
@@ -121,9 +113,8 @@ sequential-recurrence, softmax-attention, topk-router, torch-norms). Together th
 crit's library: `crit plugins list` shows them, `crit inference show ID` lists a
 technique's plugin and the plugins built on its code, and `crit plugins add
 ENGINE/plugins ID...` copies plugins and the code they import into an engine, which then
-puts its own device code behind the same interface and keeps the tests. Three entries
-only lend their code to plugins (async-expert-contributions, expert-streamed-prefill and checkpoint-storage),
-and three are no plugin, because a model plugin or Core calls them rather than plugs them into a slot:
+puts its own device code behind the same interface and keeps the tests. One entry
+only lends its code to plugins (checkpoint-storage), and three are no plugin, because a model plugin or Core calls them rather than plugs them into a slot:
 artifact-loading, model-import-audit and device-speculative-round.
 dense-layer-offload is the placement slot's layer planner.
 
@@ -141,8 +132,7 @@ porting; the Python object model is a reference, not a required interface. To
 compose entries, agree on their shared facts: representation, byte extents,
 generation, ownership, completion, visibility and reduction order. A native
 adaptation may change placement, layout or batching but must keep sources alive
-and ready before reading. Expert-routed engines combine several entries; see
-[expert residency](techniques/experts/expert-residency/README.md#with-other-inference-entries).
+and ready before reading.
 
 ## Writing a technique
 

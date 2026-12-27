@@ -47,6 +47,10 @@ class PreNorm:
         """The row a layer reads on entry (the stream), which a drafter technique may tap (residual.py)."""
         return state[1]
 
+    def replace(self, layers, i, x):
+        """The state before layer i with the stream x (a loop's seam changed it: residual.py), normed for the layer."""
+        return self.m._norm(x, layers[i].res[0] if i < len(layers) else self.final), x
+
     def advance(self, layers, i, state, ctx):
         """The state after layer i: each norm after a block's output advances the stream, the last one with the next
         layer's weight (the final norm's after the last layer)."""

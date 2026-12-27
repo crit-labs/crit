@@ -3,6 +3,8 @@
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `relative_attention`
 and composes the block relative-attention a layout names (README.md)."""
 import math
+from crit_plugins.arithmetic import ALONE, CALL, kept
+
 from ..template.blocks import _tensor, row_sum, sigmoid
 
 
@@ -98,10 +100,7 @@ class RelativeAttention:
         self.heads = int(m.setting(spec["heads"]) if spec.get("heads") else m.heads)
         self.kv_heads, self.head_dim = m.kv_shape(layer, spec)
         kind = spec.get("kind", "")
-        window = spec.get("window")
-        if window is None and kind == "sliding_attention":
-            window = m.config.sliding_window
-        self.window = int(window or 0)
+        self.window = m.window_of(spec)
         self.extent = self.window or int(found["rel_extent"] or 0)
         if not self.extent:
             raise ValueError("model-template: relative attention's bias reaches the sliding window or the config's "
@@ -122,10 +121,9 @@ class RelativeAttention:
                                  f"layer's {self.heads} heads take {want}")
         self.query_width = sum(rows)
         dynamic = self.dynamic_names(m, prefix)
-        span = getattr(m.residual, "span", None)
-        # A layer outside a looped span always takes one input for its queries, keys and values (only a later pass's
-        # message gates give them three): its static layers read all three as one product, and hold nothing else.
-        single = not dynamic and not (span and span[0] <= m.sources[layer] < span[1])
+        # A layer whose inputs no seam of a loop joins rows into (loop.py) takes one input for its queries, keys and
+        # values: a static one reads all three as one product, and holds nothing else.
+        single = not dynamic and not (m.loop is not None and m.loop.joins and m.loop.looped(layer))
         self.qkv_all = m.matrices.together([prefix + n for n in names] + [prefix + "k_proj.linear",
                                                                             prefix + "v_proj.linear"], "qkv") \
             if single else None
@@ -246,8 +244,8 @@ class RelativeAttention:
         row-ops is there or the model's rows_alone: decode rows row-exact, prompt rows exact. torch's one product of
         all the rows otherwise (no row-ops, relaxed): its sums may follow the row count (repeatable)."""
         if self.ops is not None or self.m.rows_alone:
-            return {"decode": "row-exact", "prompt": "exact"}
-        return {"decode": "repeatable", "prompt": "repeatable"}
+            return kept(ALONE, ALONE)
+        return kept(CALL, CALL)
 
     def forward(self, h, ctx):
         m, torch = self.m, self.m.torch

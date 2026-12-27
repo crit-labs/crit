@@ -1,6 +1,6 @@
 {
   "kind": "crit.native-core.contract-documentation",
-  "version": "0.34.0",
+  "version": "0.35.0",
   "interface": "inference/core/include/crit/core.h",
   "component_interfaces": [
     "inference/core/include/crit/sampling.h",
@@ -32,7 +32,7 @@
   "transfer_readiness": "Order operation-specific worker/copy completion. An earlier completed event or enqueue success cannot publish new content. Retain source and destination owners through actual settlement.",
   "optional_integrations": {
     "scope": "Expert caching is a consumer-selected Inference technique, not a core integration requirement. Each selected technique owns its representation-specific correctness contract and optional optimization candidates.",
-    "guide": "inference/techniques/experts/expert-residency/README.md"
+    "guide": "inference/techniques/experts/expert-offload/README.md"
   },
   "mixed_batches": "Optional Profile.max_batch_tokens with ModelInfo.mixed_batches enables execute() groups. BatchPolicy.fair rotates minimum grants before expansion; decode_first prioritizes decoders and reserves one unit for the oldest prefill after prefill_starvation_steps waiting groups. Grants sum to the quota. Progress reports actual target/draft/padded work. Membership, commit, cancellation and retirement invariants apply; per-lane steps remain ordered and kernels are engine supplied.",
   "admission": "Up to max_request_concurrency (4096) lanes subject to profile, model declaration and engine memory admission. Admission goes by request priority, the oldest first among equal values: a deferred next request holds the others, and a score is a barrier. Core evicts live state only from a model that declares replay_exact, by preempting a request that is later replayed. Linear lane-indexed group identity validation. Lane/control metadata is outside payload reservations.",

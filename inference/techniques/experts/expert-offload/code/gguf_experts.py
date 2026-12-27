@@ -230,7 +230,7 @@ class GgufRoutes:
 
 
 class GgufCpuTier:
-    """The CPU tier over GGUF bundles (host-expert-tier's CpuTier interface: add, compute, entries, stats): each route's
+    """The CPU tier over GGUF bundles (cpu_tier.CpuTier's interface: add, compute, entries, stats): each route's
     expert computed on the host in gguf-rows' declared order (Core's declared_rows over the bundle's stored rows, read
     in place where the store keeps it), with the splits gguf-rows takes on the device, so a route has the bits it has
     in a slot: the gate-up rows rounded to BF16 as the kernel writes them, the gate in FP32 rounded to BF16, the down

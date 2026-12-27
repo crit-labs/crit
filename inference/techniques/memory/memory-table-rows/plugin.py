@@ -6,7 +6,6 @@ into registered host memory. A plugin holds any number of tables; its own lookup
 lookup captures in a CUDA graph. How every table is held is the `rows` option (lookup-table-rows' table_encoding: BF16
 by default), where it lives the `place` option (a model plugin reads it: auto, its placement plugin's plan; device or
 host for every table)."""
-from .memory import host_memory
 from .rows import device_rows, table_encoding
 
 
@@ -14,7 +13,7 @@ class MemoryTableRows:
     def __init__(self, host=False, rows="bf16", place="auto"):
         self.table, self.host = [], host
         self.encoding, self.place = rows, place
-        self.device_rows = device_rows.HostRows(memory=host_memory, rows=rows)
+        self.device_rows = device_rows.HostRows(rows=rows)
 
     def held_bytes(self, stored, rows, width, nbytes):
         """The bytes a table of `rows` rows of `width` values stored as `stored` (BF16, F16, F32, or another name for

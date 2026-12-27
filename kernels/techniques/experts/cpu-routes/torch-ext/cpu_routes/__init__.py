@@ -1,9 +1,9 @@
 """A routed layer's CPU share joined inside a CUDA stream (crit's kernel cpu-routes, which crit's
-heterogeneous-expert-dispatch and expert-offload plugins load for their in-stream CPU tier, built on this GPU): one
+expert-offload plugin loads for its in-stream CPU tier, built on this GPU): one
 kernel lists the routes the slot table sends to the CPU tier (slot -2) into a slot of one of the host's handoffs
 (Core's crit_plugins.host) and posts it, or answers it itself when there is none; after the stream's join a second
 kernel copies the CPU's rows into the device part's route rows (NaN rows and the status word where the CPU failed).
-Capture-safe; the payload is host-expert-tier's InputLayout.
+Capture-safe; the payload is the CPU tier's InputLayout.
 
     routes = Routes(hidden, routes, tokens, [handoff.words(s) for s in range(slots)])
     routes.post(slot, ids, slots, x, key_base, cpu_routes, cpu_count, counters)

@@ -66,6 +66,7 @@ functions set the active engine's, or outside any engine the process's own (test
 kernels requested (loaded()) is the engine's too; the built modules are the process's, shared by every engine that
 asks for a kernel with the same tuning file.
 """
+import atexit
 import os
 import sys
 import threading
@@ -845,7 +846,9 @@ def prebuild(names, workers=None):
         else:
             workers = workers or max(1, min(len(todo), cores, 16))
             env["MAX_JOBS"] = str(max(2, cores // workers + 1))
-        pool = concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix="crit-kernel-build")
+        from .host import current as host
+        pool = host().background("crit", "kernel-build", workers)
+        atexit.register(pool.close)   # a process that ends first lets the builds end
         # With the order known, a build needed later runs a few steps below the ones before it (os.nice): the cores go
         # to the kernel a plugin waits for (and to the load's own work) before the ones its weights or warm requests
         # need. Without, every build alike.
@@ -987,6 +990,7 @@ def _compile_triton(todo, packages, begun, env, capability):
     package builds, even at the lowest priority, they slowed the ones the weights' load waits for; after every package,
     they began too late for that engine's first request (its last package, which only that request needs, at 87 s)."""
     import concurrent.futures
+    from .host import current as host
     done = concurrent.futures.Future()
     work = [(name, data, entries) for _, name, data in todo if (entries := _triton_of(name, capability))]
     if not work:
@@ -1005,12 +1009,14 @@ def _compile_triton(todo, packages, begun, env, capability):
                     concurrent.futures.wait(packages)
                     break
                 idle = idle + 1 if share >= IDLE else 0
-            with concurrent.futures.ThreadPoolExecutor(len(work), thread_name_prefix="crit-kernel-triton") as each:
+            with host().background("crit", "kernel-triton", len(work)) as each:
                 codes = list(each.map(lambda item: _build_apart(item[0], item[1], env, model, 19, item[2]), work))
             done.set_result(max(codes))
         except BaseException as error:  # noqa: BLE001 - the Future says it
             done.set_exception(error)
-    threading.Thread(target=run, name="crit-kernel-triton").start()
+    lane = host().background("crit", "kernel-triton-wait")
+    lane.serve(run)
+    atexit.register(lane.close)   # as the builds: a process that ends first lets them end
     return done
 
 

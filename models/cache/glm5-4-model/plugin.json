@@ -1,0 +1,55 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "glm5-4-model",
+  "title": "The model plugin of GLM-5.4 checkpoints",
+  "description": "A pre-norm decoder of latent attention over the positions an indexer picks (layers share picks) and routed SwiGLU experts, whose middle layers run loop_cycles times over the same weights; a later pass reads the first pass's rows at the first pass's picks and its own last loop_swa_window in one softmax, and a learned gate damps every pass. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:glm_loop_text",
+      "model_type:glm_loop"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings",
+    "router",
+    "experts"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "captures:model",
+    "taps:hidden-states"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "kernels": [
+    {
+      "name": "sparse-indexer",
+      "fallback": "the indexer's scores and choice in torch, a token at a time (eager prompt chunks)"
+    }
+  ],
+  "sources": {
+    "core": "../../core/model-template"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "expert-tensors",
+    "experts-reference",
+    "fused-norms",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "topk-router",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create"
+}

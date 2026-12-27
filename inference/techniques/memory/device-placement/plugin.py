@@ -6,7 +6,7 @@ a desktop, what the desktop takes. Under the Windows display driver (native Wind
 to its last byte does not fail: the driver pages device memory to host memory and every kernel slows down.
 
 `off_device` names groups that live off the device (a model whose routed experts or lookup tables are larger than the
-device: they reach it through a device expert cache and a host table, device-expert-cache and lookup-table-rows): the
+device: they reach it through a device expert cache and a host table, expert-offload and lookup-table-rows): the
 name prefixes, comma-separated and in order of preference ("experts.,tables.": routed experts' bundles first, then
 lookup tables). The groups of one prefix live in one place (a device expert cache reads one store): host memory in the
 prefixes' order while the budget's host bytes hold all of them, else files (or a refusal with files false); every

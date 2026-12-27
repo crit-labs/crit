@@ -18,7 +18,8 @@ import json
 from crit_plugins.kernels import kv_pages_refused, quality_mode
 from crit_plugins.steps import CHUNK, CORE
 
-from .blocks import library
+from .blocks import library, seam_blocks
+from .loop import loop_of
 from .residual import DEFAULT
 
 PAGE = 16             # KV page tokens where the kv_cache plugin states none (its `page`: the model's pools take it)
@@ -83,6 +84,8 @@ def _own_price(layers, kv_heads, head_dim, dtype="bf16", value_dim=None):
 
 class Shape:
     page = PAGE   # the KV page tokens: the kv_cache plugin's where it states one (ComposedModel), PAGE before
+    loop = None   # loop.Loop: how a looped decoder's passes follow each other; None for a plain decoder
+
     def __init__(self, config, options, layout, blocks, checkpoint, *, residuals=None, context_tokens=None,
                  drafter=False, steps=None, facts=None):
         """config: the checkpoint's parsed config (crit_core.model.parse_model_config, read with its mechanisms:
@@ -136,6 +139,8 @@ class Shape:
         self.kept = int(options["prompt_cache"])
         self.ck = ck = checkpoint
         self.residual = self.residuals[res["block"]](self, res)
+        # How a looped decoder's passes follow each other (loop.py: its seam and its later passes' mixers), or None
+        self.loop = loop_of(self, layout, seam_blocks())
         draft = layout.get("draft") or {}
         self.draft_prefix = draft.get("prefix")
         kind = draft.get("block", "mtp")
@@ -196,6 +201,7 @@ class Shape:
         self.windows = {}
         for i in self.full:
             self.windows.setdefault(self._window(i), []).append(i)
+        self.declared = self._declared()
         self.shapes = {}
         for window, layers in self.windows.items():
             found = {self.kv_shape(i, self._layer_spec(i)) for i in layers}
@@ -206,24 +212,26 @@ class Shape:
         if self.chunk_chosen:   # a ring holds a chunk beside its window for every sequence
             self.chunk = self.step_plan.chunk(held=self.sequences * sum(
                 _own_price(len(layers), *self.shapes[window], self.kv_dtype)
-                for window, layers in self.windows.items() if window))
+                for window, layers in self.windows.items() if window) + self.sequences * sum(
+                _own_price(len(d["layers"]), d["heads"], d["dim"], d.get("dtype", "bf16"), 0)
+                for d in self.declared if d.get("sliding")))
         while self.chunk_chosen and self.chunk > max(self.context, CHUNK):
             self.chunk //= 2   # no prompt is longer than the context
-        self.declared = self._declared()
 
     # -- the KV pools ----------------------------------------------------------------------------------------------------
     def planned_pools(self):
         """The KV pools the model makes, in the order it makes them: each window's layers ("kv", or ("kv", window) for
         a sliding window, a ring of pages a sequence), the draft layer's ("mtp", at option mtp_kv) and the pools of
-        keys blocks declare (BF16, value_dim 0). The recurrence's state pools are not KV: none is listed."""
+        keys blocks declare (BF16, value_dim 0; `sliding`: a ring of its window). The recurrence's state pools
+        are not KV: none is listed."""
         found = []
+        held = lambda window: (self.sequences * (window + self.chunk + 2 * self.page) if window  # noqa: E731 - a ring
+                               else self.kv_tokens)
         for window, layers in self.windows.items():
             heads, dim = self.shapes[window]
             found.append({"key": ("kv", window) if window else "kv", "kind": "kv", "layers": list(layers),
                           "kv_heads": heads, "head_dim": dim, "value_dim": None, "dtype": self.kv_dtype,
-                          "tokens": (self.sequences * (window + self.chunk + 2 * self.page) if window
-                                     else self.kv_tokens),
-                          "sliding": window})
+                          "tokens": held(window), "sliding": window})
         if self.mtp:
             # the draft layer's attention as its spec states it (a latent attention's one head of kv_lora_rank)
             heads, dim = self.kv_shape(self.layers, self._spec("full_attention"))
@@ -233,8 +241,8 @@ class Shape:
         for d in self.declared:
             if d["kind"] == "keys":
                 found.append({"key": d["key"], "kind": "keys", "layers": list(d["layers"]), "kv_heads": d["heads"],
-                              "head_dim": d["dim"], "value_dim": 0, "dtype": d.get("dtype", "bf16"), "tokens": self.kv_tokens,
-                              "sliding": 0})
+                              "head_dim": d["dim"], "value_dim": 0, "dtype": d.get("dtype", "bf16"),
+                              "tokens": held(d.get("sliding", 0)), "sliding": d.get("sliding", 0)})
         return found
 
     @staticmethod
@@ -307,16 +315,17 @@ class Shape:
                              f"{'; '.join(found)}")
 
     # -- the layout ------------------------------------------------------------------------------------------------------
-    def _spec(self, kind, name=None):
+    def _spec(self, kind, name=None, over=None):
         """The layout's mixer of a layer kind (Core's: full_attention, sliding_attention, linear_attention), looked up
-        first by the config's own name of the layer type where it has another."""
+        first by the config's own name of the layer type where it has another; `over`: fields that stand over its own
+        (a looped layer's later passes: loop.py)."""
         mixers = self.layout.get("mixers") or {}
         spec = mixers.get(name) if name else None
         spec = mixers.get(kind) if spec is None else spec
         if spec is None:
             raise ValueError(f"model-template: the layout has no block for {name or kind} layers (its mixers: "
                              f"{', '.join(sorted(mixers)) or 'none'})")
-        spec = {**spec, "kind": kind}
+        spec = {**spec, **(over or {}), "kind": kind}
         # A block that serves a layer only where the checkpoint or a slot's fact calls for it (its class's
         # serves(shape, spec): None, or why not) gives way to the layout's `otherwise` block there.
         otherwise = spec.pop("otherwise", None)
@@ -329,7 +338,8 @@ class Shape:
         return spec
 
     def _layer_spec(self, layer):
-        return self._spec(self.kinds[layer], self.types[layer])
+        kind, name = self.kinds[layer], self.types[layer]
+        return self._spec(kind, name, self.loop.fields(layer, kind, name) if self.loop is not None else None)
 
     def setting(self, key):
         """The config's value of `key`, else what the family's reference assumes where config.json is silent (the
@@ -389,13 +399,17 @@ class Shape:
         return found
 
     def _window(self, layer):
-        spec = self._layer_spec(layer)
+        return self.window_of(self._layer_spec(layer))
+
+    def window_of(self, spec):
+        """The positions a mixer entry's layer attends (0: every one): its `window`, a number or the config key that
+        holds it, else a sliding layer's sliding_window."""
         window = spec.get("window")
         if isinstance(window, str):   # the config key that holds it
             key, window = window, self.setting(window)
             if window is None:
                 raise ValueError(f"model-template: the layout's window is the config's {key}, which neither the config "
                                  "nor the layout's defaults hold")
-        if window is None and self.kinds[layer] == "sliding_attention":
+        if window is None and spec.get("kind") == "sliding_attention":
             window = self.config.sliding_window
         return int(window or 0)

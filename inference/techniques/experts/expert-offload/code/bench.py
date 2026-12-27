@@ -121,15 +121,9 @@ def decode(experts, rounds, hidden, top, device="cuda", warmup=0, limit=None, sy
 
     _fill(torch, host, order, rounds[0], top)
     ids.copy_(host)
-    one_round()                      # every shape once outside a capture
-    torch.cuda.synchronize()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            one_round()
-    torch.cuda.synchronize()
+    from crit_plugins.captures import Captures
+    captured = Captures(lambda _: one_round(), device=device, keys=("round",), name="bench")
+    captured.capture("round")
     def counters():   # the cache's counters now (synchronized) and the CPU tier's
         cache = experts.cache.telemetry(sync=True) if experts.cache is not None else {}
         return cache, (experts.dispatch.tier.stats() if experts.dispatch is not None else None)
@@ -141,7 +135,7 @@ def decode(experts, rounds, hidden, top, device="cuda", warmup=0, limit=None, sy
             view.counters.zero_()
         _fill(torch, host, order, plans, top)
         ids.copy_(host, non_blocking=True)
-        graph.replay()
+        captured.run("round")
         if sync:
             torch.cuda.synchronize()
     torch.cuda.synchronize()
@@ -200,12 +194,10 @@ def prompt(experts, rounds, hidden, top, tokens=1024, chunks=4, device="cuda"):
 
 def main(argv=None):
     import argparse
-    import sys
     parser = argparse.ArgumentParser(description="expert-offload alone on a store file and a routing trace")
     parser.add_argument("--model", required=True)
     parser.add_argument("--store", required=True)
     parser.add_argument("--trace", required=True)
-    parser.add_argument("--code", required=True, help="device-expert-cache's code folder (trace_replay)")
     parser.add_argument("--option", action="append", default=[], help="NAME=JSON for expert-offload (repeatable)")
     parser.add_argument("--variant", action="append", default=[],
                         help="NAME=JSON,NAME=JSON: one more run with these options changed (repeatable)")
@@ -217,10 +209,9 @@ def main(argv=None):
     parser.add_argument("--model-us", type=float, default=0.0,
                         help="device work after every layer's experts, in microseconds, as a model's own layers take")
     args = parser.parse_args(argv)
-    sys.path.insert(0, args.code)
-    import trace_replay
+    from crit.offload import trace_replay
     trace = json.loads(Path(args.trace).read_text(encoding="utf-8"))
-    rounds = trace_replay.windows(trace, token_rows=True)
+    rounds = trace_replay().windows(trace, token_rows=True)
     top = max(len(row) for plans in rounds[:50] for _, rows in plans for row in rows)
 
     def options(text):

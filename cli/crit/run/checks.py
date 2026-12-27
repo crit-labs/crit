@@ -1050,9 +1050,29 @@ def serve_checks(port, capabilities, variables, timeout, log, planned_activation
     return items
 
 
+def systems_item(package, log):
+    """first_class_systems: what the engine's own plugins do beside crit's systems (crit.systems.of_engine). A hint: an
+    engine's plugins are its own, and none fails its check for them. `findings` lists each by file and line."""
+    from crit.systems import of_engine
+    try:
+        found = of_engine(package)
+        counts = {}
+        for row in found["findings"]:
+            counts[row["system"]] = counts.get(row["system"], 0) + 1
+        detail = (f"{len(found['findings'])} lines of the engine's {len(found['plugins'])} plugins do what a system of "
+                  "crit does: " + ", ".join(f"{name} {count}" for name, count in sorted(counts.items()))
+                  + ". They keep working, and gain nothing from work on the system (docs/SYSTEMS.md)") if counts else \
+            f"none of the engine's {len(found['plugins'])} plugins does what a system of crit does"
+    except Exception as error:  # noqa: BLE001 - a report that cannot be made fails no engine
+        found, detail = {"findings": []}, f"not read: {type(error).__name__}: {error}"[:2000]
+    log(f"serve check first_class_systems: {detail}")
+    return {"name": "first_class_systems", "state": "info", "detail": detail, "hint": True,
+            "findings": found["findings"]}
+
+
 def verdict(items):
     """(status, rationale) of the serving checks: failed if any failed, unverified if a required one is. An item
-    marked `hint` (crit-eval's gate pre-check: its verdicts are hints, never a gate) is in the rationale, as a hint,
+    marked `hint` (crit-eval's gate pre-check, first_class_systems: hints, never a gate) is in the rationale, as a hint,
     and leaves the status alone."""
     states = {i["name"]: i["state"] for i in items if not i.get("hint")}
     if "failed" in states.values():

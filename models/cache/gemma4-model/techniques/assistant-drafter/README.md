@@ -16,7 +16,7 @@ the one beside the checkpoint that `fits()`: as wide a backbone, no ordered embe
 model's, the layer types it reads) and hands it over as `model.draft_companion`
 ([companion.py](../../../../core/model-template/code/companion.py)). The drafter only proposes: the target verifies
 every draft, so its precision (its matrices at the draft encoding, `mtp_encode`) changes which drafts are kept,
-never what a request emits. Where it reads a shared-KV layer of the target it calls that layer's `read()`.
+never what a request emits. Where it reads a shared-KV layer of the target it calls that layer's `read_kept()`.
 
 `step()` is its arithmetic over the operations it is handed: the device head's (the projections slot's held
 matrices, the norms slot's rotation, the attention slot over the target's pools) and the host reference's in the

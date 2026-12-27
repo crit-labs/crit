@@ -7,6 +7,8 @@
 // sees the batch. done counts finished tasks of the current batch only, so run() returns once its own tasks are done.
 #include "pool.h"
 
+#include "threads.h"
+
 #include <algorithm>
 #include <fstream>
 #include <set>
@@ -188,6 +190,7 @@ void Pool::run(std::size_t tasks, PoolTask task, void* context) {
         for(std::size_t i = 0; i < tasks; ++i) task(context, i);
         return;
     }
+    claim_cores();   // the host's helpers leave the workers' cores
     const std::lock_guard<std::mutex> one(run_mutex_);   // callers' batches run one after the other
     const std::uint64_t previous = epoch_.load(std::memory_order_relaxed);
     if(options_.spin_max > options_.spin) {   // the gap since the last batch, for the adaptive spin

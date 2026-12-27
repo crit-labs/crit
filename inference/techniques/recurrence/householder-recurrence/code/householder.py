@@ -20,6 +20,7 @@ A pool made without steps (a model's declared convolution windows, heads = keys 
 from functools import cached_property
 from pathlib import Path
 
+from crit_plugins.arithmetic import ALONE, kept
 from crit_plugins.device import StepBatch
 from crit_plugins.memory import lasting
 
@@ -202,7 +203,7 @@ class HouseholderRecurrence(RecurrenceSlot):
     """recurrent-state-recovery's device form over sub-tokens (module docstring); the host form the token-by-token
     recurrence of the sub-tokens."""
     prompt = "two_pass"
-    HOST_EXACTNESS = {"decode": "row-exact", "prompt": "exact"}
+    HOST_EXACTNESS = kept(ALONE, ALONE)
 
     def __init__(self, steps=1, exact_rows=device_states.DEFAULT_EXACT_ROWS, chunk_fp32=True, commit="deferred",
                  kernels=True, folder=HERE, prefill="auto", scan="pool-delta-pipe"):

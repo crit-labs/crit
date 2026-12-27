@@ -55,10 +55,11 @@ class States:
         self.m, self.paged = model, None
         self.kept = {}      # chunk -> its state: tensors of the range, or the tensors themselves
         self.bases = []     # each chunk's first byte and its bytes in the range
-        end = 0
+        end = left = 0
         for tokens in sizes:
             need = self.chunk_bytes(tokens)
-            if self.bases and end + need > int(budget):
+            left += int(tokens) * model.left_bytes   # beside the range: what its layers leave later ones (Chunk.shared)
+            if self.bases and end + need + left > int(budget):
                 break
             self.bases.append((end, need))
             end += -(-need // ALIGN) * ALIGN
@@ -92,7 +93,7 @@ class States:
     def chunk_bytes(self, tokens):
         """The bytes a chunk of `tokens` tokens is given: the residual's state at the embedding rows' width, and a
         start for each of its tensors."""
-        return int(tokens) * residual.carry(self.m, 2) + 4 * ALIGN
+        return int(tokens) * residual.carry(self.m, 2) + residual.tensors(self.m) * ALIGN
 
     @property
     def bytes(self):

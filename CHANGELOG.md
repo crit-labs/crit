@@ -9,6 +9,141 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-27
+
+### Overview
+
+crit 0.35.0 runs looped models, those that pass a row through the same layers more than once. A layout says how the
+passes follow each other, and Nanbeige 4.2, Ouro, IQuest-Coder Loop, GLM-5.4 (its text decoder) and Dory 1.0 are model
+plugins over it. A config whose loop crit does not know is refused; such a checkpoint used to be read as a plain
+decoder, which is another model.
+
+Expert offloading is one plugin, expert-offload, for the device's expert cache, the CPU tier and the disk tier. Decode
+with experts on an SSD no longer leaves the captured round: on an RTX 5090, Qwen3.8-Flash-Next with 24 GiB of host memory
+for its 68 GB of experts decodes a step in 18 ms instead of 215, or 33 instead of 258 on prompts it has not seen, with the
+same tokens, and a load reopens its store file instead of writing it again. With all experts in host memory and the
+misses computed on the CPU, a step takes 13.3 ms instead of 15.8.
+
+The jobs crit does in exactly one way, such as graph capture, device memory, load reads and expert offloading, are listed
+as first-class systems ([docs/SYSTEMS.md](docs/SYSTEMS.md)). A test holds crit's source to the list, and `crit run serve
+--check` points out where an engine's own plugins go around it. One module runs every thread plugins and Core start on
+the processor.
+
+Seven earlier techniques that expert-offload replaces are gone from the library, with the slot `expert_residency`. An
+engine package that carries copies of them keeps running. crit 0.35.0 works with the released crit-eval 0.10.5.
+
+### Added
+
+- crit reads the loops of Nanbeige4.2 (`num_loops`), IQuest-Coder Loop (`loop_num`), GLM-5.4 (`loop_prelude_layers`,
+  `loop_layers`, `loop_coda_layers`), Dory 1.0 (`n_recurrent_layers`) and RingLoop (`loop_core_start`) from their
+  configs: every layer count, KV price and context limit counts a looped layer once a pass, and a later pass that keeps
+  a window (`window` of a `layer_passes` entry) as that window.
+- Models core: a layout's `loop` says how the passes of a looped decoder follow each other
+  ([loop.py](models/core/model-template/code/loop.py)): the seam between two passes, a model technique's `SEAMS`, and the
+  mixers of the later passes. A looped checkpoint whose layout states no loop is refused.
+- The seam [pass-norm](models/techniques/seams/pass-norm/README.md), the final norm between two passes, and two model
+  plugins over it: nanbeige-model (Nanbeige 4.2) and ouro-model (Ouro).
+- The block [pass-attention](models/techniques/mixers/pass-attention/README.md), attention of a loop's later passes over
+  the first pass's keys and values and a window of their own, and iquest-loopcoder-model (IQuest-Coder Loop) over it.
+- The block [token-indexed-latent-attention](models/techniques/mixers/token-indexed-latent-attention/README.md), latent
+  attention over the positions an indexer picks, with picks that layers share and a loop's two banks in one softmax; the
+  seam [damp](models/techniques/seams/damp/README.md), a gate that damps each pass; and glm5-4-model (GLM-5.4's text
+  decoder) over both. Both read through the kernel latent-attention.
+- latent-attention, the kernel and the attention slot's `attention:latent`, reads block lists (`blocks`, `block_size`:
+  a sparse indexer's picks) and sliding windows (`sliding`), decode rows, rounds and prompt chunks, over 16-bit and
+  fp8:row pages. Its structures `listed`, `listed-prompt` and `listed-fused` have knobs and sweeps of their own.
+- A pool of keys only that a block declares may be a sliding window's ring (`sliding`).
+- dory-model (Dory 1.0): nGPT layers on the unit sphere and a loop that starts each pass from the last one's row and the
+  row before the loop, the family's own pieces. A config that counts a layer's attention and MLP as a layer each is read
+  a decoder layer (`halves` of a `layer_passes` entry), and a layout's `names` rule may divide a layer's number.
+- A layout's `logit_scale` names a learned factor a token of the vocabulary on the logits.
+- `crit_plugins.host` runs the threads plugins and Core start on the processor, not just the CPU expert tier's pool:
+  `background` and `readers` lanes for work that yields to a waiting device, one plan of the cores that counts Core's
+  helper threads and torch's own, and `price`, which times ways of doing work on the device's stream in turns.
+- A test reads every plugin, model plugin and kernel and names the host's call to use wherever one starts a thread or a
+  pool, pins a core or sets a library's thread count past the host.
+- [First-class systems](docs/SYSTEMS.md): one list ([systems.toml](cli/crit/systems.toml)) of the jobs crit does in exactly
+  one way, each with its owner, its interface, where new parts go, what goes around it and the exceptions with their
+  reasons. `tests/test_systems.py` holds crit's source to it in CI's lint job and in every `run_parallel.py --changed`,
+  and each rule finds the bypasses planted for it. It takes over the rules of `tests/test_one_definition.py`, and an
+  exception now counts the lines it covers.
+- `crit run serve --check` reads an engine's own plugins by the same rules and reports what it finds, by system, file and
+  line (`first_class_systems`). It is a hint and fails no engine.
+- Run state joins the first-class systems: the event log and the seal are opened by `crit.run.events` alone (`files`,
+  `cut`, `sealed`).
+- Graph capture joins them: expert-offload's priced rounds and trace bench capture through `crit_plugins.captures`.
+- Device memory joins them: `crit_plugins.memory` alone reads and clears torch's allocator. A long score no longer counts
+  torch's unused blocks twice when it sizes its chunks.
+- The step program joins them. A model block whose kernel stands in for a norms call asks `fused.kernel_bits`.
+- Kernels join them: token-sampling's staged form takes its draws from `crit_core.draws` as the rules are set, and the Triton
+  kernel it held for them is gone, with a launch a step. It needs no Triton any more.
+- Recorded timings join them: a plugin that reads a clock is named, and so is where its choice belongs
+  (`crit_plugins.decisions`, `Host.price`).
+- Load reads and prepared weights join them. A file of a plugin's own layout is a `crit_plugins.prepared.File`: where the
+  machine has room for it, whole or not there, gone as one. The expert stores and a table's re-encoded and joined rows
+  are, and `crit_plugins.files.opened` gives the descriptor rows are read from later.
+- Matrix paths join them, and with them how exact a row is. Attention, experts, norms, recurrence, the router and the
+  models' blocks name what computes a phase's rows (`crit_plugins.arithmetic.kept`) and no longer write the level down.
+- The engine description joins them. The preflight sizes its cut by the library-default engine, as the run was sized,
+  where it read the checkpoint's config again, and a plan's step projection reads its parent's options through
+  `crit_core.spec.option`. `crit.spec.max_context` and `placement` are the one way a command sizes a model.
+- [Expert offloading](docs/SYSTEMS.md#expert-offload) joins them: a second expert cache, store or CPU tier, and a plugin
+  that takes expert-offload's parts apart, fail the check. A system's own files are not findings in an engine's copy.
+- `crit_plugins.beside`: `Beside`, a line of copies that goes on beside the rounds on Core's streams, and `Reading`, a
+  device counter read without waiting. `crit_plugins.host.mapped` maps and registers the host memory a device reads.
+
+### Changed
+
+- expert-offload's disk tier serves decode misses inside the device's stream, so its rounds are captured: the plan's
+  copies are posted to the host, which answers each with a row of host memory (read from the file where none holds the
+  expert), and the device swaps slot and row
+  ([file_exchange.py](inference/techniques/experts/expert-offload/code/file_exchange.py)). The kernel expert-directory
+  has the two launches, `post` and `exchange`. On Qwen3.8-Flash-Next with 24 GiB of host memory for experts a decode
+  step takes 18 ms instead of 215 (33 instead of 258 on prompts it has not seen), with the same tokens. A host tier
+  smaller than one layer's experts, or a machine without a compiler, still reads misses on the host.
+- The disk tier's host tier keeps the experts a prompt reads from the file while it has free rows.
+- expert-offload is the whole of expert offloading: the device cache, the CPU tier with its joins in the stream and the
+  disk tier are its own code. Its parts have one interface each: a store (`expert_store.Store`), what the cache keeps
+  (`device_residency.POLICIES`) and the format experts are stored in (`formats.stored`). Engines compute the same bits.
+  The routing description is topk-router's and the reference block experts-reference's.
+- A config key that speaks of a loop and that crit does not know is refused and named. Such a checkpoint was read as a
+  plain decoder, which runs another model.
+- block-attention no longer holds Inkling 2's loop: restarting a pass and joining the last pass's messages is the seam
+  [pass-messages](models/techniques/seams/pass-messages/README.md), with the same output bits. A layout of an engine's
+  own that loops over block-attention names it (`"loop": {"block": "pass-messages"}`).
+- A mixer takes its window from the model's `window_of`, so a layout's `window` may name the config key that holds it for
+  every mixer.
+- expert-offload's `misses: auto` prices its own captured decode rounds over two small caches, so the choice between the
+  CPU and the link counts all a missed expert costs beside a busy device. It timed the parts apart before.
+
+### Removed
+
+- device-expert-cache, heterogeneous-expert-dispatch, host-expert-tier, ssd-expert-materialization, expert-residency,
+  async-expert-contributions and expert-streamed-prefill, earlier ways to expert-offload's job, with the slot
+  `expert_residency` and the facts `experts:cache` and `experts:rows`. An engine package that carries copies keeps them.
+
+### Fixed
+
+- expert-offload's disk tier reopens its store file: it packed and wrote every expert again at each load, and its file,
+  without an index, counted as an unfinished build that another engine's load could remove from the plugin cache.
+- An engine's first load no longer leaves the caches it priced its expert misses over on the device: 1.4 GB on
+  Qwen3.8-Flash-Next, which its expert cache now has.
+- A GGUF engine with its expert misses on the CPU tier loads again: that tier joins after a synchronization, so its rounds
+  are not priced as captured ones. Opening it raised.
+- An engine whose package is named by a relative path loads with expert-offload's kept store; it raised.
+- The attention slot's torch fallback for block lists held tokens x listed blocks x positions booleans; it holds tokens x
+  blocks.
+- `kv_elements_per_token` counts every pass of a looped decoder with latent attention (`kv_lora_rank`), not one.
+- `crit kernels sweep latent-attention` finds configurations again. Its bench gave row 0 another position at every row
+  count, so the check of row 0 alone against row 0 in a batch dropped them all.
+- The device no longer waits milliseconds for the CPU expert tier after a short pause: its service thread spins 20 ms
+  before it sleeps instead of 2. A step of Qwen3.8-Flash-Next whose misses the CPU computes takes 13.7 ms instead of 15.8,
+  and 13.3 with the next change.
+- The integer order's rows of a decode step (`declared`) take 35 us a layer instead of 47 with seven experts a token, the
+  same bits.
+- `crit serve` lets a client read the error of a request refused before its body was read (a web origin, a missing key, a
+  body over the limit): closing on the unread body reset the connection, which could take the answer, above all on Windows.
+
 ## [0.34.0] - 2026-12-25
 
 ### Overview

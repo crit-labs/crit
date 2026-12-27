@@ -417,7 +417,7 @@ creates a different codec; do not relabel those bytes as this one. Changing redu
 order or activation encoding changes the arithmetic and must be verified on its own.
 Group width, tiling, placement and fusion are engine choices.
 [Artifact loading](../../memory/artifact-loading/README.md) provides the exact encoded bytes and
-[expert dispatch](../../experts/heterogeneous-expert-dispatch/README.md) chooses their source;
+[expert offloading](../../experts/expert-offload/README.md) chooses their source;
 neither may silently change the representation or apply a routing weight twice. A fused
 normalization and projection must make intermediate rounding explicit.
 

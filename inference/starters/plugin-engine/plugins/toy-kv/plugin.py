@@ -1,5 +1,6 @@
 """Toy KV: rows in Python lists as the host form, and a pool of torch tensors per sequence and position as the device
 form (crit_plugins.device.KV_POOL), on whatever device torch is given."""
+from crit_plugins.arithmetic import kept
 
 
 class Rows:
@@ -34,7 +35,7 @@ class Rows:
     def exactness(self):
         """None in both phases (crit_plugins.exactness): its pool holds each row as written, in FP32, and computes
         none of the rows' numbers."""
-        return {"decode": None, "prompt": None}
+        return kept()
 
     def pool(self, layers, kv_heads, head_dim, tokens, device, dtype="fp32", value_dim=None):
         """The device form: every sequence's KV as one [kv_heads][dim] tensor per layer and position (FP32)."""

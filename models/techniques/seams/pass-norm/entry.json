@@ -1,0 +1,30 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "pass-norm",
+  "category": "seams",
+  "summary": "The decoder's final norm between the passes of a loop: a pass reads the row the pass before would have given the head",
+  "provides": {
+    "seams": [
+      "pass-norm"
+    ]
+  },
+  "source": "pass_norm",
+  "needs_sources": [
+    "template"
+  ],
+  "path": "models/techniques/seams/pass-norm/README.md",
+  "code_path": "models/techniques/seams/pass-norm/code",
+  "code_files": [
+    {
+      "path": "models/techniques/seams/pass-norm/code/pass_norm.py",
+      "purpose": "The seam class and its registry (SEAMS)"
+    }
+  ],
+  "reads": {
+    "tensors": [],
+    "config": [],
+    "layout": [
+      "unless"
+    ]
+  }
+}

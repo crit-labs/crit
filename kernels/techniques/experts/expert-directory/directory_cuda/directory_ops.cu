@@ -1,4 +1,4 @@
-// crit's kernel expert-directory: device-expert-cache's directory on the device for its device form (expert_cache.py,
+// crit's kernel expert-directory: expert-offload's directory on the device for its device form (expert_cache.py,
 // device_directory.py), the plan of one routed layer and the bundle copies it admits. The plugin loads it through
 // crit_plugins.kernels.load_kernel (its native.py); device_directory.py's torch ops are the fallback where it does not
 // build, and device_cache.py's LayerDirectory is the rule both follow bit for bit. Mechanism, not arithmetic: no
@@ -28,12 +28,19 @@
 // fill: the plan's copies (key -> slot), bundle words loaded from the store's device address (registered host memory
 // read over the link) and stored into the slots, by a fixed grid that exits once the copies are done. fill_program:
 // the same from a store in another layout (expert_store.csf_layout: CSF scales), rebuilt into the slot layout.
+//
+// post and exchange: the copies from a store that keeps only some bundles in host memory (a file tier: file_tier.cpp),
+// over one of the host's handoffs (Core's, crit_plugins.host). post writes each copy's expert and the expert whose
+// bytes its slot holds now into the handoff's payload and raises the doorbell, or answers it itself when the plan
+// copies nothing. The host answers with a row of its memory per copy that holds the bundle; after the stream's join
+// exchange swaps row and slot, so the evicted bundle is the host's again and no expert is held twice.
 #include "crit_kcore/torch.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#include "handoff_device.cuh"
 #include "torch_binding.h"
 
 namespace {
@@ -387,6 +394,95 @@ fill_kernel(const Vec* __restrict__ src, Vec* __restrict__ dst, const int32_t* j
   }
 }
 
+// A file tier's job in a handoff's payload: header {count, capacity, 0, 0}, then the experts wanted, the experts their
+// slots held and, the host's answer, the rows: int32 [capacity] each.
+struct Job {
+  uint32_t* header;
+  int32_t *keys, *evicted, *rows;
+  Job() = default;
+  __host__ __device__ Job(std::byte* payload, int capacity)
+      : header(reinterpret_cast<uint32_t*>(payload)), keys(reinterpret_cast<int32_t*>(payload + 16)),
+        evicted(keys + capacity), rows(evicted + capacity) {}
+};
+
+__global__ void post_kernel(crit::host::DeviceSlot slot, int capacity, const int32_t* jobs, const int32_t* job_count,
+                            const int32_t* prior) {
+  const int count = *job_count;
+  if (count == 0) {
+    crit::host::skip_job(slot);
+    return;
+  }
+  const Job job(slot.payload, capacity);
+  job.header[0] = static_cast<uint32_t>(count);   // a count past the capacity is the host's to refuse
+  job.header[1] = static_cast<uint32_t>(capacity);
+  for (int j = 0; j < count && j < capacity; ++j) {
+    job.keys[j] = jobs[2 * j];
+    job.evicted[j] = prior[jobs[2 * j + 1]];
+  }
+  __threadfence_system();
+  crit::host::post_job(slot);
+}
+
+// Host memory the host writes between two replays of one graph: loaded past the caches.
+__device__ __forceinline__ uint4 load_host(const uint4* p) {
+  uint4 v;
+  asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+}
+
+__global__ void __launch_bounds__(kThreads)
+exchange_kernel(crit::host::DeviceSlot slot, int capacity, uint4* __restrict__ host, long long host_words,
+                uint4* __restrict__ store, long long words, const int32_t* jobs, const int32_t* job_count,
+                const int32_t* prior, int32_t* state) {
+  __shared__ int s_rows[kThreads];
+  __shared__ uint32_t s_status;
+  const int count = *job_count;
+  if (count == 0) return;
+  // The answer lies in host memory: one thread of a block reads each word of it for the others, as a read of a word
+  // costs the link what a line of a bundle does.
+  if (threadIdx.x == 0) s_status = crit::host::read_status(slot);
+  __syncthreads();
+  if (s_status != crit::host::served) {   // the slots keep what they held: the plan is lost
+    if (blockIdx.x == 0 && threadIdx.x == 0) state[2] |= 4;
+    return;
+  }
+  const Job job(slot.payload, capacity);
+  const long long stride = static_cast<long long>(gridDim.x) * kThreads;
+  const long long start = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+  for (int j = 0; j < count; ++j) {
+    if (j % kThreads == 0) {
+      __syncthreads();
+      if (j + static_cast<int>(threadIdx.x) < count)
+        s_rows[threadIdx.x] = crit::host::read_result(job.rows + j + threadIdx.x);
+      __syncthreads();
+    }
+    uint4* h = host + static_cast<long long>(s_rows[j % kThreads]) * host_words;
+    uint4* d = store + static_cast<long long>(jobs[2 * j + 1]) * words;
+    const bool back = prior[jobs[2 * j + 1]] >= 0;
+    long long i = start;
+    for (; i + 3 * stride < words; i += 4 * stride) {
+      const uint4 a = load_host(h + i), b = load_host(h + i + stride), c = load_host(h + i + 2 * stride),
+                  e = load_host(h + i + 3 * stride);
+      if (back) {
+        h[i] = d[i];
+        h[i + stride] = d[i + stride];
+        h[i + 2 * stride] = d[i + 2 * stride];
+        h[i + 3 * stride] = d[i + 3 * stride];
+      }
+      d[i] = a;
+      d[i + stride] = b;
+      d[i + 2 * stride] = c;
+      d[i + 3 * stride] = e;
+    }
+    for (; i < words; i += stride) {
+      const uint4 a = load_host(h + i);
+      if (back) h[i] = d[i];
+      d[i] = a;
+    }
+  }
+}
+
 // A fill by a program (expert_store.csf_layout): per copy, each op of the store bundle rebuilt into the slot layout:
 // COPY copies a component (16-byte words where both ends allow, bytes otherwise), CSF decodes a compressed scale
 // matrix one slab of 16 rows per block at a time, staged in shared memory (scale = base + 4-bit code). The exception
@@ -603,5 +699,51 @@ void fill_program(const torch::Tensor& source, const torch::Tensor& store, const
   program_exceptions_kernel<kThreads><<<grid, kThreads, 0, stream>>>(
       source.data_ptr<uint8_t>(), store.data_ptr<uint8_t>(), jobs.data_ptr<int32_t>(), job_count.data_ptr<int32_t>(),
       reinterpret_cast<const long long*>(program.data_ptr<int64_t>()), ops, source.size(1), store.size(1));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
+crit::host::DeviceSlot slot_of(int64_t ready, int64_t done, int64_t status, int64_t payload) {
+  TORCH_CHECK(ready && done && status && payload, "a handoff slot's device addresses");
+  return {reinterpret_cast<uint32_t*>(ready), reinterpret_cast<uint32_t*>(done), reinterpret_cast<uint32_t*>(status),
+          reinterpret_cast<std::byte*>(payload)};
+}
+}  // namespace
+
+void post(int64_t ready, int64_t done, int64_t status, int64_t payload, int64_t capacity, const torch::Tensor& jobs,
+          const torch::Tensor& job_count, const torch::Tensor& prior) {
+  check(jobs, torch::kInt32, "jobs");
+  check(job_count, torch::kInt32, "job_count");
+  check(prior, torch::kInt32, "prior");
+  TORCH_CHECK(capacity >= 1, "a job's capacity is at least one copy");
+  const c10::cuda::CUDAGuard guard(jobs.device());
+  post_kernel<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(slot_of(ready, done, status, payload),
+                                                             static_cast<int>(capacity), jobs.data_ptr<int32_t>(),
+                                                             job_count.data_ptr<int32_t>(), prior.data_ptr<int32_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void exchange(int64_t ready, int64_t done, int64_t status, int64_t payload, int64_t capacity,
+              const torch::Tensor& host, const torch::Tensor& store, const torch::Tensor& jobs,
+              const torch::Tensor& job_count, const torch::Tensor& prior, const torch::Tensor& state, int64_t blocks) {
+  TORCH_CHECK(host.is_cuda() && store.is_cuda() && host.scalar_type() == torch::kUInt8 &&
+              store.scalar_type() == torch::kUInt8 && host.is_contiguous() && store.is_contiguous() &&
+              host.dim() == 2 && store.dim() == 2, "host rows and slots are contiguous uint8 CUDA tensors [n][bytes]");
+  TORCH_CHECK(store.size(1) % 16 == 0 && host.size(1) % 16 == 0 && host.size(1) >= store.size(1),
+              "bundles are a multiple of 16 bytes and a host row holds one");
+  check(jobs, torch::kInt32, "jobs");
+  check(job_count, torch::kInt32, "job_count");
+  check(prior, torch::kInt32, "prior");
+  check(state, torch::kInt32, "state");
+  const c10::cuda::CUDAGuard guard(store.device());
+  if (blocks < 1) {
+    int sms = 0;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, store.device().index()));
+    blocks = sms / 2 > 0 ? sms / 2 : 1;
+  }
+  exchange_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      slot_of(ready, done, status, payload), static_cast<int>(capacity), reinterpret_cast<uint4*>(host.data_ptr()),
+      host.size(1) / 16, reinterpret_cast<uint4*>(store.data_ptr()), store.size(1) / 16, jobs.data_ptr<int32_t>(),
+      job_count.data_ptr<int32_t>(), prior.data_ptr<int32_t>(), state.data_ptr<int32_t>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

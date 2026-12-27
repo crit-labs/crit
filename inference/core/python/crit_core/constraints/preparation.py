@@ -4,7 +4,6 @@ Compiles on CPU workers while requests wait. Poll ready() from an adapter's
 deferred admission; construct one private native matcher when admitted.
 """
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 from threading import RLock
@@ -147,7 +146,8 @@ class PreparationService:
         self._clock, self._lock = clock, RLock()
         self._entries, self._handles, self._bytes = OrderedDict(), set(), 0
         self._closed = False
-        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='crit-grammar')
+        from crit_plugins.host import current
+        self._executor = current().background('crit', 'grammar', workers)
 
     def _now(self):
         now = self._clock()

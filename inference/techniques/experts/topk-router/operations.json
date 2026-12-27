@@ -1,0 +1,16 @@
+{
+  "kind": "crit-technique-operations",
+  "technique": "topk-router",
+  "operations": [
+    {
+      "id": "expert-routing",
+      "what": "top-k expert selection of a mixture-of-experts router's logits: softmax or sigmoid scores before or after the selection, a per-expert correction bias that changes the selection only, ties to the larger value then the lower expert id (a NaN below every number), the picked weights renormalized (divided by max(sum + epsilon, floor)) and scaled",
+      "reference": {
+        "path": "inference/techniques/experts/topk-router/code/routing.py",
+        "symbol": "Routing, route"
+      },
+      "verify": "on the target, route the same rows with the kernel and with route: the ids equal (selection order), the weights within FP32 rounding of route's (2e-6)",
+      "invariance": "a row's picks and weights independent of the other rows; the same bits on a repeat"
+    }
+  ]
+}

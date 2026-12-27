@@ -126,6 +126,22 @@ class AdmissionTests(unittest.TestCase):
             self.assertGreater(seen.physical_available, 0)
 
 
+class WorkingSetTests(unittest.TestCase):
+    def test_a_working_set_binds_at_the_tightest_domain(self):
+        for observation, binding in ((memory.Observation(1000, 23, 1000), "commit"),
+                                     (memory.Observation(1000, 1000, 63), "cgroup"),
+                                     (memory.Observation(63, 1000, 1000), "physical")):
+            result = memory.admit_working_set(anonymous_bytes=21, pinned_bytes=3, file_bytes=40,
+                                              observation=observation)
+            self.assertFalse(result.admitted)
+            self.assertEqual(result.binding, binding)
+        self.assertFalse(memory.admit_working_set(anonymous_bytes=1, pinned_bytes=0, file_bytes=0,
+                                                  observation=memory.Observation(None, 1000)).admitted)
+        with self.assertRaises(ValueError):
+            memory.admit_working_set(anonymous_bytes=1, pinned_bytes=0, file_bytes=0,
+                                     observation=memory.Observation(-1))
+
+
 class MemoryBytesTests(unittest.TestCase):
     def test_available_is_the_tightest_observation(self):
         seen = memory.Observation(physical_available=900, commit_available=400, cgroup_available=600)

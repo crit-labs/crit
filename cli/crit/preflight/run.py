@@ -99,12 +99,13 @@ def cut_basis(model, run):
     from ..run.records import eval_context
     hardware = run["spec"]["hardware_constraints"]
     try:
-        from crit_eval.limits.context import max_context
+        import crit_eval.limits.context  # noqa: F401 - whether Eval is here
         settings = eval_context((hardware.get("context") or {}).get("reserve_bytes"))
     except (ImportError, OSError, KeyError, ValueError):
         return None
+    from ..spec import max_context   # the library-default engine, which the cut's candidates are
     value = max_context(model, read_json(Path(device)), hardware["vram_headroom_bytes"], settings,
-                        hardware["kv_tokens"])
+                        hardware["kv_tokens"], quality_mode=run["spec"]["correctness"].get("quality_mode"))
     return (value["basis"], value.get("kv_bytes_per_token")) if value.get("basis") else None
 
 

@@ -2,7 +2,7 @@
 
 The authoritative native interface is [crit/core.h](../include/crit/core.h)
 with the parts it includes from [crit/core/](../include/crit/core);
-the current source version is 0.34.0. [CONTRACTS.json](CONTRACTS.json) records
+the current source version is 0.35.0. [CONTRACTS.json](CONTRACTS.json) records
 its ownership responsibilities and those of the
 [component libraries](#component-libraries); it is documentation, not a wire ABI.
 
@@ -65,6 +65,6 @@ bundle only after all its component copies settle under the same upload identity
 Retain staging, source mappings and destination owners through the consumer
 fence; a failed enqueue requires retained owners. Moved
 addresses or incompatible bindings cannot reuse captured topology. Drain readers
-before unregistering a mapping. [Expert residency](../../techniques/experts/expert-residency/README.md#with-other-inference-entries)
-maps these rules to Inference host code.
+before unregistering a mapping. [expert-offload](../../techniques/experts/expert-offload/README.md)
+holds to these rules.
 

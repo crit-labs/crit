@@ -1,9 +1,7 @@
 """The host rows from Python: host_capi.cpp built by native.py and called through ctypes on CPU torch tensors (contiguous,
-the dtypes host_capi names). ctypes releases the GIL during each call, so `threads` splits a matrix's rows over a
-thread pool; rows are independent, so any split gives the same bits."""
+the dtypes host_capi names). ctypes releases the GIL during each call, so `threads` splits a matrix's rows into that many
+tasks of the host's worker pool (crit_plugins.host); rows are independent, so any split gives the same bits."""
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
-import os
 
 from . import native
 
@@ -46,7 +44,6 @@ class HostRows:
         self._swiglu_on = d("crit_hx_swiglu_on", None, c_int, c_ptr, c_ptr, c_size, c_ptr)
         self._combine = d("crit_hx_combine", None, c_ptr, c_ptr, c_int, c_ptr, c_size, c_size, c_size, c_ptr)
         self._exp = d("crit_hx_exp", c_float, c_float)
-        self._pool = None
 
     @classmethod
     def build(cls, quantized):
@@ -69,11 +66,9 @@ class HostRows:
         if threads == 1:
             run(0, rows)
             return
-        if self._pool is None or self._pool._max_workers < threads:
-            self._pool = ThreadPoolExecutor(max_workers=max(threads, os.cpu_count() or 1))
+        from crit_plugins.host import current
         step = (rows + threads - 1) // threads
-        for future in [self._pool.submit(run, r0, min(rows, r0 + step)) for r0 in range(0, rows, step)]:
-            future.result()
+        current().pool().run((rows + step - 1) // step, lambda i: run(i * step, min(rows, (i + 1) * step)))
 
     def int_rows(self, codes, scales, post, values, act_scales, block, weights="e2m1x2", factor=1.0, out=None,
                  threads=1, isa="best"):

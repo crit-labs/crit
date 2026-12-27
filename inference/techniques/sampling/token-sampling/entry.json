@@ -55,7 +55,7 @@
     },
     {
       "path": "inference/techniques/sampling/token-sampling/code/device_staged.py",
-      "purpose": "Core's law with a step's rules staged in device buffers and Core's Philox draw on the device: sampling a model can capture in a CUDA graph"
+      "purpose": "Core's law with a step's rules and its draws staged in device buffers: sampling a model can capture in a CUDA graph"
     },
     {
       "path": "inference/techniques/sampling/token-sampling/code/device_rounds.py",

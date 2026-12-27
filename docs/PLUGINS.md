@@ -72,7 +72,7 @@ plugins/
 | `supports` | The model's kinds it can serve beside: `layers` (of `full_attention`, `sliding_attention`, `linear_attention`, `other`), `states` (of `kv`, `recurrent`, `window`) and `otherwise`, the alternative to name. The model plugin states its kinds in `resolve()` (`layer_kinds`, `state_kinds`), and a selection with a kind not listed is refused at candidate creation and at load |
 | `requires` | Other slots its code calls, which a selection must fill: a hybrid architecture's `model` plugin requires `recurrence`, a mixture of experts' the expert slots |
 | `requires_when` | The same where a fact holds: `{"model_type:qwen3_next": ["recurrence", "router", "experts"]}` |
-| `devices` | `cuda`, `rocm`, `metal`, `vulkan`, `cpu`, or `host` for a policy slot (`placement`, `expert_residency`, `expert_source`, `drafter`, `verifier`), whose code decides rather than computes. A plugin without devices is a host reference: an oracle for tests, which no engine serves |
+| `devices` | `cuda`, `rocm`, `metal`, `vulkan`, `cpu`, or `host` for a policy slot (`placement`, `expert_source`, `drafter`, `verifier`), whose code decides rather than computes. A plugin without devices is a host reference: an oracle for tests, which no engine serves |
 | `options` | Its settings, each `{type, default}` (`int`, `float`, `bool`, `str` or `choice` with `choices`; numbers may have `min` and `max`) with a `description` of what each value does and costs, the option's full reference. An option that drops or approximates the model's work adds `approximates: {exact: [the values that compute the model as stored], what: what the others change}`: the engine's facts list the ones its configuration sets (`approximations`), and an ablation says that speed alone does not judge them |
 | `entry` | `FILE.py:FUNCTION`, its factory |
 | `reference` | The plugins its tests compare it with: the slot's plain plugin, or for a fused plugin the separate plugins it must equal |
@@ -120,7 +120,7 @@ Core names the engine's own slots ([manifest.py](../inference/core/python/crit_p
 `placement`, `kv_cache`, `drafter`, `verifier`, `sampler`. A layer part's slot is defined by its base plugin's manifest
 (`defines`, [contracts.py](../inference/core/python/crit_plugins/contracts.py)) with its host interface, device form,
 comparison cases and facts: `attention` (softmax-attention), `projections` (projections-dense), `experts`
-(experts-reference), `expert_residency` and `expert_source` (expert-tensors), `router` (topk-router), `recurrence`
+(experts-reference), `expert_source` (expert-tensors), `router` (topk-router), `recurrence`
 (sequential-recurrence), `norms` (torch-norms), `embeddings` (memory-table-rows). A new layer part is therefore a
 definition its technique adds, not a change to Core. Scheduling is no slot, since every engine batches, nor is the
 choice of a captured graph.
@@ -160,7 +160,6 @@ numbers and dicts. Core's slots are in [crit_plugins/slots.py](../inference/core
 | `router` | `route` |
 | `experts` | `run` |
 | `expert_source` | `add`, `matrices` |
-| `expert_residency` | `plan`, `resident` |
 | `recurrence` | `prefill` |
 | `embeddings` | `load`, `rows` |
 | `norms` | `rms_norm_rows`, `gated_rms_norm_rows`, `rope_rows`, `act_mul_rows`, `l2_norm_rows`, `stream_sum_rows`, `stream_add_rows` |
@@ -182,7 +181,7 @@ slot's reference and its device form with its host form. An engine refuses a plu
 | --- | --- |
 | `projections` | `load(tensors, format, role=None, encode=None)` (bf16, fp8:channel, fp8:tensor, mxfp8, nvfp4 as stored, `{weight, scale, global_scale, input_scale}`; awq and gptq as stored, `{qweight, qzeros, scales}` (gptq also `g_idx`); role, the matrix's part in the model's own words, where the model plugin gives one (`head` is the output head, which quantized-projections holds in NVFP4 in quality mode `speed` with exactness `relaxed` and in FP8 in `speed` otherwise: [precision](#precision)); encode, for a matrix only a drafter reads, the format the plugin re-encodes it to, recorded in its facts as `draft_encoding`), `matmul(x, matrix, out_dtype=None, prompt=False)` (decode rows, each row's bits those of the row alone in a call of up to the rows the matrix takes: [row invariance](#row-invariance); `prompt=True` for a prompt chunk, which takes the prompt rows' arithmetic at every length, so a short prompt is not multiplied as decode rows) |
 | `kv_cache` | `pool(layers, kv_heads, head_dim, tokens, device, dtype, *, value_dim=None)`: a KV pool (`crit_plugins.device.KV_POOL`) with `open`, `close`, `fork`, `length`, `reserve(batch)` (each token's KV slot), `write(layer, slots, keys, values)` (a slot below 0 skipped), `keep(sequence, length)` and `gather(layer, sequence, count)` (a sequence's keys and values), and `kv_heads`, `head_dim`, `value_dim` (0: a pool of keys only, with `kv:keys`); `assertImplements` writes, forks, rolls back and gathers through it |
-| `attention` | `forward(layer, queries, pool, batch, scale=None)`: each token attends its sequence's KV up to its position, over a StepBatch or (with `rounds:attention`) a RoundBatch; with the attention facts also `blocks` and `block_size` (`attention:blocks`: each token reads only its listed KV blocks, chosen canonically by `crit_plugins.device.topk_blocks`), `parents` (`attention:tree`: a verify window's columns see their ancestors in the draft tree), `lse=True` (`attention:lse`: each token's log-sum-exp beside its output) , `sinks` (`attention:sinks`: each query head's sink logit, one more position with no value in every token's softmax), `sliding` (`attention:sliding`: a sliding window, a token's last positions), `latent=R` (`attention:latent`: latent attention over a pool of keys only whose rows are each position's latent then its rotary key, the latent the value too) and `bias` (`attention:distance-bias`: each token's scores added for the positions just behind it, by how far behind) |
+| `attention` | `forward(layer, queries, pool, batch, scale=None)`: each token attends its sequence's KV up to its position, over a StepBatch or (with `rounds:attention`) a RoundBatch; with the attention facts also `blocks` and `block_size` (`attention:blocks`: each token reads only its listed KV blocks, chosen canonically by `crit_plugins.device.topk_blocks`), `parents` (`attention:tree`: a verify window's columns see their ancestors in the draft tree), `lse=True` (`attention:lse`: each token's log-sum-exp beside its output) , `sinks` (`attention:sinks`: each query head's sink logit, one more position with no value in every token's softmax), `sliding` (`attention:sliding`: a sliding window, a token's last positions), `latent=R` (`attention:latent`: latent attention over a pool of keys only whose rows are each position's latent then its rotary key, the latent the value too; with `blocks` or `sliding` as above, never `parents`) and `bias` (`attention:distance-bias`: each token's scores added for the positions just behind it, by how far behind) |
 | `recurrence` | `pool(layers, heads, keys, values, device, sequences=None, widest=0, conv=None, key_heads=None, rows=None)`: a state pool with `open`, `close`, `fork`, `accept(sequence, count)` (any prefix of a row of up to widest + 1 tokens), `state`, `window` and `flush`; `forward(layer, query, key, value, log_decay, beta, pool, batch, geometry)` over a StepBatch or RoundBatch, each decode or verify row's bits its own; `convolve(layer, x, weight, bias, pool, batch, activation='silu')`, the causal depthwise convolution over each sequence's window in the pool (`conv=(channels, kernel)` or `(channels, kernel, dilation)`: the window the last (kernel - 1) * dilation inputs) |
 | `router` | `select(logits, top, bias=None)`: each token's routed experts and their weights, by the host form's rule. A plugin with `typed` also reads BF16 or FP16 logits as their FP32 values and takes `weights_dtype` (each weight the FP32 value of its rounding to that dtype): a model's casts around the call, in the call |
 | `experts` | `load(layer, expert, gate_up, down, format='bf16')` (bfloat16 matrices, or the stored tensors as projections' `load` takes them: fp8:channel, fp8:block, nvfp4, int4, mxfp4; a plugin refuses a format it does not compute), `forward(layer, x, ids, weights)`: the routed SwiGLU block of each token row over the layer's loaded experts, FP32 out, a token's result independent of the rows beside it (a store of bundles goes through `experts:bundles`) |
@@ -250,6 +249,10 @@ facts = row_invariance(64, kept["prompt"])                         # rows, promp
   A path whose order follows the call (a library that picks its kernel by the row count) names none and is `repeatable`.
 - A call takes the first path that holds its rows; one longer than the last path takes is cut.
 - `assertPathsCompute(paths, matrix, columns)` of `PluginTestCase` holds every path to what it says.
+- Rows no matrix's paths describe (attention, experts, norms, a model's block) take `kept(decode, prompt)`: the
+  arithmetic of each phase, of `ALONE` (a row's bits its own), `CALL` (sums that follow the call) and `DECLARED`, or None
+  for a phase the plugin computes nothing of. `kept(ALONE, ALONE)` is `row-exact` and `exact`, since a prompt row is
+  then computed as the row decoded.
 
 #### Measured decisions
 
@@ -315,7 +318,6 @@ plugin.
 | `verify:device` | `accept_device(view)` | A verifier that accepts inside a captured round: each row's emitted tokens and counts, after a stop and within its allowance |
 | `experts:bundles` | `layout(format, hidden, inter)`, `pack(gate_up, down, format, layer=None)`, `forward_bundles(layer, x, ids, weights, store, slots, format)` | Experts as bundles in a slot store: `layout` is the one definition of a bundle, which store builders and the CPU expert tier call; with `layer`, a bundle declares that layer's activations as a load does |
 | `experts:routes` | `route_outputs(layer, x, ids, store, slots, format)`, `combine(y, ids, weights, slots=None)` | A layer's routes as rows, so another tier's rows join a token's sum in route order |
-| `experts:cache` | `cache(layers, experts, layout, slots, device, source, lend=None)` -> an expert cache (`store`, `plan`, `prompt`, `end_prompt`, `start_round`, `count_round`, `telemetry`) | A device expert cache in the expert_residency slot |
 | `experts:store` | `open_store(layout, layers, experts, device, path=None, identity=None)`, the store's `put(layer, expert, bundle, compressed=None)` | Bundles of the experts plugin's slot layout in host memory or files, which a device expert cache fills its slots from; a store file is bound to the checkpoint's identity; with the expert_source plugin's `csf_scales` option the store keeps the named scale components CSF-compressed (its own layout, a fill program the cache runs to rebuild the slot layout) |
 | `embeddings:host` | `open(source, width, dtype, device, resident=False)`, `prefetch(ids)` | Lookup-table rows kept in host memory (`resident`) or files, staged to the device; lookup-table-rows' and memory-table-rows' `rows` and `place` options say how and where every table is held ([lookup tables](../inference/techniques/memory/lookup-table-rows/README.md#how-a-table-is-held-and-where-it-lives)) |
 | `kv:scales` | `set_scales(layer, key_scale, value_scale)` | An FP8 pool's static per-layer scales (a checkpoint's k_scale and v_scale) |
@@ -429,6 +431,11 @@ computed, so a branch changes no bit. On Qwen4-35B-A3B it took 2.5 to 7% off a d
   in line otherwise. The step waits for it where it first reads its rows. A branch calls only the projections and norms
   slots.
 
+Copies that outlive a step (a cache bringing in what a round missed, a prompt's next layer staged while this one computes)
+belong to no block's `beside`: a plugin opens a `crit_plugins.beside.Beside(device)` for each such line of work, forks
+from the current stream and joins where the next reader waits. `Reading` there reads counters without waiting for the
+device. No plugin opens a stream of its own ([systems](SYSTEMS.md#step-program)).
+
 ### Kernels and plugins
 
 Kernels are not plugins: they are the arithmetic plugins run. A plugin takes its arithmetic in this order:
@@ -472,14 +479,14 @@ A plugin that can compute a phase's rows in more than one way follows two rules:
    `crit_plugins.kernels.asks("prompt")` is the level, or None where nothing is asked; `allows("prompt", "repeatable")`
    says whether rows of a level may run there. An option set to one way is that way, whatever is asked.
 2. Its object's `exactness()` states what its rows keep as it is loaded, `{"decode": level, "prompt": level}`, with None
-   for a phase it computes none of the rows' numbers in. A projections plugin reads it off its
-   [matrices' paths](#a-matrixs-paths).
+   for a phase it computes none of the rows' numbers in. It is read off what
+   computes them ([a matrix's paths](#a-matrixs-paths)), never written down.
 
 **Who states a level.** Every plugin in a slot that computes the rows' numbers: projections, attention, kv_cache,
 experts, norms, recurrence, router and model. A phase left out proves nothing: Core labels such an engine `relaxed` (its
 facts' `exactness.unstated` names the plugin) and refuses it where the configuration asks more than `repeatable`. The
 other slots state nothing (`crit_plugins.exactness.COMPUTES_NO_ROWS` says why for each): placement, embeddings,
-expert_residency, expert_source, sampler, drafter and verifier. `PluginTestCase.assertImplements` holds a plugin to its
+expert_source, sampler, drafter and verifier. `PluginTestCase.assertImplements` holds a plugin to its
 statement with every value of its choice and bool options under every setting.
 
 Core refuses an engine whose plugin keeps less than the configuration asks, naming the plugin. The facts carry `asked`,
@@ -494,7 +501,6 @@ the lowest level kept in each phase, each plugin's own and `unstated`.
 | softmax-attention, partitioned-attention | `prompt_reader` | `prefill` (without the kernel `decode` where decode rows are asked `row-exact`) | `prefill` (with `reader` `auto` or `split` on the kernel, no FlashInfer), else `decode` | `decode` |
 | host-expert-arithmetic | `prompt_gemm` | `native` | `declared` | `declared` |
 | expert-offload | `prompt_arithmetic` | `tensor` when `repeatable` is asked, `declared` with nothing asked | `tensor` | `declared` |
-| heterogeneous-expert-dispatch | `prompt_arithmetic` | `declared` (`tensor` when `repeatable` is asked and the device kernel is there) | `declared` | `declared` |
 | sequential-recurrence, recurrent-state-recovery | `prompt_rows` | `chunked` | `scan` | `scan` |
 | projections-dense | `prompt` | `gemm` (one cuBLAS GEMM a chunk: `repeatable`) | `rows` | `rows` (each prompt row the decode row's call: `exact`) |
 
@@ -505,7 +511,6 @@ The others have one way:
 | torch-norms, fused-norms (kernel and its torch fallback) | norms | `row-exact` | `exact` | each row's own reduction, the same formula in both phases (the CPU's sigmoid, SiLU and softplus computed by one formula for every value) |
 | grouped-experts | experts | `row-exact` | `exact` with tensor arithmetic, `declared` with the declared one | the declared arithmetic is another precision, so never chosen for a level |
 | experts-reference | experts | `row-exact` | `exact` | each token through its experts on its own |
-| host-expert-tier | experts | `declared` | `declared` | the host's declared arithmetic |
 | topk-router | router | `row-exact` | `exact` | each token's scores and its group ranks summed in a fixed order, the CPU's sigmoid one formula |
 | attention-state | kv_cache | None | `repeatable` while a quantized pool keeps fresh chunk keys (`fresh_mib`), None otherwise | it holds the rows; fresh keys are a prompt chunk's own |
 | a model built on model-template | model | the lowest its blocks state, None where its own arithmetic is glue | the same | [the model's own blocks](#the-models-own-blocks) |
@@ -521,7 +526,7 @@ its own. Where the engine asks a phase above `repeatable` (the model's `rows_alo
 | latent-attention | the absorbed per-head products of a prompt row a row at a time, as decoded: decode `row-exact`, prompt `exact` | the chunk's one product: prompt `repeatable` |
 | relative-attention | the positional bias a token at a time where row-ops' BF16 product is not there: `row-exact`, `exact` | one product of all the rows: `repeatable` |
 | indexed-attention | without the sparse-indexer kernel, every token scored against every block the pool can hold (one shape for every row): `row-exact`, `exact` | the row's own blocks: `repeatable` (the kernel: `row-exact`, `exact` on both) |
-| block-attention | prompt rows' gates through row-ops' fused low_rank_gates, as decode rows': `row-exact`, `exact` | the step's products for prompt rows: `row-exact`; without row-ops it states None |
+| pass-messages | prompt rows' gates through row-ops' fused low_rank_gates, as decode rows': `row-exact`, `exact` | the step's products for prompt rows: `row-exact`; without row-ops it states None |
 | the transformers fallback | the module called a row at a time: `row-exact`, `exact` | one call over the step's rows: `repeatable` |
 
 Blocks whose arithmetic goes through the slots state none (`blocks.GLUE`), and model-template's tests hold every block
@@ -869,8 +874,9 @@ and move device memory through it and nowhere else. The module's own description
   ([the start](SERVING.md#the-start)). Tensors made from the checkpoint go to Core's store (`context.prepared`,
   `crit_plugins.prepared`): `find(plugin, key)` gives `({name: tensor}, facts)` as an earlier start kept them, or None,
   and `keep(plugin, key, tensors, facts)` keeps them, one safetensors file a key, written while the load goes on. The
-  key names everything the bytes depend on: the stored tensors, the options, the code that makes them. Files of another
-  kind go under `context.cache`, entered in the machine's ledger (`crit_plugins.disk_cache`).
+  key names everything the bytes depend on: the stored tensors, the options, the code that makes them. A file
+  whose layout is the plugin's goes under `context.cache` as a `crit_plugins.prepared.File`: `held()`, else
+  `write(nbytes, fill)`, or `opened(nbytes)` where it is filled in place.
 - **A load takes its files' bytes from Core's reader** (`context.reads`, `crit_plugins.load_reads`): `take(path, offset,
   size)` gives them as a tensor on the device, or in host memory with `host=True`. Core keeps the order a load took them
   in, with a kept file in place of what it was made from, and the engine's next start with the same plugin cache and
@@ -915,10 +921,18 @@ An engine's threads share one machine, so the host is one object too: `crit_plug
 `context.host` ([how it works](../inference/core/python/crit_plugins/host/README.md)).
 
 - **The plan.** `cores` are the physical cores the process may run on. The first is the service's, the thread that
-  answers the device's doorbells; each other core has one worker of the pool, pinned to it on Linux.
+  answers the device's doorbells; each other core has one worker of the pool, pinned to it on Linux. `plan()` also names
+  the CPUs the other threads keep to while the host computes, and torch's thread count, one a core.
 - **The pool.** `pool()` is the one worker pool of the process, for Core and every plugin: `pool().run(tasks, fn)` in
-  Python, `pool().native` for native code (`PoolRef` in `pool.h`, whose folder is `crit_plugins.host.INCLUDE`). A plugin
-  never starts worker threads of its own.
+  Python, `pool().native` for native code (`PoolRef` in `pool.h`, whose folder is `crit_plugins.host.INCLUDE`).
+- **Lanes.** Every other thread is a lane's: `background(owner, name, threads=1)` for work that computes beside the
+  engine (packing, compiling, writing a cache) and `readers(owner, name, depth)` for reads that something waits for. A
+  lane takes tasks (`submit`, `map`), a loop (`serve`) or one task (`once`). A background lane yields by itself: while a
+  batch or a job runs, its threads leave the workers' cores. Native code starts its threads through `native_threads`
+  (`ThreadsRef` in `threads.h`). `tests/test_systems.py` fails for a plugin, model plugin or template that starts
+  a thread, makes a pool, sets torch's thread count or pins a core in any other way.
+- **Prices.** `price(device, ways)` times whole ways of doing one piece of a step's work on the device's stream, with the
+  device busy as in a step. A plugin that may use the CPU decides by it, never by what the CPU takes alone.
 - **File reads.** `reads(owner, path)` reads a file larger than host memory at a queue depth, past the OS's page cache
   where the file system allows (`direct=False` for buffered reads).
 - **Handoffs.** Work the device decides and the host does inside one CUDA stream, captured graphs included:
@@ -931,7 +945,7 @@ An engine's threads share one machine, so the host is one object too: `crit_plug
   includes)` for a torch extension. Both raise `NativeUnavailable` where they cannot build, and the plugin runs its
   fallback or refuses to load. A plugin carries no build of its own.
 
-The telemetry's `host` section reports the cores, memory, pool, handoffs, open files and what was built (`native`).
+The telemetry's `host` section reports the cores, memory, pool, lanes, handoffs, open files and what was built (`native`).
 
 ### Compiling at load
 
@@ -1046,13 +1060,11 @@ selects that and softmax-attention's `prompt_reader: decode`.
   (`stream_sum`, `stream_add`) and a gated delta layer's decay (`softplus_decay`). A plugin that provides `norms:fused`
   has one call where a layer's separate ones take two or more; a model checks the fact and otherwise calls them apart.
 - **A mixture of experts** calls `ids, w = router.select(logits, top)`, then `experts.forward(layer, x, ids, w)`.
-  Experts that do not all fit the device move as bundles: the experts plugin defines a bundle (`experts:bundles`:
-  `layout`, `pack`), the expert_source holds them in host memory or files (`open_store`), and a device expert cache
-  keeps the hot ones (`experts:cache`). Per routed layer the model calls `cache.plan(layer, ids)` for decode rows or
-  `cache.prompt(layer, ids)` for a prompt chunk (`cache.end_prompt()` after the step), then
-  `experts.forward_bundles(layer, x, ids, w, cache.store, slots, format)`. A slot is -1 for an expert not routed and -2
-  for one another tier computes, whose rows join the sum in route order (`experts:routes`), so a token's bits do not
-  depend on the tier.
+  Experts that may not all fit the device are [expert-offload](../inference/techniques/experts/expert-offload/README.md)'s
+  whole job: `experts.begin(...)` before the loads, `experts.open()` after the model's own pools, then the same
+  `forward(..., prompt=)`. It keeps them as bundles (`experts:bundles`) in a store the expert_source opens, holds the
+  ones in use in a cache on the device, and has a miss computed on the CPU or copied over the link; a token's bits do
+  not depend on where its experts were.
 - **A gated-delta layer** calls `recurrence.convolve(layer, qkv, conv_weight, None, pool, batch)`, then
   `recurrence.forward(layer, q, k, v, log_decay, beta, pool, batch, geometry)`, and commits with
   `pool.accept(sequence, count)` after each step or the pool's `commit_round(view)` in captured rounds.
@@ -1311,14 +1323,13 @@ Each slot's base plugin is what a technique is tested against and what a selecti
 
 | Slot | Base plugin | Techniques (the plugin each is compared with) |
 | --- | --- | --- |
-| `model` | | The finished model plugins of [models/cache](../models/cache/README.md) (`llama-qwen3-model`, `qwen3-5-model`, `qwen4-exp-model`, `deepseek-v3-model`, `gemma4-model`, `diffusion-gemma-model`, `inkling2-loop-model`, `muse-glimmer-model`, `nemotron-h-model`, `nemochonk-model`, `glm5-next-model`): each a layout composed from blocks by the models core it extends, `model-template`, against transformers on a small checkpoint |
+| `model` | | The finished model plugins of [models/cache](../models/cache/README.md) (`llama-qwen3-model`, `qwen3-5-model`, `qwen4-exp-model`, `deepseek-v3-model`, `gemma4-model`, `diffusion-gemma-model`, `inkling2-loop-model`, `nanbeige-model`, `ouro-model`, `iquest-loopcoder-model`, `glm5-4-model`, `dory-model`, `muse-glimmer-model`, `nemotron-h-model`, `nemochonk-model`, `glm5-next-model`): each a layout composed from blocks by the models core it extends, `model-template`, against transformers on a small checkpoint |
 | `placement` | `device-placement` (every tensor on the device, runs on the host) | |
 | `attention` | `softmax-attention` | `partitioned-attention` (against `softmax-attention`) |
 | `kv_cache` | | `attention-state` |
 | `projections` | `projections-dense` | `quantized-projections` (`format` int8, int4 or nvfp4, against `projections-dense`); `host-expert-arithmetic` (against `quantized-projections` in nvfp4) |
-| `experts` | `experts-reference` | `expert-offload` (bitwise against `experts-reference` on the host; experts of any size against the device); `grouped-experts` (against `experts-reference`); `heterogeneous-expert-dispatch` (with async-expert-contributions' code, bitwise against `experts-reference`); `host-expert-tier` (against `experts-reference`) |
-| `expert_residency` | | `device-expert-cache` (`policy` clock or ranked); `expert-residency` |
-| `expert_source` | `expert-tensors` | `ssd-expert-materialization` (exactly against `expert-tensors`) |
+| `experts` | `experts-reference` | `expert-offload` (bitwise against `experts-reference` on the host; experts of any size against the device); `grouped-experts` (against `experts-reference`) |
+| `expert_source` | `expert-tensors` | |
 | `router` | `topk-router` | |
 | `recurrence` | `sequential-recurrence` | `recurrent-state-recovery` (against `sequential-recurrence`); `householder-recurrence` (against `sequential-recurrence` with one step, bitwise against recurrent-state-recovery's pool over sub-tokens) |
 | `drafter` | `greedy-head-drafter` | `mtp-decode` (prompt and history copies); `draft-vocabulary-subset` (against `greedy-head-drafter`); `hidden-state-drafters` |
@@ -1328,10 +1339,9 @@ Each slot's base plugin is what a technique is tested against and what a selecti
 | `embeddings` | `memory-table-rows` | `lookup-table-rows` (against `memory-table-rows`) |
 | `norms` | `torch-norms` | `fused-norms` (against `torch-norms`) |
 
-Each plugin's README says how it computes and which options matter, and its plugin.json what it `provides`. Three
-entries lend their code to plugins and fill no slot: async-expert-contributions, expert-streamed-prefill and
-checkpoint-storage. Three are called by a model plugin and are no plugin: artifact-loading, model-import-audit and
-device-speculative-round. expert-residency is a host reference, whose device counterpart is device-expert-cache.
+Each plugin's README says how it computes and which options matter, and its plugin.json what it `provides`. One
+entry lends its code to plugins and fills no slot: checkpoint-storage. Three are called by a model plugin and are no plugin: artifact-loading, model-import-audit and
+device-speculative-round.
 
 **Copying.** `crit plugins add ENGINE/plugins ID...` copies plugins into an engine with their `reference` and
 `test_with` plugins, each to `ENGINE/plugins/CATEGORY/ID/`; the code of a technique that is no plugin of the engine goes

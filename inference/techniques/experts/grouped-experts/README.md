@@ -146,7 +146,7 @@ asked, the reading code).
 
 - [bundles.py](code/bundles.py): `layout`, `kernel_layout`, `inter_of`, `pack`, `operands`, `matrices`, `inputs`.
 - [fallback.py](code/fallback.py): `route_outputs`, `combine`, `quantize`, `swiglu`.
-- plugin.py: the experts plugin (host form: expert-streamed-prefill's FP64 block on the expert_source slot's
+- plugin.py: the experts plugin (host form: experts-reference's FP64 block on the expert_source slot's
   weights; device form as above).
 
 ## What the engine supplies

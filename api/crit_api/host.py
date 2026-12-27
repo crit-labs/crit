@@ -27,6 +27,7 @@ from crit_api.stream import StreamWriter
 from crit_api.options import MAX_CHAT_RECORD
 from crit_core import engine as core_engine
 from crit_core.engine import full_speed
+from crit_plugins.memory import of as memory_of
 from crit_core.serving import (CONCURRENT_CAPABILITY, CONFIG_CAPABILITY, LOGPROBS_CAPABILITY, SCORE_CAPABILITY, STREAM_CAPABILITY,
                                STRICT_TOOLS_CAPABILITY, TOKENIZE_CAPABILITY, TOOL_CHOICE_CAPABILITY,
                                TOOL_STREAM_CAPABILITY, TOOLS_CAPABILITY, RequestRejected, engine_facts)
@@ -83,15 +84,15 @@ def effective_configuration_problem(engine, configuration):
 
 
 def device_free_bytes():
-    """The device memory this process can still allocate on its current CUDA device (cudaMemGetInfo, through torch
-    when an engine in this host initialized it), or None. Under the Windows display driver (native Windows, WSL)
-    nvidia-smi counts only memory already resident, so allocations an engine holds but has not touched read as free
-    there; the process's own figure is what it can still allocate."""
+    """The device memory this process can still allocate on its current CUDA device (crit_plugins.memory's reading,
+    when an engine in this host initialized torch's CUDA), or None. Under the Windows display driver (native Windows,
+    WSL) nvidia-smi counts only memory already resident, so allocations an engine holds but has not touched read as
+    free there; the process's own figure is what it can still allocate."""
     torch = sys.modules.get("torch")
     try:
         if torch is None or not torch.cuda.is_initialized():
             return None
-        return int(torch.cuda.mem_get_info()[0])
+        return memory_of(f"cuda:{torch.cuda.current_device()}").free()
     except Exception:  # noqa: BLE001 - a memory reading never fails the host
         return None
 

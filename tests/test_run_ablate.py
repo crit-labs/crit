@@ -365,16 +365,17 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
         cold = ENGINE.replace("        self.facts = self.parts.facts()\n",
                               "        self.facts = self.parts.facts()\n        self.cold = 3\n")
         cold = cold.replace("            clock.wait(ROUND + attention.seconds_per_token * k)\n",
-                            "            clock.wait(ROUND + attention.seconds_per_token * k + 0.01 * self.cold)\n")
+                            "            clock.wait(ROUND + attention.seconds_per_token * k + 0.04 * self.cold)\n")
         cold = cold.replace("        prompt = sum(", "        self.cold = max(0, self.cold - 1)\n        prompt = sum(")
         self.assertEqual(cold.count("self.cold"), 4)
         candidate = self.plugin_package(engine=cold)
         result = ablate(self.store, self.run_id, candidate, names=["full"], repetitions=2, smoke=False)
         (full,) = read_json(self.directory / result["report"])["variants"]
         case = full["cases"]["case-0001"]
-        # Three cold requests, then two that agree; a round costs 18 ms warm and 28 to 48 ms cold.
+        # Three cold requests, then two that agree; a round costs 18 ms warm and 58 to 138 ms cold, so far apart that a
+        # loaded host's stall does not make two cold requests agree.
         self.assertGreaterEqual(case["warmups"], 5, case)
-        self.assertGreater(case["decode_tps"], 3 / 0.024, case)
+        self.assertGreater(case["decode_tps"], 3 / 0.036, case)
 
     def test_evals_cases_are_warmed_before_their_seeds_are_measured(self):
         # An engine whose first three requests of each prompt run cold, as an expert cache's residency follows the
@@ -385,7 +386,7 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
         cold = cold.replace("        per_round = drafter", "        text = str(request['messages'])\n"
                             "        self.cold[text] = self.cold.get(text, 4) - 1\n        per_round = drafter")
         cold = cold.replace("            clock.wait(ROUND + attention.seconds_per_token * k)\n",
-                            "            clock.wait(ROUND + attention.seconds_per_token * k + 0.01 * max(0, self.cold[text]))\n")
+                            "            clock.wait(ROUND + attention.seconds_per_token * k + 0.04 * max(0, self.cold[text]))\n")
         self.assertEqual(cold.count("self.cold"), 4)
         candidate = self.plugin_package(engine=cold)
         with tempfile.TemporaryDirectory() as data:
@@ -397,9 +398,10 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
                             seeds=2)
         (full,) = read_json(self.directory / result["report"])["variants"]
         case = full["cases"]["eval:chat"]
-        # Three cold requests, then two that agree; a round costs 18 ms warm and 28 to 48 ms cold.
+        # Three cold requests, then two that agree; a round costs 18 ms warm and 58 to 138 ms cold, so far apart that a
+        # loaded host's stall does not make two cold requests agree.
         self.assertGreaterEqual(case["warmups"], 4, case)
-        self.assertGreater(case["decode_tps"], 3 / 0.024, case)
+        self.assertGreater(case["decode_tps"], 3 / 0.036, case)
 
     def test_an_engine_that_does_not_report_its_plugins_fails_every_variant(self):
         candidate = self.plugin_package(engine=run_measure.ADAPTER)

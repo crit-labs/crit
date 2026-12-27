@@ -52,7 +52,6 @@ indexes the store's headers. The store's budget drops the least recently used fi
 The tiers never change what a request computes: restored rows and states are the bytes the device held. Every method
 but the arena's and the writer's threads runs on the engine's one worker, as the cache's do."""
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import math
@@ -152,8 +151,8 @@ class HostArena:
             return
         self.target = target
         if self._thread is None:
-            self._thread = threading.Thread(target=self._grow, name="prompt-tiers-arena", daemon=True)
-            self._thread.start()
+            from .host import current
+            self._thread = current().background("prompt-tiers", "arena").serve(self._grow)
         self._wake.set()
 
     def _touch(self, size):
@@ -171,7 +170,8 @@ class HostArena:
 
     def _grow(self):
         # TOUCHERS slabs at once: one thread's page faults reach a fraction of what the host's memory takes
-        with ThreadPoolExecutor(TOUCHERS, thread_name_prefix="prompt-tiers-arena-touch") as touch:
+        from .host import current
+        with current().background("prompt-tiers", "arena-touch", TOUCHERS) as touch:
             while not self._closed:
                 self._wake.wait()
                 self._wake.clear()
@@ -308,7 +308,7 @@ class HostArena:
         self._closed = True
         self._wake.set()
         if self._thread is not None:
-            self._thread.join()
+            self._thread.exception()   # waits for its end
         for event, _ in self.pending:
             event.synchronize()
         self.pending = []
@@ -583,6 +583,7 @@ class PromptTiers:
         # a slab touched while the engine loads, registered at the cache's first call (its warm-up); more as copies ask
         self.arena.want(self.arena.slab)
         self._tick, self._credit = None, 0.0
+        from .host import current
         if self.cuda:
             low, high = torch.cuda.Stream.priority_range()
             # a spill's gathers and copies on one low-priority stream; a restore's copies over the link on one, its
@@ -593,14 +594,12 @@ class PromptTiers:
             self._marks_host = torch.zeros(MARKS, dtype=torch.int64).pin_memory()
             self._marks_dev = torch.zeros(MARKS, dtype=torch.int64, device=device)
             self._pacer = queue.Queue()
-            self._pace_thread = threading.Thread(target=self._pace_loop, name="prompt-tiers-copies", daemon=True)
-            self._pace_thread.start()
+            self._pace_thread = current().background("prompt-tiers", "copies").serve(self._pace_loop)
         self._staging = {}
         if self.disk is not None:
             self._writes = queue.Queue()
-            self._writer = threading.Thread(target=self._write_loop, name="prompt-tiers-writer", daemon=True)
-            self._writer.start()
-            self._readers = ThreadPoolExecutor(READERS, thread_name_prefix="prompt-tiers-reader")
+            self._writer = current().background("prompt-tiers", "writer").serve(self._write_loop)
+            self._readers = current().readers("prompt-tiers", "reader", READERS)
 
     def tick(self):
         """At each of the cache's calls (the engine's thread, between its steps): the arena's touched slabs
@@ -1511,7 +1510,7 @@ class PromptTiers:
 
     def _flush_writes(self):
         """Until the writer wrote every copy queued so far."""
-        if self._writes is not None and self._writer is not None and self._writer.is_alive():
+        if self._writes is not None and self._writer is not None and not self._writer.done():
             done = threading.Event()
             self._writes.put(_Flush(done))
             done.wait()
@@ -1549,11 +1548,11 @@ class PromptTiers:
         self.wait()
         if self._pace_thread is not None:
             self._pacer.put(None)
-            self._pace_thread.join()
+            self._pace_thread.exception()   # waits for its end
         self._closed_flag = True
         if self._writes is not None:
             self._writes.put(None)
-            self._writer.join()
+            self._writer.exception()   # waits for its end
             self._readers.shutdown()
         self.lru.clear()
         for copy in list(self.blocks.values()) + list(self.stands.values()):

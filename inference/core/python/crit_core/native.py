@@ -24,7 +24,7 @@ from crit_core import jsonfile
 from crit_core.machine import under_wsl
 from crit_core.serving import SAMPLING, ScoreRows
 from crit_plugins.device import Allowed
-from crit_plugins.memory import of as memory_of
+from crit_plugins.memory import of as memory_of, release_cached
 
 ABI = 10
 NONFINITE = "nonfinite"   # a round counter of that name fails the request it is not zero for
@@ -260,15 +260,15 @@ class _Runtime(_Requests):
 
         try:
             if cancelled:
-                monitor = threading.Thread(target=watch, name="crit-native-cancel", daemon=True)
-                monitor.start()
+                from crit_plugins.host import current
+                monitor = current().background("crit", "cancel").once(watch)
             wait = self.lib.crit_engine_request_wait if logprobs is None else self.lib.crit_engine_request_wait_output
             count = wait(request, callback, None, out, result, RESULT_BYTES)
             error = self._error() if count < 0 else ""
         finally:
             done.set()
-            if monitor is not None and monitor.ident is not None:
-                monitor.join()
+            if monitor is not None:
+                monitor.result()
             self.lib.crit_engine_request_close(request)
             if holder is not None:
                 self._release_hold(options["attachment"])
@@ -1786,9 +1786,7 @@ class StepEngine(_Runtime):
             self.close_report = returned()
             return
         gc.collect()
-        torch = sys.modules.get("torch")
-        if torch is not None and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+        release_cached()
 
     # Free device memory below which a WDDM device counts as full: other processes (a desktop) share it, so the engine
     # can page with its own peak below the device's size.

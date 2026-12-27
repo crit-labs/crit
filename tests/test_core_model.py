@@ -647,6 +647,66 @@ class ModelConfigTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(mc.ConfigError, message):
                 mc.parse_model_config({**config, **bad})
 
+    def test_the_loops_of_published_models(self):
+        """Every spelling of a loop crit knows, by the numbers of the models that publish it: the layers a token
+        runs, the KV its later passes keep in full and the windows of those that keep only their last positions."""
+        plain = {"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8}
+        latent = {"num_attention_heads": 4, "head_dim": 8, "kv_lora_rank": 512, "qk_rope_head_dim": 64}
+        for name, config, passes, runs, grown, fixed in (
+                ("Nanbeige4.2", {**plain, "num_hidden_layers": 22, "num_loops": 2, "skip_loop_final_norm": False,
+                                 "loop_loss_weights": [0.5, 1.0]}, ((0, 22, 2),), 44, 44 * 32, 0),
+                ("RingLoop", {**plain, "num_hidden_layers": 20, "loop_core_start": 4, "loop_core_end": 16,
+                              "loop_num_passes": 3, "loop_gate_rank": 8}, ((4, 16, 3),), 44, 44 * 32, 0),
+                ("IQuest-Coder Loop", {**plain, "num_hidden_layers": 14, "loop_num": 2, "loop_window_size": 64},
+                 ((0, 14, 2),), 28, 14 * 32, 14 * 64 * 32 * 2),
+                ("GLM-5.4", {**latent, "num_hidden_layers": 78, "loop_prelude_layers": 26, "loop_layers": 28,
+                             "loop_coda_layers": 24, "loop_cycles": 2, "loop_swa_window": 128},
+                 ((26, 54, 2),), 106, 78 * 576, 28 * 128 * 576 * 2),
+                ("latent passes in full", {**latent, "num_hidden_layers": 6, "total_ut_steps": 3},
+                 ((0, 6, 3),), 18, 18 * 576, 0),
+                ("Dory", {**plain, "num_hidden_layers": 36, "n_input_layers": 8, "n_recurrent_layers": 20,
+                          "n_output_layers": 8, "n_recurrent_loops": 2, "recurrent_kv_cache_mode": "per_loop"},
+                 ((8, 28, 2),), 56, 56 * 32, 0),
+                ("Dory, its layers counted in halves",
+                 {**plain, "num_hidden_layers": 72, "n_input_layers": 16, "n_recurrent_layers": 40,
+                  "n_output_layers": 16, "n_recurrent_loops": 2, "sliding_window": 64,
+                  "layer_types": ["sliding_attention", "mlp", "full_attention", "mlp"] * 18},
+                 ((8, 28, 2),), 56, 28 * 32, 28 * 64 * 32 * 2)):
+            with self.subTest(model=name):
+                parsed = mc.parse_model_config(config)
+                self.assertEqual(parsed.layer_passes, passes)
+                self.assertEqual(len(parsed.layer_applications()), runs)
+                self.assertEqual(parsed.kv_elements_per_token(), grown)
+                self.assertEqual((parsed.fixed_state_bytes(2), parsed.fixed_state_bytes(2, sliding=False)), (fixed, 0))
+        glm = {**latent, "num_hidden_layers": 8, "loop_prelude_layers": 2, "loop_layers": 3, "loop_coda_layers": 2,
+               "loop_cycles": 2}
+        with self.assertRaisesRegex(mc.ConfigError, "2 layers before the loop, 3 in it and 2 after it are not the 8"):
+            mc.parse_model_config(glm)
+        halves = {**plain, "num_hidden_layers": 4, "n_input_layers": 0, "n_recurrent_layers": 4, "n_output_layers": 0,
+                  "n_recurrent_loops": 2}
+        for kinds, problem in ((["mlp", "full_attention"] * 2, "does not list them in turn"),
+                               (["full_attention", "mlp", "full_attention"], "does not list them in turn")):
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(mc.ConfigError, problem):
+                mc.parse_model_config({**halves, "layer_types": kinds})
+        with self.assertRaisesRegex(mc.ConfigError, "counts 3 halves of layers"):
+            mc.parse_model_config({**halves, "n_recurrent_layers": 3, "layer_types": ["full_attention", "mlp"] * 2})
+
+    def test_a_loop_setting_crit_does_not_know_is_refused(self):
+        """A looped checkpoint under names no rule knows would run as a plain decoder, another model: every rule
+        that counts its layers refuses it and names the key. Values that say nothing are let through."""
+        plain = {"num_hidden_layers": 6, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8}
+        for key, value in (("loop_times", 3), ("num_recurrent_steps", 4), ("H_cycles", 2), ("ut_layers", [1, 2]), ("plt_num_loops", 2)):
+            for rule in (mc.parse_model_config, mc.layer_applications, mc.kv_elements_per_token):
+                with self.subTest(key=key, rule=rule.__name__), \
+                        self.assertRaisesRegex(mc.ConfigError, f"'{key}': a loop setting crit does not know"):
+                    rule({**plain, key: value})
+        for key, value in (("loop_times", 1), ("recurrent_dropout", 0.0), ("use_loop", False), ("loop_config", None),
+                           ("cutoff", 5), ("loopback", True)):
+            with self.subTest(key=key):
+                self.assertEqual(mc.parse_model_config({**plain, key: value}).layer_applications(), tuple(range(6)))
+        looped = mc.parse_model_config({**plain, "num_loops": 2, "skip_loop_final_norm": True})
+        self.assertEqual(looped.loop_settings, (("skip_loop_final_norm", True),))
+
     def test_effective_head_dim_and_kv_heads_validate_the_division(self):
         self.assertEqual(mc.effective_head_dim({"head_dim": 80, "hidden_size": 4096, "num_attention_heads": 32}), 80)
         self.assertEqual(mc.effective_head_dim({"head_dim": 0, "hidden_size": 4096, "num_attention_heads": 32}), 128)

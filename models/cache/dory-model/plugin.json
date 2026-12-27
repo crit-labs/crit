@@ -1,0 +1,44 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "dory-model",
+  "title": "The model plugin of Dory 1.0 checkpoints",
+  "description": "A decoder on the unit sphere (nGPT): every row, query, key and block output has norm 1, a block's output moves the row by a learned rate a channel, and the middle layers run n_recurrent_loops times over the same weights, each pass starting from the last one's row and the row before the loop. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:dory"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "captures:model",
+    "taps:hidden-states"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "sources": {
+    "core": "../../core/model-template",
+    "dory": "techniques/dory/code"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "fused-norms",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create"
+}

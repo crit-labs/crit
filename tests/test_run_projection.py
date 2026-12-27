@@ -1,6 +1,7 @@
 """A candidate's prompt step projected from its parent's records before a build (crit.run.projection), on the
 figures real engine builds recorded: their serve --check reports and their packages' spans calibrations."""
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -78,10 +79,12 @@ class ProjectionFixture(unittest.TestCase):
         (folder / "logs").mkdir(parents=True)
         (folder / "candidate.json").write_text(json.dumps(
             {"candidate_id": candidate_id, "configuration": configuration(model, options, decisions)}))
-        core = folder / "package" / "plugins" / "model-template"
-        core.mkdir(parents=True)
-        (core / "plugin.json").write_text(json.dumps(
-            {"id": "model-template", "options": {"prefill_chunk": {"type": "int", "default": default}}}))
+        toy = ROOT / "inference/starters/plugin-engine/plugins/toy-model"
+        core = folder / "package" / "plugins" / model
+        shutil.copytree(toy, core, ignore=shutil.ignore_patterns("__pycache__"))
+        manifest = json.loads((core / "plugin.json").read_text(encoding="utf-8"))
+        manifest["id"], manifest["options"]["prefill_chunk"]["default"] = model, default
+        (core / "plugin.json").write_text(json.dumps(manifest))
         if decisions:
             (folder / "package" / "decisions.json").write_text(json.dumps({"decisions": decisions}))
         if checks is not None:

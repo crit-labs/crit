@@ -1,0 +1,8 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 0.0,
+  "loop": {"later": {"full_attention": {"block": "pass-attention", "window": "loop_window_size"}}},
+  "mixers": {"full_attention": {"block": "attention", "prefix": "self_attn."}},
+  "ffn": {"block": "swiglu", "prefix": "mlp."},
+  "names": [["^model\\.gate_projections\\.(\\d+)\\.(?:gate_proj\\.)?", "model.layers.\\1.self_attn.pass_gate."]]
+}

@@ -98,7 +98,7 @@ def serve_check_failed(root, candidate_id):
 def sealed_lifecycle(root, candidate_id):
     """The lifecycle a sealed candidate closed with, or None while it is open."""
     folder = safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}")
-    if not (folder / "seal.json").is_file() or not (folder / "outcome.json").is_file():
+    if not events.sealed(folder) or not (folder / "outcome.json").is_file():
         return None
     return read_json(folder / "outcome.json").get("lifecycle")
 

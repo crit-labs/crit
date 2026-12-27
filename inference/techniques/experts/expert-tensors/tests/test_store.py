@@ -7,7 +7,7 @@ import unittest
 
 from crit_plugins.testing import PluginTestCase
 
-# The store maps its file into host memory with libc's mmap (device-expert-cache's host_memory), which Windows lacks.
+# The store maps its file into host memory with libc's mmap (Core's crit_plugins.host.mapped), which Windows lacks.
 NO_HOST_MEMORY = "host memory regions need libc's mmap, which Windows does not have"
 
 

@@ -6,12 +6,12 @@
 // route in route order. One post and one join per layer: the next layer's input needs this layer's sum, so a decode
 // step cannot join less often; a layer with no CPU routes costs its post kernel and a join that passes at once.
 //
-// The payload is host-expert-tier's InputLayout: header {count, tokens, route capacity, token capacity} (uint32), experts
+// The payload is the CPU tier's InputLayout: header {count, tokens, route capacity, token capacity} (uint32), experts
 // int32 [routes], token int32 [routes], x FP32 [tokens][hidden], out FP32 [routes][hidden], each part 64-byte aligned;
-// its handler is host-expert-tier's crit_tier_serve, given to the handoff as a C function and its context.
+// its handler is the CPU tier's crit_tier_serve, given to the handoff as a C function and its context.
 //
 // crit's kernel cpu-routes: mechanism code, built by crit's kernel build with Core's handoff_device.cuh
-// (kernel.json host_include; the Python layer: heterogeneous-expert-dispatch's device_dispatch.py). Torch ops over
+// (kernel.json host_include; the Python layer: expert-offload's device_dispatch.py). Torch ops over
 // tensors on the current stream; a call names its handoff slot by the slot's device addresses (Handoff.words).
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

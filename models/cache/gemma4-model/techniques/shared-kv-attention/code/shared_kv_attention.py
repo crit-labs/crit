@@ -21,7 +21,7 @@ are of a shape the slot's latent readers do not take on the device (a rank or ro
 layer runs the library's attention, which takes its values from the key projection's rows itself (serves()). Its layers keep no
 KV in the model's pools (keeps_kv False): one pool of keys only (`pools`, kind keys, value_dim 0, at the model's KV
 page type, fp8 pages by a scale a row since a static key scale does not scale values) of one head a row, a pseudo
-layer a KV head past the model's own layer numbers. A drafter that reads this layer's keys and values calls read().
+layer a KV head past the model's own layer numbers. A drafter that reads this layer's keys and values calls read_kept().
 
 A model technique of the gemma4-model package (models/cache/README.md, a family's own pieces): its manifest mounts
 this code as its source `shared_kv_attention`, the block shared-kv-attention."""
@@ -126,7 +126,7 @@ class SharedKVAttention(Attention):
             pool.write(i, slots, rows[:, g:g + 1].contiguous(), None)
         return q, gate
 
-    def read(self, q, batch):
+    def read_kept(self, q, batch):
         """The layer's attention of queries q [tokens][heads][D] (normed and rotated as the layer's own) over the rows
         the batch's sequences hold: [tokens][heads][D]."""
         torch, m = self.m.torch, self.m
@@ -143,7 +143,7 @@ class SharedKVAttention(Attention):
     def forward(self, h, ctx):
         q, gate = self.write(h, ctx)
         t, dtype = h.shape[0], h.dtype
-        a = self.read(q, ctx.batch)
+        a = self.read_kept(q, ctx.batch)
         y = ctx.mm(a.reshape(t, -1).to(dtype), self.o)
         if self.o_bias is not None:
             y = (y.float() + self.o_bias).to(dtype)

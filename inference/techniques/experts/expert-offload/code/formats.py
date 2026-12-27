@@ -1,0 +1,96 @@
+"""The formats experts are stored in, one interface each (stored()): how an expert is a bundle, which kernel runs the
+rows of a slot and what computes them on the CPU. A new format is a class here."""
+from crit_plugins import primitives
+
+from . import cpu_bundles, cpu_tier, device_dispatch, gguf_experts
+from .decide import CPU_FORMATS
+
+
+class Tensors:
+    """An expert's stored tensors (BF16, FP8, NVFP4, INT4, MXFP4): bundles of the CPU tier's layout for the formats it
+    computes, so the device and the CPU read the same bytes, and of grouped-experts' for the rest."""
+
+    kernel = "grouped-experts"
+    one_order = False   # prompt rows have an arithmetic of their own (prompt_arithmetic)
+
+    def __init__(self, name, code):
+        self.name, self.code = name, code
+        self.bundles = cpu_bundles if name in CPU_FORMATS else code["grouped_bundles"]
+
+    def content(self):
+        """What the bundles hold beside the checkpoint's identity and the experts' geometry, for a store's key."""
+        return []
+
+    def layout(self, hidden, inter, gated):
+        return self.bundles.layout(self.name, hidden, inter, **({} if gated else {"gated": False}))
+
+    def pack(self, gate_up, down, layer, layout, gated):
+        return self.bundles.pack(gate_up, down, self.name, **({} if gated else {"gated": False}))
+
+    def pieces(self, bundle, layout, layer):
+        """[(the store's layer, a slot's bytes)] of one expert's bundle."""
+        return [(layer, bundle)]
+
+    def rows(self, offload):
+        """The device's rows over bundles in slots, made for one engine."""
+        _, _, format, hidden, inter = offload.shape
+        return device_dispatch.KernelRoutes(
+            offload.kernel, offload.bundle_layout, self.code["grouped_bundles"].kernel_layout, format, hidden, inter,
+            a4=offload.a4, scratch=offload.scratch(), activation=offload.activation, caps=offload.caps)
+
+    def tier_gates(self):
+        """The gates the CPU tier computes."""
+        return primitives.computes("cpu")
+
+    def tier(self, offload):
+        """The CPU tier for these bundles; raises where it does not build."""
+        _, _, format, hidden, inter = offload.shape
+        return cpu_tier.CpuTier(hidden, inter, format, self.code["arithmetic"], self.code["quantized"], native=True,
+                                workers=offload.options["workers"], pin=offload.options["pin"], gated=offload.gated)
+
+
+class Gguf(Tensors):
+    """A GGUF checkpoint's experts as the file stores them, each layer in formats of its own (gguf_experts.py)."""
+
+    kernel = "gguf-rows"
+    one_order = True    # gguf-rows' prompt rows are its decode rows' order
+
+    def __init__(self, layers, formats):
+        self.name = "gguf"
+        self.formats = {int(k): tuple(v) for k, v in dict(formats or {}).items()}
+        if sorted(self.formats) != list(range(int(layers))):
+            raise ValueError(f"GGUF experts take the formats of every layer 0 .. {int(layers) - 1}, not of "
+                             f"{sorted(self.formats)}")
+
+    def content(self):
+        return [sorted(self.formats.items())]   # another quantization of the checkpoint is another store
+
+    def layout(self, hidden, inter, gated):
+        return gguf_experts.layout(self.formats, hidden, inter)
+
+    def pack(self, gate_up, down, layer, layout, gated):
+        return gguf_experts.pack(gate_up, down, layout, layer)
+
+    def pieces(self, bundle, layout, layer):   # an outsized layer's bundle in pieces of a slot each
+        return gguf_experts.pieces(bundle, layout, layer)
+
+    def rows(self, offload):
+        return gguf_experts.GgufRoutes(offload.kernel, offload.bundle_layout, activation=offload.activation,
+                                       caps=offload.caps)
+
+    def tier_gates(self):
+        return primitives.computes("gguf")
+
+    def tier(self, offload):   # in torch, gguf-rows' declared order with the kernel's splits on this device
+        splits = gguf_experts.tier_splits(offload.kernel, offload.bundle_layout, offload.device)
+        return gguf_experts.GgufCpuTier(offload.bundle_layout, offload.shape[1], splits, activation=offload.activation,
+                                        caps=offload.caps)
+
+
+def stored(format, code, layers, formats):
+    """The format experts are begun in: a GGUF's with every layer's types, else the tensors' of that name."""
+    if format == "gguf":
+        return Gguf(layers, formats)
+    if formats is not None:
+        raise ValueError("formats are a GGUF checkpoint's (format gguf)")
+    return Tensors(format, code)

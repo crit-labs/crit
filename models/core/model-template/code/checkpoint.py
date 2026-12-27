@@ -9,28 +9,11 @@ import os
 from pathlib import Path
 
 from crit_core.model.safetensors import torch_dtype
+from crit_plugins.files import uncache_file
 
 BLOCK = 4096        # hold() reads whole blocks, as a direct read asks
 PIECE = 32 << 20    # in pieces of this many bytes, several at once
 HOST = 16 << 20     # a tensor for host memory is copied there up to this size, a larger one is a view of its file
-
-
-def _uncache(path):
-    """Asks the OS to drop its page cache's copy of the file at `path` (the pages no mapping uses), where it takes
-    such advice: 63 GiB of a checkpoint's cached shards went in 7 s, and memory filled beside them four times
-    faster after."""
-    if not hasattr(os, "posix_fadvise"):
-        return
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
 
 
 def _host_buffer(size):
@@ -158,10 +141,10 @@ class Checkpoint:
         self._lent = lend
         ahead, self._ahead = self._ahead, None
         if ahead is not None:   # hold_next()'s read: taken where it read this prefix, else waited for and let go
-            ahead["thread"].join()
-            if ahead["prefix"] == prefix and "failure" not in ahead:
+            failed = ahead["held"].exception()   # waits for it; a read that failed is read again here
+            if ahead["prefix"] == prefix and failed is None:
                 self._spare, self._buffer = self._buffer, ahead["buffer"]
-                self._held = ahead["held"]
+                self._held = ahead["held"].result()
                 return ahead["bytes"]
             self._spare = ahead["buffer"]
         self.release()
@@ -175,12 +158,12 @@ class Checkpoint:
         return nbytes
 
     def hold_next(self, prefix):
-        """Starts hold(prefix)'s read on a thread, into memory of the checkpoint's own beside the bytes held now: the
+        """Starts hold(prefix)'s read on a thread of the host's, into memory of the checkpoint's own beside the bytes held now: the
         next hold() of the same prefix takes it (waiting for it where it is not done), so a layer's experts come off
         the drive while the layer before them is packed. Another hold() lets it go."""
-        import threading
+        from crit_plugins.host import current
         if self._ahead is not None:
-            self._ahead["thread"].join()
+            self._ahead["held"].exception()
             self._spare = self._ahead["buffer"]
             self._ahead = None
         planned = self._hold_plan(prefix)
@@ -189,16 +172,8 @@ class Checkpoint:
         plan, size, held, nbytes = planned
         buffer = self._spare if self._spare is not None and len(self._spare) >= size else _host_buffer(size)
         self._spare = None
-        ahead = {"prefix": prefix, "buffer": buffer, "bytes": nbytes}
-
-        def read():
-            try:
-                ahead["held"] = self._hold_read(plan, held, buffer)
-            except BaseException as failure:  # noqa: BLE001 - hold() reads it again itself
-                ahead["failure"] = failure
-        ahead["thread"] = threading.Thread(target=read, name="model-template-hold", daemon=True)
-        self._ahead = ahead
-        ahead["thread"].start()
+        reading = current().background("model-template", "hold").once(self._hold_read, plan, held, buffer)
+        self._ahead = {"prefix": prefix, "buffer": buffer, "bytes": nbytes, "held": reading}
 
     def _hold_plan(self, prefix):
         """(plan, buffer size, {name: (shard, range, offset in it)}, the tensors' bytes) of hold(prefix)'s read, the
@@ -234,7 +209,7 @@ class Checkpoint:
         for path in {path for path, *_ in plan}:
             if path not in self._reads:
                 self._reads[path] = current().reads("model-template", path, depth=8, direct=True)
-                _uncache(path)
+                uncache_file(path)
         return plan, size, held, nbytes
 
     def _hold_read(self, plan, held, buffer):
@@ -257,14 +232,14 @@ class Checkpoint:
         """Ends hold() and hold_next() for good: their memory goes (a layer's experts, twice: 2.7 GB of a 66 GB
         store's checkpoint) once the last layer is loaded, not when the checkpoint closes after the engine's warm-up."""
         if self._ahead is not None:
-            self._ahead["thread"].join()
+            self._ahead["held"].exception()
             self._ahead = None
         self.release()
         self._buffer, self._spare = None, None
 
     def close(self):
         if self._ahead is not None:
-            self._ahead["thread"].join()
+            self._ahead["held"].exception()
             self._ahead = None
         self.release()
         for reads in self._reads.values():

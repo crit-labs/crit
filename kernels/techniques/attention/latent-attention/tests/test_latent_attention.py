@@ -331,3 +331,127 @@ def test_the_partitions_rule_counts_the_orders_multiprocessors_never_the_devices
     monkeypatch.setattr(la, "_multiprocessors", lambda device: 46)   # a smaller GPU
     assert [la.partitions(torch.device("cuda"), heads, 512, 64, 64) for heads in (16, 64, 128)] == found
     assert la.ORDER_MULTIPROCESSORS == 170
+
+
+def _lists(ends, k, block, seed):
+    """A list a token over the positions before `ends` [T] (its last position + 1): up to k - 1 blocks ascending, then
+    -1, then the block of its own position, as a sparse indexer gives them."""
+    g, found = torch.Generator().manual_seed(seed), torch.full((len(ends), k), -1, dtype=torch.int32)
+    for t, end in enumerate(ends):
+        own = (end - 1) // block
+        picks = torch.randperm(own, generator=g)[:k - 1].sort().values if own else torch.empty(0, dtype=torch.int64)
+        found[t, :len(picks)], found[t, -1] = picks.to(torch.int32), own
+    return found.to(dev)
+
+
+def _wanted(cache, s, q, first, scale, sinks=None, sliding=0, blocks=None, block=1):
+    """The float64 reference of tokens at first, first + 1, ... of sequence s under a window or their lists."""
+    n = first + q.shape[0]
+    latent, rope_k = cache.rows(s, n)
+    at, lim = torch.arange(n, device=dev), first + torch.arange(q.shape[0], device=dev)[:, None]
+    seen = at[None, :] <= lim
+    if sliding:
+        seen &= at[None, :] > lim - sliding
+    if blocks is not None:
+        seen &= (blocks[:, :, None].long() == (at // block)[None, None, :]).any(1)
+    return ref.latent_attention(q[:, :, :cache.rank], q[:, :, cache.rank:], latent, rope_k, seen, scale, sinks)
+
+
+GEOMETRIES = [(512, 64, 64, 64, False), (512, 64, 16, 16, True), (128, 32, 20, 16, False)]
+
+
+@pytest.mark.parametrize("rank,rope,heads,page,fp8", GEOMETRIES)
+@pytest.mark.parametrize("block,k", [(1, 200), (4, 33)])
+def test_block_lists_match_float64_and_a_token_has_one_result_split_fused_alone_and_in_a_window(
+        rank, rope, heads, page, fp8, block, k):
+    cache = (Fp8Cache if fp8 else Cache)(rank, rope, page, [700, 40, 2100], seed=31)
+    scale, columns, firsts = 192 ** -0.5, 8, [692, 0, 2090]   # the second row's lists: a few blocks, then -1
+    q = _q(24, heads, rank + rope, 32)
+    blocks = _lists([first + c + 1 for first in firsts for c in range(columns)], k, block, 33)
+    sinks = torch.randn(heads, generator=torch.Generator().manual_seed(34)).to(dev)
+    given = dict(scale=scale, sinks=sinks, block_size=block)
+    lse = torch.empty(24, heads, device=dev)
+    split = cache.attend(q, [0, 1, 2], [0, 8, 16], firsts, columns, lse=lse, blocks=blocks, fused=False, **given)
+    for s, first in enumerate(firsts):
+        span = slice(s * columns, (s + 1) * columns)
+        want, want_lse = _wanted(cache, s, q[span], first, scale, sinks, blocks=blocks[span], block=block)
+        torch.testing.assert_close(split[span].double(), want, atol=8e-3, rtol=2e-2)
+        torch.testing.assert_close(lse[span].double(), want_lse, atol=2e-3, rtol=1e-4)
+        for c in range(columns):
+            t = s * columns + c
+            alone = cache.attend(q[t:t + 1], [s], [0], [first + c], 1, blocks=blocks[t:t + 1], **given)
+            assert torch.equal(alone[0], split[t]), (s, c)
+    fused_lse = torch.empty(24, heads, device=dev)
+    fused = cache.attend(q, [0, 1, 2], [0, 8, 16], firsts, columns, lse=fused_lse, blocks=blocks, fused=True, **given)
+    assert torch.equal(fused, split) and torch.equal(fused_lse, lse)
+    for s, first in enumerate(firsts):   # the prompt reader: one softmax over the list
+        span = slice(s * columns, (s + 1) * columns)
+        got = la.prefill(q[span], cache.cache, cache.tables[s], first, page, rank=rank, blocks=blocks[span],
+                         scales=getattr(cache, "scales", None), **given)
+        want, _ = _wanted(cache, s, q[span], first, scale, sinks, blocks=blocks[span], block=block)
+        torch.testing.assert_close(got.double(), want, atol=8e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize("rank,rope,heads,page,fp8", GEOMETRIES)
+@pytest.mark.parametrize("sliding", [1, 37, 128])
+def test_a_sliding_window_matches_float64_and_a_token_has_one_result(rank, rope, heads, page, fp8, sliding):
+    cache = (Fp8Cache if fp8 else Cache)(rank, rope, page, [700, 40, 2100], seed=41)
+    scale, columns, firsts = 192 ** -0.5, 8, [692, 0, 2090]
+    q = _q(24, heads, rank + rope, 42)
+    lse, fused_lse = torch.empty(24, heads, device=dev), torch.empty(24, heads, device=dev)
+    given = dict(scale=scale, sliding=sliding)
+    split = cache.attend(q, [0, 1, 2], [0, 8, 16], firsts, columns, lse=lse, fused=False, **given)
+    fused = cache.attend(q, [0, 1, 2], [0, 8, 16], firsts, columns, lse=fused_lse, fused=True, **given)
+    assert torch.equal(fused, split) and torch.equal(fused_lse, lse)
+    for s, first in enumerate(firsts):
+        span = slice(s * columns, (s + 1) * columns)
+        want, want_lse = _wanted(cache, s, q[span], first, scale, sliding=sliding)
+        torch.testing.assert_close(split[span].double(), want, atol=8e-3, rtol=2e-2)
+        torch.testing.assert_close(lse[span].double(), want_lse, atol=2e-3, rtol=1e-4)
+        for c in range(columns):
+            alone = cache.attend(q[s * columns + c:s * columns + c + 1], [s], [0], [first + c], 1, **given)
+            assert torch.equal(alone[0], split[s * columns + c]), (s, c)
+    scales = getattr(cache, "scales", None)
+    chunk = _q(200, heads, rank + rope, 43)
+    got = la.prefill(chunk, cache.cache, cache.tables[2], 1800, page, rank=rank, scales=scales, **given)
+    torch.testing.assert_close(got.double(), _wanted(cache, 2, chunk, 1800, scale, sliding=sliding)[0], atol=8e-3,
+                               rtol=2e-2)
+    several = la.prefill_rows(chunk, cache.cache, cache.tables[[0, 2]].contiguous(), [0, 90], [90, 110], [500, 1800],
+                              page, rank=rank, scales=scales, **given)
+    for s, at, n, position in ((0, 0, 90, 500), (2, 90, 110, 1800)):
+        assert torch.equal(several[at:at + n], la.prefill(chunk[at:at + n], cache.cache, cache.tables[s], position,
+                                                          page, rank=rank, scales=scales, **given))
+
+
+def test_a_window_past_every_position_and_a_list_of_every_block_read_what_the_dense_launch_reads():
+    cache = Cache(512, 64, 64, [300], seed=51)
+    q = _q(1, 64, 576, 52)
+    dense = cache.attend(q, [0], [0], [299], 1)
+    torch.testing.assert_close(cache.attend(q, [0], [0], [299], 1, sliding=4096), dense, atol=8e-3, rtol=2e-2)
+    every = torch.arange(300, dtype=torch.int32, device=dev)[None]
+    torch.testing.assert_close(cache.attend(q, [0], [0], [299], 1, blocks=every, block_size=1), dense, atol=8e-3,
+                               rtol=2e-2)
+    with pytest.raises(ValueError, match="without block lists"):
+        cache.attend(q, [0], [0], [299], 1, blocks=every, block_size=1, sliding=8)
+    with pytest.raises(ValueError, match="block_size"):
+        cache.attend(q, [0], [0], [299], 1, blocks=every)
+    with pytest.raises(ValueError, match="blocks are int32"):
+        cache.attend(q, [0], [0], [299], 1, blocks=every.long(), block_size=1)
+
+
+def test_one_cuda_graph_replays_lists_at_device_positions():
+    cache = Cache(512, 64, 64, [3000], seed=61)
+    T, q = 40, _q(40, 64, 576, 62)
+    position = torch.tensor([100], dtype=torch.int64, device=dev)
+    blocks = _lists([100 + t + 1 for t in range(T)], 129, 1, 63)
+    out = torch.empty(T, 64, 512, dtype=torch.bfloat16, device=dev)
+    given = dict(rank=512, block_size=1)
+    la.prefill(q, cache.cache, cache.tables[0], position, 64, blocks=blocks, out=out, **given)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        la.prefill(q, cache.cache, cache.tables[0], position, 64, blocks=blocks, out=out, **given)
+    for at in (0, 1000, 2900):
+        position.fill_(at)
+        blocks.copy_(_lists([at + t + 1 for t in range(T)], 129, 1, at + 1))
+        graph.replay()
+        assert torch.equal(out, la.prefill(q, cache.cache, cache.tables[0], at, 64, blocks=blocks, **given)), at

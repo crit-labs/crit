@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "core
 
 from crit_core.native import ModelTurns, NativeError, NativeRounds, _LAUNCH, _WAIT  # noqa: E402
 from crit_plugins import decisions, rounds  # noqa: E402
+from crit_plugins.host import Lane  # noqa: E402
 from crit_plugins.policy import Policy  # noqa: E402
 
 
@@ -106,7 +107,7 @@ class BackgroundTests(unittest.TestCase):
         """[(what the thread did, its turn or None)] and the engine's policy. close_at: the engine closes while the
         thread does this."""
         did, turns, model, policy = [], [], threading.Lock(), Policy(load=0)
-        ended, closing, join = threading.Event(), threading.Event(), threading.Thread.join
+        ended, closing, close = threading.Event(), threading.Event(), Lane.close
 
         def does(what):
             did.append((what, len(turns) if model.locked() else None))
@@ -114,9 +115,9 @@ class BackgroundTests(unittest.TestCase):
                 threading.Thread(target=native.stop).start()
                 closing.wait(5)
 
-        def joined(thread, *timeout):   # the last a close does: it waits for the captures' thread
+        def closed(lane):   # the last a close does: it waits for the captures' lane
             closing.set()
-            join(thread, *timeout)
+            close(lane)
 
         @contextmanager
         def guard():
@@ -142,7 +143,7 @@ class BackgroundTests(unittest.TestCase):
             _settle_read_ahead=settle, _to_capture=lambda widths: [(2, 1), (1, 1)],
             _capture_native=lambda rows, width, mode: does(f"capture {rows}"), warm=lambda mode: does("warm"))
         with mock.patch.object(rounds.SpeculativeRounds, "native_rounds", lambda *args, **options: native), \
-             mock.patch.object(threading.Thread, "join", joined), mock.patch("sys.stderr"):
+             mock.patch.object(Lane, "close", closed), mock.patch("sys.stderr"):
             with policy.active():
                 rounds.Rounds._native_later(driver, None, [1, 1], "greedy", False)
             native.later(guard, ended.set)   # what the load does after the captures, but where the engine closes

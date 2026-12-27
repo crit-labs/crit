@@ -52,14 +52,17 @@ def buildable():
 class PlanTests(unittest.TestCase):
     def test_the_first_core_is_the_services_and_each_other_core_has_one_worker(self):
         host = Host(cores=[0, 2, 4, 6])
-        self.assertEqual(host.plan(), {"service": 0, "workers": [2, 4, 6]})
-        self.assertEqual(host.plan(workers=2), {"service": 0, "workers": [2, 4]})
-        self.assertEqual(host.plan(workers=5), {"service": 0, "workers": [2, 4, 6, -1, -1]})   # past the cores: unpinned
-        self.assertEqual(host.plan(workers=3, pin=False), {"service": None, "workers": [-1, -1, -1]})
-        self.assertEqual(Host(cores=[5]).plan(), {"service": 5, "workers": []})
+        rest = {"helpers": [6], "torch": 4}   # given cores have one hardware thread each: the last one takes the helpers
+        self.assertEqual(host.plan(), {"service": 0, "workers": [2, 4, 6], **rest})
+        self.assertEqual(host.plan(workers=2), {"service": 0, "workers": [2, 4], **rest})
+        self.assertEqual(host.plan(workers=5), {"service": 0, "workers": [2, 4, 6, -1, -1], **rest})   # past the cores: unpinned
+        self.assertEqual(host.plan(workers=3, pin=False),
+                         {"service": None, "workers": [-1, -1, -1], "helpers": [], "torch": 4})
+        self.assertEqual(Host(cores=[5]).plan(), {"service": 5, "workers": [], "helpers": [5], "torch": 1})
         unknown = Host(cores=[]).plan()   # the OS names no cores: nothing is pinned
         self.assertIsNone(unknown["service"])
         self.assertEqual(set(unknown["workers"]) - {-1}, set())
+        self.assertEqual(unknown["helpers"], [])
         report = host.report()
         self.assertEqual(report["cores"], 4)
         self.assertEqual(set(memory_bytes()), {"total", "available", "binding"})
@@ -125,8 +128,150 @@ class PoolTests(unittest.TestCase):
         self.assertIs(current(), host)
         cores = host.cores
         if cores:   # Linux: the plan pins the service to the first core and a worker to each other one
-            self.assertEqual(host.plan(), {"service": cores[0], "workers": cores[1:]})
-            self.assertTrue(set(cores) <= os.sched_getaffinity(0))
+            plan = host.plan()
+            self.assertEqual((plan["service"], plan["workers"], plan["torch"]), (cores[0], cores[1:], len(cores)))
+            self.assertTrue(plan["helpers"] and not set(plan["helpers"]) & set(cores[:-1]))
+            self.assertTrue({*cores, *plan["helpers"]} <= os.sched_getaffinity(0))
+
+
+class LaneTests(unittest.TestCase):
+    def test_a_lane_runs_its_work_on_its_own_threads_and_raises_what_failed(self):
+        import gc
+        import threading
+        host = Host(cores=[0, 2])
+        with host.background("test", "work", threads=3) as lane:
+            gate = threading.Barrier(3)   # three tasks at once: each on a thread of its own
+            names = set(lane.map(lambda _: (gate.wait(30), threading.current_thread().name)[1], range(3)))
+            self.assertEqual(names, {"test/work-0", "test/work-1", "test/work-2"})
+            self.assertEqual(host.report()["lanes"]["test/work"], {"threads": 3, "of": 3, "kind": "background"})
+            with self.assertRaisesRegex(ValueError, "no such layer"):
+                lane.submit(self.fail_with, ValueError("no such layer")).result(30)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            lane.submit(int)
+        self.assertEqual(host.report()["lanes"]["test/work"]["threads"], 0)
+        once = host.background("test", "once")
+        self.assertEqual(once.once(sum, [1, 2]).result(30), 3)
+        once._alive[0].join(30)
+        self.assertFalse(once._alive[0].is_alive())   # its thread ended with its task
+        left = host.readers("test", "left", 1)        # a lane its owner lets go of ends its thread
+        thread = left.submit(threading.current_thread).result(30)
+        del left
+        gc.collect()
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+
+    def test_a_closed_lane_finishes_its_work_or_drops_it(self):
+        import threading
+        host, go, ran = Host(cores=[0, 2]), threading.Event(), []
+        lane = host.background("test", "queue")
+        lane.submit(go.wait, 30)
+        kept = lane.submit(ran.append, 1)
+        lane.shutdown(wait=False)
+        go.set()
+        kept.result(30)
+        self.assertEqual(ran, [1])
+        go.clear()
+        lane = host.background("test", "dropped")
+        lane.submit(go.wait, 30)
+        dropped = lane.submit(ran.append, 2)
+        lane.shutdown(wait=False, cancel_futures=True)
+        go.set()
+        lane.close()
+        self.assertTrue(dropped.cancelled())
+        self.assertEqual(ran, [1])
+
+    def test_a_lanes_task_runs_with_its_callers_engine_policy(self):
+        from crit_plugins import policy
+        with policy.Policy().active() as mine, Host(cores=[0, 2]).background("test", "policy") as lane:
+            self.assertIs(lane.submit(policy.current).result(30), mine)
+
+    @staticmethod
+    def fail_with(error):
+        raise error
+
+
+@unittest.skipUnless(buildable() and hasattr(os, "sched_getaffinity"), "no C++ compiler, or an OS that pins no threads")
+class YieldTests(unittest.TestCase):
+    def test_background_work_leaves_the_workers_cores_while_batches_run_and_comes_back(self):
+        import threading
+        host = current()
+        pool, plan = host.pool(), host.plan()
+        if len(host.cores) < 2:
+            self.skipTest("one core")
+        everywhere, stop = os.sched_getaffinity(0), threading.Event()
+        self.addCleanup(stop.set)
+        tids = {}
+
+        def spin(kind):
+            tids[kind] = threading.get_native_id()
+            while not stop.is_set():
+                sum(range(1000))
+        with host.background("test", "spin") as computing, host.readers("test", "wait", 1) as reading:
+            computing.submit(spin, "computing")
+            reading.submit(spin, "reading")
+            self.until(lambda: len(tids) == 2 and os.sched_getaffinity(tids["computing"]) == everywhere)
+            pool.run(8, lambda i: None)   # the batch's publisher moves it before the batch runs
+            self.assertEqual(os.sched_getaffinity(tids["computing"]), set(plan["helpers"]))
+            self.assertEqual(os.sched_getaffinity(tids["reading"]), everywhere)
+            self.assertGreaterEqual(host.report()["helpers"]["moved"], 1)
+            self.until(lambda: os.sched_getaffinity(tids["computing"]) == everywhere)   # none came for 50 ms
+            stop.set()
+
+    def test_native_code_starts_its_threads_through_the_host(self):
+        from crit_plugins.host import INCLUDE
+        host = current()
+        source = """
+#include "threads.h"
+#include <atomic>
+#include <unistd.h>
+#include <sys/syscall.h>
+extern "C" long run_helper(void* start, void* join) {
+    using namespace crit::host;
+    std::atomic<long> tid{0};
+    Helper one(ThreadsRef{reinterpret_cast<ThreadsRef::Start>(start), reinterpret_cast<ThreadsRef::Join>(join)},
+               Role::background, [&] { tid = syscall(SYS_gettid); });
+    Helper moved(std::move(one));
+    moved.join();
+    return tid;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "helper.cpp"
+            path.write_text(source, encoding="utf-8")
+            lib = native.library("crit_test_helper", [path], [INCLUDE])
+            lib.run_helper.restype, lib.run_helper.argtypes = ctypes.c_long, [ctypes.c_void_p, ctypes.c_void_p]
+            tid = lib.run_helper(*host.native_threads)
+        self.assertGreater(tid, 0)
+        self.assertNotEqual(tid, os.getpid())
+        self.assertEqual(host.report()["helpers"]["computing"], 0)   # it left as it ended
+
+    def until(self, held, seconds=10):
+        end = time.monotonic() + seconds
+        while not held():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.005)
+
+
+class PriceTests(unittest.TestCase):
+    def test_a_price_is_a_devices_streams(self):
+        with self.assertRaisesRegex(ValueError, "CUDA stream"):
+            current().price("cpu", {"nothing": lambda: None})
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "no CUDA device")
+    def test_ways_are_priced_in_turns_by_what_they_add_to_the_stream(self):
+        x, turns = torch.zeros(2048, 2048, device="cuda"), []
+
+        def products(name, n):
+            def way():
+                turns.append(name)
+                for _ in range(n):
+                    x @ x
+            return way
+        found = current().price("cuda", {"one": products("one", 1), "eight": products("eight", 8)}, trials=8)
+        self.assertEqual(turns[:4], ["one", "eight", "eight", "one"])   # every way is first as often as the others
+        self.assertEqual({name: price["trials"] for name, price in found.items()}, {"one": 8, "eight": 8})
+        self.assertGreater(found["eight"]["us"], 4 * found["one"]["us"])
+        self.assertTrue(all(price["low"] <= price["us"] <= price["high"] for price in found.values()))
 
 
 @unittest.skipUnless(buildable() and torch is not None and torch.cuda.is_available(), "no CUDA device and compiler")

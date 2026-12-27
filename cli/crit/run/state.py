@@ -293,7 +293,7 @@ def _read_candidates(at):
             changed = events.changed(at.root, f"candidates/{name}")
             if changed:
                 raise ValueError(", ".join(changed) + " changed after the run recorded it")
-            sealed = (folder / "seal.json").exists()
+            sealed = events.sealed(folder)
             if sealed:
                 seal = read_json(folder / "seal.json")
                 header(seal, "candidate_seal", at.run["run_id"], {"candidate_id", "sealed_at", "files"},
@@ -386,7 +386,7 @@ def _rung_has_an_eval(at, asked):
 
 
 def _unsealed(at, asked):
-    if asked.candidate and (safe_path(at.root, f"candidates/{asked.candidate}") / "seal.json").exists():
+    if asked.candidate and events.sealed(safe_path(at.root, f"candidates/{asked.candidate}")):
         return "Sealed candidate is immutable; allocate a new candidate"
 
 

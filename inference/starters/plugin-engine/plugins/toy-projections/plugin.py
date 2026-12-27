@@ -1,5 +1,6 @@
 """Dense toy matrices: rows of numbers multiplied in Python (host form), and stored weights multiplied in torch in
 FP32 (device form), whatever format they are stored in."""
+from crit_plugins.arithmetic import ALONE, kept
 
 
 class Projections:
@@ -25,7 +26,7 @@ class Projections:
         """The level its rows keep (crit_plugins.exactness): every row, decode or prompt, is its own call in one
         order, so a decode row's bits are its own (row-exact) and a prompt row has the bits of the same row decoded
         (exact)."""
-        return {"decode": "row-exact", "prompt": "exact"}
+        return kept(ALONE, ALONE)
 
 
 def create(context, options, parts):

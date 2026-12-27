@@ -137,15 +137,7 @@ def _cut_log(root):
     """End the copied log before its first event that was left out, or whose record was, and give the records it then
     does not know their events."""
     from .state import complete
-    folder, number = root / "events", 1
-    while (path := folder / f"event-{number:04d}.json").is_file():
-        record = events.subject(read_json(path))
-        if record and events.kind(record) and not (root / record).is_file():
-            break
-        number += 1
-    for path in folder.glob("event-*.json"):
-        if int(path.stem.split("-")[1]) >= number:
-            path.unlink()
+    events.cut(root)
     complete(root)
 
 

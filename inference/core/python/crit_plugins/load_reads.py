@@ -260,7 +260,7 @@ class LoadReads:
             self._changed.notify_all()
             thread, self._thread = self._thread, None
         if thread is not None:
-            thread.join()
+            thread.exception()   # waits for its end
         with self._changed:
             self._give_up()
             self._plan, self._waiting = [], {}
@@ -293,8 +293,8 @@ class LoadReads:
             self._stream = torch.cuda.Stream(self.device)
             if self.memory is not None:
                 self.memory.reads = self
-        self._thread = threading.Thread(target=self._run, name="crit-load-reads", daemon=True)
-        self._thread.start()
+        from .host import current
+        self._thread = current().background("crit", "load-reads").serve(self._run)
 
     def _window(self):
         """The device bytes that may wait here (the module's description)."""

@@ -39,6 +39,8 @@ class CatalogTests(unittest.TestCase):
                 self.assertTrue(plugin["model_types"])
                 used = ({spec["block"] for spec in layout["mixers"].values()}
                         | {spec["block"] for spec in layout.get("before", [])}
+                        | {spec["block"] for spec in layout.get("loop", {}).get("later", {}).values() if "block" in spec}
+                        | ({layout["loop"]["block"]} if layout.get("loop", {}).get("block") else set())
                         | {layout.get("residual", {}).get("block", "pre-norm"), layout.get("ffn", {}).get("block", "auto")})
                 own = {name for piece in plugin["pieces"] for names in piece["provides"].values() for name in names}
                 # a shipped plugin composes library techniques and its family's own

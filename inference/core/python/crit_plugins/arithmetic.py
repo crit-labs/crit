@@ -13,6 +13,10 @@ An order belongs to the matrix and the kernel, never to the call. A path whose o
 picks its kernel by the row count, a split of K by the chunk's length) has none to name: its order is None and its
 rows are repeatable, no more. crit's kernels state their structures' orders in kernel.json, which
 crit_plugins.kernels.order reads.
+
+A plugin that computes rows another way (attention, experts, norms, a model's block) names what computes them the same
+way, by phase, and reads its levels off that: kept(decode, prompt), with ALONE, CALL and DECLARED for the common ones.
+No plugin writes a level down.
 """
 from typing import Any, Callable, NamedTuple, Optional
 
@@ -88,6 +92,24 @@ def alike(paths, rows):
     return max(most, 1)
 
 
+ALONE = Arithmetic("the rows'", order="a row alone")   # one computation whose bits are the row's own in any call
+CALL = Arithmetic("the rows'")                          # sums that follow the call: its rows, a chunk's length, the tile
+DECLARED = Arithmetic("the rows'", order="declared", declared=True)   # crit's integer block order, the CPU tier's
+
+
+def kept(decode=None, prompt=None):
+    """{phase: level} of rows that no matrix's paths describe, for a plugin's exactness(): each phase's Arithmetic, a
+    tuple of them where its rows may take any, or None where the plugin computes none of that phase's numbers. A
+    prompt row has the bits of the row decoded where both phases name one Arithmetic: a prompt order of its own is
+    ALONE with another `order` or other operands."""
+    def paths(found):
+        found = (found,) if isinstance(found, Arithmetic) else found
+        return None if found is None else [Path("", arithmetic, None) for arithmetic in found]
+    decode, prompt = paths(decode), paths(prompt)
+    return {"decode": None if decode is None else level(decode),
+            "prompt": None if prompt is None else level(prompt, decode)}
+
+
 def level(paths, decoded=None):
     """The level rows keep that may take any of `paths` (crit_plugins.exactness): repeatable where two of them compute
     differently or an order follows the call, else row-exact, or declared for a kernel's declared order. decoded, for
@@ -119,5 +141,5 @@ def row_invariance(rows, kept):
             "prompt_exact": kept is not None and keeps("prompt", kept, "exact")}
 
 
-__all__ = ["Arithmetic", "Path", "alike", "compute", "level", "levels", "one_row_a_call", "pick", "reached",
+__all__ = ["ALONE", "Arithmetic", "CALL", "DECLARED", "Path", "alike", "compute", "kept", "level", "levels", "one_row_a_call", "pick", "reached",
            "row_invariance"]

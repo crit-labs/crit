@@ -58,7 +58,7 @@
   ],
   "interactions": [
     "host-expert-arithmetic",
-    "heterogeneous-expert-dispatch"
+    "expert-offload"
   ],
   "techniques": [
     "dense-layer-offload",

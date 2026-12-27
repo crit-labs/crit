@@ -1,7 +1,8 @@
 """Positioned file reads and writes for the library's plugins on every platform crit runs on: os.pread and os.pwrite
 where the platform has them (POSIX); Windows has neither, so there a read or write seeks first, under a lock per
-descriptor, as crit_core.model.tensors reads: threads sharing a descriptor take turns. Open the descriptor in binary
-mode (os.O_BINARY on Windows, where os.open defaults to text)."""
+descriptor, as crit_core.model.tensors reads: threads sharing a descriptor take turns. opened() gives the
+descriptor of a file that is read (binary, where Windows defaults to text); a file that is written is
+crit_plugins.prepared.File's."""
 import os
 import threading
 
@@ -12,6 +13,11 @@ _GUARD = threading.Lock()
 def _lock(fd):
     with _GUARD:
         return _LOCKS.setdefault(fd, threading.Lock())
+
+
+def opened(path):
+    """A descriptor to read the file at `path` with (pread), the caller's to close."""
+    return os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
 
 def pread(fd, size, offset):
@@ -42,6 +48,18 @@ def uncache(fd, offset=0, size=0):
             pass
 
 
+def uncache_file(path):
+    """uncache() of a whole file, which may be gone."""
+    try:
+        fd = opened(path)
+    except OSError:
+        return
+    try:
+        uncache(fd)
+    finally:
+        os.close(fd)
+
+
 PIECE = 64 << 20   # read_into's pieces
 THREADS = 8        # read at once
 
@@ -63,7 +81,7 @@ def read_into(spans, out, cached=True):
             raise ValueError(f"a span of {size} bytes at {at} does not fit the buffer's {len(out)}")
         pieces += [(path, offset + start, at + start, min(PIECE, size - start)) for start in range(0, size, PIECE)]
         at += size
-    handles = {path: os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)) for path in {p[0] for p in pieces}}
+    handles = {path: opened(path) for path in {p[0] for p in pieces}}
 
     def read(piece):
         path, offset, start, size = piece
@@ -83,9 +101,9 @@ def read_into(spans, out, cached=True):
             uncache(handles[path], offset, size)
     try:
         if len(pieces) > 1:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(min(THREADS, len(pieces))) as pool:
-                for _ in pool.map(read, pieces):
+            from .host import current
+            with current().readers("crit", "files", min(THREADS, len(pieces))) as lane:
+                for _ in lane.map(read, pieces):
                     pass
         else:
             for piece in pieces:

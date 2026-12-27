@@ -177,6 +177,8 @@ jobs:
           ruff check .
       - name: Every broad catch says why (tests/test_fail_fast.py)
         run: python -B tests/test_fail_fast.py
+      - name: No code goes around a first-class system (docs/SYSTEMS.md, cli/crit/systems.toml)
+        run: python -B tests/test_systems.py
       - name: Shared code names no model (docs/CONTRIBUTION_CRITERIA.md, model-neutral code)
         # Model names, model types and one checkpoint's tensor spellings stay in models/cache and test fixtures, and
         # each shared model technique is composed and engine-tested by two layouts.

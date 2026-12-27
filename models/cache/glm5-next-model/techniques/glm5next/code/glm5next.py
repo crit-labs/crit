@@ -38,6 +38,8 @@ are verified by the target, so the form decides only how many are accepted.
 
 The reference: transformers' modeling_glm5_next.py (Glm5NextTextHyperConnection, Glm5NextTextLinearAttention,
 Glm5NextTextAttention and Glm5NextTextIndexer)."""
+from crit_plugins.arithmetic import ALONE, CALL, kept
+
 from ..core.template.blocks import _tensor, sigmoid
 from ..core.template.residual import _vector
 from ..core.indexed_attention.indexed_attention import IndexedAttention
@@ -57,7 +59,7 @@ def _alone(m, ctx, fn, x):
 
 def _levels(m):
     """The level of the products _alone makes (crit_plugins.exactness)."""
-    return {"decode": "row-exact", "prompt": "exact" if m.rows_alone else "repeatable"}
+    return kept(ALONE, ALONE if m.rows_alone else CALL)
 
 
 # -- the residual -----------------------------------------------------------------------------------------------------
@@ -394,16 +396,7 @@ class LatentIndexed(IndexedAttention):
         self.index = "index"
         self.index_scale = self.index_dim ** -0.5
         self.head_factor = self.index_heads ** -0.5
-        self.kernel = m.kernel("sparse-indexer") if self._kernel_shape() else None
-        self._own_block = getattr(self.kernel, "own_block", None)
-        self._block_plan = getattr(self.kernel, "block_plan", None)
-        self._pooled_keys = None
-        self._own_selects = tuple(getattr(self.kernel, "OWN_BLOCK", ()))
-        long = dict(dtype=torch.int64, device=m.device)
-        self._back = torch.arange(self.block - 1, 0, -1, **long)
-        self._block_ends = torch.arange(m.kv_tokens // self.block, **long) * self.block + (self.block - 1)
-        self.full_scores = self.kernel is None and m.rows_alone
-        self.captures_prompts = self.kernel is not None
+        self._selection()
 
     # -- the rows -----------------------------------------------------------------------------------------------------
     def _each(self, equation, x, weights, ctx):
@@ -459,63 +452,6 @@ class LatentIndexed(IndexedAttention):
     def _keys(self, pool, slots):
         keys, _ = pool.rows_at(self.layer, slots)
         return keys.reshape(*slots.shape, 2 * self.index_dim)[..., :self.index_dim]
-
-    def _scores(self, q, keys, weights=None):
-        """FP32 [tokens][blocks]: sum_h w_h relu(q_h . k) / sqrt(dim), a token at a time, its heads in order."""
-        torch = self.m.torch
-        tokens = q.shape[0]
-        run = tokens // keys.shape[0] if keys.dim() == 3 else 0
-        q, keys = q.float(), keys.float()
-        out = []
-        for t in range(tokens):
-            found = torch.relu(q[t] @ (keys[t // run] if run else keys).transpose(0, 1))
-            total = found[0] * weights[t, 0]
-            for head in range(1, found.shape[0]):
-                total = total + found[head] * weights[t, head]
-            out.append(total * self.index_scale)
-        return torch.stack(out)
-
-    def _select(self, q, ctx, weights=None):
-        """The block list of every token of the step ([tokens][top + 1] int32): IndexedAttention's selection with the
-        tokens' head weights."""
-        from crit_plugins.device import topk_blocks
-        m, torch, size = self.m, self.m.torch, self.block
-        pool, plan, p = m.pools[self.index], self._plan(ctx), ctx.positions
-        store = self._store(pool) if self.kernel is not None else None
-        if ctx.batch.round:
-            if self.kernel is not None:
-                scores = self.kernel.scores(q, store, weights, plan.ends, slots=plan.keys, past=False)
-                return self._picked(self.kernel.topk(scores, plan.ends, self.top, **self._own("topk", p)), p, "topk")
-            return topk_blocks(self._scores(q, self._keys(pool, plan.keys), weights), self.top, p, size)
-        if ctx.batch.prompt:
-            if self.kernel is None:
-                raise RuntimeError("glm5next: a captured prompt chunk's pools are scored by crit's kernel "
-                                   "sparse-indexer, which this indexer's shape or device does not take")
-            picked = self.kernel.select(q, store, weights, plan.ends, self.top, slots=plan.keys,
-                                        workspace=self._workspace(q.device, int(plan.keys.shape[0])),
-                                        **self._own("select", p))
-            return self._picked(picked, p, "select")
-        found = []
-        for first, end, done, slots in plan.rows:
-            positions = p[first:end]
-            if slots is None:   # no more pools than the budget: every complete one
-                zeros = torch.zeros(end - first, max(done, 1), dtype=torch.float32, device=q.device)
-                found.append(topk_blocks(zeros, self.top, positions, size))
-            elif self.kernel is not None:
-                ends = ((positions + 1) // size).to(torch.int32)
-                picked = self.kernel.select(q[first:end].contiguous(), store, weights[first:end].contiguous(), ends,
-                                            self.top, slots=slots,
-                                            workspace=self._workspace(q.device, int(slots.shape[0])),
-                                            **self._own("select", positions))
-                found.append(self._picked(picked, positions, "select"))
-            else:
-                keys = self._keys(pool, slots)
-                group = max(1, self.score_bytes // (12 * slots.shape[0]))
-                for at in range(first, end, group):
-                    stop = min(at + group, end)
-                    found.append(topk_blocks(self._scores(q[at:stop], keys, weights[at:stop]), self.top, p[at:stop],
-                                             size))
-        return found[0] if len(found) == 1 else torch.cat(found)
 
     def exactness(self):
         """The lower of its per-head products' level (_alone) and its selection's (IndexedAttention)."""

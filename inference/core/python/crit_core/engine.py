@@ -1567,28 +1567,22 @@ class ResidentEngine(ResidentChat):
         model = Path(folder()) if folder is not None else Path(context.model_file("config.json")).parent
         # The model's text (its tokenizer, templates and generation defaults: ResidentChat) is read on a thread of its
         # own while the engine loads, instead of before it: the second its tokenizer takes is off the start.
-        text = {}
         # Its modules are imported here first: two threads importing the same modules at once can meet one half
         # made (to break a wait on each other's import locks, Python hands one of them the module as it stands).
         _text_modules()
 
-        def read_text():
-            try:
-                ResidentChat.__init__(self, context, model, configuration=configuration)
-            except BaseException as failure:  # noqa: BLE001 - raised on the loading thread below
-                text["failure"] = failure
-        reading = threading.Thread(target=read_text, name="crit-model-text", daemon=True)
-        reading.start()
+        reading = host_of().background("crit", "model-text").once(ResidentChat.__init__, self, context, model,
+                                                                  configuration=configuration)
         limits = getattr(context, "limits", {}) or {}
         # crit serve's cap on the requests run at once (--max-concurrency) is Core's runtime's to apply.
         try:
             self.native = load(package, model, dict(configuration), context_tokens=limits.get("kv_tokens"),
                                serving=context, max_concurrent_requests=limits.get("max_concurrent_requests"))
         finally:
-            reading.join()
-        if "failure" in text:
+            failure = reading.exception()   # waits for it
+        if failure is not None:
             self.native.close()
-            raise text["failure"]
+            raise failure
         self.facts = self.native.info()
         self.max_concurrent_requests = int(self.facts["max_concurrent_requests"])
         self._owns_native = True

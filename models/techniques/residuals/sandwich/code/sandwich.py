@@ -68,6 +68,10 @@ class Sandwich:
         """The row a layer reads on entry (the stream), which a drafter technique may tap (residual.py)."""
         return state[0]
 
+    def replace(self, layers, i, x):
+        """The state before layer i with the stream x (a loop's seam changed it: residual.py)."""
+        return (x,)
+
     def advance(self, layers, i, state, ctx):
         layer = layers[i]
         before, after, pre, post, scalar, span = layer.res

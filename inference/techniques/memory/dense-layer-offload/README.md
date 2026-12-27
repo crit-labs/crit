@@ -15,7 +15,7 @@ them compute.
 When a dense model's weights plus KV cache and activations do not fit the device but
 fit host memory, and a single sequence (or a few rows) is decoded per step. Not for
 expert-routed models (their misses are per expert, see
-[heterogeneous-expert-dispatch](../../experts/heterogeneous-expert-dispatch/README.md)), when the
+[expert-offload](../../experts/expert-offload/README.md)), when the
 weights fit (keep them resident), or when a quantized form of the weights fits the
 device within the engine's quality budget and measures faster than the offload plans.
 

@@ -3,7 +3,7 @@ loads, and opened with ctypes: Core's native build (crit_plugins.native.library:
 seconds, cached by content), and a library that works on any CPU the OS runs (the ISA files are compiled with their
 own flags and chosen at run time through host_isa).
 
-A technique that builds on these rows (host-expert-tier) adds its own sources to the same library through `build`.
+A technique that builds on these rows (expert-offload's CPU tier) adds its own sources to the same library through `build`.
 Without a C++ compiler, or on a compiler that fails, `build` raises NativeUnavailable and the plugin runs its torch
 fallback (declared.py), which gives the same bits, slower.
 """

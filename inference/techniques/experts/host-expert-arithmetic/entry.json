@@ -147,12 +147,12 @@
     "crit::techniques::host_nvfp4::mxint8_format"
   ],
   "interactions": [
-    "heterogeneous-expert-dispatch",
+    "expert-offload",
     "quantized-projections"
   ],
   "techniques": [
     "host-expert-arithmetic",
-    "heterogeneous-expert-dispatch",
+    "expert-offload",
     "quantized-projections"
   ],
   "validation": {

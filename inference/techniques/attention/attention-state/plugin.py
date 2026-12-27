@@ -4,6 +4,8 @@ form, and its paged pool on the device (pages.py) as the device form, with captu
 layer for keys and values), else in torch."""
 from pathlib import Path
 
+from crit_plugins.arithmetic import CALL, kept
+
 from .state import device_attention
 from .state import implementation as reference
 from .state import pages
@@ -147,8 +149,8 @@ class KVStateCache:
         it reads. The decode rows always read the pages: None."""
         quantized = [p for p in self.pools if p.dtype in pages.QUANTIZED and p.value_dim]
         if quantized and min(p.fresh_tokens for p in quantized):
-            return {"decode": None, "prompt": "repeatable"}
-        return {"decode": None, "prompt": None}
+            return kept(None, CALL)
+        return kept()
 
 
 def position_bytes(layers, kv_heads, head_dim, dtype="bf16", value_dim=None):

@@ -20,6 +20,7 @@ own kernel.
 | Cache | `[pages][page][R + P]` BF16 or FP16, the latent then the rotary key a row (`write(latent, rope, slots, cache)`), or E4M3 (float8_e4m3fn) with FP32 scales `[pages][page][2]`, one for each part of a position (`write(..., scales)`: max \|x\| / 448, the nearest codes); page tables `[sequences][width]` int32 |
 | Queries | `[tokens][heads][R + P]` in the cache's dtype (BF16 or FP16 over an E4M3 cache): the query's latent part (its non-rotary part times the key up-projection) then its rotary part; out `[tokens][heads][R]` in the latent space (the value up-projection follows outside) |
 | Geometry | R and P powers of two (16 to 1024, 16 to 256), any head count; decode rows and verify windows of up to 64 columns (causal inside the window, `attend`), and prompt chunks of any length (`prefill`), one launch for any lengths (positions read on the device) |
+| Reads | every position up to a token's own; `sliding`: its last `sliding` positions; `blocks` `[tokens][k]` and `block_size`: its listed KV blocks alone (-1 for none; a sparse indexer's picks at blocks of one position), still nothing past its own position |
 | Extras | `lse` (each token's natural log-sum-exp), `sinks` (each head's sink logit, one more position with no value, folded in last: the kernel core's `attention_softmax.sink`), `counts` (columns a row) |
 | GPUs | NVIDIA sm_80 and newer (Triton's tensor-core dots) |
 | Numerics | scores `scale (q_latent . latent + q_rope . rope)` in FP32 from the operands on the tensor cores, probabilities in the operands' dtype for the value product, the online softmax and the merge in FP32; within 8e-3 absolute of the float64 reference over the cached rows (BF16 probabilities), log-sum-exps within 1e-3 |
@@ -58,6 +59,15 @@ would take gigabytes). A token's bits do not depend on the chunk's length; anoth
 Sinks, lse and the E4M3 cache as `attend`. An E4M3 cache's scales may also be one a position for the whole row
 (`[pages][page][1]`: a KV pool's fp8:row pages of one head).
 
+**Block lists** (`blocks`, `block_size`; structures `listed`, `listed-prompt`, `listed-fused`): a list belongs to one
+token, so a tile holds one token's query heads and reads the listed positions as one run in list order, in pieces of
+PIECE. `attend` splits the run over partitions and merges them as above, `prefill` folds it in one program, and
+`attend(fused=True)` folds the partitions in one program with the bits of `attend`.
+
+**Sliding windows** (`sliding`): the window, prompt and fused programs start at the piece that holds the first position
+a token sees and mask the positions before it. A piece keeps its index in the sequence, so a token's bits do not
+depend on the tokens beside it, and the partitions are capped at the pieces a window can touch.
+
 ## Knobs (structure `window`, keyed by R, P, heads, page and the cache kind)
 
 | Knob | Values | Effect |
@@ -68,6 +78,9 @@ Sinks, lse and the E4M3 cache as `attend`. An E4M3 cache's scales may also be on
 | `WARPS` | 2, 4, 8 (4) | warps a program |
 | `STAGES` | 1, 2, 3 (3) | Triton's pipeline stages over the pieces |
 | `VSPLIT` | 1, 2, 4 (2) | programs sharing a tile's output columns |
+
+The listed structures take the same knobs with BLOCK_M up to 128 (query heads of one token) and STAGES 2 by default;
+`listed-prompt` has no PARTS, and `listed-fused` runs at `listed`'s knobs (kernel.json).
 
 A configuration whose tiles the GPU's shared memory cannot hold fails to launch and the sweep drops it (BLOCK_M 64
 with VSPLIT 1 at rank 512 does on 100 KB GPUs).
@@ -123,6 +136,19 @@ positions 1.27 to 1.37 times at 16 heads (2,048 tokens: 7.93 against 5.88 ms ove
 (48.7 against 43.4 ms). A verify window of 64 columns at 8,192 positions and 128 heads takes 2.11 ms fused and 2.19 ms
 split (with its 675 MB of partials); at 16 columns 1.06 against 0.56 ms, at one column 1.06 ms against 45 us.
 
+Block lists and sliding windows (RTX 5090, 64 heads, rank 512, rotary width 64, page 64, BF16, position 32,768, lists of
+2,049 single positions, default knobs, CUDA graphs, best of 20), against the read of every position at the same place:
+
+| Read | Block list | Sliding window of 128 | Every position |
+| --- | --- | --- | --- |
+| 1 column | 65.3 us | 48.0 us | 103 to 109 us |
+| 8 columns | 155 us | 42.4 us | 531 to 545 us |
+| `prefill`, 512 tokens | 1.87 ms | 0.17 ms | 26.3 to 27.7 ms |
+| `prefill`, 2,048 tokens | 6.72 ms | 0.58 ms | 94.3 to 94.6 ms |
+| `attend(fused=True)`, 2,048 tokens | 10.9 ms | | 102 ms |
+
+The torch fallback reads a block list for one token in 77.8 us in a graph (195 us as a call, the kernel's call 101 us).
+
 ## How it was checked
 
 `tests/test_latent_attention.py` on an RTX 5090: four geometries (rank 512 with 16 and 128 heads, rank 256 with 8, rank
@@ -134,6 +160,8 @@ refuses; prompt chunks at three geometries and three positions against the float
 over an E4M3 cache, a token's bits the same at five chunk lengths, and one CUDA graph replayed at three device
 positions; the fused launch against the split one bit for bit (outputs and log-sum-exps, rows of several lengths, sinks,
 an E4M3 cache), a prompt chunk read through it as windows against its tokens decoded alone, and the automatic choice.
+Block lists and sliding windows
+against the float64 reference, a token's bits alone, in a window and in a fused prompt, and a CUDA graph replayed.
 The kernel gates (nonfinite, repeat, edges) on both structures at 16 and 128 heads over both cache kinds.
 
 ## Yardstick

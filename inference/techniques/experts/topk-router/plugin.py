@@ -1,4 +1,4 @@
-"""Expert routing in the router slot: heterogeneous-expert-dispatch's route (routing.py) under one Routing, and its
+"""Expert routing in the router slot: the reference route (code/routing.py) under one Routing, and its
 device form, the same rule over a step's router logits (FP32, ties to the lower expert and group id): one launch of
 crit's kernel topk-routing (a warp per token row; built on this GPU, tuned or default knobs) where it builds and the
 rule has no group limit, else torch.
@@ -11,9 +11,10 @@ experts with finite weights, which the model masks to ids -1 by the batch's vali
 from dataclasses import replace
 from pathlib import Path
 
+from crit_plugins.arithmetic import ALONE, kept
 from crit_plugins.memory import lasting
 
-from .dispatch import routing
+from .routes import routing
 
 HERE = Path(__file__).resolve().parent
 KERNEL = "topk-routing"
@@ -125,7 +126,7 @@ class TopKRouter:
         row count), so a token's ids and weights are its own at any row count (row-exact) and a prompt token, through
         the same call, routes as the same token decoded (exact); the device tests hold a token alone to its bits in
         calls of other lengths."""
-        return {"decode": "row-exact", "prompt": "exact"}
+        return kept(ALONE, ALONE)
 
     def _torch_select(self, x, top, b, rule):
         """select() in torch operations: a rule with a group limit, the CPU, or no kernel."""

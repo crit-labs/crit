@@ -10,6 +10,22 @@ it improves the platform measurably, it does not overfit to one model or machine
 valuable to almost any model on any hardware backend. Shared code names no model: `python tests/test_model_neutral.py`
 checks it ([model-neutral code](CONTRIBUTION_CRITERIA.md#model-neutral-code)).
 
+## First-class systems
+
+[Systems](SYSTEMS.md) lists the jobs crit does in exactly one way, each with its owner, its interface, where new parts go
+and what counts as going around it. Read it before a change. Four rules hold:
+
+1. Use the system that covers what you touch.
+2. If it cannot do what you need, extend it for everyone, with its test and its entry in the same commit. Never wire
+   around it.
+3. Exceptions only shrink. A new one needs the maintainer's yes.
+4. A system joins the list only when it is finished: the old path deleted, and a planted bypass failing its rule.
+
+A small fix is fine where nothing is listed: name it in the pull request, since it shows where the next system is needed.
+The list is [cli/crit/systems.toml](../cli/crit/systems.toml); `python tests/test_systems.py --write` writes the page from
+it, and `python -B tests/test_systems.py` checks crit's source against it in seconds, naming the system, its interface and
+where the change belongs.
+
 ## How pull requests land
 
 crit's `main` only receives release commits: each release is one squash commit, "crit X.Y.Z", whose description
@@ -77,9 +93,10 @@ through the tests' own modules and crit's packages, or that name a changed libra
 and `--changed main` those of the branch's commits as well. `--fast 30` leaves out the units recorded as longer than
 30 s and lists them. A changed file no test module imports or names is listed: run that item's own tests (`crit
 plugins test --only ID` for a plugin, `python -m pytest kernels/techniques/CATEGORY/ID/tests` for a kernel). Before a push, `ruff check .` (Pyflakes and the [fail-fast](CONTRIBUTION_CRITERIA.md#fail-fast) rules, kernels/
-included), `python -B tests/test_fail_fast.py`, `python -B tests/test_model_neutral.py` and
-`python -B tests/test_technique_reads.py` are CI's lint job, half a minute together; the guards run there and
-not among the host tests (`tests/run_parallel.py --only test_model_neutral test_technique_reads test_fail_fast` runs them too). The whole suite is the check of
+included), `python -B tests/test_fail_fast.py`, `python -B tests/test_systems.py`,
+`python -B tests/test_model_neutral.py` and `python -B tests/test_technique_reads.py` are CI's lint job, half a minute
+together. All but the systems test, which `--changed` always runs, run there and not among the host tests
+(`tests/run_parallel.py --only test_model_neutral test_technique_reads test_fail_fast` runs them too). The whole suite is the check of
 a finished change, and CI runs all of it.
 
 CI installs no transformers, so the fixtures that compare against transformers' own code (expert routing, RoPE
@@ -140,7 +157,7 @@ and installs the wheel from a clean snapshot:
 mkdir -p build/package-source
 git archive HEAD | tar -x -C build/package-source
 python -B -c "import os; from setuptools.build_meta import build_sdist, build_wheel; os.chdir('build/package-source'); build_sdist('../dist'); build_wheel('../dist')"
-python -m pip install build/dist/crit-0.34.0-py3-none-any.whl
+python -m pip install build/dist/crit-0.35.0-py3-none-any.whl
 ```
 
 The `crit` wheel holds `crit`, `crit_api`, `crit_kernels`, `crit_mcp` and `crit_smoke`, and the library as package

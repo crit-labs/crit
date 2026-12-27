@@ -3,6 +3,9 @@
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `ngram_rows`
 and composes the block ngram-rows a layout names (README.md)."""
 import math
+
+from crit_plugins.fused import kernel_bits
+
 from ..template.blocks import _tensor, row_sum
 from .reference import ngram_hash as hashed_rows
 
@@ -213,7 +216,7 @@ class NgramRows:
                              offset=m.norm_offset)
         query = norms.rms_norm(streams, self.norm_query, m.eps, offset=m.norm_offset)
         quick = self.ops is not None and streams.is_cuda
-        if quick and "sigmoid_mul" in getattr(norms, "fusable", ()):
+        if quick and kernel_bits(norms, "sigmoid_mul"):
             # the gate and its product in one launch: sigmoid_mul's bits where the norms' call is the kernel core's
             value = self.ops.root_gate(key, query, kv[:, count * hidden:], hidden ** -0.5, out_dtype=streams.dtype)
         else:

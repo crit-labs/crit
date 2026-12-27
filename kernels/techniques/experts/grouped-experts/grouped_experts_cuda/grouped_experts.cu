@@ -827,6 +827,40 @@ __global__ void __launch_bounds__(256) declared_rows_kernel(const std::int8_t* v
     const float post = INT4 ? inverse : __fmul_rn(0.25f, inverse);
     constexpr int ratio = INT4 ? 2 : 1;
     const int blocks = K / 16, lds = K / (16 * ratio);
+    if(it.width == 1 || routes[1] < 0) {   // one route, a decode row's: its loads go out several blocks at a time
+        const int r = routes[0];
+        if(r < 0) return;
+        constexpr int ahead = 5;
+        const std::int8_t* v = values + static_cast<long long>(r) * K;
+        const float* a = ascales + static_cast<long long>(r) * lds;
+        float acc = 0.0f;
+        for(int b0 = static_cast<int>(lane); b0 < blocks; b0 += 16 * ahead) {
+            uint2 q[ahead];
+            int4 x[ahead];
+            float ws[ahead], as[ahead];
+#pragma unroll
+            for(int i = 0; i < ahead; ++i) {
+                const int b = b0 + 16 * i;
+                if(b >= blocks) continue;
+                q[i] = __ldg(reinterpret_cast<const uint2*>(codes + 8 * b));
+                x[i] = __ldg(reinterpret_cast<const int4*>(v + 16 * b));
+                ws[i] = scale_of[scales[b]];
+                as[i] = a[b / ratio];
+            }
+#pragma unroll
+            for(int i = 0; i < ahead; ++i) {
+                if(b0 + 16 * i >= blocks) continue;
+                int sum = __dp4a(kc::four_bit_int8x4(q[i].x & 0xffffu, INT4), x[i].x, 0);
+                sum = __dp4a(kc::four_bit_int8x4(q[i].x >> 16, INT4), x[i].y, sum);
+                sum = __dp4a(kc::four_bit_int8x4(q[i].y & 0xffffu, INT4), x[i].z, sum);
+                sum = __dp4a(kc::four_bit_int8x4(q[i].y >> 16, INT4), x[i].w, sum);
+                acc = __fmaf_rn(float(sum), __fmul_rn(ws[i], as[i]), acc);
+            }
+        }
+        acc = kc::tree_sum_down<16>(acc, group);
+        if(lane == 0) out[static_cast<long long>(r) * M + row] = __fmul_rn(acc, post);
+        return;
+    }
     for(int t0 = 0; t0 < it.width && routes[t0] >= 0; t0 += 8) {
         int r[8];
 #pragma unroll

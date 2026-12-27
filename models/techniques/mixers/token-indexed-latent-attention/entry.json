@@ -1,0 +1,46 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "token-indexed-latent-attention",
+  "category": "mixers",
+  "summary": "Latent attention over the positions an indexer picks a token, layers that share picks, and a loop's later passes over the first pass's rows and their own window",
+  "provides": {
+    "blocks": [
+      "token-indexed-latent-attention"
+    ]
+  },
+  "source": "token_indexed_latent_attention",
+  "needs_sources": [
+    "template",
+    "attention",
+    "indexed_attention",
+    "latent_attention"
+  ],
+  "path": "models/techniques/mixers/token-indexed-latent-attention/README.md",
+  "code_path": "models/techniques/mixers/token-indexed-latent-attention/code",
+  "code_files": [
+    {
+      "path": "models/techniques/mixers/token-indexed-latent-attention/code/token_indexed_latent_attention.py",
+      "purpose": "The block class and its registry (BLOCKS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "indexer.k_norm.bias",
+      "indexer.k_norm.weight",
+      "indexer.weights_proj",
+      "indexer.wk",
+      "indexer.wq_b"
+    ],
+    "config": [
+      "index_head_dim",
+      "index_n_heads",
+      "index_topk",
+      "indexer_types"
+    ],
+    "layout": [
+      "indexer",
+      "module",
+      "window"
+    ]
+  }
+}
