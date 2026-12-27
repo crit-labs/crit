@@ -13,10 +13,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
           "Tensor job_first) -> ()");
   ops.def("fill_program(Tensor source, Tensor! store, Tensor jobs, Tensor job_count, Tensor program, int shared, "
           "int blocks) -> ()");
+  ops.def("post(int ready, int done, int status, int payload, int capacity, Tensor jobs, Tensor job_count, "
+          "Tensor prior) -> ()");
+  ops.def("exchange(int ready, int done, int status, int payload, int capacity, Tensor(a!) host, Tensor(b!) store, "
+          "Tensor jobs, Tensor job_count, Tensor prior, Tensor(c!) state, int blocks) -> ()");
 #if defined(CUDA_KERNEL)
   ops.impl("plan", torch::kCUDA, &plan);
   ops.impl("fill", torch::kCUDA, &fill);
   ops.impl("fill_program", torch::kCUDA, &fill_program);
+  ops.impl("post", torch::kCUDA, &post);
+  ops.impl("exchange", torch::kCUDA, &exchange);
 #endif
 }
 

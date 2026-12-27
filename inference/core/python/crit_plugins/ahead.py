@@ -86,14 +86,12 @@ class Ahead:
     """The compiles of one load: a thread that waits for each kernel's module, a pool that compiles."""
 
     def __init__(self, entries, device=None, workers=None, after=None):
-        import concurrent.futures
+        from .host import current
         self._entries, self._futures, self._after = list(entries), [], after
         self._stop = threading.Event()
-        self._pool = concurrent.futures.ThreadPoolExecutor(
-            workers or max(1, min(4, (os.cpu_count() or 4) // 3)), thread_name_prefix=PREFIX,
-            initializer=_on_device, initargs=(_index(device),))
-        self._thread = threading.Thread(target=self._run, name=PREFIX, daemon=True)
-        self._thread.start()
+        self._index = _index(device)
+        self._pool = current().background(PREFIX, "compile", workers or max(1, min(4, (os.cpu_count() or 4) // 3)))
+        self._running = current().background(PREFIX, "wait").serve(self._run)
 
     def _run(self):
         while self._after is not None and not self._after() and not self._stop.wait(0.2):
@@ -118,7 +116,8 @@ class Ahead:
                     left.append(item)
                 else:
                     try:
-                        self._futures.append(self._pool.submit(_compile, found[names[item["kernel"]]], data))
+                        self._futures.append(self._pool.submit(_compile_on, self._index, found[names[item["kernel"]]],
+                                                               data))
                     except RuntimeError:   # the pool shut down or broke: the kernels compile on their calls
                         return
             pending = left
@@ -129,7 +128,7 @@ class Ahead:
         {"compiled", "failed", "dropped"}: the specializations compiled, the ones whose compile failed, the ones not
         compiled (queued, or their kernel's module not imported). Idempotent."""
         self._stop.set()
-        self._thread.join()
+        self._running.exception()   # waits for its end
         self._pool.shutdown(wait=True, cancel_futures=True)
         done = [f.exception() is None and f.result() for f in self._futures if not f.cancelled()]
         return {"compiled": sum(done), "failed": len(done) - sum(done), "dropped": len(self._entries) - len(done)}
@@ -165,8 +164,14 @@ def _index(device):
     return index if isinstance(index, int) else None
 
 
+def _compile_on(index, kernel, data):
+    """_compile() with the engine's device as the thread's current one (Triton compiles for that one's target)."""
+    _on_device(index)
+    return _compile(kernel, data)
+
+
 def _on_device(index):
-    """A compiling thread's current device: the engine's (Triton compiles for the current device's target)."""
+    """The compiling thread's current device: the engine's."""
     if index is not None:
         try:
             import torch

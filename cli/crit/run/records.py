@@ -341,11 +341,9 @@ def eval_max_context(model, device, vram_headroom_bytes, reserve_bytes=None, req
     where the checkpoint has no finished model plugin). reserve_bytes replaces the protocol's reserve (device memory
     kept out of the KV cache for workspaces and speed techniques); drafters: companion drafter folders whose stored
     weights are kept out too."""
-    from crit_eval.limits.context import max_context
     settings = eval_context(reserve_bytes)
-    from crit.spec import library_spec
-    return max_context(model, device, vram_headroom_bytes, settings, requested, drafters=drafters,
-                       spec=library_spec(model, quality_mode=quality_mode))
+    from crit.spec import max_context
+    return max_context(model, device, vram_headroom_bytes, settings, requested, drafters, quality_mode)
 
 
 def kv_need(workload):

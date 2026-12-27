@@ -1,0 +1,19 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 0.0,
+  "defaults": {"initializer_range": 0.0177, "ngpt_alpha_init": 0.05},
+  "logit_scale": {"tensor": "lm_head.logit_scale", "over": "initializer_range"},
+  "residual": {"block": "sphere"},
+  "loop": {"block": "reinject", "requires": {"recurrent_kv_cache_mode": "per_loop"}},
+  "mixers": {
+    "full_attention": {"block": "sphere-attention", "prefix": "self_attn."},
+    "sliding_attention": {"block": "sphere-attention", "prefix": "self_attn."}
+  },
+  "ffn": {"block": "sphere-swiglu", "prefix": "mlp."},
+  "names": [["layers\\.(\\d*[02468])\\.mixer\\.", "layers.\\1.self_attn.", 0, 2],
+            ["layers\\.(\\d*[13579])\\.mixer\\.", "layers.\\1.mlp.", 0, 2],
+            ["layers\\.(\\d+)\\.attn_alpha$", "layers.\\1.lambda_1", 0, 2],
+            ["layers\\.(\\d+)\\.mlp_alpha$", "layers.\\1.lambda_2", 0, 2],
+            ["\\.self_attn\\.g_proj\\.", ".self_attn.gate_proj."],
+            ["^backbone\\.embeddings\\.", "backbone.embed_tokens."]]
+}

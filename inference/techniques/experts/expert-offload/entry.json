@@ -3,7 +3,7 @@
   "category": "experts",
   "summary": "One plugin for a mixture of experts larger than the device: it decides where the routed experts live (device, host memory, a file), keeps those routed last in a device cache that takes every byte the device has free while the engine serves, computes misses on the CPU while the link copies them in beside the round, and runs a routed layer in one call",
   "implementation_status": "native_source",
-  "implementation_scope": "ExpertOffload (code/offload.py): the decision tree (choose_tier, cache_slots, choose_misses), FileStore for the disk tier, the one-call forward over device-expert-cache's ExpertCache under recent residency, expert-tensors' BundleStore, host-expert-tier's CpuTier behind heterogeneous-expert-dispatch's DeviceDispatch and grouped-experts' kernel (KernelRoutes); the cache's memory through the device's memory (crit_plugins.memory: the cache is an elastic range and a giver, filled once Core says the load is over) and the device's step frames (Core's: the device keeps the run's headroom and gives a prompt step the room its chunk was measured to take, the cache giving and growing back) or a KV pool's spare bytes and idle pages; route recording, routing profiles and a one-line diagnosis. code/bench.py runs the plugin alone on a store file and a recorded trace. No arithmetic of its own: every row is grouped-experts' kernel or the CPU tier's declared order.",
+  "implementation_scope": "ExpertOffload (code/offload.py): the decision tree (code/decide.py), the stores (expert_store.BundleStore, opened by expert-tensors, and file_store.FileStore for the disk tier), the stored formats (code/formats.py), the one-call forward over the device cache (expert_cache.ExpertCache) under a residency (code/device_residency.py), the CPU tier (cpu_tier.CpuTier) behind the in-stream dispatch (device_dispatch.DeviceDispatch) and grouped-experts' kernel (KernelRoutes); the cache's memory through the device's memory (crit_plugins.memory: the cache is an elastic range and a giver, filled once Core says the load is over) and the device's step frames (Core's: the device keeps the run's headroom and gives a prompt step the room its chunk was measured to take, the cache giving and growing back) or a KV pool's spare bytes and idle pages; route recording, routing profiles and a one-line diagnosis. code/bench.py runs the plugin alone on a store file and a recorded trace. No arithmetic of its own: every row is grouped-experts' kernel or the CPU tier's declared order.",
   "agent_guidance": {
     "use_when": "The routed experts do not all fit on the device beside the model's weights and the KV cache at the required context (recon's placement scenario sparse_device_host or sparse_device_host_disk), or the engine should not care whether they fit: it places them by itself",
     "avoid_when": "A model without routed experts; an engine that must place experts by a rule of its own the decision tree does not take (pin it with the tier and misses options first)",
@@ -36,7 +36,7 @@
   "code_files": [
     {
       "path": "inference/techniques/experts/expert-offload/code/offload.py",
-      "purpose": "ExpertOffload, the decision tree, the cache's memory through Core's step frames, FileStore and the diagnosis"
+      "purpose": "ExpertOffload: the tier, the cache's memory through Core's step frames, the routed layer"
     },
     {
       "path": "inference/techniques/experts/expert-offload/code/bench.py",
@@ -45,6 +45,102 @@
     {
       "path": "inference/techniques/experts/expert-offload/code/gguf_experts.py",
       "purpose": "Experts a GGUF checkpoint stores (format gguf): the slot layout of each layer's formats (wider layers in pieces, kept whole on the device), the bundles, gguf-rows over the slots (GgufRoutes, prompt chunks on its grouped GEMM) and the CPU tier in its declared order (GgufCpuTier)"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/expert_cache.py",
+      "purpose": "ExpertCache: the slots on the device, each layer's plan, the misses' copies, a prompt chunk's staging ring, the slots a KV pool lends, and the residency policies"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/device_directory.py",
+      "purpose": "The cache's directory in device tensors: plans, fills and host-driven changes, through crit's kernel expert-directory (native.py) or in torch"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/device_cache.py",
+      "purpose": "The directory's rule on the host, which the device's plans are held to"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/recent_residency.py",
+      "purpose": "Recent residency's rule on the host, with the expected-uses victims"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/ranked_residency.py",
+      "purpose": "Ranked residency's rule on the host"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/trace_replay.py",
+      "purpose": "A recorded trace replayed under a policy at other cache sizes and copy budgets (crit plugins offload --trace)"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/residency_profile.py",
+      "purpose": "Residency profiles: the experts a cache holds before its first request, built from routes and checked on held-out ones"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/corpus.py",
+      "purpose": "The text a profile's routes are recorded on (corpus.json)"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/expert_store.py",
+      "purpose": "BundleStore: every expert's bundle in host memory the device reads, with its file, and the CSF scale encoding"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/cpu_tier.py",
+      "purpose": "CpuTier: a layer's missed routes computed on the host's pool (host_tier.cpp, tier_capi.cpp) in host-expert-arithmetic's declared order"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/cpu_bundles.py",
+      "purpose": "The bundles the CPU tier reads"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/device_dispatch.py",
+      "purpose": "DeviceDispatch: the CPU tier's routes posted and joined inside the CUDA stream, and the device's rows (KernelRoutes)"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/decide.py",
+      "purpose": "The decisions made from numbers alone: tier, slots, who serves a miss, the diagnosis line"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/native.py",
+      "purpose": "Loads the expert-directory kernel, once a process"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/host_tier.h",
+      "purpose": "The CPU tier's interface: experts, posted routes, joins"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/host_tier.cpp",
+      "purpose": "The CPU tier: a pool of the host's threads over host-expert-arithmetic's rows"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/tier_capi.cpp",
+      "purpose": "The CPU tier's C interface, which native.py loads"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/formats.py",
+      "purpose": "The formats experts are stored in, one interface: bundles, the device's rows, the CPU tier"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/device_residency.py",
+      "purpose": "What the cache keeps, one interface: the clock, recent and ranked residency on the device"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/file_store.py",
+      "purpose": "FileStore: the disk tier's file and the host tier before it"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/file_exchange.py",
+      "purpose": "Exchange: the disk tier's decode misses inside the device's stream, over one of the host's handoffs"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/file_tier.cpp",
+      "purpose": "The disk tier's rows of host memory, its reads of the file and the job that serves a layer's misses"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/store_files.py",
+      "purpose": "Where a store file is kept between loads and what names it"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/pricing.py",
+      "purpose": "What a missed expert costs on the CPU tier and over the link, measured at open()"
     }
   ],
   "requires": {
@@ -60,12 +156,10 @@
     "core_boundary": "A plugin of the experts slot. Core tells it of the steps it ends (end_step) and frames every step with the device's memory and its captured rounds find it in its slot; the cache is an elastic range and a giver of the device's memory (crit_plugins.memory), which Core tells when the load is over"
   },
   "dependencies": [
-    "device-expert-cache",
-    "expert-tensors' BundleStore",
-    "host-expert-tier",
-    "heterogeneous-expert-dispatch",
-    "grouped-experts kernel",
-    "expert-streamed-prefill's reference block"
+    "expert-tensors (the expert_source slot, which opens the bundle store)",
+    "host-expert-arithmetic's integer rows",
+    "crit's kernels grouped-experts, expert-directory, cpu-routes and gguf-rows",
+    "experts-reference's block"
   ],
   "symbols": [
     "ExpertOffload",
@@ -79,18 +173,10 @@
     "bench.prompt"
   ],
   "interactions": [
-    "device-expert-cache",
-    "host-expert-tier",
-    "heterogeneous-expert-dispatch",
-    "grouped-experts",
-    "ssd-expert-materialization",
-    "expert-streamed-prefill"
+    "grouped-experts"
   ],
   "techniques": [
-    "expert-offload",
-    "device-expert-cache",
-    "host-expert-tier",
-    "heterogeneous-expert-dispatch"
+    "expert-offload"
   ],
   "validation": {
     "host": "Plugin tests: the host form is the reference bit for bit; the decision tree's tier, slots and miss path on given sizes; what a prompt step's memory follows; the diagnosis",

@@ -1,8 +1,37 @@
-# The host's handoffs: in-stream host work
+# The host
 
-Core's host (`crit_plugins.host`, [docs/PLUGINS.md](../../../../../docs/PLUGINS.md#the-host)) gives every plugin the
-process's cores, its one worker pool and the handoffs described here: this page is the handoffs' protocol. Core's
-host memory admission is [memory.py](memory.py).
+`crit_plugins.host` ([docs/PLUGINS.md](../../../../../docs/PLUGINS.md#the-host)) is the one owner of an engine's CPU
+work: which core does what, every thread, and the work the host does inside a device's stream. Core's host memory
+admission is [memory.py](memory.py), and [mapped.py](mapped.py) is the host memory a device reads: anonymous memory or a
+file's pages, registered with the device's runtime, with the device address and the tensors over it.
+
+## Whose thread runs where
+
+| Work | Call | Where it runs |
+| --- | --- | --- |
+| A batch a step waits for | `pool().run(tasks, fn)`, `pool().native` ([pool.h](pool.h)) | one pinned worker on every core but the first, and the caller |
+| A job the device posts | `handoff(...)` | the service thread, on the first core |
+| Work that computes beside the engine: packing, compiling, writing a cache | `background(owner, name, threads)` ([lanes.py](lanes.py)) | any CPU; while a batch or a job runs, the first core's other hardware threads |
+| Reads a step or a load waits for | `readers(owner, name, depth)`, `reads(owner, path)` for one large file | any CPU: these threads wait in the kernel |
+| A thread of a plugin's native code | `native_threads`, with `ThreadsRef` and `Helper` of [threads.h](threads.h) | as its role says, `background` or `reads` |
+| torch's own threads | none: the plan sets their number | one a physical core |
+
+A lane takes one task after another (`submit`, `map`), a loop for as long as it lasts (`serve`) or a single task its
+thread ends with (`once`), and each returns a `Future`. Tasks run under the policy of the engine that submitted them.
+A lane that computes yields by itself: the batch or job that starts moves the lane's threads off the workers' cores, and
+they come back 50 ms after the last one. Moving threads needs Linux; elsewhere the lanes run unmoved.
+
+`tests/test_systems.py` fails for a plugin, model plugin or template that starts a thread, makes a pool, sets
+torch's thread count or pins a core in any other way, and names the call to use.
+
+## What a piece of CPU work costs
+
+`price(device, ways)` ([price.py](price.py)) times whole ways of doing one piece of a step's work on the device's stream,
+in turns and with the device busy: a job computed while the device does the layer's other work costs its post and its read
+alone, which no timing of the CPU shows. A plugin that chooses between the CPU and another way prices both and settles
+the choice through [`crit_plugins.decisions`](../../../../../docs/PLUGINS.md#measured-decisions).
+
+## Handoffs: host work inside a stream
 
 Run host work in the middle of a CUDA stream, including a captured graph, without a host round trip on the
 decision path: a device kernel posts a job into mapped pinned memory, a host service thread runs it, and the
@@ -12,7 +41,7 @@ host-issued copies that the device decides on mid-graph all fit this shape. Core
 capturable waits chosen by measurement, an eager fallback, release and failure handling) served by the process's one
 service thread.
 
-## When to use it
+### When to use it
 
 Use it when a graph-captured step needs work only the host can do, and the device decides at run time what
 that work is (which experts missed, which rows to fetch). Without it the engine splits the graph at
@@ -20,7 +49,7 @@ every such point and synchronizes. Don't use it when the host work is known befo
 launch (enqueue it ahead), when the work fits on the device, or when the join would come right after the post
 with nothing for the device to do meanwhile and the measured join cost exceeds the work it moves.
 
-## How it works
+### How it works
 
 Each slot has three words and a payload in mapped pinned memory. Per job:
 
@@ -58,7 +87,7 @@ answered at once with `status = failed`, and the handler is never called again. 
 doorbells in any order, so slices of one layer, out-of-order posts and windows aborted between post and join
 never desynchronize it. After an aborted window, call `rearm()` before the next one.
 
-## What Core's host supplies
+### What Core's host supplies
 
 | File | Supplies |
 | --- | --- |
@@ -66,7 +95,7 @@ never desynchronize it. After an aborted window, call `rearm()` before the next 
 | [`handoff.h`](handoff.h), [`handoff.cu`](handoff.cu) | `Handoff` over mapped bytes (`MappedRegion`, `region_bytes`): slots, the stream operations, `release`, `rearm`, terminal failure; `Service`, the one thread a process that answers every handoff's doorbells; `probe_joins` and `measure_joins` with `JoinCosts::choice()`. Driver entry points are resolved through the runtime, so nothing links the driver library. Built at first use for the device's architecture (`crit_plugins.native`) |
 | [`handoff_device.cuh`](handoff_device.cuh) | `DeviceSlot`, `post_job`, `skip_job`, `read_result`, `read_status` for posting and reading from a plugin's own kernels (`crit_plugins.host.INCLUDE` is its folder) |
 
-## What a plugin supplies
+### What a plugin supplies
 
 - **The payload layout and the handler**, a C function of its host library that runs on the service thread. A
   handler that fans out runs its batches on the host's worker pool (`crit_plugins.host`'s `pool().native`), of
@@ -88,7 +117,7 @@ generation at the top of its loop can see the next job already posted, wait for 
 pool waiting at the next barrier while the device waits on the reply. Pass the generation into every barrier
 rather than reading it there.
 
-## Adapting it
+### Adapting it
 
 Preserve the device-side reset of `done` before `ready`, the system fence between the payload and the
 doorbell, the host writing `status` before `done`, one outstanding job per slot, the device answering skipped
@@ -96,18 +125,16 @@ slots itself, terminal failure answering, and `rearm()` only after the joining s
 change the number of slots, the payload layout, posting from a stream operation or a kernel, and the handler's
 threading. A different join is fine if it waits for the same word.
 
-With [heterogeneous expert dispatch](../../../../techniques/experts/heterogeneous-expert-dispatch/README.md), the device's plan decides
-which misses the host computes and posts them. The host share comes from the measured split, and the host must
-use the device's arithmetic, as that entry's exact split states. Then the
-[contribution](../../../../techniques/experts/async-expert-contributions/README.md) rules apply to a join inside the stream: every route
-occurrence is answered before the sum, sources stay owned until the host has read them, and a failed or
-released answer discards the result instead of publishing a partial one.
+[Expert offloading](../../../../techniques/experts/expert-offload/README.md) is a user of it: the cache's plan decides on
+the device which misses the host computes, and posts them. The host uses the device's arithmetic. Every route is answered
+before the sum, the sources stay owned until the host has read them, and a failed or released answer discards the result
+instead of publishing a partial one.
 
-## Costs and validation
+### Costs and validation
 
 A post costs a few device writes and two system fences. The join costs what `measure_joins` reports, and that
-depends on the platform. The service thread spins while jobs arrive and backs off to short sleeps 2 ms after
-the last one; Core's plan gives it the first physical core, and the pool's workers the others. For scale only: on one RTX 5090 (driver 596.49, CUDA 13.1), with native
+depends on the platform. The service thread spins while jobs arrive and backs off to short sleeps 20 ms after
+the last one, because a short sleep can last milliseconds under a virtual machine and the device waits for all of it; Core's plan gives it the first physical core, and the pool's workers the others. For scale only: on one RTX 5090 (driver 596.49, CUDA 13.1), with native
 Windows and with WSL2, the fixture measured post plus join at 37-41 µs with `stream_wait` and 2.7-2.8 µs with
 `device_poll`. A separate probe showed the stream wait's extra 50-60 µs stays even when the word is already
 set and does not hide behind longer device work. On that machine, a join per layer favours the poll kernel. In

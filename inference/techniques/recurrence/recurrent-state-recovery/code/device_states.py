@@ -52,6 +52,7 @@ import itertools
 import math
 import time
 
+from crit_plugins.arithmetic import ALONE, CALL, kept
 from crit_plugins.device import PREFILL, StepBatch, capturing
 
 STASH, CHECKPOINTS, RECOMPUTE, FINAL, FLUSH = 0, 1, 2, 3, 4   # recurrent-scans' row kinds
@@ -279,8 +280,8 @@ class StatePool:
         for slot in [s for s, held in self.bound.items() if held == sequence]:
             self.unbind(slot)
         heapq.heappush(self.free, i)
-        for kept in (self.last, self.finals, self.final_windows, self.final_units):
-            kept.pop(sequence, None)
+        for held in (self.last, self.finals, self.final_windows, self.final_units):
+            held.pop(sequence, None)
         if self.elastic is not None:   # what lies past the highest open sequence goes back, one sequence's room kept
             # A free unit that holds another sequence's prompt row's final states till its accept (final_units)
             # stays backed: its accept copies them from there. With no sequence open the room kept is the one past
@@ -721,7 +722,7 @@ def prompt_exactness(prompts):
     if not prompts:
         return {}
     chunked = any(pool["chunked"] is not None and pool.get("decode") != "chunk" for pool in prompts)
-    return {"decode": "row-exact", "prompt": "repeatable" if chunked else "exact"}
+    return kept(ALONE, CALL if chunked else ALONE)
 
 
 STANDARD = {"epsilon": 1e-6, "normalize_keys": True, "normalize_queries": True}   # the models' normalization

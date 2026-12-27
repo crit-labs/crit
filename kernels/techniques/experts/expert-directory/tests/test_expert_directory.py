@@ -4,7 +4,7 @@ nothing for no copies), from mapped host memory too, a range of a longer job lis
 too and with the range's first and count changed between replays, and refuses what it cannot copy; a plan of a fresh
 directory admits the routed experts in route order into the clock's slots and lists their copies. The plans themselves are checked against
 device_cache.LayerDirectory, plan for plan with the clock, the admission limits, prompt rings and recent residency, by
-device-expert-cache's tests (tests/test_device.py)."""
+expert-offload's tests (tests/test_cache.py)."""
 import pytest
 import torch
 
@@ -170,3 +170,80 @@ def test_a_fill_refuses_a_bundle_or_vector_it_cannot_copy():
     odd = torch.zeros(2, 200, dtype=torch.uint8, device=dev)
     with pytest.raises(RuntimeError):
         ed.fill(store_of(2, 200), odd, jobs, count, 0, 16, torch.empty(0, **i32))
+
+
+def test_an_exchange_swaps_slots_and_host_rows_as_the_host_answers():
+    """post and exchange over one of the host's handoffs, eager and in a replayed graph: the job lists each copy's key
+    and the key its slot held, the rows the host names go up and the slots' old bundles come down into them; a slot that
+    held nothing leaves the row alone, no copies is no job, and a host that fails leaves every slot and says so."""
+    import ctypes
+    from crit_plugins.host import current, mapped
+    rows, pitch, bundle, capacity, seen, answer = 5, 8192, 4096 + 48, 6, [], {"rows": [3, 0, 4], "code": 0}
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p,
+                      ctypes.c_uint64)
+    def serve(context, slot, payload, nbytes, error, error_bytes):
+        words = (ctypes.c_int32 * (4 + 3 * capacity)).from_address(payload)
+        n = words[0]
+        seen.append((n, words[1], list(words[4:4 + n]), list(words[4 + capacity:4 + capacity + n])))
+        words[4 + 2 * capacity:4 + 2 * capacity + n] = answer["rows"][:n]
+        return answer["code"]
+    memory = mapped.map_anonymous(rows * pitch)
+    host = mapped.device_tensor(mapped.register(memory.address, memory.size), memory.size, dev).view(rows, pitch)
+    view = mapped.host_tensor(memory.address, memory.size).view(rows, pitch)
+    box = current().handoff(dev, "test", "exchange", 1, ed.job_bytes(capacity),
+                            ctypes.cast(serve, ctypes.c_void_p).value)
+    try:
+        store, state = torch.zeros(7, bundle, dtype=torch.uint8, device=dev), torch.zeros(4, **i32)
+        prior = torch.tensor([10, 11, 12, 13, -1, 15, 16, -1], **i32)
+        jobs, count = jobs_of([(20, 2), (21, 4), (22, 6)])
+
+        def step():
+            ed.post(box.words(0), capacity, jobs, count, prior)
+            box.join(0)
+            ed.exchange(box.words(0), capacity, host, store, jobs, count, prior, state, 3)
+
+        def fresh(seed):
+            g = torch.Generator().manual_seed(seed)
+            a = torch.randint(0, 256, (rows, pitch), dtype=torch.uint8, generator=g)
+            b = torch.randint(0, 256, (7, bundle), dtype=torch.uint8, generator=g)
+            view.copy_(a)
+            store.copy_(b)
+            torch.cuda.synchronize()
+            return a, b
+
+        def check(a, b, pairs, held):
+            torch.cuda.synchronize()
+            for slot, row in pairs:
+                a_row = a[row, :bundle].clone()
+                if held[slot] >= 0:
+                    a[row, :bundle] = b[slot]
+                b[slot] = a_row
+            assert torch.equal(store.cpu(), b) and torch.equal(view, a)
+        held = prior.tolist()
+        a, b = fresh(1)
+        step()
+        check(a, b, [(2, 3), (4, 0), (6, 4)], held)
+        assert seen == [(3, capacity, [20, 21, 22], [12, -1, 16])]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step()
+        for seed, pairs, answered in ((2, [(30, 1), (31, 0)], [2, 1]), (3, [(9, 5)], [0]), (4, [], [])):
+            a, b = fresh(seed)
+            jobs[:len(pairs)] = torch.tensor(pairs, **i32).view(-1, 2)
+            count.fill_(len(pairs))
+            answer["rows"], before = answered, len(seen)
+            graph.replay()
+            check(a, b, [(slot, row) for (_, slot), row in zip(pairs, answered)], held)
+            assert len(seen) == before + bool(pairs)
+        assert state.tolist() == [0, 0, 0, 0]
+        a, b = fresh(5)
+        count.fill_(1)
+        answer.update(rows=[1], code=1)
+        graph.replay()
+        check(a, b, [], held)
+        assert state.tolist() == [0, 0, 4, 0] and box.failed()
+    finally:
+        box.close()
+        mapped.unregister(memory.address)
+        memory.close()

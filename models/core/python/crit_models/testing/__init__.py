@@ -74,6 +74,31 @@ def engine_device():
                                                       else "cpu")
 
 
+def looped(family, model_type, stack, **config):
+    """A reference model of a looped architecture transformers lacks: transformers' `family`ForCausalLM ("Llama") of
+    `config`, saved as model_type `model_type`, whose decoder runs as stack(model, x, layer) says: `model` the decoder
+    (its layers, norm and config), x the embedding rows, layer(block, x, mask=None) a decoder layer over them under
+    the causal mask (or a mask of the caller's, True where a token reads a position); it returns the rows the head
+    reads. No cache: a text's logits are one pass over it."""
+    made = type(f"Looped{family}Config", (getattr(transformers, f"{family}Config"),), {"model_type": model_type})
+    model = getattr(transformers, f"{family}ForCausalLM")(made(**config))
+    decoder = model.model
+
+    def forward(ids):
+        x, at = decoder.embed_tokens(ids), torch.arange(ids.shape[1], device=ids.device)[None]
+        causal = torch.ones(ids.shape[1], ids.shape[1], dtype=torch.bool, device=ids.device).tril()
+        given = {"position_ids": at, "position_embeddings": decoder.rotary_emb(x, at)}
+
+        def layer(block, x, mask=None):
+            seen = causal if mask is None else mask
+            bias = torch.zeros(seen.shape, dtype=x.dtype, device=x.device).masked_fill(~seen, torch.finfo(x.dtype).min)
+            found = block(x, attention_mask=bias[None, None], **given)
+            return found[0] if isinstance(found, tuple) else found
+        return transformers.modeling_outputs.CausalLMOutputWithPast(logits=model.lm_head(stack(decoder, x, layer)))
+    model.forward = forward
+    return model
+
+
 class Manifest(PluginTestCase):
     """What a model plugin's folder says, checked on the host without a checkpoint: a class names the plugin's
     folder (plugin) and gets these."""
@@ -474,16 +499,8 @@ GGUF_USE = {**USE, "projections": "gguf-projections"}
 
 
 def _name_rules(entries):
-    """[(pattern, replacement)] of a layout's names rules ([pattern, replacement] or [pattern, replacement, shift]: the
-    first group's number shifted), as the models core's checkpoint applies them."""
-    import re
-
-    def rule(entry):
-        pattern, replacement = re.compile(entry[0]), entry[1]
-        if len(entry) < 3:
-            return pattern, replacement
-        shift = int(entry[2])
-        return pattern, lambda m: m.expand(replacement.replace("\\1", str(int(m.group(1)) + shift)))
+    """[(pattern, replacement)] of a layout's names rules, as the models core's checkpoint applies them."""
+    from crit_models.names import rule
     return [rule(entry) for entry in entries]
 
 

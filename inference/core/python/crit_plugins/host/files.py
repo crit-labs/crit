@@ -25,7 +25,6 @@ array, a memoryview of a tensor's bytes).
 write_memory(path, address, size) is the way out: memory the caller holds written to a file past the page cache.
 """
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 import errno
 import mmap
 import os
@@ -252,7 +251,10 @@ class FileReads:
             raise ValueError("a queue depth of 1 or more")
         self.depth, self.direct = int(depth), bool(direct)
         self._local, self._handles, self._lock = threading.local(), set(), threading.Lock()
-        self._threads = ThreadPoolExecutor(self.depth - 1, thread_name_prefix="crit-read") if self.depth > 1 else None
+        self._threads = None
+        if self.depth > 1:
+            from . import current
+            self._threads = current().readers("crit", "file-reads", self.depth - 1)
         self._counted = {"reads": 0, "bytes": 0}
         self.fallback = None
         self.closed = False

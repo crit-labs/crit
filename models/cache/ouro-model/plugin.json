@@ -1,0 +1,43 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "ouro-model",
+  "title": "The model plugin of Ouro checkpoints",
+  "description": "A decoder of grouped-query softmax attention and a SwiGLU MLP, each between two norms, whose whole stack runs total_ut_steps times over the same weights, the final norm after every pass, every pass with its own keys and values. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:ouro"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "captures:model",
+    "taps:hidden-states"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "sources": {
+    "core": "../../core/model-template"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "fused-norms",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create"
+}

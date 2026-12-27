@@ -10,6 +10,7 @@ stopped may still write to them.
 from contextlib import contextmanager
 import sys
 
+from . import events
 from ..records import utc_now
 from .records import file_sha, ident, now, read_json, safe_path, timestamp
 
@@ -28,7 +29,7 @@ def remaining(deadline_at):
 def unsealed(root, candidate_id, sealed=SEALED):
     """The candidate's folder; `sealed` is the error for a sealed candidate, which takes no new attempt."""
     folder = safe_path(root, f"candidates/{ident(candidate_id, 'candidate')}")
-    if (folder / "seal.json").exists():
+    if events.sealed(folder):
         raise ValueError(sealed)
     return folder
 

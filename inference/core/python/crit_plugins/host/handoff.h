@@ -140,10 +140,14 @@ private:
 class Service {
 public:
     using Pin = int (*)(int cpu);   // pins the calling thread (the pool's crit_host_pin_thread)
+    using Claim = void (*)();       // the cores are needed: a job came (threads.h's crit_host_claim_cores)
     static Service& instance();
     // job_budget: the longest a job may run before its handoff fails (zero or less: no watch).
     void configure(int cpu, Pin pin, std::chrono::microseconds idle_after, std::chrono::microseconds idle_sleep,
-                   std::chrono::milliseconds job_budget = std::chrono::milliseconds(20000));
+                   std::chrono::milliseconds job_budget = std::chrono::milliseconds(20000), Claim claim = nullptr);
+    void claim() const noexcept {
+        if(const Claim c = claim_.load(std::memory_order_acquire)) c();
+    }
     void add(Handoff*);
     void remove(Handoff*);   // returns once no pass reads the handoff: a job that never returns blocks here
     ~Service();
@@ -158,7 +162,8 @@ private:
     std::shared_ptr<std::atomic<bool>> stop_;   // the running thread's own: a thread that follows it has another
     std::atomic<int> waiting_{0}, cpu_{-1};
     std::atomic<Pin> pin_{nullptr};
-    std::atomic<std::int64_t> idle_after_us_{2000}, idle_sleep_us_{50}, job_budget_ms_{20000};
+    std::atomic<Claim> claim_{nullptr};
+    std::atomic<std::int64_t> idle_after_us_{20000}, idle_sleep_us_{50}, job_budget_ms_{20000};
     std::mutex watch_mutex_;      // watched_ and watch_stop_; never held with mutex_, which a running job's pass holds
     std::condition_variable watch_wake_;
     std::vector<Handoff*> watched_;

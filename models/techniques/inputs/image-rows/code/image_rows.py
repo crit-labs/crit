@@ -2,6 +2,8 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `image_rows` and
 composes the input block image-rows a layout names under `images` (README.md)."""
+from crit_plugins.arithmetic import ALONE, kept
+
 from ..template.blocks import _tensor
 from .pixels import prepared, processor_config
 
@@ -152,7 +154,7 @@ class ImageRows:
         """The level of the rows it computes itself (crit_plugins.exactness): prompt rows only, each image alone in
         one way whatever the prompt's chunks or the rows beside it, so an image's rows have the bits of any other
         computation of them."""
-        return {"decode": None, "prompt": "exact"}
+        return {**kept(ALONE, ALONE), "decode": None}
 
     def facts(self):
         return {"rows": self.most, "patch": int(self.settings["patch_size"]), "kernel": self.kernel,

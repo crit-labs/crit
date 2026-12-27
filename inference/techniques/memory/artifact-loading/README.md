@@ -116,9 +116,8 @@ all physical readers settle, and publish only successfully copied content. Strea
 mapped, aligned or batched reads may replace the whole-region read if they preserve the
 admitted subrange, digest and lifetimes; a content cache can amortize verification with
 an explicit identity and invalidation rule.
-[File-backed expert materialization](../../experts/ssd-expert-materialization/README.md) adds
-demand and read-ahead, and [quantized projections](../../projections/quantized-projections/README.md)
-interpret a representation; neither may guess format from size. Package provenance
+[Quantized projections](../../projections/quantized-projections/README.md)
+interpret a representation; they may not guess format from size. Package provenance
 belongs to the [construction coordinator](../../../../docs/RUN_RECORDS.md).
 
 ## Costs and validation

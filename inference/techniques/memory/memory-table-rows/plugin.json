@@ -46,8 +46,7 @@
     }
   },
   "sources": {
-    "rows": "../lookup-table-rows/code",
-    "memory": "../../experts/device-expert-cache/code"
+    "rows": "../lookup-table-rows/code"
   },
   "entry": "plugin.py:create",
   "test_with": [

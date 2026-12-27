@@ -15,9 +15,17 @@ A key's tensors are one safetensors file in the load's cache folder, entered in 
 (crit_plugins.disk_cache). They are read through the load's reader (LoadContext.reads), which takes the file's place
 for what the tensors were made from, so already the next start reads them ahead. One thread writes the files of all
 plugins while the load goes on. report() says how many each plugin found and kept, and why others were not.
+
+A file whose layout is the plugin's (a store the device reads in place, a table's rows) is a File under
+`context.cache`, entered in the same ledger:
+
+    file = File(path, beside=[index])                     # path names what the bytes depend on, as a key does
+    if not file.held():                                   # whole here since an earlier start
+        kept, why = file.write(nbytes, fill)              # fill(file, index), which then become the files
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 
@@ -140,6 +148,67 @@ class Prepared:
         with self._changed:
             counts = self._counts.setdefault(owner, {})
             counts[how] = counts.get(how, 0) + files
+
+
+class File:
+    """A file of a plugin's own layout, kept for later starts: `path` with the files `beside` it (an index), all in the
+    machine's ledger (crit_plugins.disk_cache) as one."""
+
+    def __init__(self, path, beside=()):
+        self.path, self.beside = Path(path), [Path(other) for other in beside]
+
+    def held(self):
+        """Whether every file is there; they count as used now."""
+        if not all(path.is_file() for path in (self.path, *self.beside)):
+            return False
+        disk_cache.touch(self.path, self.beside)
+        return True
+
+    def room(self, nbytes):
+        """(True, None) once the machine has room for `nbytes` of them and the ledger lists them, else (False, why):
+        for a file its plugin fills in place (opened()). drop() where it stays unfinished."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        return disk_cache.admit(self.path, nbytes, self.beside)
+
+    def opened(self, nbytes, fresh=False):
+        """A descriptor of the file at `nbytes`, read and written in place (fresh: emptied first), the caller's to
+        close: a store too large to write twice, whose index says when it is whole."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | (os.O_TRUNC if fresh else 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(self.path, flags, 0o644)
+        os.ftruncate(fd, nbytes)
+        return fd
+
+    def write(self, nbytes, fill):
+        """(True, None) once fill(file, *beside) wrote them, `nbytes` together, to binary files that then became the
+        kept ones, else (False, why). What fill() raises is raised here, and leaves no file."""
+        kept, why = self.room(nbytes)
+        if not kept:
+            return False, why
+        paths = (self.path, *self.beside)
+        parts = [path.with_name(f"{path.name}.{os.getpid()}.part") for path in paths]
+        files = []
+        try:
+            try:
+                files += [open(part, "wb") for part in parts]
+                fill(*files)
+            finally:
+                for file in files:
+                    file.close()
+            for part, path in zip(parts, paths):
+                os.replace(part, path)
+        except BaseException:
+            for part in parts:
+                part.unlink(missing_ok=True)
+            self.drop()
+            raise
+        return True, None
+
+    def drop(self):
+        """The files go, from the disk and the ledger."""
+        disk_cache.forget(self.path)
+        for path in (self.path, *self.beside):
+            path.unlink(missing_ok=True)
 
 
 def _bytes(tensor):

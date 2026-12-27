@@ -2,7 +2,7 @@
 served through crit serve under a check attempt with its routing plugin's route recording on (the plugin in its
 selection that declares the options record_routes and trace_path, as expert-offload does), every prompt of the corpus
 answered once, and the engine closed, which writes the trace. The trace is what `crit plugins offload --trace`
-replays and a residency profile is built from (device-expert-cache's residency_profile).
+replays and a residency profile is built from (expert-offload's residency_profile).
 
 A content-dependent choice is tuned on a corpus unrelated to Eval (AGENTS.md): general prose, how-tos and code in
 several languages, never Eval's prompts, continuations or held-out texts. The corpus is a JSON list whose items are

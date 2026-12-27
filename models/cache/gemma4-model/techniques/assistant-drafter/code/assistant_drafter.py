@@ -165,8 +165,8 @@ class AssistantHead:
 
         def attend(i, q):
             target = self.per[i]["target"]
-            if callable(getattr(target, "read", None)):   # a target block that keeps its own rows (shared KV)
-                return target.read(q, self.batch)
+            if callable(getattr(target, "read_kept", None)):   # a block that keeps its own rows (shared KV)
+                return target.read_kept(q, self.batch)
             extra = {"sliding": target.window} if target.window else {}
             return m.attention.forward(target.layer, q, m.pools[target.pool], self.batch, scale=1.0, **extra)
 

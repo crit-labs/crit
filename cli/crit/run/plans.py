@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import ladder
+from . import events, ladder
 from .records import (digest, file_sha, header, ident, keys, load_run, now, number,
                       quality_mode, quality_terms, read_json, record, safe_path, text)
 
@@ -1828,12 +1828,11 @@ def _check_stale_rejections(plan):
 
 
 # Where recon's placement prices misses computed on the CPU (alone or split with the link) below misses
-# copied over the link, candidate 1 starts with the CPU expert tier (expert-offload, which decides it itself, or the
-# tier on its own), or the plan names the measurement that rejects it. Only a price the probe measured asks it: a
+# copied over the link, candidate 1 starts with the CPU expert tier (expert-offload, which decides it
+# itself), or the plan names the measurement that rejects it. Only a price the probe measured asks it: a
 # probe without the CPU expert lane prices the CPU at host memory's read rate and, without the turn to the host, at no
 # turn a layer, so its CPU floors are lower bounds, not a win over the link.
-CPU_TIER ="inference:host-expert-tier"
-CPU_TIER_PROVIDERS = ("inference:expert-offload", CPU_TIER)
+CPU_TIER = "inference:expert-offload"
 CPU_TIER_GAP = "placement:cpu"
 
 
@@ -1862,13 +1861,13 @@ def _check_cpu_tier(plan):
     if floors is None:
         return
     plan.inputs["cpu_tier"] = {"floors_ms": floors}
-    if any(lever.get("provider", "").startswith(CPU_TIER_PROVIDERS) for lever in plan.data["levers"]):
+    if any(lever.get("provider", "").startswith(CPU_TIER) for lever in plan.data["levers"]):
         return
     rejected = next((row for row in plan.data["gaps"] if row["gap"] == CPU_TIER_GAP), None)
     if rejected is None or rejected["answer"] != "rejected" or "evidence" not in rejected:
         raise ValueError("recon's placement prices misses computed on the CPU below misses copied over the link "
                          f"(plain-pass floors {floors} ms): candidate 1 starts with the CPU expert tier. Add a lever "
-                         f"(speed or requirement) with provider 'inference:expert-offload' (or {CPU_TIER!r}), or a gaps entry {{\"kpi\": \"decode\", "
+                         f"(speed or requirement) with provider {CPU_TIER!r}, or a gaps entry {{\"kpi\": \"decode\", "
                          f"\"gap\": \"{CPU_TIER_GAP}\", \"answer\": \"rejected\", \"evidence\": <a measurement in the "
                          "run>, \"detail\": ...} with the layer times that reject it on this machine")
     plan.inputs["cpu_tier"]["rejection"] = _evidence_file(plan.root, rejected["evidence"], f"gaps entry {CPU_TIER_GAP}")
@@ -2129,7 +2128,7 @@ def check_link(root, run, plan_id, parent):
         if linked in ladder.counted(root):
             raise ValueError(f"{plan_id} is already linked to {linked}, which is on the candidate ladder: record a "
                              "new plan")
-        if not (safe_path(root, f"candidates/{linked}") / "seal.json").is_file():
+        if not events.sealed(safe_path(root, f"candidates/{linked}")):
             raise ValueError(f"{plan_id} built {linked}, a draft that has not reached the candidate ladder: seal it "
                              f"with what stopped it (crit run ... seal --candidate {linked} --lifecycle build_failed "
                              "or check_failed --failure ...) before building its fix from the plan")

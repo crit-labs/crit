@@ -205,11 +205,12 @@ class LibraryTests(unittest.TestCase):
         techniques = {Path(m["folder"]).name for m in self.registry if (Path(m["folder"]) / "entry.json").is_file()}
         sourced = {Path(s["folder"]).parent.name for m in self.registry for s in m["sources"].values()
                    if Path(s["folder"]).parent.parent.parent == INFERENCE}
+        bases = {Path(m["folder"]).name for m in self.registry} - techniques   # a base plugin's own code is no entry
+        sourced -= bases
         self.assertEqual(set(ENGINE_SERVICES) & (techniques | sourced), set())
         self.assertEqual(sorted(techniques | sourced | set(ENGINE_SERVICES)), ENTRIES)
-        self.assertEqual(sorted(sourced - techniques), ["async-expert-contributions", "checkpoint-storage",
-                                                        "expert-streamed-prefill"])
-        self.assertEqual((len(techniques), len(ENTRIES)), (23, 29))
+        self.assertEqual(sorted(sourced - techniques), ["checkpoint-storage"])
+        self.assertEqual((len(techniques), len(ENTRIES)), (18, 22))
         self.assertEqual(list(INFERENCE.glob("*/*/plugins/*/plugin.json")), [])
 
 
@@ -294,29 +295,25 @@ class AddTests(unittest.TestCase):
         return inference, commit
 
     def test_an_update_copies_the_code_its_plugins_import_again(self):
-        add(self.dest, ["heterogeneous-expert-dispatch"])
-        stale = self.dest / SOURCES / "experts" / "host-expert-tier" / "code"
+        add(self.dest, ["expert-offload"])
+        stale = self.dest / SOURCES / "experts" / "host-expert-arithmetic" / "code"
         files = sorted(p for p in stale.rglob("*.py"))
         self.assertTrue(files)
         files[0].write_text("# a stale copy\n", encoding="utf-8")
-        report = add(self.dest, ["heterogeneous-expert-dispatch"], update=True)
-        self.assertIn(f"{SOURCES}/experts/host-expert-tier/code", report["sources"])
+        report = add(self.dest, ["expert-offload"], update=True)
+        self.assertIn(f"{SOURCES}/experts/host-expert-arithmetic/code", report["sources"])
         self.assertNotEqual(files[0].read_text(encoding="utf-8"), "# a stale copy\n")
 
     def test_added_plugins_bring_their_references_tests_and_code_and_pass_there(self):
-        report = add(self.dest, ["heterogeneous-expert-dispatch", "host-expert-arithmetic", "softmax-attention"])
+        report = add(self.dest, ["expert-offload", "host-expert-arithmetic", "softmax-attention"])
         added = dict(report["added"])
-        self.assertEqual(added["heterogeneous-expert-dispatch"], "named")
-        self.assertEqual(added["experts-reference"], "the reference of heterogeneous-expert-dispatch")
-        self.assertEqual(added["device-expert-cache"], "the tests of heterogeneous-expert-dispatch use it")
+        self.assertEqual(added["expert-offload"], "named")
+        self.assertEqual(added["experts-reference"], "the reference of expert-offload")
+        self.assertEqual(added["expert-tensors"], "the tests of expert-offload use it")
         self.assertEqual(added["quantized-projections"], "the reference of host-expert-arithmetic")
         self.assertEqual(added["projections-dense"], "the reference of quantized-projections")
-        self.assertEqual(added["attention-state"], "the tests of softmax-attention use it")
-        self.assertEqual(sorted(report["sources"]), [f"{SOURCES}/experts/async-expert-contributions/code",
-                                                     f"{SOURCES}/experts/expert-streamed-prefill/code",
-                                                     f"{SOURCES}/experts/grouped-experts/code",
-                                                     f"{SOURCES}/experts/host-expert-tier/code",
-                                                     f"{SOURCES}/memory/lookup-table-rows/code"])   # memory-table-rows' rows
+        self.assertEqual(added["attention-state"], "the tests of expert-offload use it")
+        self.assertEqual(sorted(report["sources"]), [f"{SOURCES}/experts/grouped-experts/code"])
         engine = Registry.discover(self.dest)
         self.assertEqual(set(engine.manifests), set(added))
         self.assertTrue((self.dest / "experts" / "host-expert-arithmetic" / "README.md").is_file())   # a technique comes whole
@@ -326,16 +323,14 @@ class AddTests(unittest.TestCase):
             return json.loads((self.dest / folder / "plugin.json").read_text(encoding="utf-8"))["sources"]
 
         lent = f"../../{SOURCES}/experts"   # code no plugin of the engine holds, at its place in the library
-        self.assertEqual(sources("experts/heterogeneous-expert-dispatch"), {
-            "dispatch": "code", "contributions": f"{lent}/async-expert-contributions/code",
-            "prefill": f"{lent}/expert-streamed-prefill/code", "tier": f"{lent}/host-expert-tier/code",
-            "arithmetic": "../host-expert-arithmetic/code", "quantized": "../../projections/quantized-projections/code",
-            "split": "../device-expert-cache/code",
-            "grouped": f"{lent}/grouped-experts/code"})
+        self.assertEqual(sources("experts/expert-offload"), {
+            "offload": "code", "arithmetic": "../host-expert-arithmetic/code",
+            "quantized": "../../projections/quantized-projections/code", "grouped": f"{lent}/grouped-experts/code",
+            "reference": "../experts-reference/code"})
         self.assertEqual(sources("experts/host-expert-arithmetic"), {
             "arithmetic": "code", "quantized": "../../projections/quantized-projections/code"})
         self.assertEqual(sources("attention/softmax-attention"), {"state": "../attention-state/code"})
-        self.assertEqual(sources("experts/experts-reference"), {"prefill": f"{lent}/expert-streamed-prefill/code"})
+        self.assertEqual(sources("experts/experts-reference"), {"reference": "code"})
         for manifest in engine:
             for source in manifest["sources"].values():
                 Path(source["folder"]).relative_to(self.dest.resolve())
@@ -514,12 +509,15 @@ class AddTests(unittest.TestCase):
         report = add(self.dest, ["draft-trees", "experts-reference"])
         # the model's: the finished model plugins whose layout has a draft layer (Gemma 4's: its companion), or whose
         # residual gives its running row (a published hidden-state drafter's taps), provide it
-        self.assertEqual(report["unmet"]["draft:head"], ["deepseek-v3-model", "gemma4-model", "glm5-next-model",
-                                                         "inkling2-loop-model", "llama-qwen3-model",
-                                                         "muse-glimmer-model", "nemochonk-model", "nemotron-h-model",
-                                                         "qwen3-5-model", "qwen4-exp-model"])
+        self.assertEqual(report["unmet"]["draft:head"], ["deepseek-v3-model", "dory-model", "gemma4-model",
+                                                         "glm5-4-model", "glm5-next-model",
+                                                         "inkling2-loop-model", "iquest-loopcoder-model",
+                                                         "llama-qwen3-model", "muse-glimmer-model",
+                                                         "nanbeige-model", "nemochonk-model",
+                                                         "nemotron-h-model", "ouro-model", "qwen3-5-model",
+                                                         "qwen4-exp-model"])
         self.assertNotIn("experts:source", report["unmet"])    # its tests bring expert-tensors
-        report = add(self.dest, ["heterogeneous-expert-dispatch"])
+        report = add(self.dest, ["expert-offload"])
         self.assertEqual(report["unmet"], {})
 
     def test_the_library_lists_what_fits_a_checkpoint_and_a_device(self):

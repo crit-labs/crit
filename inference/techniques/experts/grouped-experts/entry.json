@@ -18,7 +18,7 @@
     "engine_supplies": [
       "The router's ids and weights per token, and the model's own shared expert and residual",
       "Stored tensors per expert by role as the checkpoint keeps them (weight, scale, global_scale, input_scale), in crit's divisor convention for global and input scales",
-      "A residency cache's store and slot table where the experts do not all fit (expert_residency), filled with this plugin's pack()",
+      "A residency cache's store and slot table where the experts do not all fit (expert-offload), filled with this plugin's pack()",
       "The activations option: W4A16 everywhere, or each NVFP4 layer as its stored matrices declare (W4A4 where they carry input_scale, W4A16 where they do not), as the run's quality mode allows; the layer of each bundle it packs for a store"
     ],
     "preserve": [
@@ -77,10 +77,7 @@
     "quantize"
   ],
   "interactions": [
-    "expert-streamed-prefill",
-    "device-expert-cache",
-    "heterogeneous-expert-dispatch",
-    "host-expert-tier",
+    "expert-offload",
     "host-expert-arithmetic"
   ],
   "techniques": [

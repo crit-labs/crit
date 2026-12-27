@@ -8,43 +8,13 @@ inside, so a model can capture it in a CUDA graph with its decode step (the samp
 The law is device_law's, with every rule applied to every row (a neutral rule leaves the row as it is), so one captured
 sample serves any mix of greedy and sampled rows: candidates rank by (value descending, index ascending), greedy takes
 the first, a sampled row keeps exp((value - best) / temperature) through top_k, top_p and min_p, and Core's draw
-u = uniform(seed, position, stream) (Philox4x32-10, computed on the device bit for bit as sampling.py's) picks the
+u = uniform(seed, position, stream) (crit_core.draws, drawn as the rules are set and copied with them) picks the
 first kept token whose cumulative weight exceeds u times the kept weight (or, built with draw "race", sampling.race's
 pick: device_rounds.race_tokens over the kept prefix). A constrained row (an allowed set) is
 device_law's: it is never staged."""
 import torch
-import triton
-import triton.language as tl
 
-WORD = 0xFFFFFFFF
-
-
-@triton.jit(do_not_specialize=["n"])
-def _uniform_kernel(key_ptr, counter_ptr, out_ptr, n):
-    """Core's uniform(seed, position, stream) per row: key = seed (lo, hi), counter = (position lo, hi, stream, 0)."""
-    r = tl.program_id(0)
-    if r < n:
-        k0 = tl.load(key_ptr + 2 * r).to(tl.uint32)
-        k1 = tl.load(key_ptr + 2 * r + 1).to(tl.uint32)
-        c0 = tl.load(counter_ptr + 3 * r).to(tl.uint32)
-        c1 = tl.load(counter_ptr + 3 * r + 1).to(tl.uint32)
-        c2 = tl.load(counter_ptr + 3 * r + 2).to(tl.uint32)
-        c3 = (c0 * 0).to(tl.uint32)
-        m0 = (c0 * 0 + 0xD2511F53).to(tl.uint32)
-        m1 = (c0 * 0 + 0xCD9E8D57).to(tl.uint32)
-        w0 = (c0 * 0 + 0x9E3779B9).to(tl.uint32)
-        w1 = (c0 * 0 + 0xBB67AE85).to(tl.uint32)
-        for i in tl.static_range(10):
-            if i > 0:
-                k0 = k0 + w0
-                k1 = k1 + w1
-            hi0 = tl.umulhi(m0, c0)
-            lo0 = m0 * c0
-            hi1 = tl.umulhi(m1, c2)
-            lo1 = m1 * c2
-            c0, c1, c2, c3 = hi1 ^ c1 ^ k0, lo1, hi0 ^ c3 ^ k1, lo0
-        bits = (c0.to(tl.uint64) << 32 | c1.to(tl.uint64)) >> 11
-        tl.store(out_ptr + r, bits.to(tl.float64) * 1.1102230246251565e-16)
+from crit_core.draws import WORD, uniform
 
 
 class Staged:
@@ -55,11 +25,11 @@ class Staged:
             raise ValueError(f"draws are inverse and race, not {draw!r}")
         self.race = draw == "race"   # every staged row draws by the race (sampling.race), the sampler's option
         self.rows, self.device, self.count = int(rows), torch.device(device), 0
-        self.h_rules = torch.zeros(self.rows, 4, dtype=torch.float64, pin_memory=True)   # temperature, top_k, top_p, min_p
-        self.h_ints = torch.zeros(self.rows, 5, dtype=torch.int64, pin_memory=True)      # seed lo, hi, position lo, hi, stream
-        self.rules = torch.zeros(self.rows, 4, dtype=torch.float64, device=self.device)
+        # temperature, top_k, top_p, min_p and the draw; seed lo, hi, position lo, hi and stream
+        self.h_rules = torch.zeros(self.rows, 5, dtype=torch.float64, pin_memory=True)
+        self.h_ints = torch.zeros(self.rows, 5, dtype=torch.int64, pin_memory=True)
+        self.rules = torch.zeros(self.rows, 5, dtype=torch.float64, device=self.device)
         self.ints = torch.zeros(self.rows, 5, dtype=torch.int64, device=self.device)
-        self.u = torch.zeros(self.rows, dtype=torch.float64, device=self.device)
         self._copied = None
 
     def set(self, params):
@@ -76,7 +46,8 @@ class Staged:
             if temperature > 0 and (not 0 < top_p <= 1 or top_k < 0 or not 0 <= min_p <= 1):
                 raise ValueError("top_p in (0, 1], top_k non-negative and min_p in [0, 1]")
             seed, position, stream = int(p.get("seed", 0)), int(p.get("position", 0)), int(p.get("stream", 0))
-            self.h_rules[r] = torch.tensor([temperature, top_k, top_p, min_p], dtype=torch.float64)
+            self.h_rules[r] = torch.tensor([temperature, top_k, top_p, min_p, uniform(seed, position, stream)],
+                                           dtype=torch.float64)
             self.h_ints[r] = torch.tensor([seed & WORD, seed >> 32, position & WORD, position >> 32, stream],
                                           dtype=torch.int64)
         self.count = len(params)
@@ -90,10 +61,7 @@ class Staged:
         rows = logits.shape[0]
         rules = self.rules[:rows]
         temperature, top_k, top_p, min_p = (rules[:, c] for c in range(4))
-        key = self.ints[:rows, 0:2].contiguous()
-        counter = self.ints[:rows, 2:5].contiguous()
-        _uniform_kernel[(rows,)](key, counter, self.u, rows)
-        u = self.u[:rows, None]
+        u = rules[:, 4:5]
         v = logits if logits.dtype in (torch.float32, torch.float64) else logits.float()
         ranked, order = torch.sort(v, dim=-1, descending=True, stable=True)
         greedy = order[:, 0]

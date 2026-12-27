@@ -196,7 +196,7 @@ class _Lease:
     """This holder's lease on the machine: taken after the file lock, refreshed by a thread, removed on release."""
 
     def __init__(self, path, label):
-        self.path, self.stop, self.thread = path, threading.Event(), None
+        self.path, self.stop, self.refreshing = path, threading.Event(), None
         self.lease = {"id": uuid.uuid4().hex, "pid": os.getpid(), "label": label,
                       "system": "wsl" if under_wsl() else os.name}
 
@@ -218,8 +218,8 @@ class _Lease:
         lease = _read_lease(self.path)
         if lease and lease.get("id") != self.lease["id"]:
             return False
-        self.thread = threading.Thread(target=self._refresh, daemon=True)
-        self.thread.start()
+        from crit_plugins.host import current
+        self.refreshing = current().background("crit", "lease").serve(self._refresh)
         return True
 
     def _refresh(self):
@@ -228,8 +228,8 @@ class _Lease:
 
     def release(self):
         self.stop.set()
-        if self.thread:
-            self.thread.join()
+        if self.refreshing is not None:
+            self.refreshing.exception()   # waits for its end
         lease = _read_lease(self.path)
         if lease and lease.get("id") == self.lease["id"]:
             try:

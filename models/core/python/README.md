@@ -38,8 +38,8 @@ has a method for each.
 | Function | Result |
 | --- | --- |
 | `attention_shape(config)` | `(full layers, heads, head dim, KV heads)` or `None`. Full layers count `layer_types` entries `full_attention`/`attention`, else `layers // full_attention_interval`, else all layers. Head dim is `head_dim`, else `hidden_size // heads`. |
-| `kv_elements_per_token(config)` | K and V elements per token over full-attention layers; with `kv_lora_rank`, `layers * (kv_lora_rank + qk_rope_head_dim)`. |
-| `fixed_state_bytes(config, kv_bytes_per_element)` | Linear-attention recurrence (FP32 state, BF16 window of `linear_conv_kernel_dim - 1`, default kernel 4) plus the KV cache of `sliding_attention` layers. |
+| `kv_elements_per_token(config)` | K and V elements per token over full-attention layers; with `kv_lora_rank`, `layers * (kv_lora_rank + qk_rope_head_dim)`. A looped layer counts once a pass, except passes that keep a window. |
+| `fixed_state_bytes(config, kv_bytes_per_element)` | Linear-attention recurrence (FP32 state, BF16 window of `linear_conv_kernel_dim - 1`, default kernel 4) plus the KV cache of `sliding_attention` layers and of a loop's later passes that keep a window. |
 
 A rule reads values in crit eval's order and only where crit eval does, and
 validates each value it reads: a wrongly typed, negative or out-of-range count,
@@ -53,7 +53,11 @@ else `full_attention_interval` (as Hugging Face derives for Qwen3-Next and
 Qwen3.5), else all full. `routed_layers(config)` lists the layers whose MLP routes experts and
 `layer_applications(config)` the checkpoint layer each of a token's layer
 applications runs (a looped span once a pass; a config may loop its whole
-stack, as Ouro's `total_ut_steps` does). Core's `effective_head_dim`,
+stack, as Ouro's `total_ut_steps` does; a family that counts a layer's attention and
+MLP as a layer each is read a decoder layer, `halves`). The spellings of a loop are
+`config_keys.json`'s `layer_passes`; a config key that speaks of a loop and is
+not known there (`loop_settings`) raises `ConfigError` in every rule that counts
+layers, since the checkpoint read as a plain decoder is another model. Core's `effective_head_dim`,
 `effective_kv_heads` and `require_int(key)` raise instead of rounding or
 defaulting.
 

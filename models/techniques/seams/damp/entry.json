@@ -1,0 +1,35 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "damp",
+  "category": "seams",
+  "summary": "A learned gate a pass damps what a loop's pass changes: the row after it is the row before it and a share of the difference",
+  "provides": {
+    "seams": [
+      "damp"
+    ]
+  },
+  "source": "damp",
+  "needs_sources": [
+    "template"
+  ],
+  "path": "models/techniques/seams/damp/README.md",
+  "code_path": "models/techniques/seams/damp/code",
+  "code_files": [
+    {
+      "path": "models/techniques/seams/damp/code/damp.py",
+      "purpose": "The seam class and its registry (SEAMS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "N.bias",
+      "N.weight",
+      "loop_damp_gates.N.bias",
+      "loop_damp_gates.N.weight"
+    ],
+    "config": [],
+    "layout": [
+      "gates"
+    ]
+  }
+}

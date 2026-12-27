@@ -25,6 +25,7 @@ from crit_core.batch import DECODE, DEFERRED, PREFILL, READY, PageReservations, 
 from crit_core.native import Scores, StepResult
 from crit_plugins import StepBatch
 from crit_plugins.device import RoundBatch, free_device_bytes
+from crit_plugins.memory import of as memory_of
 from crit_plugins.host import memory_bytes
 from crit_plugins.program import Program
 from crit_plugins.prompt_cache import PromptCache
@@ -168,10 +169,12 @@ class Rope:
 
 class Layer:
     """A decoder layer: its mixer and FFN blocks, what the residual keeps for it (residual.py: a pre-norm stream's two
-    norm weights, the streams' two mixes) and the blocks that add rows into the residual before it."""
+    norm weights, the streams' two mixes), the blocks that add rows into the residual before it and what a loop's seam
+    keeps for it (loop.py)."""
 
-    def __init__(self, kind, mixer, ffn, res, before=()):
+    def __init__(self, kind, mixer, ffn, res, before=(), seam=None):
         self.kind, self.mixer, self.ffn, self.res, self.before = kind, mixer, ffn, res, list(before)
+        self.seam = seam
 
 
 def _gather_rows(torch, into, source, index):
@@ -365,6 +368,7 @@ def _host_available():
 class ComposedModel(Shape):
     canvas = None                             # the canvas rule of a model that decodes canvases (canvas.py)
     head_shortlist = draft_shortlist = None   # the heads' vocabulary shortlists (head_vocab, draft_vocab): none
+    logit_scale = None                        # the layout's logit_scale: a learned factor a token of the vocabulary
     logit_multiplier = 1.0                     # the layout's logit_multiplier: the family's fixed factor on its logits
     shortlist_facts = {}
 
@@ -532,7 +536,8 @@ class ComposedModel(Shape):
         experts_prefixes = sorted({f"{self.layer_prefix(i)}{self.experts_at}".rstrip(".") for i in self.routed})
         if self.mtp:
             experts_prefixes.append(self._draft_experts())
-        outside = set(self.residual.names(prefix))
+        seam = self.loop.seam if self.loop is not None else None
+        outside = set(self.residual.names(prefix)) | set(seam.names(prefix) if seam is not None else ())
         if canvas_block is not None:
             outside |= {n for n in ck.names() if n.startswith(prefix + canvas_spec["prefix"])}
         tables = {}   # the lookup tables the layout's blocks read rows of: plan name -> (bytes, tensor prefix)
@@ -672,6 +677,8 @@ class ComposedModel(Shape):
 
         # -- the layers ------------------------------------------------------------------------------------------------
         self.residual.load(prefix)
+        if seam is not None:
+            seam.load(prefix)
         self.head = self.matrices.load([head_name], "head", rows=self.head_rows)
         self.rope = Rope(config, self.head_dim, self.device)
         scale = layout.get("embed_scale")
@@ -681,6 +688,10 @@ class ComposedModel(Shape):
         self.softcap = float(self.setting(layout["logit_softcap"]) or 0.0) if layout.get("logit_softcap") else 0.0
         if layout.get("logit_multiplier"):
             self.logit_multiplier = float(self.setting(layout["logit_multiplier"]) or 1.0)
+        if layout.get("logit_scale"):   # a learned factor a token of the vocabulary: its tensor over a config value
+            stated = layout["logit_scale"]
+            self.logit_scale = (self.ck.get(stated["tensor"], self.device).float()[:self.vocabulary]
+                                / float(self.setting(stated["over"]) if stated.get("over") else 1.0))
         # The recurrence's geometry, from the block that runs the linear-attention layers (gated-delta's geometry())
         geometry = next((cls.geometry for spec in (self.layout.get("mixers") or {}).values()
                          for cls in [self.blocks.get(spec.get("block"))] if callable(getattr(cls, "geometry", None))),
@@ -690,7 +701,8 @@ class ComposedModel(Shape):
         for i, kind in enumerate(self.kinds):
             p = self.layer_prefix(i)
             before = [self._block(spec["block"])(self, i, p + spec.get("prefix", ""), spec) for spec in self._before(i)]
-            self.decoder.append(Layer(kind, self._mixer(i, p), self._ffn(i, p), self.residual.layer(p), before))
+            self.decoder.append(Layer(kind, self._mixer(i, p), self._ffn(i, p), self.residual.layer(p), before,
+                                      self.loop.load_layer(i, self.sources[i], p) if self.loop is not None else None))
         # The ids some blocks read beside each token's own (hashed n-grams): each token's window of this many ids.
         self.window_tokens = max((getattr(block, "token_window", 0) for layer in self.decoder
                                   for block in layer.before), default=0)
@@ -786,9 +798,16 @@ class ComposedModel(Shape):
 
         # -- passes: prompt spans run layer by layer where a layer's experts come to the device for a chunk ---------------
         # What a pass asks of a layer: the KV pools its blocks write (their slots are reserved for each chunk as it
-        # runs the layer) and the state pools that follow it (they accept each chunk as it ran).
-        self.layer_pools = [[key for key in (getattr(layer.mixer, "pool", None), getattr(layer.mixer, "index", None))
-                             if key in self.kv_keys] for layer in self.decoder]
+        # runs the layer) or read beside them (a mixer's `beside`: a loop's first pass's), and the state pools that
+        # follow it (they accept each chunk as it ran).
+        self.layer_pools = [[key for key in dict.fromkeys((
+            getattr(layer.mixer, "pool", None), getattr(layer.mixer, "index", None),
+            *getattr(layer.mixer, "beside", ()))) if key in self.kv_keys] for layer in self.decoder]
+        # The bytes a token its layers leave later ones beside the residual's state (Context.shared: a mixer's `leaves`,
+        # until its layer `until`), at most: what a prompt's pass counts for each chunk it keeps between layers
+        self.left_bytes = max(sum(getattr(mixer, "leaves", 0) for j, mixer in enumerate(
+            layer.mixer for layer in self.decoder) if j <= i <= getattr(mixer, "until", j))
+            for i in range(len(self.decoder)))
         self.layer_states = [[made_pools[key] for key in dict.fromkeys(
             [getattr(layer.mixer, "pool", None)] + [getattr(block, "pool", None) for block in layer.before]
             + list(getattr(layer.mixer, "windows", ())))
@@ -1360,7 +1379,7 @@ class ComposedModel(Shape):
             part = {k: (v[first:first + step] if getattr(v, "dim", lambda: 0)() and v.shape[0] == rows else v)
                     for k, v in tensors.items()}
             found.append(self.proj.load(part, fmt, role="draft_head", encode=encode))
-            self.torch.cuda.empty_cache()
+            memory_of(self.device).release()
         del tensors
         return found
 
@@ -1493,10 +1512,7 @@ class ComposedModel(Shape):
         if not self.offload:   # an experts plugin that gives memory back has the device make a step's room
             # The device keeps the run's headroom (crit_plugins.memory's, which Core's loader sets): a span's peak
             # leaves it free.
-            memory = getattr(getattr(self.parts, "context", None), "memory", None)
-            if memory is None:
-                from crit_plugins.memory import of
-                memory = of(self.device)
+            memory = getattr(getattr(self.parts, "context", None), "memory", None) or memory_of(self.device)
             room = max(0, free_device_bytes() - int(memory.headroom))
         deepest = max(0, (self.kv_tokens - self.width - 1 - self.chunk) // QUANTUM * QUANTUM)
         # Where the configuration leaves prefill_chunk to Core, Core chooses it from the same three steps
@@ -1673,13 +1689,14 @@ class ComposedModel(Shape):
     def exactness(self):
         """The level of the arithmetic the model's own blocks do outside the slots (crit_plugins.exactness): for each
         phase the lowest level a block of the target's layers states (its exactness(): latent attention's per-head
-        products, relative attention's bias, an indexer's scores, a transformers module, block attention's gates),
+        products, relative attention's bias, an indexer's scores, a transformers module, a loop's gates),
         None where none computes that phase's numbers itself (element-wise glue only: blocks.py); with them the
         layout's images block, which computes the prompt rows an image takes. The slots' plugins state their own; a
         draft layer's and a drafter's rows are drafts, which the target's verify rows decide."""
         from crit_plugins.exactness import LEVELS, PHASES
         found = dict.fromkeys(PHASES)
-        blocks = [self.residual, self.images, self.canvas] + [
+        seam = self.loop.seam if self.loop is not None else None
+        blocks = [self.residual, seam, self.images, self.canvas] + [
             block for layer in self.decoder for block in (layer.mixer, layer.ffn, *layer.before)]
         for block in {id(b): b for b in blocks if b is not None}.values():
             stated = getattr(block, "exactness", None)
@@ -1903,7 +1920,7 @@ class ComposedModel(Shape):
             made[key] = shortlists.Shortlist(self.torch, ids, matrix, self.vocabulary, self.device)
             self.shortlist_facts[key] = made[key].facts(
                 f"vocab_counts {source}" if source else "the lowest ids (no vocab_counts)", self.vocabulary)
-            self.torch.cuda.empty_cache()
+            memory_of(self.device).release()
         return made.get("head_vocab"), made.get("draft_vocab")
 
     def _gathered_head(self, base, ids, role, encode=None):
@@ -1947,6 +1964,8 @@ class ComposedModel(Shape):
             logits = self.program.matmul(h, matrix, groups).float()
         if short is None and logits.shape[-1] > self.vocabulary:
             logits = logits[..., :self.vocabulary]
+        if self.logit_scale is not None:
+            logits.mul_(self.logit_scale if short is None else self.logit_scale.index_select(0, short.ids))
         if self.logit_multiplier != 1.0:   # the family's fixed factor, ahead of its cap
             logits.mul_(self.logit_multiplier)
         if self.softcap:   # the family's cap on its logits: cap * tanh(logits / cap), one FP32 copy, not two
@@ -2432,13 +2451,8 @@ class ComposedModel(Shape):
         from crit_plugins.kernels import asks
         if asks("prompt") in (None, "repeatable"):
             return rows
-        torch = self.torch
-        memory = getattr(getattr(self.parts, "context", None), "memory", None)
-        if memory is None:
-            from crit_plugins.memory import of
-            memory = of(self.device)
-        cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
-        free = free_device_bytes(self.device) + max(0, cached) - int(memory.headroom)
+        memory = getattr(getattr(self.parts, "context", None), "memory", None) or memory_of(self.device)
+        free = memory.free(release=True) - int(memory.headroom)
         fit = int(free // per) // QUANTUM * QUANTUM
         return max(QUANTUM, min(rows, fit))
 

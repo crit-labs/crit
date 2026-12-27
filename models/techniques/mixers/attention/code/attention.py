@@ -54,10 +54,8 @@ class Attention:
         if self.sinks is not None and "attention:sinks" not in m.parts.facts("attention"):
             raise ValueError(f"model-template: {prefix} has attention sinks and the attention plugin does not provide "
                              "attention:sinks")
-        window = spec.get("window")
-        if window is None and spec.get("kind") == "sliding_attention":
-            window = m.config.sliding_window
-        self.window = int(window or 0)
+        self.eps = m.eps   # of the norms of its queries, keys and values
+        self.window = m.window_of(spec)
         if self.window and "attention:sliding" not in m.parts.facts("attention"):
             raise ValueError(f"model-template: layer {layer} attends a sliding window and the attention plugin does not "
                              "provide attention:sliding")
@@ -85,22 +83,29 @@ class Attention:
         v = k if self.shared_values else qkv[:, width + kv:].reshape(t, self.kv_heads, self.head_dim)
         norms, rope = m.norms, self.rope
         if self.value_norm is not None:
-            v = norms.rms_norm(v, self.value_norm, m.eps)
+            v = norms.rms_norm(v, self.value_norm, self.eps)
         if self.q_norm is not None:
-            q, k = (norms.rms_norm_rope(x, weight, m.eps, positions, rope.freqs, offset=m.norm_offset, scale=rope.scale)
+            q, k = (norms.rms_norm_rope(x, weight, self.eps, positions, rope.freqs, offset=m.norm_offset, scale=rope.scale)
                     for x, weight in ((q, self.q_norm), (k, self.k_norm)))
         else:
             q, k = (norms.rope(x, positions, rope.freqs, scale=rope.scale) for x in (q, k))
         return q, k, v, gate   # v: the projection's columns where nothing normed it (the pool writes any strides)
 
-    def attend(self, q, gate, pool, batch, ctx, t, dtype, **extra):
-        if self.window:
-            extra["sliding"] = self.window
+    def read(self, layer, q, pool, batch, ctx, window=0, **extra):
+        """The queries' mix of the values layer `layer` keeps in `pool`, behind a window where one is given."""
+        if window:
+            extra["sliding"] = window
         if getattr(ctx, "parents", None) is not None:   # a draft tree's columns: each sees its ancestors and itself
             extra["parents"] = ctx.parents
         if self.sinks is not None:
             extra["sinks"] = self.sinks
-        a = self.m.attention.forward(self.layer, q, pool, batch, scale=self.scale, **extra)
+        return self.m.attention.forward(layer, q, pool, batch, scale=self.scale, **extra)
+
+    def attend(self, q, gate, pool, batch, ctx, t, dtype, **extra):
+        return self.output(self.read(self.layer, q, pool, batch, ctx, self.window, **extra), gate, ctx, t, dtype)
+
+    def output(self, a, gate, ctx, t, dtype):
+        """The layer's rows of its heads' mixes: the output gate, where the layer has one, and the output projection."""
         if gate is not None:
             a = self.m.norms.sigmoid_mul(a, gate, out_dtype=dtype)
         y = ctx.mm(a.reshape(t, -1).to(dtype), self.o)

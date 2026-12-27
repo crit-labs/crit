@@ -33,18 +33,19 @@ last values take another formula): glue takes sigmoid() below, and the norms slo
 
 A block that keeps state of its own beside its layer's pool declares it before anything is made, so the model plans
 its bytes with every other tensor: the class method `pools(model, spec, layers)` gives [{key, kind, layers, ...}] for
-the layers that run it, kind "keys" (a pool of keys only, a row a position: heads, dim) or "window" (the last inputs
-of a causal depthwise convolution: channels, kernel, dilation), which the model makes and follows through steps,
+the layers that run it, kind "keys" (a pool of keys only, a row a position: heads, dim, and
+`sliding`, the window whose positions alone it keeps) or "window" (the last inputs of a causal
+depthwise convolution: channels, kernel, dilation), which the model makes and follows through steps,
 rounds and the prompt cache as it does its KV and state pools; `tables(model, prefix, spec)` gives {plan name: bytes}
 for lookup tables it reads rows of, which may lie off the device. A `before` block (the layout's `before`) has
 `forward(residual, ctx)` and returns the residual with its rows added."""
 
-# The blocks and residuals of crit's library whose own arithmetic between the slots is element-wise glue (Exactness
-# above): they state no level, the slots' plugins state their rows'. Every other block and residual of the library
+# The blocks, residuals and seams of crit's library whose own arithmetic between the slots is element-wise glue (Exactness
+# above): they state no level, the slots' plugins state their rows'. Every other one of the library
 # states its levels in exactness(), on each of its paths; tests/test_plugin.py holds each to one or the other, so a new
 # block is placed here or states its levels. Drafters' rows are drafts, which the target's verify rows decide.
-GLUE = frozenset({"attention", "gated-delta", "swiglu", "moe", "parallel-moe", "ngram-rows", "pre-norm", "sandwich",
-                  "streams"})
+GLUE = frozenset({"attention", "pass-attention", "gated-delta", "swiglu", "moe", "parallel-moe", "ngram-rows", "pre-norm", "sandwich",
+                  "streams", "block-attention", "pass-norm", "damp"})
 
 
 class Context:
@@ -196,7 +197,7 @@ def _mounted():
 
 def _registered(kind, found):
     """`found` with every {name: class} the mounted techniques give under `kind` (BLOCKS, RESIDUALS, DRAFTERS,
-    INPUTS, CANVASES); a name two techniques give is refused."""
+    INPUTS, CANVASES, SEAMS); a name two techniques give is refused."""
     import importlib
     for where, key in _mounted():
         module = importlib.import_module(f"{where}.{key}.{key}")
@@ -217,6 +218,12 @@ def canvas_blocks():
     """{name: class} of the canvas rules the mounted techniques give (CANVASES): what a layout's `canvas` names, how a
     canvas of output tokens computed together is started, read and settled (canvas.py; models/techniques/canvases)."""
     return _registered("CANVASES", {})
+
+
+def seam_blocks():
+    """{name: class} of the seams the mounted techniques give (SEAMS): what a layout's `loop` names, what happens to
+    the rows between the passes of a looped decoder (loop.py; models/techniques/seams)."""
+    return _registered("SEAMS", {})
 
 
 def library():

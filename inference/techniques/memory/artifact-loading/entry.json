@@ -62,12 +62,12 @@
   ],
   "interactions": [
     "checkpoint-storage",
-    "ssd-expert-materialization"
+    "expert-offload"
   ],
   "techniques": [
     "artifact-loading",
     "checkpoint-storage",
-    "ssd-expert-materialization"
+    "expert-offload"
   ],
   "validation": {
     "host": "Host fixtures and worked example cover extent/digest rejection and copy endpoint retention",

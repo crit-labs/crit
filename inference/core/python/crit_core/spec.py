@@ -79,6 +79,15 @@ def _options(registry, chosen, mode, provenance, setting=None):
     return out
 
 
+def option(package, configuration, name, slot="model"):
+    """What the plugin filling `slot` takes for its option `name` before a load: the configuration's value, else the
+    default of the package's own plugin (what it extends included); None where it has no such option."""
+    from .engine import registry_of, selection
+    chosen, registry = selection(configuration), registry_of(package)
+    found = _options(registry, chosen, None, {}).get(chosen["use"].get(slot)) or {}
+    return found[name]["value"] if name in found else None
+
+
 def engine_spec(package, model, configuration=None, *, context_tokens=None, context_source=None, device=None,
                 probe=None, speculative=True):
     """The EngineSpec of the package's engine for `model` (the module's description), from the checkpoint's headers

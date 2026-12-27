@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "core
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "models" / "core" / "python"))
 from crit_models.config import architecture  # noqa: E402
 
-r = load("heterogeneous-expert-dispatch", "routing.py")
+r = load("topk-router", "routing.py")
 HAS_TRANSFORMERS = all(importlib.util.find_spec(name) for name in ("torch", "transformers"))
 
 

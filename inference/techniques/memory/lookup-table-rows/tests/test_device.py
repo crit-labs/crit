@@ -2,6 +2,7 @@
 from one or many files through the native reader (and its Python fallback); prefetched rows are served from the
 hot-row cache and the others read; a lookup over files or host memory captures in a CUDA graph and replays; a buffer
 set is reused only after its last lookup ran; a read that failed in a host function is never served again."""
+import contextlib
 import os
 import tempfile
 import unittest
@@ -83,7 +84,7 @@ class HostRowsTests(PluginTestCase):
             self.assertTrue(torch.equal(rows.lookup(self.ids(want)).cpu(), self.table[want]))
             self.assertEqual(glob.glob(os.path.join(cache, "encoded-tables", "rows-*")), [], "not during the load")
             of(device).served.set()   # its end
-            table.parts[0]._joining[0].join(30)
+            table.parts[0]._joining[0].result(30)
             joined = glob.glob(os.path.join(cache, "encoded-tables", "rows-*.bin"))
             self.assertEqual(len(joined), 1)
             self.assertEqual(os.path.getsize(joined[0]), 1000 * 90)
@@ -333,13 +334,14 @@ class JoinedFileTests(PluginTestCase):
             address = len(self.regions) + 1
             self.regions[address] = torch.zeros(nbytes, dtype=torch.uint8)
             return types.SimpleNamespace(address=address, close=lambda: None)
-        memory = types.SimpleNamespace(map_anonymous=map_anonymous,
+        memory = types.SimpleNamespace(map_anonymous=map_anonymous, relaxed_capture=contextlib.nullcontext,
                                        host_tensor=lambda address, nbytes: self.regions[address][:nbytes])
         self.cache = os.path.join(folder.name, "cache")
-        self.owner = types.SimpleNamespace(cache=self.cache, memory=memory, _need_memory=lambda: memory)
+        self.owner = types.SimpleNamespace(cache=self.cache)
         self.served, self.mapped = threading.Event(), []
         from unittest import mock
-        for patch in (mock.patch("crit_plugins.memory.of", lambda device: types.SimpleNamespace(served=self.served)),
+        for patch in (mock.patch.object(self.module, "pages", memory),
+                      mock.patch("crit_plugins.memory.of", lambda device: types.SimpleNamespace(served=self.served)),
                       mock.patch.object(self.module._Part, "_view", lambda part, nbytes, read_only: None),
                       mock.patch.object(self.module._Part, "_file_resident",
                                         lambda part, path, offset, rows: self.mapped.append(path) or True),
@@ -365,7 +367,7 @@ class JoinedFileTests(PluginTestCase):
         from unittest import mock
         with mock.patch.object(self.module, "uncache") as dropped:
             self.served.set()
-            part._joining[0].join(10)
+            part._joining[0].result(10)
         if hasattr(os, "posix_fadvise"):
             self.assertTrue(dropped.called, "written past the page cache: the part holds its own copy")
         [name] = self.written()
@@ -385,7 +387,7 @@ class JoinedFileTests(PluginTestCase):
             with self.assertRaisesRegex(RuntimeError, "not read"):   # every use after
                 part.rows_u8
         self.served.set()
-        part._joining[0].join(10)
+        part._joining[0].result(10)
         self.assertEqual(self.written(), [])
         part.close()
 
@@ -398,19 +400,19 @@ class JoinedFileTests(PluginTestCase):
             go.wait(10)
         with mock.patch.object(self.module, "read_into", side_effect=slow):
             part = self.part()
-            reading = part._reading.thread
+            reading = part._reading._done
             closing = threading.Thread(target=part.close)
             closing.start()
             closing.join(0.2)
             self.assertTrue(closing.is_alive(), "close waits for the read")
             go.set()
             closing.join(10)
-            self.assertFalse(reading.is_alive() or closing.is_alive())
+            self.assertTrue(reading.done() and not closing.is_alive())
 
     def test_a_table_closed_before_the_load_is_over_leaves_no_file(self):
         part = self.part()
-        thread = part._joining[0]
+        joining = part._joining[0]
         part.close()
-        self.assertFalse(thread.is_alive())
+        self.assertTrue(joining.done())
         self.served.set()
         self.assertEqual(self.written(), [])

@@ -8,6 +8,8 @@ chunked kernel instead where fla is installed, each of its Triton kernels on a s
 rather than the one fla's autotune times best."""
 from pathlib import Path
 
+from crit_plugins.arithmetic import ALONE, kept
+
 from .recurrence import chunked_prefill as recurrence
 from .recurrence import device_states
 from .recurrence.slot import RecurrenceSlot, check_state, geometry_of, steps_of
@@ -20,7 +22,7 @@ class SequentialRecurrence(RecurrenceSlot):
     recurrence."""
     prompt = "two_pass"   # prompt rows: recurrent-scans' chunked prefill (fla's with option fla), else the scan
     # the host form: the token-by-token recurrence, a prompt token as it is decoded
-    HOST_EXACTNESS = {"decode": "row-exact", "prompt": "exact"}
+    HOST_EXACTNESS = kept(ALONE, ALONE)
 
     def __init__(self, exact_rows=device_states.DEFAULT_EXACT_ROWS, chunk_fp32=True, commit="deferred", kernels=True,
                  folder=HERE, prefill="auto", scan="pool-delta-pipe"):

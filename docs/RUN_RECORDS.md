@@ -443,7 +443,7 @@ fails refuses the plan with what to fix:
 15. A rejection with `bound_by` is reopened once a later round shows that term 25% smaller: the lever is planned
     again or rejected again on new evidence.
 16. Where recon's placement prices CPU-computed expert misses below link copies on a probe that measured the CPU
-    expert lane and the turn to the host, candidate 1 plans the CPU expert tier (`inference:host-expert-tier`) or
+    expert lane and the turn to the host, candidate 1 plans the CPU expert tier (`inference:expert-offload`) or
     rejects it with a measurement (`placement:cpu`). Without those measurements the CPU's floors are lower bounds and
     ask nothing (expert-offload's `misses: auto` still times both ways at load).
 17. `measured:PATH` sources and every `evidence` name files of the run; crit records their SHA-256.
@@ -548,14 +548,17 @@ check per case and keeps its report as `logs/serve-check-ATTEMPT.json`. It runs,
 
 1. The package's plugin tests (`crit plugins test`, cached; `--no-plugin-tests` leaves them out; an external engine has
    none).
-2. The standard serving checks: consecutive greedy requests, a system message, streaming, a stop string, a client
+2. A look at the engine's own plugins by the rules of crit's [first-class systems](SYSTEMS.md): `first_class_systems`
+   counts, by system, the lines that go around one, and its `findings` in the report name each file, line and
+   interface. It is a hint and never fails the check.
+3. The standard serving checks: consecutive greedy requests, a system message, streaming, a stop string, a client
    cancelling, a tool call and its result, log-probabilities, a template switch, each where declared; the prompt
    activations, KV bytes and [fallbacks](#fallbacks) the plan declared against the ones the engine's facts give; the
    [start](SERVING.md#the-start) and the [full-context prompt step](SERVING.md#errors-and-cancellation); and stopping
    the engine.
-3. [crit smoke](../smoke/README.md) at the run's context, and again with the engine reopened at a quarter of it
+4. [crit smoke](../smoke/README.md) at the run's context, and again with the engine reopened at a quarter of it
    (`--no-smoke` leaves it out).
-4. With `--data`, crit-eval's gate pre-check. Its hints are reported and never fail the check, which the Eval's gates
+5. With `--data`, crit-eval's gate pre-check. Its hints are reported and never fail the check, which the Eval's gates
    judge; a pre-check that cannot run fails it.
 
 ### Profile

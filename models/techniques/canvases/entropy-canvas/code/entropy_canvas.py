@@ -18,6 +18,8 @@ canvases are the same whatever canvases share its steps."""
 from crit_core.canvas import schedule, temperature
 from crit_core.draws import USER, signed, uniforms
 
+from crit_plugins.arithmetic import ALONE, kept
+
 from ..swiglu.swiglu import SwiGLU
 
 EMBEDDED = 16384   # the embedding rows a pass's expected embeddings read at a time
@@ -101,7 +103,7 @@ class EntropyCanvas:
     def exactness(self):
         """A canvas's own arithmetic (its entropies and its expected embeddings) runs in calls of that canvas alone,
         of one shape whatever canvases share the step."""
-        return {"decode": "row-exact", "prompt": None}
+        return kept(ALONE)
 
     def facts(self):
         return {"canvas": self.length, "denoising_passes": self.passes, "temperatures": [self.rule["t_max"], self.rule["t_min"]],

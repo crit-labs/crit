@@ -2,7 +2,7 @@
 Most of the suite waits on served engines and their processes, so a runner's cores run several units at once. A unit is
 a test module, or one test class of a module the recorded times split (tests/durations.json), each in its own process;
 the short classes of such a module run several a process (grouped).
-The two guards CI's lint job runs (LINT) are left out unless --only names them.
+The guards only CI's lint job runs (LINT) are left out unless --only names them.
 The longest units start first; each unit's output prints when it ends, and the exit status fails when any unit fails.
 Each unit gets its own engine lock and lease (CRIT_ENGINE_LOCK), so units that load engines do not wait on each other or
 on an engine this machine runs outside the tests.
@@ -32,6 +32,8 @@ UNRECORDED = 20.0
 # The guards CI's lint job runs as scripts on every pull request (python -B tests/test_model_neutral.py): they are no
 # host tests, so a run takes them only when --only names them.
 LINT = ("test_model_neutral", "test_technique_reads", "test_fail_fast")
+# The guard of crit's first-class systems, which --changed always runs: a bypass is in a file no test may import.
+SYSTEMS = "test_systems"
 # A split module's classes recorded as no longer than SHORT seconds run together, GROUP recorded seconds a process.
 SHORT, GROUP = 15.0, 60.0
 
@@ -189,7 +191,7 @@ def main():
         touched, unmatched = select_tests.select(select_tests.changed_files(options.changed))
         for file in unmatched:
             print(f"no test module imports or names {file}", flush=True)
-        modules = sorted(set(modules) & set(touched))
+        modules = sorted(set(modules) & {*touched, SYSTEMS})
         print(f"--changed {options.changed}: {len(modules)} test modules" + (": " + " ".join(modules) if modules else ""),
               flush=True)
     chosen = units(modules, recorded(options.times))

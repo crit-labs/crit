@@ -72,7 +72,6 @@ SETTING_LEVELS = {"strict": {"decode": "row-exact", "prompt": "exact"},
 COMPUTES_NO_ROWS = {
     "placement": "decides where each tensor lives",
     "embeddings": "looks a token's row up: the stored row, or its one re-encoding at load (the rows option)",
-    "expert_residency": "keeps and moves expert tensors between places",
     "expert_source": "reads expert tensors from their storage",
     "sampler": "chooses tokens from the logits, after the rows the phases compare",
     "drafter": "drafts tokens the target's verify rows, which are decode rows, accept or reject",

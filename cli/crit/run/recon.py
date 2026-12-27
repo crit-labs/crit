@@ -291,17 +291,17 @@ def placement(run):
         return {"scenario": None, "reason": "the run names no device file: create it with the request's device "
                                             "(a crit eval probe result) to record the placement scenario"}
     try:
-        from crit_eval.limits.context import placement as where
+        import crit_eval.limits.context  # noqa: F401 - whether Eval is here
         from .records import eval_context
         settings = eval_context(basis.get("reserve_bytes"))
     except (ImportError, OSError, KeyError, ValueError):
         return {"scenario": None, "reason": "crit Eval is not installed beside crit"}
     drafters = [row["path"] for row in basis.get("companion_drafters") or []]
-    from crit.spec import library_spec   # the engine a build starts from, sized as Core resolves it
-    spec = library_spec(run["spec"]["model_path"], quality_mode=run["spec"]["correctness"].get("quality_mode"))
+    from crit.spec import placement as where   # the engine a build starts from, sized as Core resolves it
     try:
         found = where(run["spec"]["model_path"], read_json(Path(device)), hardware["vram_headroom_bytes"],
-                      hardware["ram_headroom_bytes"], settings, hardware["kv_tokens"], drafters, spec=spec)
+                      hardware["ram_headroom_bytes"], settings, hardware["kv_tokens"], drafters,
+                      quality_mode=run["spec"]["correctness"].get("quality_mode"))
     except (OSError, ValueError, KeyError) as error:
         return {"scenario": None, "reason": f"Eval cannot size the model on the run's device: {error}"}
     return found or {"scenario": None, "reason": "Eval cannot size the model on the run's device"}

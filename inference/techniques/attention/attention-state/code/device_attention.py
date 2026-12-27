@@ -44,6 +44,7 @@ runs under a capture: a capture reaching a FlashInfer plan or a host row's metad
 SPLIT_TOKENS, CHUNK, PIECE_TOKENS, PIECE_ROWS and PIECE_PARTITIONS are defaults measured on one sm_120 GPU (an RTX
 5090), as the kernel's own partitions, piece and tiles are where the engine has not tuned it (crit kernels sweep).
 """
+from crit_plugins.arithmetic import ALONE, CALL, kept
 from crit_plugins.device import capturing
 from crit_plugins.memory import lasting
 import itertools
@@ -413,13 +414,12 @@ class DeviceAttention:
         listed blocks in another partition count than a prompt row's: a prompt row then keeps its own bits
         (row-exact), not the decoded token's."""
         if self.prompt_reader == "decode":
-            return {"decode": "row-exact",
-                    "prompt": "exact" if self.sparse_partitions == PIECE_PARTITIONS else "row-exact"}
+            return kept(ALONE, ALONE if self.sparse_partitions == PIECE_PARTITIONS else ALONE._replace(order="the prompt rows'"))
         if self.kernels is None or self.mode == "torch" or not str(self.device).startswith("cuda"):
-            return {"decode": "repeatable", "prompt": "repeatable"}
+            return kept(CALL, CALL)
         library = self.flashinfer_workspace is not None
-        return {"decode": "repeatable" if library and self.decode == "flashinfer" else "row-exact",
-                "prompt": "repeatable" if library or self.flash not in (False, "auto") else "row-exact"}
+        return kept(CALL if library and self.decode == "flashinfer" else ALONE,
+                    CALL if library or self.flash not in (False, "auto") else ALONE._replace(order="the prompt rows'"))
 
     def close(self):
         self.flashinfer_workspace = None
@@ -455,9 +455,10 @@ class DeviceAttention:
         own included (0: all), on crit's kernels and the torch fallbacks, never with block lists; a sliding pool
         (kv:sliding) is read with its own window unless a narrower one is given. latent: the rank R of latent
         attention (attention:latent, _latent): a pool of keys only with one KV head, each position's row its latent
-        then its rotary key, the latent its value too. bias (attention:distance-bias): FP32 [tokens][heads][extent] on
-        the queries' device, each token's additive score for the positions 0 .. extent - 1 behind its own (bias[t][h][d]
-        joins head h's scaled score of the position d before token t; nothing further back): window rows and rounds
+        then its rotary key, the latent its value too, with block lists or a sliding window as softmax rows take them.
+        bias (attention:distance-bias): FP32 [tokens][heads][extent] on the queries' device, each token's additive
+        score for the positions 0 .. extent - 1 behind its own (bias[t][h][d] joins head h's scaled score of the
+        position d before token t; nothing further back): window rows and rounds
         through crit's split-KV reader; prompt rows and captured prompt chunks, with prompt_reader prefill, through
         crit's CUDA flash prompt chunk where it takes the pool (cuda_prompt: one range a token, row-invariant), else
         as pieces of up to 64 tokens in the split-KV reader's fused launch (prompt_reader decode: a token's bits the
@@ -488,14 +489,27 @@ class DeviceAttention:
                 raise ValueError("a distance bias reads causal rows of softmax attention: no latent rows or block "
                                  "lists")
         if latent:
-            if blocks is not None or parents is not None or sliding or getattr(pool, "sliding", 0):
-                raise ValueError("latent attention reads causal rows: no block lists, draft trees or sliding windows")
-            return self._latent(layer, queries, pool, batch, int(latent), scale, lse, sinks)
+            if parents is not None:
+                raise ValueError("latent attention reads causal rows: no draft trees")
+            if blocks is not None and not block_size:
+                raise ValueError("block-sparse attention takes the blocks' size in positions (block_size)")
+            return self._latent(layer, queries, pool, batch, int(latent), scale, lse, sinks,
+                                self._window_of(pool, sliding, blocks), blocks, block_size)
         if sinks is not None:
             torch = _torch()
             if sinks.dtype != torch.float32 or tuple(sinks.shape) != (queries.shape[1],) or not sinks.is_contiguous() \
                     or sinks.device != queries.device:
                 raise ValueError(f"sinks are contiguous FP32 [{queries.shape[1]}] on the queries' device")
+        sliding = self._window_of(pool, sliding, blocks)
+        self._sinks, self._sliding, self._bias = sinks, sliding, bias
+        try:
+            return self._forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse)
+        finally:
+            self._sinks, self._sliding, self._bias = None, 0, None
+
+    @staticmethod
+    def _window_of(pool, sliding, blocks):
+        """The sliding window a call reads its pool with (0: none): its own, else a sliding pool's."""
         sliding = int(sliding or 0)
         ring = int(getattr(pool, "sliding", 0) or 0)   # a pool of sliding layers (kv:sliding) holds only their window
         if ring:
@@ -504,11 +518,7 @@ class DeviceAttention:
             sliding = sliding or ring
         if sliding < 0 or (sliding and blocks is not None):
             raise ValueError("a sliding window is 0 (none) or a number of positions, without block lists")
-        self._sinks, self._sliding, self._bias = sinks, sliding, bias
-        try:
-            return self._forward(layer, queries, pool, batch, scale, blocks, block_size, parents, lse)
-        finally:
-            self._sinks, self._sliding, self._bias = None, 0, None
+        return sliding
 
     def forward_span(self, layer, queries, keys, values, pool, batch, scale=None, sliding=0):
         """attention:span: a row's tokens attend its sequence's positions before the row, in the pool, and every
@@ -633,7 +643,7 @@ class DeviceAttention:
         return (out, found) if lse else out
 
     # -- latent attention (attention:latent) -------------------------------------------------------------------------
-    def _latent(self, layer, queries, pool, batch, rank, scale, lse, sinks):
+    def _latent(self, layer, queries, pool, batch, rank, scale, lse, sinks, sliding=0, blocks=None, block_size=None):
         """Latent attention (multi-head latent attention, absorbed): queries [tokens][heads][R + P] (the latent
         part, the key up-projection absorbed, then the rotary part) over a pool of keys only with one KV head whose
         rows are each position's latent then its rotary key -> out [tokens][heads][R] in the latent space (the value
@@ -644,8 +654,9 @@ class DeviceAttention:
         heads in tiles, its output written directly; another reduction than the decode reader's), or, with
         prompt_reader "decode", as window rows of up to 64 columns through the decode reader's fused launch (each
         program folding its partitions as the merge does: a prompt token's bits are those of the same position
-        decoded). Pages BF16, FP16 or fp8:row (E4M3 with a scale a position); FP32 pools and a GPU without the kernel
-        in torch."""
+        decoded). sliding: the positions a token sees (0: all); blocks: the KV blocks each token reads, its list read
+        apart (the kernel's listed structures), in the same phases and launches. Pages BF16, FP16 or fp8:row (E4M3 with
+        a scale a position); FP32 pools and a GPU without the kernel in torch."""
         torch = _torch()
         if pool.value_dim or pool.kv_heads != 1 or queries.shape[-1] != pool.head_dim:
             raise ValueError(f"latent attention reads a pool of keys only (value_dim 0) with one KV head of the queries' "
@@ -665,12 +676,16 @@ class DeviceAttention:
             if batch.prompt or batch.round:
                 raise ValueError("latent attention in a captured round or prompt chunk reads through crit's "
                                  "latent-attention kernel (a CUDA pool of BF16, FP16 or fp8:row pages)")
-            self._latent_torch(layer, q, pool, batch, rank, scale, sinks, out, found)
+            self._latent_torch(layer, q, pool, batch, rank, scale, sinks, out, found, sliding, blocks, block_size)
             return (out, found) if lse else out
         i = pool.layers[layer]
         cache = pool.k[i].view(pool.pages + 1, pool.page, pool.head_dim)
         scales = pool.k_scales[i] if pool.dtype == "fp8:row" else None
         common = dict(rank=rank, scale=scale, sinks=sinks, scales=scales)
+        if sliding:
+            common["sliding"] = sliding
+        if blocks is not None:
+            common.update(blocks=blocks if blocks.stride(-1) == 1 else blocks.contiguous(), block_size=int(block_size))
         decode = self.prompt_reader == "decode"
         if batch.prompt:
             if decode:   # the bucket as window rows of up to 64 columns, in the decode's reduction
@@ -704,14 +719,16 @@ class DeviceAttention:
                               for at in range(0, count, kernels.MAX_COLUMNS))
                 continue
             prompts.append((sequence, first, count, position))
-        if len(prompts) == 1 or (prompts and not hasattr(kernels, "prefill_rows")):
+        # (block lists: a launch a row, each token's list a program of its own whatever the launch)
+        if len(prompts) == 1 or blocks is not None or (prompts and not hasattr(kernels, "prefill_rows")):
             for sequence, first, count, position in prompts:
                 span = slice(first, first + count)
                 table = pool.device_tables.get(sequence)
                 if table is None:
                     table = pool.device_tables[sequence] = pool._to_device(pool.table(sequence))
+                own = {"blocks": common["blocks"][span]} if blocks is not None else {}
                 kernels.prefill(q[span], cache, table.to(torch.int32), position, pool.page, out=out[span],
-                                lse=found[span] if found is not None else None, **common)
+                                lse=found[span] if found is not None else None, **{**common, **own})
         elif prompts:
             kernels.prefill_rows(q, cache, self._prompt_tables(pool, prompts, q.device),
                                  [first for _, first, _, _ in prompts], [count for _, _, count, _ in prompts],
@@ -796,21 +813,29 @@ class DeviceAttention:
             self._latent_kernels = OwnedKernels(found) if hasattr(found, "owner") else found
         return self._latent_kernels
 
-    def _latent_torch(self, layer, q, pool, batch, rank, scale, sinks, out, found):
+    def _latent_torch(self, layer, q, pool, batch, rank, scale, sinks, out, found, sliding=0, blocks=None,
+                      block_size=None):
         """Latent attention in FP32 torch from each row's gathered rows: a row's tokens in one product, or, with
-        prompt_reader "decode", each in one of its own over the positions it sees: the same bits alone, in a window
-        and in a prompt chunk."""
+        prompt_reader "decode", each in one of its own over the positions up to it (from its sliding window's first):
+        the same bits alone, in a window and in a prompt chunk."""
         torch = _torch()
         for r in range(batch.rows):
             sequence, first, count, position = batch.row(r)
-            rows, _ = pool.gather(layer, sequence, position + count)
             many = 1 if self.prompt_reader == "decode" else count                       # the tokens of a product
+            start = max(0, position + 1 - sliding) if sliding else 0                    # the first position a token sees
+            rows, _ = pool.gather(layer, sequence, position + count, start)
             for at in range(0, count, many):
                 span = slice(first + at, first + at + many)
-                c = rows[:position + at + many, 0].float()                              # [n][R + P]
+                low = max(0, position + at + 1 - sliding) if sliding else 0
+                c = rows[low - start:position + at + many - start, 0].float()           # [n][R + P]
                 s = torch.einsum("thd,nd->thn", q[span].float(), c) * scale             # [many][heads][n]
-                n = torch.arange(c.shape[0], device=q.device)
-                seen = n[None, :] <= position + at + torch.arange(many, device=q.device)[:, None]
+                n = low + torch.arange(c.shape[0], device=q.device)
+                own = position + at + torch.arange(many, device=q.device)[:, None]
+                seen = n[None, :] <= own
+                if sliding:
+                    seen = seen & (n[None, :] > own - sliding)
+                if blocks is not None:
+                    seen = seen & _listed(blocks[span], block_size, n)
                 s = s.masked_fill(~seen[:, None, :], float("-inf"))
                 if sinks is not None:
                     s = torch.cat([s, sinks.float().view(1, -1, 1).expand(many, -1, 1)], dim=-1)
@@ -818,6 +843,7 @@ class DeviceAttention:
                 p = torch.exp(s - total[..., None])
                 if sinks is not None:
                     p = p[..., :-1]
+                p = torch.where(total[..., None] == float("-inf"), 0.0, p)               # a token that sees nothing: 0
                 out[span] = torch.einsum("thn,nr->thr", p, c[:, :rank]).to(out.dtype)
                 if found is not None:
                     found[span] = total
@@ -1853,6 +1879,15 @@ def _distance(torch, rows, behind):
     return torch.where(inside, rows.gather(-1, index), 0.0)
 
 
+def _listed(blocks, block_size, n):
+    """[tokens][positions] bool: which of the ascending positions n lie in a token's listed blocks (-1: none)."""
+    torch = _torch()
+    listed, last = blocks.long(), int(n[-1]) // block_size + 1
+    held = torch.zeros(blocks.shape[0], last + 1, dtype=torch.bool, device=n.device)       # a token's blocks, past 0
+    held.scatter_(1, torch.where((listed >= 0) & (listed < last), listed + 1, 0), True)
+    return held[:, 1 + n // block_size]
+
+
 def windows_dense(q, keys, values, position, scale, blocks, block_size, parents, out, found, sinks=None, sliding=0,
                   bias=None):
     """One row of tokens at positions position.. over its gathered keys [n][kv_heads][dim] and values, in FP32: causal,
@@ -1869,8 +1904,7 @@ def windows_dense(q, keys, values, position, scale, blocks, block_size, parents,
         anc = ancestors(parents.reshape(1, count), torch.ones(1, count, dtype=torch.bool, device=q.device))
     member = None
     if blocks is not None:
-        listed = blocks.long()
-        member = ((n // block_size)[None, None, :] == listed[:, :, None]).any(1)[None]     # [1, count, n]
+        member = _listed(blocks, block_size, n)[None]                                      # [1, count, n]
     seen = _visible(n, first, counts, count, anc, member)[0]                               # [count, n]
     if sliding:
         seen = seen & (n[None, :] > (position + torch.arange(count, device=q.device))[:, None] - sliding)

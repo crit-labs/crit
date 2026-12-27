@@ -22,10 +22,11 @@ def _build():
     """With CUDA (a device torch sees): host functions on a stream too; without: the reader alone."""
     try:
         import torch
+        from crit_plugins.host import INCLUDE
         from crit_plugins.native import extension
         cuda = torch.cuda.is_available()
         flags = ("-O3", "-std=c++20") + (("-DCRIT_ROWS_CUDA",) if cuda else ())
-        return extension("crit_row_reader", [HERE / "row_reader.cpp"], flags=flags, cuda=cuda)
+        return extension("crit_row_reader", [HERE / "row_reader.cpp"], [INCLUDE], flags=flags, cuda=cuda)
     except Exception as error:  # noqa: BLE001 - no compiler: Python threads; warned, in WHY
         WHY.append(str(error).splitlines()[0][:300])
         warnings.warn(f"lookup-table-rows: the native row reader did not build ({WHY[-1]}); Python threads read rows")

@@ -1,14 +1,17 @@
 """expert-offload's host form against the reference, and its decision tree on given sizes, rates and quotas."""
-import importlib.util
 from pathlib import Path
+import sys
 
 from crit_plugins.testing import PluginTestCase
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import offload_code  # noqa: E402
+
 USE = {"expert_source": "expert-tensors"}
-CODE = Path(__file__).resolve().parents[1] / "code" / "offload.py"
-spec = importlib.util.spec_from_file_location("expert_offload_code", CODE)
-offload = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(offload)
+offload = offload_code.module("offload")
+decide = offload_code.module("decide")
+file_store = offload_code.module("file_store")
+store_files = offload_code.module("store_files")
 GB = 10 ** 9
 
 
@@ -33,7 +36,7 @@ class ExpertOffloadTests(PluginTestCase):
         self.assertEqual(self.assemble(USE, {"prompt_arithmetic": "tensor"})["experts"]._asked_arithmetic(), "tensor")
 
     def test_the_tier_follows_the_memory_each_holds(self):
-        tier = offload.choose_tier
+        tier = decide.choose_tier
         self.assertEqual(tier(20 * GB, 32 * GB, 6 * GB, 90 * GB, GB, 2 * GB), "device")
         self.assertEqual(tier(68 * GB, 32 * GB, 6 * GB, 90 * GB, GB, 2 * GB), "ram")
         self.assertEqual(tier(68 * GB, 32 * GB, 6 * GB, 60 * GB, GB, 2 * GB), "disk")
@@ -60,20 +63,20 @@ class ExpertOffloadTests(PluginTestCase):
             plugin("toy-sampler", "toy-sampler")
             use = {"plugins": {"use": {"model": "toy-model", "experts": "toy-experts",
                                        "expert_source": "toy-source", "sampler": "toy-sampler"}}}
-            folders = offload.packing_folders(plugins, use)
+            folders = store_files.packing_folders(plugins, use)
             self.assertEqual([f.relative_to(plugins.resolve()).as_posix() for f in folders],
                              ["toy-model", "base/toy-source", "toy-experts", "toy-experts/code", "toy-cache/code"])
             context = type("Context", (), {"package": temp, "configuration": use})()
             experts = offload.ExpertOffload.__new__(offload.ExpertOffload)
             experts.context = context
-            before = experts._code()
+            before = store_files.code_digest(experts.context)
             (plugins / "toy-sampler" / "code" / "main.py").write_text("x = 2\n", encoding="utf-8")
             (plugins / "toy-experts" / "tests" / "test_it.py").write_text("# changed\n", encoding="utf-8")
-            self.assertEqual(experts._code(), before)    # another slot's plugin, a test: the same store
+            self.assertEqual(store_files.code_digest(experts.context), before)    # another slot's plugin, a test: the same store
             (plugins / "toy-cache" / "code" / "main.py").write_text("x = 3\n", encoding="utf-8")
-            self.assertNotEqual(experts._code(), before)  # code the experts plugin packs with: another store
+            self.assertNotEqual(store_files.code_digest(experts.context), before)  # code the experts plugin packs with: another store
             # a selection that does not name the three: every plugin's code, as before
-            self.assertIsNone(offload.packing_folders(plugins, {"plugins": {"use": {"model": "toy-model"}}}))
+            self.assertIsNone(store_files.packing_folders(plugins, {"plugins": {"use": {"model": "toy-model"}}}))
 
     def test_closing_the_engine_writes_the_recorded_routes_to_trace_path(self):
         # A serve stopped after a corpus, its telemetry never read, still leaves the trace crit plugins offload
@@ -100,11 +103,11 @@ class ExpertOffloadTests(PluginTestCase):
             self.assertEqual(json.loads(trace.read_text(encoding="utf-8")), [[1, [3, 5]]])
 
     def test_the_cache_takes_every_byte_past_the_margin(self):
-        self.assertEqual(offload.cache_slots(24 * GB + 1000, 2 * GB, 2780176), (22 * GB + 1000) // 2780176 - 1)
-        self.assertEqual(offload.cache_slots(GB, 2 * GB, 2780176), 0)
+        self.assertEqual(decide.cache_slots(24 * GB + 1000, 2 * GB, 2780176), (22 * GB + 1000) // 2780176 - 1)
+        self.assertEqual(decide.cache_slots(GB, 2 * GB, 2780176), 0)
 
     def test_misses_go_to_the_cpu_only_where_it_computes_them(self):
-        choose = offload.choose_misses
+        choose = decide.choose_misses
         self.assertEqual(choose("nvfp4", True), "cpu")
         self.assertEqual(choose("nvfp4", False), "link")          # no native tier or join here
         self.assertEqual(choose("fp8:block", True), "link")       # not a CPU tier format
@@ -125,7 +128,7 @@ class ExpertOffloadTests(PluginTestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             for host_slots in (4, 0):
                 with self.subTest(host_slots=host_slots):
-                    store = offload.FileStore({"bundle_bytes": size}, layers, experts, Path(folder) / f"e{host_slots}.bin",
+                    store = file_store.FileStore({"bundle_bytes": size}, layers, experts, Path(folder) / f"e{host_slots}.bin",
                                               host_bytes=host_slots * size + 17)
                     self.addCleanup(store.close)
                     for key in range(layers * experts):
@@ -163,14 +166,58 @@ class ExpertOffloadTests(PluginTestCase):
                     self.assertTrue(torch.equal(two[0], bundles[9]))
                     store.close()
 
+    def test_the_disk_tiers_file_is_kept_whole_and_reopened_without_loads(self):
+        import tempfile
+        import torch
+        rows = torch.arange(6 * 5000).remainder(251).to(torch.uint8).view(6, 5000)
+
+        def opened(folder, identity="checkpoint"):
+            store = file_store.FileStore({"bundle_bytes": 5000}, 2, 3, Path(folder) / "experts.bin", identity=identity)
+            self.addCleanup(store.close)
+            return store
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            store = opened(folder)
+            self.assertFalse(store.complete)
+            with self.assertRaisesRegex(ValueError, "open as another"):
+                opened(folder)
+            for key in range(5):
+                store.put(key // 3, key % 3, rows[key])
+            into = torch.empty(1, 5000, dtype=torch.uint8)
+            store.read([4], into)
+            self.assertFalse(store.complete)                           # one expert is missing: no index
+            self.assertIsNone(store.peek(0, 0))
+            store.put(1, 2, rows[5])
+            store.read([5], into)
+            self.assertTrue(store.complete)
+            store.close()
+            again = opened(folder)
+            self.assertTrue(again.complete)
+            self.assertTrue(torch.equal(again.peek(1, 1), rows[4]))
+            index = file_store.FileStore.index({"bundle_bytes": 5000}, 2, 3, "checkpoint")
+            store_files.check_named(again.path, index, 6 * 8192)       # store_path: this store and no other
+            with self.assertRaisesRegex(ValueError, "holds another store"):
+                store_files.check_named(again.path, dict(index, identity="another"), 6 * 8192)
+            again.put(0, 0, rows[1])                                   # its bytes change: it is not complete any more
+            again.close()
+            self.assertFalse(opened(folder).complete)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            store = opened(folder)
+            for key in range(6):
+                store.put(key // 3, key % 3, rows[key])
+            store.read([0], into)
+            store.close()
+            other = opened(folder, "another checkpoint")
+            self.assertFalse(other.complete)
+            other.close()
+
     def test_the_diagnosis_names_the_hit_rate_and_the_next_lever(self):
-        line = offload.diagnosis({"tier": "ram", "misses": "cpu", "expert_cache": {"reads": 1000, "hits": 620,
+        line = decide.diagnosis({"tier": "ram", "misses": "cpu", "expert_cache": {"reads": 1000, "hits": 620,
                                   "slots": 6000, "fills": 40}, "cpu_routes": {"routes": 300}})
         self.assertIn("hits 62.0%", line)
         self.assertIn("300 routes on the CPU", line)
         self.assertIn("next lever", line)
         self.assertNotIn("GiB", line)                              # no device shares given: none claimed
-        shared = offload.diagnosis({"tier": "ram", "misses": "cpu", "expert_cache": {"reads": 1000, "hits": 900,
+        shared = decide.diagnosis({"tier": "ram", "misses": "cpu", "expert_cache": {"reads": 1000, "hits": 900,
                                     "slots": 7000, "fills": 90}, "cpu_routes": {"routes": 100},
                                     "device": {"total": 32 << 30, "cache": 19 << 30, "model": 9 << 30,
                                                "free": 1 << 30, "bundle": 1 << 21,
@@ -181,12 +228,10 @@ class ExpertOffloadTests(PluginTestCase):
                       "(projections 6.0, the-model 1.5), 1.0 are free (a GiB more for the cache is 512 slots)", shared)
         self.assertIn("its largest tensors: [250000][3072] bfloat16 1.5 of the-model", shared)   # a table, by shape
         self.assertNotIn("next lever", shared)                     # 90% hits: the shares say enough
-        self.assertIn("device", offload.diagnosis({"tier": "device"}))
+        self.assertIn("device", decide.diagnosis({"tier": "device"}))
 
 
-GGUF = importlib.util.spec_from_file_location("expert_offload_gguf", CODE.with_name("gguf_experts.py"))
-gguf_experts = importlib.util.module_from_spec(GGUF)
-GGUF.loader.exec_module(gguf_experts)
+gguf_experts = offload_code.module("gguf_experts")
 
 
 class GgufBundleTests(PluginTestCase):
@@ -309,10 +354,8 @@ class StoreCacheTests(PluginTestCase):
         for path in (other, unfinished):
             path.write_bytes(b"x")
         Path(str(other) + ".json").write_text('{"identity": {"model": "m"}}', encoding="utf-8")
-        found = offload.ExpertOffload.__new__(offload.ExpertOffload)
-        found.reasons = {}
         with mock.patch.object(disk_cache, "admit", return_value=(True, "")), \
-                mock.patch.object(offload, "_filesystem", return_value="ext4"):
-            self.assertTrue(found._cached(folder / "experts-cccc.bin", 1))
+                mock.patch.object(store_files, "_filesystem", return_value="ext4"):
+            self.assertTrue(store_files.keep_at(folder / "experts-cccc.bin", 1)[0])
         self.assertTrue(other.is_file() and Path(str(other) + ".json").is_file())
         self.assertFalse(unfinished.exists())

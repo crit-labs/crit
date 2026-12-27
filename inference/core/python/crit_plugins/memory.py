@@ -979,7 +979,7 @@ class DeviceMemory:
         self._looked = self._hold = float("-inf")   # relieve()'s last reading; the givers grow back after _hold
         self._others = None    # the least other programs (and the driver) held at a reading
         self._floor = self._seen = None   # what the givers kept free, and the free bytes, at the engine's last look
-        self._watch = None     # (thread, its stop event) of watch()
+        self._watch = None     # (its loop's Future, its stop event) of watch()
         # The steps' memory (Core's allocator): the headroom, the arena, the step pool and what its segments hold.
         self.headroom = HEADROOM
         self.arena = 0         # the bytes the steps' temporaries may take, kept free while nothing uses them
@@ -1119,7 +1119,7 @@ class DeviceMemory:
 
     # -- captured graphs' pools ---------------------------------------------------------------------------------------
     def pool(self, owner, name, handle=None):
-        """A memory pool of its own for captured graphs (torch's handle, for torch.cuda.graph(pool=)), listed as
+        """A memory pool of its own for captured graphs (torch's handle, as crit_plugins.graphs captures into), listed as
         owner/name in the device's readings; `handle` names a pool made elsewhere (a torch.cuda.MemPool's id)."""
         handle = tuple(handle) if handle is not None else self.readings.pool()
         if handle is not None:
@@ -1399,16 +1399,15 @@ class DeviceMemory:
                     return
                 look(method)
                 del method
-        thread = threading.Thread(target=run, name="crit-memory-watch", daemon=True)
-        self._watch = (thread, stop)
-        thread.start()
+        from .host import current
+        self._watch = (current().background("crit", "memory-watch").serve(run), stop)
 
     def unwatch(self):
         if self._watch is not None:
-            thread, stop = self._watch
+            looking, stop = self._watch
             self._watch = None
             stop.set()
-            thread.join()
+            looking.exception()   # waits for its end
 
     def load(self):
         """An engine starts to load on this device: until serve(), what its plugins leave free is the load's. Its

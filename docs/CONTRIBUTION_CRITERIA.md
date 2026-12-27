@@ -99,11 +99,16 @@ such as tables, declared formats and
 registries, rather than in branches spread through the code, and keep one copy of it.
 When Python and C++ both need the same table, they read one source.
 
+A looped decoder (layers run several times over the same weights) has one way in,
+[loop.py](../models/core/model-template/code/loop.py): how a config spells its loop is an entry of `config_keys.json`, what
+happens between two passes a seam technique, what a later pass keeps and reads a mixer the layout's `loop` names. A new
+loop extends one of the three; no block, residual or drafter runs passes of its own.
+
 A checkpoint has one reader, Core's
 [`open_model`](../inference/core/python/crit_core/model/README.md#model-sources): code that needs its config, tensors,
 scales or quantization asks that description, so a layout one part has met (shards in a subfolder, a GGUF, a scale that
-is not stored) works in all of them. [test_one_definition.py](../tests/test_one_definition.py) refuses a new reader; the
-few files that open a checkpoint's files themselves stand there with their reasons.
+is not stored) works in all of them. It is one of crit's [first-class systems](SYSTEMS.md#checkpoint), whose test refuses
+a new reader; the few files that open a checkpoint's files themselves stand there with their reasons.
 
 ## Model-neutral code
 

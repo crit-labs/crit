@@ -1,15 +1,16 @@
-"""The routed SwiGLU block in the experts slot: expert-streamed-prefill's FP64 reference (reference.py), the one every
+"""The routed SwiGLU block in the experts slot: the FP64 reference (code/reference.py), the one every
 experts plugin is compared with, and its device form, the same block in torch over the experts' matrices on the device:
 every route's expert gathered by id and its gate/up, SiLU times up and down products in FP64 (an explicit precision of
 each call, no global flag read or set) through batched matrix products over chunks of a fixed size, each token's routes
 added in route order in FP32, so a token's result does not depend on the rows beside it; no host synchronization, so a
 call at a fixed token count captures in a CUDA graph (rounds:experts, and prompts:experts: a captured prompt chunk's
 padding, ids -1 as the model masks them, adds exactly nothing, whatever its rows hold)."""
+from crit_plugins.arithmetic import ALONE, kept
 from crit_plugins.device import capturing
 from crit_plugins.memory import lasting
 from crit_plugins.primitives import check_activation, gate_product, gated
 
-from .prefill import reference
+from .reference import reference
 
 
 def check_routes(x, ids, weights):
@@ -150,7 +151,7 @@ class ReferenceExperts:
         size fixed by the shape (so one kernel and one order whatever the call holds), its routes summed in route
         order: a token's bits are its own at any row count (row-exact), and a prompt token, through the same call,
         has the bits of the same token decoded (exact). A yardstick, not a path served for speed."""
-        return {"decode": "row-exact", "prompt": "exact"}
+        return kept(ALONE, ALONE)
 
 
 def create(context, options, parts):

@@ -10,8 +10,8 @@ sys.path[:0] = [str(ROOT / "inference" / "core" / "python"), str(ROOT / "kernels
 import torch  # noqa: E402
 
 from crit_plugins import quantized  # noqa: E402
-from crit_plugins.arithmetic import (Arithmetic, Path, alike, compute, levels, one_row_a_call, pick,  # noqa: E402
-                                     row_invariance)
+from crit_plugins.arithmetic import (ALONE, CALL, DECLARED, Arithmetic, Path, alike, compute, kept, levels,  # noqa: E402
+                                     one_row_a_call, pick, row_invariance)
 from crit_plugins.exactness import lowest  # noqa: E402
 from crit_plugins.kernels import order  # noqa: E402
 
@@ -42,6 +42,17 @@ class LevelTests(unittest.TestCase):
             found = levels({"decode": decode, "prompt": prompt}, rows=64)
             self.assertEqual((found["decode"], found["prompt"]), expected, (decode, prompt))
 
+    def test_rows_no_matrix_describes_are_judged_the_same_way(self):
+        own = ALONE._replace(order="the prompt rows'")
+        for decode, prompt, expected in (
+                (ALONE, ALONE, ("row-exact", "exact")), (ALONE, own, ("row-exact", "row-exact")),
+                (ALONE, CALL, ("row-exact", "repeatable")), (CALL, CALL, ("repeatable", "repeatable")),
+                (DECLARED, DECLARED, ("declared", "declared")), (DECLARED, ALONE, ("declared", "row-exact")),
+                (DECLARED, CALL, ("declared", "repeatable")), (ALONE, (ALONE, own), ("row-exact", "repeatable")),
+                (ALONE, None, ("row-exact", None)), (None, CALL, (None, "repeatable")), (None, None, (None, None))):
+            found = kept(decode, prompt)
+            self.assertEqual((found["decode"], found["prompt"]), expected, (decode, prompt))
+
     def test_decode_rows_are_judged_on_the_paths_their_calls_reach(self):
         # a GEMV up to 8 rows, then the tile: calls of up to 8 rows take the GEMV alone, and Core makes none shorter
         paths = {"decode": [path(GEMV, 8), path(TILE, 64)], "prompt": [path(GEMV)]}
@@ -64,9 +75,9 @@ class LevelTests(unittest.TestCase):
         self.assertEqual(one_row_a_call(path(TILE), "alone").arithmetic, TILE)   # which it has already
 
     def test_the_facts_and_the_lowest_level(self):
-        for kept, chunks, decoded in ((None, False, False), ("repeatable", False, False), ("row-exact", True, False),
-                                      ("exact", True, True), ("declared", True, True)):
-            self.assertEqual(row_invariance(16, kept), {"rows": 16, "prompt_rows": chunks, "prompt_exact": decoded})
+        for level, chunks, decoded in ((None, False, False), ("repeatable", False, False), ("row-exact", True, False),
+                                       ("exact", True, True), ("declared", True, True)):
+            self.assertEqual(row_invariance(16, level), {"rows": 16, "prompt_rows": chunks, "prompt_exact": decoded})
         self.assertEqual(lowest([{"decode": "declared", "prompt": None}, {"decode": "row-exact"}]),
                          {"decode": "row-exact", "prompt": None})
         self.assertEqual(lowest([]), {"decode": None, "prompt": None})

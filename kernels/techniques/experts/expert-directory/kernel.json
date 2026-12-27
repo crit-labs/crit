@@ -5,8 +5,9 @@
   "title": "A device expert cache's directory on the device: one routed layer's plan over a step's routes (clock or recent residency, admission limits, the CPU tier, prompt ring slots) and the fills that copy the admitted bundles into the slots by SM loads, capture-safe",
   "package": "expert_directory",
   "language": "cuda",
-  "launches": ["fill_kernel", "plan_kernel", "program_exceptions_kernel", "program_kernel"],
-  "launch_families": {"fill_kernel": "copies", "program_kernel": "copies", "program_exceptions_kernel": "copies"},
+  "launches": ["exchange_kernel", "fill_kernel", "plan_kernel", "post_kernel", "program_exceptions_kernel", "program_kernel"],
+  "host_include": true,
+  "launch_families": {"exchange_kernel": "copies", "fill_kernel": "copies", "program_kernel": "copies", "program_exceptions_kernel": "copies"},
   "operations": [
     "expert-residency"
   ],
@@ -56,6 +57,16 @@
     "fill-program": {
       "what": "fill from a store in another layout (expert_store.csf_layout: CSF-compressed NVFP4 scales): a program of component copies and slab decodes in shared memory, then the decodes' exceptions, rebuilding each copy's bundle into the slot layout byte for byte",
       "call": "fill_program",
+      "exactness": "declared"
+    },
+    "post": {
+      "what": "a plan's copies as a job in a slot of one of the host's handoffs: one thread writes each copy's expert and the expert its slot held before the plan, fences to system scope and raises the doorbell, or answers it itself when there is no copy",
+      "call": "post",
+      "exactness": "declared"
+    },
+    "exchange": {
+      "what": "after the handoff's join, each copy's slot swapped with the row of mapped host memory the host answered with: 16-byte loads past the caches one way, the evicted bundle's stores the other, over the fill's grid",
+      "call": "exchange",
       "exactness": "declared"
     }
   }

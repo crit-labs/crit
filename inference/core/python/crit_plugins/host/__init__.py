@@ -8,18 +8,33 @@ memory is (crit_plugins.memory):
 
     host = current()                  # the process's host; LoadContext.host
     host.cores                        # the physical cores this process may run on: the first logical CPU of each
-    host.plan()                       # {"service": cpu, "workers": [cpu, ...]}: who runs where
+    host.plan()                       # {"service", "workers", "helpers", "torch"}: who runs where
     pool = host.pool()                # the worker pool: one a process, for Core and every plugin
     pool.run(tasks, fn)               # fn(i) for i in range(tasks), from Python (tests and slow paths)
     entry, handle = pool.native       # what a plugin's native library runs its batches on (pool.h's PoolRef)
     handoff = host.handoff(device, owner, name, slots, payload_bytes, serve, context)
+    lane = host.background(owner, name)      # a thread that computes beside the engine and yields to it (lanes.py)
+    lane = host.readers(owner, name, depth)  # threads that wait in the kernel, for reads a step waits for
+    start, join = host.native_threads # what a plugin's native library starts its threads through (threads.h)
     reads = host.reads(owner, path)   # one file read at a queue depth, past the page cache (files.py)
+    host.price(device, ways)          # what each way of doing one piece of a step's work costs the device's stream
     host.report()                     # an engine's telemetry "host"
 
 The plan. The first physical core is the service's: the thread that answers the device's doorbells and runs their
 jobs, which is also the caller of every batch such a job hands to the pool. Each other core has one worker, pinned
 to it (Linux). Nothing else of the engine computes on the host while the device waits for a job, so a job has every
-core, each once.
+core, each once: every other thread is a helper. The helpers' CPUs are the service core's other hardware threads (the
+last worker's CPU where a core has one thread), and torch computes with as many threads as there are cores.
+
+Helpers (lanes.py, threads.h). Every thread a plugin, a model plugin or Core needs beside those is a lane's: background()
+for work that computes, readers() for reads a step waits for, native_threads for a plugin's native code. While no batch
+and no job runs, a helper runs on any CPU. The moment one does, the helpers that compute are moved to the helpers' CPUs,
+and back 50 ms after the last. No plugin starts a thread, makes a pool, sets torch's thread count or pins a thread
+(docs/SYSTEMS.md#cpu-host).
+
+Prices (price.py). What a piece of CPU work costs an engine is what it adds to the device's stream on the path the
+engine takes, not what the CPU takes for it: a job computed while the device does the layer's other work costs its post
+and its read alone. price() times whole ways of doing the same piece against each other, on the stream, in turns.
 
 The pool (pool.h). One batch at a time, claimed by the workers and the caller without a lock; batches of different
 callers run one after the other. Its size is the plan's: the first pool() may size it (workers, pin; without pin
@@ -42,6 +57,9 @@ reads from a few threads at once, each with its own handle, opened past the OS's
 allows, so the drive works at a queue depth and nothing is held twice. Those threads wait in the kernel and compute
 nothing: they are no workers of the pool and are pinned nowhere.
 
+Memory a device reads (mapped.py). A tier that keeps bytes in host memory for the device to read over the link maps and
+registers them through `crit_plugins.host.mapped`, one module for the expert store and the lookup tables alike.
+
 Backends. The plan and the pool know no device. A handoff's device side (the mapped memory, the post and the join)
 is a runtime service of the device's backend: CUDA is the one built today, handoff() raises NativeUnavailable for a
 device of any other, and another backend brings its own behind the same call.
@@ -52,16 +70,23 @@ not build, pool() raises NativeUnavailable and the plan is empty; where the hand
 """
 import ctypes
 import os
+import sys
 import threading
+import weakref
 from pathlib import Path
 
 from ..native import NativeUnavailable, built, extension, library
 from .files import Reads, write_memory
+from .lanes import BACKGROUND, READS, Lane
+from .price import price
 
 HERE = Path(__file__).resolve().parent
 INCLUDE = HERE   # pool.h (PoolRef) and handoff_device.cuh, for a plugin's native code
 SPIN_US, SPIN_MAX_US = 100, 3000          # a worker spins as long as the recent gaps between batches, within these
-IDLE_AFTER_US, IDLE_SLEEP_US = 2000, 50   # the service spins this long after a job, then sleeps this long a pass
+# The service spins this long after a job, then sleeps this long a pass. Longer than the gaps between the jobs of an
+# engine that decodes (a step whose layers all hit posts none), because a sleep of 50 us can take the scheduler of a
+# virtual machine milliseconds, and the device stands still for all of it.
+IDLE_AFTER_US, IDLE_SLEEP_US = 20000, 50
 JOB_BUDGET_MS = 20000                     # a handoff's job that runs longer fails the handoff: the device waits no more
 MAX_CPUS = 4096
 TASK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_size_t)
@@ -107,6 +132,18 @@ def _declare(lib):
     lib.crit_host_core_leaders.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
     lib.crit_host_pin_thread.restype = ctypes.c_int
     lib.crit_host_pin_thread.argtypes = [ctypes.c_int]
+    lib.crit_host_core_siblings.restype = ctypes.c_int
+    lib.crit_host_core_siblings.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    lib.crit_host_threads_plan.restype = None
+    lib.crit_host_threads_plan.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    lib.crit_host_thread_enter.restype = ctypes.c_int
+    lib.crit_host_thread_enter.argtypes = [ctypes.c_int64, ctypes.c_int]
+    lib.crit_host_thread_leave.restype = None
+    lib.crit_host_thread_leave.argtypes = [ctypes.c_int64]
+    lib.crit_host_claim_cores.restype = None
+    lib.crit_host_claim_cores.argtypes = []
+    lib.crit_host_threads_stats.restype = None
+    lib.crit_host_threads_stats.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
     return lib
 
 
@@ -223,10 +260,10 @@ class Handoff:
 
 
 def pool_library():
-    """Core's host library (pool.cpp), built here at its first use in a process or found built in crit_plugins.native's
+    """Core's host library (pool.cpp, threads.cpp), built here at its first use in a process or found built in crit_plugins.native's
     cache: host C++, the same whatever the device, which crit core build builds once an install
     (crit_plugins.native.core_libraries). NativeUnavailable where it does not build."""
-    return _declare(library("crit_host", [HERE / "pool.cpp"], [HERE]))
+    return _declare(library("crit_host", [HERE / "pool.cpp", HERE / "threads.cpp"], [HERE]))
 
 
 def handoff_module():
@@ -244,6 +281,7 @@ class Host:
         self._lock = threading.RLock()
         self._building = threading.Lock()   # the library's build: what holds _lock (failures()) waits for no compile
         self._cores = None if cores is None else [int(c) for c in cores]
+        self._given = cores is not None
         self._lib = self._why = None
         self._pool = None
         self._sized = None        # (workers, pin) the pool was made with
@@ -251,8 +289,11 @@ class Host:
         self._joins = {}          # device index -> the measured joins
         self._handoffs = {}       # owner/name -> Handoff
         self._reads = {}          # owner: path -> Reads
-        self._budget_ms, self._service_pin = JOB_BUDGET_MS, 0
+        self._budget_ms, self._service_pin, self._claim = JOB_BUDGET_MS, 0, 0
         self._service = None
+        self._threads = threading.Lock()   # the lanes' threads, never held through a build or a measurement
+        self._entered = {}        # a lane thread's OS id -> its role
+        self._lanes = weakref.WeakSet()
 
     # -- the cores and the plan --------------------------------------------------------------------------------------
     def _library(self):
@@ -263,10 +304,14 @@ class Host:
                 if self._why is not None:
                     raise NativeUnavailable(self._why)
                 try:
-                    self._lib = pool_library()
+                    lib = pool_library()
                 except NativeUnavailable as error:
                     self._why = str(error)
                     raise
+                with self._threads:   # the lanes that started before the library was there
+                    self._lib = lib
+                    for tid, role in self._entered.items():
+                        lib.crit_host_thread_enter(tid, role)
             return self._lib
 
     @property
@@ -285,9 +330,11 @@ class Host:
 
     def plan(self, workers=None, pin=None):
         """Who runs where: {"service": the CPU of the thread that answers the device's doorbells (None: not
-        pinned), "workers": the pool's workers' CPUs (-1: a worker that is not pinned)}. workers: how many (None
-        or -1: one per physical core but the service's); pin False pins nothing. Where the OS does not name the
-        cores, nothing is pinned and the workers are the hardware threads halved, less one."""
+        pinned), "workers": the pool's workers' CPUs (-1: a worker that is not pinned), "helpers": the CPUs every
+        other thread of the engine that computes runs on while a batch or a job runs ([]: they are not moved),
+        "torch": how many threads torch computes with}. workers: how many (None or -1: one per physical core but
+        the service's); pin False pins and moves nothing. Where the OS does not name the cores, nothing is pinned and
+        the workers are the hardware threads halved, less one."""
         cores = self.cores
         pin = True if pin is None else bool(pin)
         if workers is None or int(workers) < 0:
@@ -295,7 +342,16 @@ class Host:
         workers = max(0, int(workers))
         free = cores[1:] if pin else []
         return {"service": cores[0] if cores and pin else None,
-                "workers": [free[i] if i < len(free) else -1 for i in range(workers)]}
+                "workers": [free[i] if i < len(free) else -1 for i in range(workers)],
+                "helpers": self._helpers(cores) if cores and pin else [],
+                "torch": len(cores) or max(1, (os.cpu_count() or 2) // 2)}
+
+    def _helpers(self, cores):
+        """The service core's other hardware threads; the last core where it has none (or the cores were given)."""
+        found, count = (ctypes.c_int * 64)(), 0
+        if not self._given:
+            count = self._library().crit_host_core_siblings(cores[0], found, 64)
+        return list(found[:count]) or [cores[-1]]
 
     # -- the pool ----------------------------------------------------------------------------------------------------
     def pool(self, workers=None, pin=None):
@@ -305,8 +361,58 @@ class Host:
         with self._lock:
             if self._pool is None:
                 self._sized = (workers, pin)
-                self._pool = Pool(lib, self.plan(workers, pin)["workers"])
+                plan = self.plan(workers, pin)
+                lib.crit_host_threads_plan((ctypes.c_int * max(1, len(plan["helpers"])))(*plan["helpers"]),
+                                           len(plan["helpers"]))
+                self._pool = Pool(lib, plan["workers"])
+                torch = sys.modules.get("torch")
+                if torch is not None and torch.get_num_threads() > plan["torch"]:
+                    torch.set_num_threads(plan["torch"])   # one a core, not one a hardware thread
             return self._pool
+
+    # -- every other thread ------------------------------------------------------------------------------------------
+    def background(self, owner, name, threads=1):
+        """A lane (lanes.py) of up to `threads` threads for `owner`'s work that computes beside the engine: it runs
+        on any CPU while the host is quiet and leaves the workers' cores the moment a batch or a job needs them."""
+        return self._lane(f"{owner}/{name}", threads, BACKGROUND)
+
+    def readers(self, owner, name, depth):
+        """A lane of up to `depth` threads that wait in the kernel: reads, mostly ones a step waits for. They
+        compute nothing, so they stay where they are. A whole file is read through reads()."""
+        return self._lane(f"{owner}/{name}", depth, READS)
+
+    def _lane(self, label, threads, role):
+        lane = Lane(self, label, threads, role)
+        with self._threads:
+            self._lanes.add(lane)
+        return lane
+
+    def _enter(self, role):
+        """The calling thread is a lane's: listed for the library, which may be built later (a lane never waits for
+        its compile)."""
+        tid = threading.get_native_id()
+        with self._threads:
+            self._entered[tid] = role
+            if self._lib is not None:
+                self._lib.crit_host_thread_enter(tid, role)
+
+    def _leave(self):
+        tid = threading.get_native_id()
+        with self._threads:
+            if self._entered.pop(tid, None) is not None and self._lib is not None:
+                self._lib.crit_host_thread_leave(tid)
+
+    @property
+    def native_threads(self):
+        """(the address that starts a thread, the address that joins one): threads.h's ThreadsRef, for a plugin's
+        native code built apart from Core (crit::host::Helper)."""
+        lib = self._library()
+        return tuple(ctypes.cast(entry, ctypes.c_void_p).value
+                     for entry in (lib.crit_host_thread_start, lib.crit_host_thread_join))
+
+    def price(self, device, ways, trials=24, busy=True):
+        """What each of `ways` costs `device`'s stream (price.py)."""
+        return price(device, ways, trials, busy)
 
     # -- handoffs ----------------------------------------------------------------------------------------------------
     def _handoff_module(self):
@@ -348,11 +454,12 @@ class Host:
                 if service is not None:
                     try:
                         pin = ctypes.cast(self._library().crit_host_pin_thread, ctypes.c_void_p).value
+                        self._claim = ctypes.cast(self._library().crit_host_claim_cores, ctypes.c_void_p).value
                     except NativeUnavailable:
                         service = None
                 self._service = -1 if service is None else service
                 self._service_pin = pin
-                module.service(self._service, pin, IDLE_AFTER_US, IDLE_SLEEP_US, self._budget_ms)
+                module.service(self._service, pin, IDLE_AFTER_US, IDLE_SLEEP_US, self._budget_ms, self._claim)
             label, n = f"{owner}/{name}", 1
             while label in self._handoffs:
                 n += 1
@@ -368,7 +475,7 @@ class Host:
             self._budget_ms = int(milliseconds)
             if self._service is not None:
                 self._handoff_module().service(self._service, self._service_pin, IDLE_AFTER_US, IDLE_SLEEP_US,
-                                               self._budget_ms)
+                                               self._budget_ms, self._claim)
 
     def failures(self):
         """{owner/name: why} of the handoffs that failed (a handler that failed, a job past the job budget): what
@@ -395,7 +502,7 @@ class Host:
     # -- what serves -------------------------------------------------------------------------------------------------
     def report(self):
         """The host as an engine's telemetry reads it: its cores and memory, the pool's workers and counters, the
-        service thread's CPU, each handoff's join and jobs, the measured joins, and what was built on this machine
+        service thread's CPU, the lanes and how often their threads were moved off the workers' cores, each handoff's join and jobs, the measured joins, and what was built on this machine
         for it and for the plugins (crit_plugins.native's record)."""
         cores = len(self.cores)   # outside _lock: the first read builds the library
         with self._lock:
@@ -407,6 +514,14 @@ class Host:
             if self._service is not None:
                 out["service"] = {"cpu": self._service if self._service >= 0 else None,
                                   "job_budget_ms": self._budget_ms}
+            with self._threads:
+                lanes = {lane.label: lane.stats() for lane in self._lanes}
+            if lanes:
+                out["lanes"] = dict(sorted(lanes.items()))
+            if self._lib is not None:
+                counted = (ctypes.c_uint64 * 4)()
+                self._lib.crit_host_threads_stats(counted)
+                out["helpers"] = {"computing": int(counted[0]), "reading": int(counted[1]), "moved": int(counted[2])}
             if self._handoffs:
                 out["handoffs"] = {label: handoff.status() for label, handoff in self._handoffs.items()}
             if self._joins:
@@ -441,5 +556,5 @@ def current():
         return _current
 
 
-__all__ = ["Handoff", "Host", "INCLUDE", "NativeUnavailable", "Pool", "Reads", "current", "memory_bytes",
+__all__ = ["Handoff", "Host", "INCLUDE", "Lane", "NativeUnavailable", "Pool", "Reads", "current", "memory_bytes",
            "write_memory"]

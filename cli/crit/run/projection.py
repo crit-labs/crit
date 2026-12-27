@@ -36,26 +36,18 @@ def _model(configuration):
     return (plugins.get("use") or {}).get("model"), plugins.get("options") or {}
 
 
-def _manifest_default(package, plugin):
-    """The model plugin's default prefill_chunk from the package's copy of its manifest, None where it has none."""
-    if package is None or plugin is None:
-        return None
-    # The model plugin's own manifest, then the models core it extends (whose options it takes)
-    paths = sorted(Path(package).glob(f"plugins/**/{plugin}/plugin.json"))
-    for path in paths + sorted(set(Path(package).glob("plugins/**/plugin.json")) - set(paths)):
-        option = (read_json(path).get("options") or {}).get(OPTION) or {}
-        if isinstance(option, dict) and isinstance(option.get("default"), int):
-            return option["default"]
-    return None
-
-
 def chunk_of(configuration, package=None):
-    """The prompt chunk a configuration sets for its model plugin, else its package's manifest default, else None (also
-    where it is left to Core: the spans decision then holds the choice)."""
+    """The prompt chunk a configuration sets for its model plugin, else its package's default (crit_core.spec), else
+    None (also where it is left to Core: the spans decision then holds the choice)."""
     plugin, options = _model(configuration)
-    value = (options.get(plugin) or {}).get(OPTION)
-    found = int(value) if isinstance(value, int) else _manifest_default(package, plugin)
-    return None if found is not None and found < 0 else found
+    found = (options.get(plugin) or {}).get(OPTION)
+    if not isinstance(found, int) and package is not None and plugin is not None:
+        from crit_core.spec import option
+        try:
+            found = option(package, configuration, OPTION)
+        except ValueError:   # a package whose plugins this crit does not read
+            found = None
+    return found if isinstance(found, int) and found >= 0 else None
 
 
 def changed_options(parent, child):

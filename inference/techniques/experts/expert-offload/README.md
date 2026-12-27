@@ -40,7 +40,7 @@ rounds find the plugin in its slot (its `start_round` and `count_round` run insi
 | --- | --- | --- |
 | Where do the experts live? | `device` when they fit beside `device_bytes` and `reserve_mib`; `ram` when host memory holds them beside `ram_headroom_mib` and the lookup tables the model holds in host memory off the device (not those read from their files) (`begin(host_bytes)`, which the models core counts); else `disk` | `begin()`, from the device's free memory and the host's available memory |
 | How big is the device cache? | Every byte the device has free while the engine serves (below) | `open()`, then Core's step frames |
-| Who computes a decode miss? | `cpu` where it builds: the CPU tier ([host-expert-tier](../host-expert-tier/README.md)) computes every miss in the device's bits beside the device, while the link copies the missed expert into the cache beside the round; `link`: every miss copied into a cache slot before its layer reads it | `open()`: the CPU path needs nvfp4 W4A4 or int4 experts, the native tier and the in-stream join built here, and a mapped store |
+| Who computes a decode miss? | `cpu` where it builds: [the CPU tier](#the-cpu-tier) computes every miss in the device's bits beside the device, while the link copies the missed expert into the cache beside the round; `link`: every miss copied into a cache slot before its layer reads it | `open()`: the CPU path needs nvfp4 W4A4 or int4 experts, the native tier and the in-stream join built here, and a mapped store |
 | Which experts stay? | Those routed last (`policy: recent`): a missed expert serves from the next round, in the slot of the expert routed longest ago | every decode round |
 | Which arithmetic? | Wherever the CPU computes misses, the device's decode rows take the CPU's integer order, so who computes an expert never changes a token; with misses over the link every row is grouped-experts' own arithmetic ([below](#arithmetic)) | the miss path, `prompt_arithmetic` |
 | Prompt chunks | The layer's non-resident experts staged through the cache's ring by the copy engine, one layer ahead; nothing admitted. A short chunk borrows as many ring slots as it has routes. A staged layer serves every chunk that reads it, across steps (below) | every `forward(prompt=True)` |
@@ -143,16 +143,46 @@ everything that reads it slows down. So the cache never takes memory it was not 
   bytes and its further slots in the pages no sequence holds, taken back before KV lands there. Such a cache keeps
   its size.
 
-The cache is [device-expert-cache](../device-expert-cache/README.md)'s ExpertCache, the host store expert-tensors'
-BundleStore (host memory of its own, registered, read in place by the CPU tier; a file under `store_dir` is built once
-per checkpoint and read into that memory at later loads), the disk tier's store a file read on the host (its misses
-cannot be captured, so it decodes through `step()`), the CPU tier behind
-[heterogeneous-expert-dispatch](../heterogeneous-expert-dispatch/README.md)'s in-stream post and join, and every device
-row grouped-experts' kernel. The plugin adds no arithmetic of its own.
+### The cache
+
+[code/expert_cache.py](code/expert_cache.py)'s `ExpertCache` is one tensor of slots on the device and a directory
+beside it. For each routed layer of a decode round `plan(layer, ids)` writes the layer's slot table: a slot, -1 for an
+expert not routed, -2 for one the CPU tier computes. Crit's kernel
+[expert-directory](../../../../kernels/techniques/experts/expert-directory/README.md) plans in one launch and fills in
+another, with no host synchronization and no allocation, so a captured round replays both. Where the kernel does not
+build, torch ops plan by the same rule. [code/device_cache.py](code/device_cache.py) is that rule on the host, and the
+tests hold the device to it plan for plan.
+
+| Residency | Rule |
+| --- | --- |
+| `recent` | A miss goes to the CPU tier and is copied beside the round into the slot of the expert routed longest ago; it serves from the next round. A round lists its victims once, at its start |
+| `recent` with `victims: expected` | The victims are the experts least likely to be routed again: each layer measures how often an expert at each place of its history order is routed in the next round |
+| `ranked` | Every `swap_period` rounds the decayed route counts of all layers are ranked, and the top experts not resident are swapped in |
+| clock | Without a CPU tier: every miss is copied before its layer reads it, into the next slot the clock finds unused |
+
+A placement depends on the route history alone, never on how fast a copy ran, so the same requests give the same bits.
+
+A profile (`profile`) fills the cache at the start. Build it from general text, never from Eval's prompts:
+[code/corpus.py](code/corpus.py) fetches the public corpus [corpus.json](code/corpus.json) names, and
+[code/residency_profile.py](code/residency_profile.py) builds a profile from a routing log and checks it on held-out
+text.
+
+### The CPU tier
+
+[code/host_tier.cpp](code/host_tier.cpp) computes a layer's missed experts on the host's worker pool (Core's
+[`crit_plugins.host`](../../../core/python/crit_plugins/host/README.md)), in
+[host-expert-arithmetic](../host-expert-arithmetic/README.md#integer-block-rows)'s integer order and from the bundles
+where they lie in the store. The device posts a layer's routes, their tokens and those tokens' rows into a handoff
+inside the stream (crit's kernel [cpu-routes](../../../../kernels/techniques/experts/cpu-routes/README.md)); the CPU
+answers with one unweighted row a route; and the device sums a token's rows in its own route order. So a token's bits
+never depend on who computed which expert, on the pool's size or on the CPU's instruction set. A layer has one post and
+one join. One without misses pays about 5 us for both.
 
 ### The store
 
-**Between loads.** Building the store reads every routed expert from the checkpoint and packs it: minutes for tens of
+**Between loads.** The store holds every expert as a bundle, in host memory the device and the CPU tier read in place
+(expert-tensors' `BundleStore`) or, in the disk tier, in a file.
+Building it reads every routed expert from the checkpoint and packs it: minutes for tens of
 gigabytes. A store file is built once and reopened (`complete`: the model skips its expert loads).
 
 - `store_dir` names its folder. Without one the plugin uses the host's plugin cache (`CRIT_PLUGIN_CACHE`, which crit run
@@ -160,7 +190,7 @@ gigabytes. A store file is built once and reopened (`complete`: the model skips 
   between runs, or at nothing for no cache.
 - In the plugin cache a file is keyed by the checkpoint, the layout and the code of the package's plugins, so candidates
   whose model plugins differ each reopen their own.
-- A new file is written only on a local disk and where the machine's cache ledger (`crit_plugins.disk_cache`) makes
+- A new file is written only on a local disk and where the machine's cache ledger (`crit_plugins.prepared.File`) makes
   room: every run's kept stores together stay under `CRIT_PLUGIN_CACHE_GIB` (default 100) and the disk keeps
   `CRIT_DISK_FLOOR_GIB` (default 50) free, the least recently opened stores of any run removed first. Where it cannot,
   the store is built in host memory and `reasons.store` says why.
@@ -173,10 +203,28 @@ memory when that engine chooses its tier, and an engine whose experts go to anot
 **The disk tier keeps each expert once.** What host memory has free (`host_tier_mib`, by default all of it beside
 `ram_headroom_mib`) is a host tier between the file and the device cache. The cache hands an expert it evicts back to
 it, and an expert that goes up into a slot leaves it, so the two add up: a 16 GB card and 24 GB of free host memory keep
-40 GB of experts off the file. The file is read past the OS's page cache, a layer's misses all at once by Core's reader
-threads. A prompt's ring slots are no residence: an expert read for them stays in the host tier. `telemetry()`'s
-`file_store` counts the tier's hits, the file's reads and what went either way. It is not measured on a model larger
-than host memory.
+40 GB of experts off the file. A prompt's ring slots are no residence: an expert read for them stays in the host tier.
+`telemetry()`'s `file_store` counts the tier's hits, the file's reads and what went either way.
+
+**A disk miss is an exchange inside the round.** The plan's copies are posted from the device's stream to the host
+([file_exchange.py](code/file_exchange.py), over Core's handoff), which answers with a row of host memory that holds
+each expert, after reading the file where no row does ([file_tier.cpp](code/file_tier.cpp): direct reads in pieces, a
+layer's misses all at once). The device then swaps slot and row: the missed expert goes up, the evicted one comes down.
+So decode rounds are captured in this tier too. It needs a host tier that holds at least one layer's experts; with less,
+or where the native part does not build, misses are read on the host between steps and `round_problems()` says why.
+
+Measured with Qwen3.8-Flash-Next (24,576 experts of 2.8 MB, about 8,500 of them in the cache of an RTX 5090) with the
+host tier held to a budget, the file on a Crucial P510, greedy without a drafter, eight short prompts of 32 tokens, the
+same tokens at every budget. The second pass repeats the prompts, so more of its experts are in host memory:
+
+| Host tier | First pass | Experts a step from the file | Second pass | Experts a step from the file |
+| --- | --- | --- | --- | --- |
+| 4 GiB | 47.4 ms a step | 51.9 | 40.7 ms a step | 43.9 |
+| 12 GiB | 40.1 ms | 36.8 | 24.4 ms | 14.7 |
+| 24 GiB | 32.5 ms | 22.2 | 18.3 ms | 4.0 |
+| 43 GiB | 27.1 ms | 12.5 | 16.8 ms | 1.8 |
+
+It is not measured on a model larger than host memory.
 
 **The ram tier can hold its hottest experts once (`pinned`).** In the ram tier host memory holds every expert and the
 device holds the resident ones a second time. `pinned` gives a share of the cache's slots at `open()` to a core that
@@ -223,13 +271,28 @@ them: its gate and up rows, then at the next 64-byte boundary its down rows
 - The model plugin hands GGUF experts as stored only to an experts plugin that provides `experts:gguf`, as this one
   does.
 
+### Its parts, and where a new one goes
+
+Expert offloading is one of crit's [first-class systems](../../../../docs/SYSTEMS.md#expert-offload): an engine that needs
+something it cannot do gets a part here, never a cache, a store or a CPU tier beside it.
+
+| Part | Interface | There now |
+| --- | --- | --- |
+| Where bundles are kept | `Store` in [expert_store.py](code/expert_store.py) | `BundleStore` in host memory, `FileStore` ([file_store.py](code/file_store.py)) on disk; `exchange()` serves a store the device cannot read in place |
+| What the cache keeps | `Residency` in [device_residency.py](code/device_residency.py), by name in `POLICIES` | `clock`, `recent`, `ranked`, each with its host twin |
+| How experts are stored | `formats.stored()` in [formats.py](code/formats.py) | a checkpoint's tensors, a GGUF's rows |
+| Who computes a miss | `DeviceDispatch` in [device_dispatch.py](code/device_dispatch.py) | the native CPU tier, the GGUF one in torch |
+
+[pricing.py](code/pricing.py) measures what a miss costs, [decide.py](code/decide.py) chooses from it and
+[store_files.py](code/store_files.py) says where a store file is kept and what names it.
+
 ### The decisions as functions
 
-The decisions are plain functions of sizes and measured times ([code/offload.py](code/offload.py)), so they run without
+The decisions are plain functions of sizes and measured times ([code/decide.py](code/decide.py)), so they run without
 a device:
 
 ```python
-from offload import GIB, cache_slots, choose_misses, choose_tier
+from decide import GIB, cache_slots, choose_misses, choose_tier
 
 # 65.8 GB of routed experts, a 32 GB device with 6 GiB of the model's pools still to come, 80 GiB of host memory free.
 experts, free, pools, host = 65_800_000_000, 30 * GIB, 6 * GIB, 80 * GIB
@@ -255,8 +318,8 @@ Nothing needs setting. To see what a setting is worth before changing an engine:
    replays the trace through the cache's residency at several sizes and copy budgets (two seconds each) and writes
    the options; put `offload.json` in the package and set `settings: offload.json`.
 3. [code/bench.py](code/bench.py) runs the plugin alone on the engine's store file and the trace, a captured graph a
-   round as an engine's rounds run it: `python bench.py --model M --store experts.bin --trace routes.json --code
-   ../../device-expert-cache/code --variant 'fill_blocks=8' --variant 'swaps=128'` prints, for the options and each
+   round as an engine's rounds run it: `python bench.py --model M --store experts.bin --trace routes.json
+   --variant 'fill_blocks=8' --variant 'swaps=128'` prints, for the options and each
    variant, the round's time, the CPU tier's share and time per missed expert, the hit rate, and the misses and
    copies a round. A setting is judged in two minutes, without an engine build or an Eval. `--hold-gib G` holds
    device memory beside the plugin, as an engine's weights and pools do, and `--model-us U` puts U microseconds of
@@ -289,7 +352,7 @@ from Core's census of the device (the engine's `"memory"` telemetry has all of i
 | `misses` | `auto` | Pin `cpu` or `link`. `auto` measures both at load and takes the CPU tier only where it needs under four fifths of the link's time ([below](#how-misses-auto-decides)) |
 | `keep_routes` | 0 | N keeps each token's first N routes and leaves the rest out: an approximation, judged by Eval's drift budget in quality mode `speed` ([below](#keep_routes-a-changed-model)) |
 | `policy` | `recent` | The cache's residency beside the CPU tier: `recent`, or `ranked` (decayed route counts ranked every `swap_period` rounds) |
-| `victims` | `recent` | The slots a round's misses take under the recent policy: `recent`, those whose expert was routed longest ago; `expected`, those whose expert is least likely to be routed again, by each layer's measured rate at the expert's place in its history order ([device-expert-cache](../device-expert-cache/README.md)'s expected victims). Nemotron 3.5 Super at 81% hits: 1.3 to 3.6% fewer misses and the same greedy replies 0.5 to 1.2% faster; Qwen3.8-Flash-Next at 94%: no change |
+| `victims` | `recent` | The slots a round's misses take under the recent policy: `recent`, those whose expert was routed longest ago; `expected`, those whose expert is least likely to be routed again, by each layer's measured rate at the expert's place in its history order ([the cache](#the-cache)). Nemotron 3.5 Super at 81% hits: 1.3 to 3.6% fewer misses and the same greedy replies 0.5 to 1.2% faster; Qwen3.8-Flash-Next at 94%: no change |
 | `swaps` | 512 | The most misses a round copies in (ranked: the most experts one boundary swaps in) |
 | `swap_period`, `side_swaps` | 3, on | Ranked policy: the rounds between swap boundaries, and a boundary's copies on a side stream beside the round |
 | `fill_blocks` | 32 | Thread blocks of the copies' fill kernel: too few and a round waits for its copies |
@@ -306,23 +369,30 @@ from Core's census of the device (the engine's `"memory"` telemetry has all of i
 
 ### How `misses: auto` decides
 
-`open()` times a missed expert on the CPU tier and over the link as the engine will serve each (`telemetry()`'s
-`miss_times_us`, every timed batch in `miss_trials_us`).
+`open()` has the host price what a missed expert adds to a decode layer either way
+([`crit_plugins.host`](../../../core/python/crit_plugins/host/README.md)'s `price`; one to four seconds, once: a package keeps the answer). It captures
+this plugin's own decode rounds over two small caches, one for each kind of engine, one token through up to 16 layers,
+and times them in turns on the device's stream (`telemetry()`'s `miss_times_us`, the rounds' own prices in
+`miss_trials_us`). Both are a layer's share of a round that misses one expert in every layer, over the round of an engine
+without the CPU tier that misses none.
 
-- **The link:** batches of the same bundles until its rate has stopped doubling (a second at most), the fastest counted,
-  timed before the CPU tier exists. A store just opened pays an expert's first use several times over, an idle device
-  brings its link up to speed only after a fraction of a second under load, and the tier's threads take the processor
-  the copies' host side runs on: timed any other way the link reads 700 to 750 us where it serves at 100.
-- **The CPU tier:** computing the expert (`compute`), and the way of its layer's rows to the host and back (`handoff`),
-  which a decode layer with a miss there pays and a copy never does.
+- **`link`:** the plan, the copy and the rows in the device's own arithmetic.
+- **`cpu`:** the plan, the post, the join and the read, the layer's other rows in the declared order, and the copy
+  beside the round. `compute` is one more missed expert of the layer, `handoff` the rest, which a layer pays once.
+
+The CPU tier takes the misses where `cpu` is under four fifths of `link`. The link's rate (`link_us`), which sizes a
+prompt's plan, is timed apart, before the CPU tier exists: a store just opened pays an expert's first use several times
+over, and an idle device brings its link up to speed only after a fraction of a second under load.
 
 The choice changes the device rows' arithmetic, since beside the CPU tier every device row runs the declared order. So
 it is a [measured decision](../../../../docs/PLUGINS.md#measured-decisions): a package whose record holds it (`crit
 plugins decisions`) takes the same path in every process (`miss_times_from`: `recorded`), and without one each load
 measures.
 
-Qwen3.8-Flash-Next on an RTX 5090 and a Ryzen 5 9600 under WSL chose the link: 100 us against the tier's 80 to 125 to
-compute an expert and 180 to 240 for the handoff, and 73 tok/s sampled on fresh prompts where the CPU tier gave 45.
+Qwen3.8-Flash-Next (`keep_routes` 7) on an RTX 5090 and a Ryzen 5 9600 under WSL chooses the link: a missed expert costs
+its layer 121 us over the link and 145 on the CPU (109 to compute, 36 for the handoff). Decode agrees: 12.3 ms a step
+over the link and 13.3 on the CPU (12 prompts of 26 to 3,584 tokens, greedy, no drafter, a warm cache). The CPU reads an
+expert from the same host memory the copy beside it reads, so there it saves little of the copy's time.
 
 ### `keep_routes`: a changed model
 
@@ -395,4 +465,4 @@ staged into a cold cache), the same prompt again 0.39 s.
 Host tests check the host form against the reference bit for bit, the decision tree on given sizes and what a prompt
 step's memory follows. CUDA tests (`tests/test_device.py`) check that link misses give the all-device bits for decode
 rows and prompt chunks, that CPU misses and the experts copied in beside the rounds give the declared all-device
-bits, that the disk tier reads its file and that recorded routes are the decode routes.
+bits, that the disk tier gives them too, with and without a host tier, and that recorded routes are the decode routes.

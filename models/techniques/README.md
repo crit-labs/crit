@@ -4,8 +4,9 @@ The parts a model plugin composes an architecture from, one entry each, as Infer
 technique is code a model plugin mounts as a source under the entry's `source` key (`code/KEY.py`), which gives the
 blocks (`BLOCKS`), residuals (`RESIDUALS`), draft blocks (`DRAFTERS`: a drafter stored beside the checkpoint, which
 a layout's `draft` names beside the core's own `mtp`), input blocks (`INPUTS`: what a layout's `images` names, the
-rows a request's images take in its prompt) or canvas rules (`CANVASES`: what a layout's `canvas` names, how a canvas of
-output tokens computed together is written) a layout names. A technique's arithmetic on a device comes from
+rows a request's images take in its prompt) canvas rules (`CANVASES`: what a layout's `canvas` names, how a canvas of
+output tokens computed together is written) or seams (`SEAMS`: what a layout's `loop` names, what happens to the rows
+between the passes of a looped decoder) a layout names. A technique's arithmetic on a device comes from
 crit's kernel templates (`model.kernel(id)`: [row-ops](../../kernels/techniques/norms/row-ops/README.md) for the row
 operations between its products, its knobs tuned by `crit kernels sweep`) with its own torch form as the fallback; an
 operation a kernel computes for it is in its `operations.json` with its FP64 reference (`code/reference.py`). Its `entry.json` says what it provides, the sources it
@@ -29,10 +30,15 @@ its code names them: [what a technique reads](#what-a-technique-reads)), whose t
 | mixers | [indexed-attention](mixers/indexed-attention/README.md) | block: `indexed-attention` | Block-sparse attention: an indexer scores the complete blocks of positions before a token and the token reads its best ones within a budget, and its own block |
 | mixers | [latent-attention](mixers/latent-attention/README.md) | block: `latent-attention` | Multi-head latent attention in its absorbed form: one cached row a position (a latent and a shared rotary key), low-rank queries multiplied into the latent space |
 | mixers | [relative-attention](mixers/relative-attention/README.md) | block: `relative-attention` | Softmax attention with a relative-position bias a token computes for the positions behind it, learned sinks a token, L2-clipped queries and keys, short and dynamic convolutions over keys and values, a gated output |
-| residuals | [block-attention](residuals/block-attention/README.md) | residual: `block-attention` | Attention residuals over blocks of layers, with a looped span of layers run several times, its later passes restarted and gated by the last pass's messages |
+| mixers | [pass-attention](mixers/pass-attention/README.md) | block: `pass-attention` | Attention of a loop's later passes: a token reads the keys and values the loop's first pass kept of every position and, behind a window, its own pass's, the two mixes joined by a gate |
+| mixers | [token-indexed-latent-attention](mixers/token-indexed-latent-attention/README.md) | block: `token-indexed-latent-attention` | Latent attention over the positions an indexer picks a token, layers that share picks, and a loop's later passes over the first pass's rows and their own window |
+| residuals | [block-attention](residuals/block-attention/README.md) | residual: `block-attention` | Attention residuals over blocks of layers: each block of a layer reads an attention over the rows the blocks before it left |
 | residuals | [pre-norm](residuals/pre-norm/README.md) | residual: `pre-norm` | One residual stream: an RMSNorm before each block, its output added, a final norm |
 | residuals | [sandwich](residuals/sandwich/README.md) | residual: `sandwich` | One residual stream, each block between two norms, a scalar a layer |
 | residuals | [streams](residuals/streams/README.md) | residual: `streams` | Several residual streams (hyper-connections) mixed by weights the streams compute themselves |
+| seams | [pass-messages](seams/pass-messages/README.md) | seam: `pass-messages` | Later passes of a loop start again from the rows before it, and their layers take messages of the pass before, each joined to a layer's inputs by a learned gate |
+| seams | [pass-norm](seams/pass-norm/README.md) | seam: `pass-norm` | The decoder's final norm between the passes of a loop: a pass reads the row the pass before would have given the head |
+| seams | [damp](seams/damp/README.md) | seam: `damp` | A learned gate a pass damps what a loop's pass changes: the row after it is the row before it and a share of the difference |
 
 A technique holds no model's name and is built so any model's layout can compose it, even where one model uses it
 today: it reads its tensors and config keys under its own names through the layout, and a model plugin that composes
@@ -92,7 +98,7 @@ transformers 5.23:
   its stored bounds, `embed_vision.embedding_projection`),
   block-attention's block queries (`attention_input`, `mlp_input`, `final_input`, `q_input_layernorm`, ...).
 - transformers' names, which one family brought: entropy-canvas (`pre_norm`, and swiglu's three projections).
-- Its own, where transformers spells none: block-drafter, block-attention's looped-pass messages (`message_input.*`,
+- Its own, where transformers spells none: block-drafter, pass-messages (`message_input.*`,
   `*_message_gate.*`), the draft layers' `fc` and `pre_fc_norm_*` (pre-norm, streams).
 - Not held to the rule yet: gated-delta's projections are one family line's (`in_proj_qkvz` and `in_proj_ba`, or
   `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`), while transformers also spells gated delta-rule layers as
@@ -105,7 +111,10 @@ transformers 5.23:
 ## Adding a technique
 
 A folder `CATEGORY/ID/` with `entry.json` (schema `crit-model-technique-v1`), `README.md`, `code/KEY.py` giving
-`BLOCKS`, `RESIDUALS`, `DRAFTERS`, `INPUTS` or `CANVASES`, and `tests/`. A canvas rule (`CANVASES`) is a class the
+`BLOCKS`, `RESIDUALS`, `DRAFTERS`, `INPUTS`, `CANVASES` or `SEAMS`, and `tests/`. A seam (`SEAMS`) is a class over
+[loop.py](../core/model-template/code/loop.py)'s `Seam`, made as `Class(model, spec)` (spec: the layout's `loop`
+entry): `rows` gives the running row where a pass starts and ends, from it and from the tensors the seam keeps; any
+residual with `replace(layers, i, row)` then loops with it. A canvas rule (`CANVASES`) is a class the
 core makes as `Class(model, prefix, spec)` (spec: the layout's `canvas` entry), whose methods
 [canvas.py](../core/model-template/code/canvas.py) lists. An input block (`INPUTS`) is a class the core asks
 `serves(model, spec)` (None, or why this checkpoint takes no images) and `device_bytes(model, spec)`, then makes as

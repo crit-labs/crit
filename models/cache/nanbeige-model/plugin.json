@@ -1,0 +1,43 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "nanbeige-model",
+  "title": "The model plugin of looped Nanbeige checkpoints",
+  "description": "A pre-norm decoder of grouped-query softmax attention and a SwiGLU MLP whose whole stack runs several times over the same weights (num_loops), the final norm between the passes unless the config skips it, every pass with its own keys and values. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:nanbeige"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "captures:model",
+    "taps:hidden-states"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "sources": {
+    "core": "../../core/model-template"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "fused-norms",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "torch-norms"
+  ],
+  "entry": "plugin.py:create"
+}

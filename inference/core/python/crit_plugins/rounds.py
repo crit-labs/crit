@@ -126,7 +126,7 @@ from .contracts import called_slots
 from .extensions import core_extension
 from .graphs import Capturing
 from .manifest import PluginError
-from .memory import lasting
+from .memory import lasting, of as memory_of
 from .round_results import RoundResults
 from . import read_ahead
 
@@ -1557,7 +1557,7 @@ class SpeculativeRounds:
         # intermediates back to the device, as the loader measures what the engine holds.
         for rows, width, logprobs in todo:
             self.kept.pop((rows, width, mode, logprobs, None), None)
-        torch.cuda.empty_cache()
+        memory_of(self.device).release()
         return len(todo)
 
     def _refuse(self):
@@ -2427,9 +2427,10 @@ class Rounds(SpeculativeRounds):
                 record_plain_steps("rounds", [f"their capture after the engine opened failed: {self.native_failed}"])
 
         def later(guard, after=None):
-            thread = threading.Thread(target=run, args=(guard, after), name="crit round captures", daemon=True)
-            self.native.stop = lambda: (stopping.set(), thread.join())
-            thread.start()
+            from .host import current
+            lane = current().background("crit", "round-captures")
+            self.native.stop = lambda: (stopping.set(), lane.close())   # waits for the captures' end
+            lane.serve(run, guard, after)
         self.native.later = later
         return self.native
 

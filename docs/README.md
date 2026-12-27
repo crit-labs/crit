@@ -31,5 +31,5 @@ The [charter](CHARTER.md) says what crit is for and which rules it keeps.
 | Compare speed and quality | [crit Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md) |
 | Find a `crit` command | [CLI](../cli/README.md), and [MCP](../mcp/README.md) for an agent's tools |
 | Integrate the native runtime | [Core](../inference/core/README.md), [its contracts](../inference/core/contracts/README.md) |
-| Change crit | [What belongs in crit](CONTRIBUTION_CRITERIA.md), [Contributing](CONTRIBUTING.md), [Licensing](LICENSES.md) |
+| Change crit | [First-class systems](SYSTEMS.md), [What belongs in crit](CONTRIBUTION_CRITERIA.md), [Contributing](CONTRIBUTING.md), [Licensing](LICENSES.md) |
 | See what changed | [Changelog](../CHANGELOG.md) |

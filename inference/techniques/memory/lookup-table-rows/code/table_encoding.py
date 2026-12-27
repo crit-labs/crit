@@ -86,23 +86,17 @@ def file_chunks(files, width, dtype):
     """chunks() over the rows of files ([(path, offset, rows)], rows of `width` values of `dtype` in id order), read
     CHUNK_BYTES at a time as CPU tensors."""
     import torch
+    from crit_plugins.files import read_into
     size = width * torch.empty(0, dtype=dtype).element_size()
     step = max(1, CHUNK_BYTES // size)
 
     def chunks():
         for path, offset, rows in files:
-            with open(path, "rb", buffering=0) as handle:
-                handle.seek(offset)
-                for first in range(0, rows, step):
-                    count = min(step, rows - first)
-                    data = bytearray(count * size)
-                    view, at = memoryview(data), 0
-                    while at < len(data):
-                        got = handle.readinto(view[at:])
-                        if not got:
-                            raise ValueError(f"{path} ends before its {rows} rows of {size} bytes from {offset}")
-                        at += got
-                    yield torch.frombuffer(data, dtype=dtype).view(count, width)
+            for first in range(0, rows, step):
+                count = min(step, rows - first)
+                data = bytearray(count * size)
+                read_into([(path, offset + first * size, len(data))], data)
+                yield torch.frombuffer(data, dtype=dtype).view(count, width)
     return chunks
 
 

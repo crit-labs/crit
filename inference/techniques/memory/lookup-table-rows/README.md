@@ -63,7 +63,7 @@ Decoding a quantized table once would give the very values a lookup decodes, in 
 stays as stored. The re-encoders are `crit_plugins.encodings`' (the projections' head and trunk re-encodings, code for
 code), run a chunk of rows at a time. A table on the device or in host memory is re-encoded as it is stored or read in;
 a table in files is re-encoded once into files of the host's cache (`directory`, else the run's cache folder, within
-`crit_plugins.disk_cache`'s cap and free-space floor) and read from there by later loads while its source files are
+`crit_plugins.prepared.File`'s cap and free-space floor) and read from there by later loads while its source files are
 unchanged; where no cache can take it, its files are read as stored and each lookup's rows rounded to BF16. The model
 plugin prices each table at `held_bytes(stored, rows, width, nbytes)`, and the facts list every table under
 `embeddings.held` (stored and held form, bytes, and a note where a file table was cached or read as stored).

@@ -1,12 +1,16 @@
 """tests/run_parallel.py's shards: every unit in exactly one shard, the shards' recorded times close, and the recorded
 times folded back into durations.json."""
+import contextlib
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 import run_parallel
+import select_tests
 
 
 class ShardTests(unittest.TestCase):
@@ -30,6 +34,17 @@ class ShardTests(unittest.TestCase):
         for module in run_parallel.LINT:
             self.assertTrue((run_parallel.TESTS / f"{module}.py").is_file(), module)
             self.assertIn(f"run: python -B tests/{module}.py", workflow)
+
+    def test_a_run_of_a_change_always_holds_the_systems_test(self):
+        """A bypass stands in a file no test may import or name (a plugin's code, a kernel's)."""
+        ran = []
+        with mock.patch.object(sys, "argv", ["run_parallel.py", "--changed"]), \
+                mock.patch.object(select_tests, "changed_files", return_value=[]), \
+                mock.patch.object(select_tests, "select", return_value=([], ["inference/techniques/x/y/plugin.py"])), \
+                mock.patch.object(run_parallel, "run", lambda unit, *_: ran.append(unit) or (unit, 0, "", 0.0)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_parallel.main(), 0)
+        self.assertEqual(ran, ["test_systems"])
 
     def test_a_shard_can_be_empty(self):
         self.assertEqual(run_parallel.shard([("only", 5.0)], 2, 3), [])

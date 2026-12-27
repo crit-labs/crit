@@ -1,4 +1,4 @@
-"""Routed SwiGLU experts over expert bundles in the experts slot. The host form is expert-streamed-prefill's FP64 block
+"""Routed SwiGLU experts over expert bundles in the experts slot. The host form is experts-reference's FP64 block
 (as experts-reference's), on the expert_source slot's weights. The device form keeps each expert as one bundle in its
 stored format (code/bundles.py: bf16, fp8:channel, fp8:block, nvfp4, int4, mxfp4, int4_zp:<group> from AWQ and
 GPTQ experts) and runs a layer's routes over its
@@ -13,13 +13,15 @@ where they carry input_scale, W4A16 where they do not (the facts name each layer
 import threading
 from pathlib import Path
 
+from crit_plugins.arithmetic import ALONE, kept, row_invariance
+from crit_plugins.arithmetic import DECLARED as DECLARED_ORDER
 from crit_plugins.device import capturing
 from crit_plugins.memory import lasting
 from crit_plugins.prepared import Prepared
 from crit_plugins.primitives import gated
 
 from .grouped import bundles, fallback, prompt_items
-from .prefill import reference
+from .reference import reference
 
 HERE = Path(__file__).resolve().parent
 PLUGIN = KERNEL = "grouped-experts"
@@ -77,7 +79,7 @@ def _rows(tensor, part):
 class GroupedExperts:
     packs_on_host = True   # load() packs host tensors on the host; _own sends a layer's store to the device whole
     packs_later = True     # load_layer(later=True) packs on a thread of its own until settle()
-    _packing = None        # load_layer(later=True)'s packing thread: {"layer", "thread", "failure"} until settle()
+    _packing = None        # load_layer(later=True)'s packing: {"layer", "done" (its Future), "sent"} until settle()
 
     def __init__(self, context, options, parts):
         self.source = parts.get("expert_source")
@@ -339,26 +341,20 @@ class GroupedExperts:
         if not later:
             pack()
             return
-        packing = self._packing = {"layer": layer, "failure": None, "sent": staged[2]}
-
-        def run():
-            try:
-                pack()
-            except BaseException as failure:  # noqa: BLE001 - raised by settle()
-                packing["failure"] = failure
-        packing["thread"] = threading.Thread(target=run, name="grouped-experts-pack", daemon=True)
-        packing["thread"].start()
+        from crit_plugins.host import current
+        self._packing = {"layer": layer, "sent": staged[2],
+                         "done": current().background("grouped-experts", "pack").once(pack)}
 
     def settle(self):
         """Waits for load_layer(later=True)'s packing; raises where it failed (the layer's store is then dropped)."""
         packing, self._packing = self._packing, None
         if packing is None:
             return
-        packing["thread"].join()
-        if packing["failure"] is not None:
+        failure = packing["done"].exception()   # waits for it
+        if failure is not None:
             self.layers.pop(packing["layer"], None)
             raise RuntimeError(f"grouped-experts: layer {packing['layer']}'s experts were not packed: "
-                               f"{packing['failure']}") from packing["failure"]
+                               f"{failure}") from failure
         if capturing():   # a graph's replays do not wait for the stream that takes the store to the device
             with lasting():
                 packing["sent"].synchronize()
@@ -445,9 +441,9 @@ class GroupedExperts:
             written.clear()
 
         def packed():   # load_layer(later=True) packs on a thread of its own
-            packing["thread"].join()
-            if packing["failure"] is not None:
-                raise RuntimeError(f"not packed: {packing['failure']}")
+            failure = packing["done"].exception()   # waits for it
+            if failure is not None:
+                raise RuntimeError(f"not packed: {failure}")
         return self.prepared.keep(PLUGIN, self._kept_key(key), {"store": entry["store"] if host is None else host},
                                   {"format": entry["format"], "declared": self.declared.get(layer),
                                    "facts": facts or {}},
@@ -816,7 +812,7 @@ class GroupedExperts:
                             **({"prompt_items": {f"{h}x{i}@{t}": v for (h, i, t), v in sorted(self.items_chosen.items())}}
                                if self.items_chosen else {}),
                             "path": "kernel" if self.kernel is not None else "torch",
-                            "row_invariance": {"rows": True, "prompt_rows": True}}}
+                            "row_invariance": row_invariance(True, self.exactness()["prompt"] or kept(prompt=ALONE)["prompt"])}}
 
     def _half(self, arithmetic, prompt):
         """Whether a call keeps its routes' rows in BF16 until the combine (prompt_routes): a prompt chunk's where
@@ -856,12 +852,12 @@ class GroupedExperts:
         prompt structures have the decode structure's bits; the torch arithmetic is one computation for both, which
         keeps a route's bits at every row count. None for both phases before a layer is loaded, packed for or read."""
         if not (self.layers or self.declared or self.paths):
-            return {"decode": None, "prompt": None}   # no rows computed yet
+            return kept()   # no rows computed yet
         if self.arithmetic == "declared":
-            return {"decode": "declared", "prompt": "declared"}
+            return kept(DECLARED_ORDER, DECLARED_ORDER)
         if self._prompts_apart() or self._halves():   # a prompt row's bits its own, not the decoded route's
-            return {"decode": "row-exact", "prompt": "row-exact"}
-        return {"decode": "row-exact", "prompt": "exact"}   # tensor and fp4: prompt structures with the decode's bits
+            return kept(ALONE, ALONE._replace(order="the prompt rows'"))
+        return kept(ALONE, ALONE)   # tensor and fp4: prompt structures with the decode's bits
 
     def _named(self, format, layer):
         if format != "nvfp4" or self.activations != "nvfp4":

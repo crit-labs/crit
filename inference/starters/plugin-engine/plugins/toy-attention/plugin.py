@@ -2,6 +2,8 @@
 form), each token attending its sequence's positions up to its own."""
 import math
 
+from crit_plugins.arithmetic import ALONE, kept
+
 
 class Attention:
     def __init__(self, kv):
@@ -40,7 +42,7 @@ class Attention:
         """The level its rows keep (crit_plugins.exactness): each token attends alone over the positions up to its
         own, in one order whether it is decoded or one of a prompt's rows, so a prompt row has the bits of the same
         token decoded (exact) and a decode row's bits are its own (row-exact)."""
-        return {"decode": "row-exact", "prompt": "exact"}
+        return kept(ALONE, ALONE)
 
 
 def create(context, options, parts):

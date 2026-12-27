@@ -202,13 +202,12 @@ def check(root=ROOT):
         if (root / home / "kernels.json").exists():
             errors.append(f"{ident}/kernels.json: a technique keeps no kernel lists; its per-operation contracts go in "
                           f"{OPERATIONS_FILE}")
+    for path in sorted((root / TECHNIQUES).glob(f"*/*/{OPERATIONS_FILE}")):   # a base plugin's too, which has no entry
+        ident = path.parent.name
         try:
-            found = operations(root, ident)
+            errors += check_operations(root, ident, operations(root, ident))
         except ValueError as exc:
             errors.append(f"{ident}/{OPERATIONS_FILE}: {exc}")
-            found = None
-        if found is not None:
-            errors += check_operations(root, ident, found)
     return errors + leftover_kernel_lists(root)
 
 

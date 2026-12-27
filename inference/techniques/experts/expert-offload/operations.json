@@ -1,0 +1,26 @@
+{
+  "kind": "crit-technique-operations",
+  "technique": "expert-offload",
+  "operations": [
+    {
+      "id": "expert-residency",
+      "what": "one routed layer's plan on the device directory (the slot table of a step's routes: hits, admitted misses in route order into the policy's victim slots, the CPU tier's misses, a prompt chunk's ring slots; the copies and counters) and the fills that copy the admitted bundles into the slots",
+      "reference": {
+        "path": "inference/techniques/experts/expert-offload/code/device_cache.py",
+        "symbol": "LayerDirectory (plan_layer, prompt_layer)"
+      },
+      "verify": "on the target, run the same step routes through the device directory and LayerDirectory: the same slot tables, copies, counters and failure bits plan for plan (clock, admission limits, prompt rings, recent residency; captured rounds too), and every filled slot byte for byte the store's bundle (tests/test_cache.py)",
+      "invariance": "a plan's decisions depend on the directory's state and the step's routes in route order only, not on the launch or the grid"
+    },
+    {
+      "id": "cpu-route-handoff",
+      "what": "a routed layer's CPU share inside a CUDA stream: the routes the slot table sends to the CPU tier (slot -2) listed in route order with their expert keys, their tokens in first-use order and those tokens' rows (BF16-rounded FP32) written into a handoff slot's payload and posted (or the slot answered itself when there is none); after the join the CPU's rows copied into the device part's route rows, NaN rows where the CPU failed",
+      "reference": {
+        "path": "inference/techniques/experts/expert-offload/code/device_dispatch.py",
+        "symbol": "DeviceDispatch (the host path: ext None)"
+      },
+      "verify": "on the target, run the same layers with the in-stream kernels and with the host path: the same CPU routes, payloads and combined rows bit for bit, eager and in captured rounds, and NaN rows with the failed status where the CPU fails (tests/test_dispatch.py)",
+      "invariance": "a route's listing and its row depend on the step's routes in route order only, not on the launch"
+    }
+  ]
+}

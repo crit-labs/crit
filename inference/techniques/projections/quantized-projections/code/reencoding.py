@@ -16,9 +16,8 @@ def release(device):
     """Torch's cached blocks nothing uses go back to the device (nothing happens on a host): the encoders' FP64 slices,
     a load's warm-up, a stored copy its holder dropped. Torch's allocator would otherwise keep them reserved and cut
     the next matrices out of them, which holds them for the engine's lifetime."""
-    import torch
-    if torch.device(device).type == "cuda":
-        torch.cuda.empty_cache()
+    from crit_plugins.memory import of
+    of(device).release()
 
 
 def row_padding(encode, rows, columns):

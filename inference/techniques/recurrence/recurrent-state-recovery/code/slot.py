@@ -2,6 +2,8 @@
 form's arguments as chunked_prefill takes them, crit's kernel recurrent-scans for a CUDA pool, every sequence's state
 and convolution window in a device_states.StatePool, its prompt rows' crossover from the exact_rows option, the facts
 and exactness they report, and the pools given back at close. Each plugin adds its own host prefill() and options."""
+from crit_plugins.arithmetic import ALONE, kept
+
 from . import chunk_states
 from . import chunked_prefill as recurrence
 from . import device_states
@@ -184,7 +186,7 @@ class RecurrenceSlot:
                                        "chunked": device_states.CHUNKED_AGREEMENT, "captured": device_states.CAPTURED}}
 
     # The host form's level (its prefill()), which a plugin states before its device form makes a pool: each plugin's own
-    HOST_EXACTNESS = {"decode": "row-exact", "prompt": "exact"}
+    HOST_EXACTNESS = kept(ALONE, ALONE)
 
     def exactness(self):
         """The level its rows keep (device_states.prompt_exactness): prompt rows exact where every one runs the scan

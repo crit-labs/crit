@@ -1,0 +1,7 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 0.0,
+  "loop": {"block": "pass-norm", "unless": "skip_loop_final_norm"},
+  "mixers": {"full_attention": {"block": "attention", "prefix": "self_attn."}},
+  "ffn": {"block": "swiglu", "prefix": "mlp."}
+}

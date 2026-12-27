@@ -21,8 +21,9 @@ residuals the core has.
 | Part | What it does | File |
 | --- | --- | --- |
 | Layouts | Data, a model plugin's `layout.json`: which block each layer kind of the config runs, the FFN of each layer, how the blocks join the residual, the draft layer, the tensor names and the config values the family's reference assumes ([its fields](#the-layout)) | [models/cache](../../cache/README.md) |
-| Residuals | How blocks read and write the row a layer hands on: `pre-norm`, `sandwich`, `streams` (hyper-connections), `block-attention` (attention over blocks of layers, with a looped span). Each is a model technique; the protocol (`begin`, `advance`, `end`, `carry`) is in residual.py | [models/techniques](../../techniques/README.md), [code/residual.py](code/residual.py) |
-| Blocks | The arithmetic of each layer part over the other slots' plugins: `attention`, `indexed-attention`, `latent-attention`, `relative-attention`, `gated-delta`, `swiglu`, `moe`, `parallel-moe`, and `ngram-rows` ahead of a layer. Each is a model technique the core's manifest mounts as a source, found by `blocks.library()`; the block contract and the helpers they share (`Context`, `row_sum`) are in blocks.py | [models/techniques](../../techniques/README.md), [code/blocks.py](code/blocks.py) |
+| Residuals | How blocks read and write the row a layer hands on: `pre-norm`, `sandwich`, `streams` (hyper-connections), `block-attention` (attention over blocks of layers). Each is a model technique; the protocol (`begin`, `advance`, `end`, `carry`) is in residual.py | [models/techniques](../../techniques/README.md), [code/residual.py](code/residual.py) |
+| Loops | How a looped decoder runs its layers several times over the same weights: the config's schedule (crit_models reads every known spelling and refuses a loop setting it does not know), the seam between two passes (`pass-norm`, `damp`, `pass-messages`) and the mixers of the later passes (`pass-attention`: the first pass's keys and values beside a window of the pass's own). Every pass of a layer is a layer application with KV of its own, so pools, prompt passes, rounds and the prompt cache follow a loop as they follow any decoder | [code/loop.py](code/loop.py), [models/techniques](../../techniques/README.md) |
+| Blocks | The arithmetic of each layer part over the other slots' plugins: `attention`, `indexed-attention`, `latent-attention`, `relative-attention`, `pass-attention`, `token-indexed-latent-attention`, `gated-delta`, `swiglu`, `moe`, `parallel-moe`, and `ngram-rows` ahead of a layer. Each is a model technique the core's manifest mounts as a source, found by `blocks.library()`; the block contract and the helpers they share (`Context`, `row_sum`) are in blocks.py | [models/techniques](../../techniques/README.md), [code/blocks.py](code/blocks.py) |
 | The draft layer | The checkpoint's multi-token-prediction layer as the device draft head of Core's captured rounds: one decoder layer of the model's own blocks in its own pools, entered and left as the residual does it | [code/model.py](code/model.py) `MtpHead`, [code/residual.py](code/residual.py) |
 | Drafter techniques | A drafter other than the MTP layer as the draft head: stored in the checkpoint, beside it or in a published folder ([drafters](#drafters)) | [code/model.py](code/model.py) `feature_head`; [code/draft_cache.py](code/draft_cache.py), [code/companion.py](code/companion.py) |
 | Vocabulary shortlists | The output head's rows of a frequency shortlist, multiplied alone ([drafters](#drafters)) | [code/shortlist.py](code/shortlist.py) |
@@ -80,8 +81,8 @@ text in that request's chunking: the prompt in its spans, then each continuation
 numbers does (`exactness()`, [Exactness](../../../docs/PLUGINS.md#the-models-own-blocks)): the lowest level a block of
 the target's layers states, None for a phase where only element-wise glue is its own. Where the engine asks a phase
 above `repeatable` (`rows_alone`), latent-attention's absorbed products, relative-attention's bias, indexed-attention's
-torch scores, block-attention's gates and the transformers fallback take their strict paths, each prompt row computed
-as the same row decoded (prompt `exact`); in `relaxed` their faster paths, stated `repeatable` (block-attention's
+torch scores, pass-messages' gates and the transformers fallback take their strict paths, each prompt row computed
+as the same row decoded (prompt `exact`); in `relaxed` their faster paths, stated `repeatable` (pass-messages'
 `row-exact`). The blocks whose arithmetic is all the slots' are named in `blocks.GLUE`, and `tests/test_plugin.py`
 (`ExactnessTests`) holds every library block to stating its levels or being named there.
 
@@ -260,14 +261,16 @@ The format of `layout.json` is the finished plugins' ([models/cache](../../cache
 | `mixers` | The block of each layer kind (`full_attention`, `sliding_attention`, `linear_attention`, or the config's own name of a layer type; a config that spells them as one string a letter a layer is read through config_keys.json's `layer_type_patterns`). A mixer's `window`: the positions its layers read, or the config key that holds them |
 | `ffn` | The FFN block. `auto`: a mixture of experts on the layers the config routes, a SwiGLU MLP elsewhere; `routed` and `dense` may name the blocks of each |
 | `residual`, `before`, `norm_offset` | How the blocks join the residual, blocks that add rows into it ahead of some layers, and 1 for zero-centred RMSNorms |
+| `loop` | For a checkpoint that runs layers several times: `{block, ...its own fields, later, requires}` ([loop.py](code/loop.py)). `block` names the seam between two passes (none: a pass's rows go into the next as they are), `later` gives, a layer kind, the mixer fields that differ after the first pass, `requires` the config values the loop computes. A looped checkpoint under a layout without it is refused |
 | `draft` | The draft layer's prefix, or a [drafter](#drafters) |
 | `defaults` | The config values the family's reference assumes where config.json is silent |
 | `requires` | Config values the layout's blocks compute for; any other value is refused at load |
 | `routed_if` | The config key that switches the family's experts on |
 | `embed_scale`, `logit_softcap`, `logit_multiplier` | `sqrt_hidden`; the config key of a tanh cap on the logits; the config key of a fixed factor ahead of the cap |
+| `logit_scale` | A learned factor a token of the vocabulary on the logits: `{tensor, over}`, the tensor beside the head and the config key it is divided by (none: 1) |
 | `expert_caps`, `mlp_clamp` | The config keys of a capped SwiGLU's two caps; the config key of the limit a clamped SwiGLU clamps its gate below and its up within |
 | `head_rows` | The config key of the rows the head predicts where it stores more |
-| `names` | Rules that rename a checkpoint's own tensor names to the ones the blocks read: [pattern, replacement] regular expressions, a third entry shifting the number the first group matched |
+| `names` | Rules that rename a checkpoint's own tensor names to the ones the blocks read: [pattern, replacement] regular expressions, a third entry shifting the number the first group matched, a fourth dividing it after that (a layer the checkpoint keeps as two) |
 | `unread` | The checkpoint's tensors the layout knowingly leaves unread, each `{names, beside (optional: the dtype its matrix's weight is stored in), reason}`; tests/test_checkpoint_manifests.py fails on any other unread tensor |
 | `images` | The input block that turns a request's images into rows of its prompt: `{block, ...its own fields, requires}` ([image-rows](../../techniques/inputs/image-rows/README.md)). A prompt with images is served outside the prompt cache, the captured prompt graphs and the passes |
 | `canvas` | The rule a reply is written by where the model computes a canvas of its tokens together over several passes: `{block, prefix, length}` ([canvas.py](code/canvas.py)). The layout then has no `draft` and no `before`, its mixers attend a span (`spans`), and the manifest provides `decoding:canvas` |

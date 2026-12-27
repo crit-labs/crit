@@ -30,12 +30,12 @@ KERNELS = ROOT / "kernels/techniques"
 
 # Where each tier states what it computes: {tier: [(file, the literal's name)]}. A dict literal lists kernel ids.
 ACTIVATION_TIERS = {
-    "reference": [(EXPERTS / "expert-streamed-prefill/code/reference.py", "ACTIVATIONS")],
+    "reference": [(EXPERTS / "experts-reference/code/reference.py", "ACTIVATIONS")],
     "kernel": [(KERNELS / "experts/grouped-experts/torch-ext/grouped_experts/__init__.py", "ACTIVATIONS")],
     "fallback": [(EXPERTS / "grouped-experts/code/fallback.py", "COMPUTES")],
     "declared": [(EXPERTS / "host-expert-arithmetic/code/declared.py", "COMPUTES"),
                  (KERNELS / "experts/grouped-experts/torch-ext/grouped_experts/__init__.py", "DECLARED")],
-    "cpu": [(EXPERTS / "host-expert-tier/code/bundles.py", "COMPUTES")],
+    "cpu": [(EXPERTS / "expert-offload/code/cpu_bundles.py", "COMPUTES")],
     "gguf": [(EXPERTS / "expert-offload/code/gguf_experts.py", "COMPUTES")],
 }
 RULE_TIERS = {
@@ -82,7 +82,7 @@ def problems(kind, sources):
 
 def scalar_reference():
     spec = importlib.util.spec_from_file_location("streamed_reference",
-                                                  EXPERTS / "expert-streamed-prefill/code/reference.py")
+                                                  EXPERTS / "experts-reference/code/reference.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -149,7 +149,7 @@ class TableTests(unittest.TestCase):
 @unittest.skipIf(torch is None, "torch")
 class FormulaTests(unittest.TestCase):
     def test_the_scalar_reference_computes_the_tables_formula(self):
-        """expert-streamed-prefill's FP64 scalar block against the table's torch formula, every activation the
+        """experts-reference's FP64 scalar block against the table's torch formula, every activation the
         reference tier computes: one expert, one token."""
         reference = scalar_reference()
         g = torch.Generator().manual_seed(3)

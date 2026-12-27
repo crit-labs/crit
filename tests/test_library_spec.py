@@ -53,6 +53,30 @@ class LibrarySpecTests(unittest.TestCase):
         self.assertEqual(found["basis"]["sized_by"], ["kv_elements_per_token", "kv_ring_bytes"])
         self.assertTrue(found["tokens"])
 
+    def test_the_preflights_cut_is_sized_as_the_run_is(self):
+        from crit.preflight.run import cut_basis
+        from crit.run.records import eval_max_context
+        probe = {"device": "fixture", "memory_free_bytes": 8 << 30, "memory_total_bytes": 8 << 30}
+        file = Path(self.temp.name) / "device.json"
+        file.write_text(json.dumps(probe))
+        run = {"spec": {"model_path": str(self.dense), "correctness": {"quality_mode": "speed"},
+                        "hardware_constraints": {"kv_tokens": 4096, "vram_headroom_bytes": 1 << 28,
+                                                 "context": {"device_file": str(file)}}}}
+        basis, per_token = cut_basis(self.dense, run)
+        whole = eval_max_context(self.dense, probe, 1 << 28, requested=4096, quality_mode="speed")
+        self.assertEqual((basis["sized_by"], per_token), (whole["basis"]["sized_by"], whole["kv_bytes_per_token"]))
+        self.assertEqual(basis["sized_by"], ["kv_elements_per_token", "kv_ring_bytes"])
+
+    def test_an_option_is_what_the_engines_spec_says(self):
+        from crit_core.spec import engine_spec, option
+        package = Path(library.__file__).resolve().parents[2] / "inference/starters/plugin-engine"
+        toy = {"plugins": {"use": {"model": "toy-model"}, "options": {"toy-model": {"concurrency": 2}}}}
+        self.assertEqual([option(package, toy, name) for name in ("concurrency", "prefill_chunk", "none")], [2, 8, None])
+        spec = engine_spec(package, self.dense)
+        for name, item in spec["options"][spec["selection"]["model"]].items():
+            self.assertEqual(option(package, json.loads((package / "configuration.json").read_text()), name),
+                             item["value"], name)
+
     def test_a_windowed_checkpoint_prices_its_rings_and_eval_counts_them_as_fixed_state(self):
         # The engine keeps a ring of each sliding window a sequence it runs at once (whole pages), where the config
         # counts one window: the spec prices the rings (kv_ring_bytes, the models core's planned pools) and crit

@@ -1,0 +1,32 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "pass-attention",
+  "category": "mixers",
+  "summary": "Attention of a loop's later passes: a token reads the keys and values the loop's first pass kept of every position and, behind a window, its own pass's, the two mixes joined by a gate",
+  "provides": {
+    "blocks": [
+      "pass-attention"
+    ]
+  },
+  "source": "pass_attention",
+  "needs_sources": [
+    "template",
+    "attention"
+  ],
+  "path": "models/techniques/mixers/pass-attention/README.md",
+  "code_path": "models/techniques/mixers/pass-attention/code",
+  "code_files": [
+    {
+      "path": "models/techniques/mixers/pass-attention/code/pass_attention.py",
+      "purpose": "The block class and its registry (BLOCKS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "pass_gate.bias",
+      "pass_gate.weight"
+    ],
+    "config": [],
+    "layout": []
+  }
+}

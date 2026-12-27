@@ -44,6 +44,8 @@ TLS_HANDSHAKE_SECONDS = 10
 # Seconds a connection may sit in a blocking read or write (the request line, headers and body, a reply's bytes) before
 # it is closed, so a client that sends nothing holds no handler thread. A stream's delivery keeps its own deadline.
 IDLE_SECONDS = 120
+# Seconds a connection the server closes may still take in what its client is sending (Server.shutdown_request).
+CLOSE_SECONDS = 1
 LOOPBACK_NAMES = {"localhost", "127.0.0.1", "::1"}
 GET_PATHS = {"", "/health", "/api/version", "/v1/models", "/metrics", "/api/tags", "/api/ps"}
 # Tokenizer and chat template of the engine (chat-tokenize-v1): /tokenize, /detokenize and /apply-template in the
@@ -1958,3 +1960,21 @@ class Server(ThreadingHTTPServer):
                 return
             request.settimeout(timeout)
         super().finish_request(request, client_address)
+
+    def shutdown_request(self, request):
+        """Close a connection once its client has read the answer. An answer given before the body was read (a refused
+        origin, a missing key, a body over the limit) leaves bytes unread, and closing on them resets the connection,
+        which can take the answer from the client. So the server ends its own side, then drops what still arrives
+        until the client closes, for at most CLOSE_SECONDS and MAX_BODY bytes."""
+        try:
+            request.shutdown(socket.SHUT_WR)
+            deadline, left = time.monotonic() + CLOSE_SECONDS, MAX_BODY
+            while left > 0 and (wait := deadline - time.monotonic()) > 0:
+                request.settimeout(wait)
+                data = request.recv(65536)
+                if not data:
+                    break
+                left -= len(data)
+        except OSError:
+            pass   # the client is gone, or sent nothing more in time
+        self.close_request(request)

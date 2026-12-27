@@ -5,7 +5,7 @@ crit Eval's placement scenario (which experts fit, the device expert cache's byt
 and turns it into expert-offload's selection and options: the miss path, the cache's policy, the prompt
 arithmetic, the CPU tier's workers, device-placement's off-device prefixes for lookup tables. With a routing trace (one
 (layer, experts) group per routed layer of each decoded token: the cache's own record, record_routes) it also replays
-the cache's residency offline at several sizes and copy budgets (device-expert-cache's trace_replay: the rule the
+the cache's residency offline at several sizes and copy budgets (expert-offload's trace_replay: the rule the
 device runs), so what a size or a budget is worth is read in seconds from real routing, not from an engine rebuild.
 The cache's size stays expert-offload's own: every byte the device has free past what the device keeps (the run's
 VRAM headroom, which Core's loader gives the device from the candidate's configuration: no option of the plan) while
@@ -109,15 +109,15 @@ def gguf_bundle_bytes(weights, layers, hidden, inter):
     return int(gguf.layout(gguf_formats(weights, layers), hidden, inter)["bundle_bytes"])
 
 
-def _trace_replay():
-    """device-expert-cache's trace replay, imported as a package of its own (it takes its rule from the file beside)."""
+def trace_replay():
+    """expert-offload's trace replay, imported as a package of its own (it takes its rule from the file beside)."""
     import importlib
     import sys
     import types
     name = "crit_offload_cache"
     if name not in sys.modules:
         package = types.ModuleType(name)
-        package.__path__ = [str(INFERENCE / "experts" / "device-expert-cache" / "code")]
+        package.__path__ = [str(INFERENCE / "experts" / "expert-offload" / "code")]
         sys.modules[name] = package
     return importlib.import_module(name + ".trace_replay")
 
@@ -129,7 +129,7 @@ def replay_trace(trace, layers, experts, slots, sizes=SIZES, swaps=SWAPS, warmup
     for layer, routed in trace:
         if not 0 <= int(layer) < layers or any(not 0 <= int(e) < experts for e in routed):
             raise ValueError(f"a trace route lies outside {layers} layers x {experts} experts")
-    replay = _trace_replay()
+    replay = trace_replay()
     rounds = replay.windows(trace)
     rows = []
     for fraction in sizes:
@@ -147,7 +147,7 @@ def replay_pinned(trace, layers, experts, slots, profile, shares=PINNED, swaps=m
     `profile` (keys, hottest first), with no core and with each share of the slots holding the profile's hottest
     experts for good (expert-offload's pinned option): what such a core costs in hits on routing other than the
     profile's, before an engine is loaded with one."""
-    replay = _trace_replay()
+    replay = trace_replay()
     rounds = replay.windows(trace)
     profile = [int(key) for key in profile if 0 <= int(key) < layers * experts]
     rows = []
@@ -216,10 +216,9 @@ def plan(model, device, tokens, quality_mode=DEFAULT_QUALITY_MODE, vram_headroom
         settings = eval_context(reserve_bytes)
     elif reserve_bytes is not None:
         settings = {**settings, "reserve_gib": reserve_bytes / GIB}
-    from crit_eval.limits.context import placement
-    from crit.spec import library_spec   # the engine a build starts from, sized as Core resolves it
+    from crit.spec import placement   # the engine a build starts from, sized as Core resolves it
     found = placement(str(model), device, vram_headroom_bytes, ram_headroom_bytes, settings, int(tokens),
-                      spec=library_spec(model, quality_mode=quality_mode, tables_off_device=True))
+                      quality_mode=quality_mode, tables_off_device=True)
     if not found:
         raise ValueError("crit Eval cannot size the model on this device")
     floors = found.get("plain_pass_floor_ms") or {}

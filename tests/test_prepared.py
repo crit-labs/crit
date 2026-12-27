@@ -198,6 +198,38 @@ class PreparedTests(Starts):
                 self.assertEqual(files, 1)
                 self.assertIsNone(self.start(folder=folder).store.find("packer", KEY))
 
+    def test_a_file_of_a_plugins_own_layout_is_whole_or_not_there(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        index = folder / "kept" / "rows.json"
+        file = prepared.File(folder / "kept" / "rows.bin", [index])
+        ledger = {disk_cache.LEDGER_ENV: str(folder / "ledger.json"), disk_cache.FLOOR_ENV: "0"}
+        with mock.patch.dict(os.environ, ledger):
+
+            def whole(rows, about):
+                rows.write(b"rows")
+                about.write(b"{}")
+            self.assertEqual(file.write(4, whole), (True, None))
+            self.assertEqual((file.path.read_bytes(), index.read_bytes(), file.held()), (b"rows", b"{}", True))
+            index.unlink()
+            self.assertFalse(file.held(), "its index is gone")
+            fd = file.opened(6)   # in place: what was there stays
+            self.addCleanup(os.close, fd)
+            self.assertEqual(os.read(fd, 9), b"rows\0\0")
+
+            other = prepared.File(folder / "kept" / "other.bin")
+
+            def ends_early(rows):
+                rows.write(b"ro")
+                raise OSError("the disk is gone")
+            with self.assertRaisesRegex(OSError, "the disk is gone"):
+                other.write(4, ends_early)
+            self.assertEqual(list((folder / "kept").iterdir()), [file.path])
+            with mock.patch.dict(os.environ, {disk_cache.CAP_ENV: "0"}):
+                kept, why = other.write(4, ends_early)
+            self.assertEqual((kept, disk_cache.CAP_ENV in why), (False, True))
+            disk_cache.flush_touches()
+
     def test_keep_waits_where_too_many_bytes_wait_to_be_written(self):
         start, whole, kept = self.start(), threading.Event(), []
         tensors = {"store": torch.ones(100)}

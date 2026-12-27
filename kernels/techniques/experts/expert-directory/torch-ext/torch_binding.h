@@ -21,3 +21,13 @@ void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::
 // fill_program: the same from a store in another layout, rebuilt by a program [ops][8] int64 (expert_store.csf_layout).
 void fill_program(const torch::Tensor& source, const torch::Tensor& store, const torch::Tensor& jobs,
                   const torch::Tensor& job_count, const torch::Tensor& program, int64_t shared, int64_t blocks);
+// post: a plan's copies as a file tier's job in a handoff slot (its device addresses ready, done, status, payload):
+// each copy's key and the key its slot held before the plan (prior [slots + 1], the slots' keys then); a plan of no
+// copies answers the slot itself.
+void post(int64_t ready, int64_t done, int64_t status, int64_t payload, int64_t capacity, const torch::Tensor& jobs,
+          const torch::Tensor& job_count, const torch::Tensor& prior);
+// exchange: after the handoff's join, each copy's slot of `store` [slots][bundle] swapped with the row of `host`
+// [rows][pitch] (mapped host memory the device writes) the host answered with; state[2] gets bit 4 where it failed.
+void exchange(int64_t ready, int64_t done, int64_t status, int64_t payload, int64_t capacity,
+              const torch::Tensor& host, const torch::Tensor& store, const torch::Tensor& jobs,
+              const torch::Tensor& job_count, const torch::Tensor& prior, const torch::Tensor& state, int64_t blocks);

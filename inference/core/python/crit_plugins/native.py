@@ -333,10 +333,9 @@ def core_libraries():
 
 
 def build_core_libraries():
-    """core_libraries() on a thread of its own (a load's first start: beside its kernels). Returns the thread."""
-    thread = threading.Thread(target=core_libraries, name="crit-core-libraries", daemon=True)
-    thread.start()
-    return thread
+    """core_libraries() on a thread of its own (a load's first start: beside its kernels). Returns its Future."""
+    from .host import current
+    return current().background("crit", "core-libraries").once(core_libraries)
 
 
 __all__ = ["FLAGS", "NativeUnavailable", "X86", "build_core_libraries", "built", "cache_root", "compiler",

@@ -292,6 +292,8 @@ class ServeCheckTests(run_measure.MeasureFixture, unittest.TestCase):
                           "stop_string": "passed", "cancel": "passed", "draft_bytes": "passed", "stop_engine": "passed",
                           # The candidate's plan declared its prompt activations, and this engine has none to differ.
                           "plan_activations": "passed",
+                          # What its own plugins do beside crit's systems: a hint, never a verdict.
+                          "first_class_systems": "info",
                           # Its facts record no kernel fallback and no plain steps.
                           "fallbacks": "passed",
                           # A scripted adapter's steps are not Core's, so nothing probes them, no compile watch runs

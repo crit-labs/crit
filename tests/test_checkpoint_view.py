@@ -40,6 +40,13 @@ class NamesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "give a.x and b.x one name, x"):
             renamed(["a.x", "b.x"], [["^(a|b)\\.", ""]])
 
+    def test_a_rule_divides_the_number_after_its_shift(self):
+        rules = [["layers\\.(\\d*[02468])\\.mixer", "layers.\\1.attention", 0, 2],
+                 ["layers\\.(\\d*[13579])\\.mixer", "layers.\\1.mlp", 0, 2]]
+        found = renamed(["layers.0.mixer.q", "layers.1.mixer.up", "layers.10.mixer.q", "layers.11.mixer.up"], rules)
+        self.assertEqual(list(found), ["layers.0.attention.q", "layers.0.mlp.up", "layers.5.attention.q",
+                                       "layers.5.mlp.up"])
+
 
 class ViewTests(unittest.TestCase):
     """The view on hand-written configs: what the rules decide where transformers is not the oracle."""

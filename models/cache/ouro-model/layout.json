@@ -1,0 +1,15 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 0.0,
+  "residual": {"block": "sandwich", "norms": ["input_layernorm", "input_layernorm_2", "post_attention_layernorm",
+                                              "post_attention_layernorm_2"]},
+  "loop": {"block": "pass-norm", "requires": {"early_exit_threshold": 1.0, "early_exit_step": null}},
+  "mixers": {
+    "full_attention": {"block": "attention", "prefix": "self_attn."},
+    "sliding_attention": {"block": "attention", "prefix": "self_attn."}
+  },
+  "ffn": {"block": "swiglu", "prefix": "mlp."},
+  "unread": [
+    {"names": "^model\\.early_exit_gate\\.", "reason": "the gate that picks which pass a token's logits come from: it never opens before the last pass at the releases' early_exit_threshold of 1.0, and a config with another threshold is refused"}
+  ]
+}

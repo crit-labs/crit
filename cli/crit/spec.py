@@ -58,6 +58,21 @@ def _resolved(model, context_tokens, quality_mode, tables_off_device):
     return spec
 
 
+def max_context(model, device, vram_headroom_bytes, settings, requested=None, drafters=(), quality_mode=None):
+    """crit Eval's max context of the engine a build starts from (crit_eval.limits.context.max_context by its spec)."""
+    from crit_eval.limits.context import max_context as sized
+    return sized(model, device, vram_headroom_bytes, settings, requested, drafters=drafters,
+                 spec=library_spec(model, quality_mode=quality_mode))
+
+
+def placement(model, device, vram_headroom_bytes, ram_headroom_bytes, settings, tokens, drafters=(),
+              quality_mode=None, tables_off_device=False):
+    """Where the weights of the engine a build starts from go (crit_eval.limits.context.placement by its spec)."""
+    from crit_eval.limits.context import placement as placed
+    return placed(str(model), device, vram_headroom_bytes, ram_headroom_bytes, settings, int(tokens), drafters,
+                  spec=library_spec(model, quality_mode=quality_mode, tables_off_device=tables_off_device))
+
+
 def prices(spec):
     """The spec's prices crit Eval sizes by ({} without a spec): crit_eval.limits.context.spec_prices."""
     from crit_eval.limits.context import spec_prices

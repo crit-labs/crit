@@ -10,7 +10,6 @@ import tempfile
 
 from pathlib import Path
 
-from .memory import host_memory
 from .table import device_rows, table_encoding, table_rows
 
 HERE = Path(__file__).resolve().parent
@@ -41,7 +40,7 @@ class FileTableRows:
         self.encoding, self.place = options["rows"], options["place"]
         self.table, self.path, self.width = None, None, 0
         self.device_rows = device_rows.HostRows(options["readers"], options["prefetch_rows"], options["ring"],
-                                                memory=host_memory, native=options["native"],
+                                                native=options["native"],
                                                 gguf_kernel=_gguf_kernel, rows=self.encoding,
                                                 cache=encoded_folder(self.directory, context))
 

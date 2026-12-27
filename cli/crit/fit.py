@@ -121,10 +121,9 @@ def fit(model, device, settings, context=None, prompts=PROMPTS, quality_mode=Non
     machine's `settings` (settings.toml's values): placement, context and the decode, prefill and TTFT ceilings."""
     from crit_eval import DEFAULT_CONTEXT_TOKENS
     from crit_eval.limits.ceiling import best_rates, canvas_floor_ms, model_ceiling, prefill_floor_ms, ttft_floor_ms
-    from crit_eval.limits.context import placement
     from crit.run.records import eval_context, eval_max_context
     from crit.settings import ram_headroom_bytes, vram_headroom_bytes
-    from crit.spec import library_spec
+    from crit.spec import placement
     wanted = context or settings.get("context_tokens", DEFAULT_CONTEXT_TOKENS)
     vram, ram = vram_headroom_bytes(settings), ram_headroom_bytes(settings)
     reserve = settings.get("context_reserve_gib")
@@ -133,7 +132,7 @@ def fit(model, device, settings, context=None, prompts=PROMPTS, quality_mode=Non
     tokens = sized.get("tokens") or 0
     protocol = eval_context(reserve)
     where = placement(str(model), device, vram, ram, protocol, tokens or wanted,
-                      spec=library_spec(str(model), quality_mode=quality_mode)) or {}
+                      quality_mode=quality_mode) or {}
     floors = where.get("plain_pass_floor_ms") or {}
     ceiling = model_ceiling(str(model))
     rates, sources = best_rates(device)

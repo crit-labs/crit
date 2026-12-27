@@ -12,7 +12,7 @@ below.
 
 ## When to use it
 
-Use it when [measured dispatch](../heterogeneous-expert-dispatch/README.md) puts part of an expert-routed step's misses
+Use it when [expert-offload](../expert-offload/README.md) puts part of an expert-routed step's misses
 on the CPU, and the output must not depend on that split. The split varies with cache state, host load and request
 history, so greedy output stops repeating if host and device round differently. Measure the CPU's share from the first
 candidate of a model whose experts do not fit the device (recon's `sparse_device_host` scenario) whenever host memory

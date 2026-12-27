@@ -110,12 +110,22 @@ def standing(events):
     return state
 
 
+def files(root):
+    """The files of the log of the run in folder `root`, in order."""
+    return sorted(safe_path(root, "events").glob("event-*.json"))
+
+
+def sealed(folder):
+    """Whether the candidate in `folder` is sealed: closed, and immutable from then on."""
+    return (Path(folder) / "seal.json").is_file()
+
+
 def read(root):
     """The events of the run in folder `root` in order, each checked. The log only grows: within one operation
     (crit.records.verification_scope) an event is read once."""
     root = Path(root)
     folder = safe_path(root, "events")
-    names = sorted(path.name for path in folder.glob("event-*.json"))
+    names = [path.name for path in files(root)]
     log = scope_cache("events", str(folder), list)
     for number, name in enumerate(names[len(log):], len(log) + 1):
         if name != f"event-{number:04d}.json":
@@ -186,6 +196,17 @@ def missing(root):
     told = {subject(event) for event in read(root)} | {FIRST_SEGMENT}
     found = {path.relative_to(root).as_posix(): path for pattern, _, _ in RECORDS for path in root.glob(pattern)}
     return sorted(set(found) - told, key=lambda relative: (found[relative].stat().st_mtime, relative))
+
+
+def cut(root):
+    """End a copied run's log before its first event that was left out, or whose record was."""
+    whole = True
+    for number, path in enumerate(files(root), 1):
+        record = subject(read_json(path)) if whole and path.name == f"event-{number:04d}.json" else None
+        whole = whole and path.name == f"event-{number:04d}.json" and not (
+            record and kind(record) and not (Path(root) / record).is_file())
+        if not whole:
+            path.unlink()
 
 
 def changed(root, folder):

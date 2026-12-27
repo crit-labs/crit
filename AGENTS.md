@@ -14,7 +14,16 @@ This file is what crit cannot check for you: how to set up, what to build, and h
 [candidate ladder](docs/RUN_RECORDS.md#the-candidate-ladder)), [Building engines](docs/BUILDING_ENGINES.md) (the
 engineering details), [Plugins](docs/PLUGINS.md) and [Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md).
 Changes to crit itself must meet [what belongs in crit](docs/CONTRIBUTION_CRITERIA.md) and follow
-[Contributing](docs/CONTRIBUTING.md). crit's shared code names no model: what is one model's (its name, its tensor
+[Contributing](docs/CONTRIBUTING.md). Before one, read the list of crit's [first-class systems](docs/SYSTEMS.md):
+
+- Use the system that covers what you touch, through its interface.
+- If it cannot do what you need, extend it for everyone, with its test and its entry in the same commit. Never wire
+  around it.
+- Exceptions only shrink: a new one needs the maintainer's yes.
+- A system joins the list only when it is finished: the old path deleted, and a planted bypass failing its rule.
+
+A small fix is fine where nothing is listed; name it in your report. `python tests/test_systems.py` must pass before a
+change to crit is committed. crit's shared code names no model: what is one model's (its name, its tensor
 spellings, a kernel tuned for its shapes) stays in its model plugin's layout or in the engine, a technique one model
 uses today is built so any model can use it, and `python tests/test_model_neutral.py` must pass before a change to
 crit is committed.
@@ -147,11 +156,13 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
   kernel that runs its torch fallback (`kernels` with source `fallback`): fix its build, or plan it. Requests that ask for log-probabilities, replays and constrained requests go
   through the rounds too; a drafting engine that sends them through `step()` measures one token a pass on Eval's
   long-context point.
-- **The host is Core's.** A plugin starts no threads and carries no build of its own: its C++ and device code is
-  built at load through `crit_plugins.native`, its CPU work runs on the host's one worker pool, and host work the
-  device decides inside a round goes through a handoff, both from `crit_plugins.host` (`context.host`,
-  [the host](docs/PLUGINS.md#the-host)). The engine's telemetry shows the cores, the pool and each handoff
-  (`"host"`).
+- **The host is Core's.** All CPU work goes through `crit_plugins.host` (`context.host`,
+  [the host](docs/PLUGINS.md#the-host)), Python and C++ alike: a batch a step waits for on its worker pool, host work
+  the device decides inside a round through a handoff, work beside the engine on a `background` lane, reads on a
+  `readers` lane, and what CPU work costs from `price`. A plugin starts no thread, makes no pool, sets no thread
+  count and pins no core (`python tests/test_systems.py` fails and names the call to use), and carries no build of
+  its own: its C++ and device code is built at load through `crit_plugins.native`. If the host cannot do what a plugin
+  needs, extend the host. The engine's telemetry shows the cores, the pool, the lanes and each handoff (`"host"`).
 - **Record what the plugins time at load.** A plugin that picks a path by a measurement (expert-offload's
   `misses: auto`, a `rate` draft width policy's round costs) can pick the other one in the next process: the paths
   need not give the same bits, and a drafting package without a record verified other widths from one load to the
@@ -392,7 +403,7 @@ How to judge a round:
   prompts, pinned continuation or held-out prompts, and never special-case Eval's token ids, lengths or cases.
   Hardware and shape tuning is fine for every length: Eval draws held-out and long-context lengths per run. A
   content-dependent choice needs a general corpus unrelated to Eval and a held-out check in several languages and
-  domains, both stated in the proposal; a residency profile from `device-expert-cache`'s `corpus.json` meets this.
+  domains, both stated in the proposal; a residency profile from `expert-offload`'s `corpus.json` meets this.
 - **Never train or fine-tune a drafter.** Use the checkpoint's drafter or a published companion drafter, as released.
 - **Long jobs.** Downloads, `crit eval reference`, Evals and builds take minutes to hours. Run each as a background
   command your harness tracks and wakes you on (never a detached `nohup`, `setsid` or `wsl ... &`, never a sleep

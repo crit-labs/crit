@@ -85,11 +85,11 @@
     "held_bytes"
   ],
   "interactions": [
-    "ssd-expert-materialization"
+    "expert-offload"
   ],
   "techniques": [
     "lookup-table-rows",
-    "ssd-expert-materialization"
+    "expert-offload"
   ],
   "validation": {
     "host": "Python fixtures check request order, duplicates, cache hits and eviction, counters, rows outside the table, short files and short reads; RowPrefetch per token, tickets handed out once, failed reads raised in their wait",

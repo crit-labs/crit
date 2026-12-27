@@ -240,7 +240,7 @@ class LoadReadsTests(Files):
         self.assertTakes(reads, spans[:10])
         reads.finish()
         self.assertEqual((reads._held, len(reads._made)), ({False: 0, True: 0}, 0))
-        self.assertFalse([thread for thread in threading.enumerate() if thread.name == "crit-load-reads"])
+        self.assertFalse([thread for thread in threading.enumerate() if thread.name == "crit/load-reads"])
         self.assertTakes(reads, spans[10:20])
         with self.assertRaises(OSError):
             reads.take(str(self.root / "gone"), 0, 4)
@@ -253,7 +253,7 @@ class LoadReadsTests(Files):
         read = FileReads.read
 
         def slow(files, requests):
-            if threading.current_thread().name == "crit-load-reads":
+            if threading.current_thread().name == "crit/load-reads":
                 began.set()
                 go.wait(10)
             return read(files, requests)
@@ -390,7 +390,7 @@ class DeviceTests(Files):
         read = FileReads.read
 
         def reading(files, requests):
-            if threading.current_thread().name == "crit-load-reads":
+            if threading.current_thread().name == "crit/load-reads":
                 self.keep_busy(reads._stream, 1)
             return read(files, requests)
         patch = mock.patch.object(FileReads, "read", reading)
@@ -528,7 +528,7 @@ class DeviceTests(Files):
         order = [(str(self.root / "a"), at * KB, 32 * KB, False) for at in range(0, 640, 32)]
 
         def refusing(*size, **options):
-            if threading.current_thread().name == "crit-load-reads" and full.is_set() and reads.held > 128 * KB:
+            if threading.current_thread().name == "crit/load-reads" and full.is_set() and reads.held > 128 * KB:
                 raise torch.OutOfMemoryError("full")
             return empty(*size, **options)
         reads = self.reader("cuda:0", self.memory)

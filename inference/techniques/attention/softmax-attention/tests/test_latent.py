@@ -2,7 +2,8 @@
 rotary key) against a float64 reference over the stored rows: decode tokens, verify windows and prompt rows of a
 step on crit's latent-attention kernel (BF16 and fp8:row pages) and in torch (FP32 pages); a captured round's column
 equal to the step's decode of the same token; a captured prompt chunk equal to the padded eager chunk; with
-prompt_reader decode, a prompt row's tokens with the bits of the same tokens decoded."""
+prompt_reader decode, a prompt row's tokens with the bits of the same tokens decoded. The same with block lists
+(attention:blocks) and with a sliding window over a full pool and over a sliding one (attention:sliding)."""
 from types import SimpleNamespace
 
 from crit_plugins import StepBatch
@@ -40,20 +41,35 @@ class LatentTests(PluginTestCase):
             self._rows = self.rows(range(1024))
         pool.write(0, pool.reserve(batch), self._rows.index_select(0, batch.positions_t), None)
 
-    def reference(self, pool, batch, q, sinks=None):
+    def lists(self, positions, k=40, block=2):
+        """Each position's block list, a function of the position: blocks below its own ascending, -1, its own last."""
+        torch = self.torch
+        found = torch.full((len(positions), k), -1, dtype=torch.int32)
+        for t, p in enumerate(positions):
+            picks = torch.randperm(p // block, generator=torch.Generator().manual_seed(int(p)))[:k - 1].sort().values
+            found[t, :len(picks)], found[t, -1] = picks.to(torch.int32), p // block
+        return found.to(self.device())
+
+    def reference(self, pool, batch, q, sinks=None, sliding=0, blocks=None, block=2):
         torch = self.torch
         out = []
         for r in range(batch.rows):
             sequence, first, count, position = batch.row(r)
-            c = pool.gather(0, sequence, position + count)[0][:, 0].double()
+            start = max(0, position + 1 - sliding) if sliding else 0
+            c = pool.gather(0, sequence, position + count, start)[0][:, 0].double()
             qq = q[first:first + count].double()
             s = torch.einsum("thd,nd->thn", qq, c) * SCALE
-            n = torch.arange(position + count, device=q.device)
-            s = s.masked_fill(~(n[None, :] <= position + torch.arange(count, device=q.device)[:, None])[:, None, :],
-                              float("-inf"))
+            n = torch.arange(start, position + count, device=q.device)
+            own = position + torch.arange(count, device=q.device)[:, None]
+            seen = n[None, :] <= own
+            if sliding:
+                seen &= n[None, :] > own - sliding
+            if blocks is not None:
+                seen &= (blocks[first:first + count, :, None] == (n // block)[None, None, :]).any(1)
+            s = s.masked_fill(~seen[:, None, :], float("-inf"))
             if sinks is not None:
                 s = torch.cat([s, sinks.double().view(1, -1, 1).expand(count, -1, 1)], dim=-1)
-            p = torch.softmax(s, dim=-1)[..., :position + count]
+            p = torch.softmax(s, dim=-1)[..., :n.shape[0]]
             out.append(torch.einsum("thn,nr->thr", p, c[:, :R]))
         return torch.cat(out)
 
@@ -182,6 +198,68 @@ class LatentTests(PluginTestCase):
                 self.write(pool, one)
                 alone = attention.forward(0, q[t:t + 1], pool, one, scale=SCALE, latent=R)
                 self.assertTrue(torch.equal(alone[0], out[t]), (dtype, t))
+
+    def forms(self):
+        """(name, the pool's window, the call's keywords for a batch at these positions)."""
+        return (("lists", 0, lambda positions: dict(blocks=self.lists(positions), block_size=2)),
+                ("window", 0, lambda positions: dict(sliding=24)),
+                ("ring", 24, lambda positions: {}))
+
+    def ring(self, dtype, window):
+        extra = dict(sliding=window, span=160, positions=1024) if window else {}
+        return self.kv.pool([0], 1, R + P, 4096, self.device(), dtype, page=16, value_dim=0, **extra)
+
+    def test_steps_with_lists_and_windows_match_float64_on_every_reader(self):
+        for dtype in ("bf16", "fp8:row", "fp32"):
+            for name, window, given in self.forms():
+                pool = self.ring(dtype, window)
+                for s in "ab":
+                    pool.open(s)
+                for i, rows in enumerate(([("a", 0, 100, PREFILL), ("b", 0, 30, PREFILL)],
+                                          [("a", 100, 1, DECODE), ("b", 30, 5, DECODE)],
+                                          [("a", 101, 70, PREFILL), ("b", 35, 1, DECODE)])):
+                    batch = StepBatch.build(rows, self.device())
+                    self.write(pool, batch)
+                    q, extra = self.queries(batch.tokens, 10 + i), given(batch.positions_t.tolist())
+                    out, _ = self.attention.forward(0, q, pool, batch, scale=SCALE, lse=True, latent=R, **extra)
+                    want = self.reference(pool, batch, q.to(self.torch.bfloat16 if dtype != "fp32" else q.dtype),
+                                          sliding=24 if name != "lists" else 0, blocks=extra.get("blocks"))
+                    self.assertLess(float((out.double() - want).abs().max()), 1.5e-2, (dtype, name, i))
+                    for sequence, _, count, position in (batch.row(r) for r in range(batch.rows)):
+                        pool.keep(sequence, position + count)
+
+    def test_lists_and_windows_have_the_steps_bits_in_a_round_and_the_decodes_in_a_prompt(self):
+        """A captured round's column is the step's decode of the token, and with prompt_reader decode a prompt row's
+        token too."""
+        torch = self.torch
+        decode = self.assemble(USE, options={"prompt_reader": "decode"})["attention"]
+        q, device = self.queries(150, 51), self.device()
+        for dtype in ("bf16", "fp8:row"):
+            for name, window, given in self.forms():
+                pool, steps = self.ring(dtype, window), []
+                pool.open("a")
+                self.write(pool, StepBatch.build([("a", 0, 140, PREFILL)], device))
+                pool.keep("a", 140)
+                for c in range(4):
+                    batch = StepBatch.build([("a", 140 + c, 1, DECODE)], device)
+                    self.write(pool, batch)
+                    steps.append(self.attention.forward(0, q[140 + c:141 + c], pool, batch, scale=SCALE, latent=R,
+                                                        **given([140 + c])))
+                    pool.keep("a", 141 + c)
+                pool.keep("a", 140)
+                pool.bind(0, "a", 200)
+                batch = RoundBatch(1, 3, device)
+                batch.fill(1, 3, torch.tensor([140], device=device), torch.zeros(1, 4, dtype=torch.int64, device=device))
+                self.write(pool, batch)
+                out = self.attention.forward(0, q[140:144], pool, batch, scale=SCALE, latent=R,
+                                             **given(list(range(140, 144))))
+                self.assertTrue(torch.equal(out, torch.cat(steps)), (dtype, name))
+                other = self.ring(dtype, window)
+                other.open("a")
+                batch = StepBatch.build([("a", 0, 150, PREFILL)], device)
+                self.write(other, batch)
+                prompt = decode.forward(0, q, other, batch, scale=SCALE, latent=R, **given(list(range(150))))
+                self.assertTrue(torch.equal(prompt[140:144], torch.cat(steps)), (dtype, name))
 
     def test_what_latent_attention_cannot_read_is_refused(self):
         pool = self.kv.pool([0], 2, 64, 256, self.device(), "bf16", page=16)

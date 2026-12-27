@@ -35,8 +35,8 @@ def build_core_extensions():
     """Builds the extensions on a thread of their own, beside the kernels a first start builds
     (crit_plugins.kernels.prebuild), so the first round does not wait for them; core_extension then finds them built.
     The thread and its compilers run at the lowest priority (Linux: a thread's own): the round needs them once the
-    weights are loaded, and the kernels the weights wait for have the CPU first. Returns the thread."""
-    import threading
+    weights are loaded, and the kernels the weights wait for have the CPU first. Returns its Future."""
+    from .host import current
 
     def build():
         if hasattr(os, "nice"):
@@ -49,6 +49,4 @@ def build_core_extensions():
                 core_extension(name)
             except Exception:  # noqa: BLE001 - the round that asks for it builds it again and says why
                 _BUILT.pop(name, None)
-    thread = threading.Thread(target=build, name="crit-core-extensions", daemon=True)
-    thread.start()
-    return thread
+    return current().background("crit", "core-extensions").once(build)

@@ -180,7 +180,7 @@ class ProductTests(unittest.TestCase):
     def test_real_inference_entries_are_generic_local_implementations(self):
         self.assertEqual(store.check(), [])
         entries = store.load()["entries"]
-        self.assertEqual(len(entries), 29)
+        self.assertEqual(len(entries), 22)
         for entry in entries:
             self.assertNotIn("donors", entry)
             self.assertNotIn("code_locations", entry)
@@ -189,18 +189,18 @@ class ProductTests(unittest.TestCase):
 
     def test_cli_queries_only_the_current_product(self):
         result = subprocess.run([sys.executable, "-B", LAUNCHER, "inference", "show",
-                                 "expert-residency", "--json"], capture_output=True, timeout=20, check=True)
+                                 "expert-offload", "--json"], capture_output=True, timeout=20, check=True)
         entry = json.loads(result.stdout)
-        self.assertEqual(entry["id"], "expert-residency")
-        self.assertIn("ExpertCache", entry["symbols"])
+        self.assertEqual(entry["id"], "expert-offload")
+        self.assertIn("ExpertOffload", entry["symbols"])
         shown = subprocess.run([sys.executable, "-B", LAUNCHER, "inference", "show",
-                                "expert-residency"], capture_output=True, text=True, timeout=20, check=True)
+                                "expert-offload"], capture_output=True, text=True, timeout=20, check=True)
         self.assertIn("Engine supplies:", shown.stdout)
         self.assertIn(entry["agent_guidance"]["provides"][0], shown.stdout)
         self.assertIn(entry["agent_guidance"]["engine_supplies"][0], shown.stdout)
         self.assertIn(entry["path"], shown.stdout)
         self.assertIn("Plugins (crit plugins add ENGINE/plugins ID copies one into an engine):\n"
-                      "  expert-residency (this technique): ", shown.stdout)
+                      "  expert-offload (this technique): ", shown.stdout)
         searched = subprocess.run([sys.executable, "-B", LAUNCHER, "inference", "search",
                                    "state reconciliation", "--json"], capture_output=True, timeout=20, check=True)
         self.assertIn("mtp-decode", [item["id"] for item in json.loads(searched.stdout)])

@@ -12,10 +12,8 @@
       "inference/core/python/crit_plugins/rounds.py": 1
     },
     "expert-offload": {
+      "inference/core/contracts/CONTRACTS.json": 1,
       "inference/core/python/crit_plugins/memory.py": 3
-    },
-    "expert-residency": {
-      "inference/core/contracts/CONTRACTS.json": 1
     },
     "grouped-experts": {
       "inference/core/python/crit_plugins/kernels.py": 2

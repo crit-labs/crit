@@ -2,7 +2,7 @@
   "schema": "crit-plugin-v1",
   "id": "expert-offload",
   "title": "Routed experts of any size against the device: placed, cached and computed by a decision tree",
-  "description": "One plugin for a mixture of experts larger than the device. The model plugin calls the experts slot as for experts that fit: begin(layers, experts, format, hidden, inter, device_bytes) once, load() per expert, open() after its own pools, forward(layer, x, ids, weights, rows=None, prompt=None) per routed layer. The plugin decides the tier (every expert on the device; a mapped bundle store in host memory behind a device expert cache in every byte left; a store file on disk read on the host when host memory does not hold them), who computes a miss (the CPU tier in the device's bits, while the link copies the missed expert into the cache beside the round so it serves from the next one, in the slot of the expert routed longest ago; or, where the CPU tier cannot compute them, every miss copied over the link before its layer reads it, with the device's rows in the kernel's tensor arithmetic), and how prompt chunks run (their misses staged through the cache's ring). Its facts say what it decided and why; its telemetry carries a one-line diagnosis. Experts a GGUF checkpoint stores (format gguf: each layer's formats as the file has them, IQ1_S to Q8_0, Q2_0 included) are cached and streamed as their stored bytes and computed by crit's gguf-rows kernel in the slots they are in; the CPU tier computes their misses in gguf-rows' declared order on the host (in torch, outside a capture). Inside it: device-expert-cache's ExpertCache, expert-tensors' BundleStore, host-expert-tier's CpuTier and heterogeneous-expert-dispatch's DeviceDispatch, grouped-experts' kernel.",
+  "description": "One plugin for a mixture of experts larger than the device. The model plugin calls the experts slot as for experts that fit: begin(layers, experts, format, hidden, inter, device_bytes) once, load() per expert, open() after its own pools, forward(layer, x, ids, weights, rows=None, prompt=None) per routed layer. The plugin decides the tier (every expert on the device; a mapped bundle store in host memory behind a device expert cache in every byte left; a store file on disk read on the host when host memory does not hold them), who computes a miss (the CPU tier in the device's bits, while the link copies the missed expert into the cache beside the round so it serves from the next one, in the slot of the expert routed longest ago; or, where the CPU tier cannot compute them, every miss copied over the link before its layer reads it, with the device's rows in the kernel's tensor arithmetic), and how prompt chunks run (their misses staged through the cache's ring). Its facts say what it decided and why; its telemetry carries a one-line diagnosis. Experts a GGUF checkpoint stores (format gguf: each layer's formats as the file has them, IQ1_S to Q8_0, Q2_0 included) are cached and streamed as their stored bytes and computed by crit's gguf-rows kernel in the slots they are in; the CPU tier computes their misses in gguf-rows' declared order on the host (in torch, outside a capture). It owns the whole job: the bundle store, the device cache and its residency, the prompt ring, the CPU tier and its joins inside the stream; the rows are grouped-experts' kernel's.",
   "fills": [
     "experts"
   ],
@@ -30,18 +30,15 @@
   ],
   "sources": {
     "offload": "code",
-    "cache": "../device-expert-cache/code",
-    "dispatch": "../heterogeneous-expert-dispatch/code",
-    "tier": "../host-expert-tier/code",
     "arithmetic": "../host-expert-arithmetic/code",
     "quantized": "../../projections/quantized-projections/code",
     "grouped": "../grouped-experts/code",
-    "prefill": "../expert-streamed-prefill/code"
+    "reference": "../experts-reference/code"
   },
   "kernels": [
     {
       "name": "cpu-routes",
-      "fallback": "heterogeneous-expert-dispatch's host path: the CPU tier served outside the stream (not capture-safe)"
+      "fallback": "the host path: the CPU tier served outside the stream (not capture-safe)"
     },
     {
       "name": "grouped-experts",
@@ -53,7 +50,7 @@
     },
     {
       "name": "expert-directory",
-      "fallback": "the device cache's torch ops (device-expert-cache's device_directory.py): the same rule, slower"
+      "fallback": "the device cache's torch ops (device_directory.py): the same rule, slower; the disk tier's misses are read on the host between steps (not capture-safe)"
     }
   ],
   "entry": "plugin.py:create",
@@ -95,7 +92,7 @@
         "recent",
         "expected"
       ],
-      "description": "recent policy: the slots a round's misses take. recent: those whose expert was routed longest ago; expected: those whose expert is least likely to be routed again, by each layer's measured rate at the expert's place in its history order (device-expert-cache's victims option)"
+      "description": "recent policy: the slots a round's misses take. recent: those whose expert was routed longest ago; expected: those whose expert is least likely to be routed again, by each layer's measured rate at the expert's place in its history order"
     },
     "keep_routes": {
       "type": "int",
@@ -163,7 +160,7 @@
       "type": "int",
       "default": -1,
       "min": -1,
-      "description": "the disk tier's host tier: host memory that keeps the experts the device cache evicts, each expert held once (in a cache slot or here), with the store file read past the OS's page cache at a queue depth. -1: what host memory has free beside ram_headroom_mib when begin() runs; 0: none, the page cache holds what was read"
+      "description": "the disk tier's host tier: host memory that keeps the experts the device cache evicts, each expert held once (in a cache slot or here), with the store file read past the OS's page cache at a queue depth. -1: what host memory has free beside ram_headroom_mib when begin() runs; 0: none, the page cache holds what was read. Decode rounds are captured where it holds at least one layer's experts"
     },
     "store_dir": {
       "type": "str",
@@ -178,7 +175,7 @@
     "profile": {
       "type": "str",
       "default": "",
-      "description": "a residency profile in the package (device-expert-cache's residency_profile.py, or a routing profile save_profile() wrote) the cache starts from when no profile_save file exists yet"
+      "description": "a residency profile in the package (built by residency_profile.py, or a routing profile save_profile() wrote) the cache starts from when no profile_save file exists yet"
     },
     "pinned": {
       "type": "float",

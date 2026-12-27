@@ -76,8 +76,7 @@
     }
   },
   "sources": {
-    "table": "code",
-    "memory": "../../experts/device-expert-cache/code"
+    "table": "code"
   },
   "entry": "plugin.py:create",
   "devices": [

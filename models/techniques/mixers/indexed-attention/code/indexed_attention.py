@@ -2,6 +2,9 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source `indexed_attention`
 and composes the block indexed-attention a layout names (README.md)."""
+from crit_plugins.arithmetic import ALONE, CALL, kept
+from crit_plugins.fused import kernel_bits
+
 from ..template.blocks import _tensor
 from ..attention.attention import Attention
 
@@ -104,6 +107,12 @@ class IndexedAttention(Attention):
         self.index_q_norm = _tensor(m, ip + "q_layernorm.weight").float()
         self.index_k_norm = _tensor(m, ip + "k_layernorm.weight").float()
         self.index = "index" if self.pool == "kv" else f"{self.pool}-index"
+        self._selection()
+
+    def _selection(self):
+        """What choosing blocks takes, once the layer has its index pool, heads, dim, block and top: the kernel where
+        it takes the indexer's shape, and the plans' constants."""
+        m = self.m
         self.index_scale = self.index_dim ** -0.5
         self.kernel = m.kernel("sparse-indexer") if self._kernel_shape() else None
         # A kernel package with own_block also scores without weights (every head's 1: no tensor of ones a call).
@@ -244,9 +253,10 @@ class IndexedAttention(Attention):
     def _pooled(self, pool, plan, raw):
         """The blocks' sums of _write_index in one launch of the kernel's pooled_keys (the earlier rows read where the
         pool stores them, the own rows as the projection gave them: no gathered copy, no stack), where that is the
-        norms' stream_sum of the stack bit for bit: the norms plugin's stream_sum the kernel core's (its fusable,
-        crit_plugins.fused) and the pool's rows the raw keys as written (its store in raw's dtype). Else None."""
-        if self._pooled_keys is None or self.block < 2 or "stream_sum" not in getattr(self.m.norms, "fusable", ()):
+        norms' stream_sum of the stack bit for bit: the norms plugin's stream_sum the kernel core's
+        (crit_plugins.fused.kernel_bits) and the pool's rows the raw keys as written (its store in raw's dtype). Else
+        None."""
+        if self._pooled_keys is None or self.block < 2 or not kernel_bits(self.m.norms, "stream_sum"):
             return None
         store = pool.layer_pages(self.layer)[0]
         if store.dtype != raw.dtype or store.shape[-1] != self.index_dim:
@@ -289,10 +299,18 @@ class IndexedAttention(Attention):
             return None
         return self.m.torch.ones(tokens, self.index_heads, dtype=self.m.torch.float32, device=device)
 
-    def _scores(self, q, keys):
+    def _store(self, pool):
+        """The pool's index keys in place for the kernel, [rows][dim]."""
+        return pool.layer_pages(self.layer)[0].view(-1, self.index_dim)
+
+    def _keys(self, pool, slots):
+        """The index keys at `slots`, [..., dim]."""
+        return pool.rows_at(self.layer, slots)[0].view(*slots.shape, self.index_dim)
+
+    def _scores(self, q, keys, weights=None):
         """FP32 [tokens][blocks]: each token's scores of `keys` ([blocks][dim], or [rows][blocks][dim] for a round's
-        rows of equal token counts), a token at a time and its heads summed in order, so a token's scores are its
-        own."""
+        rows of equal token counts), a token at a time and its heads summed in order, each times the token's weight
+        of it where it has weights ([tokens][heads]), so a token's scores are its own."""
         torch = self.m.torch
         tokens = q.shape[0]
         run = tokens // keys.shape[0] if keys.dim() == 3 else 0
@@ -300,31 +318,34 @@ class IndexedAttention(Attention):
         out = []
         for t in range(tokens):
             found = torch.relu(q[t] @ (keys[t // run] if run else keys).transpose(0, 1))
-            total = found[0]
+            total = found[0] if weights is None else found[0] * weights[t, 0]
             for head in range(1, found.shape[0]):
-                total = total + found[head]
+                total = total + (found[head] if weights is None else found[head] * weights[t, head])
             out.append(total * self.index_scale)
         return torch.stack(out)
 
-    def _select(self, q, ctx):
-        """The block list of every token of the step ([tokens][top + 1] int32)."""
+    def _select(self, q, ctx, weights=None):
+        """The block list of every token of the step ([tokens][top + 1] int32); weights: FP32 [tokens][heads], each
+        token's weights of its heads' scores (None: every one 1)."""
         from crit_plugins.device import topk_blocks
         m, torch, size = self.m, self.m.torch, self.block
         pool, plan, p = m.pools[self.index], self._plan(ctx), ctx.positions
-        store = pool.layer_pages(self.layer)[0].view(-1, self.index_dim) if self.kernel is not None else None
+        store = self._store(pool) if self.kernel is not None else None
+        if self.kernel is not None and weights is None:
+            weights = self._ones(q.shape[0], q.device)
+        of = lambda first, end: None if weights is None else weights[first:end].contiguous()  # noqa: E731
         if ctx.batch.round:
             if self.kernel is not None:
-                scores = self.kernel.scores(q.contiguous(), store, self._ones(q.shape[0], q.device), plan.ends,
+                scores = self.kernel.scores(q.contiguous(), store, weights, plan.ends,
                                             slots=plan.keys, past=False)
                 return self._picked(self.kernel.topk(scores, plan.ends, self.top, **self._own("topk", p)), p,
                                     "topk")
-            keys, _ = pool.rows_at(self.layer, plan.keys)
-            return topk_blocks(self._scores(q, keys.view(*plan.keys.shape, self.index_dim)), self.top, p, size)
+            return topk_blocks(self._scores(q, self._keys(pool, plan.keys), weights), self.top, p, size)
         if ctx.batch.prompt:   # a captured chunk: every block the pool holds, a token's own the ones before it
             if self.kernel is None:
                 raise RuntimeError("model-template: a captured prompt chunk's blocks are scored by crit's kernel "
                                    "sparse-indexer, which this indexer's shape or device does not take")
-            picked = self.kernel.select(q.contiguous(), store, self._ones(q.shape[0], q.device), plan.ends, self.top,
+            picked = self.kernel.select(q.contiguous(), store, weights, plan.ends, self.top,
                                         slots=plan.keys, workspace=self._workspace(q.device, int(plan.keys.shape[0])),
                                         **self._own("select", p))
             return self._picked(picked, p, "select")
@@ -336,20 +357,20 @@ class IndexedAttention(Attention):
                 found.append(topk_blocks(zeros, self.top, positions, size))
             elif self.kernel is not None:
                 ends = ((positions + 1) // size).to(torch.int32)
-                picked = self.kernel.select(q[first:end].contiguous(), store, self._ones(end - first, q.device), ends,
+                picked = self.kernel.select(q[first:end].contiguous(), store, of(first, end), ends,
                                             self.top, slots=slots,
                                             workspace=self._workspace(q.device, int(slots.shape[0])),
                                             **self._own("select", positions))
                 found.append(self._picked(picked, positions, "select"))
             else:
-                keys, _ = pool.rows_at(self.layer, slots)
-                keys = keys.view(slots.shape[0], self.index_dim)
+                keys = self._keys(pool, slots)
                 # a token's scores and the choice's keys of them are 12 bytes a block: tokens in groups within the
                 # bound, each token's choice its own whatever its group
                 group = max(1, self.score_bytes // (12 * slots.shape[0]))
                 for at in range(first, end, group):
                     stop = min(at + group, end)
-                    found.append(topk_blocks(self._scores(q[at:stop], keys), self.top, p[at:stop], size))
+                    found.append(topk_blocks(self._scores(q[at:stop], keys, of(at, stop)), self.top, p[at:stop],
+                                             size))
         return found[0] if len(found) == 1 else torch.cat(found)
 
     def exactness(self):
@@ -358,15 +379,15 @@ class IndexedAttention(Attention):
         otherwise follow how many the row holds (a verify window's, a round's, a prompt chunk's): repeatable. A
         layer that never passes the budget selects nothing: None."""
         if not self.sparse:
-            return {"decode": None, "prompt": None}
+            return kept()
         if self.kernel is not None or self.full_scores:
             # an attention plugin that reads the blocks neighbouring prompt tokens list once for all of them: a prompt
             # row's sums then follow the lists beside it
             shares = getattr(self.m.attention, "shares_prompt_blocks", None)
             shared = shares is not None and shares(self.m.pools[self.pool], self.heads,
                                                   self.m.torch.bfloat16)
-            return {"decode": "row-exact", "prompt": "repeatable" if shared else "exact"}
-        return {"decode": "repeatable", "prompt": "repeatable"}
+            return kept(ALONE, CALL if shared else ALONE)
+        return kept(CALL, CALL)
 
     def write(self, h, ctx):
         q, gate = super().write(h, ctx)

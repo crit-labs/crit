@@ -1,5 +1,5 @@
 """crit's kernel cpu-routes on its own, over a slot in pinned host memory (the host's handoffs are Core's, whose own
-tests and heterogeneous-expert-dispatch's run the full join): a post lists the CPU tier's routes (slot -2) in route
+tests and expert-offload's run the full join): a post lists the CPU tier's routes (slot -2) in route
 order with their expert keys, their tokens in first-use order and those tokens' rows rounded to BF16, raises ready
 and counts the job; a post without CPU routes answers the slot itself (skipped) and its scatter writes nothing; a
 scatter copies a served slot's rows into the routes' rows and NaN rows where the CPU failed. A captured post and

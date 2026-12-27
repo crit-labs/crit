@@ -14,7 +14,7 @@
     },
     {
       "id": "latent-attention",
-      "what": "multi-head latent attention in its absorbed form: every query head of a token over one cached row a position it sees (a latent of rank R and a rotary key of width P shared by every head), the latent the value too, the output in the latent space; with sinks one more position with no value a head",
+      "what": "multi-head latent attention in its absorbed form: every query head of a token over one cached row a position it sees (a latent of rank R and a rotary key of width P shared by every head), the latent the value too, the output in the latent space; with sinks one more position with no value a head; the positions a token sees may be a sliding window or its listed KV blocks",
       "reference": {
         "path": "inference/techniques/attention/attention-state/code/latent_attention.py",
         "symbol": "latent_attention"

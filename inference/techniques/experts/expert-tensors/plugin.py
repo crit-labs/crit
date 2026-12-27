@@ -1,6 +1,6 @@
 """Expert weights in the expert_source slot, held as given: the store every experts plugin is compared on. Its bundle
-store (the "experts:store" extension) is device-expert-cache's BundleStore: bundles in host memory the device reads."""
-from .cache import expert_store
+store (the "experts:store" extension) is expert-offload's BundleStore: bundles in host memory the device reads."""
+from .offload import expert_store
 
 
 def check_expert(gate_up, down):

@@ -267,7 +267,7 @@ def quantize(x, kind, global_scale=1.0, block=32):
 def expert_rows(x, gate_up, down, weights="e2m1x2", factor=0.25, input_kind="e2m1x2", input_global=1.0,
                 inter_kind="e2m1x2", inter_global=1.0, block=32, gated=True):
     """One expert's unweighted outputs for token rows x [T][H] FP32: gate_up / down are (codes, scales, inverse) as a
-    bundle stores them; host-expert-tier's composition (inputs quantized, gate/up rows, declared SwiGLU, the intermediate
+    bundle stores them; expert-offload's CPU tier's composition (inputs quantized, gate/up rows, declared SwiGLU, the intermediate
     quantized, down rows), each row's post factor * inverse. gated False: an ungated relu2 block, gate_up its up rows
     alone and the intermediate relu(u) * u (one rounding)."""
     inter = gate_up[0].shape[0] // (2 if gated else 1)

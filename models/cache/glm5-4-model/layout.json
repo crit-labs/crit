@@ -1,0 +1,14 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 0.0,
+  "defaults": {"scoring_func": "sigmoid", "group_score_top": 2, "norm_topk_prob": true, "rope_interleave": true},
+  "loop": {"block": "damp", "gates": "loop_damp_gates.",
+           "later": {"indexed_attention": {"window": "loop_swa_window"}},
+           "requires": {"rope_interleave": true, "indexer_rope_interleave": true, "scoring_func": "sigmoid",
+                        "position_embedding_type": "mrope-interleave"}},
+  "mixers": {
+    "indexed_attention": {"block": "token-indexed-latent-attention", "prefix": "self_attn."},
+    "full_attention": {"block": "token-indexed-latent-attention", "prefix": "self_attn."}
+  },
+  "ffn": {"block": "auto", "prefix": "mlp."}
+}

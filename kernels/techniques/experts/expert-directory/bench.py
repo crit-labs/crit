@@ -5,7 +5,7 @@ has no such mapping, from device memory). The link bounds the fill: on an RTX 50
 blocks or more and every load width copies at 26 GB/s, the copy engine's rate from the same memory (README). Copy i
 goes to slot i, listed last first, from host bundle i % HOST_KEYS (a function of i alone), so a row's bytes do not
 depend on the rows beside it and the host store stays small. The plan's decisions are device_cache.LayerDirectory's,
-which device-expert-cache's tests check plan for plan against its host twin."""
+which expert-offload's tests check plan for plan against its host twin."""
 import ctypes
 import os
 
