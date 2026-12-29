@@ -248,6 +248,53 @@ class CommandTests(Fixture):
         self.assertEqual(code, 1)
         self.assertIn("--replace", err)
 
+    def test_another_engines_routes_join_as_they_are(self):
+        from crit.measurements import FOLDER, MeasurementStore, measurement_key
+        store = self.root / "store"
+        drafter = checkpoint(store / "models" / "drafter", "a companion drafter")
+        inside = checkpoint(store / "models" / "one", "first synthetic model")
+        pulled = Engine.create(store / "hub" / "pulled", "hub/pulled", GPU)
+        first = pulled.add(self.one, "one@BF16", **self.route("one@BF16", inside), gpu=GPU, label="pulled",
+                           drafters=[{"repository": "x/drafter", "path": str(drafter)}],
+                           origin={"kind": "pull", "package_sha256": "a" * 64})
+        pulled.add(self.two, "two@BF16", **self.route("two@BF16", self.model_two), gpu=GPU)
+        MeasurementStore(pulled.folder / FOLDER).record(
+            measurement_key("eval", {"package_sha256": "a" * 64}, GPU, "c" * 64, {"crit_eval": "x"}),
+            result={"path": "x.json", "sha256": "0" * 64})
+        code, taken, err = self.run_command("add", "someone/grown", "--from", "hub/pulled")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((taken["routes"], taken["default"]), (["one@BF16", "two@BF16"], "one@BF16"))
+        self.assertEqual(taken["taken"][0]["measurements"], {"eval": 1})
+        engine = Engine(taken["folder"])
+        route = engine.route("one@BF16")
+        for field in ("digest", "checkpoint", "limits", "drafters", "label"):
+            self.assertEqual(route[field], first[field], field)
+        self.assertEqual(route["origin"], {**first["origin"], "taken_from": {"engine": "hub/pulled", "route": "one@BF16"}})
+        self.assertEqual(engine.serving("one@BF16")["drafters"], [str(drafter)])
+        # From an engine in another store, the checkpoint and drafter are named where they lie.
+        away = Engine.create(self.root / "away" / "someone" / "else", "someone/else", GPU)
+        away.take(pulled, ["one@BF16"], as_model="uno@BF16", name="fast")
+        self.assertEqual(away.route_keys(), ["uno@BF16:fast"])
+        self.assertEqual(away.serving("uno@BF16:fast")["model_path"], str(inside))
+        self.assertEqual(away.route("uno@BF16:fast")["drafters"][0]["path"], str(drafter))
+        # A checkpoint the engine serves already is read where it has it, whatever folder the other engine names.
+        copy = checkpoint(self.root / "elsewhere" / "one", "first synthetic model")
+        run = Engine.create(self.root / "away" / "someone" / "run", "someone/run", GPU)
+        run.add(self.two, "one@BF16", **self.route("one@BF16", copy), gpu=GPU)
+        engine.take(run, name="tuned")
+        self.assertEqual(engine.serving("one@BF16:tuned")["model_path"], str(inside))
+        engine.remove("one@BF16:tuned")
+        # A route the engine has is refused before any other joins.
+        three = Engine.create(store / "hub" / "three", "hub/three", GPU)
+        three.add(self.one, "a@BF16", **self.route("a@BF16", self.model_one), gpu=GPU)
+        three.add(self.one, "two@BF16", **self.route("two@BF16", self.model_two), gpu=GPU)
+        code, _, err = self.run_command("add", "someone/grown", "--from", "hub/three")
+        self.assertEqual(code, 1)
+        self.assertIn("has a route for two@BF16 already", err)
+        self.assertEqual(engine.route_keys(), ["one@BF16", "two@BF16"])
+        code, taken, err = self.run_command("add", "someone/grown", "--from", "hub/three", "--only", "two@BF16", "--replace")
+        self.assertEqual((code, taken and taken["taken"][0]["digest"]), (0, package_digest(self.one)), err)
+
     def test_a_package_folder_is_never_made_an_engine(self):
         code, _, err = self.run_command("add", str(self.one), "--package", str(self.two), "--model",
                                         str(self.model_two), "--context", "2048")
@@ -411,6 +458,19 @@ class PortTests(Fixture):
         self.assertEqual(own["base"]["route"], "one@BF16", "without a device, the route of the engine's own GPU")
         other = describe_onto("someone/grown", engine.folder, {"model_path": str(self.root / "three@BF16")})
         self.assertEqual((other["base"]["route"], other.get("own")), ("two@BF16", None))
+
+    def test_a_routes_checkpoint_is_found_by_its_files_under_any_folder_name(self):
+        """A pulled route records its store's folder; the run names the user's own copy (a revision's hash, say). The
+        same files are the route's model, the unnamed route before a named one; other weights of its shape are not."""
+        from crit.run.onto import describe_onto
+        engine = self.grown()
+        engine.add(self.two, "one@BF16", name="exact", **self.route("one@BF16", self.model_one), gpu=GPU)
+        copy = checkpoint(self.root / "f0b7c9e7", "first synthetic model")
+        own = describe_onto("someone/grown", engine.folder, {"model_path": str(copy)})
+        self.assertEqual((own["base"]["route"], own.get("own")), ("one@BF16", True))
+        finetune = checkpoint(self.root / "finetune", "First synthetic model")
+        other = describe_onto("someone/grown", engine.folder, {"model_path": str(finetune)})
+        self.assertIsNone(other.get("own"))
 
 
 class StatusTests(Fixture):
@@ -798,9 +858,12 @@ class CandidateRouteTests(ServeFixture, unittest.TestCase):
         self.assertEqual(opened["outcome"], "open", "sealed and eligible, not selected yet")
         self.assertTrue(opened["next"].endswith(f"select --candidate {self.b}"), opened["next"])
         self.store.select(self.run_id, self.b)
+        drafter = [{"path": str(self.root / "drafter")}]
+        write_json(engine._route_file(route), {**engine.route(route), "drafters": drafter})
         result = routing_finish(engine, route, self.root / "runs")
         self.assertEqual((result["outcome"], result["replaced"]), ("replaced", before))
         moved = engine.route(route)
+        self.assertEqual(moved["drafters"], drafter, "an upgrade reads the route's drafter where the route did")
         self.assertEqual((moved["origin"]["candidate_id"], moved["replaces"]), (self.b, before))
         self.assertEqual(moved["origin"]["improved_from"],
                          [{"plugin": "plugins/toy-sampler", "route": "two@BF16", "version": "v" * 64}])
@@ -822,6 +885,35 @@ class CandidateRouteTests(ServeFixture, unittest.TestCase):
                               ({"plan_id": None, "route": "other"}, [])):
             with self.subTest(started=started):
                 self.assertEqual(improve.candidates(run, started), made)
+
+    def test_a_route_reads_its_drafter_where_add_says_and_keeps_its_digest(self):
+        from crit.engine import sources
+        made, built, lasting, other = (self.root / name for name in ("drafting", "session", "lasting", "other-drafter"))
+        for folder, weights in ((built, b"w"), (lasting, b"w"), (other, b"x")):
+            folder.mkdir()
+            (folder / "config.json").write_text("{}", encoding="utf-8")
+            (folder / "model.safetensors").write_bytes(weights)
+        package(made)
+        self.assertEqual(sources.drafters(made), [])
+        with self.assertRaisesRegex(ValueError, "no companion drafter"):
+            sources.drafters(made, lasting)
+        configuration = read_json(made / "configuration.json")
+        configuration["plugins"].setdefault("options", {})["toy-model"] = {"draft_folder": str(built)}
+        (made / "configuration.json").write_text(json.dumps(configuration), encoding="utf-8")
+        self.assertEqual(sources.drafters(made), [{"path": str(built)}])
+        with self.assertRaisesRegex(ValueError, "another drafter"):
+            sources.drafters(made, other)
+        model = checkpoint(self.root / "models" / "drafted", "a drafted model")
+        engine = Engine.create(self.root / "store" / "someone" / "drafted", "someone/drafted", GPU)
+        kept = {"checkpoint": {"model": "d@BF16", "path": str(model), "files": inventory(model)}, "gpu": GPU,
+                "limits": {"kv_tokens": 4096, "vram_headroom_bytes": 1 << 30, "ram_headroom_bytes": 1 << 30}}
+        first = engine.add(made, "d@BF16", drafters=sources.drafters(made), **kept)
+        moved = engine.add(made, "d@BF16", drafters=sources.drafters(made, lasting), replace=True, **kept)
+        self.assertEqual(moved["digest"], first["digest"])
+        shutil.rmtree(built)
+        served = engine.serving("d@BF16")
+        self.assertEqual(served["drafters"], [str(lasting.resolve())])
+        self.assertEqual(served["configuration"]["plugins"]["options"]["toy-model"]["draft_folder"], str(lasting.resolve()))
 
     def test_the_runs_compiled_kernels_join_the_route(self):
         # crit plugins compile PACKAGE --out RUN_ROOT/compiled writes them beside a sealed package, which stays as it

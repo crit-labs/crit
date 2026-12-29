@@ -204,7 +204,7 @@ def _added_and_normed(plan, at, launch, given):
     """A row added to the streams, then the streams' norm: one call. It combines an experts block's routes itself where
     the row is theirs and the experts hand them over."""
     program, streams = plan.program, given["x"]
-    if type(streams) is not Value or given["residual"] is not None:
+    if type(streams) is not Value or given["residual"] is not None or given["bias"] is not None:
         return
     first = next((i for i in range(at - 1, -1, -1) if plan.launches[i] is not None
                   and (plan.launches[i].writes or plan.launches[i].reads(streams._cell))), None)

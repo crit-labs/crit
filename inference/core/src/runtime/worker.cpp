@@ -123,7 +123,7 @@ void Engine::Impl::run() noexcept {
             if(stopping && !busy) return;
             if(!busy) wakeup->cv.wait(lock,[&]{return stopping || !waiting.empty();});
             // A deferred admission is asked again; a cancellation wakes the worker.
-            else wakeup->cv.wait_until(lock,Clock::now()+std::chrono::milliseconds(1),[&]{return wakeup->changed;});
+            else wakeup->cv.wait_for(lock,std::chrono::milliseconds(1),[&]{return wakeup->changed;});
         }
     } catch(...) { failure=std::current_exception(); }
     // Outside the handler, so the worker's only reference to the error is the one fail() hands on.

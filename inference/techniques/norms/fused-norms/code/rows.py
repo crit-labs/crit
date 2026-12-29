@@ -5,25 +5,26 @@ of floats: a token's hidden row, or one head (or one residual stream) of one tok
 own. Everything is computed in double precision from the inputs as given; the only rounding the contract itself
 names is the rotary angle, which is an FP32 product (below), as the checkpoints' reference code computes it.
 
-- rms_norm_rows(rows, weight, eps, offset=0.0, residual=None): y = x / sqrt(mean(x^2) + eps) * (offset + weight),
+- rms_norm_rows(rows, weight, eps, offset=0.0, residual=None, bias=None): y = x / sqrt(mean(x^2) + eps) * (offset + weight),
   where x is the row, or residual + row when residual rows are given (then (y, sums) is returned, sums the x rows).
   weight: one row of the rows' width, a list of G such rows (row i of the rows takes weight row i % G: the rows of G
   heads or streams in token order, each group its own weight), or None (the normalized rows). offset: families that
-  store weight - 1 (a zero-centred weight) use 1.
-- gated_rms_norm_rows(rows, gates, weight, eps, offset=0.0, activation="silu"): rms_norm_rows(rows, weight, eps,
-  offset) times activation(gate) element by element (silu or sigmoid), as gated linear-attention outputs do.
+  store weight - 1 (a zero-centred weight) use 1. bias: a row added to every result (an adaptive norm's shift).
+- gated_rms_norm_rows(rows, gates, weight, eps, offset=0.0, activation="silu", first=False): rms_norm_rows(rows, weight,
+  eps, offset) times activation(gate) element by element (silu or sigmoid), as gated linear-attention outputs do; first:
+  the norm of the gated rows, rms_norm_rows(rows * silu(gate), weight, eps, offset).
 - rope_rows(rows, positions, freqs, rotary_dim=None, style="half", scale=1.0): each row (one head) at its position,
   its first rotary_dim values rotated in pairs and the rest passed through. freqs: rotary_dim / 2 inverse
   frequencies (the angle of pair j is fp32(fp32(position) * fp32(freqs[j]))), or a table of rows indexed by position,
   each [cos of every pair, then sin of every pair] (rotary_dim values). style "half": pair (j, j + rotary_dim / 2)
   (rotate_half); "interleaved": pair (2j, 2j + 1). scale multiplies cos and sin (an attention factor).
 - act_mul_rows(gates, values, activation): activation(gate) * value element by element: silu, gelu (exact, erf),
-  gelu_tanh (the tanh approximation) or sigmoid.
+  gelu_tanh (the tanh approximation), sigmoid or relu (relu_square is a row by itself: relu(x) * x).
 - l2_norm_rows(rows, eps=1e-6): x / sqrt(sum(x^2) + eps).
 - stream_sum_rows(streams, gates=None, activation="none", scale=1.0): per token (streams[t]: its S rows),
   scale * the sum over its streams, in stream order, of activation(gate) * row: gates[t] S rows of gates (one per
   value) or S numbers (one per stream), None for the plain sum; activation none (the gate itself) or any of
-  act_mul_rows'. Several residual streams mixed into one row.
+  silu, gelu, gelu_tanh and sigmoid. Several residual streams mixed into one row.
 - stream_add_rows(streams, rows, weights=None): per token, every stream s plus weights[t][s] * rows[t] (1 without
   weights): one row added into every residual stream. Returns the new streams.
 - softplus_decay_rows(rows, bias, rate, gates=None): -rate[i] * softplus(x[i] + bias[i]) for each value of each row
@@ -33,9 +34,9 @@ names is the rotary angle, which is an FP32 product (below), as the checkpoints'
 import math
 import struct
 
-ACTIVATIONS = ("silu", "gelu", "gelu_tanh", "sigmoid")
+STREAM_GATES = ("none", "silu", "gelu", "gelu_tanh", "sigmoid")
+ACTIVATIONS = STREAM_GATES[1:] + ("relu",)
 GATES = ("silu", "sigmoid")
-STREAM_GATES = ("none",) + ACTIVATIONS
 STYLES = ("half", "interleaved")
 
 
@@ -49,7 +50,7 @@ def _sigmoid(x):
 
 
 def activate(name, x):
-    """activation(x) in FP64: silu, gelu, gelu_tanh, sigmoid, or none (x itself)."""
+    """activation(x) in FP64: silu, gelu, gelu_tanh, sigmoid, relu, or none (x itself)."""
     if name == "silu":
         return x * _sigmoid(x)
     if name == "gelu":
@@ -58,9 +59,11 @@ def activate(name, x):
         return 0.5 * x * (1.0 + math.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * x ** 3)))
     if name == "sigmoid":
         return _sigmoid(x)
+    if name == "relu":
+        return max(x, 0.0)
     if name == "none":
         return x
-    raise ValueError(f"activation {name!r} is none of {', '.join(STREAM_GATES)}")
+    raise ValueError(f"activation {name!r} is none of {', '.join(('none', *ACTIVATIONS))}")
 
 
 def _width(rows):
@@ -83,11 +86,13 @@ def _weights(weight, width):
     return groups
 
 
-def rms_norm_rows(rows, weight, eps, offset=0.0, residual=None):
+def rms_norm_rows(rows, weight, eps, offset=0.0, residual=None, bias=None):
     """Each row (residual + row with residual rows) over its root mean square, times offset + weight (row i of a
-    grouped weight's G rows taking row i % G)."""
+    grouped weight's G rows taking row i % G), plus bias."""
     width = _width(rows)
     groups = _weights(weight, width) if rows else None
+    if bias is not None and rows and len(bias) != width:
+        raise ValueError("a bias of the rows' width")
     if residual is not None:
         if len(residual) != len(rows) or _width(residual) not in (0, width):
             raise ValueError("one residual row of the rows' width per row")
@@ -96,16 +101,21 @@ def rms_norm_rows(rows, weight, eps, offset=0.0, residual=None):
     for i, row in enumerate(rows):
         inv = 1.0 / math.sqrt(math.fsum(float(v) * float(v) for v in row) / width + eps)
         w = None if groups is None else groups[i % len(groups)]
-        out.append([float(v) * inv * (1.0 if w is None else offset + w[d]) for d, v in enumerate(row)])
+        out.append([float(v) * inv * (1.0 if w is None else offset + w[d]) + (0.0 if bias is None else float(bias[d]))
+                    for d, v in enumerate(row)])
     return out if residual is None else (out, [list(map(float, row)) for row in rows])
 
 
-def gated_rms_norm_rows(rows, gates, weight, eps, offset=0.0, activation="silu"):
-    """rms_norm_rows of each row times activation(gate), element by element."""
+def gated_rms_norm_rows(rows, gates, weight, eps, offset=0.0, activation="silu", first=False):
+    """rms_norm_rows of each row times activation(gate), element by element; first: of the rows times silu(gate)."""
     if activation not in GATES:
         raise ValueError(f"a gated norm's activation is one of {', '.join(GATES)}, not {activation!r}")
     if len(gates) != len(rows) or _width(gates) != _width(rows):
         raise ValueError("one gate row of the rows' width per row")
+    if first:
+        if activation != "silu":
+            raise ValueError(f"a gate ahead of the norm is silu, not {activation!r}")
+        return rms_norm_rows(act_mul_rows(gates, rows, "silu"), weight, eps, offset)
     normed = rms_norm_rows(rows, weight, eps, offset)
     return [[y * activate(activation, float(g)) for y, g in zip(row, gate)]
             for row, gate in zip(normed, gates)]

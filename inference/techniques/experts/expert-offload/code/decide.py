@@ -35,12 +35,13 @@ def choose_misses(format, cpu_ready, forced="auto", measured=None):
     """cpu or link. The link where the CPU tier does not compute the format or is not built here (the native tier
     and the in-stream join), or where it is asked for. Else, on auto, whichever serves a missed expert sooner on
     this machine: measured {"cpu": us, "link": us}, what a missed expert adds to its layer on either way (pricing.miss_times),
-    the CPU tier where it takes under CPU_WINS of the link's time; without a measurement, and where it is asked
-    for, the CPU tier."""
+    the CPU tier where it takes under CPU_WINS of the link's time. Without a measurement: the CPU tier where it is
+    asked for or native (CPU_FORMATS); the link for GGUF experts, whose tier runs in torch behind a synchronization
+    and is never timed (milliseconds an expert, and no round with a miss is captured)."""
     if forced == "link" or format not in MISS_FORMATS or not cpu_ready:
         return "link"
     if forced == "cpu" or not measured:
-        return "cpu"
+        return "cpu" if forced == "cpu" or format in CPU_FORMATS else "link"
     return "cpu" if measured["cpu"] < CPU_WINS * measured["link"] else "link"
 
 

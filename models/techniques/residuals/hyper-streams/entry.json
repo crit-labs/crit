@@ -1,0 +1,62 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "hyper-streams",
+  "category": "residuals",
+  "summary": "Several residual streams joined by hyper-connections: a block reads a sigmoid-weighted sum of them, and they mix by Sinkhorn or each keeps itself",
+  "provides": {
+    "residuals": [
+      "hyper-streams"
+    ]
+  },
+  "source": "hyper_streams",
+  "needs_sources": [
+    "template"
+  ],
+  "path": "models/techniques/residuals/hyper-streams/README.md",
+  "code_path": "models/techniques/residuals/hyper-streams/code",
+  "code_files": [
+    {
+      "path": "models/techniques/residuals/hyper-streams/code/hyper_streams.py",
+      "purpose": "The residual class and its registry (RESIDUALS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "eh_proj",
+      "eh_proj.weight",
+      "enorm.weight",
+      "hc_attn_base",
+      "hc_attn_fn",
+      "hc_attn_scale",
+      "hc_ffn_base",
+      "hc_ffn_fn",
+      "hc_ffn_scale",
+      "hc_head_base",
+      "hc_head_fn",
+      "hc_head_scale",
+      "hnorm.weight",
+      "input_layernorm.weight",
+      "layers.N.input_layernorm.weight",
+      "layers.N.post_attention_layernorm.weight",
+      "norm.weight",
+      "post_attention_layernorm.weight",
+      "shared_head.norm.weight"
+    ],
+    "config": [
+      "hc_eps",
+      "hc_mult",
+      "hc_sinkhorn_iters"
+    ],
+    "layout": [
+      "after",
+      "count",
+      "ffn",
+      "head",
+      "join",
+      "magnitude",
+      "mixer",
+      "post_norm",
+      "pre_norm"
+    ]
+  }
+}

@@ -9,13 +9,10 @@ streams: a gated, weighted or plain sum over the streams and one row added into 
 the softplus log-decay of gated delta layers; and fused forms where a layer runs two of these back to back (its queries
 and keys; a stream add and the norms after).
 
-**Why it exists.** Written in torch, each of these is a chain of small kernels, so a decode round launches hundreds of
-kernels that each move a few kilobytes, and a prompt pass reads the same activations several times. Here each call is
-one launch that reads its inputs once. And torch's own mean over a row does not keep a row's bits across row counts,
-which an engine whose decode, verify and prompt rows must agree cannot use; every kernel here reduces a row in an order
-fixed by its width alone.
-
 **Built from the kernel core** (`kernels/core`): the sigmoid and the activations are `crit_kcore.epilogue`'s.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 
@@ -40,7 +37,7 @@ for x `[..., groups, dim]`: a weight per head or per residual stream).
 | --- | --- |
 | `rms_norm`, `rms_norm_heads`, `gated_rms_norm`, `l2_norm` | the norms: a row, a query's or key's heads, a linear-attention output with its gate, a unit row |
 | `rope`, `rms_norm_rope` | rotary positions, alone or after a head norm |
-| `silu_mul`, `gelu_mul`, `sigmoid_mul` | an activation times a row |
+| `silu_mul`, `gelu_mul`, `sigmoid_mul`, `relu_square` | an activation times a row, a squared relu |
 | `stream_sum`, `stream_add` | the mixes of several residual streams |
 | `softplus_decay` | a gated delta layer's log-decay and beta gate |
 
@@ -136,15 +133,8 @@ With an FP32 residual long rows run at 0.45-0.65 of FlashInfer's speed on a BF16
 
 ## Against the torch chains
 
-RTX 5090, default knobs, `benchmarks/shapes.py`, GPU time per call in a CUDA graph against the torch chain a model
-writes by hand (BF16 rows, FP32 residual), Qwen3.8-27B's shape (hidden 5,120, 24 + 4 heads of 256, 64 rotary values):
-
-| Operation | Rows 1 / 8,192: kernel, us | Torch chain, us (kernels) |
-| --- | --- | --- |
-| Residual + RMSNorm | 2.4 / 331 | 11.2 / 1,159 (9) |
-| q and k head norm + rope | 5.0 / 156 | 58.7 / 1,722 (46) |
-| Gated RMSNorm | 1.7 / 193 | 17.9 / 2,543 (13) |
-| SiLU product | 1.7 / 543 | 3.2 / 914 (2) |
+`benchmarks/shapes.py` times each call in a CUDA graph against the torch chain a model writes by hand (BF16 rows, FP32
+residual, 64 rotary values); its times are [the page's](TECHNIQUE.md#what-was-measured).
 
 The fused forms in a 27B target pass at 4 to 16 rows: q and k of 16 layers 25 us in pairs against 49-50 us apart; the
 decay and beta of 48 gated delta layers 74 us against 350-365 us as six torch kernels a layer. Host: Triton's launch

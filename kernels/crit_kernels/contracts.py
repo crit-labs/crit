@@ -269,9 +269,10 @@ _ATTENTION = Close(8e-3, 2e-2)   # BF16 probabilities times BF16 values, FP32 su
 # Low-precision prompt chunks (paged-kv-attention's low-prefill, attention-state's code/low_precision.py) against the
 # FP64 attention of their 16-bit inputs: 3 to 5 times the largest error the host form gave over random rows and over
 # keys with a shared channel bias of 8 (d 128 and 256, 1,500 positions): int8 Q K^T 0.011 (0.022 of the largest
-# output), with FP8 P V 0.014 (0.043), MXFP4 Q K^T with FP8 P V 0.11 (0.25)
+# output), with FP8 P V 0.014 (0.043), MXFP4 Q K^T with FP8 P V 0.11 (0.25); FP8 Q K^T
+# (the stored keys, two-term queries) with FP8 P V within int8-qk-fp8-pv's
 _LOW_PROMPT = (("int8-qk", Close(1e-2, 1e-2, 5e-2)), ("int8-qk-fp8-pv", Close(1e-2, 2e-2, 1e-1)),
-               ("fp4-qk-fp8-pv", Close(3e-2, 5e-2, 5e-1)))
+               ("fp4-qk-fp8-pv", Close(3e-2, 5e-2, 5e-1)), ("fp8-qk-fp8-pv", Close(1e-2, 2e-2, 1e-1)))
 _PROJECTION = Sums()
 # FP32 arithmetic (2e-5), one rounding to the output's 16-bit type (2^-8 of a value, 1% of it of the row's largest);
 # FP32 outputs keep the arithmetic's alone

@@ -47,6 +47,8 @@ class DeviceMatrices:
     trunk, trunk_by, trunk_encoding = "stored", None, None   # the `trunk` option as create() resolved it (asked_trunk)
     trunk_keep = frozenset()   # the roles `trunk_keep` names: held as stored whatever `trunk` says
     trunk_kept = {}   # role -> why its 16-bit matrices stayed as stored under trunk fp8 or nvfp4, for facts()
+    fp8_nvfp4 = frozenset()   # the roles `fp8_nvfp4` names: their stored FP8 matrices are re-encoded to NVFP4
+    fp8_encoding = None   # those matrices, for facts()
     nvfp4_stored = False   # whether a target matrix the checkpoint stores in NVFP4 is loaded (nvfp4_activations)
     nvfp4_encoded = {}   # role -> the prompt arithmetic of the target matrices re-encoded to NVFP4 (weight only)
     # the roles of target NVFP4 matrices the checkpoint stores weight only (no calibrated activation scale: a mixed
@@ -96,7 +98,7 @@ class DeviceMatrices:
         self.release_dropped()
         activations, draft, encoded_on = self.activations, encode is not None, None
         kept = None   # why a matrix asked to re-encode stays as stored: a shape the encoded format does not take
-        target = None if draft or format not in reencoding.ENCODINGS["fp8"] else self.target_encoding(role)
+        target = None if draft else self.target_encoding(role, format)
         out_rows = None   # a trunk matrix padded with zero rows to a shape FP8 takes: its own rows
         # A format stored without a 16-bit weight (int4's qweight) has no target, so no shape to read
         rows, columns = tensors["weight"].shape[:2] if target else (0, 0)
@@ -137,13 +139,17 @@ class DeviceMatrices:
                 activations = "bf16"
                 self.nvfp4_encoded = {**self.nvfp4_encoded, role or "trunk": self.roles.get(role, self.prompt)}
             head = role == HEAD_ROLE
-            option, by = ("head", self.head_by) if head else ("trunk", self.trunk_by)
-            group = (self.head_encoding if head else self.trunk_encoding) or {
+            fp8 = stored.startswith("fp8")
+            option, by = (("fp8_nvfp4", None) if fp8 else ("head", self.head_by) if head else
+                          ("trunk", self.trunk_by))
+            group = (self.fp8_encoding if fp8 else self.head_encoding if head else self.trunk_encoding) or {
                 "stored": stored, "encoded": format, "matrices": 0, "stored_bytes": 0, "encoded_bytes": 0,
                 "chosen": f"the {option} option" if by is None else f"{option} auto in quality mode {by}"}
             group = {**group, "matrices": group["matrices"] + 1, "stored_bytes": group["stored_bytes"] + before,
                      "encoded_bytes": group["encoded_bytes"] + reencoding.stored_bytes(tensors, format)}
-            if head:
+            if fp8:
+                self.fp8_encoding = {**group, "roles": sorted({*group.get("roles", ()), role or stored})}
+            elif head:
                 self.head_encoding = group
             else:
                 self.trunk_encoding = {**group, "roles": sorted({*group.get("roles", ()), role or stored})}
@@ -194,8 +200,11 @@ class DeviceMatrices:
                                      format in ("bf16", "mxfp8") or
                                      (format.startswith("fp8") and self.fp8_activations == "bf16") else "provider",
                                      self.gemv, decode, self.rows, self.tile_rows, self.fp8_activations,
-                                     self.mx_activations, self.fp8_block_layout)
+                                     self.mx_activations, self.fp8_block_layout, self.prompt_copy and not draft)
         found.out_rows = out_rows
+        if found.copy is not None and found.prompt == "fp8":
+            self.prompt_copies = {"matrices": self.prompt_copies.get("matrices", 0) + 1,
+                                  "bytes": self.prompt_copies.get("bytes", 0) + found.rows * (found.columns + 4)}
         self._record(found, role, draft)
         if encoded_on is not None:
             # What the re-encoded matrix's load left in torch's cache (its warm-up) goes back to the device before a
@@ -227,10 +236,17 @@ class DeviceMatrices:
             self.crossovers = {**self.crossovers, name: min(self.crossovers.get(name, found.gemv_rows),
                                                             found.gemv_rows)}
 
-    def target_encoding(self, role):
-        """The format a target matrix of `role` stored in 16 bits is re-encoded to at load (fp8, nvfp4), or None to
-        hold it as stored: the `head` option for the output head (HEAD_ROLE), the `trunk` option for every other role
-        but those trunk_keep names."""
+    def target_encoding(self, role, format="bf16"):
+        """The format a target matrix of `role` stored in `format` is re-encoded to at load (fp8, nvfp4), or None to
+        hold it as stored. In 16 bits: the `head` option for the output head (HEAD_ROLE), the `trunk` option for every
+        other role but those trunk_keep names. In FP8 with a scale a row or a matrix: nvfp4 for the roles the
+        `fp8_nvfp4` option names (all: every role but the head and trunk_keep's). Other formats stay as stored."""
+        if format in reencoding.ENCODINGS["nvfp4"] and format != "bf16":
+            named = role in self.fp8_nvfp4 or ("all" in self.fp8_nvfp4 and role != HEAD_ROLE and
+                                               role not in self.trunk_keep)
+            return "nvfp4" if named else None
+        if format not in reencoding.ENCODINGS["fp8"]:
+            return None
         if role == HEAD_ROLE:
             return self.head if self.head in reencoding.ENCODINGS else None
         return self.trunk if self.trunk in reencoding.ENCODINGS and role not in self.trunk_keep else None
@@ -242,14 +258,17 @@ class DeviceMatrices:
         the encoded format does not take included. For a model plugin's device plan, made before its matrices load.
         role None: a target matrix whose role the plan does not know, priced as one of a role trunk_keep does not
         name (the kept roles are the small matrices whose outputs pick, a few MiB of a pass)."""
-        target = self.target_encoding(role) if format in reencoding.ENCODINGS["fp8"] else None
+        target = self.target_encoding(role, format)
         if target is None:
             return int(stored)
         pad = reencoding.row_padding(target, rows, columns) if role != HEAD_ROLE else 0
         if reencoding.encoding_problem(target, rows + pad, columns):
             return int(stored)
         if target == "nvfp4":   # two codes a byte, an E4M3 scale per 16 values, one FP32 global scale
-            return rows * columns // 2 + rows * columns // 16 + 4
+            prompt, scales = self.roles.get(role, self.prompt), rows * columns // 16
+            # and what the prompt rows read beside it: an FP8 copy, or the block scales tiled for the W4A4 GEMM
+            copy = rows * (columns + 4) if self.prompt_copy and prompt == "fp8" else scales if prompt == "nvfp4" else 0
+            return rows * columns // 2 + scales + 4 + copy
         return (rows + pad) * columns + 4 * (rows + pad)   # fp8:channel: a byte a code, an FP32 scale a row
 
     def release_dropped(self):
@@ -270,6 +289,7 @@ class DeviceMatrices:
     kernels = {}
     prompt_kernels = {}
     fp8_block_layout = "plain"            # the `fp8_block_layout` option
+    prompt_copy, prompt_copies = False, {}   # the `prompt_copy` option, and the FP8 copies loaded, for facts()
     mx_activations, mx_by = "bf16", None   # the `mxfp8_activations` option as create() resolved it (asked_mx)
     crossovers = {}
 
@@ -391,9 +411,12 @@ class DeviceMatrices:
           calls), dot, gemv, triton, cublaslt (one row a call) or torch. decode_crossover, by role: the most rows a
           call sends through that GEMV. decode_kernels, by role (else format): the kernels and their activations.
         - what was re-encoded at load, with the stored and encoded format, matrices and bytes: draft_encoding (by
-          draft-only role), head_encoding (with what chose it), trunk_encoding (with the roles); head_kept, why an
+          draft-only role), head_encoding (with what chose it), trunk_encoding and fp8_encoding (stored FP8 matrices
+          to NVFP4, option fp8_nvfp4), both with the roles; head_kept, why an
           FP8 head stayed as stored, and trunk_kept, the roles left as stored for their shape. nvfp4_weight_only: the
           roles of the target NVFP4 matrices the checkpoint stores weight only.
+        - prompt_copies: the FP8 copies the prompt rows of weight-only NVFP4 matrices multiply (prompt_copy), and
+          their bytes.
         - matrices: their shapes and formats. fusion: whether the hooks of the row kernels are offered, and which."""
         self.release_dropped()
         chosen = {}   # what an option left to choose became, and by what
@@ -406,13 +429,17 @@ class DeviceMatrices:
                                                                                     how["activations"])
                   for f, how in arithmetic.items() if f != "bf16"}
         decode = {f: self.decode_arithmetic(f) for f in prompt}
+        named = lambda arithmetic: "stored" if arithmetic == "nvfp4" else arithmetic
         if "nvfp4" in prompt:
             exact, by_role = self.exact(), {}
             if self.nvfp4_activations() != "nvfp4":
-                by_role = {} if exact else dict(self.roles)
+                by_role = {} if exact else {role: named(prompt) for role, prompt in self.roles.items()}
             elif self.nvfp4_encoded:   # stored W4A4 beside re-encoded weight-only matrices
-                by_role = {role: "bf16" if exact else prompt for role, prompt in self.nvfp4_encoded.items()}
-            if by_role:
+                # (a role stored in FP8 whose prompt rows multiply FP8 activations serves those the checkpoint stores)
+                served = dict.fromkeys((self.fp8_encoding or {}).get("roles", ()), "fp8")
+                by_role = {role: "bf16" if exact else named(prompt) for role, prompt in self.nvfp4_encoded.items()
+                           if exact or served.get(role) != prompt}
+            if set(by_role.values()) - {prompt["nvfp4"]}:   # a role apart from the format's own (all alike: not named)
                 prompt["nvfp4_by_role"] = by_role
         draft = {role: dict(group) for role, group in self.encodings.items()}
         return {"row_invariance": row_invariance(self.invariant or device_matrices.GEMV_ROWS, self.levels["prompt"]),
@@ -427,7 +454,9 @@ class DeviceMatrices:
                 **({"head_encoding": dict(self.head_encoding)} if self.head_encoding else {}),
                 **({"head_kept": self.head_kept} if self.head_kept else {}),
                 **({"trunk_encoding": dict(self.trunk_encoding)} if self.trunk_encoding else {}),
+                **({"fp8_encoding": dict(self.fp8_encoding)} if self.fp8_encoding else {}),
                 **({"trunk_kept": dict(self.trunk_kept)} if self.trunk_kept else {}),
+                **({"prompt_copies": dict(self.prompt_copies)} if self.prompt_copies else {}),
                 **({"nvfp4_weight_only": sorted(self.nvfp4_weight_only)} if self.nvfp4_weight_only else {}),
                 **({"matrices": [{"N": n, "K": k, "format": f} for n, k, f in sorted(self.shapes)]} if self.shapes else {}),
                 "fusion": {"on": getattr(self, "fusion", True), "hooks": sorted(device_matrices.HOOKS)}}
@@ -498,7 +527,8 @@ PROMPT_CHOICES = ("auto", *device_matrices.PROMPTS)
 
 def asked_prompt(prompt, asked=None):
     """The `prompt` option (weight-only NVFP4 matrices' prompt arithmetic) under what the configuration asks of
-    NVFP4 (`asked`): auto takes an arithmetic asked (fp8, fp16_acc, bf16), else bf16. Returns the arithmetic."""
+    NVFP4 (`asked`): auto takes an arithmetic asked (fp8, fp16_acc, bf16), else bf16 (stored activations are those of
+    the matrices that carry an input scale; prompt nvfp4 has the others serve them too). Returns the arithmetic."""
     if prompt not in PROMPT_CHOICES:
         raise ValueError(f"quantized-projections: prompt is one of {', '.join(PROMPT_CHOICES)}, not {prompt!r}")
     if prompt != "auto":
@@ -594,6 +624,7 @@ def create(context, options, parts):
     found.head, found.head_by = asked_head(options["head"], quality_mode(), exactness_setting(), activation("nvfp4"))
     found.trunk, found.trunk_by = asked_trunk(options["trunk"], quality_mode(), exactness_setting())
     found.trunk_keep = role_names(options["trunk_keep"])
+    found.fp8_nvfp4 = role_names(options["fp8_nvfp4"])
     found.gemv = gemv
     found.fusion = options["fusion"] == "auto"
     found.decode = options["decode_activations"]
@@ -602,6 +633,7 @@ def create(context, options, parts):
     found.tile_rows = options["tile_rows"] if options["tile_rows"] == "auto" else int(options["tile_rows"])
     found.fp8_activations = options["fp8_activations"]
     found.fp8_block_layout = options["fp8_block_layout"]
+    found.prompt_copy = options["prompt_copy"]
     found.mx_activations, found.mx_by = asked_mx(options["mxfp8_activations"], quality_mode(), activation("mxfp8"))
     if found.device is not None and str(found.device).startswith("cuda"):
         device_matrices.buffers(found.device)   # the shared buffers memory() declares: each made at its first use
@@ -634,6 +666,9 @@ def resolve(context, options, dry):
     pricer.head, _ = asked_head(options["head"], quality_mode(), exactness_setting(), activation("nvfp4"))
     pricer.trunk, _ = asked_trunk(options["trunk"], quality_mode(), exactness_setting())
     pricer.trunk_keep = role_names(options["trunk_keep"])
+    pricer.fp8_nvfp4 = role_names(options.get("fp8_nvfp4", ""))
+    pricer.prompt = asked_prompt(options.get("prompt", "auto"), activation("nvfp4"))
+    pricer.roles, pricer.prompt_copy = prompt_roles(options.get("prompt_roles", "")), options.get("prompt_copy", False)
     source = open_model(context.model)
     tensors = source.tensors
 
@@ -653,6 +688,7 @@ def resolve(context, options, dry):
         tables = matrices(lambda name: name.rpartition(".")[0].rpartition(".")[2] in TABLES_NAMED)
         held += max((held_as(table, HEAD_ROLE) for table in tables if table.format == "bf16"), default=0)
     encoded = {pricer.head, pricer.trunk} & {"fp8", "nvfp4"} if held != stored else set()
+    encoded |= {"nvfp4"} if pricer.fp8_nvfp4 else set()
     refused = tile_activation_problems(options, {(matrix.format or "").split(":")[0] for matrix in target}, encoded)
     if refused:
         raise ValueError("quantized-projections: " + "; ".join(refused))

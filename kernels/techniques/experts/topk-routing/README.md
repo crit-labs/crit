@@ -17,6 +17,9 @@ Group limits (groups, selected_groups, group_score_top) are the plugin's torch p
 **Built from the kernel core** (`kernels/core`): a row's routing is `crit_kcore/routing.cuh`'s `route_row` (its
 selection keys, warp argmax and butterflies `reduce.cuh`'s).
 
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
+
 ## Applicability
 
 | | |
@@ -76,7 +79,7 @@ in torch (softmax, a stable sort) on the same logits:
 | 256, 8 | 3.5-4.5 | 26.9-29.8 |
 | 128, 8 | 2.8-3.5 | 19.4-22.9 |
 
-## Against the library
+## Yardstick
 
 `warp-rows` names its yardstick in `kernel.json`, which the sweep times on the same shapes (`library_us`, `vs_library`
 = library time / tuned time, above 1 the kernel is faster): the torch ops an engine without this kernel runs (softmax
@@ -85,12 +88,6 @@ count, `torch.topk` below 1,024 rows and FlashInfer's `flashinfer.top_k` (sorted
 rule: FlashInfer's `fused_topk_deepseek` always limits groups (one group of all experts is rejected for top above 1),
 and its trtllm-gen routing also builds the permutation for its own GEMMs.
 
-RTX 5090, torch 2.14.1, FlashInfer 0.7.3, a sweep on two router shapes, random logits, tuned kernel against library
-(us, vs_library):
-
-| Router | 1 | 8 | 64 | 512 | 4,096 tokens |
-| --- | --- | --- | --- | --- | --- |
-| 512 experts, top 10, softmax, renormalized | 8.2 / 23.9 (2.9) | 8.2 / 24.3 (3.0) | 8.2 / 23.9 (2.9) | 8.2 / 32.5 (4.0) | 18.4 / 154.9 (8.4) |
-| 256 experts, top 8, sigmoid, bias, renormalized | 8.2 / 28.0 (3.4) | 8.2 / 28.0 (3.4) | 8.2 / 28.0 (3.4) | 8.2 / 32.5 (4.0) | 12.3 / 208.3 (17.0) |
+The sweep's times on two router shapes are [the page's](TECHNIQUE.md#what-was-measured).
 
 The kernel's time up to 512 tokens is the timer's floor of one launch; the library runs four to six launches.

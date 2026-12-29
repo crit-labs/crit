@@ -18,7 +18,9 @@ licensing).
    reproduced and then fixed, a test that failed before and passes after, a
    measurement taken before and after, or a capability that engines needed and
    previously had to rebuild themselves. "Seemed useful during a run" is not
-   evidence. The change keeps the host and native suites green on Windows and Linux.
+   evidence. For a technique, the measurement may come from another engine: a technique proven in an engine crit did
+   not build counts with its figures before and after, and the GPU, model and conditions they were taken on. The
+   change keeps the host and native suites green on Windows and Linux.
 2. **It does not overfit to one hardware configuration or one model.** Nothing in
    it is true only for the model or machine where it was discovered. That includes
    constants tuned on one GPU, shortcuts that work for one checkpoint's tensor names,
@@ -210,6 +212,10 @@ launch a block, and no framework operations between the blocks.
 - An Inference entry states a technique and its contract for any model that fits the
   technique's assumptions. Measurements from one engine illustrate it. They never set
   thresholds or shares that a reader would copy as tuning constants.
+- A new technique or kernel is accepted only with its page and its facts filled in: `TECHNIQUE.md`, from which any
+  engine can port it, and `entry.json` ([what both hold](../inference/README.md#writing-a-technique)).
+  `python tests/test_technique_library.py` checks them. Every source is opened and checked before it is cited, and a
+  number that was not measured is not given.
 - An entry that fills an engine slot ships as a [plugin](PLUGINS.md) (`plugin.json`, `plugin.py`, `tests/`)
   whose tests pass against the slot's base plugin, so an engine takes it with `crit plugins add` and an
   ablation can measure it. A plugin that runs on a device keeps its host form as the oracle, and its device form
@@ -268,6 +274,8 @@ emptier path is a fault until it is declared and recorded.
   ([model-neutral code](#model-neutral-code)); in a doc only as an example or as a measurement's source.
 - For a model technique: does it read only the names its entry declares, through the layout, so another model's
   layout could compose it? Is it engine-tested on tiny random checkpoints in two checkpoint layouts?
+- For a new technique or kernel: are its page and its facts filled in, and does the page make sense to someone who
+  has never heard of crit?
 - For a decode path: is each logical block about one launch, with no framework operations between the blocks
   ([one launch a block](#one-launch-a-block)), and what did the launches a round measure before and after?
 - For a kernel: is every speed-only constant a knob and every device limit read from

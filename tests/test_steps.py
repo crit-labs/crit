@@ -52,6 +52,28 @@ class SpanTests(unittest.TestCase):
         self.assertEqual(StepBudget(64, prior=costs, seconds=10.0, room=40 << 20, per_row=1 << 20).rows(0), 32)
         self.assertEqual(StepBudget(64).rows(10 ** 6), 64)
 
+    def test_a_steps_fixed_bytes_are_counted_once_not_a_row(self):
+        # Qwen3.8-27B's calibration: at the short step's bytes a row, a 1,024-row chunk was taken for 1,174 MB where it
+        # takes 480: the step arena was sized for it, and with less free the chunks were cut
+        from crit_plugins.steps import bytes_of, fit
+        timings = {(256, 0): 0.0761, (1024, 0): 0.1033, (1024, 200_992): 0.7671}
+        costs = fit(timings, {256: 293_601_280, 1024: 480_247_808})
+        held = bytes_of(costs)
+        spans = StepBudget(1024, prior=costs, seconds=10.0, room=800e6, **held)
+        self.assertAlmostEqual(spans.bytes(256) / 293_601_280, 1, places=3)
+        self.assertAlmostEqual(spans.bytes(1024) / 480_247_808, 1, places=3)
+        self.assertEqual(spans.rows(0), 1024)
+        self.assertEqual(StepBudget(1024, prior=costs, seconds=10.0, room=300e6, **held).rows(0), 256)
+        self.assertEqual(spans.rows_in(spans.bytes(512) + 1), 512)
+        self.assertEqual(spans.rows_in(1 << 20), 0)
+        # a record from before the fixed part was measured, and peaks that show none, keep the most a row took
+        old = {k: costs[k] for k in ("c", "a", "b", "m")}
+        self.assertEqual(bytes_of(old), {"per_row": costs["m"], "fixed": 0.0, "row": costs["m"]})
+        self.assertEqual(spans.per_row, costs["m"])              # the most a row took, which older plugins read
+        self.assertNotIn("f", fit(timings, {256: 256 << 20, 1024: 1024 << 20}))
+        self.assertNotIn("f", fit(timings, {1024: 480_247_808}))
+        self.assertEqual(chosen_chunk({**costs, "c": 0.0, "a": 0.0, "b": 0.0}, 4096, room=4 << 30), 2048)
+
     def test_where_no_span_meets_the_bound_spans_are_the_ones_that_prefill_fastest(self):
         fixed = {"c": 0.6, "a": 2e-4, "b": 0.0}
         spans = StepBudget(1024, prior=fixed, seconds=0.5, deepest=200_000)
@@ -126,6 +148,24 @@ class LoopTests(unittest.TestCase):
         unguarded.observe(truth(2048, 190_000))
         self.assertEqual(unguarded.rows(199_000), calibrated)
         self.assertNotIn("limit_seconds", unguarded.facts())
+
+    def test_a_short_chunk_teaches_neither_the_spans_nor_the_guard(self):
+        # Qwen3.8-27B's first warm request, 8 tokens, took 0.64 s on a first start, 8 times their form: the guard then
+        # cut every chunk past 40,000 tokens, down to 160 rows at 180,000. A long prompt's last 8 did the same later.
+        for adaptive in (False, True):
+            spans = StepBudget(1024, prior={"c": 0.077, "a": 2e-5, "b": 3.2e-9}, seconds=SECONDS, adaptive=adaptive,
+                               limit=1.5)
+            before = [spans.rows(p) for p in range(0, 200_000, 8192)]
+            spans.ran(8, 0)
+            spans.observe(0.6447)
+            spans.ran(8, 199_616)
+            spans.observe(1.8)
+            self.assertEqual([spans.rows(p) for p in range(0, 200_000, 8192)], before)
+            self.assertEqual((spans.observed, spans.over_bound, spans.seen, spans.ratios), (2, 1, {}, {}))
+            spans.ran(8, 190_000)                              # beside a whole chunk the step is judged
+            spans.ran(1024, 180_000)
+            spans.observe(2.4)
+            self.assertLess(spans.rows(199_000), before[-1])
 
     def test_the_guard_carries_a_growing_ratio_to_depths_not_run_yet(self):
         spans = StepBudget(1024, prior={"c": 0.0, "a": 0.0, "b": 1e-9}, limit=1.5)

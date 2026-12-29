@@ -239,7 +239,14 @@ class WheelInstallTests(unittest.TestCase):
             "toolchain": {"python": sys.version.split()[0]},
             "command": [str(self.python), "-c", "open('built.txt', 'w').write('built')"]}})
         self.assertEqual(built["attempt"]["outcome"], "completed")
-        self.assertEqual([d["path"] for d in built["package"]["build"]["dependencies"]], ["built.txt"])
+        # The recipe's file, and what the engine's plugins time at load, which the build records where Core's runtime is
+        # there to load the engine on
+        runtime = subprocess.run(
+            [str(self.python), "-c", "from crit_core.native import step_library; print(step_library())"], cwd=project,
+            env=ENVIRONMENT, capture_output=True, text=True, timeout=60).stdout.strip()
+        self.assertTrue(runtime)
+        self.assertEqual([d["path"] for d in built["package"]["build"]["dependencies"]],
+                         ["built.txt"] + (["decisions.json"] if runtime != "None" else []))
         view = crit("--id", run_id, "show")
         self.assertEqual(view["errors"], [])
         self.assertEqual([(c["candidate_id"], c["artifacts"]["package"]) for c in view["candidates"]],

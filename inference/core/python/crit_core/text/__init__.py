@@ -17,6 +17,7 @@ _EXPORTS = {
     "AddedToken": "tokenizer", "Tokenizer": "tokenizer", "SPECIAL_TOKEN_NAMES": "tokenizer",
     "ChatTemplate": "template", "ChatTemplates": "template", "environment": "template",
     "template_sources": "template", "chat_template_sources": "template", "shipped_template": "template",
+    "NO_THINK": "reasoning", "thinking_off": "template",
     "IncrementalDetokenizer": "detokenize",
     "PromptTokenCache": "prompt_cache",
     "LoopDetector": "loops",

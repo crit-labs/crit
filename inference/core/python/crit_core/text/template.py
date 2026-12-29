@@ -11,6 +11,7 @@ crit-eval's architectures; see chat_template_sources).
 from collections.abc import Mapping
 import contextvars
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -20,12 +21,14 @@ from types import MappingProxyType
 import jinja2
 import jinja2.ext
 from jinja2 import filters as jinja_filters
+from jinja2 import meta
 import jinja2.nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from .. import registry
 from .errors import (MAX_CONFIG_BYTES, ModelTextError, TemplateError, TextError, list_names, model_files,
                      read_json_object, read_text)
+from .reasoning import NO_THINK
 
 CONTINUE_TAG = "CONTINUE_FINAL_MESSAGE_TAG "
 MAX_RENDER_CHARS = 1 << 26        # rendered text, and single results of the guarded operations, above this are refused
@@ -334,6 +337,22 @@ class ChatTemplate:
         if assistant_spans is not None:
             assistant_spans[:] = spans.spans
         return rendered
+
+
+@lru_cache(maxsize=64)
+def _thinking_off(source):
+    tree = environment(None).parse(source)
+    read = meta.find_undeclared_variables(tree)
+    found = {"enable_thinking": False} if "enable_thinking" in read else {}
+    if "reasoning_effort" in read and any(c.value == NO_THINK for c in tree.find_all(jinja2.nodes.Const)):
+        found["reasoning_effort"] = NO_THINK
+    return MappingProxyType(found)
+
+
+def thinking_off(source):
+    """The variables that turn thinking off in the chat template `source`, of those it reads: enable_thinking False,
+    and reasoning_effort NO_THINK where it names that value. Empty for a template with neither."""
+    return dict(_thinking_off(source))
 
 
 def _config_templates(value):

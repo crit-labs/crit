@@ -32,6 +32,7 @@
     "pre_norm": "../../techniques/residuals/pre-norm/code",
     "sandwich": "../../techniques/residuals/sandwich/code",
     "streams": "../../techniques/residuals/streams/code",
+    "hyper_streams": "../../techniques/residuals/hyper-streams/code",
     "damp": "../../techniques/seams/damp/code",
     "pass_norm": "../../techniques/seams/pass-norm/code",
     "pass_messages": "../../techniques/seams/pass-messages/code",

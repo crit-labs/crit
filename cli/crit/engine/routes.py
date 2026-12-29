@@ -453,6 +453,50 @@ class Engine:
             self._collect()
         return self.route(model)
 
+    def take(self, other, keys=None, *, as_model=None, name=None, replace=False, default=False):
+        """Add another engine's routes (`keys`, default all of them) to this one, each as it is there: its files,
+        checkpoint, limits, drafters, GPU, label and origin, with the engine it was taken from (origin.taken_from). A
+        single route may take a model id (`as_model`) and a name of its own. Nothing is copied but the plugin files: a
+        checkpoint a route here serves already, file for file, is read where this engine has it, and any other, like
+        a drafter, where the other engine has it. A route this engine has is refused before any is added, unless
+        `replace`. Returns the route records."""
+        if other.folder == self.folder:
+            raise ValueError(f"{self.name} is the engine itself: its routes come from another one")
+        keys_ = [route_id(key) for key in keys] if keys else other.route_keys()
+        if not keys_:
+            raise ValueError(f"{other.name} has no routes to take")
+        if (as_model or name) and len(keys_) != 1:
+            raise ValueError(f"A new name is one route's, and {other.name} gives {len(keys_)}: name the one to take")
+        source, wanted = other.store_root.absolute(), []
+        for key in keys_:
+            route = other.route(key)
+            model, own, _ = split_key(key)
+            model, own = as_model or model, name or own
+            gpu = route.get("gpu") or other.gpu
+            target = route_key(model, own)
+            if not same_gpu(self.record["gpu"], gpu):
+                target = f"{target}#{gpu_slug(gpu)}"
+            if target in self.record["routes"] and not replace:
+                raise ValueError(f"{self.name} has a route for {target} already ({self.record['routes'][target][:12]}): "
+                                 "take the other under a name of its own (one route, with a new name), or replace it")
+            wanted.append((key, route, model, own, gpu, target))
+
+        def located(entry, store):
+            return ({**{k: v for k, v in entry.items() if k != "folder"}, "path": str(store / entry["folder"])}
+                    if entry.get("folder") else entry)
+        held = {digest(entry["files"]): located(entry, self.store_root.absolute())
+                for entry in (value.get("checkpoint") for value in self.routes().values()) if entry}
+        added = []
+        for key, route, model, own, gpu, target in wanted:
+            entry = route.get("checkpoint")
+            added.append(self.add(
+                other.materialise(key), model, name=own, gpu=gpu, label=route.get("label"), limits=route.get("limits"),
+                checkpoint=entry and held.get(digest(entry["files"]), located(entry, source)),
+                drafters=[located(entry, source) for entry in route.get("drafters") or []],
+                origin={**route["origin"], "taken_from": {"engine": other.name, "route": key}},
+                replace=target in self.record["routes"], default=default and key == keys_[0]))
+        return added
+
     def remove(self, model):
         """Drop `model`'s route and delete every file of the pool, and every materialised route, that no other route
         pins. Returns what was removed."""

@@ -1,40 +1,14 @@
 # Validated tensor-region loading
 
-Load exact encoded byte regions from an immutable artifact, check them against an
-admitted manifest, and retain both ends of an asynchronous materialization. The format
-parser and tensor arithmetic belong to the engine.
-
-## When to use it
-
-Use it when an artifact holds separately addressable tensors or components and you want
-to load only admitted regions, before placement, lazy loading or upload. An existing
-verified immutable reader can supply the same guarantees without a second read-and-hash
-pass per operation.
-
-## How it works
-
-`TensorRegion` binds a name to `(offset, nbytes, shape, encoding, sha256)`. Offset and
-size describe storage, shape and encoding describe interpretation, and neither is
-derived from the other: padding, packed blocks and scales make
-`product(shape) * element_size` an invalid extent calculation.
-
-1. Check file size, unique names, nonnegative extents, positive dimensions, an encoding
-   and canonical digests.
-2. Sort the half-open ranges and reject overlap (aliases need their own policy).
-3. `read(name)` reads exactly `nbytes` and rejects truncation or changed content by
-   digest.
-4. `materialize` validates bytes, allocates the destination, invokes the copy service
-   and returns destination, source bytes and readiness together.
-
-The digest at each read binds the returned bytes; the size check does not make a mutable
-file immutable, and the manifest's authenticity is the caller's concern.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## What the code supplies
 
-[implementation.py](code/implementation.py): `TensorRegion`, `ArtifactReader` and
-`Materialization`, with bounded reads and SHA-256 checks into Python bytes. It does not
-parse formats, infer strides, map files, allocate device memory or upload. Empty regions
-are admitted.
+[implementation.py](code/implementation.py): `TensorRegion(name, offset, nbytes, shape, encoding, sha256)`,
+`ArtifactReader` with `read(name)` and `materialize`, and `Materialization`, with bounded reads and SHA-256 checks into
+Python bytes. It does not parse formats, infer strides, map files, allocate device memory or upload. Empty regions are
+admitted.
 
 ## Native region reads: Core's chunked reader
 
@@ -109,22 +83,7 @@ with TemporaryDirectory() as directory:
         raise AssertionError("changed bytes were admitted")
 ```
 
-## Adapting it
-
-Keep interpretation attached to exact bytes, keep staging and destination owned until
-all physical readers settle, and publish only successfully copied content. Streaming,
-mapped, aligned or batched reads may replace the whole-region read if they preserve the
-admitted subrange, digest and lifetimes; a content cache can amortize verification with
-an explicit identity and invalidation rule.
-[Quantized projections](../../projections/quantized-projections/README.md)
-interpret a representation; they may not guess format from size. Package provenance
-belongs to the [construction coordinator](../../../../docs/RUN_RECORDS.md).
-
-## Costs and validation
-
-A `B`-byte region costs `O(B)` read and hash work and `B` retained host bytes plus the
-destination; repeated verified reads can dominate small requests. Reject bad extents and
-checksums before allocation and budget staging as well as final storage.
+## Validation
 
 Core's [files fixture](../../../../tests/core/io_tests.cpp) covers direct and buffered chunked
 reads, unaligned regions, ordering, past-end reads and consumer exceptions.

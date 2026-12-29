@@ -22,6 +22,7 @@
   ],
   "reads": {
     "tensors": [
+      "gate_proj",
       "kv_a_layernorm.weight",
       "kv_a_proj_with_mqa",
       "kv_b_proj",
@@ -30,7 +31,8 @@
       "q_a_layernorm.weight",
       "q_a_proj",
       "q_b_proj",
-      "q_proj"
+      "q_proj",
+      "sinks"
     ],
     "config": [
       "rope_interleave",
@@ -46,8 +48,11 @@
       "rope_scaling.type"
     ],
     "layout": [
+      "heads",
       "interleave",
-      "pool"
+      "output_gate",
+      "pool",
+      "window"
     ]
   }
 }

@@ -1,4 +1,5 @@
 #include "crit/core.h"
+#include "../../inference/core/src/runtime/clock.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1078,6 +1079,18 @@ void steps_begun_ahead() {
         }
     }
 }
+namespace {
+// Requests are timed with the clock the system does not steer: its reading lies between two of that clock's own, whose
+// zero is another than the steered clock's.
+void unsteered_clock() {
+#ifdef CLOCK_MONOTONIC_RAW
+    const auto raw=[]{ std::timespec at{}; ::clock_gettime(CLOCK_MONOTONIC_RAW,&at);
+                       return std::chrono::seconds(at.tv_sec)+std::chrono::nanoseconds(at.tv_nsec); };
+    const auto before=raw(); const auto read=detail::Clock::now().time_since_epoch(); const auto after=raw();
+    require(before<=read && read<=after,"Core's clock is not the unsteered one");
+#endif
+}
+}
 int main(int argc,char** argv) {
     try {
         const std::string only=argc>1 ? argv[1] : "";
@@ -1106,7 +1119,7 @@ int main(int argc,char** argv) {
             {"scoring_capability_and_budget",scoring_capability_and_budget},
             {"logprobs",concurrent_logprobs},{"logprob_faults",concurrent_logprob_faults},
             {"wait_output",concurrent_wait_output},{"release_race",concurrent_release_race},
-            {"steps_begun_ahead",steps_begun_ahead}};
+            {"steps_begun_ahead",steps_begun_ahead},{"unsteered_clock",unsteered_clock}};
         bool found=false;
         for(const auto& [name,run]:tests) if(only.empty() || only==name) {
             run(); found=true; std::cout<<"crit concurrent contract passed: "<<name<<std::endl;

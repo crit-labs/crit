@@ -475,6 +475,37 @@ class TierTests(unittest.TestCase):
         self.assertEqual(cache.open(4, [5, 6, 7, 9, 9]), 0)   # shares 3 tokens: its state stood at none of them
         self.assertEqual(cache.telemetry()["prompt_cache"]["tiers"]["restored_host"], 1)
 
+    def test_a_place_larger_than_its_staging_restores_run_by_run(self):
+        from crit_plugins import prompt_tiers
+        stage = prompt_tiers.STAGE
+        self.addCleanup(setattr, prompt_tiers, "STAGE", stage)
+        prompt_tiers.STAGE = 8   # two of a state's four values a run
+        self.test_a_recurrent_models_marks_are_copied_with_their_states_and_payloads_and_restore_there()
+
+    def test_a_places_runs_hold_every_byte_once_within_the_staging(self):
+        import torch
+        from crit_plugins.prompt_tiers import _bytes_as, _runs
+        tensors = [torch.randn(3, 1, 5, 7), torch.randn(6).to(torch.bfloat16), torch.randn(2, 9), torch.randn(1)]
+        parts, at = [], 0
+        for tensor in tensors:
+            parts.append((at, tuple(tensor.shape), str(tensor.dtype)))
+            at += -(-tensor.numel() * tensor.element_size() // 16) * 16
+        whole = torch.zeros(at, dtype=torch.uint8)
+        for (offset, _, _), tensor in zip(parts, tensors):
+            _bytes_as(whole, offset, tensor).copy_(tensor)
+        for most in (4, 24, 100, 1 << 20):
+            with self.subTest(most=most):
+                copied, last, runs = torch.zeros_like(whole), 0, 0
+                for start, stop, pieces in _runs(parts, tensors, most):
+                    self.assertLessEqual(stop - start, most)
+                    self.assertGreaterEqual(start, last, "the runs follow each other")
+                    buffer = torch.zeros(stop - start, dtype=torch.uint8)
+                    for offset, piece in pieces:
+                        _bytes_as(buffer, offset - start, piece).copy_(piece)
+                    copied[start:stop], last, runs = buffer, stop, runs + 1
+                self.assertTrue(torch.equal(copied, whole))
+                self.assertEqual(runs == 1, most == 1 << 20)
+
     def test_a_recurrent_models_places_on_disk_outlive_the_engine(self):
         with tempfile.TemporaryDirectory() as root:
             kv, state = Rows(), States()
@@ -695,6 +726,47 @@ class CudaTierTests(unittest.TestCase):
                 self.assertGreater(found["bandwidth_gbps"]["device_to_host"] or 0, 0)
             cache.close()
 
+    def test_a_place_larger_than_its_staging_restores_bit_for_bit_and_keeps_only_that_staging(self):
+        torch = self.torch
+        from crit_plugins import prompt_tiers
+        self.addCleanup(setattr, prompt_tiers, "STAGE", prompt_tiers.STAGE)
+        prompt_tiers.STAGE = 1 << 20
+
+        class Wide(States):
+            """A state of 6 MiB in two tensors, noise."""
+
+            def __init__(self):
+                super().__init__(4)
+                self.data = torch.randn(3, 4, 1 << 18, device="cuda")
+                self.window = torch.randn(1, 4, 3 << 19, device="cuda").to(torch.bfloat16)
+
+            def open(self, sequence):
+                Pool.open(self, sequence)
+                self.index[sequence] = self.free.pop(0)
+
+            def grow(self, sequence, length):
+                Pool.grow(self, sequence, length)
+
+        pool, state = kv_pool_class()([0], 2, 64, 4096, "cuda", "bf16", page=16), Wide()
+        tiers = prompt_tiers.PromptTiers(host_bytes=1 << 28, fingerprint="weights:w1", block_tokens=256)
+        cache = PromptCache([pool], states=[state], entries=1, tiers=tiers)
+        self.addCleanup(cache.close)
+        tiers.arena.wait()
+        prompt = list(range(1, 1001))
+        for name, tokens in (("a", prompt), ("b", [9] * 1000)):   # one entry: "a" leaves as "b" retires
+            cache.open(name, tokens)
+            pool.tier_take(name, len(tokens))
+            state.grow(name, len(tokens))
+            if name == "a":
+                saved = [view.clone() for view in state.tier_views("a")]
+            cache.retire(name, tokens)
+        state.data.fill_(7)
+        state.window.fill_(7)
+        self.assertEqual(cache.open("c", prompt + [5]), len(prompt))
+        for view, before in zip(state.tier_views("c"), saved):
+            self.assertTrue(torch.equal(view, before))
+        self.assertLessEqual(max(buffer.numel() for buffer in tiers._staging.values()), 1 << 20)
+
     def test_closed_tiers_unregister_and_unmap_their_arena_so_engines_one_after_another_pin_one_arena(self):
         from crit_plugins.prompt_tiers import PromptTiers
 
@@ -863,6 +935,15 @@ class LedgerTests(unittest.TestCase):
         self.assertNotIn(2, pool.lengths)                     # closed when it ended, not kept
         self.assertEqual(list(cache.kept), [1])
         self.assertFalse(cache.mark(2, 3))
+
+    def test_a_request_to_be_continued_reuses_nothing_and_is_kept(self):
+        from crit_plugins.prompt_cache import KEEP
+        pool = Pool()
+        cache = PromptCache([pool])
+        self.serve(cache, [pool], 1, [5, 6, 7, 8])
+        self.assertEqual(self.serve(cache, [pool], 2, [5, 6, 7, 8, 9], [3, 4], allow=KEEP), 0)
+        self.assertEqual(cache.open(3, [5, 6, 7, 8, 9, 3, 4, 2]), 7)
+        self.assertEqual(cache.counted["misses"], 1)          # the first request's: this one asked for no reuse
 
     def test_the_longest_prefix_wins_and_an_extended_sequence_leaves(self):
         pool = Pool()
@@ -1269,6 +1350,15 @@ class EngineTests(unittest.TestCase):
         for options in ({}, {"prompt_cache": False}, {"logprobs": 2}):
             reply, timing = self.ask(engine, prompt + [5], **options)
             self.assertEqual((reply, timing["reused_prompt_tokens"]), (oracle(prompt + [5], 6), 0))
+        from crit_plugins.prompt_cache import KEEP            # a reply in two generations: the second goes on
+        longer = [90 + i % 7 for i in range(40)]
+        reply, timing = self.ask(engine, longer, prompt_cache=KEEP)
+        self.assertEqual((reply, timing["reused_prompt_tokens"]), (oracle(longer, 6), 0))
+        reply, timing = self.ask(engine, longer, prompt_cache=KEEP)
+        self.assertEqual((reply, timing["reused_prompt_tokens"]), (oracle(longer, 6), 0))
+        turn = longer + reply + [5]
+        again, timing = self.ask(engine, turn, prompt_cache=True)
+        self.assertEqual((again, timing["reused_prompt_tokens"]), (oracle(turn, 6), len(longer) + len(reply) - 1))
         # A replay follows its own continuation and never reads the cache.
         reply, timing = self.ask(engine, prompt, replay=oracle(prompt, 6), prompt_cache=True)
         self.assertEqual(timing["reused_prompt_tokens"], 0)

@@ -1,15 +1,15 @@
 # Grouped experts over bundles
 
-Run a layer's routed SwiGLU experts in the format the checkpoint stores them, for decode rows and prompt chunks alike,
-from wherever the experts sit: the plugin's own loaded experts or a residency cache's slot store. Each expert is one
-contiguous **bundle**; a call names each expert's bundle through a **slot table**, groups the routes by expert on the
-device, runs every expert's gate/up and down rows once for all of its routes, and sums each token's routes in route
-order. A route's result is one function of the route and its expert: the same bits alone or batched, in any chunk,
-in a decode row or a prompt chunk, so batched decoding matches serial decoding and prompts may share passes.
+The experts slot's plugin of a model with routed experts: each expert is one contiguous **bundle**, a call names each
+expert's bundle through a **slot table**, and decode rows and prompt chunks run one kernel, from the plugin's own loaded
+experts or a residency cache's slot store.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## When to use it
 
-Use it as the experts slot's plugin of a model with routed SwiGLU experts (top-k routing, a [2 * inter][hidden]
+It serves routed SwiGLU experts (top-k routing, a [2 * inter][hidden]
 gate/up matrix with the gate rows first, a [hidden][inter] down matrix, both multiples of 64) in bf16, fp8 with
 channel or 128 x 128 block scales, nvfp4, int4 with an E4M3 scale per 16, mxfp4, or AWQ / GPTQ int4 with a zero
 point a group (bundle format `int4_zp:<group>`, loaded as `awq` or `gptq` tensors `qweight`, `qzeros`, `scales`;
@@ -20,10 +20,6 @@ captured in a CUDA graph (rounds:experts).
 The gate of the block's product, `act(gate) * up`, is SiLU unless the model plugin says otherwise: `activate(name)`
 (the fact `experts:activations`) sets it for every layer, `silu` or `gelu_tanh` (GELU in its tanh form, Gemma's), in
 the kernel's tensor arithmetic and in the fallback alike. The declared W4A4 order is SiLU's alone.
-
-Don't use it for experts gated otherwise, or shapes that are not multiples of 64; a provider's grouped GEMM that is
-faster on the target is worth measuring against it, but only one that keeps a route's bits independent of the rows
-beside it can replace it without changing what batched requests decode.
 
 ## How it works
 
@@ -87,17 +83,11 @@ host_int.h) for nvfp4 W4A4 and int4 W4A8 experts: the bits crit's CPU expert tie
 dispatch that sends some routes to the CPU changes no token. Only the kernel computes it: without the kernel the
 plugin refuses the option, naming the kernel and why it is not here.
 
-**FP4 at each route's own scale** (`arithmetic` or `prompt_arithmetic`: `fp4-row`, `fp4-row2`) runs NVFP4 experts on
-the block-scaled FP4 tensor cores without input scales: each route's row of inputs, then of the intermediate, is
-quantized at g = 6 * 448 / amax of the row by crit's declared NVFP4 quantizer, one FP4 term a value (`fp4-row`, W4A4) or
-two (`fp4-row2`: the first term's remainder at the same g, about 8 bits a value). On Inkling-2-Mini's experts (hidden
-2,304, inter 1,152, top 8) on an RTX 5090 a layer takes:
-
-| Tokens | `tensor` | `fp4-row` | `fp4-row2` |
-| --- | --- | --- | --- |
-| 4,096 | 6.55 ms | 3.99 ms | 6.78 ms |
-| 1,024 | 2.18 ms | 1.49 ms | 2.24 ms |
-| 16 | 0.28 ms | 0.31 ms | |
+**FP4 at each route's own scale** (`arithmetic` or `prompt_arithmetic`: `fp4-row`, `fp4-row2`) runs NVFP4 experts on the
+block-scaled FP4 tensor cores without input scales: each route's row of inputs, then of the intermediate, is quantized
+at g = 6 * 448 / amax of the row by crit's declared NVFP4 quantizer, one FP4 term a value (`fp4-row`, W4A4) or two
+(`fp4-row2`: the first term's remainder at the same g, about 8 bits a value). On the page's Inkling-2-Mini experts
+`fp4-row2` takes 6.78 ms a layer at 4,096 tokens and 2.24 at 1,024, no less than `tensor`.
 
 `prompt_arithmetic` gives prompt rows (the calls a model marks prompt, experts:phases) another arithmetic than decode
 rows': `prompt_arithmetic: fp4-row` speeds prompts while decode rows keep `arithmetic`. A prompt row's bits are then its
@@ -193,15 +183,10 @@ again = fallback.combine(fallback.route_outputs(x, ids, moved, slots, found, Fal
 assert torch.equal(again, out)
 ```
 
-## Costs and validation
+## Validation
 
 tests/test_plugin.py: the host form equals experts-reference on crit's experts cases. tests/test_device.py, through the
 kernel (where it builds) and the fallback: every format within 5e-3 of the largest output of an FP64 block over the same
 decoded weights (3e-2 for W4A4, where an FP32 intermediate a rounding away from an E2M1 boundary takes the other code);
 a route's bits the same alone, batched, in parts and in prompt-sized calls; a permuted slot store and another tier's
 rows joined in route order give the all-device bits; captured calls replay; and what the plugin refuses.
-
-Measured on an RTX 5090 with every expert in device memory (the kernel's card has the table): a decode layer of 512
-NVFP4 experts (2560 x 640, top 10) takes 42 us for one token and 131 us for four (about 0.66-0.86 TB/s of weights);
-128 FP8 experts (4096 x 1536, top 8) move 1.25-1.42 TB/s in decode and run prompt chunks at 96-112 TFLOPS. The torch
-fallback takes 20 ms for one token of the NVFP4 shape: a correct path, not a fast one.

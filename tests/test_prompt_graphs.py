@@ -294,5 +294,25 @@ class PromptGraphTests(unittest.TestCase):
         self.assertIsNone(prompts.run(1, 0, [1] * 70))   # past every bucket: the eager path
 
 
+class ArenaTests(unittest.TestCase):
+    def test_a_chunk_captured_after_the_load_leaves_the_steps_their_memory(self):
+        # A warm start captures its prompt chunks before its largest score has run: a 2,048-token chunk's graph took
+        # the bytes that score needed, and the engine died of it in the background
+        from types import SimpleNamespace
+        from unittest import mock
+        from crit_plugins.prompt_graphs import PromptGraphs, PromptsRefused
+        asked = []
+        memory = SimpleNamespace(arena=600, headroom=200, keeps=lambda: 800, need=asked.append,
+                                 free=lambda release=False: 1500)
+        with mock.patch("crit_plugins.memory.of", return_value=memory):
+            prompts = PromptGraphs(lambda batch: batch.tokens_t, device="cpu", buckets=(16, 64), needs=lambda n: 20 * n)
+            prompts._leave_the_arena(16)
+            with self.assertRaisesRegex(PromptsRefused, "64-token prompt chunk"):
+                prompts._leave_the_arena(64)
+            self.assertEqual(asked, [320, 1280])   # the givers were asked for the bytes first
+            memory.arena = 0                       # a capture of the load's own: the arena is sized after it
+            prompts._leave_the_arena(64)
+
+
 if __name__ == "__main__":
     unittest.main()

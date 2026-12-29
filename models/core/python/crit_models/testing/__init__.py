@@ -58,6 +58,15 @@ except ImportError:
 GREEDY = {"temperature": 0.0}
 BASE = ["attention-state", "softmax-attention", "projections-dense", "token-sampling", "device-placement",
         "fused-norms", "memory-table-rows"]
+
+
+def package_module(plugin, name):
+    """Module `name` of the model plugin in folder `plugin` as an engine imports it (its core's code under .core)."""
+    import importlib
+    from crit_plugins.assemble import plugin_package
+    from crit_plugins.manifest import load_manifest
+    return importlib.import_module(f"{plugin_package(load_manifest(plugin)).__name__}.{name}")
+
 # The library plugins every engine here may load (fused-norms' base, and its stand-in on the CPU, is torch-norms):
 # a model plugin's test_with names them beside the ones its own classes name, so crit plugins add brings them.
 PLUGINS = BASE + ["torch-norms"]
@@ -453,11 +462,14 @@ class Layout(Engines):
         facts = self.engine.model.facts()
         self.assertTrue(facts["spans"]["calibrated"], facts["spans"])
         self.assertEqual(set(facts["spans"]["costs"]), {"c", "a", "b"})
-        # the calibration's steps are Core's measured steps: their peak bytes a row, from Core's allocator, state
-        # the deepest prompt chunk Core's arena holds (info's step_bytes)
+        # the calibration's steps are Core's measured steps: their peak bytes, a fixed part and a further row's, from
+        # Core's allocator, state the deepest prompt chunk Core's arena holds (info's step_bytes); a small model's row
+        # may take none beyond the fixed part. The facts give each part in whole bytes.
         model = self.engine.model
-        self.assertGreater(facts["spans"]["row_bytes"], 0)
-        self.assertEqual(model.info()["step_bytes"], int(facts["spans"]["row_bytes"] * model.chunk))
+        spans = facts["spans"]
+        stated = spans.get("fixed_bytes", 0) + spans["row_bytes"] * model.chunk
+        self.assertGreater(stated, 0)
+        self.assertAlmostEqual(model.info()["step_bytes"], stated, delta=model.chunk + 1)
 
     def test_decode_runs_in_rounds(self):
         if self.device != "cuda":

@@ -11,7 +11,7 @@ from .errors import TextError, model_files, read_json_object
 from .generation import GenerationConfig
 from .prompt_cache import PromptTokenCache
 from .stream import TextStream
-from .template import ChatTemplates, chat_template_sources
+from .template import ChatTemplates, chat_template_sources, thinking_off
 from .tokenizer import Tokenizer
 
 
@@ -86,6 +86,10 @@ class ModelText:
     def render(self, messages, *, template=None, tools=None, **variables):
         """Render with the selected chat template (ModelTextError when the model has none); see ChatTemplate.render."""
         return self.templates.select(template, tools=tools).render(messages, tools=tools, **variables)
+
+    def thinking_off(self, *, template=None, tools=None):
+        """The variables that turn thinking off in the chat template render() selects (crit_core.text.thinking_off)."""
+        return thinking_off(self.templates.select(template, tools=tools).source)
 
     def encode_chat(self, messages, *, template=None, tools=None, **variables):
         """Render, then encode with add_special_tokens=False as transformers' apply_chat_template does: a BOS comes

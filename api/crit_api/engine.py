@@ -16,6 +16,7 @@ from crit.records import digest, keys, now, number, read_json, safe_path, text, 
 from crit.run.records import attempts, record
 from crit.run.store import ROOT, RunStore
 
+from crit_core import clock
 from crit_core.serving import (COMPLETION_CAPABILITY, CONCURRENT_CAPABILITY, CONSTRAINTS_CAPABILITY,
                                CONTINUE_CAPABILITY, FIT_OUTPUT_CAPABILITY, GRAMMAR_CAPABILITY, IMAGES_CAPABILITY,
                                PREDICTION_CAPABILITY,
@@ -973,7 +974,7 @@ class ServedEngine:
 
     def _load(self, spec, candidate_id, stop):
         """Load the candidate's engine on the host: None once loaded, else "cancelled" or "timed_out"."""
-        began = time.monotonic()
+        began = clock.now()
         try:
             loaded = self.runtime.call("load", {"spec": spec}, _CommandStop(stop, self._stopping),
                                        self.load_seconds(spec), stall=LOAD_STALL_SECONDS)
@@ -983,7 +984,7 @@ class ServedEngine:
                 return loaded["status"]
             if loaded["status"] != "completed":
                 raise EngineError(loaded.get("error") or "Engine loading failed")
-            self._loaded(candidate_id, loaded, time.monotonic() - began)
+            self._loaded(candidate_id, loaded, clock.now() - began)
         except BaseException as exc:
             if not self._stopping.is_set():
                 self._retire(exc)

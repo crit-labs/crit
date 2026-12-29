@@ -13,7 +13,8 @@ at one position, keyed by the key of the block that ends there.
 
 Write-behind. When a sequence becomes kept, its blocks (and its places' stands) are copied right away on a low-priority
 side stream, off every request's path: each block's rows gathered from the pools' pages into a device staging buffer,
-then copied asynchronously into the host arena, block by block. The side stream waits for the device work that wrote
+then copied asynchronously into the host arena, block by block. A stand crosses in runs of at most STAGE bytes, so
+its staging stays small whatever the states hold. The side stream waits for the device work that wrote
 the sequence (an event), and a kept sequence's pages and states no longer change (a fork writes into its own copy of
 a shared page). Before the cache closes a kept sequence or a mark's state copy, release() makes the reuse of their
 memory wait for the copies still reading it: on the device (the engine's stream waits on the copy's event) where
@@ -64,6 +65,7 @@ import time
 BLOCK_TOKENS = 256    # a block's positions (rounded up to a multiple of the pools' pages)
 ALIGN = 4096          # every arena region and file extent starts and ends on this boundary (direct I/O's)
 PART = 256            # a part's offset within a block (each pool store's rows, each state)
+STAGE = 16 << 20      # a stand crosses the link in runs of at most this many bytes: its staging, whatever its size
 SLAB = 256 << 20      # the host arena grows by slabs of this many bytes (at most its budget; more for a larger region)
 READERS = 4           # threads that read blocks from disk at once
 TOUCHERS = 4          # slabs the arena maps and touches at once while the engine loads (page faults scale with them)
@@ -82,6 +84,47 @@ def _align(nbytes, to=ALIGN):
 def _view(address, nbytes):
     """A writable memoryview of host memory at `address`."""
     return memoryview((ctypes.c_char * int(nbytes)).from_address(int(address))).cast("B")
+
+
+def _pieces(offset, tensor, most):
+    """`tensor`, whose bytes lie row-major at `offset` of a stand, as (offset, slice) of at most `most` bytes each
+    (one element at least), split along its leading dimensions."""
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes <= most or tensor.numel() <= 1:
+        if nbytes:
+            yield offset, tensor
+        return
+    dim = next(d for d, size in enumerate(tensor.shape) if size > 1)
+    row = nbytes // tensor.shape[dim]
+    rows = max(1, most // row)
+    for first in range(0, tensor.shape[dim], rows):
+        part = tensor.narrow(dim, first, min(rows, tensor.shape[dim] - first))
+        yield from _pieces(offset + first * row, part, most)
+
+
+def _runs(parts, tensors, most=None):
+    """A stand's tensors (its `parts` say where each lies) in runs that cross the link one at a time: (start, stop,
+    [(offset, slice)]), the stand's bytes [start, stop) and the slices they are, a run at most `most` bytes (STAGE)."""
+    most = most or STAGE
+    start, stop, run = 0, 0, []
+    for (offset, _, _), tensor in zip(parts, tensors):
+        for at, piece in _pieces(offset, tensor, most):
+            end = at + piece.numel() * piece.element_size()
+            if run and (end - start > most or (at - start) % piece.element_size()):   # a view starts on its dtype
+                yield start, stop, run
+                run = []
+            if not run:
+                start = at
+            run.append((at, piece))
+            stop = end
+    if run:
+        yield start, stop, run
+
+
+def _bytes_as(buffer, offset, tensor):
+    """The bytes of `buffer` at `offset` seen as `tensor`'s dtype and shape."""
+    n = tensor.numel() * tensor.element_size()
+    return buffer[offset:offset + n].view(tensor.dtype).view(tensor.shape)
 
 
 # -- the host arena ----------------------------------------------------------------------------------------------------
@@ -863,25 +906,24 @@ class PromptTiers:
                     block.job = job
                     job.nbytes += block.nbytes
             for stand, flat in stood:
-                work.append(self._prepare_stand(stand, flat, stream))
+                work.extend(self._prepare_stand(stand, flat, stream))
                 stand.job = job
                 job.nbytes += stand.nbytes
         return work
 
     def _prepare_stand(self, stand, flat, stream):
-        """A stand's states into staging, then over the link: (bytes, run), for the copy thread."""
-        buffer = self.staging("stand", stand.nbytes, (stream,))
-        steps = []
-        for (offset, shape, dtype), v in zip(stand.parts, flat):
-            n = v.numel() * v.element_size()
-            steps.append((buffer[offset:offset + n].view(v.dtype).view(v.shape), v))
-        target, source = stand.region.tensor, buffer[:stand.nbytes]
+        """A stand's states, a run at a time (_runs) into one staging buffer, then over the link: [(bytes, run)], for
+        the copy thread. The runs follow each other on the spill stream, so each finds the buffer free."""
+        buffer = self.staging("stand", min(STAGE, stand.nbytes), (stream,))
+        target = stand.region.tensor
 
-        def run():
-            for out, v in steps:
-                out.copy_(v)
-            target.copy_(source, non_blocking=True)
-        return stand.nbytes, run
+        def copy(start, stop, pieces):
+            def run():
+                for at, piece in pieces:
+                    _bytes_as(buffer, at - start, piece).copy_(piece)
+                target[start:stop].copy_(buffer[:stop - start], non_blocking=True)
+            return stop - start, run
+        return [copy(*run) for run in _runs(stand.parts, flat)]
 
     def _chunks(self, made):
         """`made` in chunks: consecutive blocks whose parts have one shape and follow each other's rows, as many as
@@ -1303,33 +1345,34 @@ class PromptTiers:
         from the host on `stream` and the scatters on the second one. Returns the stand's payload, or None."""
         import torch
         slots = self._slots(sequence, rows, self.restore_scatter if self.cuda else None)
-        every = [c for c, _ in blocks] + ([stand] if stand is not None else [])
-        pipe = _Pipe(self, "restore", stream, self.restore_scatter, max([c.nbytes for c in every], default=0)) \
-            if self.cuda else None
+        most = max([b.nbytes for b, _ in blocks] + ([min(STAGE, stand.nbytes)] if stand is not None else []), default=0)
+        pipe = _Pipe(self, "restore", stream, self.restore_scatter, most) if self.cuda else None
 
-        def load(copy):
-            """The copy's bytes into a staging buffer (on CUDA), from the arena (on a host device the arena's
-            region itself, given back by finish())."""
+        def take(copy):
+            """The copy is in the arena, its bytes there once the restore stream's next work runs."""
             reads.take(copy)
-            if not pipe:
-                return copy.region.tensor
-            buffer = pipe.stage()
-            if copy.job is not None and not copy.job.done():
+            if pipe and copy.job is not None and not copy.job.done():
                 stream.wait_event(copy.job.event)   # its spill is still filling it
+
+        def load(copy, start, stop):
+            """Bytes [start, stop) of the copy in a staging buffer (on CUDA), from the arena (on a host device the
+            arena's region itself)."""
+            source = copy.region.tensor[start:stop]
+            if not pipe:
+                return source
+            buffer = pipe.stage()
             with torch.cuda.stream(stream):
-                buffer[:copy.nbytes].copy_(copy.region.tensor, non_blocking=True)
-            reads.done(copy, stream)
+                buffer[:stop - start].copy_(source, non_blocking=True)
             pipe.handoff()
             return buffer
 
-        def finish(copy):
+        def finish():
             if pipe:
                 pipe.release()
-            else:
-                reads.done(copy, None)
 
         for block, used in blocks:
-            source = load(block)
+            take(block)
+            source = load(block, 0, block.nbytes)
             parts, _ = self.layout(block.start, block.stop)
             with torch.cuda.stream(pipe.second) if pipe else _nothing():
                 for i, j, first, count, offset, shape in parts:
@@ -1339,32 +1382,33 @@ class PromptTiers:
                     store = self.pools[i].tier_stores()[j]
                     rows_of = source[offset:offset + math.prod(shape)].view(shape)[:, :n]
                     store.index_copy_(1, slots[i][first:first + n], rows_of)
-            finish(block)
+            finish()
+            reads.done(block, stream if pipe else None)
             job.nbytes += block.nbytes
         if stand is None:
             return None
-        index, made = 0, []
+        made = []
         devices = _devices(stand.payload)   # the payload's tensors on the engine's stream, where the model uses them
         for k, (offset, shape, dtype) in enumerate(stand.parts[sum(stand.states):]):
             where = devices[k] if k < len(devices) else str(self.device)
             made.append(torch.empty(shape, dtype=getattr(torch, dtype), device=where))
-        source = load(stand)
-        with torch.cuda.stream(pipe.second) if pipe else _nothing():
-            for pool, count in zip(self.states, stand.states):
-                views = pool.tier_views(sequence)
-                if len(views) != count:
+        states = []
+        for pool, count in zip(self.states, stand.states):
+            views = pool.tier_views(sequence)
+            if len(views) != count:
+                raise ValueError("a stand's states do not fit the state pool")
+            for view, (_, shape, dtype) in zip(views, stand.parts[len(states):]):
+                if tuple(view.shape) != tuple(shape) or str(view.dtype).replace("torch.", "") != dtype:
                     raise ValueError("a stand's states do not fit the state pool")
-                for view in views:
-                    offset, shape, dtype = stand.parts[index]
-                    if tuple(view.shape) != tuple(shape) or str(view.dtype).replace("torch.", "") != dtype:
-                        raise ValueError("a stand's states do not fit the state pool")
-                    n = view.numel() * view.element_size()
-                    view.copy_(source[offset:offset + n].view(view.dtype).view(view.shape))
-                    index += 1
-            for tensor, (offset, shape, dtype) in zip(made, stand.parts[index:]):
-                n = tensor.numel() * tensor.element_size()
-                tensor.copy_(source[offset:offset + n].view(tensor.dtype).view(tensor.shape))
-        finish(stand)
+                states.append(view)
+        take(stand)
+        for start, stop, pieces in _runs(stand.parts, states + made):
+            source = load(stand, start, stop)
+            with torch.cuda.stream(pipe.second) if pipe else _nothing():
+                for at, piece in pieces:
+                    piece.copy_(_bytes_as(source, at - start, piece))
+            finish()
+        reads.done(stand, stream if pipe else None)
         job.nbytes += stand.nbytes
         return _rebuild(stand.payload, made)
 

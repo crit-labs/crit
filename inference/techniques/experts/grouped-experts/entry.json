@@ -33,6 +33,25 @@
       "workspace_mib: how many tokens of a long prompt chunk run at once"
     ]
   },
+  "symptoms": [
+    "slow-decode",
+    "slow-prefill",
+    "many-small-launches",
+    "format-not-supported"
+  ],
+  "sources": [
+    {
+      "title": "Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer",
+      "url": "https://arxiv.org/abs/1701.06538",
+      "for": "the layer itself: a router and the experts it picks"
+    },
+    {
+      "title": "Introducing NVFP4 for Efficient and Accurate Low-Precision Inference",
+      "url": "https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/",
+      "for": "the 4-bit format of the stored experts"
+    }
+  ],
+  "own_work": "one block an expert and the grouping by table",
   "path": "inference/techniques/experts/grouped-experts/README.md",
   "code_path": "inference/techniques/experts/grouped-experts/code",
   "code_files": [

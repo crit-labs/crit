@@ -64,12 +64,14 @@ struct HostMatrix {
 constexpr int kTiledActs = 1, kTiledWeights = 2;
 
 // gemm-native's output: out [..][ld] in FP32 or BF16 (one rounding, to nearest even, of the FP32 result), each output
-// column c times col[c] when col is given (FP32, after the global scale: (sum x post / global) x col[c]).
+// column c times col[c] when col is given (FP32, after the global scale: (sum x post / global) x col[c]), then each
+// output row r times row[r] when row is given (activations quantized each token under a scale of its own).
 struct NativeOut {
     void* data = nullptr;
     int ld = 0;
     int bf16 = 0;
     const float* col = nullptr;
+    const float* row = nullptr;
     int rows = 0;   // rows the output holds (0: unknown; the TMA-store epilogue needs it)
 };
 

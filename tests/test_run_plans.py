@@ -1806,7 +1806,7 @@ class PromptActivationTests(PlanFixture, unittest.TestCase):
         is asked for it, but one is still asked where the parent served BF16."""
         recorded = self.store.plan(self.run_id, {**plan(levers=[], forecast=None), "prompt_activations": "stored"})
         parent = self.candidate(plan_id=recorded["plan_id"])["candidate_id"]
-        served = {"nvfp4": "stored", "fp8": "fp8"}
+        served = {"nvfp4": "fp8", "fp8": "stored"}
         self.evaluated(parent, status(), engine={"prompt_activations": served})
         forecast = {**plan()["forecast"], "prefill": {"low": 1100.0, "expected": 1500.0, "high": 2000.0}}
         follow = {**plan(parent, forecast=forecast), "prompt_activations": served}
@@ -1814,7 +1814,7 @@ class PromptActivationTests(PlanFixture, unittest.TestCase):
                                                 ".*state what it served and why \\(gaps entry activation:served"):
             self.store.plan(self.run_id, follow)
         stated = {"kpi": "prefill", "gap": "activation:served", "answer": "cause",
-                  "detail": "fp8 has no kernel for its stored activations; plan-0001's \"stored\" misstated it"}
+                  "detail": "nvfp4 has no kernel for its stored activations; plan-0001's \"stored\" misstated it"}
         with self.assertRaisesRegex(ValueError, "activation:served' states what the parent served .*answer cause"):
             self.store.plan(self.run_id, {**follow, "gaps": [{**stated, "answer": "rejected"}]})
         accepted = self.store.plan(self.run_id, {**follow, "gaps": [stated]})

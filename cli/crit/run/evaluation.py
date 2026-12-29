@@ -5,7 +5,8 @@ measures it over the chat API like any served engine (crit-eval's docs/README.md
 history, held-out prompts, the long-context curve, retrieval and quality, the engine's scores of the fixed quality
 texts through its serving paths (chat-score-v1) against the reference scores of the run's model stored under the
 data. When the data holds none yet, the run's model scores the texts first (crit eval reference), once, before the
-candidate is served. The result is retained under the candidate's eval/ folder for checks to reference; it
+candidate is served; an external engine is asked for its scoring call before that, and one without it is measured for
+speed alone. The result is retained under the candidate's eval/ folder for checks to reference; it
 publishes no check or benchmark.
 
 Every part runs in one attempt on one loaded engine (the lower-context gate opens its own, at its context). The
@@ -202,6 +203,22 @@ def baseline_result(store, run_id, value):
     return read_json(path)
 
 
+def baseline_package(store, run_id, value):
+    """The package folder of the candidate whose result --baseline names (its id, or a path under its folder), which
+    Eval's generality gate measures again beside this candidate: None for a result from elsewhere and for an external
+    engine, which leave that gate unmeasured, saying so."""
+    from .external import candidate_spec
+    root = store.directory(run_id).resolve()
+    path = root / "candidates" / str(value)
+    if not path.is_dir():
+        path = next((p for p in (Path(value), root / str(value)) if p.is_file()), Path(value)).resolve()
+    if not path.is_relative_to(root / "candidates") or path == root / "candidates":
+        return None
+    folder = root / "candidates" / path.relative_to(root / "candidates").parts[0]
+    package = folder / "package"
+    return package if (package / "manifest.json").is_file() and candidate_spec(folder) is None else None
+
+
 def eval_key(package_sha, device, prepared, data, options, parts):
     """The measurement key of an Eval (crit.measurements): the package it measured, the GPU, the checkpoint as Eval
     identifies it, crit Eval's protocol and version, and every option that changes what it measures, the prepared
@@ -218,15 +235,19 @@ def eval_key(package_sha, device, prepared, data, options, parts):
     # The baseline is the result --baseline resolved to (baseline_result): its content, not where it was read from.
     chosen["baseline"] = digest(options["baseline"]) if options.get("baseline") is not None else None
     chosen["context_basis"] = {k: v for k, v in (options.get("context_basis") or {}).items() if k != "device_file"}
+    # The baseline's package, which the generality gate measures: another one, another Eval.
+    if options.get("baseline_package") is not None:
+        chosen["baseline_package"] = digest(read_json(Path(options["baseline_package"]) / "manifest.json"))
     return measurement_key("eval", {"package_sha256": package_sha}, gpu_of(device), prepared["model"]["sha256"],
                            {"crit_eval": crit_eval.__version__, "protocol": load_json(EVAL_DIR / "protocol.json")["protocol"]},
                            {**chosen, "parts": sorted(parts), "prepared_sha256": file_sha(Path(data) / PREPARED)})
 
 
 def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, seconds=None, label=None, stage=None,
-             certify=False, budget_seconds=None, resume=None, reuse=False):
+             certify=False, budget_seconds=None, resume=None, reuse=False, baseline_package=None):
     """Reserve, score the data's quality texts on the run's model unless stored, serve the candidate, run Eval on it
-    over the chat API, stop the server and settle. stage, certify and budget_seconds: how far Eval measures
+    over the chat API, stop the server and settle. baseline_package: the baseline
+    engine's package folder (baseline_package()), for the generality gate. stage, certify and budget_seconds: how far Eval measures
     (crit_eval.run.runner.run). resume: True or an attempt id: go on from that Eval attempt's journal (the newest's
     with True), which must have measured this package with the same options. Returns the retained result (path
     relative to the run, sha256) and its status. Every completed Eval is kept in the workspace's measurements/ by its
@@ -237,6 +258,7 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     from crit_eval.quality.prepare import PREPARED, model_identity, prepared_template
     from crit_eval.run.journal import path_for
     from crit_eval.run.runner import PARTS
+    from .external import candidate_spec
     root = store.directory(run_id)
     run = load_run(root)
     folder = unsealed(root, candidate_id)
@@ -283,7 +305,7 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     # The terms in force now (the newest segment's amendments), which the attempt's reservation takes.
     latest = amendments(root, max(p.stem for p in (root / "segments").glob("segment-*.json")))
     _, latest_exactness, latest_match = quality_terms(run["spec"]["correctness"], latest)
-    key_options = dict(device=device, baseline=baseline,
+    key_options = dict(device=device, baseline=baseline, baseline_package=baseline_package,
                        quality_budget=user_quality_budget(run["spec"]["correctness"], latest) or None,
                        exactness=latest_exactness, speculative_match=latest_match,
                        quality_mode=quality_mode(run["spec"]["correctness"]),
@@ -310,7 +332,9 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     _, exactness, match = quality_terms(run["spec"]["correctness"], changes)
     # Only the limits the user set: Eval applies its mode's own, and the checkpoint's stored allowance where none is set.
     budget = user_quality_budget(run["spec"]["correctness"], changes) or None
-    options = dict(label=label, device=device, baseline=baseline, quality_budget=budget, exactness=exactness,
+    options = dict(label=label, device=device, baseline=baseline, baseline_package=baseline_package,
+                   # The generality gate opens both packages itself; an external engine has none to open.
+                   package=folder / "package" if candidate_spec(folder) is None else None, quality_budget=budget, exactness=exactness,
                    speculative_match=match,
                    quality_mode=quality_mode(run["spec"]["correctness"]),
                    context_tokens=constraints["kv_tokens"], context_basis=basis,
@@ -375,6 +399,16 @@ class Opening:
         see close (an external candidate's)."""
         return None
 
+    def release(self):
+        """Give the device back before Eval's generality gate opens the candidate and the baseline itself (crit-eval's
+        run/generality.py)."""
+        self.stop()
+
+    def scores_text(self, model, data, tokens):
+        """Whether the engine can score fixed text, which the reference's scores are for. A plugin package is taken
+        to: crit serve has the call, for any package that declares it."""
+        return True
+
 
 class EvalEngines(Opening, Served):
     def close_report(self):
@@ -394,7 +428,22 @@ def eval_engines(store, run_id, candidate_id, attempt, kv_tokens, prepared, log,
     from .external import External, candidate_spec
 
     class ExternalEngines(Opening, External):
-        pass
+        def scores_text(self, model, data, tokens):
+            """Whether the engine answers the scoring call (Eval asks it as it opens any server), asked before the
+            reference scores data that holds no scores: that takes the device for minutes to hours, for nothing where
+            the engine is measured for speed alone. Such an engine stays up for its Eval; one that scores is stopped,
+            since the reference needs the device to itself."""
+            from crit_eval.quality.fixed import STORE
+            from crit_eval.run.adapters import open_engine
+            if (data / STORE / "index.json").is_file():
+                return True
+            engine, _ = open_engine(self, model, {}, speculative=True, context_tokens=tokens)
+            if callable(getattr(engine, "score", None)):
+                self.stop()
+                return True
+            log("quality: the engine has no scoring call (POST /v1/crit/score), so the reference scores nothing and "
+                "Eval measures speed alone")
+            return False
     if candidate_spec(safe_path(store.directory(run_id), f"candidates/{candidate_id}")) is None:
         return EvalEngines(store, run_id, candidate_id, attempt.id, kv_tokens, prepared, log, deadline_at)
     served = ExternalEngines(store, run_id, candidate_id, attempt, kv_tokens, log, "Eval",
@@ -413,8 +462,9 @@ def _measure(store, run_id, candidate_id, attempt, deadline_at, model, data, out
     from crit_eval.run.runner import run as run_eval
     served = eval_engines(store, run_id, candidate_id, attempt, options["context_tokens"], load_json(data / PREPARED),
                           log, deadline_at)
-    with engine_lock(f"crit run eval {run_id} {candidate_id}", deadline=time.monotonic() + remaining(deadline_at)):
-        if "quality" in parts:
+    lock = engine_lock(f"crit run eval {run_id} {candidate_id}", deadline=time.monotonic() + remaining(deadline_at))
+    with lock, served.until(deadline_at):
+        if "quality" in parts and served.scores_text(model, data, options["context_tokens"]):
             def check():
                 # Between the reference's layers and texts: scoring stops at the reservation's deadline.
                 if remaining(deadline_at) <= 0:
@@ -433,9 +483,8 @@ def _measure(store, run_id, candidate_id, attempt, deadline_at, model, data, out
                 how = score_data(model, data, log, check)
             log(f"quality: reference scores of {how['positions']:,} positions {how['method']}"
                 + (f" in {how['seconds']:.0f} s" if how["method"] == "scored" else ""))
-        with served.until(deadline_at):
-            # Eval closes every engine it opens, also when a part fails.
-            result = run_eval(served, model, data, out, {}, parts, log=log, **options)
+        # Eval closes every engine it opens, also when a part fails.
+        result = run_eval(served, model, data, out, {}, parts, log=log, **options)
         if result.get("aborted"):
             raise ValueError("Eval aborted the round: " + result["aborted"]["detail"])
     return result

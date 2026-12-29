@@ -85,8 +85,11 @@ class Engine:
 def create_engine(context):
     return Engine(context)
 '''
+# chat-prompt-cache-v1, as every engine on Core declares: Eval turns the cache off by request. Without it Eval would tell
+# from two prompts' times whether the server keeps one, and this engine's are the runner's noise (a loaded Windows runner
+# answered the repeat in half the time, and Eval refused the server).
 SERVED = ["prefill", "decode", "chat-json-v1", "chat-resident-v1", "chat-stream-v1", "chat-sampling-temperature-v1",
-          "chat-logprobs-v1", "chat-score-v1"]
+          "chat-logprobs-v1", "chat-score-v1", "chat-prompt-cache-v1"]
 
 
 class RunEvalTests(RunFixture, unittest.TestCase):
@@ -431,6 +434,21 @@ class BaselineTests(RunFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no Eval result there"):
             found(self.store, self.run_id, "candidates/nope/eval/attempt-0001.json")
 
+    def test_the_generality_gate_gets_the_package_of_a_baseline_that_is_a_candidate_of_the_run(self):
+        candidate = self.candidate()["candidate_id"]
+        folder = self.directory / "candidates" / candidate
+        found = evaluation.baseline_package
+        self.assertIsNone(found(self.store, self.run_id, candidate))   # not packaged
+        (folder / "package").mkdir()
+        (folder / "package/manifest.json").write_text("{}", encoding="utf-8")
+        (folder / "eval").mkdir()
+        (folder / "eval/attempt-0001.json").write_text("{}", encoding="utf-8")
+        for value in (candidate, f"candidates/{candidate}/eval/attempt-0001.json", folder / "eval/attempt-0001.json"):
+            self.assertEqual(found(self.store, self.run_id, value).resolve(), (folder / "package").resolve())
+        elsewhere = self.root / "elsewhere.json"
+        elsewhere.write_text("{}", encoding="utf-8")
+        self.assertIsNone(found(self.store, self.run_id, elsewhere))
+
     def test_an_evals_key_takes_the_baseline_result_it_is_given(self):
         # crit run eval --baseline CANDIDATE passes the loaded result (baseline_result), which the key hashed as a path.
         from crit_eval.quality.prepare import PREPARED
@@ -444,6 +462,12 @@ class BaselineTests(RunFixture, unittest.TestCase):
         self.assertEqual(keys[0], keys[1], "the same result, the same key")
         self.assertNotEqual(keys[0], keys[2], "another baseline, another Eval")
         self.assertNotEqual(keys[0], keys[3])
+        # The package the generality gate measures is part of the measurement; an Eval without one keeps its key.
+        package = self.root / "base-package"
+        package.mkdir()
+        (package / "manifest.json").write_text("{}", encoding="utf-8")
+        with_package = evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": one, "baseline_package": package}, ["speed"])
+        self.assertNotEqual(keys[0], with_package)
 
 
 if __name__ == "__main__":

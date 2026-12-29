@@ -139,7 +139,7 @@ def project(parent, configuration, kv_tokens, headroom, limit=None, grace=None):
     risks a reset (crit_core.machine.step_time_limit, None where none resets the GPU); `grace`: the cancel grace a
     step ends inside (crit_plugins.steps.GRACE)."""
     from crit_plugins.memory import ARENA_SLACK
-    from crit_plugins.steps import GRACE, QUANTUM
+    from crit_plugins.steps import GRACE, QUANTUM, bytes_of
     grace = GRACE if grace is None else float(grace)
     child = chunk_of(configuration)
     if child is None:
@@ -226,10 +226,12 @@ def project(parent, configuration, kv_tokens, headroom, limit=None, grace=None):
     arena, least = seen.get("arena_bytes"), seen.get("least_free_bytes")
     memory_said = "no step memory in the parent's report"
     if arena is not None and least is not None:
-        per_row = float((costs or {}).get("m") or 0.0)
+        held = bytes_of(costs) if (costs or {}).get("m") else {"row": 0.0, "fixed": 0.0}
+        per_row, fixed = held["row"], held["fixed"]
         if per_row > 0:
-            projected = max(int(arena), int(per_row * rows * ARENA_SLACK))
-            basis = f"{per_row / 2**10:,.0f} KiB a row (the calibration's)"
+            projected = max(int(arena), int((fixed + per_row * rows) * ARENA_SLACK))
+            basis = (f"{per_row / 2**10:,.0f} KiB a row"
+                     + (f" and {fixed / 2**20:,.0f} MiB a step" if fixed else "") + " (the calibration's)")
         else:
             projected = int(arena * rows / parent["chunk"])
             basis = "the parent's arena scaled by the chunks (no calibration's bytes a row recorded)"
@@ -239,7 +241,8 @@ def project(parent, configuration, kv_tokens, headroom, limit=None, grace=None):
                        f"{spare / 2**20:,.0f} MiB above the headroom at its least-free step")
         if growth > max(0, spare):
             room = int(arena) + max(0, spare)
-            most = (int(room / ARENA_SLACK / per_row) if per_row > 0 else int(room * parent["chunk"] / arena))
+            most = (int(max(0.0, room / ARENA_SLACK - fixed) / per_row) if per_row > 0
+                    else int(room * parent["chunk"] / arena))
             most = most // QUANTUM * QUANTUM
             problems.append(f"the step arena grows by {growth / 2**20:,.0f} MiB to {projected / 2**20:,.0f} MiB, and "
                             f"{parent['candidate_id']} left {spare / 2**20:,.0f} MiB above the run's VRAM headroom at "

@@ -671,7 +671,14 @@ class ModelConfigTests(unittest.TestCase):
                  {**plain, "num_hidden_layers": 72, "n_input_layers": 16, "n_recurrent_layers": 40,
                   "n_output_layers": 16, "n_recurrent_loops": 2, "sliding_window": 64,
                   "layer_types": ["sliding_attention", "mlp", "full_attention", "mlp"] * 18},
-                 ((8, 28, 2),), 56, 28 * 32, 28 * 64 * 32 * 2)):
+                 ((8, 28, 2),), 56, 28 * 32, 28 * 64 * 32 * 2),
+                ("Dory 2, a hybrid that numbers each block as a layer",
+                 {**plain, "num_hidden_layers": 12, "n_input_layers": 4, "n_recurrent_layers": 5,
+                  "n_output_layers": 3, "n_recurrent_loops": 3, "recurrent_kv_cache_mode": "per_loop",
+                  "layer_types": ["linear_attention", "mlp", "full_attention", "mlp", "linear_attention", "mlp",
+                                  "linear_attention", "full_attention", "mlp", "linear_attention", "mlp",
+                                  "full_attention"]},
+                 ((4, 9, 3),), 22, 5 * 32, 0)):
             with self.subTest(model=name):
                 parsed = mc.parse_model_config(config)
                 self.assertEqual(parsed.layer_passes, passes)

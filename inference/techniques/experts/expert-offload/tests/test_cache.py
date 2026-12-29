@@ -946,6 +946,61 @@ class DeviceTests(PluginTestCase):
         self.assertEqual(sorted(cache.directory.key_slot[:layers * experts].tolist()),
                          sorted(int(v) if v >= 0 else -1 for v in twin.key_slot))
 
+    def test_a_smaller_layers_padding_takes_no_host_memory(self):
+        # Layers of several bundle sizes in slots of one: the pages past a layer's own size are the filler's, built and
+        # reopened from the file, and every bundle keeps its bytes.
+        import tempfile
+        torch, device = self.torch, self.device()
+        layers, experts, B, own = 3, 8, 1 << 16, {0: 5 * 4096 + 64, 1: 1 << 16, 2: 9 * 4096}
+        layout = {"bundle_bytes": B, "sizes": own}
+        self.assertEqual(expert_store.host_bytes(layout, layers, experts), experts * sum(own.values()))
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        g = torch.Generator().manual_seed(6)
+        bundles = torch.randint(1, 256, (layers * experts, B), dtype=torch.uint8, generator=g)
+        for key in range(layers * experts):
+            bundles[key, own[key // experts]:] = 0
+        for load in ("built", "reopened"):
+            store = expert_store.BundleStore(layout, layers, experts, device, path=Path(folder.name) / "experts.bin",
+                                             identity={"test": 2})
+            self.assertEqual(store.complete, load == "reopened")
+            if not store.complete:
+                for key in range(layers * experts):
+                    store.put(key // experts, key % experts, bundles[key])
+            host, _ = store.region()
+            self.assertTrue(torch.equal(host.view(layers * experts, B), bundles), load)
+            with open("/proc/self/maps") as maps:
+                start = store._mapping.address
+                spans = [[int(x, 16) for x in line.split()[0].split("-")] for line in maps if "crit-left-out" in line]
+            filled = sum(b - a for a, b in spans if start <= a < start + store.size)
+            self.assertEqual(filled, experts * ((B - 6 * 4096) + (B - 9 * 4096)), load)
+            store.close()
+
+    def test_a_smaller_layers_misses_copy_its_own_bytes(self):
+        torch, device = self.torch, self.device()
+        if device != "cuda":
+            self.skipTest("the kernel's fills and the copy engine's rows: a CUDA device")
+        layers, experts, B, own = 3, 16, 1 << 16, {0: 5 * 4096 + 64, 1: 1 << 16, 2: 9 * 4096}
+        layout = {"bundle_bytes": B, "sizes": own}
+        store = expert_store.BundleStore(layout, layers, experts, device)
+        self.addCleanup(store.close)
+        for key in range(layers * experts):
+            store.put(key // experts, key % experts, torch.full((B,), key + 1, dtype=torch.uint8))
+        cache = self.cache(store, layers, experts, 3 * experts, layout=layout, policy="clock", ring_slots=experts)
+        for layer in range(layers):
+            cache.store.fill_(255)   # a slot keeps what it held past a smaller bundle, the last layer's bytes too
+            routed = [1, 4, 5, 9]
+            held = [("decode", cache.store, cache.plan(layer, torch.tensor(routed, device=device)).tolist())]
+            slots, table = cache.prompt(layer, torch.arange(experts, device=device).view(1, -1))
+            held.append(("prompt", slots, table.tolist()))
+            torch.cuda.synchronize()
+            for path, slots, table in held:
+                for e in routed if path == "decode" else range(experts):
+                    row = slots[table[e]]
+                    self.assertTrue(bool((row[:own[layer]] == layer * experts + e + 1).all()), (path, layer, e))
+                    self.assertTrue(bool((row[own[layer]:] == 255).all()), (path, layer, e))
+            cache.end_prompt()
+
     def test_a_pinned_core_keeps_its_slots_and_its_bundles_leave_host_memory(self):
         # Experts in one place: the store leaves the core's bundles out of host memory (a store on a file reads them
         # from it again), the cache holds them in slots no plan, preload, prompt or shrink takes.

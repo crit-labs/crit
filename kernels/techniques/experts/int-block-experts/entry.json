@@ -1,0 +1,65 @@
+{
+  "id": "int-block-experts",
+  "category": "experts",
+  "summary": "Expert products of 4-bit weights with exact integer block sums, the same bits on GPU and CPU",
+  "agent_guidance": {
+    "use_when": "Experts are split between CPU and GPU and the output must not depend on the split",
+    "avoid_when": "Everything runs on one GPU with FP4 matrix units, or activations have to stay at 16 bits",
+    "provides": [
+      "Decode rows with integer dot products",
+      "A prompt product with the same bits",
+      "A faster prompt product in its own order"
+    ],
+    "engine_supplies": [
+      "Codes, block scales and factors of each matrix",
+      "Activations quantized by the rule given",
+      "A list of matrices with their rows"
+    ],
+    "preserve": [
+      "The rounding of the scale product, the lanes and the final tree",
+      "The same quantizer and gate on both processors",
+      "Explicit rounding in every step"
+    ],
+    "adapt": [
+      "Tiles, stages and grouping",
+      "The prompt product in its own order where bits may differ"
+    ]
+  },
+  "symptoms": [
+    "output-varies",
+    "experts-too-large"
+  ],
+  "sources": [
+    {
+      "title": "Introducing NVFP4 for Efficient and Accurate Low-Precision Inference",
+      "url": "https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/",
+      "for": "the weight format"
+    },
+    {
+      "title": "Microscaling Data Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2310.10537",
+      "for": "block-scaled formats"
+    },
+    {
+      "title": "CUTLASS",
+      "url": "https://github.com/NVIDIA/cutlass",
+      "for": "staged matrix products that accumulate in the instruction, a model for the prompt kernel"
+    },
+    {
+      "title": "Defeating Nondeterminism in LLM Inference",
+      "url": "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/",
+      "for": "why the order of additions matters"
+    }
+  ],
+  "own_work": "the integer order shared by CPU and GPU",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++",
+    "model": "NVFP4 or INT4 experts in widths that are multiples of 64",
+    "workload": "Decode rows and prompt chunks of experts"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Against a scalar oracle, bit for bit",
+    "performance": "RTX 5090: one token on 2560 x 640 in 6.1 us, level with cuBLAS in BF16; prompts with the shared bits take 1.7 to 11 times as long as cuBLASLt's 4-bit product, those in the faster order 1.04 to 1.12 times"
+  }
+}

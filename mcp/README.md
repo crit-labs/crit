@@ -30,8 +30,8 @@ Paths in tool calls are then that machine's paths: give them absolute.
 
 ## Tools
 
-Every subcommand of `crit run`, `crit eval`, `crit kernels`, `crit models` and `crit inference` is a tool, and so
-are `crit pull` and `crit serve`: `crit run plan` is `crit_run_plan`, `crit eval status` is `crit_eval_status`. A
+Every subcommand of `crit run`, `crit eval`, `crit techniques`, `crit kernels`, `crit models` and `crit inference` is a
+tool, and so are `crit pull` and `crit serve`: `crit run plan` is `crit_run_plan`, `crit eval status` is `crit_eval_status`. A
 tool's input schema is read from the command's own parser when the server starts, so its options, types, choices
 and help are the command line's and never drift from it. Arguments are the options' long names with underscores
 (`--from-engine` is `from_engine`); a switch is `true`, a repeatable option a list. Every `record` option takes the
@@ -52,7 +52,8 @@ joins a finished run to an engine (`crit_run_create` with `onto` starts one onto
 | `crit_run_*` | A run's records: next, create, recon, resolve, plan (`check` to check it without recording, `draft` for its skeleton), candidate, build, package, measure, eval, serve, check, seal, select, stop, cost, replay, show, ... |
 | `crit_eval_*` | crit Eval: probe, prepare, reference, run, status, kernels, workbench, compare, ab, ... |
 | `crit_pull`, `crit_serve` | Install a crit-hub engine; serve sealed candidates or an installed engine |
-| `crit_kernels_*` | List, build and sweep crit's kernel templates on this device; scaffold a workbench for a kernel the engine writes |
+| `crit_techniques_*` | List, search, show and export the technique library: inference techniques and kernels |
+| `crit_kernels_*` | List, search, build and sweep crit's kernel templates on this device; scaffold a workbench for a kernel the engine writes |
 | `crit_models_*` | List the model techniques and finished model plugins, inspect a checkpoint, make a tiny random checkpoint, diff a model plugin against its reference, keep a built model plugin |
 | `crit_inference_*` | List, search, show and check the Inference techniques |
 | `crit_serve_status` | A running `crit serve`'s `/health` and `/v1/models`; its `api_key` goes only to this machine or a private network address |
@@ -60,7 +61,8 @@ joins a finished run to an engine (`crit_run_create` with `onto` starts one onto
 
 Every tool carries MCP annotations: its `title`, `readOnlyHint`, `destructiveHint` and `openWorldHint`, so a
 client can run the read-only ones without asking and confirm the rest. Read-only tools only read records, logs,
-files or the device (`crit_run_next`, `crit_run_show`, `crit_eval_status`, `crit_kernels_list`, `crit_inference_*`,
+files or the device (`crit_run_next`, `crit_run_show`, `crit_eval_status`, `crit_kernels_list`,
+`crit_techniques_search`, `crit_inference_*`,
 `crit_job_wait`, ...). Destructive tools end something or cannot be undone: `crit_run_stop`, `crit_run_seal`,
 `crit_run_select`, `crit_run_recover` and `crit_job_stop`. Every other tool adds records or files and removes
 nothing. `crit_pull`, `crit_eval_fetch`, `crit_eval_run` and `crit_run_eval` are open-world: they can
@@ -87,7 +89,8 @@ on, and `crit_run_recover` proves an abandoned lease.
 
 ## Resources
 
-AGENTS.md and the guides it links (Building engines, Run records, Plugins, Serving, the contribution criteria,
+AGENTS.md and the guides it links (Improving an engine, Techniques, Building engines, Run records, Plugins, Routes,
+Serving, the contribution criteria,
 Contributing and the CLI, Inference, Kernels, Models, smoke and MCP READMEs) are resources, `crit://AGENTS.md`,
 `crit://docs/PLUGINS.md` and so on, for an agent that does not share the checkout's filesystem. The server's instructions tell the agent to read AGENTS.md first. A crit
 installed from its wheel carries them all (in `crit/library/guides`), so `crit mcp` serves the guides of the
@@ -102,7 +105,7 @@ release it runs without a checkout.
 | `--cwd DIR` | Folder the commands run in (default: the current one) |
 | `--jobs DIR` | Folder of the jobs' logs and record files (default: a new temporary folder) |
 | `--wait SECONDS` | How long a call waits for its command by default (30) |
-| `--only FAMILY` | Offer only these command families' tools (repeatable): `run`, `eval`, `pull`, `serve`, `kernels`, `models`, `inference` |
+| `--only FAMILY` | Offer only these command families' tools (repeatable): `run`, `eval`, `pull`, `serve`, `techniques`, `kernels`, `models`, `inference` |
 | `--without TOOL` | Leave out one tool (repeatable), such as `crit_run_cost`, which reads the agent's transcript files for their token counts |
 
 The MCP SDK speaks the protocol: every version the installed `mcp` negotiates (2024-11-05 to 2025-11-25 through

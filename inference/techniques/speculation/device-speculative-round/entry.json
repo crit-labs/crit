@@ -49,6 +49,29 @@
       "Batching rows of several requests in one round"
     ]
   },
+  "symptoms": [
+    "gpu-waits-for-cpu",
+    "weak-speculation",
+    "output-varies"
+  ],
+  "sources": [
+    {
+      "title": "Fast Inference from Transformers via Speculative Decoding",
+      "url": "https://arxiv.org/abs/2211.17192",
+      "for": "speculative decoding"
+    },
+    {
+      "title": "CUDA Programming Guide: CUDA Graphs",
+      "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html",
+      "for": "recording a round and launching it at once"
+    },
+    {
+      "title": "Defeating Nondeterminism in LLM Inference",
+      "url": "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/",
+      "for": "why a kernel's result may depend on the batch size"
+    }
+  ],
+  "own_work": "the round, its repeatable commit and the check of a round's cost",
   "path": "inference/techniques/speculation/device-speculative-round/README.md",
   "code_path": "inference/techniques/speculation/device-speculative-round/code",
   "code_files": [

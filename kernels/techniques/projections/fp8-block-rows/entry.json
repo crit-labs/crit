@@ -1,0 +1,60 @@
+{
+  "id": "fp8-block-rows",
+  "category": "projections",
+  "summary": "FP8 weights times FP8 activations with block scales, in one order for decode and prompts, and faster prompt kernels",
+  "agent_guidance": {
+    "use_when": "Weights are FP8 with block or row scales and activations are quantized to FP8",
+    "avoid_when": "Activations stay at 16 bits, or the GPU has no FP8 matrix units",
+    "provides": [
+      "Decode rows and a prompt product with the same bits",
+      "Faster prompt products in their own order",
+      "The activations' quantizers"
+    ],
+    "engine_supplies": [
+      "Codes and a table of scales",
+      "Activations with a scale for each group of 32 inputs or a multiple"
+    ],
+    "preserve": [
+      "Lane of each block, rounding of the scale product, and the final tree",
+      "A check of equal bits on the target GPU"
+    ],
+    "adapt": [
+      "Stages and tiles",
+      "The faster order where bits may differ"
+    ]
+  },
+  "symptoms": [
+    "slow-prefill",
+    "slow-matmul",
+    "output-varies",
+    "format-not-supported"
+  ],
+  "sources": [
+    {
+      "title": "FP8 Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2209.05433",
+      "for": "the 8-bit formats"
+    },
+    {
+      "title": "Microscaling Data Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2310.10537",
+      "for": "MXFP8's shared scales"
+    },
+    {
+      "title": "CUTLASS",
+      "url": "https://github.com/NVIDIA/cutlass",
+      "for": "staged products that accumulate in the instruction, a model for the prompt kernels"
+    }
+  ],
+  "own_work": "the order shared by decode and prompts",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.9 (FP8 matrix units), CUDA C++",
+    "model": "FP8 weights with 128 x 128, MXFP8 or row scales",
+    "workload": "Decode rows and prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "The order against a scalar oracle on the GPU, and products against FP64",
+    "performance": "RTX 5090: prompts at 180 to 530 TFLOPS by kernel; with row scales 1.04 to 1.50 times cuBLASLt's speed"
+  }
+}

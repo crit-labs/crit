@@ -5,6 +5,9 @@ sequence's state, so its transition is a product of `steps` generalized Househol
 first update, the query read on the last). With one step it is the gated delta rule, and the plugin is the plain
 pooled recurrence.
 
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
+
 ## How it runs
 
 The arithmetic is [recurrent-state-recovery](../recurrent-state-recovery/README.md)'s pooled gated-delta recurrence

@@ -36,6 +36,34 @@
       "Device strategy: per-column checkpoints (memory per round row and column), recompute from the kept start state (one more state pass at commit) or deferred replay (no start copy, scalar commit, the replay folded into the next row)"
     ]
   },
+  "symptoms": [
+    "weak-speculation",
+    "slow-decode",
+    "context-too-large"
+  ],
+  "sources": [
+    {
+      "title": "Gated Delta Networks: Improving Mamba2 with Delta Rule",
+      "url": "https://arxiv.org/abs/2412.06464",
+      "for": "the gated delta rule"
+    },
+    {
+      "title": "Parallelizing Linear Transformers with the Delta Rule over Sequence Length",
+      "url": "https://arxiv.org/abs/2406.06484",
+      "for": "computing it in chunks for prompts"
+    },
+    {
+      "title": "STree: Speculative Tree Decoding for Hybrid State-Space Models",
+      "url": "https://arxiv.org/abs/2505.14969",
+      "for": "speculative decoding for models with state-space layers"
+    },
+    {
+      "title": "Kimi Linear: An Expressive, Efficient Attention Architecture",
+      "url": "https://arxiv.org/abs/2510.26692",
+      "for": "a decay for each key row"
+    }
+  ],
+  "own_work": "the deferred commit and the comparison of the three strategies",
   "path": "inference/techniques/recurrence/recurrent-state-recovery/README.md",
   "code_path": "inference/techniques/recurrence/recurrent-state-recovery/code",
   "code_files": [
@@ -106,7 +134,7 @@
   "validation": {
     "host": "Independent long-double matrix-transition oracle, all accepted lengths, absolute boundary/tree mapping, varied chunk decomposition and boundary-adjacent continuation, zero-step rounds after acceptance, exact sibling frontiers, private sibling failures, zero/partial/cancelled/stale commits and finite limits; two-pass chunked prefill equals the token-by-token recurrence for several chunk sizes, normalizations and partial last chunks",
     "native": "No native code of its own; the scans are crit's kernel recurrent-scans, with their fixture",
-    "performance": "Unmeasured; retained state is bounded independently of speculative matrix snapshot count",
+    "performance": "One RTX 5090, 48 layers in one CUDA graph: a round of one token takes 0.51 ms deferred, 0.71 recomputed and 1.01 with checkpoints, a window of eight 1.06, 1.14 and 1.94; no whole-model speed",
     "device": "Device form (plugin tests, on CPU, on CUDA with recurrent-scans and with the torch formula): decode and verify rows against an FP64 recurrence within 1e-5 + 1e-4|x| over grouped keys and strong decays; a row's bits independent of the rows beside it; a verify window rolled back to every accepted count continues bit for bit as the serial decode, state and convolution window, by every strategy; a commit rerun with a smaller count equals the smaller commit; captured rounds replay as they run; prompt rows through fla or the two-pass prefill within 2e-3 + 2e-2|x|; with decode chunk (tests/test_chunk.py), prompt rows in any cut with the bits of decoding their tokens one by one, verify windows across a chunk's end kept at every accepted count, captured rounds eagerly and in a CUDA graph and captured prompt chunks with those bits, outputs within 2e-3 + 2e-2|x| of the FP64 recurrence"
   }
 }

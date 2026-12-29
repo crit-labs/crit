@@ -1,0 +1,71 @@
+{
+  "id": "recurrent-scans",
+  "category": "recurrence",
+  "summary": "Gated delta, Mamba-2 and causal convolution layers: prompts in parallel chunks, decode over many states",
+  "agent_guidance": {
+    "use_when": "The model has gated delta, Mamba-2 or short convolution layers",
+    "avoid_when": "The model has attention only, or another recurrence",
+    "provides": [
+      "Prompts in chunks on matrix units, in three precisions",
+      "Decode and verify rows over a pool of states",
+      "Four ways to commit accepted tokens"
+    ],
+    "engine_supplies": [
+      "Keys, queries, values, decays and gates of each token",
+      "A pool of FP32 states and convolution windows"
+    ],
+    "preserve": [
+      "States in FP32",
+      "Decays near 1 computed exactly",
+      "One update expression in every path"
+    ],
+    "adapt": [
+      "Chunk and block sizes",
+      "The prompt's precision",
+      "The commit strategy"
+    ]
+  },
+  "symptoms": [
+    "slow-prefill",
+    "slow-decode",
+    "weak-speculation"
+  ],
+  "sources": [
+    {
+      "title": "Gated Delta Networks: Improving Mamba2 with Delta Rule",
+      "url": "https://arxiv.org/abs/2412.06464",
+      "for": "the gated delta rule"
+    },
+    {
+      "title": "Parallelizing Linear Transformers with the Delta Rule over Sequence Length",
+      "url": "https://arxiv.org/abs/2406.06484",
+      "for": "solving a chunk at once"
+    },
+    {
+      "title": "Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality",
+      "url": "https://arxiv.org/abs/2405.21060",
+      "for": "Mamba-2"
+    },
+    {
+      "title": "flash-linear-attention",
+      "url": "https://github.com/fla-org/flash-linear-attention",
+      "for": "the chunked algorithms (MIT)"
+    },
+    {
+      "title": "FlashInfer",
+      "url": "https://github.com/flashinfer-ai/flashinfer",
+      "for": "its gated delta kernels, whose staging the decode rows follow (Apache-2.0)"
+    }
+  ],
+  "own_work": "the pooled rows with their commits and the two-term prompt form",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++",
+    "model": "Gated delta, Mamba-2 or causal convolution layers",
+    "workload": "Decode, verify windows and prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 recurrence, and accepted prefixes with decoding them one at a time",
+    "performance": "RTX 5090: 2,048 prompt tokens in 152 us a layer on pairs of BF16 against 1,170 in FP32; decode 0.74 to 1.44 times FlashInfer's speed at 1 to 16 rows"
+  }
+}

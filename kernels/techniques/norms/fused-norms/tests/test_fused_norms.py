@@ -104,6 +104,10 @@ def test_rms_norm(dtype, width):
     assert kept is residual
     close(kept, r.double() + x.double())
     close(y, ref_rms(r.double() + x.double(), w, 1e-6))
+    shift = normal(g, x.shape[-1])
+    close(fn.rms_norm(x, w, 1e-6, out_dtype=torch.float32, bias=shift), ref_rms(x, w, 1e-6) + shift.double())
+    close(fn.gated_rms_norm(x, r, w, 1e-6, out_dtype=torch.float32, first=True),
+          ref_rms(x.double() * ref_act("silu", r), w, 1e-6))
     low = r.to(dtype, copy=True)
     sums = low.double() + x.double()
     y, kept = fn.rms_norm(x, w, 1e-6, residual=low)
@@ -151,6 +155,7 @@ def test_products(dtype):
     close(fn.gelu_mul(x, layout="interleaved", approximate="tanh", out_dtype=torch.float32),
           ref_act("gelu_tanh", x[:, 0::2]) * x[:, 1::2].double())
     close(fn.sigmoid_mul(up, gate, out_dtype=torch.float32), up.double() * torch.sigmoid(gate.double()))
+    close(fn.relu_square(x, out_dtype=torch.float32), torch.relu(x.double()).square())
     big = torch.tensor([[-100.0, 100.0, -30.0, 0.0]], device=dev)
     assert torch.isfinite(fn.silu_mul(big, big)).all() and torch.isfinite(fn.gelu_mul(big, big, approximate="tanh")).all()
 
@@ -219,6 +224,10 @@ def calls(width, heads, dim, rotary, fn=fn):
         "rms_norm_rope": lambda k: fn.rms_norm_rope(h[:k].clone(), hw, 1e-6, positions[:k].clone(), freqs),
         "rope": lambda k: fn.rope(h[:k].clone(), positions[:k].clone(), freqs, style="interleaved"),
         "gated_rms_norm": lambda k: fn.gated_rms_norm(h[:k].clone(), z[:k].clone(), hw, 1e-6),
+        "gated_rms_norm first": lambda k: fn.gated_rms_norm(x[:k].clone(), r[:k].clone(), w, 1e-6, first=True),
+        "rms_norm bias": lambda k: fn.rms_norm(x[:k].clone(), w, 1e-6, residual=r[:k].clone(), bias=w,
+                                               out_dtype=torch.bfloat16)[0],
+        "relu_square": lambda k: fn.relu_square(x[:k].clone()),
         "l2_norm": lambda k: fn.l2_norm(h[:k].clone()),
         "silu_mul": lambda k: fn.silu_mul(gate_up[:k].clone()),
         "gelu_mul": lambda k: fn.gelu_mul(gate_up[:k].clone(), layout="interleaved"),

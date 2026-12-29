@@ -6,19 +6,14 @@ here as `gguf:<TYPE>`; decode rows multiply the stored blocks on crit's kernel
 [gguf-rows](../../../../kernels/techniques/projections/gguf-rows/README.md), prompt rows the matrix decoded to BF16 through
 cuBLAS or, with `prompt` exact, gguf-rows' tensor-core GEMM with every prompt row's decode-row bits.
 
-**Why it exists.** Without it, an engine on a GGUF checkpoint decodes every quantized matrix to 16 bits at load (four
-times the device memory of a 4-bit matrix, and four times the bytes a decode token reads) or writes its own block
-readers and kernels. Here the weights stay as stored and every format runs one kernel through Core's and the kernel
-core's decoders.
-
-## Formats
-
-Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, Q1_0 and Q2_0 (`crit_core.model.gguf_blocks.TYPES`): a matrix's rows as the file
-stores them, uint8 `[N][row bytes]`, or a stack of experts `[E][N][row bytes]` (`matmul_experts`). A GGUF file's dense
-tensors (F32, F16, BF16) load as `bf16`. Other GGUF types are refused.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Use
+
+The page's block formats are `crit_core.model.gguf_blocks.TYPES`: a matrix's rows as the file stores them, uint8
+`[N][row bytes]`, or a stack of experts `[E][N][row bytes]` (`matmul_experts`). A GGUF file's dense tensors (F32, F16,
+BF16) load as `bf16`. Other GGUF types are refused.
 
 ```text
 reader = GgufTensors(inspect_gguf_model(checkpoint))       # crit_core.model, crit_core.model.gguf_blocks

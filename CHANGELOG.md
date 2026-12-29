@@ -9,6 +9,182 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-29
+
+### Overview
+
+crit 0.36.0 opens its library to any engine. Every inference technique and kernel has a page that says what problem it
+solves, when it helps and when not, how to port it and what was measured, and `crit techniques` lists, searches, shows
+and exports them. A new guide covers improving an engine you already have, beside building one with crit.
+
+Two model plugins are new: Nemotron-Labs Dory 2.0, a looped hybrid that drafts for itself, and Hy4.1-flash, from its
+release or its GGUF. `crit engine add --from` takes another engine's routes as they are, so engines built or pulled apart
+become one, and an engine written for an earlier crit is refused before it loads or downloads its checkpoint.
+
+Long prompts start sooner. After a first start they run in whole chunks (a 200,000-token prompt of Qwen3.8-27B on an RTX
+5090 reaches its first token in 82.5 s instead of 109.7), and in quality mode speed attention can multiply FP8 KV pages
+as they are stored. `crit serve` and `crit run measure` time with a clock the system does not steer: WSL's ran up to 6 %
+fast, so speeds read low.
+
+After the update, build Core's step library again (`crit core build`); an engine's decisions record has to be made again
+to use the smaller step memory. crit 0.36.0 ships with crit-eval 0.10.6, whose generality gate measures the baseline beside
+the candidate: a certified Eval takes about 9 minutes longer on a 27B, and needs a candidate of the run as its baseline.
+
+### Added
+
+- `crit run build` and `crit run package` record what an engine's plugins time at load, where the package has no record
+  that answers for it, so its loads choose alike without `crit plugins decisions` by hand (`--no-decisions` leaves it
+  out). An edit after the record was made voided it, and nothing said so before the serve check failed.
+- `reasoning_effort: none`, and every dialect's way to turn thinking off, works for a chat template that spells it
+  `no_think` (Hy4.1-flash's), and `chat_template_kwargs` takes that value. crit refused both, so such a model always
+  thought (capability `chat-template-no-think-v1`).
+- A companion drafter may come as a GGUF: the layout's `draft` entry names its tensors as a checkpoint's `gguf` rules do.
+- `crit engine add ENGINE --from OTHER` takes another engine's routes as they are, with their checkpoints, drafters,
+  limits, origins and kept measurements, so engines pulled or built apart become one in one command each.
+- `crit engine add --drafter PATH` says where a route made from a run or a package reads its companion drafter, and
+  the route records it, through an upgrade too. It read the folder the run measured with, often a session's, and broke
+  once that was cleaned up.
+- dory2-model (Nemotron-Labs Dory 2.0): sublayers of one block each, the middle ones run several times. Each pass's
+  conditioning is folded into that pass's own norms and matrices, so a step launches nothing for it.
+- dory2-model drafts for itself at one loop (option `mtp` with greedy-head-drafter), over the full model's states. A
+  layout's `draft` may name a drafter technique that drafts from the target's own weights (`of_target`), without a
+  prefix or a companion folder.
+- Matrices.load takes a matrix made from stored ones (`made`), re-encoded and cached as any other under the code that
+  makes it, and a residual can say how many matrices an engine holds of a stored one (`copies`), which the memory plan
+  counts.
+- The norms slot adds a bias after a norm's weight (`rms_norm(bias=)`), gates a row ahead of its norm
+  (`gated_rms_norm(first=True)`) and squares a relu (`relu_square`), each in one launch of fused-norms.
+- quantized-projections' `prompt_copy` keeps the FP8 rows a weight-only NVFP4 matrix's prompt rows multiply on the
+  device, instead of decoding them at every prompt call.
+- quantized-projections' `fp8_nvfp4` re-encodes target matrices stored in FP8 to NVFP4 at load, for the roles it names:
+  44 % fewer bytes a decode step reads of them, and prompts on the FP4 GEMM. Off by default, since it rounds the
+  target's weights again.
+- quantized-projections' `prompt: nvfp4` multiplies a weight-only NVFP4 matrix's prompt rows in NVFP4 (W4A4), each row
+  under an input scale of its own, for matrices whose checkpoint gives none (mma-rows' `quantize_nvfp4_rows`,
+  int-block-experts' `row_scale`).
+- `prompt_precision: fp8-fp8` for the attention plugins (quality mode speed): prompt chunks over FP8 KV pages multiply the
+  stored keys and values on the FP8 tensor cores as they are (paged-kv-attention's structure `cuda-low-prefill`). A
+  prompt chunk's attention reads the whole context again, so it is what a very long prompt waits for: on an RTX 5090 a
+  199,000-token prompt of Dory 2.0 4B takes 27.4 s instead of 39.7, with no measurable change in loss over six
+  32,000-token texts.
+- [Routes](docs/ROUTES.md): how engines built one by one run in one runtime, with everything about an engine of routes
+  that was in the plugins guide. `crit mcp` offers it as `crit://docs/ROUTES.md`.
+- README: a new opening, "Own your inference engine", that says what crit is, what is yours to decide and what one
+  build took. A quality section says what Eval measures, what `speed` and `preserve`, `relaxed` and
+  `strict` mean, how to set limits of your own and what they don't tell you. The case studies open with Muse Glimmer, each
+  model has one engine, and the llama.cpp comparison is of the engine served today (466 against 233 tok/s). Qwen3.8-27B,
+  Dory 2.0 and Nemotron 3.5 Super VL are in [docs/CASE_STUDIES.md](docs/CASE_STUDIES.md).
+- A page for every inference technique and kernel, `TECHNIQUE.md`: the problem, when the technique helps and when not, how
+  it works, how to port it to any engine, what was measured on which GPU, and its sources. The READMEs keep the use in
+  crit.
+- One set of facts for inference techniques and kernels: kernels get an `entry.json` too, and both say which symptoms
+  they help with and which papers and projects they come from. [docs/TECHNIQUES.md](docs/TECHNIQUES.md) is the index by
+  symptom, written from the facts.
+- `crit techniques` lists, searches and shows the inference techniques and kernels together, and `crit techniques export
+  FOLDER` writes their pages as Markdown that stands on its own, with links to the code at the release's tag.
+- `crit kernels search [QUERY]` is back: it searches the kernels in plain words, and lists them all without a query. The
+  Claude plugin's skill tells agents to run it, and a test holds every crit command that skill names.
+- [Setup](docs/BUILDING_ENGINES.md#setup): every step from Python and PyTorch for the GPU to `crit core build`, each with
+  its check.
+- [Improving an engine you already have](docs/IMPROVING_ENGINES.md): measure any OpenAI-compatible server, pick a
+  technique by symptom, port it, measure again and keep it only if it helps. The wheel carries it, and `crit mcp` serves
+  it.
+- latent-attention takes a sliding window, query heads of a layer kind's own, attention sinks and an output gate, so a
+  family with any of them names the block in its layout instead of writing one.
+- indexed-attention can keep a token's own block beside its picks also where the token completes it (`keeps_own`).
+- moe runs experts of a latent width behind the two projections a layer stores for them, and a layout can clamp the
+  routed experts' gate alone (`expert_clamp`).
+- A layout's GGUF rule `split-heads` can state the value rows a head and leave the heads out, for layers with different
+  head counts.
+- `crit_core.text.arg_pairs`: the tool-call syntax of a name and its `<arg_key>`/`<arg_value>` pairs, with any suffix a
+  chat template writes on its tags. glm5-next-model's tool format is this one.
+- The model technique [hyper-streams](models/techniques/residuals/hyper-streams/README.md): several residual streams joined
+  by hyper-connections, mixed by Sinkhorn's iterations or each keeping itself. glm5-next-model runs on it.
+- hy4-flash-model (Hy4.1-flash): four residual streams, gated latent attention with sinks in a window or over the groups
+  an indexer picks, clamped experts of a latent width, and the hashed n-gram memory read from its file; from the release
+  or from its GGUF with the n-gram table in a file of its own. Its published DFly drafter proposes up to seven tokens a
+  round, from the release or its GGUF. The image encoder is not run.
+
+### Changed
+
+- A certified `crit run eval --baseline CANDIDATE` measures the baseline's package again beside the candidate, by turns, for
+  crit Eval's new generality gate (crit-eval 0.10.6), which takes about 9 minutes longer on a 27B. Without a candidate of
+  the run as its baseline the gate is unmeasured, and `check --from-eval` says so. The gate still decides no check.
+- glm5-next-model provides `taps:hidden-states`: its hyper-connected residual gives the row a published hidden-state
+  drafter reads.
+- latent-attention holds BF16 per-head maps as stored on a GPU instead of widening them to FP32: half their memory (1.06 GB
+  on Hy4.1-flash) and about a third of the time of their products.
+- expert-offload copies a GGUF expert over the link without the padding its layer's slots carry (expert-directory's `fill`
+  takes a bundle's own `bytes`; Core's `mapped.copy_rows` for a prompt's layers).
+- expert-offload says which tier a `store_path` file is laid out for, and why the load chose the other one, where it
+  refused the file as "another store".
+- A new technique or kernel is accepted only with its page and its facts filled in. A technique proven in another engine
+  counts with that engine's measurements.
+- AGENTS.md opens with the choice between improving an engine and building one.
+- `crit run ... eval` asks an external engine for its scoring call before the reference scores data that holds no scores.
+  An engine without the call is measured for speed alone, and the reference no longer runs for nothing.
+
+### Fixed
+
+- An engine whose chat template turns thinking off with a `reasoning_effort` of `no_think` (Hy4.1-flash) is served with
+  thinking off by default, as one with `enable_thinking` is and as Eval renders its prompts (`crit_core.text.thinking_off`).
+- `crit pull` refuses an engine written for an earlier crit as soon as it has the engine's source. It said so only after
+  it had downloaded the checkpoint, 23 GB for the published Qwen3.8-27B engines.
+- An engine whose plugins were written for an earlier crit is refused before it loads, with each place that no longer
+  fits (a name Core lacks, a call or a step's rows of another shape). It passed crit's check and failed at its first step.
+- crit run's serve check says why a package's decisions record did not answer.
+- A long prompt runs in whole chunks after a first start. An 8-token warm request that took 0.64 s taught the guard
+  against long GPU steps that every step takes 8 times its time, so it cut Qwen3.8-27B's deep chunks from 1,024 tokens
+  to as few as 160. Short chunks no longer teach it.
+- Core no longer takes a prompt chunk for more than twice the memory it needs. It carried a short step's bytes a row,
+  workspace included, to every row: 1,174 MB for a 1,024-token chunk of Qwen3.8-27B that takes 480. The step arena kept
+  free for it shrinks, and longer chunks fit. An engine's decisions record has to be made again for this.
+- A reply with a thinking budget no longer computes its prompt twice when its request turned the prompt cache off. Eval's
+  200,000-token request stopped for 134 s at the budget, and so did `crit serve`'s for any client that asked the same.
+- A warm start no longer ends the engine by capturing prompt chunks in the memory its steps need. A chunk whose graph
+  would take it runs uncaptured.
+- `crit run measure` and `crit serve` time requests and starts with a clock the system does not steer, as crit Eval
+  does. WSL's ran up to 6 % fast, so speeds read low. Core's step library has to be built again for it (`crit core build`).
+- `crit engine add --drafter` opens the drafter's folder as every other model folder is opened.
+- latent-attention compiles one kernel for reads over block lists, whatever the prompt chunk, page table or list length.
+  A request that brought a new mix waited for a compile.
+- Eval's open loop on an engine in process: a request past the ones Core holds at once waits for a place, as in crit
+  serve's queue. It ended the Eval of an engine slower than its arrivals.
+- expert-offload sends a GGUF's misses over the link on `misses: auto`. It took the CPU tier, which runs GGUF experts in
+  torch, unmeasured, and no round with a miss was captured. A route that tier does compute reads slot 0 on the device,
+  not the address before the cache.
+- expert-offload holds a GGUF's experts in host memory at their own sizes. It padded every bundle to the widest layer's, so
+  a checkpoint whose experts fit (61 GB) took 79 GB and ran the host out of memory.
+- The library's defaults for a GGUF checkpoint take gguf-projections, which reads its stored blocks, instead of
+  quantized-projections, which does not.
+- A generation_config.json whose `top_k` is -1, as releases spell "no filter", reads as 0 instead of failing recon and
+  serving.
+- The prompt cache's host tier moves a recurrent model's states over the link in runs of 16 MiB. It kept three device
+  buffers as large as a whole state for the engine's life, taken at the first requests and in no load's memory plan:
+  450 MiB on Qwen3.8-27B, which took a full card past its headroom.
+- An engine with a draft shortlist (`draft_vocab`) no longer keeps a whole re-encoded copy of the head beside it
+  (`draft_head`), which nothing read: 0.67 GiB on Qwen3.8-27B. The bytes a draft step reads count the shortlist, and a
+  head stored in FP8 at its own size.
+- An engine asked `"fp8": "fp8"` for its FP8 matrices' prompt activations loads: it means the same as `stored`, which
+  their plugin states, and was refused.
+- `crit run create --onto ENGINE` starts from the run's model's own route whatever its checkpoint folder is called. It
+  matched by folder name, and a pulled route records its store's folder, so a user's own copy of the same checkpoint
+  started from another model's route. Routes are now found by their recorded files too, and a model's unnamed route
+  comes before its named ones.
+- paged-kv-attention's CUDA benches name every field of their variant, so a sweep of those structures compiles again.
+- An ablation's variants are asked the prompt activations the candidate's configuration asks. They were asked none, so
+  options left to auto settled otherwise than in the candidate, and an engine with a weight-only NVFP4 trunk was
+  measured with 16-bit prompt rows at half its prompt speed.
+- The preflight's selection takes householder-recurrence, which now says so with the fact `recurrence:householder`, for
+  a checkpoint whose recurrent layers update their state several times a token.
+- The preflight's cut of a looped decoder keeps layers before, in and after the loop and counts them in the config.
+- A looped hybrid whose layer_types lists MLPs beside recurrent mixers has its layers counted as its tensors number
+  them, instead of being refused.
+- `crit inference search` finds techniques in plain words: "experts too large for GPU" and "slow prompt processing" found
+  nothing.
+- The facts of three techniques match their code and README: expert-offload's step time (16.4 ms),
+  recurrent-state-recovery's measurements, and draft-vocabulary-subset, which has no kernel of its own.
+
 ## [0.35.0] - 2026-12-27
 
 ### Overview

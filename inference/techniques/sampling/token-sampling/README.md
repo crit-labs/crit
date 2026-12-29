@@ -1,19 +1,14 @@
 # Select tokens on the device: Core's whole sampling law and speculative verification
 
-Device-side token selection for logits produced on the GPU, without copying a
-vocabulary-sized row to the host per token. The device runs Core's sampling law over the
-full vocabulary (bias, min_tokens suppression, repetition, frequency and presence
-penalties, temperature, top-k, top-p, min-p and Core's draw), and verifies speculative
-drafts by rejection sampling, so sampled requests can draft inside a captured decode
-graph and still emit samples of the model's own distribution, with Core's
-log-probabilities when a request asks for them. This is the device path of Core's sampler
-([Core sampling](../../../core/src/sampling/README.md)).
+The device path of Core's sampler ([Core sampling](../../../core/src/sampling/README.md)): Core's whole law over the
+full vocabulary, its log-probabilities, and speculative verification inside captured rounds.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## When to use it
 
-When generation samples inside the decode step (after or inside a captured graph), when
-sampled requests should speculate, or when a structured-output mask applies to device
-logits. Grammar masks ([Core's structured output](../../../core/src/constraints/README.md))
+Grammar masks ([Core's structured output](../../../core/src/constraints/README.md))
 are bitmask words the law reads with the logits (`Rows::allowed`); `enqueue_mask` writes them
 into the logits for any other reader. Keep the plain argmax path for greedy requests
 where bit identity with an existing greedy kernel matters.
@@ -73,7 +68,7 @@ drafts up to the first column whose prediction differs, then that prediction:
 - *Sampled drafts* (drawn from the drafter's processed law `q`): column `c < K`
   accepts with `u_accept * q(d) < p(d)` and writes `d`, otherwise a draw from
   `max(p - q, 0)` with `u_residual`; column `K` writes the bonus with `u_sample`, the round
-  of [Leviathan, Kalman and Matias](https://arxiv.org/abs/2211.17192). It accepts more often
+  of rejection sampling. It accepts more often
   at high temperature (`1 - TV(p, q)` instead of `p(argmax q)`). `q` is a dense row or a
   `SparseLaw`, the kept (token, probability) pairs a fast-path draft row writes in place of
   a vocabulary-sized row; a draft whose law has no sparse form (count -1: a full-law row, or
@@ -100,7 +95,7 @@ with text that differs from undrafted sampling). The CUDA sampler races a whole 
 race within rounding of a tie may differ from the FP64 mirror.
 
 **Block verification.** With `Verify::rule = VerifyRule::block`, a kernel after the token rule's predictions decides the
-round as a block, the rule of mtp-decode's `block_verify` ([Sun et al.](https://arxiv.org/abs/2403.10444)) over each
+round as a block, the rule of mtp-decode's `block_verify` over each
 column's kept law: from the drafts' cumulative ratios `w_i` and each column's residual mass `Z_i`, draft count `i`
 stands with probability `h_D = w_D` or `Z_i / (Z_i + 1 - w_i)`, scanned from the round's width `D` down; the predictions
 become the standing drafts, then the bonus or a draw from `max(w_tau p - q, 0)` without the rejected draft, so the
@@ -115,14 +110,6 @@ tokens on its root-to-node path and draws at its depth's position. With greedy (
 children, verifying a tree is `enqueue_sample` over the nodes followed by a walk that
 moves to the child equal to each node's draw ([draft trees](../../speculation/draft-trees/README.md)),
 so a tree keeps the same law, and the same text as plain sampling, as a chain.
-
-**Why counter-based draws keep the law.** The token finally emitted at output position
-`n` uses only the draws keyed by `n` (`sample`, or `accept` and `residual` for sampled
-drafts, and the drafter's `draft`), and whether a later column's tentative prediction is
-kept never depends on those draws. A rejected round's leftover columns are recomputed at the same positions in
-the next round with fresh conditioning, so the emitted text is a sample of the target law
-for any drafter, any draft width and any stopping rule, and the same seed repeats at the same widths.
-Temperature 0 makes every prediction the column's argmax: the greedy rule.
 
 **Log-probabilities.** Core reports each generated token's log-probability and its ranked alternatives over the raw row
 (`TokenLogprob`: `(x - max) - log(sum exp(x - max))` in double, alternatives by float log-probability descending, then
@@ -232,15 +219,6 @@ assert (out[0] == 1) == (s.uniform(4, 0, 0, s.ACCEPT) * q[1] < dict(s.nucleus(ro
 assert s.verify([row, row], [-1], 0.7, seed=4, draft_laws=[q])[0] == s.select(row, 0.7, seed=4)  # cut: p alone
 assert s.verify([row, row], [1], 0.0) == [0, 0]   # temperature 0: the greedy rule
 ```
-
-## Adapting it
-
-Preserve the rank order and tie-break, Core's processing order, one draw per emitted
-token keyed by its output position and purpose, the column's staged drafts in its
-penalties, and the predictions contract the accept kernel reads; on the fast path also
-Core's summation orders and the hand-off of every row whose candidates cannot be shown
-exact. Block sizes, the stage chunk, the digit width of the prefix search, a fused head and
-selection, and the fast-path cap are adaptable.
 
 ## Costs and validation
 

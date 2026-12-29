@@ -18,6 +18,9 @@ build, the plugin's torch law serves (capture-safe, slower).
 **Built from the kernel core** (`kernels/core`): the radix keys and the digit search are `crit_kcore/radix.cuh`'s.
 It includes Core's public headers (`"core_include": true`) for the Request and Philox definitions.
 
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
+
 ## Interface
 
 ```python

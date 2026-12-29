@@ -32,6 +32,37 @@
       "Verification batching, priced by the columns a round executes"
     ]
   },
+  "symptoms": [
+    "slow-decode",
+    "weak-speculation"
+  ],
+  "sources": [
+    {
+      "title": "Fast Inference from Transformers via Speculative Decoding",
+      "url": "https://arxiv.org/abs/2211.17192",
+      "for": "verifying drafts with the model itself"
+    },
+    {
+      "title": "Inference with Reference: Lossless Acceleration of Large Language Models",
+      "url": "https://arxiv.org/abs/2304.04487",
+      "for": "copying spans from a reference text"
+    },
+    {
+      "title": "Prompt Lookup Decoding",
+      "url": "https://github.com/apoorvumang/prompt-lookup-decoding",
+      "for": "drafting by looking up the last tokens in the prompt"
+    },
+    {
+      "title": "SuffixDecoding: Extreme Speculative Decoding for Emerging AI Applications",
+      "url": "https://arxiv.org/abs/2411.04975",
+      "for": "copying from earlier outputs"
+    },
+    {
+      "title": "Better & Faster Large Language Models via Multi-token Prediction",
+      "url": "https://arxiv.org/abs/2404.19737",
+      "for": "models with their own draft layers"
+    }
+  ],
   "path": "inference/techniques/speculation/mtp-decode/README.md",
   "code_path": "inference/techniques/speculation/mtp-decode/code",
   "code_files": [

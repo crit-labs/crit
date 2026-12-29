@@ -85,13 +85,14 @@ class Program:
 
 class DeviceDirectory:
     def __init__(self, layers, experts, slots, device, second_touch=False, count_routes=False, admit_quota=-1,
-                 quota=None, kernel=True):
+                 quota=None, kernel=True, sizes=None):
         import torch
         if layers < 1 or experts < 1 or slots < 1:
             raise ValueError("a directory has layers, experts and slots")
         self.torch, self.device = torch, torch.device(device)
         self.layers, self.experts, self.slots = layers, experts, slots
         self.keys = layers * experts
+        self.sizes = {int(layer): int(size) for layer, size in (sizes or {}).items()}   # a layer's own bundle bytes
         i32 = dict(dtype=torch.int32, device=self.device)
         self.key_slot = torch.full((self.keys + 1,), EMPTY, **i32)
         self.slot_key = torch.full((slots + 1,), EMPTY, **i32)
@@ -416,18 +417,20 @@ class DeviceDirectory:
         have (its distinct routes, at most the experts). program: a Program (store bundles in another layout, CSF
         scales: expert_store.csf_layout) to rebuild each slot by."""
         self.fill_counted(self.copies[layer], self.copy_count[layer:layer + 1], store, source, scratch, limit, blocks,
-                          vector, program)
+                          vector, program, own=self.sizes.get(layer, 0))
 
-    def fill_counted(self, jobs, count, store, source, scratch, limit, blocks=0, vector=16, program=None, first=None):
+    def fill_counted(self, jobs, count, store, source, scratch, limit, blocks=0, vector=16, program=None, first=None,
+                     own=0):
         """fill() over given copies: jobs [n + 1][2] (key, slot) int32 and their count [1] int32, on the device; with
-        first ([1] int32, the kernel only) the copies are jobs[first : first + count]."""
+        first ([1] int32, the kernel only) the copies are jobs[first : first + count]. own: the first bytes of a bundle
+        that are its own, the rest padding the kernel leaves (0: every byte)."""
         if program is not None:
             program.fill(self, store, source, jobs, count, scratch, limit, blocks)
             return
         torch = self.torch
         if self.kernel is not None:
             self.kernel.fill(source, store, jobs, count, int(blocks), int(vector),
-                             self._empty_i32 if first is None else first)
+                             self._empty_i32 if first is None else first, own)
             return
         if first is not None:
             raise ValueError("a range of a job list is filled by the directory's kernel")

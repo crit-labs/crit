@@ -41,7 +41,8 @@ from .jobs import Jobs
 from .tools import FAMILIES, defaults_for, tools
 
 # The guides an agent reads before driving a run, as crit://PATH resources.
-GUIDES = ("AGENTS.md", "docs/BUILDING_ENGINES.md", "docs/RUN_RECORDS.md", "docs/PLUGINS.md", "docs/SERVING.md",
+GUIDES = ("AGENTS.md", "docs/IMPROVING_ENGINES.md", "docs/TECHNIQUES.md", "docs/BUILDING_ENGINES.md",
+          "docs/RUN_RECORDS.md", "docs/PLUGINS.md", "docs/ROUTES.md", "docs/SERVING.md",
           "docs/CONTRIBUTION_CRITERIA.md", "docs/CONTRIBUTING.md", "docs/SYSTEMS.md", "cli/README.md",
           "inference/README.md", "kernels/README.md", "smoke/README.md", "mcp/README.md")
 # Characters of a command's output and errors a result carries; the rest stays in the job's logs.

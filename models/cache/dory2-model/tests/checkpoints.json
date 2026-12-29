@@ -1,0 +1,11 @@
+{
+  "schema": "crit-model-checkpoints-v1",
+  "layouts": {
+    "safetensors (the release's own names)": [
+      "models/cache/dory2-model/tests/test_device.py::Dory2Tests"
+    ],
+    "safetensors (another spelling, which names rules map back)": [
+      "models/cache/dory2-model/tests/test_device.py::RespelledDory2Tests"
+    ]
+  }
+}

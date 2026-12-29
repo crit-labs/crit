@@ -274,7 +274,8 @@ validated scores into its own result.
 
 ## Request timing
 
-Every `Result` carries `timing` (`RequestTiming`), host steady-clock phases:
+Every `Result` carries `timing` (`RequestTiming`), host phases on Core's
+clock ([clock.h](clock.h): the one the system does not steer, as crit Eval's):
 
 | Field | Interval |
 | --- | --- |

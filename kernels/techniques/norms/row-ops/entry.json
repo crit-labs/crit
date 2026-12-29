@@ -1,0 +1,51 @@
+{
+  "id": "row-ops",
+  "category": "norms",
+  "summary": "Single launches for unusual row operations: head clips, sink gates, hashed n-grams, depth attention, low-rank gates, dynamic convolutions",
+  "agent_guidance": {
+    "use_when": "The model has one of these operations and a profile shows its chain of small kernels in decode",
+    "avoid_when": "The operation is an ordinary norm, gate or rotary position, or does not show in the profile",
+    "provides": [
+      "Twelve functions, one launch each (two where a sum spans blocks)",
+      "Row sums that do not depend on the batch"
+    ],
+    "engine_supplies": [
+      "The rows and the operation's learned tensors"
+    ],
+    "preserve": [
+      "The reference's rounding points",
+      "Integer hashing bit for bit",
+      "Reductions laid out by width"
+    ],
+    "adapt": [
+      "Take only the functions a model needs",
+      "Block and vector sizes"
+    ]
+  },
+  "symptoms": [
+    "many-small-launches"
+  ],
+  "sources": [
+    {
+      "title": "Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models",
+      "url": "https://arxiv.org/abs/2601.07372",
+      "for": "hashed n-gram rows"
+    },
+    {
+      "title": "Triton",
+      "url": "https://github.com/triton-lang/triton",
+      "for": "the language they are written in"
+    }
+  ],
+  "own_work": "fusing each operation into one launch; the operations themselves are their models' designs",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, Triton",
+    "model": "A model with one of the listed operations",
+    "workload": "Decode rows and prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests within each operation's tolerance, with a row's bits alone, batched and in a repeat",
+    "performance": "Not measured"
+  }
+}

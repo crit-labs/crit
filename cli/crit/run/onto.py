@@ -17,6 +17,7 @@ from pathlib import Path
 
 from crit.engine.routes import Engine, gpu_of, package_digest, same_gpu, split_key
 from crit.engine.sources import model_route_id
+from crit.records import file_sha
 
 from .records import ONTO_DIR, digest, read_json, safe_path
 
@@ -37,7 +38,8 @@ def describe_onto(reference, folder, request=None):
     port = None
     here = [r for r in own if gpu is None or same_gpu(r.get("gpu") or engine.gpu, gpu)]
     if here:
-        base = max(here, key=lambda route: (route["added_at"], route["route"]))   # the model's own route
+        # The model's own route: its unnamed one where it has one (MODEL, beside MODEL:preserve), else the newest.
+        base = max(here, key=lambda route: (split_key(route["route"])[1] is None, route["added_at"], route["route"]))
     elif own:
         base = own[0]
         port = {"from_gpu": base.get("gpu") or engine.gpu, "gpu": gpu}
@@ -53,8 +55,9 @@ def describe_onto(reference, folder, request=None):
 
 def model_routes(engine, model_path):
     """The engine's routes of the checkpoint in `model_path`, on any GPU: those whose checkpoint is that folder (its
-    name: a route records the folder it was measured with, `folder` or `path`), or whose key is the folder's name. A
-    route key is the model's id, which the checkpoint's folder name (ORG--NAME@<revision>) seldom is."""
+    name: a route records the folder it was measured with, `folder` or `path`), or whose key is the folder's name, else
+    those whose recorded files the folder holds. A route key is the model's id, which the checkpoint's folder name
+    (ORG--NAME@<revision>) seldom is, and a pulled route records its store's folder, not the one the run names."""
     name, model = Path(model_path).name, model_route_id(model_path)
     found = []
     for key, route in engine.routes().items():
@@ -62,7 +65,31 @@ def model_routes(engine, model_path):
         held = checkpoint.get("folder") or checkpoint.get("path")
         if split_key(key)[0] == model or (held and Path(held).name == name):
             found.append(route)
+    if found:
+        return found
+    same = {}   # files_sha256 of a route's checkpoint -> whether model_path holds those files (routes share one)
+    for route in engine.routes().values():
+        rows = (route.get("checkpoint") or {}).get("files")
+        if rows:
+            key = digest(rows)
+            if key not in same:
+                same[key] = holds_files(model_path, rows)
+            if same[key]:
+                found.append(route)
     return found
+
+
+def holds_files(folder, rows):
+    """Whether `folder` holds every one of a checkpoint's recorded files, byte for byte: the sizes first, then the
+    hashes, smallest file first, so another checkpoint costs a stat or a config's hash and only the same one's weights
+    are read (two finetunes differ in nothing but them)."""
+    folder = Path(folder)
+    try:
+        if any((folder / row["path"]).stat().st_size != row["bytes"] for row in rows):
+            return False
+        return all(file_sha(folder / row["path"]) == row["sha256"] for row in sorted(rows, key=lambda r: r["bytes"]))
+    except OSError:
+        return False
 
 
 def store_base(onto, root):

@@ -71,15 +71,21 @@ def _normalized(x, eps, weight=None, offset=0.0):
     return y * (factor + offset if offset else factor)
 
 
-def rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None, out=None):
+def rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None, out=None, bias=None):
     """y = x / sqrt(mean(x^2) + eps) * (offset + weight) per last-dimension row; with residual, the residual first
-    becomes residual + x in place (in its own dtype) and its rows are normalized: (y, residual)."""
+    becomes residual + x in place (in its own dtype) and its rows are normalized: (y, residual). bias [dim]: added to
+    every row in FP32 after the weight."""
+    if bias is not None and tuple(bias.shape) != (x.shape[-1],):
+        raise ValueError(f"a bias of shape {tuple(bias.shape)} for rows of {x.shape[-1]}")
     if residual is not None:
         if residual.shape != x.shape:
             raise ValueError(f"a residual of shape {tuple(residual.shape)} for rows of shape {tuple(x.shape)}")
         residual.add_(x)
         x = residual
-    y = _deliver(_normalized(x, eps, weight, offset).to(out_dtype or x.dtype), out)
+    y = _normalized(x, eps, weight, offset)
+    if bias is not None:
+        y = y + bias.float()
+    y = _deliver(y.to(out_dtype or x.dtype), out)
     return y if residual is None else (y, residual)
 
 
@@ -164,11 +170,17 @@ def _gate(name, z32):
     raise ValueError(f"a gated norm's activation is one of {', '.join(GATES)}, not {name!r}")
 
 
-def gated_rms_norm(x, z, weight, eps, offset=0.0, activation="silu", out_dtype=None, out=None):
-    """rms_norm of each last-dimension row of x times activation(z) element by element (silu or sigmoid)."""
+def gated_rms_norm(x, z, weight, eps, offset=0.0, activation="silu", out_dtype=None, out=None, first=False):
+    """rms_norm of each last-dimension row of x times activation(z) element by element (silu or sigmoid); first: the
+    gate (silu) is on the row its norm reads, rms_norm(x * silu(z)) with the product in FP32."""
     if z.shape != x.shape:
         raise ValueError(f"gates of shape {tuple(z.shape)} for rows of shape {tuple(x.shape)}")
-    y = _normalized(x, eps, weight, offset) * _gate(activation, z.float())
+    if first and activation != "silu":
+        raise ValueError(f"a gate ahead of the norm is silu, not {activation!r}")
+    if first:
+        y = _normalized(x.float() * _silu(z.float()), eps, weight, offset)
+    else:
+        y = _normalized(x, eps, weight, offset) * _gate(activation, z.float())
     return _deliver(y.to(out_dtype or x.dtype), out)
 
 
@@ -201,6 +213,12 @@ def gelu_mul(x, up=None, layout="halves", approximate="none", out_dtype=None, ou
     gate, value = _operands(x, up, layout)
     y = _gelu(gate.float(), approximate) * value.float()
     return _deliver(y.to(out_dtype or x.dtype), out)
+
+
+def relu_square(x, out_dtype=None, out=None):
+    """relu(x) ** 2 element by element in FP32 (an ungated MLP's activation)."""
+    y = _torch().relu(x.float())
+    return _deliver((y * y).to(out_dtype or x.dtype), out)
 
 
 def sigmoid_mul(x, gate, out_dtype=None, out=None):
@@ -380,7 +398,7 @@ def sigmoid_apart(add):
 
 
 OPERATIONS = ("rms_norm", "rms_norm_heads", "rms_norm_rope", "gated_rms_norm", "rope", "silu_mul", "gelu_mul",
-              "sigmoid_mul", "l2_norm", "stream_sum", "stream_add", "softplus_decay", "rms_norm_rope_pair",
+              "sigmoid_mul", "relu_square", "l2_norm", "stream_sum", "stream_add", "softplus_decay", "rms_norm_rope_pair",
               "rope_pair", "stream_add_norm")
 # Fused forms a kernel may lack (one built before them): the plugin then composes them from its separate calls
 COMPOSED = ("silu_gates", "gated_add")

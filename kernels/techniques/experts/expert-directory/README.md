@@ -12,6 +12,9 @@ copy the bundles it admits into the cache's slots, or exchange them with rows of
   byte.
 - **One launch each, no host synchronization, no allocation**: a captured round replays it.
 
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
+
 ## Interface
 
 ```python
@@ -20,7 +23,7 @@ ed = load("expert-directory")
 ed.plan(key_slot, slot_key, slot_ref, slot_pin, state, counters, seen, route_counts, quota, admit_quota, layer,
         experts, ids, top, rows, row_counters, ring, out, jobs, job_count, slot_last, victims, recent, pending,
         range_, link)                     # an empty tensor for an absent buffer
-ed.fill(source, store, jobs, job_count, blocks, vector, job_first)
+ed.fill(source, store, jobs, job_count, blocks, vector, job_first, bytes=0)   # bytes: the first of each bundle (0: all)
 ed.fill_program(source, store, jobs, job_count, program, shared, blocks)
 ed.post(words, capacity, jobs, job_count, prior)   # words: a handoff slot's addresses (crit_plugins.host)
 ed.exchange(words, capacity, host, store, jobs, job_count, prior, state, blocks)
@@ -33,7 +36,7 @@ The directory's tensors and their layout are expert-offload's (`code/device_dire
 | Structure | What | Exactness |
 | --- | --- | --- |
 | `plan` | one block of 256 threads a routed layer: distinct experts in route order, hits pinned, misses decided in that order, clock victims by a warp over 32-slot windows, recent residency's victim list, prompt ring slots | declared |
-| `fill` | the plan's copies by a fixed grid, 4, 8 or 16 bytes a load (the call's `vector` and `blocks`) | declared |
+| `fill` | the plan's copies by a fixed grid, 4, 8 or 16 bytes a load (the call's `vector` and `blocks`), of bundles smaller than their slot their own `bytes` alone | declared |
 | `fill-program` | the copies rebuilt from a store in another layout (CSF-compressed NVFP4 scales) | declared |
 | `post` | the plan's copies as a job for the host in a slot of one of its handoffs, or the slot answered when there is none | declared |
 | `exchange` | after the handoff's join, each copy's slot swapped with the host row the host named: the bundle up, the evicted one down | declared |

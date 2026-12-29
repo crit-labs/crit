@@ -30,6 +30,7 @@ _KEYS = json.loads((Path(__file__).with_name("config_keys.json")).read_text(enco
 EXPERT_KEYS = tuple(_KEYS["experts"])
 EXPERTS_PER_TOKEN_KEYS = tuple(_KEYS["experts_per_token"])
 MOE_WIDTH_KEYS = tuple(_KEYS["moe_intermediate_size"])
+SLIDING_HEAD_KEYS = tuple(_KEYS["sliding_attention_heads"])
 FULL_KV_HEAD_KEYS = tuple(_KEYS["full_attention_kv_heads"])
 FULL_HEAD_DIM_KEYS = tuple(_KEYS["full_attention_head_dim"])
 FULL_KEYS_EQUAL_VALUES_KEYS = tuple(_KEYS["full_attention_keys_equal_values"])
@@ -173,14 +174,15 @@ _LOOP_NAME = re.compile(rf"(?:^|_)(?:{'|'.join(LOOP_WORDS)})(?:_|$)", re.IGNOREC
 
 def _whole_layers(section, source):
     """A text section whose layers are decoder layers: itself, or, where its family counts a layer's attention and
-    MLP as a layer each (a layer_passes entry's `halves`, the MLP's name in layer_types), with every layer count
-    halved and the types of the attention halves alone, as its tensors are numbered."""
+    MLP as a layer each (a layer_passes entry's `halves`, the MLP's name in layer_types, beside the attention types of
+    `halves_beside` alone), with every layer count halved and the types of the attention halves alone, as its tensors
+    are numbered."""
     for spec in LAYER_PASS_KEYS:
         name, keys = spec.get("halves"), _spec_keys(spec)
         key = next((key for key in LAYER_TYPE_KEYS if key in section), None)
         types = _strings(section, key, source) if name and key and keys[0] in section else None
-        if not types or name not in types:
-            continue
+        if not types or name not in types or set(types) - {name, *spec["halves_beside"]}:
+            continue   # no such halves, or a hybrid that numbers each block as a layer of its own
         if len(types) % 2 or any((kind == name) != bool(i % 2) for i, kind in enumerate(types)):
             _fail(source, key, f"counts a layer's attention and {name} apart; it does not list them in turn")
         found = {**section, key: types[::2]}
@@ -306,6 +308,14 @@ def _full_geometry(config, source, kv_heads, head_dim):
     own_dim = _first(config, FULL_HEAD_DIM_KEYS, _integer, source)[0]
     keys_only = _first(config, FULL_KEYS_EQUAL_VALUES_KEYS, _boolean, source)[0]
     return own_heads or kv_heads, own_dim or head_dim, 1 if keys_only else 2
+
+
+def query_heads(config, kind, source=CONFIG_NAME):
+    """The query heads of a layer of `kind`: num_attention_heads, or for a sliding-window layer its own where the
+    config declares them (config_keys.json sliding_attention_heads); None where the config gives neither."""
+    config = _mapping_of(config, source)
+    own = _first(config, SLIDING_HEAD_KEYS, _integer, source)[0] if kind == SLIDING_ATTENTION else None
+    return own or _integer(config, "num_attention_heads", source)
 
 
 def attention_geometry(config, source=CONFIG_NAME):
@@ -599,6 +609,9 @@ class Architecture:
     def attention_geometry(self):
         return attention_geometry(self.section, source=self.source)
 
+    def query_heads(self, kind):
+        return query_heads(self.section, kind, source=self.source)
+
     def layer_kinds(self):
         return layer_kinds(self.section, source=self.source)
 
@@ -638,4 +651,4 @@ def architecture(config, source=CONFIG_NAME):
 __all__ = ["Architecture", "ConfigError", "FULL_ATTENTION", "LINEAR_ATTENTION", "LinearAttentionConfig", "MlaConfig",
            "MoeConfig", "OTHER", "RopeConfig", "RopeLayer", "SLIDING_ATTENTION", "architecture", "attention_geometry",
            "attention_shape", "fixed_state_bytes", "kv_elements_per_token", "layer_applications", "layer_kinds",
-           "routed_layers"]
+           "query_heads", "routed_layers"]

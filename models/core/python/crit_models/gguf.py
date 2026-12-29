@@ -11,7 +11,8 @@ def compare_attention(model, config, drafts, compare, errors):
     """KV heads and head sizes of the GGUF's attention layers against config.json's per layer kind
     (Architecture.attention_geometry): a per-layer head_count_kv list is compared layer by layer (0 marks a layer
     without attention, draft blocks are not compared), and key_length_swa, where the GGUF has it, is the sliding
-    layers' head size beside key_length, the full layers'."""
+    layers' head size beside key_length, the full layers'. A per-layer head_count list is compared with each kind's
+    query heads (Architecture.query_heads), latent attention by compare_latent."""
     get = model.get
     config = architecture(config)
     geometry = config.attention_geometry()
@@ -19,6 +20,16 @@ def compare_attention(model, config, drafts, compare, errors):
         kinds = config.layer_kinds() if geometry else None
     except ConfigError:
         kinds = None
+    heads = get(".attention.head_count")   # one number is Core's to compare, a list by layer this check's
+    if isinstance(heads, tuple) and kinds and len(heads) in (len(kinds), len(kinds) + drafts):
+        for index, (found, kind) in enumerate(zip(heads, kinds)):
+            expected = config.query_heads(kind)
+            if found and expected is not None and found != expected:
+                errors.append(f"attention heads: GGUF {found} at layer {index} ({kind}), config.json {expected}")
+                break
+    if config.mla is not None and get(".attention.key_length_mla") is not None:
+        compare_latent(config.mla, get, compare)
+        return
     kv = get(".attention.head_count_kv")
     if isinstance(kv, tuple) and kinds and len(kv) in (len(kinds), len(kinds) + drafts):
         for index, (found, kind) in enumerate(zip(kv, kinds)):
@@ -41,6 +52,16 @@ def compare_attention(model, config, drafts, compare, errors):
     compare("head size", get(".attention.key_length"), full_dim)
     if swa is not None:
         compare("sliding head size", swa, geometry[SLIDING_ATTENTION][1] if geometry and declared else None)
+
+
+def compare_latent(mla, get, compare):
+    """Latent attention as a converter that writes key_length_mla states it: one cached head a layer, its key the
+    latent and the rotary key and its value the latent; a query head's own key and value widths apart."""
+    compare("cached heads", get(".attention.head_count_kv"), 1)
+    compare("cached key width", get(".attention.key_length"), mla.kv_lora_rank + mla.qk_rope_head_dim)
+    compare("cached value width", get(".attention.value_length"), mla.kv_lora_rank)
+    compare("head key width", get(".attention.key_length_mla"), (mla.qk_nope_head_dim + mla.qk_rope_head_dim) or None)
+    compare("head value width", get(".attention.value_length_mla"), mla.v_head_dim or None)
 
 
 def compare_mlp(model, config, drafts, compare, errors):

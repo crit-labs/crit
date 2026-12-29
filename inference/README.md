@@ -22,34 +22,15 @@ never selects an Inference technique. Engines can adapt artifact-loading while p
 
 ## Find the useful entry
 
-Start from the problem, then check what the entry's code supplies and what it
-leaves to the engine.
+Start from the problem: [the technique library](../docs/TECHNIQUES.md) lists the inference techniques and the kernels by
+what you see in an engine, and `crit techniques search` answers in plain words. Each entry has two texts:
 
-| Need | Entry | Supplies |
-| --- | --- | --- |
-| Load exact encoded regions | [artifact-loading](techniques/memory/artifact-loading/README.md) | Extent/content checks, retained materialization, native chunked reads |
-| Audit imported model metadata | [model-import-audit](techniques/memory/model-import-audit/README.md) | Safetensors header/index checks, tensor roles, shard geometry |
-| Reuse serialized state | [checkpoint-storage](techniques/memory/checkpoint-storage/README.md) | Complete manifests, prefix coordination, paced transfers, leased tiers |
-| Recover speculative recurrence | [recurrent-state-recovery](techniques/recurrence/recurrent-state-recovery/README.md) | Gated-delta verification, accepted-prefix repair, chunked prefill reference; on the device a state pool whose verify windows keep their accepted prefix in captured rounds (deferred, checkpoints or recompute) |
-| Run a DeltaProduct recurrence (several updates a token) | [householder-recurrence](techniques/recurrence/householder-recurrence/README.md) | recurrent-state-recovery's pooled recurrence over sub-tokens: the state pool counting sub-tokens, the convolution window tokens, rounds and prompt chunks as their sub-token twins |
-| Share KV and execute attention | [attention-state](techniques/attention/attention-state/README.md) | A KV transaction with partial acceptance and rollback, rotary tables from the config; on the device a paged pool with FP8 and INT8 row-scaled pages, round slots for captured rounds and prompt buffers for captured prompt chunks, and the attention slot's shared device form (code/device_attention.py) |
-| Partition a long attention sequence | [partitioned-attention](techniques/attention/partitioned-attention/README.md) | Interleaved ownership, stable partial reduction, head-major scatter; serves on CUDA: split-KV partitions merged by log-sum-exp on one GPU |
-| Execute low-bit projections | [quantized-projections](techniques/projections/quantized-projections/README.md) | Host codecs of grouped integers, row-scaled FP8 and NVFP4; on CUDA stored BF16, FP8, MXFP8, NVFP4 and INT4 matrices on crit's kernels (mma-rows, decode-gemv, fixed-tile-gemm, pinned-gemm and others), each decode row's bits the same alone and batched |
-| Run a GGUF checkpoint's matrices as stored | [gguf-projections](techniques/projections/gguf-projections/README.md) | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, Q1_0 and Q2_0 matrices read from the file's stored rows, decode rows on crit's kernel gguf-rows at the stored bits, prompt rows dequantized for cuBLAS or with the decode rows' bits |
-| Write a model plugin by picking and configuring blocks | [model-template](../models/core/model-template/README.md) | The core every model plugin extends: the finished ones of [models/cache](../models/cache/README.md) (Llama, Qwen2, Qwen3 and their mixtures of experts; Qwen3-Next, Qwen3.5 and their MTP layers; DeepSeek V3; Qwen4Exp; Gemma 4 and DiffusionGemma; Muse Glimmer; Nemotron-H; NemoChonk; GLM-5.3-Flash; a looped decoder), and an engine's own: attention, block-sparse indexed attention, latent attention, gated-delta, hashed n-gram rows, SwiGLU and MoE blocks over the other slots and over one pre-norm residual stream or several mixed streams, the checkpoint's MTP layer as the device draft head, on the serving contracts (exact rows, prompt spans timed at load within the cancel grace and the device's room, every device tensor planned, captured rounds and prompt chunks, the prompt cache) |
-| Serve a mixture of experts larger than the device, with no engine code for its experts | [expert-offload](techniques/experts/expert-offload/README.md) | One plugin in the experts slot, called as for experts that fit: places the routed experts (device, host memory, a file), keeps the experts routed last in a device cache that takes every byte the device has free while the engine serves, computes misses on the CPU tier while the link copies them in beside the round, stages prompt chunks, says what it decided; `crit plugins offload` gives its options and replays routing traces |
-| Run routed experts in their stored format on the device | [grouped-experts](techniques/experts/grouped-experts/README.md) | Routed SwiGLU experts over bundles in a slot store, every stored format (bf16, fp8, nvfp4, int4, mxfp4), the routes grouped by expert on the device; one function for decode rows and prompt chunks (crit's kernel [grouped-experts](../kernels/techniques/experts/grouped-experts/README.md), torch fallback) |
-| Compute NVFP4 experts on the CPU with the device's bits | [host-expert-arithmetic](techniques/experts/host-expert-arithmetic/README.md) | Declared FP32 orders and exact integer block rows, scalar oracles, AVX2/AVX-512 (VNNI) paths, matching CUDA functions, scale hook; serves the projections slot on the CPU |
-| Serve a dense model larger than device memory | [dense-layer-offload](techniques/memory/dense-layer-offload/README.md) | A planner over measured rates: which layers stay on the device, stream or run on the host; the engine runs the plan |
-| Read embedding or n-gram table rows from disk | [lookup-table-rows](techniques/memory/lookup-table-rows/README.md) | Random-access advice, exact parallel row reads, hot-row cache; on CUDA tables in registered host memory or files, gathered inside captured graphs |
-| Draft by copying text that repeats | [mtp-decode](techniques/speculation/mtp-decode/README.md) | Copy drafts from a request's own tokens (`draft:device`), the reply it predicts (`draft:prediction`) or earlier requests (`recall`), and the greedy verify of a round, on the host and inside captured rounds |
-| Sample tokens on the device, and verify sampled drafts | [token-sampling](techniques/sampling/token-sampling/README.md) | Core's whole law over the full vocabulary (penalties, top-k/p, min-p), rejection-sampling verify predictions; `rounds:sampler` for captured rounds (draft draws with sparse laws, rejection-sampling predictions, emitted-token log-probabilities) |
-| Keep structured output exact under speculation | [token-constraints](techniques/sampling/token-constraints/README.md) | [Core](core/src/constraints/README.md) matchers in sampled speculation, private forks and rewinds; serves on CUDA: masks before token-sampling's device law, staged for captured steps and rounds |
-| Keep a speculative round on the GPU | [device-speculative-round](techniques/speculation/device-speculative-round/README.md) | Device accept for greedy and sampled rounds, frontier advance, graphs, one readback per round |
-| Verify a tree of drafts in one pass | [draft-trees](techniques/speculation/draft-trees/README.md) | EAGLE-2 trees, ancestor masks, device tree walk (greedy or sampled), row compaction; device tree drafting and walk in captured rounds (`draft:device`, `verify:device`; its rounds need `attention:tree`) |
-| Draft with a published EAGLE-3, DFlash, DSpark or DSpine drafter | [hidden-state-drafters](techniques/speculation/hidden-state-drafters/README.md) | Core's reader of every drafter format (one tap convention), catch-up, block input, d2t mapping, confidence cuts |
-| Cheapen the draft head | [draft-vocabulary-subset](techniques/speculation/draft-vocabulary-subset/README.md) | Head row subset, index mapping, CUDA gather-argmax |
-| Fuse the elementwise work around the matmuls | [fused-norms](techniques/norms/fused-norms/README.md) | RMSNorm with a residual, head norms with rotary positions, gated norms, activation products, L2 norms, residual-stream mixes as the `norms` slot: one launch per call of crit's kernel fused-norms, each row's bits independent of its batch; the FP64 host form, the torch form (base torch-norms, and the fallback) and conformance checks for any norms plugin |
+- **`TECHNIQUE.md`** explains the technique for any engine: the problem, when it helps and when it does not, how it
+  works, how to port it, what was measured, and its sources.
+- **`README.md`** is its use in crit: the code's interface, the engine plugin and its options, and the tests.
+
+An engine for a new model starts from the [model template](../models/core/model-template/README.md), the core that every
+model plugin extends, or from a finished one of [models/cache](../models/cache/README.md).
 
 Each entry has a Python host reference; the entries that fill a slot also serve on a device as plugins, and some add
 C++ or CUDA mechanism code. Each entry states its tested scope and missing native or engine work. Host tests establish
@@ -66,9 +47,8 @@ crit inference check
 
 ## Read and adapt an entry
 
-Each technique has a `README.md` (selection, mechanism, supplied code, worked
-example, invariants, costs), an `entry.json` retrieval contract, a `code/`
-folder and, when it fills an engine slot, the plugin files; a labelled hook
+Each technique has a `TECHNIQUE.md` (its page, for any engine), a `README.md` (its use in crit), an `entry.json` (its
+facts), a `code/` folder and, when it fills an engine slot, the plugin files; a labelled hook
 does not prove its backend exists. In `entry.json`,
 `agent_guidance.use_when`/`avoid_when` guide selection, `provides`/`engine_supplies`
 split responsibility and `preserve`/`adapt` separate invariants from choices.
@@ -136,15 +116,30 @@ and ready before reading.
 
 ## Writing a technique
 
-A technique README gives a one-paragraph summary, then: when to use it (and when
-not); how it works, in enough detail to reconstruct it; what the code supplies
-versus the engine; one runnable worked example; the invariants an adaptation must
-keep; and costs and validation. It holds exactly one fenced `python` block,
-runnable from `code/` with Python 3.11+ and the standard library. The host suite
-runs these blocks:
+A new technique is accepted with its page and its facts filled in. A kernel needs the same two files.
+
+**The page, `TECHNIQUE.md`.** It starts with a title and one paragraph on what the technique does, then has these
+headings in this order: The problem, When it helps, When it does not, How it works, Port it to your engine, What was
+measured, Sources. Someone who has never heard of crit must be able to port the technique from it: it uses no word that
+only crit defines, names the reference code and tests to copy, and gives every number its GPU, model and conditions.
+Where nothing was measured, it says so.
+
+**The facts, `entry.json`.** Both kinds fill in `summary`, `agent_guidance` (`use_when`, `avoid_when`, `provides`,
+`engine_supplies`, `preserve`, `adapt`), `requires`, `validation`, `symptoms` and `sources`. `symptoms` names what a
+user sees, from the list in [techniques.py](../cli/crit/techniques.py). `sources` lists the papers and projects the
+technique comes from, each opened and checked; what crit worked out itself goes in `own_work`. After a change to the
+facts or to a page's title, write the index again:
 
 ```text
-python -B -m unittest discover -s tests -p test_techniques.py -v
+python tests/test_technique_library.py --write
+```
+
+**The `README.md`** keeps the use in crit and links the page, with nothing written twice. An Inference README holds
+exactly one fenced `python` block, runnable from `code/` with Python 3.11+ and the standard library. The host suite
+runs these blocks and checks both files:
+
+```text
+python -B -m unittest discover -s tests -p "test_techniq*.py" -v
 crit inference check
 ```
 

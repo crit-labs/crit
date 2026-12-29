@@ -39,10 +39,9 @@ class Attention:
             raise ValueError(f"model-template: {names[0]} has {m.matrices.rows(names[0])} rows, the layout's attention "
                              f"takes {width} ({self.heads} heads of {self.head_dim}" + (", query and gate" if self.gate
                                                                                          else "") + ")")
-        self.qkv = m.matrices.load(names, "qkv")
-        self.qkv_bias = m.matrices.bias(names)
+        self.qkv, self.qkv_bias = self.matrix(names, "qkv")
         out = prefix + spec.get("output", "o_proj")
-        self.o, self.o_bias = m.matrices.load([out], "o"), m.matrices.bias([out])
+        self.o, self.o_bias = self.matrix([out], "o")
         self.q_norm = _tensor(m, prefix + "q_norm.weight", False)
         self.k_norm = _tensor(m, prefix + "k_norm.weight", False)
         if (self.q_norm is None) != (self.k_norm is None):
@@ -64,6 +63,10 @@ class Attention:
         self.rope = m.rope_for(layer, self.head_dim)
         if m.kv_scales and self.pool != "mtp":   # the draft layer's pool keeps mtp_kv pages, which take no static scales
             self.kv_scales = tuple(float(_tensor(m, prefix + n).float()) for n in ("k_scale", "v_scale"))
+
+    def matrix(self, names, role):
+        """(the loaded matrix, its FP32 bias or None) of the stacked matrices `names`: role "qkv" or "o"."""
+        return self.m.matrices.load(names, role), self.m.matrices.bias(names)
 
     def qkv_rows(self, h, ctx, positions=None):
         """The layer's normed, rotated queries and keys, its values and (gated) the output gate."""

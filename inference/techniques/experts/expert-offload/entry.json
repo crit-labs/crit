@@ -31,6 +31,24 @@
       "prompt_arithmetic tensor for a speed engine whose prefill the declared order bounds"
     ]
   },
+  "symptoms": [
+    "experts-too-large",
+    "model-too-large",
+    "gpu-waits-for-cpu"
+  ],
+  "sources": [
+    {
+      "title": "MoE-Infinity: Efficient MoE Inference on Personal Machines with Sparsity-Aware Expert Cache",
+      "url": "https://arxiv.org/abs/2401.14361",
+      "for": "keeping a mixture's experts outside the GPU behind a cache"
+    },
+    {
+      "title": "Fiddler: CPU-GPU Orchestration for Fast Inference of Mixture-of-Experts Models",
+      "url": "https://arxiv.org/abs/2402.07033",
+      "for": "computing missed experts on the CPU instead of copying their weights"
+    }
+  ],
+  "own_work": "the recency rule with bounded copies, prompts layer by layer, and the choice between link and CPU by measurement",
   "path": "inference/techniques/experts/expert-offload/README.md",
   "code_path": "inference/techniques/experts/expert-offload/code",
   "code_files": [
@@ -181,6 +199,6 @@
   "validation": {
     "host": "Plugin tests: the host form is the reference bit for bit; the decision tree's tier, slots and miss path on given sizes; what a prompt step's memory follows; the diagnosis",
     "native": "CUDA tests (tests/test_device.py, run on an RTX 5090): link misses give the all-device bits for decode and prompt chunks, CPU misses and the experts copied in beside the rounds the declared all-device bits, the disk tier reads its file, recorded routes",
-    "performance": "Qwen3.8-Flash-Next FP4-Local on one RTX 5090 and a Ryzen 5 9600 (WSL2). The plugin alone on 1,232 recorded rounds: 15.4 ms a round at 94% hits (ranked residency: 40.5 ms at 85%). In an engine, fresh prompts: 53.5 tok/s sampled beside elastic KV pools, against 24.8 for the run engine whose experts it replaced"
+    "performance": "Qwen3.8-Flash-Next FP4-Local on one RTX 5090 and a Ryzen 5 9600 (WSL2). The plugin alone on 1,232 recorded rounds: 16.4 ms a round at 94% hits (ranked residency: 40.5 ms at 85%). In an engine, fresh prompts: 53.5 tok/s sampled beside elastic KV pools, against 24.8 for the run engine whose experts it replaced"
   }
 }

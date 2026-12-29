@@ -22,7 +22,7 @@ It has five parts and one front door:
 | [Kernels](../kernels/README.md) | A kernel core of building blocks (format decoders, tensor-core multiplies per GPU generation, pipelines, reductions) and kernel techniques composed from them, as crit has Core and Inference: each technique has knobs an engine sweeps and tunes on its own device and shapes, timed beside the vendor and open libraries it is measured against, and a workbench to check and time a kernel. Engineered kernels are mined for mechanisms that become core blocks or new structures. |
 | [Models](../models/README.md) | Model plugins: a models core every model plugin extends (`model-template`: the step model and the serving contracts), model techniques (the attention kinds, recurrences, FFNs, experts and residual schemes an architecture is composed of, each with what it reads) and a cache of finished model plugins (one an architecture), with `crit models` to inspect a checkpoint against them, check a new model plugin on a tiny random checkpoint against its reference and keep it, so an architecture is built once. |
 | [Eval](https://github.com/crit-labs/crit-eval) | `crit-eval`, a separate package: one fixed suite that measures speed and quality through the same API a client uses, every score next to its physical limit on the device it ran on. |
-| [CLI](../cli/README.md) | `crit`: `crit run` keeps a run's records (recon, plans, candidates, builds, checks, Evals, ablations, stop, cost), `crit serve` serves an engine, `crit engine` adds models to an engine, `crit fit` says what a checkpoint can reach before a build, `crit runs` compares runs, `crit core` builds Core's runtime, and `crit smoke`, `crit plugins`, `crit models`, `crit kernels`, `crit inference`, `crit diff`, `crit profile`, `crit pull`, `crit bench` and `crit hub` reach the rest. `crit mcp` offers `crit run`, `crit eval`, `crit kernels`, `crit models`, `crit inference`, `crit pull` and `crit serve` as MCP tools ([MCP](../mcp/README.md)). |
+| [CLI](../cli/README.md) | `crit`: `crit run` keeps a run's records (recon, plans, candidates, builds, checks, Evals, ablations, stop, cost), `crit serve` serves an engine, `crit engine` adds models to an engine, `crit fit` says what a checkpoint can reach before a build, `crit runs` compares runs, `crit core` builds Core's runtime, and `crit smoke`, `crit plugins`, `crit models`, `crit techniques`, `crit kernels`, `crit inference`, `crit diff`, `crit profile`, `crit pull`, `crit bench` and `crit hub` reach the rest. `crit mcp` offers `crit run`, `crit eval`, `crit techniques`, `crit kernels`, `crit models`, `crit inference`, `crit pull` and `crit serve` as MCP tools ([MCP](../mcp/README.md)). |
 
 An engine is Core plus a selection of plugins, one per slot (`model`, `placement`, `projections`, `attention`,
 `kv_cache`, `sampler`, and every slot the model plugin requires), and nothing else. A candidate is a sealed plugin
@@ -31,7 +31,7 @@ An engine grows per model: each model it serves is a route, the sealed package i
 its configuration and every file; the engine stores every route's files once, adding a model never changes a byte
 another route pins, and a route's per-GPU layer (its kernel tuning, decisions and compiled kernels) is one GPU: a
 sibling GPU gets its own version of the route, ported with the same plugins
-([an engine of routes](PLUGINS.md#an-engine-of-routes)).
+([an engine of routes](ROUTES.md)).
 
 Sibling repositories:
 
@@ -69,7 +69,7 @@ Nobody should have to wait for someone else to optimize an LLM for their hardwar
   make improvements and test each one in a pristine, correct and robust test environment: the same checks, the same
   Eval and the same records for every change, so a gain is real and a regression cannot hide. An external engine
   stays what it is: it is never rebuilt as plugins. It takes crit's techniques and kernel templates into its own code,
-  and crit's checks and Eval measure it through the API it serves.
+  and crit's checks and Eval measure it through the API it serves ([Improving an engine](IMPROVING_ENGINES.md)).
 - **B. Build from scratch, quickly.** A user who has only a model and a machine gets a fast, correct, servable engine
   in hours, with the record of how it got there as evidence, not a recollection.
 

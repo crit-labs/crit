@@ -7,11 +7,8 @@ once and serves the scores and the values. Operation `latent-attention` (attenti
 [operations.json](../../../../inference/techniques/attention/attention-state/operations.json), reference
 [latent_attention.py](../../../../inference/techniques/attention/attention-state/code/latent_attention.py)).
 
-**Why it exists.** A model with latent attention keeps one compressed row a position instead of a key and a value a
-KV head (576 values a position at rank 512, against 128 heads' keys and values), and its decode reads that row from
-every query head. paged-kv-attention takes head widths up to 256 and separate key and value pages, so without this
-kernel an engine expands the latents into per-head keys and values (reading and writing them a token) or writes its
-own kernel.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 
@@ -87,22 +84,9 @@ with VSPLIT 1 at rank 512 does on 100 KB GPUs).
 
 ## Measured
 
-RTX 5090, rank 512, rotary width 64, page 64, BF16, one decode token a row (one column), default knobs, against
-FlashInfer 0.7.3's `BatchMLAPagedAttentionWrapper` on the same cache split into its latent and rotary tensors (CUDA
-graphs, best of five; the two agree to 1.2e-4):
-
-| Heads | Rows x positions | latent-attention | FlashInfer |
-| --- | --- | --- | --- |
-| 16 | 1 x 4,096 | 25.1 us | 32.0 us |
-| 16 | 1 x 32,768 | 65.2 us (579 GB/s) | 72.3 us |
-| 16 | 4 x 8,192 | 62.4 us | 56.4 us |
-| 16 | 8 x 32,768 | 371 us (813 GB/s) | 366 us |
-| 16 | 1 x 8,192, 4 columns | 41.1 us | 48.1 us |
-| 128 | 1 x 4,096 | 24.8 us | 44.9 us |
-| 128 | 1 x 32,768 | 98.0 us | 112 us |
-| 128 | 4 x 8,192 | 118 us | 104 us |
-| 128 | 8 x 32,768 | 857 us | 678 us |
-| 128 | 1 x 8,192, 4 columns | 116 us | 106 us |
+Decode rows against FlashInfer 0.7.3's `BatchMLAPagedAttentionWrapper`: [the page](TECHNIQUE.md#what-was-measured) (CUDA
+graphs, best of five; the two agree to 1.2e-4). More of the same RTX 5090, rank 512, rotary width 64, page 64, BF16,
+default knobs:
 
 An E4M3 cache holds twice the positions in the same memory. Its codes convert exactly to the queries' dtype for the
 dots (each part's scores take their part's scale per position, the values the latent's, folded into the

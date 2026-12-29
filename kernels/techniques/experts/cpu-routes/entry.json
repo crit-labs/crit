@@ -1,0 +1,49 @@
+{
+  "id": "cpu-routes",
+  "category": "experts",
+  "summary": "Hands a layer's CPU experts to host threads and joins their rows inside the GPU's stream",
+  "agent_guidance": {
+    "use_when": "The CPU computes experts that are not in GPU memory, and decode steps are recorded as CUDA graphs",
+    "avoid_when": "Every miss is copied over the link, all experts are on the GPU, or prompts stage their experts",
+    "provides": [
+      "A kernel that posts routes and inputs to host memory",
+      "A kernel that scatters the CPU's rows among the GPU's"
+    ],
+    "engine_supplies": [
+      "Pinned host memory with a ready and a done word",
+      "Host threads that poll and compute",
+      "A wait on a memory word in the stream"
+    ],
+    "preserve": [
+      "Payload, fence, then the ready word",
+      "Inputs rounded as the GPU's kernel reads them",
+      "One exchange a layer, before the next layer's router"
+    ],
+    "adapt": [
+      "The payload's layout and its capacity",
+      "How threads are woken and pinned"
+    ]
+  },
+  "symptoms": [
+    "gpu-waits-for-cpu",
+    "experts-too-large"
+  ],
+  "sources": [
+    {
+      "title": "Fiddler: CPU-GPU Orchestration for Fast Inference of Mixture-of-Experts Models",
+      "url": "https://arxiv.org/abs/2402.07033",
+      "for": "computing missed experts on the CPU"
+    }
+  ],
+  "own_work": "the exchange inside the stream",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++; host threads",
+    "model": "Mixture of experts with routed experts",
+    "workload": "Decode steps with some experts in host memory"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Posts and joins against a host thread, eager and in a captured graph",
+    "performance": "RTX 5090 with a Ryzen 5 9600: about 5 us a layer without CPU work, 36 us with one missed expert; the kernels are not timed alone"
+  }
+}

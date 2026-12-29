@@ -467,8 +467,8 @@ def tuning_module(manifest, tuning):
             "    return compiled\n")
 
 
-IGNORED = {"tests", "benchmarks", "bench.py", "tunings"}   # a kernel's files that never reach its build (tunings:
-# its shipped tables, crit_kernels.shipped, which reach a build as its tuning)
+IGNORED = {"tests", "benchmarks", "bench.py", "tunings", "entry.json"}   # a kernel's files that never reach its build
+# (tunings: its shipped tables, crit_kernels.shipped, which reach a build as its tuning; entry.json: its facts, crit.techniques)
 # A workbench folder's own files at its top (crit kernels new, crit eval workbench): its measurement adapter and
 # harness, the copy of the build crit-eval profiles, and their results.
 WORKBENCH = {"kernel.py", "harness.py", "build", "check.json", "bench.json", "profile.json", "profile-ncu.txt"}

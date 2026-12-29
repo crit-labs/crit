@@ -26,6 +26,7 @@ import threading
 import time
 
 from crit.pull.requirements import nvidia_smi
+from crit_eval.run.clock import now as clock   # keeps time where the system's clock is steered (WSL)
 
 from .attempt import Attempt, packaged, remaining, unsealed
 from .records import (ALL_METRICS, candidate_projection, digest, inputs, load_run, now, read_json, safe_path,
@@ -246,9 +247,9 @@ def _measure(store, run_id, candidate_id, attempt, deadline_at, kv_tokens, cases
                      timeout=min(86400, max(1.0, remaining(deadline_at))))
     with engine_lock(f"crit run measure {run_id} {candidate_id}", deadline=time.monotonic() + remaining(deadline_at)):
         with served.until(deadline_at):
-            started = time.perf_counter()
+            started = clock()
             engine, _, port = served.open()
-            load_ms = (time.perf_counter() - started) * 1000
+            load_ms = (clock() - started) * 1000
             sampler = Sampler(engine.host_pid(), run_gpus(store, run_id))
             try:
                 return {case["case_id"]: _case(port, case, load_ms, sampler, served.timeout, log, engine.capacity())
@@ -402,10 +403,10 @@ def _peak(wave):
 
 def _request(port, body, timeout):
     """Stream one chat request to crit serve. Returns when it was sent and when its first and last reply pieces
-    arrived (time.perf_counter()), its usage and crit serve's telemetry."""
+    arrived (clock()), its usage and crit serve's telemetry."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        started = time.perf_counter()
+        started = clock()
         connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
         if response.status != 200:
@@ -418,7 +419,7 @@ def _request(port, body, timeout):
         first = last = usage = None
         telemetry = {}
         for line in response:
-            arrived = time.perf_counter()
+            arrived = clock()
             if not line.startswith(b"data: "):
                 continue
             data = line[6:].strip()

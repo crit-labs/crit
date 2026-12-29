@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crit"
-version = "0.35.0"
+version = "0.36.0"
 description = "crit: inference runtime, reusable techniques, kernel discovery, evaluation and an OpenAI-compatible serving API"
 readme = "README.md"
 license = "Apache-2.0"
@@ -23,13 +23,13 @@ classifiers = ["Development Status :: 4 - Beta", "Environment :: GPU :: NVIDIA C
 # crit Core's Python package (inference/core/python), crit Models' (models/core/python) and crit Eval
 # (https://github.com/crit-labs/crit-eval) install on their own. mcp: the official MCP Python SDK, whose MCPServer
 # (FastMCP until mcp 2) serves crit mcp.
-dependencies = ["tokenizers>=0.22,<0.24", "jinja2>=3.1.4,<4", "mcp>=2.3,<3", "crit-core==0.35.0",
-                "crit-models==0.35.0", "crit-eval==0.10.5"]
+dependencies = ["tokenizers>=0.22,<0.24", "jinja2>=3.1.4,<4", "mcp>=2.3,<3", "crit-core==0.36.0",
+                "crit-models==0.36.0", "crit-eval==0.10.6"]
 
 [project.optional-dependencies]
 # crit-eval reference: score the quality texts on the checkpoint itself.
 # transformers: crit's supported range, which the host suite's transformers fixtures pass on (5.20.0, 5.20.2, 5.22.2).
-reference = ["crit-eval[reference]==0.10.5", "transformers>=5.20,<6"]
+reference = ["crit-eval[reference]==0.10.6", "transformers>=5.20,<6"]
 
 [project.urls]
 Homepage = "https://crit-hub.dev"
@@ -77,8 +77,9 @@ crit = ["systems.toml"]
 "crit.library.kernels" = ["**/*"]
 # The guides crit mcp offers as crit:// resources (crit_mcp.server.GUIDES), so an installed crit's agent reads the
 # workflow it runs: AGENTS.md first.
-"crit.library.guides" = ["AGENTS.md", "docs/BUILDING_ENGINES.md", "docs/RUN_RECORDS.md", "docs/PLUGINS.md",
-                         "docs/SERVING.md", "docs/CONTRIBUTION_CRITERIA.md", "docs/CONTRIBUTING.md", "docs/SYSTEMS.md",
+"crit.library.guides" = ["AGENTS.md", "docs/IMPROVING_ENGINES.md", "docs/TECHNIQUES.md", "docs/BUILDING_ENGINES.md",
+                         "docs/RUN_RECORDS.md", "docs/PLUGINS.md", "docs/ROUTES.md", "docs/SERVING.md",
+                         "docs/CONTRIBUTION_CRITERIA.md", "docs/CONTRIBUTING.md", "docs/SYSTEMS.md",
                          "cli/README.md", "inference/README.md", "kernels/README.md", "smoke/README.md", "mcp/README.md"]
 
 [tool.setuptools.exclude-package-data]

@@ -1,0 +1,50 @@
+{
+  "id": "expert-directory",
+  "category": "experts",
+  "summary": "An expert cache's directory on the GPU: one kernel plans admissions and evictions, another copies the experts",
+  "agent_guidance": {
+    "use_when": "Experts are cached in GPU memory with misses copied from host memory, and steps are recorded or stall on per-layer synchronization",
+    "avoid_when": "All experts fit, or whole prompt chunks need nearly every expert",
+    "provides": [
+      "A layer's plan: hits pinned, misses admitted within limits, victims chosen",
+      "Copies from registered host memory by the kernel itself",
+      "An exchange with host memory that a file feeds"
+    ],
+    "engine_supplies": [
+      "The cache as equal places and host memory a kernel can read",
+      "The directory's arrays",
+      "Each layer's routed ids"
+    ],
+    "preserve": [
+      "Decisions from the routing history alone",
+      "Hits pinned until they are read",
+      "A host version of the same rule for tests"
+    ],
+    "adapt": [
+      "Clock or recency rule and the copy limits",
+      "Blocks and bytes a load for the copies"
+    ]
+  },
+  "symptoms": [
+    "experts-too-large",
+    "gpu-waits-for-cpu"
+  ],
+  "sources": [
+    {
+      "title": "MoE-Infinity: Efficient MoE Inference on Personal Machines with Sparsity-Aware Expert Cache",
+      "url": "https://arxiv.org/abs/2401.14361",
+      "for": "an expert cache in GPU memory"
+    }
+  ],
+  "own_work": "planning and filling the cache without the host",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++; host memory registered with CUDA",
+    "model": "Mixture of experts with routed experts",
+    "workload": "Decode steps with more experts than GPU memory holds"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Plans equal to the host version's, plan for plan, eager and captured",
+    "performance": "RTX 5090: copies run at the link's speed, 25.8 to 26.7 GB/s; the plan is not timed alone"
+  }
+}

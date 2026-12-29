@@ -35,6 +35,22 @@
       "Fusing selection into the drafter's head, and round widths with one graph each"
     ]
   },
+  "symptoms": [
+    "weak-speculation"
+  ],
+  "sources": [
+    {
+      "title": "SpecInfer: Accelerating Generative Large Language Model Serving with Tree-based Speculative Inference and Verification",
+      "url": "https://arxiv.org/abs/2305.09781",
+      "for": "verifying a token tree in one pass"
+    },
+    {
+      "title": "EAGLE-2: Faster Inference of Language Models with Dynamic Draft Trees",
+      "url": "https://arxiv.org/abs/2406.16858",
+      "for": "growing the tree by the drafter's confidence"
+    }
+  ],
+  "own_work": "the compaction rule and the rank counts for choosing a shape",
   "path": "inference/techniques/speculation/draft-trees/README.md",
   "code_path": "inference/techniques/speculation/draft-trees/code",
   "code_files": [

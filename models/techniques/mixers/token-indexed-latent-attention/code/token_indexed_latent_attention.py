@@ -2,8 +2,6 @@
 
 A model technique: the model plugin (models/core/model-template) mounts this code as its source
 `token_indexed_latent_attention` and composes the block token-indexed-latent-attention a layout names (README.md)."""
-import functools
-
 from ..indexed_attention.indexed_attention import IndexedAttention
 from ..latent_attention.latent_attention import LatentAttention
 from ..template.blocks import _tensor, sigmoid
@@ -60,10 +58,7 @@ class TokenIndexedLatentAttention(LatentAttention, IndexedAttention):
 
     @classmethod
     def pools(cls, model, spec, layers):
-        found, window = cls._config(model, spec), model.window_of(spec)
-        rows = super().pools(model, spec, layers)
-        if window:
-            rows[0].update(key=(rows[0]["key"], window), sliding=window)
+        found, rows = cls._config(model, spec), super().pools(model, spec, layers)
         own = [i for i in layers if cls._picker(model, found["kinds"], i) == i]
         if not found["sparse"] or not own:
             return rows
@@ -72,18 +67,16 @@ class TokenIndexedLatentAttention(LatentAttention, IndexedAttention):
     def __init__(self, model, layer, prefix, spec):
         LatentAttention.__init__(self, model, layer, prefix, spec)
         m = self.m
-        self.window, self.whole = m.window_of(spec), self.pool   # whole: the first passes' pool
-        if self.window:
-            self.pool = (self.whole, self.window)
         self.first = m.loop.first[layer] if m.loop is not None else layer
         if (self.first != layer) != bool(self.window):
             raise ValueError("model-template: token-indexed-latent-attention keeps a window in a loop's later passes "
                              "alone, and they need one (the layout's loop.later)")
         if self.window:
-            missing = {"attention:sliding", "attention:lse"} - set(m.parts.facts("attention"))
-            if missing:
+            if "attention:lse" not in m.parts.facts("attention"):
                 raise ValueError(f"model-template: layer {layer} joins its window with the first pass's rows, and the "
-                                 f"attention plugin does not provide {', '.join(sorted(missing))}")
+                                 "attention plugin does not provide attention:lse")
+            if self.sinks is not None:
+                raise ValueError(f"model-template: layer {layer} joins two reads, each of which would hold its sinks")
             self.beside = (self.whole,)   # beside its own pool: what a prompt's pass reserves for the layer
         found = self._config(m, spec)
         self.sparse, self.block, self.top = found["sparse"], 1, found["budget"]
@@ -146,12 +139,11 @@ class TokenIndexedLatentAttention(LatentAttention, IndexedAttention):
         low = self.low(h, ctx)
         queries = self.queries(low, ctx)
         listed = {"blocks": self._picks(h, low, ctx), "block_size": 1} if self.sparse else {}
-        read = functools.partial(m.attention.forward, scale=self.scale, latent=self.rank)
         if not self.window:
-            mixed = read(self.layer, queries, m.pools[self.pool], ctx.batch, **listed)
-        else:
-            first, a = read(self.first, queries, m.pools[self.whole], ctx.batch, lse=True, **listed)
-            own, b = read(self.layer, queries, m.pools[self.pool], ctx.batch, lse=True, sliding=self.window)
+            mixed = self.read(self.layer, queries, m.pools[self.pool], ctx, **listed)
+        else:   # two banks in one softmax: the first pass's pool (whole), and this pass's own window
+            first, a = self.read(self.first, queries, m.pools[self.whole], ctx, lse=True, **listed)
+            own, b = self.read(self.layer, queries, m.pools[self.pool], ctx, self.window, lse=True)
             g = sigmoid(a - b)[..., None]
             mixed = (g * first.float() + (1.0 - g) * own.float()).to(queries.dtype)
         return self.output(mixed, h, ctx)

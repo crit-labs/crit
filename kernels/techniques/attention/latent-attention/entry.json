@@ -1,0 +1,56 @@
+{
+  "id": "latent-attention",
+  "category": "attention",
+  "summary": "Latent (MLA) attention over a paged cache of compressed rows, for decode, verify windows and prompts",
+  "agent_guidance": {
+    "use_when": "The model uses multi-head latent attention, and its compressed cache should be read without expanding it to keys and values per head",
+    "avoid_when": "The model has ordinary attention, or long prompts matter most and memory allows per-head keys and values",
+    "provides": [
+      "Decode rows and verify windows with a token's bits independent of its batch",
+      "Prompt rows, plain or with the decode rows' bits",
+      "Sinks, sliding windows and block lists"
+    ],
+    "engine_supplies": [
+      "Pages of compressed rows with page tables and positions",
+      "Queries already multiplied by the key up-projection",
+      "The value up-projection after the kernel"
+    ],
+    "preserve": [
+      "Rotary positions on the rotary part only",
+      "One piece size and partition count for a cache",
+      "Partial results merged in partition order, a learned sink last"
+    ],
+    "adapt": [
+      "Partition count, piece size and block shape",
+      "Fused partitions where partial states get too large"
+    ]
+  },
+  "symptoms": [
+    "slow-long-context",
+    "slow-decode",
+    "context-too-large"
+  ],
+  "sources": [
+    {
+      "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+      "url": "https://arxiv.org/abs/2405.04434",
+      "for": "multi-head latent attention"
+    },
+    {
+      "title": "FlashInfer",
+      "url": "https://github.com/flashinfer-ai/flashinfer",
+      "for": "the latent attention kernel it was measured against"
+    }
+  ],
+  "own_work": "splitting the compressed rows over blocks with a fixed merge",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, Triton",
+    "model": "Latent attention with a compressed row a position",
+    "workload": "Decode, verify windows up to 64 columns and prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests, with a row's bits alone, batched and in a repeat",
+    "performance": "RTX 5090, against FlashInfer 0.7.3: decode 0.79 to 1.81 times its speed, prompts 0.78 to 0.92 times"
+  }
+}

@@ -33,6 +33,7 @@
 // and fragments loaded per k-step, grouped heads packed into the tile's rows, a cp.async multistage ring of paged KV
 // rows (each position's slot from the page table), 128-byte swizzled rows read by ldmatrix (.trans for the values),
 // the probabilities' accumulators reused as the next product's A operand, the longest tiles first.
+#if !defined(CRIT_VARIANT_Q) || !CRIT_VARIANT_Q   // (a variant with Q 1 holds cuda_low.cu's tile alone)
 #include "crit_tuning.h"
 
 #include "crit_kcore/arch.cuh"
@@ -2082,3 +2083,4 @@ extern "C" int crit_cw_merge(const Params* p, void* stream, int gx, int gy, int 
 }
 
 extern "C" const char* crit_cw_error(int e) { return cudaGetErrorString(static_cast<cudaError_t>(e)); }
+#endif

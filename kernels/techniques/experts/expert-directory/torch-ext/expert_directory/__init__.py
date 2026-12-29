@@ -8,7 +8,7 @@ rule is device_cache.LayerDirectory's, bit for bit. An empty tensor stands for a
     plan(key_slot, slot_key, slot_ref, slot_pin, state, counters, seen, route_counts, quota, admit_quota, layer,
          experts, ids, top, rows, row_counters, ring, out, jobs, job_count, slot_last, victims, recent, pending,
          range, link)
-    fill(source, store, jobs, job_count, blocks, vector, job_first)
+    fill(source, store, jobs, job_count, blocks, vector, job_first, bytes=0)   # bytes: a bundle's own, in its slot
     fill_program(source, store, jobs, job_count, program, shared, blocks)
     post(words, capacity, jobs, job_count, prior)
     exchange(words, capacity, host, store, jobs, job_count, prior, state, blocks)
@@ -31,8 +31,8 @@ def plan(key_slot, slot_key, slot_ref, slot_pin, state, counters, seen, route_co
              victims, recent, pending, range_, bool(link))
 
 
-def fill(source, store, jobs, job_count, blocks, vector, job_first):
-    ops.fill(source, store, jobs, job_count, int(blocks), int(vector), job_first)
+def fill(source, store, jobs, job_count, blocks, vector, job_first, bytes=0):
+    ops.fill(source, store, jobs, job_count, int(blocks), int(vector), job_first, int(bytes))
 
 
 def fill_program(source, store, jobs, job_count, program, shared, blocks):

@@ -8,12 +8,13 @@ import signal
 import ssl
 import subprocess
 import sys
-import time
 
 from crit.cli import default_project
 from crit.process.ownership import RuntimeOwnership
 from crit.records import GIB
 from crit.run.store import RunStore
+
+from crit_core import clock
 
 from .engine import EngineError, ServedEngine, single_run
 from .loop_guard import ACTIONS as LOOP_ACTIONS, LoopGuard
@@ -266,9 +267,9 @@ def _serve(args, keys, tls):
             engine = (ModelCatalog(args.models, **options) if args.models else
                       ServedEngine(args.workspace, args.run, args.candidate, **options))
         print("Loading %s ..." % (args.engine or args.candidate or "the selected candidate"), file=sys.stderr, flush=True)
-        began = time.monotonic()
+        began = clock.now()
         engine.open()
-        print(started_line(engine.status().get("start"), time.monotonic() - began), file=sys.stderr, flush=True)
+        print(started_line(engine.status().get("start"), clock.now() - began), file=sys.stderr, flush=True)
     except (ValueError, EngineError) as exc:
         print("error: " + str(exc), file=sys.stderr)
         return 2

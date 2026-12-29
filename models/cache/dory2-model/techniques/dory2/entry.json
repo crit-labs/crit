@@ -1,0 +1,97 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "dory2",
+  "category": "mixers",
+  "summary": "Dory 2's sublayers and loop: gated DeltaProduct mixers with grouped key heads, attention without positions and relu^2 MLPs, each pass's conditioning folded into its own norms and matrices, and the state its passes update",
+  "provides": {
+    "blocks": [
+      "grouped-delta-product",
+      "conditioned-attention",
+      "conditioned-mlp",
+      "no-ffn"
+    ],
+    "residuals": [
+      "looped-sublayers"
+    ],
+    "seams": [
+      "state-update"
+    ],
+    "drafters": [
+      "one-loop"
+    ]
+  },
+  "source": "dory2",
+  "needs_sources": [
+    "template",
+    "attention",
+    "pre_norm"
+  ],
+  "path": "models/cache/dory2-model/techniques/dory2/README.md",
+  "code_path": "models/cache/dory2-model/techniques/dory2/code",
+  "code_files": [
+    {
+      "path": "models/cache/dory2-model/techniques/dory2/code/dory2.py",
+      "purpose": "The block, residual and seam classes and their registries (BLOCKS, RESIDUALS, SEAMS, DRAFTERS)"
+    },
+    {
+      "path": "models/cache/dory2-model/techniques/dory2/code/one_loop.py",
+      "purpose": "The model at one loop as its own drafter (DRAFTERS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "A_log",
+      "a_proj",
+      "b_proj",
+      "conv1d.weight",
+      "down_proj",
+      "dt_bias",
+      "k_proj",
+      "loop_conditioner.mlp.N.bias",
+      "loop_conditioner.mlp.N.weight",
+      "loop_conditioning.adapter_gate.bias",
+      "loop_conditioning.adapter_gate.weight",
+      "loop_conditioning.beta_head.bias",
+      "loop_conditioning.beta_head.weight",
+      "loop_conditioning.down_proj.weight",
+      "loop_conditioning.gamma_head.bias",
+      "loop_conditioning.gamma_head.weight",
+      "loop_conditioning.gate_head.bias",
+      "loop_conditioning.gate_head.weight",
+      "loop_conditioning.up_proj.weight",
+      "loop_seam.entry_beta.bias",
+      "loop_seam.entry_beta.weight",
+      "loop_seam.entry_gamma.bias",
+      "loop_seam.entry_gamma.weight",
+      "loop_seam.entry_norm.weight",
+      "loop_seam.exit_gate.bias",
+      "loop_seam.exit_gate.weight",
+      "loop_seam.input_mix.bias",
+      "loop_seam.input_mix.weight",
+      "norm.weight",
+      "norm_f.weight",
+      "out_proj",
+      "q_proj",
+      "state_update.base_alpha_raw",
+      "state_update.proj",
+      "state_update.proj.bias",
+      "state_update.proj.weight",
+      "up_proj",
+      "v_proj",
+      "z_proj"
+    ],
+    "config": [
+      "linear_conv_kernel_dim",
+      "linear_key_head_dim",
+      "linear_num_householder",
+      "linear_num_key_heads",
+      "linear_num_value_heads",
+      "linear_value_head_dim",
+      "loop_conditioning_max_loops",
+      "loop_input_mixing"
+    ],
+    "layout": [
+      "loop"
+    ]
+  }
+}

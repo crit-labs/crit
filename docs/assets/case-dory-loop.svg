@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 290" role="img" aria-label="Nemotron-Labs Dory 2.0 4B candidates: sampled decode and prefill of each measured candidate, ending at 211.9 tok/s decode and 17,435 tok/s prefill">
+<title>Nemotron-Labs Dory 2.0 4B candidates</title><style>svg{font-family:-apple-system,'Segoe UI',Inter,Helvetica,Arial,sans-serif}.s,.t,.n{fill:#7d8590;font-size:12px}.h{fill:#7d8590;font-size:13px;font-weight:600}.v{fill:#7d8590;font-size:12.5px;font-weight:600}.n{font-size:11px}.grid{stroke:#7d8590;stroke-opacity:.25}.axis{stroke:#7d8590;stroke-opacity:.6}.l-a{fill:none;stroke:#d0583f;stroke-width:2;stroke-linejoin:round}.d-a{fill:#d0583f}.g-a{fill:none;stroke:#d0583f;stroke-width:1.5;stroke-dasharray:2 2}</style>
+<text x="0" y="20" class="s">Each point is one measured candidate, by its number: 3 by crit run ablate, 5 and 6 by crit Eval</text>
+<text x="0" y="36" class="s">(1, 2 and 4 were not measured). 200,000 tokens of context, sampled decode.</text>
+<text x="0" y="64" class="h">Decode, sampled</text>
+<line x1="44" x2="306" y1="262.0" y2="262.0" class="axis"/>
+<text x="36" y="266.0" class="t" text-anchor="end">0</text>
+<line x1="44" x2="306" y1="228.0" y2="228.0" class="grid"/>
+<text x="36" y="232.0" class="t" text-anchor="end">50</text>
+<line x1="44" x2="306" y1="194.0" y2="194.0" class="grid"/>
+<text x="36" y="198.0" class="t" text-anchor="end">100</text>
+<line x1="44" x2="306" y1="160.0" y2="160.0" class="grid"/>
+<text x="36" y="164.0" class="t" text-anchor="end">150</text>
+<line x1="44" x2="306" y1="126.0" y2="126.0" class="grid"/>
+<text x="36" y="130.0" class="t" text-anchor="end">200</text>
+<line x1="44" x2="306" y1="92.0" y2="92.0" class="grid"/>
+<text x="36" y="96.0" class="t" text-anchor="end">250</text>
+<polyline points="74.0,179.7 175.0,117.5 276.0,117.9" class="l-a"/>
+<circle cx="74.0" cy="179.7" r="4.5" class="d-a"/>
+<text x="74.0" y="169.7" class="n" text-anchor="middle">3</text>
+<circle cx="175.0" cy="117.5" r="4.5" class="d-a"/>
+<text x="175.0" y="107.5" class="n" text-anchor="middle">5</text>
+<circle cx="276.0" cy="117.9" r="4.5" class="d-a"/>
+<text x="276.0" y="107.9" class="n" text-anchor="middle">6</text>
+<text x="300" y="280.0" class="v" text-anchor="end">211.9 tok/s</text>
+<text x="380" y="64" class="h">Prefill</text>
+<line x1="424" x2="686" y1="262.0" y2="262.0" class="axis"/>
+<text x="416" y="266.0" class="t" text-anchor="end">0</text>
+<line x1="424" x2="686" y1="219.5" y2="219.5" class="grid"/>
+<text x="416" y="223.5" class="t" text-anchor="end">5k</text>
+<line x1="424" x2="686" y1="177.0" y2="177.0" class="grid"/>
+<text x="416" y="181.0" class="t" text-anchor="end">10k</text>
+<line x1="424" x2="686" y1="134.5" y2="134.5" class="grid"/>
+<text x="416" y="138.5" class="t" text-anchor="end">15k</text>
+<line x1="424" x2="686" y1="92.0" y2="92.0" class="grid"/>
+<text x="416" y="96.0" class="t" text-anchor="end">20k</text>
+<polyline points="454.0,165.1 555.0,132.5 656.0,113.8" class="l-a"/>
+<circle cx="454.0" cy="165.1" r="4.5" class="d-a"/>
+<text x="454.0" y="155.1" class="n" text-anchor="middle">3</text>
+<circle cx="555.0" cy="132.5" r="4.5" class="d-a"/>
+<text x="555.0" y="122.5" class="n" text-anchor="middle">5</text>
+<circle cx="656.0" cy="113.8" r="4.5" class="d-a"/>
+<text x="656.0" y="103.8" class="n" text-anchor="middle">6</text>
+<text x="680" y="280.0" class="v" text-anchor="end">17,435 tok/s</text>
+</svg>

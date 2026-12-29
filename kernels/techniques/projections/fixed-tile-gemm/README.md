@@ -4,14 +4,10 @@ A row-invariant prompt GEMM from [crit](https://github.com/crit-labs/crit)'s qua
 times `dense [N][K]` (both BF16 or both FP16) on tensor cores with FP32 accumulation, in Triton, in fixed tiles with one
 K loop whatever `M` is: no autotuning and no split of K.
 
-**Why it exists.** A provider's GEMM picks its kernel, and so the order of each output's sum, by the row count. A prompt
-row's logits then depend on which other rows shared its GEMM, and an engine that batches the prompts of several
-sequences into one pass gives each a result different from a pass of its own. Here a row's result is the same bits
-whatever rows share the call, so batched prefill matches serial prefill bit for bit. crit's quantized-projections plugin
-runs it for BF16 matrices and for NVFP4 ones decoded to BF16 (`prompt_gemm: fixed_tiles`) and reports the rows'
-invariance in the engine's facts.
-
 **Built from the kernel core** (`kernels/core`): the grouped tile order is `crit_kcore.load.grouped_tile`.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 

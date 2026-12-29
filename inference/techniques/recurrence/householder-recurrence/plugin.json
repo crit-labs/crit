@@ -9,7 +9,8 @@
   "provides": [
     "rounds:recurrence",
     "prompts:recurrence",
-    "captures:recurrence"
+    "captures:recurrence",
+    "recurrence:householder"
   ],
   "reference": [
     "sequential-recurrence"
@@ -99,5 +100,15 @@
     "householder": "code",
     "recurrence": "../recurrent-state-recovery/code"
   },
-  "entry": "plugin.py:create"
+  "entry": "plugin.py:create",
+  "defines": {
+    "facts": {
+      "recurrence:householder": {
+        "methods": {
+          "householder": "householder(steps): each token takes `steps` delta-rule updates of its sequence's state (the caller hands forward steps rows a token); called before the pools are made"
+        },
+        "about": "A recurrence that counts several delta-rule updates a token (gated DeltaProduct layers): its state counts updates where the caller counts tokens."
+      }
+    }
+  }
 }

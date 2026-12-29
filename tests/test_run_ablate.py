@@ -28,6 +28,7 @@ ENGINE = r'''
 import time
 from pathlib import Path
 
+from crit_core.clock import now
 from crit_plugins import Registry, assemble
 
 ROUND = 0.006
@@ -41,15 +42,16 @@ SPIN = False   # wait by spinning, not sleeping: a sub-millisecond schedule
 class Clock:
     """The toy's time: a request's phases on one absolute schedule from its start, so a wake that comes late (a
     sleep on a loaded Windows host overshoots by tens of milliseconds) delays no phase after it, and a request takes
-    the time its phases add up to instead of that plus every overshoot."""
+    the time its phases add up to instead of that plus every overshoot. It keeps the clock requests are timed with:
+    under WSL the system's own ran at rates 1 % apart within seconds."""
 
     def __init__(self):
-        self.at = time.perf_counter()
+        self.at = now()
 
     def wait(self, seconds):
         self.at += seconds
         while True:
-            left = self.at - time.perf_counter()
+            left = self.at - now()
             if left <= 0:
                 return
             if not SPIN:
@@ -256,6 +258,31 @@ class AblateTests(run_measure.MeasureFixture, unittest.TestCase):
         (row,) = report["blame"]
         self.assertEqual(row["plugin"], "set:draft-three.width=1")
         self.assertDecodeVerdict(row, "slows")
+
+    def test_a_variant_is_asked_the_candidates_prompt_activations_and_none_only_where_it_serves_others(self):
+        from crit.run.ablate import _open
+
+        class Served:
+            expired = False
+
+            def __init__(self, error=None):
+                self.error, self.asked = error, []
+
+            def open(self, configuration):
+                self.asked.append(configuration)
+                if self.error and "prompt_activations" not in configuration:
+                    raise RuntimeError(self.error)
+                return "engine", "api", 1
+        variant, said = {"name": "full", "plugins": {"use": {}}}, []
+        served = Served()
+        self.assertEqual(_open(served, variant, said.append), ("engine", "api", 1))
+        self.assertEqual((served.asked, said), ([{"plugins": {"use": {}}}], []))   # over the candidate's own
+        served = Served("the engine is not what it is asked: (prompt_activations: what the build plan declared)")
+        self.assertEqual(_open(served, variant, said.append), ("engine", "api", 1))
+        self.assertEqual(served.asked[1], {"plugins": {"use": {}}, "prompt_activations": None})
+        self.assertEqual(len(said), 1)
+        with self.assertRaisesRegex(RuntimeError, "no device"):
+            _open(Served("no device"), variant, said.append)
 
     def test_a_level_variant_serves_the_engine_asking_that_level_of_its_rows(self):
         # An in-process A/B of the engine's exactness: the attention plugin takes its slow, exact way where the engine

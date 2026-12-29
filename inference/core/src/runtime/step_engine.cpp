@@ -1,5 +1,6 @@
 #include "crit/step_engine.h"
 #include "crit/json.h"
+#include "clock.h"
 #include "json_text.h"
 #include <algorithm>
 #include <array>
@@ -304,7 +305,7 @@ class StepModel final : public Model {
         ~Row() override { model->release(handle); }
     };
 
-    using Clock = std::chrono::steady_clock;
+    using Clock = detail::Clock;
     // A native round Core launched: its rows, width and form, the number its results carry (StepRounds::number) and
     // when the device had it to run.
     struct Round {

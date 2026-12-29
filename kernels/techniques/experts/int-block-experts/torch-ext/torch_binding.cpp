@@ -11,7 +11,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
           "int block, Tensor! out) -> ()");
   ops.def("quantize_e2m1x2(Tensor x, float global_scale, Tensor! values, Tensor! scales) -> ()");
   ops.def("gemm_native(Tensor table, Tensor jobs, int max_rows, int max_count, Tensor codes, Tensor scales, "
-          "float global_scale, bool int4, Tensor! out, Tensor? col_scale, int tiled, Tensor? host_matrices) -> ()");
+          "float global_scale, bool int4, Tensor! out, Tensor? col_scale, int tiled, Tensor? host_matrices, "
+          "Tensor? row_scale=None) -> ()");
   ops.def("quantize_nvfp4(Tensor x, float global_scale, Tensor! codes, Tensor! scales, int tiled) -> ()");
   ops.def("quantize_int8(Tensor x, int block, Tensor! values, Tensor! scales) -> ()");
   ops.def("swiglu(Tensor gate_up, Tensor! out) -> ()");

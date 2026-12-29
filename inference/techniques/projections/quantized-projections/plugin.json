@@ -126,9 +126,15 @@
         "auto",
         "bf16",
         "fp16_acc",
-        "fp8"
+        "fp8",
+        "nvfp4"
       ],
-      "description": "with activations bf16 (and for weight-only NVFP4 matrices: re-encoded at load, or stored without an activation scale), the prompt GEMMs' arithmetic: the matrix decoded to BF16 (FP32 accumulation), to FP16 accumulating in FP16 (twice the rate, FP16 out), or to FP8 rows against FP8 activation rows (rowwise scaled); auto takes the one the configuration's prompt_activations asks of nvfp4, else bf16"
+      "description": "with activations bf16 (and for weight-only NVFP4 matrices: re-encoded at load, or stored without an activation scale), the prompt GEMMs' arithmetic: the matrix decoded to BF16 (FP32 accumulation), to FP16 accumulating in FP16 (twice the rate, FP16 out), or to FP8 rows against FP8 activation rows (rowwise scaled), or nvfp4: the codes as stored against NVFP4 activation rows, each under an input scale of its own (W4A4, the prompt activations a configuration asks as stored: the fastest GEMM, no matrix decoded or copied, the coarsest activations); auto takes the one the configuration's prompt_activations asks of nvfp4, else bf16"
+    },
+    "prompt_copy": {
+      "type": "bool",
+      "default": false,
+      "description": "with fp8 prompts of weight-only NVFP4 matrices: keep each target matrix's FP8 rows on the device beside its codes (a byte a value) and multiply prompt rows with them as an FP8 matrix's, instead of decoding them at every prompt call: the same values, prompts at the FP8 rate, for about 1.8 times the codes' memory more. Off by default: the memory is the engine's to give"
     },
     "prompt_gemm": {
       "type": "choice",
@@ -147,7 +153,7 @@
     "prompt_roles": {
       "type": "str",
       "default": "",
-      "description": "with activations bf16, comma-separated role=arithmetic pairs (bf16, fp16_acc, fp8) that override `prompt` for the matrices a model loads with that role (load(tensors, format, role)), e.g. gate_up=fp8 for FP8 rows on the widest matrix and `prompt` elsewhere; a role it does not name takes `prompt`; prompt_gemm fixed_tiles applies to the bf16 ones"
+      "description": "with activations bf16, comma-separated role=arithmetic pairs (bf16, fp16_acc, fp8, nvfp4) that override `prompt` for the matrices a model loads with that role (load(tensors, format, role)), e.g. gate_up=fp8 for FP8 rows on the widest matrix and `prompt` elsewhere; a role it does not name takes `prompt`; prompt_gemm fixed_tiles applies to the bf16 ones"
     },
     "head": {
       "type": "choice",
@@ -165,6 +171,11 @@
       "type": "str",
       "default": "router,shared_gate,index_qk",
       "description": "comma-separated roles whose 16-bit matrices trunk fp8 or nvfp4 leaves as stored: the small matrices whose outputs pick (a router's expert scores, a shared expert's gate, an indexer's keys), where a 3-bit mantissa turns near-ties into other choices while their bytes are a few MiB of a pass"
+    },
+    "fp8_nvfp4": {
+      "type": "str",
+      "default": "",
+      "description": "comma-separated roles whose target matrices stored in FP8 (a scale a row or a matrix) are re-encoded to NVFP4 at load, as trunk nvfp4 re-encodes 16-bit ones: all, every role but the head and those trunk_keep names; head, the output head; none by default. 4.5 bits a weight instead of 8, so a decode step reads 44 % less of them; weight only (no calibrated activation scale), so prompt nvfp4 is what keeps their prompt rows on the FP4 GEMM. A second rounding of the target's weights: quality mode speed, where the run's weights_policy allows it, and its drift measured. The facts record them under fp8_encoding"
     },
     "gemv": {
       "type": "choice",

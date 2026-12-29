@@ -14,7 +14,6 @@
       "Row gather of the existing head without requantization and first-maximum argmax mapped back to token IDs",
       "Correctness argument: full-head verification keeps greedy output; the subset argmax equals the target whenever the target is inside",
       "Draft-head cost formula, coverage bound and expected tokens per round",
-      "Reference CUDA gather-argmax kernel with optional logits, also usable as the full-head argmax",
       "Subset size chosen from measured tokens per round and round time at each candidate size, not from coverage",
       "A subset the model's device head reads as head.rows, device counts of emitted tokens and the subset re-chosen between rounds"
     ],
@@ -36,6 +35,17 @@
       "Per-domain subsets chosen between requests"
     ]
   },
+  "symptoms": [
+    "weak-speculation"
+  ],
+  "sources": [
+    {
+      "title": "VocabTrim: Vocabulary Pruning for Efficient Speculative Decoding in LLMs",
+      "url": "https://arxiv.org/abs/2506.22694",
+      "for": "drafting over a reduced vocabulary"
+    }
+  ],
+  "own_work": "choosing the size by measured rounds and choosing the rows again while running",
   "path": "inference/techniques/speculation/draft-vocabulary-subset/README.md",
   "code_path": "inference/techniques/speculation/draft-vocabulary-subset/code",
   "code_files": [

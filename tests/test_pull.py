@@ -339,6 +339,24 @@ class PullTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not the configuration its sealed run measured"):
             self.install()
 
+    def test_an_engine_written_for_an_earlier_crit_is_refused_before_anything_is_downloaded(self):
+        plugin = self.root / "crit-engines" / "fast-engine" / "engine" / "plugins" / "toy-model" / "plugin.py"
+        plugin.write_text(plugin.read_text(encoding="utf-8") + "\n\ndef old(sequence, device):\n"
+                          "    from crit_plugins import StepBatch\n"
+                          "    return StepBatch.build([(sequence, 0, 4)], device)\n", encoding="utf-8")
+        repository = self.root / "crit-engines"
+        git(repository, "-c", "user.name=fixture", "-c", "user.email=fixture@example.com", "commit", "--quiet", "-am",
+            "outdated")
+        self.revision = git(repository, "rev-parse", "HEAD")
+        self.hub_card()
+        with patch("crit.pull.cli.fetch_checkpoint") as checkpoint, patch("crit.pull.cli.fetch_drafters") as drafters, \
+                patch("crit.pull.cli.fetch_artifact") as artifact, patch("crit.pull.cli.build") as build, \
+                self.assertRaisesRegex(ValueError, r"another version of crit .* plugins/toy-model/plugin.py:\d+: "):
+            self.install(model=None)
+        for fetch in (checkpoint, drafters, artifact, build):
+            fetch.assert_not_called()
+        self.assertEqual(self.store.list(), [])
+
     def test_a_failed_build_keeps_its_log_tail_and_installs_nothing(self):
         self.hub_card(build={"command": ["python", "-c", "import sys; print('no compiler'); sys.exit(3)"]})
         with self.assertRaisesRegex(ValueError, r"(?s)The build failed \(3\).*no compiler"):

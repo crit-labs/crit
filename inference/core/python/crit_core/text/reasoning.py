@@ -24,6 +24,8 @@ from typing import NamedTuple
 from .errors import TextError
 from .markers import MarkerBuffer, marker_ids
 
+NO_THINK = "no_think"   # the reasoning_effort that turns thinking off in the chat templates that name it
+
 
 class ReasoningFormat(NamedTuple):
     """A reasoning syntax: the literal markers around the thinking. A tokenizer may hold them as special tokens, which

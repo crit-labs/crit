@@ -1,0 +1,72 @@
+{
+  "id": "paged-kv-attention",
+  "category": "attention",
+  "summary": "Attention over a paged KV cache in BF16, FP16, FP8, INT8 or NVFP4, for decode, verify windows, trees and prompts",
+  "agent_guidance": {
+    "use_when": "The KV cache is paged, is perhaps stored in 8 or 4 bits, and decode, verified drafts and prompts should agree",
+    "avoid_when": "Prompts over 16-bit pages where only speed counts and bits may differ, or head widths that are not powers of two from 16 to 512",
+    "provides": [
+      "Decode rows and causal windows whose bits do not depend on the batch",
+      "Token trees, sliding windows, block lists, sinks and gates",
+      "Prompt chunks: fast, with the decode rows' bits, or in low precision"
+    ],
+    "engine_supplies": [
+      "Pages of keys and values with their scales, page tables and positions on the GPU",
+      "Queries with rotary positions applied"
+    ],
+    "preserve": [
+      "One piece size and partition count for a cache",
+      "Partial softmax states merged in partition order",
+      "A column's causal mask at its own position"
+    ],
+    "adapt": [
+      "Split and block sizes",
+      "The CUDA or the Triton kernels",
+      "Low-precision prompts, after a quality check"
+    ]
+  },
+  "symptoms": [
+    "slow-long-context",
+    "slow-prefill",
+    "slow-decode",
+    "output-varies"
+  ],
+  "sources": [
+    {
+      "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+      "url": "https://arxiv.org/abs/2309.06180",
+      "for": "the paged cache"
+    },
+    {
+      "title": "FlashAttention",
+      "url": "https://github.com/Dao-AILab/flash-attention",
+      "for": "attention as a tiled online softmax"
+    },
+    {
+      "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+      "url": "https://arxiv.org/abs/2501.01005",
+      "for": "attention kernels for serving, with keys split over blocks"
+    },
+    {
+      "title": "SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization",
+      "url": "https://arxiv.org/abs/2411.10958",
+      "for": "low-precision prompt attention in 8 bits"
+    },
+    {
+      "title": "SageAttention3: Microscaling FP4 Attention for Inference and An Exploration of 8-Bit Training",
+      "url": "https://arxiv.org/abs/2505.11594",
+      "for": "its FP4 form"
+    }
+  ],
+  "own_work": "the fixed split and merge that give decode, windows and prompts the same bits",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0; Triton, and CUDA C++ for the fastest kernels; FP8 and FP4 forms need GPUs with those matrix units",
+    "model": "Attention with a KV cache a layer",
+    "workload": "Decode, verify windows up to 64 columns, trees and prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests (within 8e-3 of it), with a row's bits alone, batched and in a repeat",
+    "performance": "RTX 5090, against FlashInfer 0.7.3: decode rows 0.57 to 1.69 times its speed; low-precision prompt chunks about 1.45 times the 16-bit arithmetic"
+  }
+}

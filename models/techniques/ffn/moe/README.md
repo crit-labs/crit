@@ -11,6 +11,9 @@ Two blocks. `moe` routes each token to its experts and adds the shared expert wh
     routed  = experts(h, routes)                          the experts slot's, wherever its plugin holds them
     out     = routed + sigmoid(shared_expert_gate(h)) * shared_expert(h)       ungated where no gate is stored
 
+Experts of a latent width (the layout's `expert_hidden`) read `pre_expert_proj(h)` and their weighted sum returns
+through `post_expert_proj`, where the layer stores the two. The router and the shared expert read `h` itself.
+
 The router plugin's options must state the config's rule: the block refuses one that does not. `parallel-moe` runs a
 dense gated MLP and a mixture of experts side by side, each normed, and sums them:
 

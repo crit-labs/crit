@@ -2,10 +2,10 @@
   "schema": "crit-kernel-v1",
   "id": "paged-kv-attention",
   "family": "attention",
-  "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8, NVFP4), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, a CUDA flash tile (queries in shared memory, 16 rows a warp) for both, and low-precision prompt chunks (INT8 or FP4 queries times smoothed keys, FP8 P V) for quality mode speed",
+  "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8, NVFP4), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, a CUDA flash tile (queries in shared memory, 16 rows a warp) for both, and low-precision prompt chunks (INT8 or FP4 queries times smoothed keys, FP8 P V; over FP8 pages the stored codes on FP8 tensor cores) for quality mode speed",
   "package": "paged_kv_attention",
   "language": "triton",
-  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_gate_kernel", "_low_prefill_kernel", "_merge_kernel", "_prefill_kernel", "_round_slots_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_merge", "cw_merge2", "cw_union", "cw_window"],
+  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_gate_kernel", "_low_prefill_kernel", "_merge_kernel", "_prefill_kernel", "_round_slots_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_low", "cw_merge", "cw_merge2", "cw_union", "cw_window"],
   "capabilities": [
     "8.0",
     "8.6",
@@ -22,12 +22,14 @@
   ],
   "cuda": {
     "sources": [
-      "torch-ext/paged_kv_attention/cuda_window.cu"
+      "torch-ext/paged_kv_attention/cuda_window.cu",
+      "torch-ext/paged_kv_attention/cuda_low.cu"
     ],
     "structures": [
       "cuda-window",
       "cuda-fused",
-      "cuda-prefill"
+      "cuda-prefill",
+      "cuda-low-prefill"
     ],
     "variant": {
       "T": [
@@ -81,6 +83,10 @@
       "L": [
         0,
         1
+      ],
+      "Q": [
+        0,
+        1
       ]
     },
     "device": {
@@ -96,7 +102,8 @@
         "S": 0,
         "VS": 0,
         "B": 0,
-        "L": 0
+        "L": 0,
+        "Q": 0
       },
       {
         "T": 1,
@@ -107,7 +114,8 @@
         "S": 0,
         "VS": 0,
         "B": 0,
-        "L": 0
+        "L": 0,
+        "Q": 0
       },
       {
         "T": 0,
@@ -118,7 +126,8 @@
         "S": 0,
         "VS": 0,
         "B": 1,
-        "L": 0
+        "L": 0,
+        "Q": 0
       },
       {
         "T": 1,
@@ -129,7 +138,8 @@
         "S": 0,
         "VS": 0,
         "B": 0,
-        "L": 0
+        "L": 0,
+        "Q": 0
       },
       {
         "T": 0,
@@ -140,7 +150,8 @@
         "S": 0,
         "VS": 0,
         "B": 0,
-        "L": 0
+        "L": 0,
+        "Q": 0
       },
       {
         "T": 0,
@@ -151,7 +162,20 @@
         "S": 0,
         "VS": 0,
         "B": 0,
-        "L": 1
+        "L": 1,
+        "Q": 0
+      },
+      {
+        "T": 0,
+        "KIND": 2,
+        "D": 128,
+        "DV": 128,
+        "W": 0,
+        "S": 0,
+        "VS": 0,
+        "B": 0,
+        "L": 0,
+        "Q": 1
       }
     ]
   },
@@ -680,6 +704,52 @@
         "library": "FlashInfer BatchPrefillWithPagedKVCacheWrapper, causal, over the same windows; per-position-scaled FP8 and INT8 pages widened once to BF16 (FlashInfer reads 16-bit pages and FP8 pages with one scale a layer)"
       },
       "bench": "bench.py:FlashFused"
+    },
+    "cuda-low-prefill": {
+      "what": "a causal prompt chunk of one sequence over FP8 pages in low precision (prefill_low with qk fp8, pv fp8; quality mode speed only): the chunk's tokens times a KV head's query heads in tiles of 16 rows a warp, the positions in blocks of 64 from position 0, the stored E4M3 key and value codes multiplied on the FP8 tensor cores as they are, the queries as two E4M3 terms, the probabilities relative to the block's largest as E4M3 with FP32 sums a block: a row's bits follow its own position only",
+      "operations": [
+        "paged-attention"
+      ],
+      "call": "prefill_low",
+      "rows": [
+        1,
+        1048576
+      ],
+      "tune_rows": [
+        256,
+        2048
+      ],
+      "key": [
+        "D",
+        "HQ",
+        "HKV",
+        "PAGE",
+        "KIND"
+      ],
+      "exactness": "row-exact",
+      "knobs": {
+        "WARPS": {
+          "values": [
+            0,
+            2,
+            8
+          ],
+          "default": 0,
+          "what": "warps a CTA, 16 query rows each (0: four): speed only, each warp owns its rows' softmax"
+        },
+        "STAGES": {
+          "values": [
+            0,
+            3
+          ],
+          "default": 0,
+          "what": "cp.async stages of a block's keys and values (0: two; fewer where the GPU's shared memory does not hold them)"
+        }
+      },
+      "yardstick": {
+        "library": "the 16-bit prompt chunk of the CUDA tile (structure cuda-prefill) over the same pages: this form is worth its drift only where it beats that one"
+      },
+      "bench": "bench.py:CudaLowPrefill"
     },
     "low-prefill": {
       "what": "a causal prompt chunk of one sequence in low precision (prefill_low; quality mode speed only): the chunk's tokens times a KV head's query heads in tiles of BLOCK_M rows, the positions in groups of GROUP (the call's, not a knob) from position 0 in one online softmax (FP32 row sums), each group a row sees wholly with its INT8 queries times the group's smoothed INT8 keys (QK 8; QK 4: MXFP4 through dot_scaled) and FP8 probabilities times FP8 values summed per group (PV 8; PV 16: 16-bit), the group holding its own position in 16 bits: a row's bits follow its own position only (SageAttention2's 8-bit method)",

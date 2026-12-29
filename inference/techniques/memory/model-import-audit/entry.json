@@ -30,6 +30,18 @@
       "Additional explicit codec geometry, tensor naming and runtime observation hooks"
     ]
   },
+  "symptoms": [
+    "wrong-output",
+    "format-not-supported"
+  ],
+  "sources": [
+    {
+      "title": "Safetensors",
+      "url": "https://github.com/safetensors/safetensors",
+      "for": "the header the audit reads: names, stored types, shapes and offsets"
+    }
+  ],
+  "own_work": "the exact role list and the check of packed slices",
   "path": "inference/techniques/memory/model-import-audit/README.md",
   "code_path": "inference/techniques/memory/model-import-audit/code",
   "code_files": [

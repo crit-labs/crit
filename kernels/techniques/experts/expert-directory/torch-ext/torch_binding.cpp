@@ -10,7 +10,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
           "Tensor! jobs, Tensor! job_count, Tensor! slot_last, Tensor victims, Tensor! recent, Tensor! pending, "
           "Tensor! range, bool link) -> ()");
   ops.def("fill(Tensor source, Tensor! store, Tensor jobs, Tensor job_count, int blocks, int vector, "
-          "Tensor job_first) -> ()");
+          "Tensor job_first, int bytes) -> ()");
   ops.def("fill_program(Tensor source, Tensor! store, Tensor jobs, Tensor job_count, Tensor program, int shared, "
           "int blocks) -> ()");
   ops.def("post(int ready, int done, int status, int payload, int capacity, Tensor jobs, Tensor job_count, "

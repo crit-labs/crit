@@ -187,7 +187,7 @@ slot's reference and its device form with its host form. An engine refuses a plu
 | `experts` | `load(layer, expert, gate_up, down, format='bf16')` (bfloat16 matrices, or the stored tensors as projections' `load` takes them: fp8:channel, fp8:block, nvfp4, int4, mxfp4; a plugin refuses a format it does not compute), `forward(layer, x, ids, weights)`: the routed SwiGLU block of each token row over the layer's loaded experts, FP32 out, a token's result independent of the rows beside it (a store of bundles goes through `experts:bundles`) |
 | `embeddings` | `store(rows, format=None, scales=None, scale=1.0, dtype=None, device=None)` (a table on the device, or stored NVFP4 rows with their E4M3 scales and global scale, decoded on lookup; `device` the one it serves, by default the one `rows` are on, so a host table's rows read on the CPU need not pass through the device), `lookup(ids)`: the rows of a step's ids; `store` returns a table handle with its own `lookup(ids)` and `close()`, so one plugin holds any number of tables; with `embeddings:host` also `open(source, width, dtype, device)` for a table in host memory or files and `prefetch(ids)` for ids known ahead |
 | `sampler` | `sample(logits, params)`: one token per logits row by Core's law, inside a constrained row's `allowed` mask (`crit_plugins.Allowed.mask(device, width)`) |
-| `norms` | `rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None)` (with a residual, `residual += x` in place and the sum normalized: `(y, residual)`; a weight `[dim]` or one per head or residual stream), `rms_norm_heads`, `rms_norm_rope`, `gated_rms_norm`, `rope` (half or interleaved pairs, partial, inverse frequencies or a table), `silu_mul`, `gelu_mul`, `sigmoid_mul`, `l2_norm`, `stream_sum` and `stream_add` (residual streams mixed and added into): inputs in their own dtype, FP32 inside, one rounding to `out_dtype`, strided views read in place, each row's bits independent of the rows beside it and of the row count |
+| `norms` | `rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None, bias=None)` (with a residual, `residual += x` in place and the sum normalized: `(y, residual)`; a weight `[dim]` or one per head or residual stream), `rms_norm_heads`, `rms_norm_rope`, `gated_rms_norm`, `rope` (half or interleaved pairs, partial, inverse frequencies or a table), `silu_mul`, `gelu_mul`, `sigmoid_mul`, `relu_square`, `l2_norm`, `stream_sum` and `stream_add` (residual streams mixed and added into): inputs in their own dtype, FP32 inside, one rounding to `out_dtype`, strided views read in place, each row's bits independent of the rows beside it and of the row count |
 
 A step's tokens are one `StepBatch` (`crit_plugins.StepBatch.build(rows, device)`): rows of consecutive tokens of one
 sequence each (a prompt chunk, a decode token, a verify window), packed in row order. Each row is (sequence, first
@@ -278,6 +278,8 @@ way = decisions.settle("my-plugin", "misses",
 - `crit plugins decisions PACKAGE --model MODEL` loads the engine twice and writes the second load's decisions into the
   package, with the kernels' record (`kernel-record.json`). `--context TOKENS` adds the decisions at the lower context
   crit run's checks and Eval reopen the engine at.
+- `crit run build` and `crit run package` make that record at the run's context while they package, where the source has
+  none that answers for it. `--no-decisions` leaves it out.
 - The configuration names the record (`"decisions": "decisions.json"`); one that names none takes the package's
   `decisions.json` where there is one, and `null` means that every load measures.
 - The telemetry lists every decision under `decisions` with one digest over the choices. `crit run serve --check` fails
@@ -326,6 +328,7 @@ plugin.
 | `attention:blocks`, `attention:tree`, `attention:lse`, `attention:sinks`, `attention:sliding`, `attention:latent`, `attention:distance-bias` | forward's keywords | Block-sparse attention, draft-tree masks, log-sum-exps, attention sinks, sliding windows, latent attention, a relative-position bias by distance (the attention row above) |
 | `attention:span` | `forward_span(layer, queries, keys, values, pool, batch, scale=None, sliding=0)` | Bidirectional attention inside a row: each token attends its sequence's KV before the row and every token of its own row, whose keys and values are the ones given and never enter the pool. For tokens computed together that all see each other: a canvas a diffusion model denoises, an image's tokens. A StepBatch of such rows says so (`span`). `captures_span(pool, heads, dtype)`: whether it runs inside a captured graph, on a SpanBatch (one span at fixed device addresses, crit_plugins.device) whose pages the pool's `stage_prompt` staged |
 | `attention:latent-layers` | `forward_latent_layers(layers, queries, pool, batch, rank, scale=None)` | Latent attention over several of one pool's layers in one call (shared-KV attention's KV heads as pseudo layers), each layer's heads with the bits a forward a layer gives them; prompt rows through the decode reader's fused launch take one launch for every layer |
+| `recurrence:householder` | `householder(steps)`, called before the pools are made | A recurrence that counts several delta-rule updates a token (gated DeltaProduct layers): the state counts updates, the caller tokens |
 | `norms:fused` | `rms_norm_rope_pair`, `rope_pair`, `stream_add_norm`, `silu_gates`, `gated_add` | One call where a layer's separate norms calls take two or more, each output with the separate calls' bits |
 | `projections:fused` | `fuses(matrix, hook, rows, prompt)`; `matmul(..., prologue=NAME)` or `matmul(..., epilogue=(NAME, *arguments))` | A matmul that does its neighbour's element-wise work in its own launch, each output with the separate calls' bits ([Fused calls](#fused-calls)) |
 | `projections:call-rows` | `call_rows(matrix)` | How many decode rows one call of the matrix takes: a drafted round of many rows is one launch a matrix where its kernel takes them ([row invariance](#row-invariance)) |
@@ -582,7 +585,8 @@ path. `preserve`, `strict` and an engine that states no mode are not bound, nor 
 **Prompt activations are declared.** A build plan states what its candidate's prompt rows multiply
 ([the plan](RUN_RECORDS.md#plan)), `crit run ... candidate` writes it into the configuration, and Core refuses an engine
 whose facts' `prompt_activations` say otherwise. A projections plugin reads `crit_plugins.kernels.activation(format)`
-before the quality mode. An ablation's variants ask none.
+before the quality mode. An ablation's variants ask what the candidate asks, and one that serves other activations is
+served asked none.
 
 ```json
 "prompt_activations": {"nvfp4": "stored", "fp8": "fp8"}
@@ -705,132 +709,8 @@ the next, also where crit's own plugins no longer call it.
 
 ### An engine of routes
 
-Use one when a machine serves more than one model: engines built apart, or grown one from another, then run behind one
-address, and a request picks its model by name.
-
-Each model an engine serves is a **route**: the files of the sealed package its run measured (plugins, `_sources`,
-kernel tuning, decisions record, `configuration.json`) with the checkpoint and the limits it serves at. A route's
-**digest** is the hash of its configuration and of every file it pins, so it names the exact bytes it was measured on.
-The files lie once in a pool addressed by their SHA-256:
-
-```text
-engine/
-  engine.json                       its name, the GPU it is built for, each route's digest, the default route
-  pool/<sha[:2]>/<sha256>           every file any route pins, stored once, read-only
-  routes/<model>/route.json         a route: its files, digest, checkpoint, limits, origin (run, candidate, package)
-  .routes/<digest>/                 a route materialised as a plain plugin package, built again at will
-```
-
-crit serve materialises the route for the request's model as a plain package (hard links into the pool, checked byte for
-byte) and loads it, so Core's loader stays single-model. A route's digest is its package's, and `crit engine export`
-writes it back out as one.
-
-```sh
-crit engine add someone/grown --workspace runs --run RUN [--candidate ID] [--as MODEL]
-crit engine add someone/grown --package DIR --model CHECKPOINT --context TOKENS [--as MODEL] [--device PROBE]
-crit engine show someone/grown
-crit engine remove someone/grown MODEL
-crit engine export someone/grown MODEL OUT
-crit engine status someone/grown [--library] [--fit [--device PROBE]] [--workspace WORKSPACE]
-crit engine upgrade someone/grown MODEL OUT [--plugin plugins/ID] [--from ROUTE]
-crit engine upgrade someone/grown MODEL --run WORKSPACE [--plugin plugins/ID] [--from ROUTE] [--approved-by NAME]
-crit engine upgrade someone/grown MODEL --finish --run WORKSPACE [--candidate ID]
-crit engine list
-```
-
-- `ENGINE` is a folder, or `OWNER/NAME` in the engine store (`--store`, default `PROJECT/engines`), which `crit serve
-  --engine OWNER/NAME` serves ([serving](SERVING.md#installed-engines)). The first `add` makes it.
-- `add --run` takes the run's selected candidate (or `--candidate`) with the run's checkpoint, context, headrooms and
-  GPU, and the compiled kernels the run kept, so the route's first start compiles nothing. `add --package` takes the
-  checkpoint `--model` names, `--context`, settings.toml's headrooms and the GPU of `--device`, after `check_package`.
-- `--as` names the route, by default the name an existing route of that checkpoint has, else the checkpoint folder's.
-- `--route NAME` keeps several routes of one model side by side (a `fast` one, an `exact` one), keyed `MODEL:NAME` in
-  every command; a model's unnamed route is keyed `MODEL`.
-- What lies in the store (checkpoints, drafters) is recorded by its store folder, so a moved store still serves.
-
-**The growth rule:** adding a model adds a route and may add files to the pool, and never changes a byte another route
-pins. crit compares every other route's digest before and after and refuses the merge otherwise, so a model added later
-never invalidates a certification. A model-specific change to a shared plugin is a new plugin that `extends` it. A new
-version of an existing route is an upgrade, `--replace`, and records the digest it replaces. `remove` deletes every pool
-file no other route pins.
-
-**One GPU a route:** kernel tuning, the decisions record and compiled kernels belong to the GPU they were measured on.
-The rest of a route is portable. A route measured on another GPU is kept beside the original, keyed `MODEL[:NAME]#GPU`
-(`#rtx-4090`), and crit serve takes the version for the machine's GPU or refuses, naming the port. `crit engine port
-ENGINE ROUTE OUT [--device PROBE]` writes the portable part, which loads on the new GPU with default knobs; `crit run
-create --onto ENGINE` there is the run that sweeps, records and certifies it ([onto
-engine](RUN_RECORDS.md#onto-engine)), and `crit engine add` adds it.
-
-#### Combining engines
-
-Where a route was built does not matter to the engine that holds it, so engines made apart become one:
-
-| What you have | What makes it a route |
-| --- | --- |
-| A finished run of your own | `crit engine add ENGINE --workspace RUNS --run RUN`, once a run; the first makes the engine |
-| Another engine, your own or one `crit pull` installed | `crit engine export OTHER ROUTE OUT`, then `crit engine add ENGINE --package OUT --model CHECKPOINT --context TOKENS --as MODEL` |
-| Another checkpoint of the same crit-hub engine | `crit pull OWNER/NAME --checkpoint MODEL` adds its route to the installed engine |
-| No engine for the model yet | `crit run create --onto ENGINE` builds it from the engine's route, then `crit engine add --run` ([onto engine](RUN_RECORDS.md#onto-engine)) |
-
-```sh
-crit engine export crit-labs/some-engine qwen4-35b-a3b@NVFP4 out/qwen4
-crit engine add you/my-engine --package out/qwen4 --model CHECKPOINT --context 200000 --as qwen4-35b-a3b@NVFP4
-crit engine show you/my-engine
-crit serve --engine you/my-engine
-```
-
-An exported route keeps its digest, so it is the same engine for that model as before. Four things to know:
-
-- **The model's name.** Without `--as` a route takes the checkpoint folder's name, which is what clients then send.
-- **The context.** An export carries no limits: give `--context` the one the route was measured at (`limits.kv_tokens`
-  in its `route.json`, or its crit-hub card).
-- **Several routes of one model.** `--route fast` adds it as `MODEL:fast`, `--label` says what it is, and `--default`
-  makes a route the one a request for the engine's own name gets.
-- **A companion drafter from crit-hub stays behind.** An export does not carry the record of where a pulled route's
-  drafter lies. Combine the other way round: add your routes to the pulled engine.
-
-To serve engines beside each other without merging them, list them in a
-[catalog](SERVING.md#several-models-on-one-server) instead.
-
-#### Upgrading a route
-
-Routes pin their own plugin versions, so a later route may hold a newer version of a plugin an older one shares. `crit
-engine status` says per route which plugins lag behind the pool's newest, which route holds the newest and which files
-an upgrade would touch; `--library` compares them with crit's library. A route that lags keeps serving its pins. To move
-it:
-
-1. `crit engine upgrade ENGINE MODEL OUT` writes the route's package with the lagging plugins (or those `--plugin`
-   names) replaced, and prints the steps that follow. With `--run WORKSPACE` it makes a candidate of the route's own run
-   instead ([below](#feeding-an-improvement-back)).
-2. The candidate takes its plugin tests, `crit run serve --check --data`, `crit eval ab` against the route, and a
-   certified Eval where the card's numbers should change.
-3. `crit engine add ENGINE --run RUN --candidate ID --replace` moves the route.
-
-The engine keeps each route's measurements that still hold in `measurements/` ([reusable
-measurements](RUN_RECORDS.md#reusable-measurements)). An upgrade invalidates the route's Eval, check and A/B, and a
-plugin's tests only where the plugin or what it uses changed. Every other route keeps all of its own.
-
-#### Feeding an improvement back
-
-A later route often improves a plugin the older ones share. `crit engine status` lists such offers per route (`offers`):
-the plugin, the route it comes from, its version and that route's evidence for it (its Eval, A/B, plugin tests and
-ablation rows). An offer is `measured` with evidence, `unmeasured` without (newer alone is no improvement) and
-`declined` once this route took it on that evidence and did not qualify. `--fit` checks each offer without the GPU.
-
-- `crit engine upgrade ENGINE ROUTE --from SOURCE --run WORKSPACE` writes the route's package with SOURCE's versions
-  and, beside it, the evidence, a plan with a lever per swapped plugin (`upgrade-ID`) and the candidate's proposal, and
-  makes it a candidate of the route's run through crit run's own checks. What they refuse stays there as a draft, with
-  the steps that record it once completed. The upgrade has an id, in the engine's log (`upgrades/`) and in the plan
-  (`upgrade_id`): its candidates are those built from that plan, a failed draft's fix among them.
-- It takes a budgeted candidate. A run that is stopped or out of budget takes one only with the user's approval,
-  `--approved-by NAME`, which opens a segment of one candidate and records who approved it.
-- The swapped plugins' tests, `serve --check` and every Eval part are measured again; the tests of unchanged plugins are
-  reused (`measurements.reuse`). The normal certified Eval rules decide.
-- `crit engine upgrade ENGINE ROUTE --finish --run WORKSPACE` closes the newest open upgrade, or the one that
-  `--candidate ID` was made for, by its newest candidate: selected, it becomes the route, whose origin's `improved_from`
-  names each plugin and where it came from. One that did not qualify leaves the route as it was, and status does not
-  offer that version again until new evidence arrives. Any other upgrade says what it waits for. One that started from
-  an older version of the route is refused, as its candidate lacks what the route took since.
+A finished package joins an engine as a **route**, one per model it serves, and a request picks its route by the model
+it names. [Routes](ROUTES.md) explains how that works and has the commands to add, combine, port and upgrade them.
 
 ### Memory
 
@@ -1127,7 +1007,8 @@ the available host memory by default, 0 for none), `prompt_cache_disk` (a folder
 why they are off.
 
 A request allows the cache with `StepRequest.prompt_cache`; crit serve's do unless they carry `"crit": {"prompt_cache":
-false}`. Everything that measures sends that: Eval's timed, scored and concurrent requests, crit smoke, `crit run
+false}`. Such a request computes every prompt token once: where a thinking budget ends its first generation, the
+continuation goes on from the kept rows (`KEEP`). Everything that measures sends that: Eval's timed, scored and concurrent requests, crit smoke, `crit run
 measure`, the ablation. Eval's follow-up turns allow it where the model's info states `prompt_cache: true`, and its
 prompt_cache gate holds the cached path to the fresh one's answers. The modules' own descriptions
 ([prompt_cache.py](../inference/core/python/crit_plugins/prompt_cache.py),
@@ -1323,7 +1204,7 @@ Each slot's base plugin is what a technique is tested against and what a selecti
 
 | Slot | Base plugin | Techniques (the plugin each is compared with) |
 | --- | --- | --- |
-| `model` | | The finished model plugins of [models/cache](../models/cache/README.md) (`llama-qwen3-model`, `qwen3-5-model`, `qwen4-exp-model`, `deepseek-v3-model`, `gemma4-model`, `diffusion-gemma-model`, `inkling2-loop-model`, `nanbeige-model`, `ouro-model`, `iquest-loopcoder-model`, `glm5-4-model`, `dory-model`, `muse-glimmer-model`, `nemotron-h-model`, `nemochonk-model`, `glm5-next-model`): each a layout composed from blocks by the models core it extends, `model-template`, against transformers on a small checkpoint |
+| `model` | | The finished model plugins of [models/cache](../models/cache/README.md) (`llama-qwen3-model`, `qwen3-5-model`, `qwen4-exp-model`, `deepseek-v3-model`, `gemma4-model`, `diffusion-gemma-model`, `inkling2-loop-model`, `nanbeige-model`, `ouro-model`, `iquest-loopcoder-model`, `glm5-4-model`, `dory-model`, `dory2-model`, `muse-glimmer-model`, `nemotron-h-model`, `nemochonk-model`, `glm5-next-model`): each a layout composed from blocks by the models core it extends, `model-template`, against transformers on a small checkpoint |
 | `placement` | `device-placement` (every tensor on the device, runs on the host) | |
 | `attention` | `softmax-attention` | `partitioned-attention` (against `softmax-attention`) |
 | `kv_cache` | | `attention-state` |

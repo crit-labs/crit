@@ -21,8 +21,9 @@ compiled kernels the engine's package carries (crit_plugins.kernels.carried) is 
 (only where there are some).
 """
 import os
-import time
 from pathlib import Path
+
+from crit_core import clock
 
 # A warm start's budget: crit run serve --check and crit Eval say when a start that built nothing took longer.
 WARM_BUDGET_SECONDS = 30.0
@@ -80,7 +81,7 @@ class Start:
     as the module describes it. load_checks: 1 once the load ran the checks and sizing requests that every later start
     of the engine takes as done (crit_core.start_record), which counts as built."""
 
-    def __init__(self, plugin_cache=None, clock=time.perf_counter):
+    def __init__(self, plugin_cache=None, clock=clock.now):
         self.clock = clock
         self.began = self.last = clock()
         self.phases, self.plugins = {}, {}

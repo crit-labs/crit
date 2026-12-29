@@ -65,6 +65,8 @@ import base64
 import sys
 import threading
 
+from crit_core.text.reasoning import NO_THINK
+
 # DRY's request fields (Core's sampling rules, inference/core/src/sampling/README.md#dry): its breakers come as pieces
 # of text, which ResidentChat turns into the token ids Core's law takes (dry_breaker_ids).
 DRY_FIELDS = ("dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "dry_sequence_breakers")
@@ -147,10 +149,11 @@ MIN_LOGPROB = -9999.0  # what a zero probability reads as, as OpenAI reports it 
 TEMPLATE_KWARGS_CAPABILITY = "chat-template-kwargs-v1"
 # The chat-template variables a request may set (chat-template-kwargs-v1) and the values each takes: the thinking
 # switches chat templates read (enable_thinking or thinking) and a reasoning effort (reasoning_effort), in any of the
-# names templates declare (some take xhigh, others max); a template that refuses a value it
-# does not declare fails the request with its own message.
+# names templates declare (some take xhigh, others max, some turn thinking off with NO_THINK); a template that refuses
+# a value it does not declare fails the request with its own message.
+NO_THINK_CAPABILITY = "chat-template-no-think-v1"   # the templates' reasoning_effort takes NO_THINK
 TEMPLATE_KWARGS = {"enable_thinking": (False, True), "thinking": (False, True),
-                   "reasoning_effort": ("low", "medium", "high", "minimal", "xhigh", "max")}
+                   "reasoning_effort": ("low", "medium", "high", "minimal", "xhigh", "max", NO_THINK)}
 
 
 def dry_breaker_ids(tokenizer, pieces):
@@ -194,6 +197,13 @@ def template_kwargs(text):
     for name in text.templates:
         read |= meta.find_undeclared_variables(environment(None).parse(text.templates[name].source))
     return tuple(name for name in TEMPLATE_KWARGS if name in read)
+
+
+def template_no_think(text):
+    """Whether the model's chat templates turn thinking off with reasoning_effort NO_THINK: one that reads the variable
+    names the value."""
+    from crit_core.text import thinking_off
+    return any("reasoning_effort" in thinking_off(text.templates[name].source) for name in text.templates)
 
 
 def template_value(name, value):
@@ -259,7 +269,8 @@ def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=Non
     message; completion: raw prompts (completion-v1), which ResidentChat continues with any decoder, by default
     unless `images`: an images engine passes True when its generate_prepared also takes PreparedPrompt(ids) without
     inputs; tokenize False: its prompt_ids() override is not safe to call beside generation (ResidentChat.render).
-    The TEMPLATE_KWARGS the chat templates read are declared with chat-template-kwargs-v1. Every ResidentChat fits
+    The TEMPLATE_KWARGS the chat templates read are declared with chat-template-kwargs-v1, and chat-template-no-think-v1
+    where reasoning_effort turns thinking off (template_no_think). Every ResidentChat fits
     its output to the context (chat-fit-output-v1) and takes a request's predicted reply (chat-prediction-v1: drafts
     for an engine that sets ResidentChat.predicts, unread by any other). prompt_cache: it sets ResidentChat.prompt_cache and its
     generate_tokens takes prompt_cache (chat-prompt-cache-v1). request_template False: its prompt_ids() override
@@ -288,6 +299,7 @@ def capabilities(text, sampling=(), *, stream=True, config=True, tool_format=Non
         result += [THINKING_BUDGET_CAPABILITY]
     variables = template_kwargs(text)
     result += [TEMPLATE_KWARGS_CAPABILITY, *map(template_kwarg_capability, variables)] if variables else []
+    result += [NO_THINK_CAPABILITY] if template_no_think(text) else []
     return result + [sampling_capability(name) for name in SAMPLING if name in sampling]
 
 
@@ -419,13 +431,19 @@ def prompt_activations(value):
 
 def activations_served(asked, served):
     """Whether an engine whose facts declare prompt activations `served` (per stored format) serves the ones it is
-    asked (`asked`: a plan's prompt_activations, one activation for every quantized format or one per format). An
-    engine that declares none multiplies no quantized format's prompt rows, whatever is asked."""
+    asked (`asked`: a plan's prompt_activations, one activation for every quantized format or one per format). A
+    format's own name asks what "stored" does (fp8 of the FP8 matrices). An engine that declares none multiplies no
+    quantized format's prompt rows, whatever is asked."""
     if served is None:
         return True
     if isinstance(asked, str) and isinstance(served, dict):
         asked = {name: asked for name in served}
-    return served == asked
+
+    def stored(activations):
+        if not isinstance(activations, dict):
+            return activations
+        return {name: "stored" if value == name else value for name, value in activations.items()}
+    return stored(served) == stored(asked)
 
 
 def continued_timing(timings, tokens):
@@ -1123,7 +1141,9 @@ class ResidentChat:
         if plain:
             options["plain"] = True
         if cached is False:
-            options["prompt_cache"] = False   # every prompt token prefilled (chat-prompt-cache-v1)
+            # every prompt token prefilled (chat-prompt-cache-v1), once: a budget's continuation goes on from it
+            from crit_plugins.prompt_cache import KEEP
+            options["prompt_cache"] = False if budget is None else KEEP
         if constraint is not None:
             options["constraint"] = constraint
         elif predicted and self.predicts and not plain:
@@ -1316,11 +1336,11 @@ __all__ = ["ResidentChat", "PreparedPrompt", "RequestRejected", "ContextExceeded
            "TOOL_TEMPLATE_CAPABILITY", "CONSTRAINTS_CAPABILITY", "GRAMMAR_CAPABILITY", "LOGPROBS_CAPABILITY",
            "SCORE_CAPABILITY", "PLAIN_CAPABILITY", "PROMPT_CACHE_CAPABILITY",
            "COMPLETION_CAPABILITY", "CONTINUE_CAPABILITY", "FIT_OUTPUT_CAPABILITY", "PREDICTION_CAPABILITY",
-           "PREDICTION_FACTS", "TEMPLATE_KWARGS_CAPABILITY",
+           "PREDICTION_FACTS", "TEMPLATE_KWARGS_CAPABILITY", "NO_THINK", "NO_THINK_CAPABILITY",
            "TOKENIZE_CAPABILITY", "THINKING_BUDGET_CAPABILITY", "REQUEST_TEMPLATE_CAPABILITY", "MAX_TEMPLATE_BYTES",
            "TEMPLATE_KWARGS", "ENGINE_FACTS", "DRAFT_FACTS", "EXPERT_FACTS", "REQUEST_FACTS", "TOP_LOGPROBS",
            "capabilities", "engine_facts",
            "forces_calls", "chat_prompt", "kept_special_ids", "logprob_row", "clamp_logprob", "ScoreRows",
            "packed_scores", "unpacked_scores", "special_marker_ids",
-           "sampling_capability", "template_kwarg_capability", "template_kwargs", "template_reasoning",
+           "sampling_capability", "template_kwarg_capability", "template_kwargs", "template_no_think", "template_reasoning",
            "template_tool_format", "template_value", "continued_timing"]

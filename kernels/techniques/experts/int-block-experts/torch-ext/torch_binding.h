@@ -16,7 +16,7 @@ void gemm_staged(const torch::Tensor& table, const torch::Tensor& jobs, int64_t 
 void gemm_native(const torch::Tensor& table, const torch::Tensor& jobs, int64_t max_rows, int64_t max_count,
                  const torch::Tensor& codes, const torch::Tensor& scales, double global, bool int4,
                  torch::Tensor& out, const std::optional<torch::Tensor>& col_scale, int64_t tiled,
-                 const std::optional<torch::Tensor>& host_matrices);
+                 const std::optional<torch::Tensor>& host_matrices, const std::optional<torch::Tensor>& row_scale);
 // x [rows, cols] fp32 or bf16 -> E2M1 codes uint8 [rows, cols / 2] and E4M3 scale bytes (undivided), [rows, cols / 16]
 // or (tiled bit 0) in cuBLASLt's 128 x 4 tiled layout.
 void quantize_nvfp4(const torch::Tensor& x, double global, torch::Tensor& codes, torch::Tensor& scales, int64_t tiled);

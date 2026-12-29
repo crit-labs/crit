@@ -76,6 +76,14 @@ CHARTS = {
                    ("10", 375.8, 7847, False), ("12", 364.0, 7703, True), ("13", 376.1, 8113, True)],
         "decode_step": 100, "prefill_step": 2500,
     },
+    "case-dory-loop.svg": {
+        "title": "Nemotron-Labs Dory 2.0 4B candidates",
+        "note": ["Each point is one measured candidate, by its number: 3 by crit run ablate, 5 and 6 by crit Eval",
+                 "(1, 2 and 4 were not measured). 200,000 tokens of context, sampled decode."],
+        "measured": "each measured candidate",
+        "points": [("3", 121.0, 11400, True), ("5", 212.5, 15240, True), ("6", 211.9, 17435, True)],
+        "decode_step": 50, "prefill_step": 5000,
+    },
 }
 
 TOP, BOTTOM = 92.0, 262.0

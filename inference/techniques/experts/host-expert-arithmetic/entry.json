@@ -35,6 +35,28 @@
       "Additional declared orders added to oracle, portable path, SIMD paths, device kernel and fixtures together"
     ]
   },
+  "symptoms": [
+    "output-varies",
+    "experts-too-large"
+  ],
+  "sources": [
+    {
+      "title": "Introducing NVFP4 for Efficient and Accurate Low-Precision Inference",
+      "url": "https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/",
+      "for": "the weight format"
+    },
+    {
+      "title": "Microscaling Data Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2310.10537",
+      "for": "block-scaled formats in general"
+    },
+    {
+      "title": "Defeating Nondeterminism in LLM Inference",
+      "url": "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/",
+      "for": "why the order of additions changes a model's output"
+    }
+  ],
+  "own_work": "both orders of operations and their implementations on CPU and GPU",
   "path": "inference/techniques/experts/host-expert-arithmetic/README.md",
   "code_path": "inference/techniques/experts/host-expert-arithmetic/code",
   "code_files": [

@@ -20,6 +20,7 @@ MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_NORESERVE = 0x01, 0x02, 0
 FILLER_BYTES = 4 << 20   # the shared memory mapped over ranges a mapping leaves out, piece by piece
 MADV_HUGEPAGE = 14
 REGISTER_PORTABLE, REGISTER_MAPPED, REGISTER_READ_ONLY = 0x01, 0x02, 0x08
+HOST_TO_DEVICE = 1    # cudaMemcpyHostToDevice
 CAPTURE_RELAXED = 2   # cudaStreamCaptureModeRelaxed
 ATTRIBUTE_READ_ONLY = 113   # cudaDevAttrHostRegisterReadOnlySupported
 
@@ -191,6 +192,8 @@ def _runtime():
     lib.cudaHostRegister.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint)
     lib.cudaHostUnregister.argtypes = (ctypes.c_void_p,)
     lib.cudaHostGetDevicePointer.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint)
+    lib.cudaMemcpy2DAsync.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                                      ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p)
     lib.cudaDeviceGetAttribute.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int)
     lib.cudaThreadExchangeStreamCaptureMode.argtypes = (ctypes.POINTER(ctypes.c_int),)
     lib.cudaGetErrorString.restype = ctypes.c_char_p
@@ -242,6 +245,20 @@ def device_tensor(address, size, device):
     device = torch.device(device)
     with torch.cuda.device(device):
         return torch.as_tensor(_DeviceView(address, size), device=device)
+
+
+def copy_rows(target, source, width):
+    """The first `width` bytes of each row of `source` ([rows][bytes] uint8, registered or pinned host memory) into the
+    rows of `target` ([rows][bytes] uint8, on the device), one copy of the copy engine on the current stream; the rest of
+    target's rows keep what they held."""
+    import torch
+    if target.shape[0] != source.shape[0] or not 0 < width <= min(target.shape[1], source.shape[1]):
+        raise ValueError(f"{width} bytes of rows {tuple(source.shape)} do not fit rows {tuple(target.shape)}")
+    if len(target):
+        with torch.cuda.device(target.device):
+            stream = torch.cuda.current_stream(target.device).cuda_stream
+            _check(_runtime().cudaMemcpy2DAsync(target.data_ptr(), target.stride(0), source.data_ptr(), source.stride(0),
+                                                int(width), len(target), HOST_TO_DEVICE, stream), "cudaMemcpy2DAsync")
 
 
 class relaxed_capture:

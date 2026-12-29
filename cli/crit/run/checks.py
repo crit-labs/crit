@@ -92,6 +92,12 @@ def from_eval(store, run_id, candidate_id, attempt=None):
     verdicts["resources"] = _judge([gates.get("capacity") or {"name": "capacity", "state": "unmeasured",
                                                               "detail": "not in the result"}, memory]
                                    + [gates[name] for name in OPTIONAL["resources"] if name in gates])
+    # Eval's generality gate decides no check: its state is said with them, so an unmeasured one never reads as passed.
+    general = gates.get("generality") or {"state": "unmeasured", "detail": "not in the result"}
+    status, rationale = verdicts["functional"]
+    verdicts["functional"] = status, (f"{rationale}; not required, generality "
+                                      f"{'NOT MEASURED' if general['state'] == 'unmeasured' else general['state']}: "
+                                      f"{general.get('detail', '')}")
     evidence = [{"path": path.relative_to(root).as_posix(), "sha256": file_sha(path)}]
     recorded = []
     for case in run["spec"]["cases"]:
@@ -656,7 +662,7 @@ def decisions_item(counts):
     reports = [c["decisions"] for c in counts if isinstance(c.get("decisions"), dict)]
     if not reports:
         return {"name": "decisions_alike", "state": "unverified", "detail": "the engine reports no decisions"}
-    choices, measured = {}, {}
+    choices, measured, stale = {}, {}, {}
     for load, report in enumerate(reports, 1):
         for row in report.get("decisions") or ():
             name = f"{row.get('plugin')}.{row.get('name')}"
@@ -664,6 +670,9 @@ def decisions_item(counts):
             choices.setdefault((name, key), {}).setdefault(json.dumps(row.get("choice"), sort_keys=True), []).append(load)
             if row.get("source") != "recorded":
                 measured.setdefault(name, []).append(load)
+                if row.get("stale"):   # the package has a record, and why it did not answer
+                    stale.setdefault(row["stale"])
+    unanswered = f" The package's record did not answer: {'; '.join(stale)}." if stale else ""
     record = "crit plugins decisions PACKAGE --model MODEL --context TOKENS records them in the package"
     parted = {name: found for (name, _), found in choices.items() if len(found) > 1}
     if parted:
@@ -673,14 +682,15 @@ def decisions_item(counts):
         return {"name": "decisions_alike", "state": "failed",
                 "detail": f"loads of the check decided otherwise by measurement: {said}. An engine opened again in "
                           "the same host measured again and took the other path, so it serves at another speed than "
-                          f"the first open (and maybe other bits); {record}, so every load decides alike"}
+                          f"the first open (and maybe other bits); {record}, so every load decides alike."
+                          + unanswered}
     if measured:
         return {"name": "decisions_alike", "state": "unverified",
                 "detail": f"{len(measured)} decisions measured on this machine, not in the package's record: "
                           + ", ".join(f"{name} (load {', '.join(map(str, loads))})"
                                       for name, loads in sorted(measured.items()))
                           + f"; alike over the check's {len(reports)} loads, but another machine can decide "
-                          f"otherwise; {record}"}
+                          f"otherwise; {record}." + unanswered}
     taken = sum(len(report.get("decisions") or ()) for report in reports)
     return {"name": "decisions_alike", "state": "passed",
             "detail": (f"every load took its decisions from the package's record ({taken} over {len(reports)} loads)"

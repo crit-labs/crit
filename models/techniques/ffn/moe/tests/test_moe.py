@@ -87,6 +87,7 @@ class TechniqueTests(unittest.TestCase):
             block = moe.MoE.__new__(moe.MoE)
             block.m, block.slot, block.router, block.shared, block.shared_gate = m, 3, router, Shared(), gate
             block.top, block.bias, block.fp32_weights = 2, None, False
+            block.latent_in = block.latent_out = None
             ctx = blocks.Context(m, SimpleNamespace(round=False, positions_t=None), groups, None)
             found = ctx.run(block.forward, h, ctx)
             self.assertEqual(program.again, 0)

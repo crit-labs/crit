@@ -1,0 +1,53 @@
+{
+  "id": "topk-routing",
+  "category": "experts",
+  "summary": "Top-k expert routing in one kernel: scores, bias, selection, renormalization and ties",
+  "agent_guidance": {
+    "use_when": "A mixture of experts decodes a few tokens a step over many expert layers",
+    "avoid_when": "The router limits expert groups, or there are more than 1,024 experts or a top k above 32",
+    "provides": [
+      "Ids and weights of the k best experts from one launch",
+      "Softmax or sigmoid scores, a selection bias and renormalization"
+    ],
+    "engine_supplies": [
+      "Router logits",
+      "The model's routing rule and its constants"
+    ],
+    "preserve": [
+      "Ties to the lower id, NaN below every number",
+      "The bias in the selection only",
+      "The reference's rounding points"
+    ],
+    "adapt": [
+      "Softmax or sigmoid, and where normalization happens",
+      "Running the routing inside the kernel that computes the experts"
+    ]
+  },
+  "symptoms": [
+    "many-small-launches",
+    "slow-decode"
+  ],
+  "sources": [
+    {
+      "title": "Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer",
+      "url": "https://arxiv.org/abs/1701.06538",
+      "for": "top-k routing"
+    },
+    {
+      "title": "Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts",
+      "url": "https://arxiv.org/abs/2408.15664",
+      "for": "a bias that affects selection only"
+    }
+  ],
+  "own_work": "doing it in one launch with fixed ties",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++",
+    "model": "Mixture of experts with up to 1,024 experts",
+    "workload": "Decode and prompt rows"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests, ids exactly",
+    "performance": "RTX 5090, 512 experts, top 10: 5.6 to 6.3 us for up to 32 tokens against 27.4 to 30.4 with torch"
+  }
+}

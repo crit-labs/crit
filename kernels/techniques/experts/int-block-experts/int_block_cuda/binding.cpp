@@ -84,7 +84,7 @@ void quantize_e2m1x2(const torch::Tensor& x, double global, torch::Tensor& value
 void gemm_native(const torch::Tensor& table, const torch::Tensor& jobs, int64_t max_rows, int64_t max_count,
                  const torch::Tensor& codes, const torch::Tensor& scales, double global, bool int4,
                  torch::Tensor& out, const std::optional<torch::Tensor>& col_scale, int64_t tiled,
-                 const std::optional<torch::Tensor>& host_matrices) {
+                 const std::optional<torch::Tensor>& host_matrices, const std::optional<torch::Tensor>& row_scale) {
     const c10::cuda::CUDAGuard guard(codes.device());
     check_cuda(table, "table", torch::kUInt8);
     check_cuda(jobs, "jobs", torch::kUInt8);
@@ -130,6 +130,11 @@ void gemm_native(const torch::Tensor& table, const torch::Tensor& jobs, int64_t 
         check_cuda(*col_scale, "col_scale", torch::kFloat32);
         TORCH_CHECK(col_scale->numel() >= max_rows, "col_scale holds a factor for every output column");
         o.col = col_scale->data_ptr<float>();
+    }
+    if(row_scale.has_value()) {
+        check_cuda(*row_scale, "row_scale", torch::kFloat32);
+        TORCH_CHECK(row_scale->numel() >= out.size(0), "row_scale holds a factor for every output row");
+        o.row = row_scale->data_ptr<float>();
     }
     const int job_count = static_cast<int>(jobs.numel() / static_cast<int64_t>(sizeof(ib::GemmJob)));
     const std::size_t bytes = ib::gemm_native_workspace(job_count, static_cast<int>(max_rows),

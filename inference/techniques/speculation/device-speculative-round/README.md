@@ -1,29 +1,17 @@
 # Run a whole speculative round on the device
 
-One decode step runs a complete speculative round on the GPU (draft
-K tokens, verify K+1 columns, accept, select the accepted state, advance the
-frontier); the host waits once, on one readback. Greedy requests compare
-drafts with the target's argmax; sampled requests verify by rejection sampling
-through [token-sampling](../../sampling/token-sampling/README.md), which writes predictions the
-same accept kernel consumes, so both decode modes share one round.
+Core's round driver ([crit_plugins.rounds](../../../core/python/crit_plugins/rounds.py)) runs the round for greedy and
+sampled requests; this entry holds its rules and the pieces an engine's own round adds.
 
-## When to use it
-
-Use it once a synchronous speculative loop is correct and the remaining cost is
-host round trips: per-token readbacks, host acceptance and bookkeeping, or many
-small launches. Keep the synchronous rule in [mtp-decode](../mtp-decode/README.md)
-(`verify`) as the correctness oracle.
-
-It does not help when verifying K+1 columns costs about K+1 ordinary steps.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## How it works
 
-Core's round driver ([crit_plugins.rounds](../../../core/python/crit_plugins/rounds.py)) runs
-the round; this entry holds its rules and the pieces an engine's own round adds. The
-device holds each row's state: `pending` (its last emitted token), `frontier` (that
-token's position), `allowance` (the output tokens it may still emit), `out_count`,
-`stops`, and the previous round's tokens (`catch_up_tokens`, `catch_up_count`). The host
-only mirrors counts it reads back. A round of (rows, width, mode) is one captured graph:
+Acceptance is [mtp-decode](../mtp-decode/README.md)'s greedy rule (`verify`). The device holds each row's state:
+`pending` (its last emitted token), `frontier` (that token's position), `allowance` (the output tokens it may still
+emit), `out_count`, `stops`, and the previous round's tokens (`catch_up_tokens`, `catch_up_count`). The host only
+mirrors counts it reads back. A round of (rows, width, mode) is one captured graph:
 
 1. **Draft**: the drafter catches up on the previous round's tokens and writes
    `drafts[K]` after `pending`.
@@ -36,16 +24,6 @@ only mirrors counts it reads back. A round of (rows, width, mode) is one capture
 4. **Pack**: one block a row (the count, the matched drafts, the frontier after the round,
    the tokens, the engine's counters), with log-probabilities where a row asked for them,
    copied to pinned host memory. The host waits on one event.
-
-Acceptance is mtp-decode's greedy rule (`verify`). With remaining allowance `R`:
-
-```text
-out = 0, matched = 0
-while matched < K and out < R and drafts[matched] == predictions[matched]:
-    emit drafts[matched]; matched += 1
-    if that token is a stop: stop the round (no correction)
-if out < R and not stopped: emit predictions[matched]   # correction or bonus
-```
 
 Emitting `m` tokens materializes the old pending token and the first `m - 1`
 emitted tokens, so verify column `m - 1` holds the accepted state. The round moves
@@ -94,11 +72,7 @@ modes, or for one row of an ordinary round (`start_row`'s `follow`).
 
 ### Column-invariant arithmetic
 
-Greedy speculative output equals plain greedy output only when verify computes
-each of its K+1 columns exactly as the one-token step computes its single column.
-A kernel that picks its K split, tile or reduction tree from the column count
-changes low-order bits with the width, and an argmax near a tie can flip. Make
-every kernel on the verify and step paths column invariant: a fixed K split per
+Make every kernel on the verify and step paths column invariant: a fixed K split per
 matrix, partial sums reduced in a fixed order, epilogues without width-dependent
 fused multiply-add contraction, and attention that reduces each query's keys in
 the same order for one or K+1 queries. One measured engine with column-invariant
@@ -112,9 +86,7 @@ the same columns alone and inside batches of several widths.
 Fixed-width graphs compute columns that no result reads: catch-up columns past the
 emitted count, verify columns past the allowance or a cut draft, padding rows of a
 batch. Masking keeps them out of the real rows only while everything they hold is
-finite. A masked key enters attention, like any masked term of a weighted sum, with
-weight 0, and `0 * NaN` and `0 * inf` are NaN, so one non-finite key or value in a
-junk column silently poisons every real row that reads it. Zero such buffers when
+finite. Zero such buffers when
 allocating them instead of leaving them uninitialized,
 keep stale values finite (a row that turned non-finite can be read as zeros where it
 enters), and give junk columns a valid token id and position when a fixed-width step
@@ -282,16 +254,7 @@ Core's round driver chooses the width per round (`crit_plugins.rounds`, width po
 the captured rounds): per-depth acceptance c_d with decay, 1 + c_1 + c_1 c_2 + ... tokens a row, over each captured
 round's measured time per row count, the most tokens per unit of time among the captured widths.
 
-## Adapting it
-
-Preserve: device acceptance following the greedy rule exactly; exactly one
-readback per round (no host fence inside a launch); `frontier`
-advancing by `n_emitted` with the accepted state at column `n_emitted - 1`; a
-smaller Core count applied before the next round; draws keyed by the output position;
-an idempotent commit; shared token IDs and tie rule between draft and target; column-invariant kernels.
-
-Adaptable: the drafter, draft width, how verify stores provisional state, batching
-rows, and which widths and row counts are captured.
+## Kernel names in a trace
 
 Keep the `draft` step's kernels recognisable in a kernel trace. Both steps are recorded into the
 round's graph, so host-side ranges (NVTX) cannot separate them; kernel names can. Give the

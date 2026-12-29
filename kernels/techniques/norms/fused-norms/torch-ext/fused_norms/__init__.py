@@ -35,7 +35,7 @@ from crit_kcore.load import programmatic_enabled
 from . import _crit_tuning, _triton
 
 __all__ = ["FUSABLE", "GATED_ADD_EXACT", "QUANTIZE", "gated_add", "gated_rms_norm", "gelu_mul", "l2_norm", "rms_norm",
-           "rms_norm_fp8_rows", "rms_norm_heads", "rms_norm_nvfp4",
+           "relu_square", "rms_norm_fp8_rows", "rms_norm_heads", "rms_norm_nvfp4",
            "rms_norm_rope", "rms_norm_rope_pair", "nvfp4_scale_bytes",
            "rope", "rope_pair", "sigmoid_mul", "silu_gates", "silu_mul", "softplus_decay", "stream_add",
            "stream_add_norm", "stream_sum", "routed_add", "routed_stream_add_norm", "ROUTED_DTYPES"]
@@ -46,6 +46,7 @@ WIDEST_BLOCK = 16384     # rows wider than this run in the long-rows kernel (str
 ONE_PASS_BLOCK = 32768   # the long-rows kernel's widest block held in registers in one pass (CHUNK 0)
 STYLES = {"half": 1, "interleaved": 2}
 GATES = {"silu": 1, "sigmoid": 2}
+SILU_FIRST, BIAS = 3, 4   # the rows kernel's other uses of its second operand (_triton.py's GATE codes)
 LAYOUTS = ("halves", "interleaved")
 APPROXIMATIONS = {"none": 1, "tanh": 2}
 STREAM_GATES = {"none": 4, "silu": 0, "gelu": 1, "gelu_tanh": 2, "sigmoid": 3}
@@ -264,6 +265,14 @@ def _weight(weight, x):
     return weight.shape[0], weight.stride(0), True
 
 
+def _bias(bias, x):
+    """A bias [dim] as the rows of x read it."""
+    _check(bias, "bias", x.device)
+    if tuple(bias.shape) != (x.shape[-1],):
+        raise ValueError(f"a bias of shape {tuple(bias.shape)} for rows of {x.shape[-1]}")
+    return bias.expand(x.shape)
+
+
 def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype=None, out=None, quantize=None):
     """The rows kernel without rope (or the two-pass kernel past WIDEST_BLOCK) over every last-dimension row; with
     quantize, the token kernel where it quantizes x's leading-dimension rows (_quantized)."""
@@ -334,7 +343,8 @@ def _rows(x, weight, eps, offset, norm, residual=None, z=None, gate=0, out_dtype
 
 def rms_norm(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, offset: float = 0.0,
              residual: Optional[torch.Tensor] = None, out_dtype: Optional[torch.dtype] = None,
-             out: Optional[torch.Tensor] = None, quantize: Optional[str] = None):
+             out: Optional[torch.Tensor] = None, quantize: Optional[str] = None,
+             bias: Optional[torch.Tensor] = None):
     """y = x / sqrt(mean(x^2) + eps) * (offset + weight) per last-dimension row: weight [dim], [groups][dim] (row g
     for the rows at index g of x's second-to-last dimension: several streams or heads, each its own weight) or None.
     With residual (x's shape, its own dtype), the residual becomes residual + x in place, rounded to its dtype, those
@@ -343,8 +353,10 @@ def rms_norm(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, offset
     [tokens][the rest]) as the projections' quantizer of that form gives y's, where it can (BF16 rows of a multiple of
     16 values within one block), and y carries them as y.quantized[form]: (values, scale FP32 [tokens]), the values
     fp8_rows' in BF16 (each E4M3 value) or fp8_codes' as E4M3 bytes, what mma-rows' mm_rows and mm_prompt take with
-    act_scale. y is the same with and without."""
-    y = _rows(x, weight, eps, offset, 1, residual=residual, out_dtype=out_dtype, out=out, quantize=quantize)
+    act_scale. y is the same with and without. bias [dim]: added to every row in FP32 after the weight (an adaptive
+    norm's shift)."""
+    y = _rows(x, weight, eps, offset, 1, residual=residual, z=None if bias is None else _bias(bias, x),
+              gate=0 if bias is None else BIAS, out_dtype=out_dtype, out=out, quantize=quantize)
     return y if residual is None else (y, residual)
 
 
@@ -448,12 +460,16 @@ def rms_norm_heads(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, 
 
 def gated_rms_norm(x: torch.Tensor, z: torch.Tensor, weight: Optional[torch.Tensor], eps: float, offset: float = 0.0,
                    activation: str = "silu", out_dtype: Optional[torch.dtype] = None,
-                   out: Optional[torch.Tensor] = None, quantize: Optional[str] = None) -> torch.Tensor:
-    """rms_norm of each last-dimension row of x times activation(z) element by element (silu or sigmoid). quantize:
-    as rms_norm's (each token's heads one quantized row)."""
+                   out: Optional[torch.Tensor] = None, quantize: Optional[str] = None,
+                   first: bool = False) -> torch.Tensor:
+    """rms_norm of each last-dimension row of x times activation(z) element by element (silu or sigmoid); first:
+    the gate (silu) is on the row its norm reads, rms_norm(x * silu(z)) with the product in FP32. quantize: as
+    rms_norm's (each token's heads one quantized row)."""
     if activation not in GATES:
         raise ValueError(f"a gated norm's activation is one of {', '.join(GATES)}, not {activation!r}")
-    return _rows(x, weight, eps, offset, 1, z=z, gate=GATES[activation], out_dtype=out_dtype, out=out,
+    if first and activation != "silu":
+        raise ValueError(f"a gate ahead of the norm is silu, not {activation!r}")
+    return _rows(x, weight, eps, offset, 1, z=z, gate=SILU_FIRST if first else GATES[activation], out_dtype=out_dtype, out=out,
                  quantize=quantize)
 
 
@@ -626,6 +642,13 @@ def gelu_mul(x: torch.Tensor, up: Optional[torch.Tensor] = None, layout: str = "
     if approximate not in APPROXIMATIONS:
         raise ValueError(f"approximate is one of {', '.join(APPROXIMATIONS)}, not {approximate!r}")
     return _split(x, up, layout, APPROXIMATIONS[approximate], out_dtype, out, quantize)
+
+
+def relu_square(x: torch.Tensor, out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
+                quantize: Optional[str] = None) -> torch.Tensor:
+    """relu(x) ** 2 element by element in FP32 (an ungated MLP's activation). quantize: as silu_mul's."""
+    _check(x)
+    return _product(x, x, 5, out_dtype or x.dtype, out, quantize=quantize)
 
 
 def sigmoid_mul(x: torch.Tensor, gate: torch.Tensor, out_dtype: Optional[torch.dtype] = None,

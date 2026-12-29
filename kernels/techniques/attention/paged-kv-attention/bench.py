@@ -4,7 +4,7 @@ reference too), each sequence and query row seeded by its own index, a float64 r
 
 Rows: write, tokens; split, decode rows (one column each, 16K positions); window, merge and fused, the columns of four
 rows over 4K positions (flash-window, flash-fused, cuda-window and cuda-fused too); sparse, decode tokens over 16 listed
-blocks of 64 positions; prefill, flash-prefill, cuda-prefill and low-prefill, a chunk's tokens after 1,024 positions. A shape may
+blocks of 64 positions; prefill, flash-prefill, cuda-prefill, low-prefill and cuda-low-prefill, a chunk's tokens after 1,024 positions. A shape may
 set the context (N), the batch rows (R) and the chunk's position (P).
 
 Each call is timed as an engine's captured rounds run it, a CUDA graph replay (captured once per configuration, shape
@@ -489,13 +489,13 @@ def _converts(knobs, shape):
     return not knobs.get("CONVERT") or _kind(shape) not in ("bf16", "fp16")
 
 
-def _cuda_variants(shape, prefill=False):
+def _cuda_variants(shape, prefill=False, low=False):
     """The CUDA variant (kernel.json "cuda" "variant") a cuda structure's bench calls on a shape: the sweep compiles it
     before it holds the GPU."""
     d = int(shape["D"])
     dv = d if prefill else int(shape.get("DV", d))
     return [{"T": int(_kind(shape) == "fp16"), "KIND": int(shape["KIND"]), "D": d, "DV": dv, "W": 0, "S": 0, "VS": 0,
-             "B": 0}]
+             "B": 0, "L": 0, "Q": int(low)}]
 
 
 class CudaWindow(_Windows):
@@ -737,7 +737,7 @@ class LowPrefill(Prefill):
     structure = "low-prefill"
     widest = 256
     FORMS = ((8, 16), (8, 8), (4, 8))   # (QK, PV): int8 / 16-bit, int8 / FP8, MXFP4 / FP8
-    NAMES = {8: "int8", 4: "fp4", 16: "16"}
+    NAMES = {8: "int8", 4: "fp4", 9: "fp8", 16: "16"}
 
     def shapes(self, model):
         return [dict(s, QK=qk, PV=pv, GROUP=64) for s in model_shapes(model, value_dim=False) for qk, pv in self.FORMS]
@@ -763,5 +763,22 @@ class LowPrefill(Prefill):
         return not ((int(shape["PV"]) == 8 and (major, minor) < (8, 9)) or (int(shape["QK"]) == 4 and major < 10))
 
     def check(self, got, want, s):
-        qk = "fp4" if s["qk"] == "fp4" else "int8"
-        return _close(got[self._picked(s["rows"])], want, f"{qk}-qk" + ("-fp8-pv" if s["pv"] == "fp8" else ""))
+        return _close(got[self._picked(s["rows"])], want, f"{s['qk']}-qk" + ("-fp8-pv" if s["pv"] == "fp8" else ""))
+
+
+class CudaLowPrefill(LowPrefill):
+    """The low-precision prompt chunk over FP8 pages (prefill_low, qk and pv fp8: the CUDA tile of cuda_low.cu)."""
+    structure = "cuda-low-prefill"
+
+    def variants(self, shape):
+        return _cuda_variants(shape, prefill=True, low=True)
+
+    def shapes(self, model):
+        return [s for s in model_shapes(model, value_dim=False) if self.valid_for({}, s)]
+
+    def inputs(self, shape, rows, device):
+        return super().inputs(dict(shape, QK=9, PV=8, GROUP=64), rows, device)
+
+    def valid_for(self, knobs, shape):
+        capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+        return int(shape["KIND"]) in (1, 2) and int(shape["D"]) in (64, 128) and capability >= (8, 9)

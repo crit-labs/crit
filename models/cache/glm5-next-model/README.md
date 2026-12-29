@@ -19,7 +19,7 @@ keep a decay a key row for it (`decays_keys`).
 | File | What it holds |
 | --- | --- |
 | [plugin.json](plugin.json) | The model types it serves (`needs`), the slots its step calls (`requires`), the core it extends, and the sparse-indexer kernel its indexer uses where it builds |
-| [layout.json](layout.json) | The architecture: the model technique of each layer kind (`kimi-delta`, `glm5-latent-attention`) and FFN (`auto`), the hyper-streams residual, the draft layer, the config values the reference assumes where config.json is silent, and the GGUF converter's renames and transforms (architecture `glm5-next`) |
+| [layout.json](layout.json) | The architecture: the model technique of each layer kind (`kimi-delta`, `glm5-latent-attention`) and FFN (`auto`), the [hyper-streams](../../techniques/residuals/hyper-streams/README.md) residual, the draft layer, the config values the reference assumes where config.json is silent, and the GGUF converter's renames and transforms (architecture `glm5-next`) |
 | [plugin.py](plugin.py) | The plugin's three functions, the core's over this layout |
-| [techniques/glm5next](techniques/glm5next/README.md) | The family's own pieces: hyper-streams, kimi-delta, glm5-latent-attention |
+| [techniques/glm5next](techniques/glm5next/README.md) | The family's own pieces: kimi-delta, glm5-latent-attention |
 | [tests/](tests) | Small random checkpoints served by an engine of this plugin against transformers' glm5_next_text log-probabilities and greedy choices: dense attention, the indexer within a small budget, the checkpoint written as GGUF and under other tensor names, and drafting from an MTP layer against plain decoding ([checkpoints.json](tests/checkpoints.json)) |

@@ -84,6 +84,11 @@ def _flag(value, source, name):
     raise ModelTextError(f"{source}: {name} must be true, false or null")
 
 
+def _top_k(value, source):
+    """top_k, where -1 states as 0 does that no filter applies (serving engines' spelling, which releases use too)."""
+    return 0 if _is_int(value) and value == -1 else _integer(value, source, "top_k")
+
+
 def _strings(value, source, name):
     if value is None:
         return ()
@@ -178,7 +183,7 @@ class GenerationConfig:
             do_sample=_flag(source.get("do_sample"), name, "do_sample"),
             temperature=_number(source.get("temperature"), name, "temperature", lambda v: v >= 0, "at least 0"),
             top_p=_number(source.get("top_p"), name, "top_p", lambda v: 0 <= v <= 1, "between 0 and 1"),
-            top_k=_integer(source.get("top_k"), name, "top_k"),
+            top_k=_top_k(source.get("top_k"), name),
             min_p=_number(source.get("min_p"), name, "min_p", lambda v: 0 <= v <= 1, "between 0 and 1"),
             repetition_penalty=_number(source.get("repetition_penalty"), name, "repetition_penalty",
                                        lambda v: v > 0, "greater than 0"),

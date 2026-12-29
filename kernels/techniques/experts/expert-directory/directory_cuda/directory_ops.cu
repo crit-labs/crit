@@ -375,13 +375,13 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
 template <typename Vec>
 __global__ void __launch_bounds__(kThreads)
 fill_kernel(const Vec* __restrict__ src, Vec* __restrict__ dst, const int32_t* jobs, const int32_t* job_first,
-            const int32_t* job_count, long long words) {
+            const int32_t* job_count, long long pitch, long long words) {
   const int begin = job_first ? *job_first : 0, count = begin + *job_count;
   const long long stride = static_cast<long long>(gridDim.x) * kThreads;
   const long long start = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
   for (int j = begin; j < count; ++j) {
-    const Vec* s = src + static_cast<long long>(jobs[2 * j]) * words;
-    Vec* t = dst + static_cast<long long>(jobs[2 * j + 1]) * words;
+    const Vec* s = src + static_cast<long long>(jobs[2 * j]) * pitch;
+    Vec* t = dst + static_cast<long long>(jobs[2 * j + 1]) * pitch;
     long long i = start;
     for (; i + 3 * stride < words; i += 4 * stride) {
       const Vec a = s[i], b = s[i + stride], c = s[i + 2 * stride], e = s[i + 3 * stride];
@@ -634,7 +634,8 @@ void plan(const torch::Tensor& key_slot, const torch::Tensor& slot_key, const to
 }
 
 void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::Tensor& jobs,
-          const torch::Tensor& job_count, int64_t blocks, int64_t vector, const torch::Tensor& job_first) {
+          const torch::Tensor& job_count, int64_t blocks, int64_t vector, const torch::Tensor& job_first,
+          int64_t bytes) {
   TORCH_CHECK(source.is_cuda() && store.is_cuda() && source.scalar_type() == torch::kUInt8 &&
               store.scalar_type() == torch::kUInt8 && source.is_contiguous() && store.is_contiguous(),
               "source and store are contiguous uint8 CUDA tensors");
@@ -642,6 +643,8 @@ void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::
   const long long bundle = store.size(1);
   TORCH_CHECK(bundle % 16 == 0, "bundles are a multiple of 16 bytes");
   TORCH_CHECK(vector == 4 || vector == 8 || vector == 16, "vector is 4, 8 or 16 bytes");
+  TORCH_CHECK(bytes >= 0 && bytes <= bundle && bytes % 16 == 0, "a bundle's own bytes are a multiple of 16 in its slot");
+  const long long own = bytes ? bytes : bundle;
   check(jobs, torch::kInt32, "jobs");
   check(job_count, torch::kInt32, "job_count");
   check(job_first, torch::kInt32, "job_first");
@@ -658,14 +661,16 @@ void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::
   const int32_t* f = optional<const int32_t>(job_first);   // the first job (a range of a longer list), or none: 0
   if (vector == 16)
     fill_kernel<uint4><<<grid, kThreads, 0, stream>>>(reinterpret_cast<const uint4*>(source.data_ptr()),
-                                                      reinterpret_cast<uint4*>(store.data_ptr()), j, f, c, bundle / 16);
+                                                      reinterpret_cast<uint4*>(store.data_ptr()), j, f, c, bundle / 16,
+                                                      own / 16);
   else if (vector == 8)
     fill_kernel<uint2><<<grid, kThreads, 0, stream>>>(reinterpret_cast<const uint2*>(source.data_ptr()),
-                                                      reinterpret_cast<uint2*>(store.data_ptr()), j, f, c, bundle / 8);
+                                                      reinterpret_cast<uint2*>(store.data_ptr()), j, f, c, bundle / 8,
+                                                      own / 8);
   else
     fill_kernel<uint32_t><<<grid, kThreads, 0, stream>>>(reinterpret_cast<const uint32_t*>(source.data_ptr()),
                                                          reinterpret_cast<uint32_t*>(store.data_ptr()), j, f, c,
-                                                         bundle / 4);
+                                                         bundle / 4, own / 4);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

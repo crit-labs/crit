@@ -156,6 +156,10 @@ cudaError_t enqueue_quantize_fp8_rows(const void* x, int64_t ldx, int M, int K, 
 cudaError_t enqueue_quantize_nvfp4(const void* x, int64_t ldx, int M, int K, float input_scale, float input_rcp,
                                    std::uint8_t* codes, std::uint8_t* blocked_scales, cudaStream_t stream,
                                    bool padded = true);
+// NVFP4 rows each under an input scale of its own, 6 * 448 over the row's largest |value|: row_scale [M] FP32 is one over
+// it, which the row's products are multiplied by (for weight-only matrices, which carry no input scale).
+cudaError_t enqueue_quantize_nvfp4_rows(const void* x, int64_t ldx, int M, int K, std::uint8_t* codes,
+                                        std::uint8_t* blocked_scales, float* row_scale, cudaStream_t stream);
 
 // The prompt tile (prompt_tile.cu): out [M][N] for any number of activation rows M >= 1, every element with the bits
 // enqueue() gives it at any row count (the same Problem: weights, scales, acts, splits; not for kActFp8Mma, whose

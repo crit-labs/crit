@@ -266,6 +266,7 @@ class RoundResultsTests(unittest.TestCase):
     def test_a_round_times_itself_and_the_pause_before_it(self):
         if not built():
             self.skipTest("the round steps' extension does not build here")
+        from crit_core import clock
         from crit_plugins.rounds import RoundSteps
         rounds = driver(2, 3, (1, 3), (), "cuda")
         steps, words, graph = RoundSteps.of(rounds), rounds.results.words, torch.cuda.CUDAGraph()
@@ -274,11 +275,14 @@ class RoundResultsTests(unittest.TestCase):
             steps.pack(2)
             rounds.results.publish({"block": rounds.block[:2]}, [])
         host = []
+
+        def now():   # the device's timer keeps time with the unsteered clock (crit_core.clock)
+            return int(clock.now() * 1e9)
         for n in range(1, 5):
-            started = time.perf_counter_ns()
+            started = now()
             graph.replay()
             torch.cuda.synchronize()
-            host.append((started, time.perf_counter_ns()))
+            host.append((started, now()))
             number, paused, ran = words[n % 2].tolist()
             self.assertEqual(number, n)
             self.assertTrue(0 < ran <= host[-1][1] - started, (n, ran, host))

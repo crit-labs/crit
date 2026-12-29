@@ -29,6 +29,17 @@
       "Per-phase plans (prefill streaming, decode on the host)"
     ]
   },
+  "symptoms": [
+    "model-too-large"
+  ],
+  "sources": [
+    {
+      "title": "FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+      "url": "https://arxiv.org/abs/2303.06865",
+      "for": "choosing by a cost model what lies on the GPU, in host memory and on disk"
+    }
+  ],
+  "own_work": "the three places for each layer and the planner here",
   "path": "inference/techniques/memory/dense-layer-offload/README.md",
   "code_path": "inference/techniques/memory/dense-layer-offload/code",
   "code_files": [

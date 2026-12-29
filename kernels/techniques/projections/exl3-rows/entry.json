@@ -1,0 +1,49 @@
+{
+  "id": "exl3-rows",
+  "category": "projections",
+  "summary": "Products with EXL3's trellis-coded weights at their stored 1 to 8 bits",
+  "agent_guidance": {
+    "use_when": "The checkpoint is EXL3 and should run without a 16-bit copy",
+    "avoid_when": "Memory allows a 16-bit copy and prompts are long, or sides are not multiples of 128",
+    "provides": [
+      "Decode of 1 to 16 rows",
+      "Prompt rows with the decode rows' bits",
+      "A decoder to BF16"
+    ],
+    "engine_supplies": [
+      "Codes, sign vectors and the codebook's name"
+    ],
+    "preserve": [
+      "The format's decoder exactly",
+      "A split of the inputs set by the shape",
+      "FP32 inside the rotations"
+    ],
+    "adapt": [
+      "Splits and block sizes",
+      "Decoding to BF16 for long prompts"
+    ]
+  },
+  "symptoms": [
+    "format-not-supported",
+    "slow-decode",
+    "model-too-large"
+  ],
+  "sources": [
+    {
+      "title": "QTIP: Quantization with Trellises and Incoherence Processing",
+      "url": "https://arxiv.org/abs/2406.11235",
+      "for": "trellis-coded weights between random rotations, which EXL3 builds on; the ExLlamaV3 project (github.com/turboderp-org/exllamav3) defines the format"
+    }
+  ],
+  "own_work": "decoding inside the product and prompt rows with decode's bits",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++",
+    "model": "An EXL3 checkpoint",
+    "workload": "Decode rows, and prompts where no 16-bit copy fits"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Decoded tiles against known hashes, products against FP64, and a row's bits alone, batched and in a repeat",
+    "performance": "RTX 5090: one row on 5120 x 17408 in 37 us at 4 bits against 111 for dense BF16"
+  }
+}

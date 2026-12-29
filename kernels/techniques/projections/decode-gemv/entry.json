@@ -1,0 +1,72 @@
+{
+  "id": "decode-gemv",
+  "category": "projections",
+  "summary": "Products of 1 to 16 activation rows with NVFP4, FP8, MXFP8, BF16 or INT4 weights decoded on the fly",
+  "agent_guidance": {
+    "use_when": "Decode multiplies a few 16-bit rows by weights stored in one of these formats",
+    "avoid_when": "Prompts, more than 16 rows, or activations that are quantized as well",
+    "provides": [
+      "Weights read once and decoded in registers",
+      "A row's bits independent of the rows beside it",
+      "Decoders to 16 bits, and repacking of AWQ and GPTQ"
+    ],
+    "engine_supplies": [
+      "Weights in the kernel's layout",
+      "Rows on 16-byte boundaries",
+      "Scratch for the partial sums"
+    ],
+    "preserve": [
+      "A summation order set by the matrix alone",
+      "One kernel a matrix",
+      "GPTQ's input order and zero-point convention"
+    ],
+    "adapt": [
+      "Splits of the inputs and block sizes",
+      "The CUDA or the Triton kernels",
+      "A gate or sum in the same launch"
+    ]
+  },
+  "symptoms": [
+    "slow-decode",
+    "slow-matmul",
+    "format-not-supported"
+  ],
+  "sources": [
+    {
+      "title": "Introducing NVFP4 for Efficient and Accurate Low-Precision Inference",
+      "url": "https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/",
+      "for": "NVFP4"
+    },
+    {
+      "title": "FP8 Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2209.05433",
+      "for": "the 8-bit formats"
+    },
+    {
+      "title": "Microscaling Data Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2310.10537",
+      "for": "MXFP8"
+    },
+    {
+      "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+      "url": "https://arxiv.org/abs/2306.00978",
+      "for": "AWQ's INT4 weights"
+    },
+    {
+      "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+      "url": "https://arxiv.org/abs/2210.17323",
+      "for": "GPTQ's INT4 weights"
+    }
+  ],
+  "own_work": "the split and its fixed order",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++ or Triton",
+    "model": "Quantized or BF16 weights in the listed formats",
+    "workload": "Decode and verify windows of up to 16 rows"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests, with every row count alone and batched",
+    "performance": "RTX 5090, 34816 x 5120, one row: 62 us for NVFP4, 109 for FP8, 212 for BF16, 60 for INT4"
+  }
+}

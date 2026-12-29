@@ -536,10 +536,18 @@ class DeviceMemoryTests(unittest.TestCase):
 
 # The same engine serving four requests at once: each request object shares the parent's weights.
 CONCURRENT_ADAPTER = ADAPTER + r'''
+import threading
+
+# A request answers once all four of its wave are in the engine: requests sent one after another never get an answer.
+WAVE = threading.Barrier(4, timeout=60)
 
 class Request(Engine):
     def __init__(self, parent):
         self.weights = parent.weights
+
+    def generate_stream(self, request, cancellation, emit):
+        WAVE.wait()
+        return super().generate_stream(request, cancellation, emit)
 
 Engine.max_concurrent_requests = 4
 Engine.create_request = lambda self, request: Request(self)
@@ -563,14 +571,13 @@ class ConcurrentMeasureTests(MeasureFixture, unittest.TestCase):
         aggregate = record["metrics"]["aggregate_tps"]
         self.assertEqual((aggregate["unit"], len(aggregate["samples"])), ("tokens/second", 2))
         self.assertEqual(len(record["metrics"]["load_ms"]["samples"]), 2)
-        # The wave's rate is its tokens over its wall time, and its requests overlap: back to back, their times would add
-        # up to no more than that wall time. A busy machine stretches both alike.
+        # The wave's rate is its tokens over its wall time, which holds each of its requests. That they ran at once is the
+        # engine's to say (WAVE) and peak_concurrency's below: how far they overlap depends on how busy the machine is.
         requests = record["metrics"]["request_ms"]["samples"]
         for index, rate in enumerate(aggregate["samples"]):
             wall_ms = 4 * 64 / rate * 1000
             wave = requests[4 * index:4 * index + 4]
             self.assertGreaterEqual(wall_ms * 1.001, max(wave))
-            self.assertGreater(sum(wave), 1.5 * wall_ms)
         self.assertEqual(record["extensions"]["concurrency"],
                          {"clients": 4, "peak_concurrency": [4, 4], "max_concurrent_requests": 4})
         self.assertEqual(record["extensions"]["output_tokens"], [64] * 8)

@@ -12,7 +12,8 @@ import triton.language as tl
 from crit_kcore import epilogue   # the kernel core's sigmoid and activations (kernels/core)
 from crit_kcore.load import HAS_GDC, gdc_relay   # noqa: F401 - HAS_GDC: the package reads it here
 
-# NORM: 0 none, 1 RMS (mean of squares), 2 L2 (sum of squares). GATE: 0 none, 1 silu, 2 sigmoid.
+# NORM: 0 none, 1 RMS (mean of squares), 2 L2 (sum of squares). GATE: 0 none, 1 silu, 2 sigmoid, 3 silu on the row
+# before its norm, 4 no gate: z is a bias added after the weight.
 # ROPE: 0 none, 1 half (pairs j, j + R / 2), 2 interleaved (pairs 2j, 2j + 1). ACT: 0 silu, 1 gelu, 2 gelu_tanh,
 # 3 sigmoid, 4 none (the gate itself): crit_kcore.epilogue's act codes.
 
@@ -38,6 +39,18 @@ def _store_fp8(q_ptr, at, v, mask):
         tl.store(q_ptr + at, v.to(tl.float8e4nv).to(tl.uint8, bitcast=True), mask=mask)
     else:
         tl.store(q_ptr + at, v.to(q_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _gated(y, z, GATE: tl.constexpr):
+    """The normed, weighted values y by their gates (or with their bias) z, GATE 1, 2 or 4 above."""
+    if GATE == 1:
+        y = y * (z * epilogue.sigmoid(z))
+    elif GATE == 2:
+        y = y * epilogue.sigmoid(z)
+    else:
+        y = y + z
+    return y
 
 
 @triton.jit
@@ -105,6 +118,11 @@ def _rows_finish(x, x_ptr, x_rows, a_rows, b, rm, w_rows, d, dm, m, r_ptr, sra, 
         s = s.to(r_ptr.dtype.element_ty)
         tl.store(r_ptr + r_rows[:, None] + d[None, :], s, mask=m)
         x = s.to(tl.float32)
+    if GATE != 0:
+        z_rows = a_rows * sza + b * szb
+        g = tl.load(z_ptr + z_rows[:, None] + d[None, :], mask=m, other=0.0).to(tl.float32)
+        if GATE == 3:
+            x = x * (g * epilogue.sigmoid(g))
     if NORM == 1:
         inv = tl.math.rsqrt(tl.sum(x * x, axis=1) / D + eps)
     elif NORM == 2:
@@ -151,13 +169,8 @@ def _rows_finish(x, x_ptr, x_rows, a_rows, b, rm, w_rows, d, dm, m, r_ptr, sra, 
         c = c * scale
         s = s * sign * scale
         y = tl.where(turn[None, :], y * c[None, :] + yp * s[None, :], y)
-    if GATE != 0:
-        z_rows = a_rows * sza + b * szb
-        g = tl.load(z_ptr + z_rows[:, None] + d[None, :], mask=m, other=0.0).to(tl.float32)
-        if GATE == 1:
-            y = y * (g * epilogue.sigmoid(g))
-        else:
-            y = y * epilogue.sigmoid(g)
+    if GATE != 0 and GATE != 3:
+        y = _gated(y, g, GATE)
     y_rows = a_rows * sya + b * syb
     if IN_PLACE:
         tl.debug_barrier()
@@ -382,6 +395,10 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
             s = (tl.load(r_row + d, mask=dm, other=0.0).to(tl.float32) + x).to(r_ptr.dtype.element_ty)
             tl.store(r_row + d, s, mask=dm)
             x = s.to(tl.float32)
+        if GATE != 0:
+            g = tl.load(z_ptr + a * sza + b * szb + d, mask=dm, other=0.0).to(tl.float32)
+            if GATE == 3:
+                x = x * (g * epilogue.sigmoid(g))
         if NORM == 1:
             inv = tl.math.rsqrt(tl.sum(x * x, axis=0) / D + eps)
         elif NORM == 2:
@@ -391,14 +408,11 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
         y = x * inv
         if HAS_W:
             y = y * (tl.load(w_ptr + (r % groups).to(tl.int64) * swg + d, mask=dm, other=0.0).to(tl.float32) + offset)
-        if GATE != 0:
-            g = tl.load(z_ptr + a * sza + b * szb + d, mask=dm, other=0.0).to(tl.float32)
-            if GATE == 1:
-                y = y * (g * epilogue.sigmoid(g))
-            else:
-                y = y * epilogue.sigmoid(g)
+        if GATE != 0 and GATE != 3:
+            y = _gated(y, g, GATE)
         tl.store(y_ptr + a * sya + b * syb + d, y.to(y_ptr.dtype.element_ty), mask=dm)
         return
+    z_row = z_ptr + a * sza + b * szb
     acc = tl.zeros([CHUNK], dtype=tl.float32)
     for start in range(0, D, CHUNK):
         d = start + tl.arange(0, CHUNK)
@@ -408,6 +422,9 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
             s = (tl.load(r_row + d, mask=dm, other=0.0).to(tl.float32) + x).to(r_ptr.dtype.element_ty)
             tl.store(r_row + d, s, mask=dm)
             x = s.to(tl.float32)
+        if GATE == 3:
+            g = tl.load(z_row + d, mask=dm, other=0.0).to(tl.float32)
+            x = x * (g * epilogue.sigmoid(g))
         acc += x * x
     if NORM == 1:
         inv = tl.math.rsqrt(tl.sum(acc, axis=0) / D + eps)
@@ -415,7 +432,6 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
         inv = tl.math.rsqrt(tl.sum(acc, axis=0) + eps)
     else:
         inv = 1.0
-    z_row = z_ptr + a * sza + b * szb
     y_row = y_ptr + a * sya + b * syb
     w_row = w_ptr + (r % groups).to(tl.int64) * swg
     for start in range(0, D, CHUNK):
@@ -425,15 +441,15 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
             x = tl.load(r_row + d, mask=dm, other=0.0).to(tl.float32)
         else:
             x = tl.load(x_row + d, mask=dm, other=0.0).to(tl.float32)
+        if GATE != 0:
+            g = tl.load(z_row + d, mask=dm, other=0.0).to(tl.float32)
+            if GATE == 3:
+                x = x * (g * epilogue.sigmoid(g))
         y = x * inv
         if HAS_W:
             y = y * (tl.load(w_row + d, mask=dm, other=0.0).to(tl.float32) + offset)
-        if GATE != 0:
-            g = tl.load(z_row + d, mask=dm, other=0.0).to(tl.float32)
-            if GATE == 1:
-                y = y * (g * epilogue.sigmoid(g))
-            else:
-                y = y * epilogue.sigmoid(g)
+        if GATE != 0 and GATE != 3:
+            y = _gated(y, g, GATE)
         tl.store(y_row + d, y.to(y_ptr.dtype.element_ty), mask=dm)
 
 

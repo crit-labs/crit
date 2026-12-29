@@ -1,5 +1,5 @@
 """Improvements one route can take from another: the step that feeds what an engine learned building one model back
-to its other routes (docs/PLUGINS.md#feeding-an-improvement-back).
+to its other routes (docs/ROUTES.md#feeding-an-improvement-back).
 
 Routes of one engine share plugins, each route pinning its own versions, so adding a route never changes what another
 serves. When a newer route carries a plugin in other bytes, offers() says, per route, which plugins another route

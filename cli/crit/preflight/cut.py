@@ -20,7 +20,8 @@ a cut of a checkpoint whose large lookup table sits in shards of its own costs t
 
 Without --layers the cut keeps the decoder's first layers up to the first of every layer kind (layer_types), of
 every layer a `before` table joins (ple_layer_ids) and of a dense and a routed layer where both exist, so periodic
-patterns (one full-attention layer in four) keep their period.
+patterns (one full-attention layer in four) keep their period. A looped decoder keeps such first layers of each of its
+parts (before, in and after the loop), and its config the counts or bounds of what is kept.
 """
 import argparse
 import json
@@ -79,7 +80,35 @@ def default_layers(config):
     if get("first_k_dense_replace"):
         wanted.add(int(get("first_k_dense_replace")))   # the first routed layer
     last = max(wanted) if wanted else 0
-    return list(range(last + 1))
+    kept = set(range(last + 1))
+    for start, end in _parts(config, count):   # a looped decoder: each part's own first layers of every kind
+        part = kinds[start:end]
+        kept.update(range(start, start + 1 + max((part.index(kind) for kind in set(part)), default=0)))
+    return sorted(kept)
+
+
+def _loops(config):
+    """[(the dict holding it, its config_keys.json layer_passes entry)] of the loops whose layers the config counts or
+    bounds; none for a config that counts its layers in halves, whose lists are not a layer an entry."""
+    from crit_models.config import LAYER_PASS_KEYS
+    text, found = text_config(config), []
+    if len(text.get("layer_types") or ()) > (_view(config).layers or 0):
+        return found
+    for spec in LAYER_PASS_KEYS:
+        holder = text.get(spec["object"]) if spec["object"] else text
+        if isinstance(holder, dict) and any(spec.get(key) in holder for key in ("start", "layers") if spec.get(key)):
+            found.append((holder, spec))
+    return found
+
+
+def _parts(config, count):
+    """[(start, end)] of the layers before, in and after each loop of the config, empty ones left out."""
+    bounds = {0, count}
+    for holder, spec in _loops(config):
+        first = holder[spec["before"] if spec.get("layers") else spec["start"]]
+        bounds |= {first, first + holder[spec["layers"]] if spec.get("layers") else holder[spec["end"]]}
+    edges = sorted(bounds)
+    return list(zip(edges, edges[1:])) if len(edges) > 2 else []
 
 
 class Cut:
@@ -125,6 +154,15 @@ class Cut:
         config = json.loads(json.dumps(config))
         view = _view(config)
         text, count = text_config(config), view.layers
+        for holder, spec in _loops(config):   # the kept layers before, in and after a loop
+            first = holder[spec["before"] if spec.get("layers") else spec["start"]]
+            end = first + holder[spec["layers"]] if spec.get("layers") else holder[spec["end"]]
+            before, inside = (sum(low <= i < high for i in self.layers) for low, high in ((0, first), (first, end)))
+            if spec.get("layers"):
+                holder.update({spec["before"]: before, spec["layers"]: inside,
+                               spec["after"]: len(self.layers) - before - inside})
+            else:
+                holder.update({spec["start"]: before, spec["end"]: before + inside})
         for key, value in list(text.items()):
             if isinstance(value, list) and len(value) == count and key not in ("ple_layer_ids", "mlp_only_layers"):
                 text[key] = [value[i] for i in self.layers]

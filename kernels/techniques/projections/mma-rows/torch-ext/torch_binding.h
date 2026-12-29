@@ -33,6 +33,7 @@ void quantize_fp8_rows(const torch::Tensor& x, torch::Tensor& q, torch::Tensor& 
 // codes [M][K / 2] bytes and scales E4M3 bytes in cuBLASLt's 128 x 4 tiled layout: x [M][K] BF16 quantized per
 // 16-value block under input_scale as mm_rows' acts 2.
 void quantize_nvfp4(const torch::Tensor& x, double input_scale, torch::Tensor& codes, torch::Tensor& scales);
+void quantize_nvfp4_rows(const torch::Tensor& x, torch::Tensor& codes, torch::Tensor& scales, torch::Tensor& row_scale);
 // K values one step of mm_rows covers for `weights` (the plan's splits are of steps).
 int64_t step_values(int64_t weights);
 // Whether this build multiplies activations 3 (NVFP4 on the FP4 MMA) and 4 (FP8 rows on the FP8 MMA) on like's device.

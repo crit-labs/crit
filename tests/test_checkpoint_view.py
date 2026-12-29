@@ -225,6 +225,28 @@ class ReleaseLayoutTests(unittest.TestCase):
         self.assertEqual(ruled.draft_prefix, "mtp.")
 
 
+class MadeTests(unittest.TestCase):
+    """A matrix a model plugin makes (Made) is kept under what makes it: other code is another matrix."""
+
+    def test_its_code_is_the_file_make_is_written_in(self):
+        path = Path(__file__).resolve().parents[1] / "models/core/model-template/code/checkpoint.py"
+        spec = importlib.util.spec_from_file_location("model_template_checkpoint", path)
+        checkpoint = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checkpoint)
+        with tempfile.TemporaryDirectory() as folder:
+            codes = []
+            for factor in (1, 2):
+                path = Path(folder) / f"plugin{factor}.py"
+                path.write_text(f"class Pass:\n    def make(self, values):\n        return values * {factor}\n"
+                                f"plain = lambda values: values * {factor}\n", encoding="utf-8")
+                space = {}
+                exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), space)
+                made = [checkpoint.Made(make, ["scale"], {"pass": 0}) for make in (space["Pass"]().make, space["plain"])]
+                self.assertEqual(made[0].code, made[1].code)
+                codes.append(made[0].code)
+            self.assertNotEqual(*codes)
+
+
 def _manifest_names(manifest):
     from support import manifests
     return list(manifests.tensors(manifest, root=Path(".")))

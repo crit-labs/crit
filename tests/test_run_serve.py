@@ -191,6 +191,11 @@ class CoreItemsTests(unittest.TestCase):
             self.assertEqual(alike["state"], "unverified")
             self.assertIn(f"{count} decisions measured on this machine, not in the package's record: {named}",
                           alike["detail"])
+        # A package that has a record hears why it did not answer
+        stale = report(("expert-offload", "misses", "cpu", "measured"))
+        stale["decisions"]["decisions"][0]["stale"] = "recorded for another engine"
+        self.assertIn("The package's record did not answer: recorded for another engine.",
+                      self.items(stale, stale)["decisions_alike"]["detail"])
         recorded = report(("expert-offload", "misses", "cpu", "recorded"))
         self.assertEqual(self.items(recorded, recorded)["decisions_alike"]["state"], "passed")
         self.assertEqual(self.items({"decisions": {"decisions": []}})["decisions_alike"]["state"], "passed")

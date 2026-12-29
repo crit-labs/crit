@@ -14,7 +14,8 @@ order it), so a projection of R rows and C columns has shape (R, C). Block types
 start are touched, so no read reaches tensor bytes except the page the header ends in.
 
 A model split by gguf-split names its files NAME-00001-of-00003.gguf and records split.no and
-split.count; inspect_gguf_model joins the parts in order. Results are frozen dataclasses with absolute file
+split.count; inspect_gguf_model joins the parts in order, and with them the files the model names as holding more of its
+tensors (ARCH.ple.file: a lookup table too large for the model's own file). Results are frozen dataclasses with absolute file
 offsets for each tensor; type names (TensorInfo.dtype) are ggml's (F32, BF16, Q4_K, IQ3_S, ...).
 """
 from dataclasses import dataclass
@@ -326,9 +327,25 @@ def _gguf_files(directory):
                   if path.suffix == SUFFIX and not PROJECTOR.search(path.stem) and (path.is_file() or path.is_symlink()))
 
 
+def _companions(file):
+    """The names of the GGUFs a model's GGUF says hold more of its tensors: the strings its architecture's metadata
+    keeps under a key ending .file (a lookup table too large for the model's own file: ARCH.ple.file), each a file
+    beside it."""
+    prefix, found = f"{file.metadata.get('general.architecture')}.", []
+    for key, value in file.metadata.items():
+        if not (key.startswith(prefix) and key.endswith(".file") and isinstance(value, str) and value):
+            continue
+        if "/" in value or "\\" in value or not value.endswith(SUFFIX) or value == file.path.name:
+            _fail(f"{file.path}: {key} is {_short(value)}, not the name of another {SUFFIX} file beside it")
+        if value not in found:
+            found.append(value)
+    return found
+
+
 def find_gguf(directory):
     """The model's GGUF in DIRECTORY: its only .gguf file, or the first part of its only split set (mmproj
-    projector files are left out), or None without any. Several models in one folder are an error."""
+    projector files and the files another one names as its companions are left out), or None without any. Several
+    models in one folder are an error."""
     directory = Path(directory)
     candidates = _gguf_files(directory)
     if not candidates:
@@ -337,6 +354,9 @@ def find_gguf(directory):
     for path in candidates:
         match = SPLIT_NAME.fullmatch(path.name)
         stems.setdefault(match["stem"] if match else path.stem, []).append(path)
+    if len(stems) > 1:   # a file that holds more of another one's tensors is no model of its own
+        named = {name for paths in stems.values() for name in _companions(inspect_gguf(sorted(paths)[0]))}
+        stems = {stem: paths for stem, paths in stems.items() if not {path.name for path in paths} <= named} or stems
     if len(stems) > 1:
         names = ", ".join(sorted(path.name for path in candidates)[:8])
         _fail(f"{directory}: {len(candidates)} .gguf files of {len(stems)} models; keep one model per folder: {names}")
@@ -345,7 +365,9 @@ def find_gguf(directory):
 
 def inspect_gguf_model(path, limits=None, *, follow_symlinks=True):
     """Inspect a .gguf file, the first part of a split set, or a model directory (find_gguf); returns a GgufModel.
-    A split set needs every part, each numbered by split.no/split.count as its name says, and no tensor twice."""
+    A split set needs every part, each numbered by split.no/split.count as its name says, and no tensor twice. The
+    files the model's metadata names as its companions (_companions) are read with it: each must lie beside it and be
+    of its architecture."""
     limits = Limits() if limits is None else limits
     path = Path(path)
     if path.is_dir():
@@ -376,6 +398,16 @@ def inspect_gguf_model(path, limits=None, *, follow_symlinks=True):
             if shard.metadata.get("split.no") != no or shard.metadata.get("split.count") != count:
                 _fail(f"{part}: split.no/split.count do not say part {no + 1} of {count}")
             files.append(shard)
+    parts = len(files)
+    for name in _companions(first):
+        beside = path.with_name(name)
+        if not (beside.is_file() or beside.is_symlink()):
+            _fail(f"{path}: {name}, which holds more of the model's tensors, is missing beside it")
+        shard = inspect_gguf(beside, limits, follow_symlinks=follow_symlinks)
+        if shard.metadata.get("general.architecture") != first.metadata.get("general.architecture"):
+            _fail(f"{beside}: general.architecture is {_short(shard.metadata.get('general.architecture'))}, the "
+                  f"model it belongs to is {_short(first.metadata.get('general.architecture'))}")
+        files.append(shard)
     tensors, total = {}, 0
     for shard in files:
         total += shard.size
@@ -387,8 +419,9 @@ def inspect_gguf_model(path, limits=None, *, follow_symlinks=True):
                       f"{shard.path.name!r}")
             tensors[tensor.name] = tensor
     declared = first.metadata.get("split.tensors.count")
-    if declared is not None and declared != len(tensors):
-        _fail(f"{path}: split.tensors.count {declared} but the parts hold {len(tensors)} tensors")
+    held = sum(len(shard.tensors) for shard in files[:parts])
+    if declared is not None and declared != held:
+        _fail(f"{path}: split.tensors.count {declared} but the parts hold {held} tensors")
     ordered = MappingProxyType({name: tensors[name] for name in sorted(tensors)})
     return GgufModel(path.absolute(), tuple(files), ordered, first.metadata)
 
@@ -477,7 +510,9 @@ def check_gguf_folder(model, config, directory):
         errors.append(f"layers: GGUF {layers - drafts}" + (f" (+{drafts} draft)" if drafts else "")
                       + f", config.json {config.num_hidden_layers}")
     compare("hidden size", get(".embedding_length"), config.hidden_size)
-    compare("attention heads", get(".attention.head_count"), config.num_attention_heads)
+    heads = get(".attention.head_count")
+    if len({v for v in _array_or(heads) if v}) < 2:   # heads that differ by layer are a mechanism's (gguf_checks)
+        compare("attention heads", heads, config.num_attention_heads)
     # What a mechanism adds (attention geometry by layer kind, experts, the rotary base) is checked by the packages
     # that read it (crit_core.registry gguf_checks: crit_models).
     from .. import registry

@@ -29,10 +29,10 @@ import os
 import re
 import sys
 import threading
-import time
 import weakref
 from pathlib import Path
 
+from crit_core import clock
 from crit_core.native import NativeError, StepEngine
 from crit_core.start import Start
 from crit_core.start_record import load_files, load_sizes, start_record
@@ -461,8 +461,9 @@ def engine_device(registry, use, configuration):
 def check_package(package, model, configuration=None, device=None, probe=None):
     """Check, without running any plugin code, that a package is an engine for `model` on `device` (engine_device
     when not given): its plugins and its configuration's selection fill every slot an engine fills, every need met,
-    the device's facts from `probe` (a crit eval probe device file: a run's) or the machine. Returns (use, order,
-    options)."""
+    the device's facts from `probe` (a crit eval probe device file: a run's) or the machine, and its plugins call
+    Core as this Core is called (crit_plugins.interface): an engine built for an earlier crit may not. Returns (use,
+    order, options)."""
     configuration = read_configuration(package) if configuration is None else configuration
     exactness_levels(configuration)
     quality_mode_of(configuration)
@@ -470,7 +471,28 @@ def check_package(package, model, configuration=None, device=None, probe=None):
     headroom_of(configuration)
     chosen, registry = selection(configuration), registry_of(package)
     device = device or engine_device(registry, chosen["use"], configuration)
-    return check(chosen, registry, architecture_facts(model) + machine_facts(device, probe), device=device)
+    checked = check(chosen, registry, architecture_facts(model) + machine_facts(device, probe), device=device)
+    _refuse_outdated(package, registry, checked[1])
+    return checked
+
+
+def check_interface(package, configuration=None):
+    """The part of check_package that needs neither the checkpoint nor the device: that the plugins a package's
+    configuration selects call Core as this Core is called (crit_plugins.interface). crit pull asks it before it
+    downloads a checkpoint. A plugin the package lacks is check_package's to refuse."""
+    configuration = read_configuration(package) if configuration is None else configuration
+    use, registry = selection(configuration)["use"], registry_of(package)
+    _refuse_outdated(package, registry, {plugin for plugin in use.values() if plugin and plugin in registry})
+
+
+def _refuse_outdated(package, registry, plugins):
+    from crit_plugins.interface import problems
+    outdated = problems([registry[plugin] for plugin in plugins], package)
+    if outdated:
+        raise PluginError("its plugins were written for another version of crit and would fail as they serve: "
+                          + "; ".join(outdated[:4]) + (f"; and {len(outdated) - 4} more" if len(outdated) > 4 else "")
+                          + ". Bring them up to this crit in a new candidate (crit plugins update), or serve the "
+                          "engine with the crit it was built with")
 
 
 # The folder crit serve --one-process names to its hosts for the files kept stores write themselves to, so the next
@@ -1462,31 +1484,34 @@ class EvalEngine:
 
     def _clients(self, clients, max_new_tokens, sampling, offsets):
         """cohort's and arrivals' clients, one thread each: client c starts offsets[c] seconds after the start (at
-        once without offsets) and generates its requests one after another."""
+        once without offsets) and generates its requests one after another. A request past the ones Core holds at
+        once (capacity()) waits for one of them to end, as crit serve's queue keeps it, and its wait counts."""
         start, rows, failures, epoch = threading.Event(), [], [], [0.0]
+        places = threading.Semaphore(self.capacity() or len(clients))
 
         def client(index, prompts):
             start.wait()
             if offsets:
-                time.sleep(max(0.0, epoch[0] + offsets[index] - time.perf_counter()))
+                clock.sleep_until(epoch[0] + offsets[index])
             for position, prompt in enumerate(prompts):
                 stamps = []
-                started = time.perf_counter() - epoch[0]
+                started = clock.now() - epoch[0]
                 chosen = (self.sampling if not sampling else
                           {key: value for key, value in sampling[index][position].items()
                            if key in self.sampling_fields})
                 length = (max_new_tokens[index][position] if isinstance(max_new_tokens, (list, tuple))
                           else max_new_tokens)
                 try:
-                    tokens, result = self.native.generate(
-                        list(prompt), int(length), stop_tokens=[], sampling=dict(chosen),
-                        on_tokens=lambda found, *rest: stamps.append(time.perf_counter() - epoch[0]))
+                    with places:
+                        tokens, result = self.native.generate(
+                            list(prompt), int(length), stop_tokens=[], sampling=dict(chosen),
+                            on_tokens=lambda found, *rest: stamps.append(clock.now() - epoch[0]))
                 except BaseException as error:  # noqa: BLE001 - the level stops with it
                     failures.append(error)
                     return
                 rows.append({"client": index, "index": position, "prompt_tokens": len(prompt), "started": started,
                              "first": stamps[0] if stamps else None, "last": stamps[-1] if stamps else None,
-                             "finished": time.perf_counter() - epoch[0], "completion_tokens": len(tokens),
+                             "finished": clock.now() - epoch[0], "completion_tokens": len(tokens),
                              "finish_reason": result.get("finish"), "cached_tokens": 0, "errors": [],
                              "tokens": list(tokens),
                              # The request's routed expert reads and cache hits, as a served cohort's telemetry has
@@ -1496,11 +1521,11 @@ class EvalEngine:
                    for c, prompts in enumerate(clients)]
         for thread in threads:
             thread.start()
-        epoch[0] = time.perf_counter()
+        epoch[0] = clock.now()
         start.set()
         for thread in threads:
             thread.join()
-        seconds = time.perf_counter() - epoch[0]
+        seconds = clock.now() - epoch[0]
         if failures:
             raise failures[0]
         rows.sort(key=lambda row: (row["client"], row["index"]))
@@ -1674,24 +1699,24 @@ class ResidentEngine(ResidentChat):
 
     def score_tokens(self, ids, continuation, top_k, cancelled, prompt_rows, decode_via_prompt=False,
                      prefill_continuation=False):
-        started = time.monotonic()
+        started = clock.now()
         paths = self.facts.get("score_paths") or []
         # The engine's own arrays as ScoreRows (top_k > 0), which ResidentChat.score packs without a row loop.
         scored = (self.native.score(ids, 1, "prefill" if "prefill" in paths else "", top_k=top_k, packed=True)
                   if prompt_rows and len(ids) > 1 else None)
         _release_after_request(self.native)
-        prefill_ms = (time.monotonic() - started) * 1000
+        prefill_ms = (clock.now() - started) * 1000
         rows = []
         if continuation and prefill_continuation:
             # One prefill of the text on the model's "decode" score path, chunked as a decode through the prompt path
             # runs it: no decode step (prefill time, no decode_ms), the continuation's rows from its one-token chunks.
-            started = time.monotonic()
+            started = clock.now()
             scored_on = self.native.score(list(ids) + list(continuation), len(ids), "decode", top_k=top_k)
             _release_after_request(self.native)
             if cancelled():
                 return None, None, {}
             rows = list(zip(scored_on.target, scored_on.top if top_k else [[] for _ in scored_on.target]))
-            prefill_ms += (time.monotonic() - started) * 1000
+            prefill_ms += (clock.now() - started) * 1000
             decode_ms = None
         elif continuation:
             # Greedy, with neutral penalties: a sampled replay would accept drafts by the sampling rule instead of by
@@ -1764,6 +1789,6 @@ def eval_release():
         _EVAL_KEPT.popitem()[1].close()
 
 
-__all__ = ["CONFIGURATION", "FOLDER", "EvalEngine", "LoadContext", "ResidentEngine", "capabilities", "check_package",
-           "constrains", "eval_kept", "eval_release", "eval_v1", "load", "machine_facts", "read_configuration",
+__all__ = ["CONFIGURATION", "FOLDER", "EvalEngine", "LoadContext", "ResidentEngine", "capabilities",
+           "check_interface", "check_package", "constrains", "eval_kept", "eval_release", "eval_v1", "load", "machine_facts", "read_configuration",
            "reply_end", "request_images", "resident", "selection", "serving_problems", "stored_facts"]

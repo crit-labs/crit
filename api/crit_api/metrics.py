@@ -4,6 +4,8 @@ import bisect
 import threading
 import time
 
+from crit_core import clock
+
 OUTCOMES = ("completed", "rejected", "error", "cancelled", "timed_out")
 SECONDS = (.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500)
 TOKEN_SECONDS = (.0005, .001, .0025, .005, .0075, .01, .015, .02, .03, .05, .075, .1, .25, .5, 1, 2.5)
@@ -53,7 +55,7 @@ class Metrics:
         """Count a chat or score request waiting for the engine; returns its timing for dispatched() and end()."""
         with self.lock:
             self.waiting += 1
-        return {"begun": time.perf_counter(), "dispatched": None}
+        return {"begun": clock.now(), "dispatched": None}
 
     def count(self, dialect, outcome):
         """Record a request answered before it ran, such as one that failed validation."""
@@ -64,7 +66,7 @@ class Metrics:
         """The request's command went to the engine, after admission and any engine load: it is running."""
         with self.lock:
             if timing["dispatched"] is None:
-                timing["dispatched"] = time.perf_counter()
+                timing["dispatched"] = clock.now()
                 self.waiting, self.running = max(0, self.waiting - 1), self.running + 1
                 self.queue.observe(timing["dispatched"] - timing["begun"])
 
@@ -78,7 +80,7 @@ class Metrics:
                     self.waiting = max(0, self.waiting - 1)
                 else:
                     self.running = max(0, self.running - 1)
-                seconds = time.perf_counter() - timing["begun"]
+                seconds = clock.now() - timing["begun"]
                 self.seconds += seconds
                 self.latency.observe(seconds)
             if measured:

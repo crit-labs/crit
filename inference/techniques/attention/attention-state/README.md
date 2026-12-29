@@ -1,18 +1,11 @@
 # Transactional KV, shared pages and explicit-prefix attention
 
-Stage attention state provisionally, expose the intended causal prefix to a query,
-and commit only the accepted part. A Python host formula makes that behavior
-executable without a page layout or kernel. The plugin's device form is a paged
-pool in torch: every layer's keys and values in pages, each sequence's page
-table, copy-on-write forks and captured rounds.
+A Python host formula makes the transaction executable without a page layout or kernel. The plugin's device form is a
+paged pool in torch: every layer's keys and values in pages, each sequence's page table, copy-on-write forks and
+captured rounds.
 
-## When to use it
-
-Use this when request state may be partially accepted, rolled back or
-checkpointed, especially during speculative verification, or as a small attention
-reference. It does not describe recurrent state or every attention variant. Measure
-paging against contiguous state for single-request workloads; it pays off with
-variable-length concurrent state, prefix sharing or branches.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## How it works
 
@@ -27,10 +20,6 @@ score_i = dot(query, key_i) * scale       default scale = 1 / sqrt(K)
 weight_i = exp(score_i - max(score)) / sum_j exp(score_j - max(score))
 output[c] = sum_i weight_i * value_i[c]   for c in 0..V-1
 ```
-
-`include_pending=True` is not a per-query causal mask: an earlier query in a
-verification block must see only its own prefix, or use a backend with an
-explicit mask.
 
 `rope_table(rope, head_dim, max_position_embeddings, sequence_length)` ([rope_table.py](code/rope_table.py)) gives the
 rotary frequencies from the model's `config.json`: the inverse frequency of each rotated pair (`rotary_dim(rope,
@@ -99,17 +88,8 @@ The engine rolls back provisional KV on failure or cancellation and commits only
 all layers succeed. Map acceptance to the session's committed cursor; a produced token need
 not have its own KV row yet, so keep the engine's decode convention.
 
-Prefix tokens describe state **already materialized** in KV. A full prompt hit
-supplies no next-token logits or other model state: recompute the last position,
-look up an earlier prefix, or retain those results under a compatible identity.
-The identity must name weights, layer, adapter, positional conventions and KV
-representation (including the codec for encoded pages). A prompt cache verifies hits by
-tokens, never KV values, so an incomplete identity silently reuses wrong state.
-
-On a GPU, a speculative round can keep the KV frontier on the device: verify
-writes K+1 rows at `frontier..frontier+K`, acceptance advances the frontier by
-`n_accepted` without a host read, and the next round overwrites rejected rows.
-See [device-speculative-round](../../speculation/device-speculative-round/README.md).
+A captured round keeps the KV frontier on the device:
+[device-speculative-round](../../speculation/device-speculative-round/README.md).
 
 ## On the device
 
@@ -130,13 +110,8 @@ page table, copy-on-write forks, and these page types:
 or its defaults) writes a step's keys and values in one launch with the same
 codes and scales, and torch writes them where it does not build.
 
-nvfp4 is a long-context option (model-template's `kv: nvfp4`, opt-in). Measured on
-an RTX 5090 against fp8:row:
-
-nvfp4 is a long-context option (model-template's `kv: nvfp4`, opt-in). On an RTX 5090 against fp8:row it gives about
-1.45x the context and 41% less KV memory with decode at par, slower prompts from 30K up (a 27B hybrid's TTFT +17% at
-30K, +27% at 60K and +35% at 100K; a dense 33B's +23% at 30K), and drift within the speed gate, the dense model's
-long-prompt p99 near its limit (4.1 against 4.0).
+nvfp4 is a long-context option (model-template's `kv: nvfp4`, opt-in). Against fp8:row its drift stays within the speed
+gate, a dense 33B model's long-prompt p99 near its limit (4.1 against 4.0).
 
 **Captured decode rounds** bind a sequence to a round slot (`rounds:kv_cache`):
 
@@ -239,12 +214,10 @@ output in one launch of the kernel's own (`sigmoid_gate`). The bits are the norm
 
 ### Low-precision prompt chunks
 
-The attention plugins' option `prompt_precision` (default `16-bit`) reads prompt
-chunks in low precision for quality mode speed: `int8` (INT8 queries times smoothed
-INT8 keys, P V in 16 bits), `int8-fp8` (and P V in FP8) or `fp4-fp8` (MXFP4 queries
-and keys). The arithmetic is [low_precision.py](code/low_precision.py)'s, after
-SageAttention2 (Zhang et al., ICML 2025, arXiv 2411.10958) and, for FP4,
-SageAttention3 (arXiv 2505.11594):
+The attention plugins' option `prompt_precision` (default `16-bit`) reads prompt chunks in low precision for quality
+mode speed: `int8` (INT8 queries times smoothed INT8 keys, P V in 16 bits), `int8-fp8` (and P V in FP8), `fp4-fp8`
+(MXFP4 queries and keys) or `fp8-fp8` (the codes FP8 pages store, multiplied as they are; below). The arithmetic is
+[low_precision.py](code/low_precision.py)'s:
 
 - positions go in groups of 64 from position 0;
 - a group a row sees wholly takes the row's queries at their own scale times the
@@ -253,6 +226,12 @@ SageAttention3 (arXiv 2505.11594):
 - probabilities times 448 and the group's values per channel as E4M3, summed per
   group in FP32;
 - the group holding the row's own position stays in 16 bits.
+
+`fp8-fp8` is the fast one on long prompts, where a chunk's attention reads the whole
+context again. It takes FP8 pages (`fp8`, `fp8:row`) with 64- or 128-wide heads and
+converts nothing: the stored keys and values go to the FP8 tensor cores, each query as
+two FP8 terms, and every group, the row's own included, has its probabilities relative
+to its own largest. A call with fresh 16-bit rows (`fresh_mib`) keeps the 16-bit reader.
 
 So a prompt row's bits follow its own position only: not where its chunk starts,
 the chunk's length or the prompt's (row-exact, as the 16-bit prompt reader).
@@ -272,7 +251,7 @@ the chunk's length or the prompt's (row-exact, as the 16-bit prompt reader).
   stated mode included), and with `prompt_reader: decode`, whose prompt rows are
   decode rows.
 - **Facts:** `prompt_precision` (what is asked) and `prompt_precision_pools` (per
-  pool kind and head width: `low-prefill`, or why the 16-bit reader reads it).
+  pool kind and head width: `low-prefill` or `cuda-low-prefill`, or why the 16-bit reader reads it).
 
 The plugin's `facts()` report `kv_bytes_per_token`: the device bytes one token's
 slot takes in every page tensor of the pools the plugin made (keys, values and an
@@ -300,23 +279,8 @@ assert len(state.committed) == 1
 assert state.attend((0.0, 0.0)) == (2.0,)
 ```
 
-## Adapting it
-
-Preserve causal indexing, the accepted prefix and the separation of logical
-visibility from physical lifetime: a rewind and a completion fence are different
-facts. Paged or compressed storage can replace lists and fused attention can
-replace the formula, with representation, masks, scaling and arithmetic explicit
-and freshly checked. Tie graph bindings to the storage owner and physical address;
-a page id alone is insufficient.
-[Draft verification](../../speculation/mtp-decode/README.md) supplies an accepted count and
-[checkpoint storage](../../memory/checkpoint-storage/README.md) can retain a committed image
-once its reads settle.
-
-## Costs and validation
-
-Host work is `O(N * (K + V))` for `N` visible rows.
+## Validation
 
 Host fixtures (`tests/test_techniques.py`) cover the Python transaction, and the
 plugin's tests the device pool and its attention. None qualify GPU fences,
-complete-model equivalence or throughput. The paged design follows
-[PagedAttention](https://arxiv.org/abs/2309.06180).
+complete-model equivalence or throughput.

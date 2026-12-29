@@ -7,10 +7,8 @@ for 4-bit activations, INT8 for 8-bit ones), in crit's declared integer order. E
 is exact on any processor; the FP32 step is declared (block b to lane b % 16, `lane = fma(sum, weight scale *
 activation scale, lane)` with the product rounded, the halving tree over 16 lanes, times post).
 
-**Why it exists.** The decode rows, the prompt GEMM and crit's CPU rows (`host_int.h`: AVX-512 VNNI, AVX2, scalar)
-give the same bits for every output. A CPU expert tier, a device expert cache and the prompt path can split an expert's
-work any way, and move experts between tiers while serving, without changing a token: what crit's repeatability,
-request-history and honesty gates ask, at integer speed on every processor.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 
@@ -36,7 +34,7 @@ ib.gemm(table, ib.gemm_jobs([(0, first, count)], dev), max_rows, max_count, valu
 ib.gemm_staged(table, ib.gemm_jobs([(0, first, count)], dev), max_rows, max_count, values, scales, 32, out)   # the same bits
 codes, bytes_ = ib.quantize_nvfp4(x, global_scale, tiled=False)    # x FP32 or BF16: quantize_e2m1x2's values as NVFP4
 ib.gemm_native(table, ib.gemm_jobs([(0, first, count)], dev), max_rows, max_count, codes, bytes_, global_scale, out,
-               col_scale=None, tiled=0)   # not the declared order; out FP32 or BF16; tiled: ib.TILED_ACTS | ib.TILED_WEIGHTS
+               col_scale=None, tiled=0, row_scale=None)   # not the declared order; out FP32 or BF16; tiled: ib.TILED_ACTS | ib.TILED_WEIGHTS
 h = ib.swiglu(gate_up)
 ```
 
@@ -161,7 +159,7 @@ the scale bytes row major or in cuBLASLt's 128 x 4 tiled layout. INT8 activation
   run kind::mxf4nvf4 block-scaled m16n8k64 MMAs. Persistent CTAs take tiles in `tile_of`'s grouped order, and the
   producer loads the next tile's first stages while the consumers store the last one.
 - **Epilogue.** Multiplies by post / global and, given `col_scale`, each column's factor (a stacked matrix's own inverse
-  global scale). BF16 outputs of whole tiles go through shared memory by TMA stores (`EPI` 1, the default; 2 alternates
+  global scale), and given `row_scale`, each token's (activations quantized under a scale a row). BF16 outputs of whole tiles go through shared memory by TMA stores (`EPI` 1, the default; 2 alternates
   two boxes); FP32 outputs, partial tiles and `EPI` 0 store from registers.
 - **Stream-K.** Launches with few tiles and a long K (tiles filling at most half the CTAs, 64 stages of K or more;
   `SPLIT` 2: the tiles past every launch's last whole wave) share the tiles out over the CTAs by k-iterations: each

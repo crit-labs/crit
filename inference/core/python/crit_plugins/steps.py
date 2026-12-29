@@ -27,7 +27,8 @@ order follows the row count, a recurrence's two prompt paths), the spans must no
 through its layers, a step a layer) says how many units a step ran (ran(..., units=)).
 
 Each chunk's span is a multiple of QUANTUM rows (few distinct shapes), at most the model's prefill chunk, and within
-`room` device bytes at `per_row` bytes a row where those are given.
+`room` device bytes, a step taking the `fixed` bytes it needs whatever its rows and `row` bytes for each (or `per_row`, the
+most a row took, alone), where those are given.
 
 On a host whose GPU watchdog resets a GPU after a long step (Windows' TDR, native or WSL: `limit`,
 crit_core.machine.step_time_limit(), which Steps.budget passes), no span is predicted to pass the limit, whether the
@@ -70,9 +71,11 @@ class StepBudget:
     """The rows of a prompt chunk by the position it starts at (the module's description)."""
 
     def __init__(self, chunk, prior=None, seconds=SECONDS, room=None, per_row=0.0, deepest=0, units=1,
-                 adaptive=True, limit=None):
+                 adaptive=True, limit=None, fixed=0.0, row=None):
         self.chunk, self.seconds, self.room = int(chunk), float(seconds), room
         self.per_row, self.deepest, self.units = float(per_row or 0.0), int(deepest), max(1, int(units))
+        # per_row alone is an upper bound, which the model plugins of packages made before `fixed` and `row` read
+        self.fixed, self.row = float(fixed or 0.0), self.per_row if row is None else float(row)
         self.adaptive = bool(adaptive)
         self.prior = None if prior is None else {k: float(prior[k]) for k in ("c", "a", "b")}
         self.costs = None if prior is None else dict(self.prior)
@@ -95,6 +98,17 @@ class StepBudget:
     def _form(self, rows, position):
         c = self.costs
         return c["c"] + c["a"] * rows + c["b"] * rows * (position + rows)
+
+    def bytes(self, rows):
+        """The device bytes a step that runs a chunk of `rows` rows takes; 0 without a calibration of them."""
+        return self.fixed + self.row * rows
+
+    def rows_in(self, nbytes):
+        """The rows whose step takes at most `nbytes` of the device; None without a calibration of them."""
+        if not self.per_row:
+            return None
+        left = nbytes - self.fixed   # `row` is 0 where a full chunk took no more than a short one
+        return max(0, int(left // self.row)) if self.row else self.chunk if left >= 0 else 0
 
     def ratio(self, position):
         """What the engine's steps at `position`'s depth took over what the form predicted: the depth's own, else the
@@ -157,7 +171,7 @@ class StepBudget:
 
     def _span(self, position):
         spans = list(range(self.chunk, QUANTUM, -QUANTUM)) + [min(self.chunk, QUANTUM)]   # longest first
-        roomy = [r for r in spans if self.room is None or self.per_row * r <= self.room] or spans[-1:]
+        roomy = [r for r in spans if self.room is None or self.bytes(r) <= self.room] or spans[-1:]
         within = [r for r in roomy if self.predicted(r, position) <= self.seconds]
         if within:
             return within[0]
@@ -193,7 +207,9 @@ class StepBudget:
     def observe(self, seconds):
         """Core: the step in flight took `seconds`. Where the budget adapts, the ratio of its deepest chunk's depth
         moves toward what the step took over what the form predicted for its chunks, and the spans are sized again;
-        a step past the bound is counted either way."""
+        a step past the bound is counted either way. A step of short chunks alone (a prompt's last tokens, under half
+        its depth's span) teaches no ratio, to the spans or to the guard: what it takes beside its rows (an allocation,
+        a path's first run) is many times its form and says nothing of a whole chunk's."""
         chunks, self._step = self._step, []
         if not chunks:
             return
@@ -201,7 +217,7 @@ class StepBudget:
         self.slowest = max(self.slowest, float(seconds))
         if seconds > self.seconds:
             self.over_bound += 1
-        if self.costs is None:
+        if self.costs is None or all(2 * r < self.rows(p) for r, p, _ in chunks):
             return
         units = max(u for _, _, u in chunks)
         whole = float(seconds) * self.units / units   # the step's chunks through every unit
@@ -233,7 +249,8 @@ class StepBudget:
                  "ratios": {b * BUCKET: round(r, 3) for b, r in sorted(self.ratios.items())},
                  "over_bound": self.over_bound, "slowest_seconds": round(self.slowest, 4),
                  **({"room_bytes": int(self.room)} if self.room is not None else {}),
-                 **({"row_bytes": int(self.per_row)} if self.per_row else {}),
+                 **({"row_bytes": int(self.row)} if self.per_row else {}),
+                 **({"fixed_bytes": int(self.fixed)} if self.fixed else {}),
                  **({} if self.units == 1 else {"units": self.units}),
                  **({} if self.limit is None else {"limit_seconds": self.limit, "guard_ratios": {b * BUCKET: round(r, 3) for b, r in sorted(self.seen.items())},
                                                    "guarded": self.guarded})}
@@ -253,14 +270,30 @@ def fit(timings, peaks):
     """The cost model of three timed prompt steps {(rows, position): seconds} (rows r1 < r2 at position 0, r2 at
     position p > 0) and their peaks {rows: bytes}: {c, a, b, m} (StepBudget's prior: seconds = c + a * rows + b *
     rows * (position + rows); m the most bytes a row took), each rounded to four significant figures so a recorded
-    decision reads back as it was written."""
+    decision reads back as it was written. Peaks of two row counts that show a part a step takes whatever its rows
+    (a workspace) give it as `f`, with `r` the bytes of a further row: a short step's bytes a row (m), carried to a
+    full chunk, are several times what the chunk takes."""
     (r1, _), (r2, _), (_, p) = sorted(timings, key=lambda k: (k[1], k[0]))
     t1, t2, t3 = timings[(r1, 0)], timings[(r2, 0)], timings[(r2, p)]
     b = max(0.0, (t3 - t2) / (r2 * p))
     a = max(0.0, (t2 - t1) / (r2 - r1) - b * (r1 + r2))
     c = max(0.0, t1 - a * r1 - b * r1 * r1)
     m = max(v / r for r, v in peaks.items()) if peaks else 0.0
-    return {k: float(f"{v:.4g}") for k, v in {"c": c, "a": a, "b": b, "m": m}.items()}
+    found = {"c": c, "a": a, "b": b, "m": m}
+    if len(peaks) > 1:
+        (few, least), (many, most) = min(peaks.items()), max(peaks.items())
+        row = max(0.0, (most - least) / (many - few))
+        fixed = least - row * few
+        if fixed > 0:
+            found.update(f=fixed, r=row)
+    return {k: float(f"{v:.4g}") for k, v in found.items()}
+
+
+def bytes_of(costs):
+    """The device bytes a calibration's costs (fit) give a step, as StepBudget takes them: {per_row, fixed, row}. Costs
+    without the fixed part (a record from before crit measured it) have every row at the most a row took."""
+    fixed, row = (costs["f"], costs["r"]) if "f" in costs else (0.0, costs["m"])
+    return {"per_row": costs["m"], "fixed": fixed, "row": row}
 
 
 def repeated(run, most=8, within=0.1):
@@ -282,9 +315,11 @@ def chosen_chunk(costs, most, memory=None, room=None):
     bytes and CHUNK_ROOM of its free `room`; the shortest where none is. A step's fixed part (its launches, the host's
     work between them) is paid once a chunk, so the longest chunk that fits prefills fastest."""
     chunks = [c for c in CHUNKS if c <= most] or [int(most)]
+    held = bytes_of(costs)
+    taken = {c: held["fixed"] + held["row"] * c for c in chunks}
     fits = [c for c in chunks if costs["c"] + costs["a"] * c + costs["b"] * c * c <= STALL
-            and (memory is None or costs["m"] * c <= CHUNK_SHARE * memory)
-            and (room is None or costs["m"] * c <= CHUNK_ROOM * room)]
+            and (memory is None or taken[c] <= CHUNK_SHARE * memory)
+            and (room is None or taken[c] <= CHUNK_ROOM * room)]
     return max(fits, default=chunks[0])
 
 
@@ -395,8 +430,8 @@ class Steps:
         costs = decisions.settle(plugin, "spans", key=key, measure=measure, decide=decide)
         if chosen:
             chunk = int(costs["chunk"])
-        return self.budget(chunk, prior=costs, seconds=self.seconds(seconds), room=room, per_row=costs["m"],
-                           deepest=deepest, units=units, adaptive=adaptive)
+        return self.budget(chunk, prior=costs, seconds=self.seconds(seconds), room=room, deepest=deepest,
+                           units=units, adaptive=adaptive, **bytes_of(costs))
 
     def budget(self, chunk, **options):
         """A prompt-step budget of the engine (StepBudget), its `limit` this host's GPU watchdog's where the model

@@ -55,7 +55,10 @@ needs one, with evict() for the kept sequences' and then unmark() for the open o
 room for takes the kept sequences', least recently used first, and is refused when none is left.
 
 A request that does not allow the cache (Eval's timed requests, StepRequest.prompt_cache false) reuses nothing, marks
-nothing and is not kept: it runs as on an engine without a cache. The last prompt token is never reused: its row gives
+nothing and is not kept: it runs as on an engine without a cache. One that is answered in several generations (a
+thinking budget ends the first and the reply continues) says KEEP instead of false: its first generation reuses
+nothing either, and is marked and kept, so that the next one goes on from it and does not prefill the prompt again.
+The last prompt token is never reused: its row gives
 the first output token. Kept sequences leave least recently used first, past `entries` of them or `tokens` positions,
 and on evict(), which a model calls when its admission runs short of pages and which a pool that offers
 on_exhausted(callback) calls itself before it refuses a page; a kept sequence that a newer one extends leaves too.
@@ -86,6 +89,21 @@ tier_take), every state pool its states (tier_views), and none may be a sliding 
 """
 from collections import OrderedDict
 import time
+
+
+
+class _Keep:
+    """KEEP: false for whoever asks only whether a request may be served from the cache."""
+    __slots__ = ()
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "KEEP"
+
+
+KEEP = _Keep()   # open()'s allow, StepRequest.prompt_cache: reuse nothing, and keep the sequence for what continues it
 
 IDLE_S = 60.0   # a kept sequence no prompt reused for this long is idle: it gives its memory first
 
@@ -176,7 +194,7 @@ class PromptCache:
     # -- a request's sequence --------------------------------------------------------------------------------------------
     def open(self, sequence, prompt, allow=True):
         """Opens `sequence` in every pool, from the kept sequence that shares the longest reusable prefix with `prompt`
-        when the request allows it. Returns the prefix reused: the positions the pools already hold for it."""
+        when the request allows it (KEEP: none, and the sequence is kept as an allowed one's). Returns the prefix reused: the positions the pools already hold for it."""
         prompt = list(prompt)
         self.running.add(sequence)
         if self.tiers is not None:
@@ -202,9 +220,9 @@ class PromptCache:
         if found is None:
             for pool in self.pools + self.states:
                 pool.open(sequence)
-            if allow:
+            if allow or allow is KEEP:
                 self.live[sequence], self.lengths[sequence] = {}, len(prompt)
-                self.counted["misses"] += 1
+                self.counted["misses"] += bool(allow)
             return 0
         entry, length, source, payload, mark = found
         for pool in self.pools:

@@ -7,10 +7,8 @@ m16n8k32 with a zero accumulator (weights the A operand, tokens B, crit's fragme
 fma(block sum, weight scale * activation scale, lane)` with the product rounded, the halving tree over 16 lanes, times
 post.
 
-**Why it exists.** A decode kernel shaped for 1-8 tokens and a prompt GEMM usually sum in different orders, so a token's
-logits depend on whether it was decoded, verified in a speculative round or prefilled. crit's honesty, request-history
-and prompt-cache gates compare exactly that. Here `rows` (decode) and `gemm` (prompt) give the same bits for every
-output, and an output depends only on its own row and token, never on the job's other tokens.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 

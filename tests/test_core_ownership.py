@@ -18,6 +18,7 @@ fails, and so does an entry that no longer applies, so the entry leaves with its
 import ast
 import builtins
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -67,9 +68,13 @@ def relative(path):
 
 
 def sources():
-    """crit's Python source outside the tests."""
-    return sorted(f for f in ROOT.rglob("*.py")
-                  if not SKIP & set(f.relative_to(ROOT).parts[:-1]) and not f.name.startswith("test_"))
+    """crit's Python source outside the tests. A skipped folder is never entered: tests running beside this one create
+    and delete their files under build/, and a folder that goes while it is listed is an error."""
+    found = []
+    for folder, folders, files in os.walk(ROOT):
+        folders[:] = [name for name in folders if name not in SKIP]
+        found += [Path(folder) / name for name in files if name.endswith(".py") and not name.startswith("test_")]
+    return sorted(found)
 
 
 def literal(node):

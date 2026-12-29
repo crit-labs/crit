@@ -2,6 +2,8 @@
 (configuration.engine, crit.run.external) and recorded like any candidate. The engine is support/external_server.py,
 a tiny OpenAI-compatible server started by the launch command; it starts a child process of its own, so every test
 also checks that crit stops the engine's whole process tree."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,7 @@ from unittest.mock import patch
 from test_run_measure import MeasureFixture
 from support.serve import RECIPE
 from crit.process.ownership import process_identity
-from crit.run import ablate, evaluation, external, measure, served
+from crit.run import ablate, cli, evaluation, external, measure, served
 from crit.run.records import read_json
 
 SERVER = Path(__file__).resolve().parent / "support" / "external_server.py"
@@ -96,18 +98,21 @@ class ExternalCandidateTests(ExternalFixture, unittest.TestCase):
         server = int(self.started()["server"][-1])
         self.assertNotEqual(server, os.getpid())
 
-    def test_eval_measures_the_engine_over_its_url_and_starts_it_again_at_another_context(self):
+    def evaluated(self, *extra):
+        """An external candidate whose serve --check passed, and Eval data its replies can be measured on."""
         import crit_eval
         sys.path.append(str(Path(crit_eval.__file__).resolve().parents[1] / "tests"))
         from test_eval_server import Text, write_data
         from crit_eval.run import chat
         from crit_eval.quality import prepare
-        for patcher in (patch.object(chat, "load_text", lambda model, chat_template=None: Text()),
+        for patcher in (patch("crit_eval.run.runner.model_description", lambda model: None),
+                        patch("crit_eval.limits.schemes.declares_activations", lambda model: False),
+                        patch.object(chat, "load_text", lambda model, chat_template=None: Text()),
                         patch.object(chat, "ids_by_bytes",
                                      lambda tokenizer: {chr(i).encode(): i for i in range(1, 0xD800) if i != 0xFFFD})):
             patcher.start()
             self.addCleanup(patcher.stop)
-        candidate = self.external(render="text", checks=False)
+        candidate = self.external(render="text", checks=False, extra=extra)
         self.serve_checked(candidate)   # Eval starts after a passed serve --check (crit.run.state)
         data = self.root / "eval-data"
         data.mkdir()
@@ -116,6 +121,53 @@ class ExternalCandidateTests(ExternalFixture, unittest.TestCase):
         prepared["model"] = prepare.model_identity(self.model)
         prepared["speed"] = [case for case in prepared["speed"] if not case["tools"]]
         (data / "prepared.json").write_text(json.dumps(prepared))
+        return candidate, data, prepared
+
+    def test_an_engine_without_the_scoring_call_is_measured_for_speed_without_the_reference(self):
+        candidate, data, _ = self.evaluated()
+        self.asks_for_scores()
+        with patch("crit_eval.quality.reference.score_data", side_effect=AssertionError("the reference scored")):
+            measured = evaluation.evaluate(self.store, self.run_id, candidate, data, ("speed", "quality"))
+        self.assertTrue(measured["status"]["speed_only"])
+        result = read_json(self.directory / measured["result"]["path"])
+        self.assertEqual((result["quality"]["status"], result["quality"]["speed_only"]), ("unsupported", True))
+        self.assertEqual(len(self.started()["server"]), 1, "the engine asked is the engine measured")
+        self.assert_tree_gone()
+
+    def test_an_engine_with_the_scoring_call_is_stopped_while_the_reference_scores(self):
+        candidate, data, _ = self.evaluated("--scores")
+        self.asks_for_scores()
+
+        def scored(*_):
+            self.assert_tree_gone()
+            raise ValueError("the reference began")
+        with patch("crit_eval.quality.reference.score_data", side_effect=scored), \
+                patch("crit_eval.quality.packages.source", return_value=None), \
+                self.assertRaisesRegex(ValueError, "the reference began"):
+            evaluation.evaluate(self.store, self.run_id, candidate, data, ("speed", "quality"))
+        self.assertEqual(len(self.started()["server"]), 1)
+
+    def test_a_server_eval_cannot_measure_ends_crit_run_eval_in_one_line(self):
+        candidate, data, _ = self.evaluated("--no-usage")
+        out, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = cli.main(["--root", str(self.store.root), "--id", self.run_id, "eval",
+                             "--candidate", candidate, "--data", str(data), "--only", "speed"])
+        self.assertEqual(code, 1, errors.getvalue())
+        self.assertNotIn("Traceback", out.getvalue() + errors.getvalue())
+        (line,) = [text for text in errors.getvalue().splitlines() if text.startswith("ERROR: ")]
+        self.assertEqual(errors.getvalue().splitlines()[-1], line)
+        self.assertIn("streamed no usage: it must support stream_options.include_usage", line)
+        self.assertIn("--resume", line)
+        self.assert_tree_gone()
+
+    def asks_for_scores(self):
+        from crit_eval.run import chat
+        if not hasattr(chat.ChatEngine, "_scores"):
+            self.skipTest("this crit-eval takes every server to score (it asks from 0.10.6 on)")
+
+    def test_eval_measures_the_engine_over_its_url_and_starts_it_again_at_another_context(self):
+        candidate, data, prepared = self.evaluated()
         measured = evaluation.evaluate(self.store, self.run_id, candidate, data, ("speed",))
         result = read_json(self.directory / measured["result"]["path"])
         self.assertEqual(result["server"], f"external {self.run_id}/{candidate}")

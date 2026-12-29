@@ -188,12 +188,13 @@ class GgufRoutes:
         tokens, top = ids.shape
         routes = tokens * top
         gate_up, down = self._views(layer, store)
-        # A route to no expert (id -1) reads store slot 0 and combine() leaves it out. Slot 0 itself, not expert 0's
-        # slot: slots[0] is -1 where expert 0 has no slot, and the gathered gemv reads any slot it is given, -1 too (an
-        # illegal address before the store). A real route keeps its own lookup.
+        # A route to no expert (id -1) and one the CPU tier computes (slot -2) read store slot 0: combine() leaves the
+        # one out, and the tier's rows replace the other's. Slot 0 itself, not expert 0's slot: slots[0] is -1 where
+        # expert 0 has no slot, and the gathered gemv reads any slot it is given (an illegal address before the
+        # store). Every other route keeps its own lookup.
         flat = ids.reshape(-1).to(torch.long)
         found = slots.to(torch.long)[flat.clamp(min=0)]
-        slot = torch.where(flat >= 0, found, torch.zeros_like(found)).to(torch.int32).contiguous()
+        slot = torch.where((flat >= 0) & (found != -2), found, torch.zeros_like(found)).to(torch.int32).contiguous()
         xr = x.to(torch.bfloat16).repeat_interleave(top, dim=0)
         if routes <= DECODE_ROUTES or torch.cuda.is_current_stream_capturing():
             # Decode rows (a round's columns): the gathered gemv, the kernel's MAX_ROWS routes a call.

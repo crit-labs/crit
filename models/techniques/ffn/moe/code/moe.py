@@ -58,7 +58,11 @@ class MoE:
     up and down matrices, or fused [experts] tensors), and the shared expert where the checkpoint has one (gated by
     sigmoid of its own projection where it stores that gate). The experts plugin may hold the experts anywhere
     (expert-offload: device, host memory or a file): with `experts:offload` the model plans no device bytes for them
-    and calls begin() before the loads and open() after its pools."""
+    and calls begin() before the loads and open() after its pools.
+
+    Experts of a latent width (the layout's expert_hidden) read the row through `pre_expert_proj` and their weighted
+    sum returns through `post_expert_proj`, where the layer stores the two; the router and the shared expert read the
+    row itself."""
 
     def __init__(self, model, layer, prefix, spec):
         m = self.m = model
@@ -75,6 +79,11 @@ class MoE:
                 self.shared = SwiGLU(m, layer, prefix + name, {})
         if m.matrices.has(prefix + "shared_expert_gate"):
             self.shared_gate = m.matrices.load([prefix + "shared_expert_gate"], "shared_gate")
+        latent = [m.matrices.load([prefix + name], role) if m.matrices.has(prefix + name) else None
+                  for name, role in (("pre_expert_proj", "latent_in"), ("post_expert_proj", "latent_out"))]
+        if (latent[0] is None) != (latent[1] is None):
+            raise ValueError(f"model-template: {prefix} stores one of pre_expert_proj and post_expert_proj")
+        self.latent_in, self.latent_out = latent
         self.prefix = self.experts_prefix(prefix, spec)
         # A gate_up stack that keeps each gate row beside its up row (the spec's gate_up: interleaved)
         self.interleaved = spec.get("gate_up") == "interleaved"
@@ -155,7 +164,8 @@ class MoE:
         fused = self.prefix + "gate_up_proj"
         if fused in m.ck:
             gate_up, down = m.ck.get(fused, device), m.ck.get(self.prefix + "down_proj", device)
-            if gate_up.shape[1] == m.hidden != gate_up.shape[2]:   # stored [experts][hidden][2 * inter]: transposed
+            width = m.expert_hidden
+            if gate_up.shape[1] == width != gate_up.shape[2]:   # stored [experts][width][2 * inter]: transposed
                 gate_up, down = gate_up.transpose(1, 2), down.transpose(1, 2)
             # A draft layer's 16-bit stacks beside experts the slot holds in a format they re-encode to (nvfp4,
             # fp8:channel): re-encoded, as a draft layer's experts stored one matrix apart are (the stored target
@@ -250,7 +260,10 @@ class MoE:
         m = self.m
         shared, gate = (None, None) if self.shared is None else ctx.beside(self.shared_rows, h, ctx)
         ids, weights = self.routes(ctx.mm(h, self.router), h.dtype)
-        routed = self.routed(h, ids, weights, ctx)
+        if self.latent_in is None:
+            routed = self.routed(h, ids, weights, ctx)
+        else:
+            routed = ctx.mm(self.routed(ctx.mm(h, self.latent_in), ids, weights, ctx).to(h.dtype), self.latent_out)
         if shared is None:
             return routed.to(h.dtype)
         return m.norms.gated_add(routed, shared, gate, "none" if gate is None else "sigmoid", out_dtype=h.dtype)

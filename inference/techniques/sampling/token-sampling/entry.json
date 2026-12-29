@@ -42,6 +42,45 @@
       "The fast-path candidate cap"
     ]
   },
+  "symptoms": [
+    "slow-sampling",
+    "weak-speculation",
+    "gpu-waits-for-cpu",
+    "output-varies"
+  ],
+  "sources": [
+    {
+      "title": "Fast Inference from Transformers via Speculative Decoding",
+      "url": "https://arxiv.org/abs/2211.17192",
+      "for": "accepting sampled drafts without changing the distribution"
+    },
+    {
+      "title": "Accelerating Large Language Model Decoding with Speculative Sampling",
+      "url": "https://arxiv.org/abs/2302.01318",
+      "for": "the same rule, found independently"
+    },
+    {
+      "title": "Block Verification Accelerates Speculative Decoding",
+      "url": "https://arxiv.org/abs/2403.10444",
+      "for": "deciding on a block of drafts at once"
+    },
+    {
+      "title": "The Curious Case of Neural Text Degeneration",
+      "url": "https://arxiv.org/abs/1904.09751",
+      "for": "top-p"
+    },
+    {
+      "title": "Turning Up the Heat: Min-p Sampling for Creative and Coherent LLM Outputs",
+      "url": "https://arxiv.org/abs/2407.01082",
+      "for": "min-p"
+    },
+    {
+      "title": "Random123",
+      "url": "https://github.com/DEShawResearch/random123",
+      "for": "the counter-based Philox generator"
+    }
+  ],
+  "own_work": "draws keyed by output position and purpose",
   "path": "inference/techniques/sampling/token-sampling/README.md",
   "code_path": "inference/techniques/sampling/token-sampling/code",
   "code_files": [

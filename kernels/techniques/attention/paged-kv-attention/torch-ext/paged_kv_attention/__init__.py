@@ -63,7 +63,9 @@ KV head's query heads in tiles, the positions in groups of `group` from position
 through dot_scaled, where low_prompt() finds block-scaled FP4 tensor cores) and FP8 probabilities times FP8 values
 (pv "fp8", where the GPU multiplies FP8; "16": 16-bit), the group holding its own position in the queries' 16-bit
 type. SageAttention2's 8-bit method (arXiv 2411.10958); the arithmetic, host form and torch fallback are
-attention-state's code/low_precision.py (prompt_attention). A row's bits follow its own position only (row-exact):
+attention-state's code/low_precision.py (prompt_attention). qk "fp8" (structure "cuda-low-prefill", cuda_low.cu) is the
+fast one over FP8 pages: their stored codes go to the FP8 tensor cores as they are, the queries as two E4M3 terms,
+every group with the probabilities relative to its own largest. A row's bits follow its own position only (row-exact):
 not the chunk's start or length, not the prompt's length.
 
 Derived keys (derive=, a Derive): a layer that caches one row per position and KV head and uses it as both value and
@@ -966,7 +968,7 @@ def _cuda_lib(device, B=0, L=0, **variant):
     key = (str(device), tuple(sorted(dict(variant, B=B, L=L).items())))
     lib = _cuda_libs.get(key)
     if lib is None:
-        lib = _crit_cuda.library(device, B=B, L=L, **variant)
+        lib = _crit_cuda.library(device, B=B, L=L, Q=0, **variant)
         lib.crit_cw_plan.argtypes = [ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong,
                                      ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.POINTER(ctypes.c_int)]
         lib.crit_cw_plan.restype = ctypes.c_int
@@ -1904,9 +1906,10 @@ def prefill_rows(q, key_pages, value_pages, kind, tables, starts, counts, positi
 
 
 # -- low-precision prompt chunks (structure "low-prefill") ------------------------------------------------------------
-LOW_QK = {"int8": 8, "fp4": 4}
+LOW_QK = {"int8": 8, "fp4": 4, "fp8": 9}   # the tuning key's numbers
 LOW_PV = {"fp8": 8, "16": 16}
 LOW_GROUPS = (32, 64, 128)   # positions a group: the FP8 products' k-step needs 32 at least
+LOW_FP8_KINDS = ("fp8", "fp8:row")   # the page kinds whose codes qk "fp8" multiplies as they are stored
 
 
 def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
@@ -1914,7 +1917,8 @@ def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
     else why not, a sentence. The feature checks: a CUDA GPU of compute capability 8.0 or newer (INT8 tensor cores);
     pv "fp8" where the GPU multiplies FP8 (8.9 on); qk "fp4" where it multiplies block-scaled FP4 (10.0 on: elsewhere
     Triton's dot_scaled emulates it in BF16, slower than the 8-bit form beside it). Heads of one width, a power of two
-    from 32 to 256, 16-bit queries."""
+    from 32 to 256, 16-bit queries. qk "fp8" (the CUDA tile of cuda_low.cu) multiplies the codes FP8 pages store: those
+    page kinds, pv "fp8", groups of 64, 64- or 128-wide heads and BF16 queries."""
     if qk not in LOW_QK or pv not in LOW_PV:
         return f"qk is {' or '.join(LOW_QK)} and pv {' or '.join(LOW_PV)}, not {qk!r} and {pv!r}"
     if group not in LOW_GROUPS:
@@ -1925,6 +1929,11 @@ def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
         return "low-precision prompt chunks read keys and values of one width, a power of two from 32 to 256"
     if dtype not in (torch.bfloat16, torch.float16):
         return "low-precision prompt chunks take 16-bit queries"
+    if qk == "fp8":
+        if kind not in LOW_FP8_KINDS or pv != "fp8" or group != 64:
+            return f"qk fp8 multiplies the codes of {' and '.join(LOW_FP8_KINDS)} pages, with pv fp8 and groups of 64"
+        if head_dim not in (64, 128) or dtype != torch.bfloat16:
+            return "qk fp8 takes 64- or 128-wide heads and BF16 queries"
     device = torch.device(device)
     if device.type != "cuda" or not torch.cuda.is_available():
         return "low-precision prompt chunks run on CUDA GPUs (elsewhere: attention-state's torch form)"
@@ -1933,6 +1942,8 @@ def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
         return "INT8 tensor cores need compute capability 8.0 or newer"
     if pv == "fp8" and not _hardware_fp8(device):
         return "FP8 P V needs FP8 tensor cores (compute capability 8.9 or newer): pv 16"
+    if qk == "fp8" and not _hardware_fp8(device):
+        return "FP8 Q K^T needs FP8 tensor cores (compute capability 8.9 or newer): qk int8"
     if qk == "fp4" and capability[0] < 10:
         return "FP4 queries and keys need block-scaled FP4 tensor cores (compute capability 10.0 or newer): qk int8"
     return None
@@ -1943,8 +1954,8 @@ def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="i
                 fresh=None, sinks=None):
     """A prompt chunk of one sequence as prefill() takes it (q [T][heads][dim] at positions position.., an int or a
     one-element int64 device tensor; table [pages] int32; fresh (keys, values) or (keys, values, first); sinks; out
-    and lse), in low precision (the module's "Low-precision prompt chunks"): qk "int8" or "fp4", pv "fp8" or "16",
-    `group` positions a group (32, 64 or 128: the arithmetic's own, not a knob). No sliding window, distance bias or
+    and lse), in low precision (the module's "Low-precision prompt chunks"): qk "int8", "fp4" or "fp8" (the stored FP8
+    codes as they are, structure "cuda-low-prefill"; no fresh rows), pv "fp8" or "16", `group` positions a group (32, 64 or 128: the arithmetic's own, not a knob). No sliding window, distance bias or
     derived keys (prefill serves those). ValueError where low_prompt() refuses the call."""
     k_kind = _check_kind(kind, key_scales)
     _check_sinks(sinks, q)
@@ -1958,6 +1969,11 @@ def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="i
         raise ValueError("query heads are a multiple of the KV heads")
     device = q.device
     out = torch.empty_like(q) if out is None else out
+    if qk == "fp8":
+        if fresh is not None:
+            raise ValueError("prefill_low: qk fp8 reads every position from the pages (no fresh rows)")
+        return _prefill_low_cuda(q, key_pages, value_pages, k_kind, table, position, page, key_scales, value_scales,
+                                 multipliers, scale, out, lse, sinks)
     kp, vp = _codes(key_pages, kind, device), _codes(value_pages, kind, device)
     ks = key_scales if key_scales is not None else _dummy(device)
     vs = value_scales if value_scales is not None else ks
@@ -1991,6 +2007,64 @@ def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="i
                _knobs("low-prefill", key, T), _low_smaller, LOW_FITTED,
                (tuple(sorted(key.items())), fixed["LSE"], fixed["POS_T"], fixed["FRESH"], fixed["SINKS"], device.index),
                selected)
+    return out
+
+
+class _LowParams(ctypes.Structure):
+    """cuda_low.cu's LowParams, field for field."""
+    _fields_ = ([(n, ctypes.c_void_p) for n in ("q", "kp", "vp", "ks", "vs", "table", "first", "out", "lse", "sinks")]
+                + [(n, ctypes.c_longlong) for n in ("stride_qt", "stride_qh", "stride_ot", "stride_oh", "first0")]
+                + [(n, ctypes.c_int) for n in ("cols", "hq", "hkv", "page")]
+                + [(n, ctypes.c_float) for n in ("scale", "k_mult", "v_mult", "pad")])
+
+
+def _low_lib(device, k_kind, d):
+    """The library of cuda_low.cu's tile for a page kind and head width, compiled by the build on first use."""
+    key = ("low", str(device), k_kind, d)
+    lib = _cuda_libs.get(key)
+    if lib is None:
+        lib = _crit_cuda.library(device, T=0, KIND=k_kind, D=d, DV=d, W=0, S=0, VS=0, B=0, L=0, Q=1)
+        lib.crit_cl_launch.argtypes = [ctypes.POINTER(_LowParams), ctypes.c_void_p]
+        lib.crit_cl_launch.restype = ctypes.c_int
+        lib.crit_cl_error.argtypes, lib.crit_cl_error.restype = [ctypes.c_int], ctypes.c_char_p
+        if lib.crit_cl_params_size() != ctypes.sizeof(_LowParams):
+            raise RuntimeError("cuda_low.cu's LowParams and the package's _LowParams differ")
+        _cuda_libs[key] = lib
+    return lib
+
+
+def _prefill_low_cuda(q, key_pages, value_pages, k_kind, table, position, page, ks, vs, multipliers, scale, out, lse,
+                      sinks):
+    """prefill_low(..., qk="fp8", pv="fp8"): the chunk through cuda_low.cu's tile, each tile's positions in one range."""
+    T, hq, d = q.shape
+    device = q.device
+    _cuda_rows_ok(q, out)
+    if not _aligned16(key_pages, value_pages):
+        raise ValueError("cuda launches take pages 16-byte aligned")
+    table = _as(table, torch.int32)
+    P = _LowParams()
+    P.q, P.kp, P.vp, P.table, P.out = (t.data_ptr() for t in (q, key_pages, value_pages, table, out))
+    if ks is not None:
+        P.ks, P.vs = ks.data_ptr(), vs.data_ptr()
+    if torch.is_tensor(position):
+        position = _as(position, torch.int64)
+        P.first = position.data_ptr()
+    else:
+        P.first0 = int(position)
+    if lse is not None:
+        P.lse = lse.data_ptr()
+    if sinks is not None:
+        P.sinks = sinks.data_ptr()
+    P.stride_qt, P.stride_qh, P.stride_ot, P.stride_oh = q.stride(0), q.stride(1), out.stride(0), out.stride(1)
+    P.cols, P.hq, P.hkv, P.page = T, hq, key_pages.shape[-2], int(page)
+    P.scale = float(scale if scale is not None else d ** -0.5) * attention_softmax.LOG2E
+    P.k_mult, P.v_mult = float(multipliers[0]), float(multipliers[1])
+    lib = _low_lib(device, k_kind, d)
+    stream = torch.cuda.current_stream(device).cuda_stream
+    with torch.cuda.device(device):
+        err = lib.crit_cl_launch(ctypes.byref(P), ctypes.c_void_p(stream))
+    if err:
+        raise RuntimeError(f"paged-kv-attention cuda-low-prefill launch: {lib.crit_cl_error(err).decode()}")
     return out
 
 

@@ -10,8 +10,6 @@ plugin (`inference/techniques/experts/expert-offload`) loads it for its CPU tier
 - **Scatter**: after the stream's join, a second kernel copies the CPU's rows into the device part's route rows,
   where the device part's combine sums every route in route order. Where the CPU failed it writes NaN rows (never a
   silent partial sum) and the status word the caller checks.
-- **One post and one join a layer**: the next layer's input needs this layer's sum, so a decode step cannot join less
-  often. A layer with no CPU routes costs its post kernel and a join that passes at once.
 
 The payload is the CPU tier's InputLayout (expert-offload's `host_tier.h`): a header {count, tokens, route capacity, token capacity} (uint32),
 experts int32 [routes], token int32 [routes], x FP32 [tokens][hidden] and out FP32 [routes][hidden], each part
@@ -19,6 +17,9 @@ experts int32 [routes], token int32 [routes], x FP32 [tokens][hidden] and out FP
 whatever dtype carries it.
 
 It includes Core's `handoff_device.cuh` (`"host_include": true`: `crit_plugins.host.INCLUDE`).
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Interface
 

@@ -24,7 +24,7 @@
     },
     {
       "id": "gated-products",
-      "what": "the gated RMSNorm (rms_norm(x) * silu(z) or * sigmoid(z)) and the activation products silu(gate) * up, gelu(gate) * up (erf or tanh), x * sigmoid(gate), of separate, packed-halves or interleaved gate and up rows",
+      "what": "the gated RMSNorm (rms_norm(x) * silu(z) or * sigmoid(z), or rms_norm(x * silu(z))) and the activation products silu(gate) * up, gelu(gate) * up (erf or tanh), x * sigmoid(gate), relu(x) ** 2, of separate, packed-halves or interleaved gate and up rows",
       "reference": {
         "path": "inference/techniques/norms/fused-norms/code/rows.py",
         "symbol": "gated_rms_norm_rows, act_mul_rows"

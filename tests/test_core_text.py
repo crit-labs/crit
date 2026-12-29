@@ -23,7 +23,8 @@ from crit_core.files import CallableFiles, DirectoryFiles, MappingFiles  # noqa:
 from crit_core.model import ConfigError, load_model_config  # noqa: E402
 from crit_core.text import (ChatTemplate, ChatTemplates, GenerationConfig, IncrementalDetokenizer,  # noqa: E402
                             ModelTextError, StopMatcher, TemplateError, TextError, TextStream, TokenError, Tokenizer,
-                            legacy_eos_ids, load_model_text, openai_messages, template_sources)
+                            legacy_eos_ids, load_model_text, openai_messages, template_sources,
+                            thinking_off)
 from crit_core.text import detokenize as detokenize_module, stops as stops_module  # noqa: E402
 from crit_core.text.prompt_cache import PromptTokenCache  # noqa: E402
 from crit_core.text.loops import LoopDetector  # noqa: E402
@@ -326,6 +327,16 @@ class TokenizerTests(unittest.TestCase):
 
 
 class TemplateTests(unittest.TestCase):
+    def test_the_variables_that_turn_thinking_off_are_those_the_template_reads(self):
+        effort = "{% if reasoning_effort == 'no_think' %}</think>{% endif %}"
+        for source, expected in (("{{ messages }}", {}), ("{% if not enable_thinking %}</think>{% endif %}",
+                                                           {"enable_thinking": False}),
+                                 (effort, {"reasoning_effort": "no_think"}),
+                                 (effort.replace("no_think", "low"), {}),   # an effort without an off value
+                                 ("no_think {{ reasoning_effort }}", {})):  # template text, not a value it reads
+            with self.subTest(source=source):
+                self.assertEqual(thinking_off(source), expected)
+
     def test_tojson_keeps_key_order_and_non_ascii_and_passes_indent_and_separators(self):
         template = ChatTemplate("{{ value | tojson }}|{{ value | tojson(indent=2) }}|"
                                 "{{ value | tojson(separators=(',', ':')) }}|{{ value | tojson(sort_keys=true) }}")
@@ -644,6 +655,12 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(config.raw["custom_key"], {"kept": True})
         self.assertEqual(config.stop_token_ids, (1, 4))
         self.assertEqual(GenerationConfig().sampling_defaults(), {})
+
+    def test_a_top_k_of_minus_one_is_no_filter(self):
+        files = {top_k: mapping({"generation_config.json": {"top_k": top_k}}) for top_k in (-1, 0)}
+        self.assertEqual([GenerationConfig.from_files(f).sampling_defaults() for f in files.values()], [{"top_k": 0}] * 2)
+        with self.assertRaisesRegex(ModelTextError, "top_k must be an integer"):
+            GenerationConfig.from_files(mapping({"generation_config.json": {"top_k": -2}}))
 
     def test_without_generation_config_the_model_config_view_applies(self):
         files = mapping({"config.json": {"eos_token_id": None, "top_k": 20, "pad_token_id": None,

@@ -128,10 +128,15 @@ def parser():
     sub.add_argument("--drop", action="append", default=[], metavar="GLOB",
                      help="Remove these build-folder paths (intermediates) before packaging; repeatable")
     sub.add_argument("--no-package", action="store_true", help="Build and settle only")
+    unrecorded = dict(action="store_true", help="Leave out the record of what the engine's plugins time at load, "
+                      "which is made first where the package has none that answers for it (it loads the engine on the "
+                      "device)")
+    sub.add_argument("--no-decisions", **unrecorded)
     sub = subs.add_parser("package", help="Package a candidate's runnable files and manifest")
     sub.add_argument("--candidate", required=True)
     sub.add_argument("--source", type=Path, required=True)
     sub.add_argument("--record", type=Path, required=True, help="Recipe: build {toolchain, command[, dependencies]}")
+    sub.add_argument("--no-decisions", **unrecorded)
     sub = subs.add_parser("reserve", help="Consume an attempt before a launch")
     sub.add_argument("--candidate", help="Candidate owner; omit only for discovery")
     sub.add_argument("--operation", choices=("discovery", "build", "check", "benchmark"), required=True)
@@ -151,11 +156,13 @@ def parser():
                                        "run's model's scores of the fixed texts (scored once into the data)")
     sub.add_argument("--candidate", required=True)
     sub.add_argument("--data", type=Path, required=True, help="Eval data directory prepared from the run's model")
-    sub.add_argument("--only", action="append", choices=["speed", "quality", "speculative_match", "context", "heldout", "history", "followup"],
+    sub.add_argument("--only", action="append", choices=["speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "generality"],
                      help="Run only these Eval parts (repeatable); default all")
     sub.add_argument("--baseline", metavar="RESULT", help="Earlier Eval result to show KPI changes against: a "
                      "candidate's id (its newest completed Eval), a result's path in the run folder "
-                     "(candidates/ID/eval/ATTEMPT.json) or any other path")
+                     "(candidates/ID/eval/ATTEMPT.json) or any other path. A candidate of this run is also "
+                     "the engine a certified Eval's generality gate measures beside this one, by turns; without one "
+                     "the gate is unmeasured")
     sub.add_argument("--label")
     sub.add_argument("--seconds", type=float, help="Reservation length (default: to the segment's deadline; each "
                                                    "request is bounded by the rates the engine measured)")
@@ -419,7 +426,8 @@ def act(command, args):
         elif args.action == "recon":
             result = store.recon(args.id, args.force, args.drafter or (), args.data)
         elif args.action == "package":
-            result = store.package(args.id, args.candidate, args.source, payload)
+            from .recorded import package
+            result = package(store, args.id, args.candidate, args.source, payload, decisions=not args.no_decisions)
         elif args.action == "check" and args.from_eval:
             if args.record:
                 command.error("check takes --record or --from-eval, not both")
@@ -436,7 +444,8 @@ def act(command, args):
                              args.inputs)
         elif args.action == "build":
             from .build import build
-            result = build(store, args.id, args.candidate, payload, args.seconds, args.drop, not args.no_package)
+            result = build(store, args.id, args.candidate, payload, args.seconds, args.drop, not args.no_package,
+                           decisions=not args.no_decisions)
         elif args.action in {"check", "benchmark"}:
             result = store.append(args.id, args.candidate, args.action, payload)
             if args.action == "benchmark":
@@ -452,14 +461,15 @@ def act(command, args):
             for record in result:
                 warn_exploratory(store, args.id, args.candidate, record["benchmark_id"])
         elif args.action == "eval":
-            from .evaluation import baseline_result, evaluate, summary
+            from .evaluation import baseline_package, baseline_result, evaluate, summary
             result = evaluate(store, args.id, args.candidate, args.data, args.only,
                               baseline_result(store, args.id, args.baseline) if args.baseline else None,
                               args.seconds, args.label,
                               stage=args.stage if args.stage in (None, "full") else int(args.stage),
                               certify=args.certify,
                               budget_seconds=args.budget_minutes * 60 if args.budget_minutes else None,
-                              resume=args.resume, reuse=args.reuse)
+                              resume=args.resume, reuse=args.reuse,
+                              baseline_package=baseline_package(store, args.id, args.baseline) if args.baseline else None)
             for line in summary(store, args.id, result):
                 print(line, file=sys.stderr)
         elif args.action == "serve":

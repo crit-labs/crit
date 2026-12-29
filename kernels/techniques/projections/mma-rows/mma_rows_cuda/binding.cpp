@@ -320,6 +320,32 @@ void quantize_nvfp4(const torch::Tensor& x, double input_scale, torch::Tensor& c
            "quantize_nvfp4");
 }
 
+void quantize_nvfp4_rows(const torch::Tensor& x, torch::Tensor& codes, torch::Tensor& scales,
+                         torch::Tensor& row_scale) {
+  check_x(x, kAnyRows, "quantize_nvfp4_rows");
+  const int64_t m = x.size(0), k = x.size(1);
+  TORCH_CHECK(k % 16 == 0, "quantize_nvfp4_rows: K is a multiple of 16, not ", k);
+  TORCH_CHECK(codes.is_cuda() && codes.is_contiguous() && codes.element_size() == 1 && codes.numel() == m * (k / 2) &&
+                  aligned(codes, 8),
+              "quantize_nvfp4_rows: codes are contiguous bytes [rows][K / 2] on 8 bytes");
+  TORCH_CHECK(scales.is_cuda() && scales.is_contiguous() && scales.element_size() == 1 &&
+                  scales.numel() == ((m + 127) / 128) * 128 * ((k / 16 + 3) / 4) * 4,
+              "quantize_nvfp4_rows: scales are cuBLASLt's 128 x 4 tiles of [rows][K / 16] (rows padded to 128, blocks "
+              "to 4)");
+  TORCH_CHECK(row_scale.is_cuda() && row_scale.is_contiguous() && row_scale.scalar_type() == torch::kFloat32 &&
+                  row_scale.numel() == m,
+              "quantize_nvfp4_rows: row_scale is FP32 [rows]");
+  on_device(x, codes, "quantize_nvfp4_rows");
+  on_device(x, scales, "quantize_nvfp4_rows");
+  on_device(x, row_scale, "quantize_nvfp4_rows");
+  const c10::cuda::CUDAGuard guard(x.device());
+  check_ok(mr::enqueue_quantize_nvfp4_rows(x.data_ptr(), x.stride(0), static_cast<int>(m), static_cast<int>(k),
+                                           static_cast<std::uint8_t*>(codes.data_ptr()),
+                                           static_cast<std::uint8_t*>(scales.data_ptr()), row_scale.data_ptr<float>(),
+                                           at::cuda::getCurrentCUDAStream()),
+           "quantize_nvfp4_rows");
+}
+
 bool fp4_mma(const torch::Tensor& like) {
   TORCH_CHECK(like.is_cuda(), "fp4_mma: a CUDA tensor names the device");
   const c10::cuda::CUDAGuard guard(like.device());

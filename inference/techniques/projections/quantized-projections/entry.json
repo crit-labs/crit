@@ -5,7 +5,7 @@
   "implementation_status": "native_source",
   "implementation_scope": "Grouped integer reference, plus a row-scaled FP8 host codec and oracle; NVFP4 codec (E2M1 codes, E4M3 block-16 scales, FP32 divisor, adjacent packing) with an FP64 Python oracle and a scalar C++ batched projection that decodes each block once per batch; the host twin of a matched FP8 decode/prompt order (its activation quantizer, E8M0 scales, an FP64 projection); the projections slot's device form over stored BF16, FP8 and NVFP4 matrices through torch's scaled matmul and crit's kernels (W4A16 GEMVs, decoders, a fixed-tile GEMM, a tensor-core decode tile; built for the engine's device, tuned or with default knobs) with torch fallbacks, and draft-only re-encoding to NVFP4 or FP8 at load; every compute kernel comes from a library or crit's kernel library",
   "agent_guidance": {
-    "use_when": "Use or adapt the grouped-integer codec, the row-scaled FP8 codec or the NVFP4 codec as the host reference of a format",
+    "use_when": "Run stored BF16, FP8, MXFP8, NVFP4 or INT4 matrices on the GPU, with the arithmetic chosen apart for decode rows and prompt rows; or take the grouped-integer, row-scaled FP8 or NVFP4 codec as the host reference of a format",
     "avoid_when": "The artifact uses another block format or activation encoding; this is not a universal quantized tensor decoder",
     "provides": [
       "Symmetric group quantization with represented FP32 scales",
@@ -34,6 +34,50 @@
       "The device kernel that runs a format, chosen through Kernels"
     ]
   },
+  "symptoms": [
+    "format-not-supported",
+    "slow-prefill",
+    "slow-matmul",
+    "output-varies"
+  ],
+  "sources": [
+    {
+      "title": "FP8 Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2209.05433",
+      "for": "the 8-bit formats"
+    },
+    {
+      "title": "Microscaling Data Formats for Deep Learning",
+      "url": "https://arxiv.org/abs/2310.10537",
+      "for": "MXFP8's shared scales"
+    },
+    {
+      "title": "Introducing NVFP4 for Efficient and Accurate Low-Precision Inference",
+      "url": "https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/",
+      "for": "NVFP4"
+    },
+    {
+      "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+      "url": "https://arxiv.org/abs/2306.00978",
+      "for": "AWQ's 4-bit weights"
+    },
+    {
+      "title": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+      "url": "https://arxiv.org/abs/2210.17323",
+      "for": "GPTQ's 4-bit weights"
+    },
+    {
+      "title": "NVIDIA Model Optimizer",
+      "url": "https://github.com/NVIDIA/Model-Optimizer",
+      "for": "checkpoints with calibrated input scales"
+    },
+    {
+      "title": "Defeating Nondeterminism in LLM Inference",
+      "url": "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/",
+      "for": "results that do not depend on the batch"
+    }
+  ],
+  "own_work": "the choice of kernels by how closely rows must agree",
   "path": "inference/techniques/projections/quantized-projections/README.md",
   "code_path": "inference/techniques/projections/quantized-projections/code",
   "code_files": [

@@ -1,0 +1,73 @@
+{
+  "id": "token-sampling",
+  "category": "sampling",
+  "summary": "The sampling law, draft verification and log-probabilities on the GPU without a sort",
+  "agent_guidance": {
+    "use_when": "Tokens are chosen inside a recorded decode step, or sampled requests use drafts",
+    "avoid_when": "Decoding is greedy only, or host sampling already overlaps with GPU work",
+    "provides": [
+      "A fast path for greedy rows and top-k up to 64",
+      "The full vocabulary by digit searches",
+      "Predictions for verifying drafts",
+      "Log-probabilities and ranked alternatives"
+    ],
+    "engine_supplies": [
+      "FP32 logits",
+      "Each request's settings and token counts on the GPU",
+      "Scratch memory"
+    ],
+    "preserve": [
+      "The order of the steps and the tie rule",
+      "Penalties in FP64",
+      "Draws keyed by output position and purpose",
+      "The hand-over of rows the fast path cannot settle"
+    ],
+    "adapt": [
+      "Blocks a row for the full path",
+      "Inverse or race draws"
+    ]
+  },
+  "symptoms": [
+    "slow-sampling",
+    "gpu-waits-for-cpu",
+    "weak-speculation"
+  ],
+  "sources": [
+    {
+      "title": "Fast Inference from Transformers via Speculative Decoding",
+      "url": "https://arxiv.org/abs/2211.17192",
+      "for": "verifying sampled drafts"
+    },
+    {
+      "title": "Block Verification Accelerates Speculative Decoding",
+      "url": "https://arxiv.org/abs/2403.10444",
+      "for": "block verification"
+    },
+    {
+      "title": "The Curious Case of Neural Text Degeneration",
+      "url": "https://arxiv.org/abs/1904.09751",
+      "for": "top-p"
+    },
+    {
+      "title": "Turning Up the Heat: Min-p Sampling for Creative and Coherent LLM Outputs",
+      "url": "https://arxiv.org/abs/2407.01082",
+      "for": "min-p"
+    },
+    {
+      "title": "Random123",
+      "url": "https://github.com/DEShawResearch/random123",
+      "for": "the Philox generator"
+    }
+  ],
+  "own_work": "the fast path and the digit search for every boundary",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++",
+    "model": "Any model with logits on the GPU",
+    "workload": "Greedy and sampled requests, with or without drafts"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Against a host oracle, with first-token frequencies over thousands of seeds",
+    "performance": "RTX 5090, 248,077 tokens: about 15 us with top-k 20, about 3.5 ms on the full path"
+  }
+}

@@ -19,6 +19,7 @@ import re
 import time
 import uuid
 
+from crit_core import clock
 from crit_core.serving import IMAGES_CAPABILITY, TOOLS_CAPABILITY, TOP_LOGPROBS
 
 from .options import RequestError, parameter_name, template_variables, unknown_parameters
@@ -342,7 +343,7 @@ class Stream:
 
     def __init__(self, write, model, generate=False):
         self.write, self.model, self.generate = write, model, generate
-        self.started = time.perf_counter()
+        self.started = clock.now()
 
     def send(self, value):
         self.write(json.dumps(value).encode("utf-8") + b"\n")
@@ -359,7 +360,7 @@ class Stream:
     def finish(self, ran, telemetry=None):
         if ran.calls and not self.generate:
             self.send(chunk(self.model, "", tool_calls=[tool_call(call) for call in ran.calls]))
-        self.send(final(self.model, ran.finish, ran.measured, time.perf_counter() - self.started,
+        self.send(final(self.model, ran.finish, ran.measured, clock.now() - self.started,
                         response="" if self.generate else None, entries=ran.logprobs))
 
     def fail(self, message, code=None, status=500, request_id=None):

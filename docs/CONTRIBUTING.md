@@ -37,6 +37,9 @@ release is out, naming the version it shipped in.
 - Open an issue first for anything larger than a small fix, and link it from the pull request (`Closes #N`).
 - Show the evidence the [criteria](CONTRIBUTION_CRITERIA.md) ask for: the tests you ran with their output, and for
   speed changes the measurement before and after, with the GPU named.
+- A new technique or kernel comes with its page and its facts
+  ([writing a technique](../inference/README.md#writing-a-technique)). One proven in another engine is welcome with that
+  engine's measurements; it needs no crit engine of its own.
 - Issues labeled `bounty` that are assigned to someone are reserved for them; claims and pull requests from anyone
   else are closed.
 - Pull requests without evidence, or ones that change code only to touch it, are closed without review.
@@ -51,7 +54,7 @@ release is out, naming the version it shipped in.
 | `models/` | Model plugins: the core they extend (`core/model-template`, and `core/python`, crit-models), the model techniques (`techniques/`) and the finished model plugins (`cache/`) |
 | `kernels/` | Kernel inspection/retention, the `crit_kernels` package behind `crit kernels`, integration examples |
 | `eval/` | A pointer to [crit-eval](https://github.com/crit-labs/crit-eval), the evaluation suite's own repository |
-| `cli/` | The `crit` command, run records, engines of routes, process trees and runtime ownership |
+| `cli/` | The `crit` command, the technique library's checks, search and export, run records, engines of routes, process trees and runtime ownership |
 | `api/` | `crit serve`, the OpenAI-compatible API |
 | `mcp/` | `crit mcp`, the commands as MCP tools |
 | `smoke/` | `crit smoke`, the quick checks of a served engine |
@@ -157,7 +160,7 @@ and installs the wheel from a clean snapshot:
 mkdir -p build/package-source
 git archive HEAD | tar -x -C build/package-source
 python -B -c "import os; from setuptools.build_meta import build_sdist, build_wheel; os.chdir('build/package-source'); build_sdist('../dist'); build_wheel('../dist')"
-python -m pip install build/dist/crit-0.35.0-py3-none-any.whl
+python -m pip install build/dist/crit-0.36.0-py3-none-any.whl
 ```
 
 The `crit` wheel holds `crit`, `crit_api`, `crit_kernels`, `crit_mcp` and `crit_smoke`, and the library as package

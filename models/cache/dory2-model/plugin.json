@@ -1,0 +1,19 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "dory2-model",
+  "title": "The model plugin of Dory 2.0 checkpoints: a looped hybrid whose passes are conditioned",
+  "description": "Nemotron-Labs Dory 2.0: sublayers of one block each (gated DeltaProduct mixers with fewer key than value heads, attention without positions, relu^2 MLPs), the middle ones run n_recurrent_loops times over the same weights. Each pass's conditioning (a scale, a shift, a low-rank adapter and an output gate a sublayer) is folded into that pass's own copies of the sublayer's first and last matrix, so it costs no launch; a state update and a conditioned entry join the passes. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template) from the family's own pieces (techniques/dory2).",
+  "fills": ["model"],
+  "needs": [["model_type:dory2"]],
+  "requires": ["norms", "embeddings", "recurrence"],
+  "provides": ["draft:head", "draft:head-device", "captures:model", "taps:hidden-states"],
+  "devices": ["cuda", "cpu"],
+  "sources": {
+    "core": "../../core/model-template",
+    "dory2": "techniques/dory2/code"
+  },
+  "extends": "core",
+  "test_with": ["attention-state", "device-placement", "fused-norms", "greedy-head-drafter", "householder-recurrence",
+                "memory-table-rows", "projections-dense", "softmax-attention", "token-sampling", "torch-norms"],
+  "entry": "plugin.py:create"
+}

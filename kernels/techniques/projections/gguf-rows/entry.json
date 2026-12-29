@@ -1,0 +1,50 @@
+{
+  "id": "gguf-rows",
+  "category": "projections",
+  "summary": "Products straight from GGUF's block formats with activations in 8 bits, for decode, prompts and experts",
+  "agent_guidance": {
+    "use_when": "The model exists as GGUF or fits only in its low-bit formats",
+    "avoid_when": "The same model exists in NVFP4 or FP8, or activations must stay at 16 bits",
+    "provides": [
+      "24 block formats through one kernel family",
+      "Decode rows, prompt rows and routed experts with the same bits",
+      "A decoder to 16 bits"
+    ],
+    "engine_supplies": [
+      "Blocks as the file stores them, with their format",
+      "Addresses of the experts and which row goes to which"
+    ],
+    "preserve": [
+      "The formats' own scale arithmetic",
+      "NaN in a block kept in its row's result",
+      "Parts chosen from the shape"
+    ],
+    "adapt": [
+      "Tiles and splits",
+      "Decoding to 16 bits for long prompts"
+    ]
+  },
+  "symptoms": [
+    "format-not-supported",
+    "slow-decode",
+    "model-too-large"
+  ],
+  "sources": [
+    {
+      "title": "GGUF specification",
+      "url": "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md",
+      "for": "the file and its block formats"
+    }
+  ],
+  "own_work": "the summation order shared by all formats and row counts",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++",
+    "model": "A GGUF checkpoint in the listed formats",
+    "workload": "Decode rows, prompt chunks and experts"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Against the same order in PyTorch bit for bit, and a row's bits alone, batched and in a repeat",
+    "performance": "RTX 5090: one row reads 882 to 1,429 GB/s of weights by format"
+  }
+}
