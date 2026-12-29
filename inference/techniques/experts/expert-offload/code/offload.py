@@ -188,12 +188,14 @@ class ExpertOffload:
         # What the host has for the experts: its available memory (and a kept store's), less what the model's own
         # tables will hold there after this (begin(host_bytes)).
         host_bytes = max(0, int(host_bytes))
-        self.tier = choose_tier(total, free, int(device_bytes), host_available_bytes() + kept - host_bytes, margin,
+        host_available = host_available_bytes() + kept
+        self.tier = choose_tier(total, free, int(device_bytes), host_available - host_bytes, margin,
                                 int(self._option("ram_headroom_mib")) << 20, self._option("tier"))
         self.reasons["tier"] = (f"{total / 1e9:.1f} GB of experts; device free {free / 1e9:.1f} GB with "
                                 f"{device_bytes / 1e9:.1f} GB still to come" if free is not None else
                                 f"{total / 1e9:.1f} GB of experts") + (
-            f"; {host_bytes / 1e9:.1f} GB of host memory still to come for the model's tables" if host_bytes else "")
+            f"; {host_available / 1e9:.1f} GB of host memory available") + (
+            f", {host_bytes / 1e9:.1f} GB of it still to come for the model's tables" if host_bytes else "")
         if kept and self.tier != "ram":   # the kept store is not this engine's: its memory goes first
             getattr(self.source, "drop_kept", lambda: None)()
         if self.tier == "device" and wide != inter:
@@ -260,7 +262,7 @@ class ExpertOffload:
             want = (FileStore if disk else expert_store.BundleStore).index(layout, self.store_layers, self.shape[1],
                                                                            self._identity(identity))
             store_files.check_named(Path(given).expanduser(), want, self.store_layers * self.shape[1]
-                                    * int(want.get("pitch", layout["bundle_bytes"])))
+                                    * int(want.get("pitch", layout["bundle_bytes"])), self.reasons["tier"])
             return str(Path(given).expanduser())
         experts = self.shape[1]
         parts = self._content(identity) + (["disk tier"] if self.tier == "disk" else [])   # a layout of its own

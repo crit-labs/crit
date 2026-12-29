@@ -1,0 +1,17 @@
+{
+  "schema": "crit-model-layout-v1",
+  "norm_offset": 0.0,
+  "residual": {"block": "looped-sublayers"},
+  "loop": {
+    "block": "state-update",
+    "requires": {"recurrent_kv_cache_mode": "per_loop"},
+    "conditioned_by": ["loop_conditioning_hidden_size", "loop_conditioning_max_loops", "loop_adapter_rank", "loop_input_mixing"]
+  },
+  "mixers": {
+    "linear_attention": {"block": "grouped-delta-product", "prefix": "mixer."},
+    "full_attention": {"block": "conditioned-attention", "prefix": "mixer."},
+    "mlp": {"block": "conditioned-mlp", "prefix": "mixer."}
+  },
+  "ffn": {"block": "no-ffn", "prefix": ""},
+  "draft": {"block": "one-loop"}
+}

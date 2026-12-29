@@ -1,0 +1,61 @@
+{
+  "schema": "crit-plugin-v1",
+  "id": "hy4-flash-model",
+  "title": "The model plugin of Hy4.1-flash checkpoints",
+  "description": "A decoder over four residual streams that each keep themselves (independent hyper-connections) of gated latent attention with attention sinks: most layers within a sliding window, the others over the groups of four positions an indexer picks; hashed n-gram rows of a table kept where the checkpoint stores it, gated into the streams ahead of a few layers; a dense MLP, then clamped SwiGLU experts of a latent width with a shared expert. A finished model plugin: its layout (layout.json) composed by the models core it extends (model-template: the serving contracts, the options) from model techniques.",
+  "fills": [
+    "model"
+  ],
+  "needs": [
+    [
+      "model_type:hy_v4_flash",
+      "model_type:hy_v4_flash_text"
+    ]
+  ],
+  "requires": [
+    "norms",
+    "embeddings",
+    "router",
+    "experts"
+  ],
+  "provides": [
+    "draft:head",
+    "draft:head-device",
+    "taps:hidden-states",
+    "captures:model"
+  ],
+  "devices": [
+    "cuda",
+    "cpu"
+  ],
+  "kernels": [
+    {
+      "name": "sparse-indexer",
+      "fallback": "the indexer's pool scores and choice in torch, a token at a time (eager prompt chunks)"
+    }
+  ],
+  "sources": {
+    "core": "../../core/model-template",
+    "dfly_drafter": "techniques/dfly-drafter/code",
+    "hy4flash": "techniques/hy4flash/code"
+  },
+  "extends": "core",
+  "test_with": [
+    "attention-state",
+    "device-placement",
+    "expert-tensors",
+    "experts-reference",
+    "fused-norms",
+    "gguf-projections",
+    "greedy-head-drafter",
+    "memory-table-rows",
+    "projections-dense",
+    "softmax-attention",
+    "token-sampling",
+    "topk-router",
+    "torch-norms"
+  ],
+  "tool_format": "tools.py:TOOL_FORMAT",
+  "entry": "plugin.py:create",
+  "reasoning_format": "tools.py:REASONING_FORMAT"
+}

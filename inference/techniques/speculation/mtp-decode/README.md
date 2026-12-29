@@ -1,31 +1,19 @@
 # Copy proposals and the greedy verify of a speculative round
 
-Propose draft tokens by copying continuations of repeated token windows, verify them against the target with greedy
-acceptance, and repair state so only accepted tokens are published. The entry supplies the host reference of both, and
-the plugin that drafts copies and verifies chains on the device inside captured rounds. Despite its ID the entry holds
-no learned multi-token predictor head and no trained draft model (a checkpoint's own MTP layer is the model plugin's
-draft head, which this plugin's `override` option can draft with).
+The entry supplies the host reference of copying and of the greedy verify, and the plugin that drafts copies and
+verifies chains on the device inside captured rounds. Despite its ID it holds no learned multi-token predictor head and
+no trained draft model (a checkpoint's own MTP layer is the model plugin's draft head, which this plugin's `override`
+option can draft with).
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## When to use it
-
-Use prompt/history copying for repeated or edited text when it proposes useful
-continuations cheaply. Any draft source can use the greedy verifier. Compare
-proposal, verification and repair cost with ordinary decoding; acceptance rate
-alone does not establish a speedup. Sampling needs probability-based
-acceptance, not the greedy verifier: [token-sampling](../../sampling/token-sampling/README.md)'s
-verify predictions, on the device.
 
 Use the checkpoint's drafter (MTP head or companion draft model) as published. It
 may be re-encoded or given a vocabulary subset, but never trained or fine-tuned:
 a drafter trained on text resembling the evaluation raises acceptance there and
 nowhere else.
-
-A drafter with a single decoder layer (an MTP head, a one-layer EAGLE drafter) computes
-a position's keys and values from that position's own input alone: its fused input,
-the layer's input norm and the key/value projections, never the attention. Prompt
-ingestion for such a drafter therefore needs only those steps for every prompt
-position, not the attention or the MLP, and its cost does not grow with the context.
-Keep the full layer for the rows whose output a draft reads.
 
 ## How it works
 
@@ -41,12 +29,6 @@ same draft and how many accepted tokens before the copied continuation equal the
 context's last ones: at least `window`, at most `longest`, 0 without a draft. A long
 match is the evidence for letting a copy override another drafter's tokens
 ([copied drafts](../device-speculative-round/README.md#copied-drafts)).
-
-For `D` draft tokens, `verify` consumes `D + 1` greedy target predictions.
-Prediction `i` must use the committed prefix plus the first `i` draft tokens.
-Accept the matching prefix, then the first target correction; if all match, emit
-the bonus when budget permits. Stop after an accepted stop token. Predictions
-conditioned on rejected tokens are discarded.
 
 ## On the device inside captured rounds
 
@@ -89,15 +71,13 @@ its last `window` tokens occur in the prediction (after an edit, a skipped passa
 prediction's wins. The device ring holds the prediction's head where it does not fit the searched span with the
 prompt's last tokens, and a slot's own history (recall's store) leaves it out.
 
-Nothing about verification changes: a prediction's tokens are drafts, each verified by the target, so a greedy reply
-has the tokens it has without one and a sampled reply's copied columns take the target's own draw. With `override`
-the copy still needs a match of at least `override` tokens to replace the head's chain. The device form counts, per
-request, `prediction_drafted` (drafts copied from the prediction that a round verified) and `prediction_accepted`
-(those the target accepted) as round counters (`round_counters`), which Core sums into the request's facts and crit
-serve reports as `usage.completion_tokens_details`. In torch on the CPU, a reply of 26 to 40 tokens over a toy target
-at width 6 takes 7 rounds with its exact prediction instead of 34 (tests/test_device_drafting.py); what it saves on a
-GPU is the engine's to measure (the propose adds five elementwise operations over the round's rows, `count_round`
-five more).
+Nothing about verification changes: a prediction's tokens are drafts, each verified by the target, so a greedy reply has
+the tokens it has without one and a sampled reply's copied columns take the target's own draw. With `override` the copy
+still needs a match of at least `override` tokens to replace the head's chain. The device form counts, per request,
+`prediction_drafted` (drafts copied from the prediction that a round verified) and `prediction_accepted` (those the
+target accepted) as round counters (`round_counters`), which Core sums into the request's facts and crit serve reports
+as `usage.completion_tokens_details`. What it saves on a GPU is the engine's to measure (the propose adds five
+elementwise operations over the round's rows, `count_round` five more).
 
 ## What the code supplies
 
@@ -142,39 +122,15 @@ assert index.propose(2, stop_tokens=(3,)) == (3,)
 assert verify((3, 4), (3, 4, 5), remaining=3).tokens == (3, 4, 5)
 ```
 
-## Adapting it
-
-Only the target accepts drafts. Preserve prediction conditioning, causal indexing,
-stop rules, accepted-state agreement and output bounds. Window lengths, occurrence
-retention, proposer, batch shape and state layout are adaptable. A shorter
-proposal saves nothing if the verifier still executes the same rectangle.
-[Attention state](../../attention/attention-state/README.md) supplies a provisional KV
-transaction and Core's [runtime](../../../core/src/runtime/README.md) (concurrent requests)
-supplies per-row commit counts.
-
-Greedy speculation reproduces greedy output only if each verifier column gets
-exactly the logits of a one-token step; kernels whose summation order depends on
-the column count break near ties. See
-[column-invariant arithmetic](../device-speculative-round/README.md#column-invariant-arithmetic).
-
-## Costs and validation
-
-Measure `(proposal + verification + repair + publication) / emitted tokens`. For
-MoE targets streaming experts from host memory, verification loads the union of
-the drafts' experts, so rejected drafts add transfer time. Zero draft budget is
-ordinary decoding.
+## Validation
 
 Python fixtures (`tests/test_reusable_techniques.py`, `tests/test_techniques.py`)
 cover proposals and verification on synthetic targets, and the plugin's own tests
 ([tests](tests)) its device form in captured rounds; neither measures acceptance on a
-trained model. The approach follows
-[Leviathan, Kalman and Matias](https://arxiv.org/abs/2211.17192).
+trained model.
 
 ## Sampled requests
 
-A sampled request's drafts are verified by rejection sampling: accept draft `x` at position `i` with probability `min(1,
-p_i[x] / q_i[x])`, on rejection draw the correction from the normalized `max(p_i - q_i, 0)`, and after all accepts draw
-a bonus. This preserves the target distribution, not the seeded token sequence.
 [token-sampling](../../sampling/token-sampling/README.md) supplies the predictions under which the greedy accept rule is
 this rule, on the device and in its Python mirror; Core's round driver's width policy `rate` (`crit_plugins.rounds`)
 chooses the draft width per round from measured acceptance, and

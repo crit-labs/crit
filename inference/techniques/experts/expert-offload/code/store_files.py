@@ -119,10 +119,11 @@ def keep_at(path, nbytes):
     return True, f"kept in the host's cache ({path}, {nbytes / GIB:.1f} GiB): later loads reopen it"
 
 
-def check_named(path, want, nbytes):
+def check_named(path, want, nbytes, tier=""):
     """A store_path names a complete store file of this checkpoint and layout: it is opened as it is, never
     rebuilt (a store that does not match is refused, not overwritten). want: the index such a store has; nbytes: its
-    file's size."""
+    file's size; tier: why this load keeps its experts where it does (a store laid out for the other of host memory and
+    disk is refused with it)."""
     index = Path(str(path) + ".json")
     try:
         found = json.loads(index.read_text(encoding="utf-8"))
@@ -130,5 +131,10 @@ def check_named(path, want, nbytes):
         raise ValueError(f"store_path {path} has no readable index ({index.name}): build the store with store_dir")
     if found != want or path.stat().st_size != nbytes:
         differ = sorted(k for k in set(found) | set(want) if found.get(k) != want.get(k))
+        if differ == ["pitch"]:
+            here, there = ("disk", "ram") if "pitch" in want else ("ram", "disk")
+            raise ValueError(f"store_path {path} is laid out for the tier {there}, and this load keeps its experts on "
+                             f"the tier {here} ({tier}): set the option tier to {there}, or build a store for {here} "
+                             "with store_dir")
         raise ValueError(f"store_path {path} holds another store (index differs in {', '.join(differ) or 'size'}): "
                          "it is opened only as it is, never rebuilt")

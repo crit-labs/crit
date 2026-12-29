@@ -11,6 +11,60 @@ An engine build starts with the run's own preflight (`crit run ... preflight`, [
 its defaults on the run's checkpoint, sized from the run, so a toolkit bug its geometry exposes is one the build sees
 in minutes instead of spending candidates finding it.
 
+## Setup
+
+Once per machine, in this order. Each step says how to check it.
+
+1. **Python 3.11 or newer,** in a virtual environment of its own:
+
+   ```sh
+   python -m venv .venv
+   . .venv/bin/activate          # Windows: .venv\Scripts\activate
+   ```
+
+2. **PyTorch for the GPU.** crit does not install it, since the right build depends on the machine. Take the command
+   from [PyTorch's selector](https://pytorch.org/get-started/locally/): stable, your system, Pip, and the newest CUDA
+   version your driver supports. On Windows the plain `pip install torch` gives a build without CUDA, so there the
+   command needs the selector's `--index-url https://download.pytorch.org/whl/cuNNN`. The selector's page lists the
+   Python versions PyTorch supports. Check that it sees the GPU:
+
+   ```sh
+   python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+   ```
+
+   The last word must be `True`. The kernels written in Triton also need the `triton` package: PyTorch's Linux wheels
+   bring it, and on native Windows it is `triton-windows` (`python -m pip install triton-windows`), at the version of
+   the `triton` that PyTorch release asks for.
+3. **The compilers.** CMake 3.28 or newer and a C++20 compiler (GCC, Clang, or MSVC from Visual Studio's C++ Build
+   Tools) for Core, and the [CUDA toolkit](https://developer.nvidia.com/cuda-downloads), whose `nvcc` builds the kernels
+   and whose cuBLASLt `crit eval probe` measures. Take the toolkit of the CUDA version PyTorch was built for. On
+   Windows, work in a shell with the MSVC developer environment. Check with `cmake --version` and `nvcc --version`.
+4. **crit,** from a checkout's root, or the released wheel with `python -m pip install crit`:
+
+   ```sh
+   python -m pip install -e inference/core/python -e models/core/python -e .
+   ```
+
+   crit Eval comes with it. Its quality reference also needs transformers: add `".[reference]"` from a checkout, or
+   `"crit[reference]"`.
+5. **Core's runtime,** which every engine runs on. It is built here once, and again after an update of crit:
+
+   ```sh
+   crit core build
+   crit core where               # the library Core loads
+   ```
+
+6. **The machine's settings and limits.** Copy `settings.example.toml` to `settings.toml` and edit it, then probe the
+   GPU while nothing else uses it:
+
+   ```sh
+   crit eval probe --out device.json
+   ```
+
+For an engine you already have, steps 1 and 4 are enough to read the library and to measure the engine's speed. The
+probe of step 6, which also needs the CUDA toolkit, adds the GPU's limits to the scores
+([improving an engine](IMPROVING_ENGINES.md)).
+
 ## 1. The request
 
 Before a run, `crit fit MODEL [--device PROBE]` says what the checkpoint can reach on the device at all: crit Eval's
@@ -79,7 +133,8 @@ gate: the build goes on either way, and Eval and `serve --check` judge the candi
 
 `recon`'s `frozen` block (`sampling`, `chat_template`, `template_variables`, `stop_token_ids`, `stop_strings`) goes
 into every candidate's configuration as `recon`; edit it, with the reason in `recon.md`, before the candidate it
-should change. `--force` gathers again and keeps `recon.md`. `recon.json` also fingerprints the checkpoint
+should change. `template_variables` turn thinking off where the chat template can (`enable_thinking`, or a
+`reasoning_effort` of `no_think`), as Eval renders its prompts. `--force` gathers again and keeps `recon.md`. `recon.json` also fingerprints the checkpoint
 (architecture, weight layout, tokenizer, template); `recon --compare OTHER_MODEL` says what another checkpoint
 changes for the engine (an equal fingerprint: weight values only). `recon --drafter PATH` records a companion
 drafter's pass bytes. `recon --data EVAL_DATA`, once the data holds the reference's scores (`crit eval reference`, or

@@ -108,6 +108,27 @@ def quantized_nvfp4_rows(x, input_scale, module):
     return codes.view(torch.float4_e2m1fn_x2), scales.view(torch.float8_e4m3fn)
 
 
+def nvfp4_row_scales(x):
+    """[tokens]: one over the input scale each activation row takes of its own, 6 x 448 over its largest |value|, the
+    scale with which its largest block's is E4M3's largest."""
+    return (x.float().abs().amax(dim=-1) / (6 * E4M3_MAX)).clamp(min=1e-30)
+
+
+def own_scale_nvfp4_rows(x, module):
+    """Activation rows in NVFP4 each under its own input scale (nvfp4_row_scales): (codes, tiled block scales, row
+    scales), a row's values its codes' times its row scale, by mma-rows' quantizer in one kernel (module)."""
+    import torch
+    from . import device_nvfp4
+    x = device_nvfp4._aligned(x)
+    tokens, columns = x.shape
+    codes = torch.empty(tokens, columns // 2, dtype=torch.uint8, device=x.device)
+    scales = torch.empty(math.ceil(tokens / 128) * 128 * math.ceil(columns / 64) * 4, dtype=torch.uint8,
+                         device=x.device)
+    row_scale = torch.empty(tokens, dtype=torch.float32, device=x.device)
+    module.quantize_nvfp4_rows(x, codes, scales, row_scale)
+    return codes, scales, row_scale
+
+
 def fp8_rows(x):
     """Activation rows in E4M3, each by its own scale (absolute maximum / 448): (codes, scales [tokens])."""
     import torch

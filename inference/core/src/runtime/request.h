@@ -1,7 +1,7 @@
 #pragma once
+#include "clock.h"
 #include "crit/core.h"
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +23,6 @@ struct RequestWakeup {
         cv.notify_one();
     }
 };
-using Clock = std::chrono::steady_clock;
 // Worker-private phase observations; folded into Result::timing at completion.
 struct PhaseClock {
     Clock::time_point admitted, prefilled, first, last;
@@ -52,7 +51,7 @@ inline std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
 }
 struct Request {
     std::uint64_t id = 0;
-    std::chrono::steady_clock::time_point submitted;
+    Clock::time_point submitted;
     PhaseClock phases;
     Reservation storage, staging_storage;
     // With ModelInfo::replay_exact the prompt holds room for the output: a preempted request's accepted tokens follow

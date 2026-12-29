@@ -6,19 +6,15 @@ probability-correct speculative decoding. Matchers, masked sampling and the comp
 [sampled speculation](../../speculation/mtp-decode/README.md) must draft, verify and repair with under a constraint, as a
 host reference, and supplies the plugin that masks constrained rows on the device.
 
-## When to use it
-
-When a request carries a constraint and the engine verifies sampled drafts. Ordinary one-token decoding
-needs only Core's matcher and the sampler plugin: mask the row to `matcher.allowed()`, sample, then append to the matcher.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## How it works
 
 `constrained_law` applies the temperature, top-k, top-p and min-p rules to the allowed ids only and gives every
-other id of the vocabulary no mass. Masking precedes the filters; filtering first could discard every
-valid token. Greedy ties choose the smallest original id.
+other id of the vocabulary no mass. Greedy ties choose the smallest original id.
 
-The matcher and the model state move together: check a token on a copy of the matcher before the model reads it, rewind
-both to the same frontier, and copy both for a branch. A branch whose model step failed is dropped, not retried. After
+After
 EOS the matcher allows only EOS, which keeps terminal verification defined.
 
 ## What the code supplies
@@ -89,12 +85,6 @@ Core decodes a constrained request plainly, one token a round or step
 position only once the tokens before it are known. A verify window would need
 the mask at every draft position, from the matcher advanced along each draft
 (and every branch of a tree), before the window is computed.
-
-## Adapting it
-
-Target and draft use their own constrained probabilities in the same acceptance and residual formulas; share
-vocabulary, language and EOS (EOS among the stop ids). Device adapters build one mask per verification position and
-restore the matcher with accepted KV/recurrent state.
 
 ## Costs and validation
 

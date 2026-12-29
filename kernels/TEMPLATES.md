@@ -10,6 +10,8 @@ every kernel follows. `projections/decode-gemv` (structure `gemv-cuda`) is the w
 kernels/techniques/<family>/<id>/
   kernel.json        what it is, its operations, sources, structures and their knobs
   bench.py           one bench class per tunable structure (crit_kernels.sweep's interface)
+  TECHNIQUE.md       its page for any engine: the problem, when it helps, how it works, how to port it, sources
+  entry.json         its facts, which the search and the symptom index read (../inference/README.md#writing-a-technique)
   README.md          what it computes, formats, GPUs, numerics, how it was checked, and the vendor or open library
                      it is measured against at the same arithmetic (a measured number names device, model, workload)
   <sources>          CUDA/C++ sources (a CUDA kernel), named in kernel.json. A file with no device code (the torch

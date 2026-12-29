@@ -28,6 +28,19 @@
       "Fusing the activation quantization into the norm before the projection"
     ]
   },
+  "symptoms": [
+    "format-not-supported",
+    "slow-decode",
+    "model-too-large"
+  ],
+  "sources": [
+    {
+      "title": "GGUF specification",
+      "url": "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md",
+      "for": "the file format"
+    }
+  ],
+  "own_work": "keeping the stored blocks on the GPU and the two ways to run prompts",
   "path": "inference/techniques/projections/gguf-projections/README.md",
   "code_path": "inference/techniques/projections/gguf-projections/code",
   "code_files": [

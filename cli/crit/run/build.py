@@ -8,6 +8,7 @@ from that folder: every file the build added or changed is bound as a dependency
 recipe's own. The package is a plugin package, which Core's loader runs; what it serves is Core's to say
 (crit_core.engine.capabilities), not the recipe's.
 """
+import os
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from .attempt import Attempt, remaining, unsealed
 from .records import inventory, keys, read_json, safe_path
 
 
-def build(store, run_id, candidate_id, recipe, seconds=None, drop=(), package=True, log=None):
+def build(store, run_id, candidate_id, recipe, seconds=None, drop=(), package=True, log=None, decisions=True):
     """Reserve, build, settle and (when the build completed and `package`) package. Returns the attempt result, the
     build folder (relative to the run) and the package manifest when packaged."""
     log = log or (lambda message: print(message, file=sys.stderr, flush=True))
@@ -56,6 +57,10 @@ def build(store, run_id, candidate_id, recipe, seconds=None, drop=(), package=Tr
     for cache in sorted(work.rglob("__pycache__"), reverse=True):
         shutil.rmtree(cache)
     if package:
+        # What the built engine's plugins time at load, recorded in the build folder before it is packaged
+        from . import recorded
+        if decisions and recorded.wanted(root, candidate_id, work):
+            recorded.record(store, run_id, candidate_id, work, log)
         built["package"] = store.package(run_id, candidate_id, work, package_recipe(root, folder, work, recipe,
                                                                                     attempt.id))
     return built
@@ -69,11 +74,12 @@ def _read(path):
         return None
 
 
-def _run(command, cwd, log_path, deadline_at):
-    """The command's outcome, failure, whether its process tree was stopped, and its exit code (Attempt.end)."""
+def _run(command, cwd, log_path, deadline_at, variables=None):
+    """The command's outcome, failure, whether its process tree was stopped, and its exit code (Attempt.end).
+    `variables` go over this process's environment."""
     from crit.process.tree import ProcessTree
     with log_path.open("ab") as stream:
-        tree = ProcessTree(command, cwd, stream)
+        tree = ProcessTree(command, cwd, stream, **({"env": {**os.environ, **variables}} if variables else {}))
         code, outcome, failure = None, "completed", None
         try:
             code = tree.process.wait(timeout=max(0.0, remaining(deadline_at)))

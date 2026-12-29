@@ -15,9 +15,11 @@ void plan(const torch::Tensor& key_slot, const torch::Tensor& slot_key, const to
           const torch::Tensor& victims, const torch::Tensor& recent, const torch::Tensor& pending,
           const torch::Tensor& range, bool link);
 // fill: a plan's copies (key -> slot) from the device-readable store `source` [keys][bundle] into `store`
-// [slots][bundle], `vector` bytes a load, over `blocks` blocks (0: half the multiprocessors); job_first [1] or empty.
+// [slots][bundle], `vector` bytes a load, over `blocks` blocks (0: half the multiprocessors); job_first [1] or empty;
+// bytes: the first bytes of each bundle to copy (0: all), for bundles smaller than their slot.
 void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::Tensor& jobs,
-          const torch::Tensor& job_count, int64_t blocks, int64_t vector, const torch::Tensor& job_first);
+          const torch::Tensor& job_count, int64_t blocks, int64_t vector, const torch::Tensor& job_first,
+          int64_t bytes);
 // fill_program: the same from a store in another layout, rebuilt by a program [ops][8] int64 (expert_store.csf_layout).
 void fill_program(const torch::Tensor& source, const torch::Tensor& store, const torch::Tensor& jobs,
                   const torch::Tensor& job_count, const torch::Tensor& program, int64_t shared, int64_t blocks);

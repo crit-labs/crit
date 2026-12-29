@@ -5,6 +5,7 @@ its run sealed and measured (crit.engine.routes, docs/PLUGINS.md "An engine of r
   crit engine add ENGINE --run RUN [--candidate ID]    a sealed candidate becomes a route (the run's model)
   crit engine add ENGINE --package DIR --model PATH    a plugin package becomes a route for the checkpoint
                      [--route NAME]                    ... as the model's named route MODEL:NAME
+  crit engine add ENGINE --from OTHER [--only ROUTE]   another engine's routes, as they are there
   crit engine remove ENGINE ROUTE                      drop a route and the files no other route pins
   crit engine show ENGINE                              the engine, its routes and its pool
   crit engine export ENGINE ROUTE OUT                  a route as a standalone plugin package
@@ -37,7 +38,43 @@ from .routes import CONFIGURATION, ENGINE_FILE, Engine, gpu_of, model_id, route_
 from . import sources
 
 
+def new_engine(args, folder, gpu):
+    """The engine `crit engine add` adds to: the one in `folder`, or a new one for `gpu`."""
+    if (folder / ENGINE_FILE).is_file():
+        return Engine(folder)
+    if (folder / CONFIGURATION).is_file():
+        raise ValueError(f"{folder} is a plugin package, not an engine: name a new folder, and --package {folder} "
+                         "adds the package to it as a route")
+    name = args.name or (args.engine if ENGINE_NAME.fullmatch(args.engine) and not Path(args.engine).is_dir()
+                         else folder.name)
+    return Engine.create(folder, name, gpu)
+
+
+def take(args, store):
+    """crit engine add --from: another engine's routes (Engine.take), with the measurements kept for each."""
+    from crit.measurements import FOLDER, MeasurementStore, counts, route_measurements
+    other = store.open(args.source)
+    engine = new_engine(args, store.locate(args.engine), other.gpu)
+    taken = engine.take(other, args.only, as_model=args.as_model, name=args.route, replace=args.replace,
+                        default=args.default)
+    kept, target = MeasurementStore(other.folder / FOLDER), MeasurementStore(engine.folder / FOLDER)
+    rows = []
+    for route in taken:
+        found = route_measurements(kept, route["origin"].get("package_sha256"), route["files"])
+        for entries in found.values():
+            for entry in entries:
+                target.keep(entry)
+        rows.append({"route": route["route"], "digest": route["digest"], "replaces": route.get("replaces"),
+                     "measurements": counts(found)})
+    return {"engine": engine.name, "folder": str(engine.folder), "from": other.name, "taken": rows,
+            "routes": engine.route_keys(), "default": engine.record["default"]}
+
+
 def add(args, store):
+    if args.source:
+        if args.drafter:
+            raise ValueError("--from takes a route with the drafter it has; --drafter goes with --run or --package")
+        return take(args, store)
     folder = store.locate(args.engine)
     if args.run:
         source = sources.from_candidate(args.workspace, args.run, args.candidate)
@@ -56,27 +93,21 @@ def add(args, store):
             check_package(source["package"], source["model_path"], probe=probe)
         except PluginError as exc:
             raise ValueError(f"{source['package']} is no engine Core can load for {source['model_path']}: {exc}") from None
+    drafters = sources.drafters(source["package"], args.drafter)
     model = model_id(args.as_model) if args.as_model else source["checkpoint"]["model"]
     gpu = gpu_of(source["probe"])
-    if not (folder / ENGINE_FILE).is_file():
-        if (folder / CONFIGURATION).is_file():
-            raise ValueError(f"{folder} is a plugin package, not an engine: name a new folder, and --package {folder} "
-                             "adds the package to it as a route")
-        name = args.name or (args.engine if ENGINE_NAME.fullmatch(args.engine) and not Path(args.engine).is_dir()
-                             else folder.name)
-        engine = Engine.create(folder, name, gpu)
-    else:
-        engine = Engine(folder)
-        if not args.as_model:
-            # A checkpoint the engine routes already keeps its route's model id, which its folder's name seldom is,
-            # so a route upgrade (--replace) finds the route, and the growth rule refuses a second one without it.
-            from crit.run.onto import model_routes
-            held = model_routes(engine, source["model_path"])
-            model = held[0]["model"] if held else model
+    grown = (folder / ENGINE_FILE).is_file()
+    engine = new_engine(args, folder, gpu)
+    if grown and not args.as_model:
+        # A checkpoint the engine routes already keeps its route's model id, which its folder's name seldom is,
+        # so a route upgrade (--replace) finds the route, and the growth rule refuses a second one without it.
+        from crit.run.onto import model_routes
+        held = model_routes(engine, source["model_path"])
+        model = held[0]["model"] if held else model
     with sources.with_compiled(source, engine.folder) as package:
         route = engine.add(package, model, name=args.route, checkpoint=source["checkpoint"], limits=source["limits"],
-                           origin=source["origin"], gpu=gpu, label=args.label or source["label"], replace=args.replace,
-                           default=args.default)
+                           drafters=drafters, origin=source["origin"], gpu=gpu, label=args.label or source["label"],
+                           replace=args.replace, default=args.default)
     kept = keep_run_measurements(engine, route, args.workspace) if args.run else {}
     return {"measurements": kept, "engine": engine.name, "folder": str(engine.folder), "route": route["route"], "model": model,
             "digest": route["digest"], "replaces": route.get("replaces"), "routes": engine.route_keys(), "default": engine.record["default"]}
@@ -150,7 +181,7 @@ def _route_run(engine, model, workspace):
 def upgrade(engine, model, out, plugins, workspace=None, source=None, approved_by=None):
     """crit engine upgrade: Engine.upgrade (the pool's newest versions, or `source`'s), what it invalidates of the
     route's kept measurements and what it keeps (crit.measurements.invalidated), and the steps that move the route
-    (docs/PLUGINS.md#feeding-an-improvement-back). With `workspace` it is a candidate of the route's own run: the
+    (docs/ROUTES.md#feeding-an-improvement-back). With `workspace` it is a candidate of the route's own run: the
     package in work/upgrades/, with the source's evidence, the plan (crit.engine.improve.upgrade_plan) and the
     candidate's proposal beside it, both recorded through crit run's own checks; what they refuse is left there as a
     draft to complete. A run whose budget is used gets one more candidate only through a resume the user approved
@@ -311,10 +342,14 @@ def finish(engine, model, workspace, candidate=None):
         source["origin"]["improved_from"] = [{"plugin": p["plugin"], "route": p["from"], "version": p["version"]}
                                              for p in upgrade["plugins"]]
         gpu = gpu_of(source["probe"]) if source["probe"] else None
+        # An upgrade that names the drafter its route names reads it where the route does.
+        same = (sources.named_drafters(read_json(Path(source["package"]) / CONFIGURATION))
+                == sources.named_drafters(engine.configuration(route)))
+        drafters = (route.get("drafters") if same else None) or sources.drafters(source["package"])
         with sources.with_compiled(source, engine.folder) as package:
             added = engine.add(package, route["model"], name=_route_name(model),
-                               checkpoint=source["checkpoint"], limits=source["limits"], origin=source["origin"],
-                               gpu=gpu, label=source["label"], replace=True)
+                               checkpoint=source["checkpoint"], limits=source["limits"], drafters=drafters,
+                               origin=source["origin"], gpu=gpu, label=source["label"], replace=True)
         keep_run_measurements(engine, added, workspace)
         improve.log(engine, model, {**entry, "outcome": "replaced", "digest": added["digest"],
                                     "replaced_digest": added["replaces"]})
@@ -357,17 +392,24 @@ def parser():
                         help="crit checkout whose settings.toml gives the device and headroom and whose engines/ is the "
                              "default store (default: this checkout, or the current folder for an installed crit)")
     subs = parser.add_subparsers(dest="action", required=True)
-    sub = subs.add_parser("add", help="Add a route: a run's sealed candidate, or a plugin package for a checkpoint")
+    sub = subs.add_parser("add", help="Add a route: a run's sealed candidate, a plugin package for a checkpoint, or another engine's routes")
     sub.add_argument("engine", metavar="ENGINE", help="The engine's folder, or OWNER/NAME in the store; made when new")
     source = sub.add_mutually_exclusive_group(required=True)
     source.add_argument("--run", metavar="RUN", help="A run whose sealed candidate becomes the route (with --workspace)")
     source.add_argument("--package", type=Path, metavar="DIR", help="A plugin package that becomes the route (with --model)")
+    source.add_argument("--from", dest="source", metavar="OTHER", help="Another engine (a folder, or OWNER/NAME in the "
+                        "store, as crit pull installs one) whose routes join as they are")
+    sub.add_argument("--only", action="append", metavar="ROUTE", help="With --from: only this route of the other engine "
+                                                                       "(MODEL or MODEL:NAME); repeatable")
     sub.add_argument("--workspace", type=Path, help="The run's workspace (with --run)")
     sub.add_argument("--candidate", metavar="ID", help="The sealed candidate (default: the run's selected one)")
     sub.add_argument("--model", type=Path, metavar="PATH", help="The checkpoint the package serves (with --package)")
     sub.add_argument("--context", type=int, metavar="TOKENS", help="The context the package serves at (with --package)")
     sub.add_argument("--device", type=Path, help="A crit eval probe result of the GPU the package was measured on "
                                                   "(with --package; default: settings.toml's device)")
+    sub.add_argument("--drafter", type=Path, metavar="PATH",
+                     help="The folder the route reads its companion drafter from, the same drafter the package was "
+                          "measured with (default: the folder its configuration names)")
     sub.add_argument("--route", metavar="NAME",
                      help="Name the route, for a model with several (fast, exact, long): its key is MODEL:NAME "
                           "(default: the model's unnamed route, keyed MODEL)")
@@ -442,8 +484,13 @@ def main(argv=None):
             command.error("--package goes with --model, the checkpoint it serves")
         if args.run and (args.model or args.context or args.device):
             command.error("--model, --context and --device go with --package; a run gives its own")
-        if args.package and args.candidate:
+        if args.candidate and not args.run:
             command.error("--candidate goes with --run")
+        if args.source and (args.model or args.context or args.device or args.workspace or args.label):
+            command.error("--from takes each route as the other engine has it: no --model, --context, --device, "
+                          "--workspace or --label")
+        if args.only and not args.source:
+            command.error("--only goes with --from")
     try:
         store = EngineStore(args.store or args.project / "engines")
         if args.action == "add":

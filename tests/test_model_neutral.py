@@ -79,7 +79,7 @@ FAMILIES = ("baichuan", "cohere", "dbrx", "deepseek", "ernie", "exaone", "flash-
             "qwen", "smollm", "stablelm", "starcoder")
 # Families whose name is a family's only in one shape (a math symbol, a syllable, a bird otherwise): the pattern from
 # the word's start, matched in any case but a (?-i:...) part.
-SHAPED = {"falcon": r"falcon(?=[0-9_-]| [0-9]|(?-i:[A-Z]))", "phi": r"phi(?=[0-9-])", "yi": r"yi(?=[-_])"}
+SHAPED = {"falcon": r"falcon(?=[0-9_-]| [0-9]|(?-i:[A-Z]))", "hy": r"hy(?=[0-9_-]|v[0-9])", "phi": r"phi(?=[0-9-])", "yi": r"yi(?=[-_])"}
 # Words that begin with a family's name and name no model: a quantization format, English words.
 NOT_FAMILIES = ("coherence", "coherency", "coherent", "gptq", "museum", "museums")
 # Names no English word or common identifier holds: they count anywhere inside a word (codellama, tinyllama).
@@ -598,9 +598,10 @@ class ModelNeutral(unittest.TestCase):
                            ("phi4", "phi"), ("Yi-34B", "yi"), ("yi_6b", "yi"), ("OLMoE", "olmoe"),
                            ("CohereForAI", "cohere"), ("falcon-7b", "falcon"), ("FalconMamba", "falcon"),
                            ("Falcon 40B", "falcon"), ("codellama", "llama"), ("TinyLlama", "llama"),
-                           ("dsv3", "deepseek"), ("DS-V3", "deepseek"), ("myqwen2", "qwen")):
+                           ("dsv3", "deepseek"), ("DS-V3", "deepseek"), ("myqwen2", "qwen"), ("Hy4.1", "hy"),
+                           ("hy_v4", "hy"), ("HYV4FlashConfig", "hy")):
             self.assertEqual(named(text), [word], text)
-        for text in ("gptq", "GPTQ_TILE", "coherent", "phi", "phase", "yield", "mayi_", "biglm", "skimit",
+        for text in ("gptq", "GPTQ_TILE", "coherent", "phi", "phase", "yield", "mayi_", "biglm", "skimit", "hybrid", "HyperStreams",
                      "an eagle and a falcon"):
             self.assertEqual(named(text), [], text)
 

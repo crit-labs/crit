@@ -47,6 +47,7 @@ itself when it sees a new round. What the cache keeps (the clock, recent or rank
 from collections import deque
 
 from crit_plugins.beside import Beside, Reading
+from crit_plugins.host.mapped import copy_rows
 
 from . import device_directory as dd
 from . import residency_profile
@@ -230,7 +231,9 @@ class ExpertCache:
             tables = quota_tables if isinstance(quota_tables, dict) else {1: quota_tables}
         self.directory = dd.DeviceDirectory(self.layers, self.experts, total, self.device, second_touch=second_touch,
                                             count_routes=rule.counts_routes, admit_quota=admit_quota, quota=tables,
-                                            kernel=kernel)
+                                            kernel=kernel, sizes={
+                                                layer: size for layer, size in (layout.get("sizes") or {}).items()
+                                                if size < self.bundle_bytes})
         # a store the device cannot read in place may serve the plans' copies inside the stream all the same
         self.exchange = (source.exchange(self.device, self.directory.kernel)
                          if self._region is None and self.program is None else None)
@@ -764,6 +767,7 @@ class ExpertCache:
         keys = [layer * self.experts + e for e in missing]
         segment.ring_of = dict(zip(missing, ring))
         host = self._region[0]
+        own = self.directory.sizes.get(layer, self.bundle_bytes)
         with self.staging.on():
             if self.program is not None:
                 self._stage_by_program(keys, ring)
@@ -773,7 +777,11 @@ class ExpertCache:
                     j = i + 1
                     while j < len(keys) and keys[j] == keys[j - 1] + 1 and ring[j] == ring[j - 1] + 1:
                         j += 1
-                    self.store[ring[i]:ring[i] + j - i].copy_(host[keys[i]:keys[i] + j - i], non_blocking=True)
+                    rows, bundles = self.store[ring[i]:ring[i] + j - i], host[keys[i]:keys[i] + j - i]
+                    if own < self.bundle_bytes and self.copy_stream is not None:   # each bundle without its padding
+                        copy_rows(rows, bundles, own)
+                    else:
+                        rows.copy_(bundles, non_blocking=True)
                     i = j
             segment.staged = self._event(self.copy_stream)
         self.staged_copies += len(keys)

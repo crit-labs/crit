@@ -490,18 +490,27 @@ class ComposedModel(Shape):
                                  f"is {self.activation}")
             self.activation, caps = "clamped_silu", (limit, limit)
         self.caps = caps or None   # the activation's caps (gate, up): the experts' and the MLPs' (swiglu)
-        if self.routed and self.activation != "silu" and self.experts is not None:
+        # The routed experts' gate: the MLPs', or that one clamped as above in the experts alone (the layout's
+        # expert_clamp: the config key of the limit)
+        self.expert_activation = self.activation
+        limit = float(self.setting(layout["expert_clamp"]) or 0) if layout.get("expert_clamp") else 0.0
+        if limit > 0:
+            if self.activation != "silu":
+                raise ValueError(f"model-template: the layout's expert_clamp clamps a SwiGLU gate, and the checkpoint's "
+                                 f"is {self.activation}")
+            self.expert_activation, caps = "clamped_silu", (limit, limit)
+        if self.routed and self.expert_activation != "silu" and self.experts is not None:
             if "experts:activations" not in parts.facts("experts"):
-                raise ValueError(f"model-template: the checkpoint's experts are gated by {self.activation}, and the "
+                raise ValueError(f"model-template: the checkpoint's experts are gated by {self.expert_activation}, and the "
                                  f"experts plugin {parts.plugin('experts')} computes SwiGLU blocks alone (it does not "
                                  "provide experts:activations)")
             try:
                 if caps:
-                    self.experts.activate(self.activation, caps=caps)
+                    self.experts.activate(self.expert_activation, caps=caps)
                 else:
-                    self.experts.activate(self.activation)
+                    self.experts.activate(self.expert_activation)
             except (TypeError, ValueError) as error:
-                raise ValueError(f"model-template: the checkpoint's experts are gated by {self.activation}"
+                raise ValueError(f"model-template: the checkpoint's experts are gated by {self.expert_activation}"
                                  + (f" with caps {caps}" if caps else "") + f", which the experts plugin "
                                  f"{parts.plugin('experts')} does not compute ({error})") from None
         # The experts slot's layer ids: the routed checkpoint layers in order, then the draft layer's (every experts
@@ -597,6 +606,9 @@ class ComposedModel(Shape):
         if self.speed and self.vocabulary % 16:
             self.head_rows = min(-(-self.vocabulary // 16) * 16, self.matrices.rows(head_name))
         self._held_bytes(tensors, head_name, tied, tuple(experts_prefixes))
+        copies = getattr(self.residual, "copies", None)   # a loop whose passes hold matrices of their own (Made)
+        if copies is not None:
+            tensors.update({name: nbytes * copies(name) for name, nbytes in tensors.items()})
         tensors.update({name: self._table_bytes(sorted(n for n in ck.names() if n.startswith(at) and n.endswith("weight")),
                                                 nbytes) for name, (nbytes, at) in tables.items()})
         tensors.update({"kv": kv_bytes, "states": state_bytes, "activations": self.activations})
@@ -607,11 +619,11 @@ class ComposedModel(Shape):
         self.draft_tokens = self.kv_tokens + self.width + (self.draft_block.spare if self.draft_block is not None else 0)
         if self.draft_block is not None:
             tensors["drafter"] = self.draft_block.device_bytes(ck, self.vocabulary, self.concurrency, self.draft_tokens)
-        if self.mtp and options["draft_head"] != "shared":
-            head_bytes = ck.nbytes(self.head_base + ".weight" if not tied else embed_name)
-            tensors["draft_head"] = head_bytes // 2 if options["draft_head"] == "nvfp4" else head_bytes
         # The vocabulary shortlists (shortlist.py): each the head's rows of its ids, a copy beside the full head
         self.shortlist_asked = self._shortlists_asked(options, asked)
+        if self._copies_draft_head(options):
+            head_bytes = ck.nbytes(self.head_base + ".weight" if not tied else embed_name)
+            tensors["draft_head"] = head_bytes // 2 if options["draft_head"] == "nvfp4" else head_bytes
         for key, size in self.shortlist_asked.items():
             stored = ck.nbytes(self.head_base + ".weight" if not tied else embed_name)
             tensors[key] = -(-stored * min(-(-size // shortlists.ROWS_MULTIPLE) * shortlists.ROWS_MULTIPLE,
@@ -717,7 +729,7 @@ class ComposedModel(Shape):
         if self.mtp:
             encode = self.options["mtp_encode"]
             self.mtp_layer = self._draft_layer(p=self.draft_prefix, encode=None if encode == "bf16" else encode)
-            if options["draft_head"] != "shared":
+            if self._copies_draft_head(options):
                 self.draft_matrix = self._head_slices(int(options["draft_head_slices"]), options["draft_head"],
                                                       head_name)
         settle = getattr(self.experts, "settle", None)
@@ -910,13 +922,14 @@ class ComposedModel(Shape):
             self.prompts = PromptGraphs(self._prompt_forward, device=self.device, buckets=buckets, parts=parts,
                                         uses=uses, history=max(self.window_tokens - 1, 0),
                                         pools=[p for k, p in self.made_pools.items() if k not in self.draft_keys],
-                                        next_pools=self.draft_pools if self.chunk_drafts else None)
+                                        next_pools=self.draft_pools if self.chunk_drafts else None,
+                                        needs=self.spans.bytes)
             if not self.prompts.problems:
                 from crit_plugins.rounds import captures
                 if captures() == "background" and self.rounds is not None:
                     # captured after the load, after the rounds, on their thread: chunks run eager until then
                     self.rounds.later_work = [lambda bucket=bucket: self.prompts.capture(bucket)
-                                              for bucket in self.prompts.buckets]
+                                              for bucket in reversed(self.prompts.buckets)]
                 else:
                     self.prompts.prepare()
 
@@ -1353,20 +1366,27 @@ class ComposedModel(Shape):
             return found
         return self.lookup_table(self.embed_plan, [name], int(ck.shape(name)[1]), dtype)
 
+    def _copies_draft_head(self, options):
+        """Whether the draft steps' head is a whole re-encoded copy of the target's (draft_head): with a shortlist
+        (draft_vocab) they read its rows alone, which _shortlists re-encodes, and a whole copy would only hold memory."""
+        return bool(self.mtp) and options["draft_head"] != "shared" and "draft_vocab" not in self.shortlist_asked
+
     def _draft_bytes(self, tied, embed_name):
         """The bytes one draft step reads: the draft layer's tensors (its routed experts at the share a token routes
-        to) and the head it predicts through."""
+        to) and the head it predicts through, or that head's shortlist (draft_vocab)."""
         moe = self.config.moe
         share = (moe.experts_per_token / moe.experts) if moe else 1.0
         experts = self._draft_experts()
         total = sum(self.ck.nbytes(n) * (share if n.startswith(experts) else 1.0)
                     for n in self.ck.names() if n.startswith(self.draft_prefix))
-        head = self.ck.nbytes(self.head_base + ".weight" if not tied else embed_name)
+        name = self.head_base + ".weight" if not tied else embed_name
+        head, wide = self.ck.nbytes(name), self.ck.headers[name].dtype in ("BF16", "F16")
         if self.options["draft_head"] == "nvfp4":
-            head //= 4
-        elif self.options["draft_head"] == "fp8":
+            head //= 4 if wide else 2
+        elif self.options["draft_head"] == "fp8" and wide:
             head //= 2
-        return int(total + head)
+        listed = min(self.shortlist_asked.get("draft_vocab") or self.vocabulary, self.vocabulary)
+        return int(total + head * listed / self.vocabulary)
 
     def _head_slices(self, count, encode, base):
         """The head as `count` row slices re-encoded to `encode` (draft-only matrices)."""
@@ -1721,8 +1741,8 @@ class ComposedModel(Shape):
         return self.rounds.native_rounds(library, [self.width] * self.rounds.rows, mode="sampled", ahead=True)
 
     # -- the arithmetic --------------------------------------------------------------------------------------------------
-    def _norm(self, x, weight, residual=None):
-        return self.norms.rms_norm(x, weight, self.eps, offset=self.norm_offset, residual=residual)
+    def _norm(self, x, weight, residual=None, **more):
+        return self.norms.rms_norm(x, weight, self.eps, offset=self.norm_offset, residual=residual, **more)
 
     def _reserve(self, batch, pools):
         return {key: self.pools[key].reserve(batch) for key in pools}
@@ -1974,10 +1994,10 @@ class ComposedModel(Shape):
 
     def step_bytes(self):
         """The most device bytes a step at a position no warm request reaches takes, for Core's step arena (info's
-        step_bytes): a full prompt chunk at the deepest position served, at the bytes a row the calibration's
+        step_bytes): a full prompt chunk at the deepest position served, at the bytes the calibration's
         measured steps took (the spans decision records them, so a load that replays it states the same). Core's
         warm requests measure the rest, a score's slices of logits among them."""
-        return int(float(getattr(self.spans, "per_row", 0.0) or 0.0) * self.chunk)
+        return int(self.spans.bytes(self.chunk))
 
     def _logits_at(self, h, logit_rows):
         torch = self.torch
@@ -2100,7 +2120,7 @@ class ComposedModel(Shape):
         else:
             self._state()
             session.done = session.reused = self.cache.open(session.handle, session.prompt,
-                                                            request.prompt_cache and not session.images)
+                                                            False if session.images else request.prompt_cache)
             session.resume = self.cache.resumed(session.handle)
             session.mtp_done = max(session.done - 1, 0)
             self._trim()
@@ -2442,18 +2462,17 @@ class ComposedModel(Shape):
 
     def _score_rows(self, rows):
         """A score's eager prompt chunk of up to `rows` rows within the device memory free now: it runs outside the
-        captured buckets' memory, beside whatever serving holds, at the spans' calibrated bytes a row (Core's step
+        captured buckets' memory, beside whatever serving holds, at the spans' calibrated bytes (Core's step
         budget), the run's headroom kept, torch's cached blocks counted free. Only where a chunk's boundaries leave its
         rows' bits (prompt rows row-exact or more); else the spans' rows."""
-        per = float(getattr(self.spans, "per_row", 0.0) or 0.0)
-        if not per or self.device.type != "cuda" or rows <= QUANTUM:
+        if not self.spans.per_row or self.device.type != "cuda" or rows <= QUANTUM:
             return rows
         from crit_plugins.kernels import asks
         if asks("prompt") in (None, "repeatable"):
             return rows
         memory = getattr(getattr(self.parts, "context", None), "memory", None) or memory_of(self.device)
         free = memory.free(release=True) - int(memory.headroom)
-        fit = int(free // per) // QUANTUM * QUANTUM
+        fit = self.spans.rows_in(free) // QUANTUM * QUANTUM
         return max(QUANTUM, min(rows, fit))
 
     def score_slice(self):

@@ -37,6 +37,7 @@ reason = "a script that finds the checkout's own Core where crit is not installe
 
 [system.held_by]
 "inference/core/python/crit_plugins/assemble.py" = "the loader refuses a selection with an unfilled, doubled or undeclared slot, and a model plugin that never called a computing slot"
+"tests/test_interface.py" = "an engine whose plugins call Core as an earlier crit was called is refused before it loads, and the library's own are not"
 "tests/test_core_layering.py" = "Core imports nothing above it and names no plugin of the library"
 "tests/test_plugins.py" = "the loader's refusals"
 

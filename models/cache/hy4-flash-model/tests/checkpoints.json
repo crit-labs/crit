@@ -1,0 +1,15 @@
+{
+  "schema": "crit-model-checkpoints-v1",
+  "layouts": {
+    "safetensors (the release's names)": [
+      "models/cache/hy4-flash-model/tests/test_device.py::Hy4Tests",
+      "models/cache/hy4-flash-model/tests/test_device.py::SparseHy4Tests"
+    ],
+    "GGUF": [
+      "models/cache/hy4-flash-model/tests/test_device.py::GgufHy4Tests"
+    ],
+    "another spelling (names rules)": [
+      "models/cache/hy4-flash-model/tests/test_device.py::RespelledHy4Tests"
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "id": "sparse-indexer",
+  "category": "attention",
+  "summary": "The key selection of a sparse attention: weighted ReLU scores of every key, then the k best by radix select",
+  "agent_guidance": {
+    "use_when": "The model has a learned index that picks the k best keys for each token, and contexts are long",
+    "avoid_when": "The model is dense, or its index has more than 128 heads or heads other than 64, 128 or 256 wide",
+    "provides": [
+      "Scores of tokens against all their keys on matrix units",
+      "The k best positions in ascending order without a sort",
+      "Keys read in place from a paged store"
+    ],
+    "engine_supplies": [
+      "Index queries, keys and head weights",
+      "How many keys each token may see"
+    ],
+    "preserve": [
+      "A causal end a token",
+      "Ties to the lower position, NaN below every number",
+      "The fixed order in which heads are added"
+    ],
+    "adapt": [
+      "Tile sizes and slices",
+      "The shared-memory select for few tokens"
+    ]
+  },
+  "symptoms": [
+    "slow-long-context",
+    "slow-prefill"
+  ],
+  "sources": [
+    {
+      "title": "DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models",
+      "url": "https://arxiv.org/abs/2512.02556",
+      "for": "sparse attention with a learned index"
+    }
+  ],
+  "own_work": "scoring without storing each head's scores, and the radix select",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, Triton; CUDA C++ for the fast select",
+    "model": "Sparse attention with a learned key index",
+    "workload": "Decode tokens and prompt chunks over thousands of keys"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests, the selected positions exactly",
+    "performance": "RTX 5090, 50,000 keys: 23.4 us for one token against 116 with torch, 1.43 ms for 256 tokens against 13.7"
+  }
+}

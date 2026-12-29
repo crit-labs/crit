@@ -243,7 +243,8 @@ class DeviceAttention:
         fusion: "auto", forward takes the output gate's epilogue where fuses() says so (attention:fused); "off", never
         (the model launches the norms' sigmoid_mul apart: the same bits, an ablation).
         prompt_precision: "16-bit" (the default: the prompt readers above) or a low-precision prompt chunk of
-        low_precision.FORMS ("int8", "int8-fp8", "fp4-fp8": paged-kv-attention's low-prefill, quality mode speed only)
+        low_precision.FORMS ("int8", "int8-fp8", "fp4-fp8": paged-kv-attention's low-prefill; "fp8-fp8": its
+        cuda-low-prefill, the codes of FP8 pages multiplied as they are; quality mode speed only)
         for each pool and call it serves (_low_form: the kernel's feature check, no sliding window or distance bias),
         the 16-bit prompt reader for the others."""
         if fusion not in ("auto", "off"):
@@ -337,17 +338,21 @@ class DeviceAttention:
                      "served_vs_scored": "within the readers' rounding"}
         if self.prompt_precision != "16-bit":
             qk, pv = low_precision.FORMS[self.prompt_precision]
+            how = ("cuda-low-prefill (the FP8 keys and values the pages store on FP8 tensor cores as they are, queries "
+                   "as two FP8 terms, P V summed a group)" if qk == "fp8" else
+                   f"low-prefill ({qk} Q K^T over each {low_precision.GROUP}-position group's smoothed keys, {pv} P V, "
+                   "the group holding a row's own position in 16 bits; SageAttention2's method)")
             found["prompt_precision"] = (
-                f"{self.prompt_precision} (quality mode speed): prompt chunks through paged-kv-attention's low-prefill "
-                f"({qk} Q K^T over each {low_precision.GROUP}-position group's smoothed keys, {pv} P V, the group "
-                "holding a row's own position in 16 bits; SageAttention2's method), row-exact, where the kernel "
+                f"{self.prompt_precision} (quality mode speed): prompt chunks through paged-kv-attention's {how}, "
+                "row-exact, where the kernel "
                 "serves the pool's heads, query dtype and page kind on this GPU (its low_prompt feature check) and the "
                 "call has no sliding window or distance bias; the 16-bit prompt reader for the others"
                 + ("" if self.kernels is not None else ": crit's kernel is not loaded, so every prompt chunk reads in "
                    "16 bits"))
             if self._lows:
-                found["prompt_precision_pools"] = {f"{key[3]} d{key[0]}": ("low-prefill" if isinstance(form, dict)
-                                                                         else form) for key, form in self._lows.items()}
+                structure = "cuda-low-prefill" if qk == "fp8" else "low-prefill"
+                found["prompt_precision_pools"] = {f"{key[3]} d{key[0]}": (structure if isinstance(form, dict) else form)
+                                                   for key, form in self._lows.items()}
         if self.flash == "auto":
             found["reader"] = ("auto (reader auto): each pool through crit's CUDA flash tile where it takes the pool's "
                                "heads, query dtype and page kind on this GPU (as reader cuda, faster than the split-KV "
@@ -1307,12 +1312,15 @@ class DeviceAttention:
             self._decode_buffer = self.kernels.DecodeBuffer(self.partial_bytes, lambda kb, vb: scratch.take(kb, vb))
         return {"decoded": self._decode_buffer}
 
-    def _low_form(self, pool, q, out):
-        """The low-prefill arguments ({qk, pv, group}) for a prompt chunk over `pool` (prompt_precision), or None: the
-        16-bit prompt reader, where none is asked, crit's kernel has no prefill_low, the call has a sliding window or
-        a distance bias, the outputs are not in the queries' dtype, or the kernel's low_prompt() refuses the pool's
-        heads, query dtype and page kind on this GPU (the reason kept for the facts)."""
+    def _low_form(self, pool, q, out, fresh=None):
+        """The low-precision arguments ({qk, pv, group}) for a prompt chunk over `pool` (prompt_precision), or None: the
+        16-bit prompt reader, where none is asked, crit's kernel has no prefill_low, the call has a sliding window or a
+        distance bias, or fresh 16-bit rows the form does not read (low_precision.PAGES_ONLY), the outputs are not in
+        the queries' dtype, or the kernel's low_prompt() refuses the pool's heads, query dtype and page kind on this
+        GPU (the reason kept for the facts)."""
         if self.prompt_precision == "16-bit" or self._sliding or self._bias is not None or out.dtype != q.dtype:
+            return None
+        if fresh is not None and low_precision.FORMS[self.prompt_precision][0] in low_precision.PAGES_ONLY:
             return None
         serves = getattr(self.kernels, "low_prompt", None)
         if serves is None:
@@ -1334,7 +1342,7 @@ class DeviceAttention:
         common = dict(key_scales=pages[2] if scaled else None, value_scales=pages[3] if scaled else None,
                       multipliers=pool.scale_values[pool.layers[layer]] if pool.dtype == "fp8" else (1.0, 1.0),
                       scale=scale, out=out, lse=lse, fresh=fresh, sinks=self._sinks)
-        low = self._low_form(pool, q, out) if bias is None else None
+        low = self._low_form(pool, q, out, fresh) if bias is None else None
         if low is not None:
             return self.kernels.prefill_low(q, pages[0], pages[1], pool.dtype, table, position, pool.page, **low,
                                             **common)
@@ -1354,7 +1362,7 @@ class DeviceAttention:
         reader = self._prompt_kernel(pool, q, out)
         ragged = getattr(self.kernels, "prefill_rows", None)
         if reader.get("flash") is False and ragged is not None and not capturing() and self._bias is None and \
-                self._low_form(pool, q, out) is None:
+                self._low_form(pool, q, out, fresh) is None:
             # crit's Triton prompt reader: every row in one launch (each token the bits its row's own launch gives
             # it), the rows' page tables made once a step.
             planned = [batch.row(r) for r in rows]

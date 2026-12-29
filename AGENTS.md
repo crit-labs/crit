@@ -1,3 +1,16 @@
+# Work with crit
+
+Choose first, from what the user has:
+
+- **An engine whose code they control** (their own, or a fork): improve it. Follow
+  [Improving an engine](docs/IMPROVING_ENGINES.md): measure it, pick a technique by symptom, port it, measure again and
+  keep it only if it helps. It needs no crit run, and the rest of this file is not about it. Come back here when the
+  user wants the full record of several changes: the engine then takes part in a run as an
+  [external engine](docs/RUN_RECORDS.md#external-engines).
+- **A model and a GPU**: build a new engine. That is the rest of this file.
+
+In both cases `crit techniques search "what you see"` finds what crit's [library](docs/TECHNIQUES.md) has.
+
 # Build a bespoke engine with crit
 
 Build a complete engine for the user's LLM and hardware, with recorded candidate comparisons and a working
@@ -13,6 +26,8 @@ This file is what crit cannot check for you: how to set up, what to build, and h
 [Run records](docs/RUN_RECORDS.md) (every command and payload, the [plan](docs/RUN_RECORDS.md#plan) rules, the
 [candidate ladder](docs/RUN_RECORDS.md#the-candidate-ladder)), [Building engines](docs/BUILDING_ENGINES.md) (the
 engineering details), [Plugins](docs/PLUGINS.md) and [Eval](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md).
+In crit's docs a plugin is an engine plugin, a part of an engine. The Claude plugin, which teaches an agent to use crit,
+is always named in full.
 Changes to crit itself must meet [what belongs in crit](docs/CONTRIBUTION_CRITERIA.md) and follow
 [Contributing](docs/CONTRIBUTING.md). Before one, read the list of crit's [first-class systems](docs/SYSTEMS.md):
 
@@ -28,7 +43,8 @@ spellings, a kernel tuned for its shapes) stays in its model plugin's layout or 
 uses today is built so any model can use it, and `python tests/test_model_neutral.py` must pass before a change to
 crit is committed.
 
-Install from the repo root with `python -m pip install -e inference/core/python -e models/core/python -e .` (the checkout's Core and its CLI; crit
+Set up the machine as [Setup](docs/BUILDING_ENGINES.md#setup) says: Python, PyTorch for its GPU, the compilers, crit,
+then Core's runtime. In short, with PyTorch installed, install from the repo root with `python -m pip install -e inference/core/python -e models/core/python -e .` (the checkout's Core and its CLI; crit
 refuses to run from a checkout whose Core comes from elsewhere), build Core's runtime once with `crit core build`
 (CMake and a C++20 compiler), then run `crit ...`. A wheel install (`python -m pip install .`, or `pip install crit`
 without a checkout) builds engines too, after the same `crit core build`, which fetches Core's source at the installed
@@ -71,7 +87,7 @@ release's tag: records go in the folder `--project` names (default the current o
   lists, per route, the plugins the new route holds in other versions with the new route's evidence; an improvement
   that fits goes back as a candidate of that route's run (`crit engine upgrade ENGINE ROUTE --from NEW --run
   WORKSPACE`, its budget the user's to extend) and moves the route with `--finish` once it qualifies
-  ([feeding an improvement back](docs/PLUGINS.md#feeding-an-improvement-back)). Report the offers you did not take.
+  ([feeding an improvement back](docs/ROUTES.md#feeding-an-improvement-back)). Report the offers you did not take.
 - **Run the preflight first.** `crit run ... preflight`, which `next` names on a new run, serves a cut of the
   run's checkpoint with the library's plugins at their defaults in minutes, sized from the run, and keeps its report
   in the run folder ([preflight](docs/RUN_RECORDS.md#preflight)). Its failed scenarios are where the library at its
@@ -166,11 +182,11 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
 - **Record what the plugins time at load.** A plugin that picks a path by a measurement (expert-offload's
   `misses: auto`, a `rate` draft width policy's round costs) can pick the other one in the next process: the paths
   need not give the same bits, and a drafting package without a record verified other widths from one load to the
-  next (the same greedy text in 105 to 108 rounds on Qwen4-35B-A3B). Before sealing a candidate whose telemetry shows
-  `decisions` with `measured` above 0, and before comparing packages that draft with a timed width policy, run
-  `crit plugins decisions PACKAGE --model MODEL --context TOKENS` (the run's context) in its source: it records the
-  decisions at that context and at the lower one crit run's checks and Eval reopen at, names the file in the configuration
-  (`"decisions": "decisions.json"`) where none is named, and the package then decides alike wherever it loads
+  next (the same greedy text in 105 to 108 rounds on Qwen4-35B-A3B). `crit run build` and `crit run package` make
+  the record as they package, where the source has none that answers for it (any change to a file or an option voids
+  one). That loads the engine on the device, so run them as you run other GPU work. They print why when they could
+  not. For a package made outside a run, use `crit plugins decisions PACKAGE --model MODEL --context TOKENS` after its
+  last edit
   ([measured decisions](docs/PLUGINS.md#measured-decisions)).
 - **Audit the device's memory before planning it.** `crit plugins memory PACKAGE --model MODEL --context TOKENS`
   loads the engine, serves two short prompt sets and says what each device buffer really holds: the ones nothing
@@ -268,7 +284,8 @@ Each round:
    acceptance) can move by more between passes, so a change the next plan keeps or drops is measured with
    `--rounds 2` or more first. An option that approximates the model (fewer routes, a narrower KV) is judged by
    its drift too: `--quality` scores each variant's Eval quality texts against the run's drift budget.
-4. **Evaluate** on the rungs that have an Eval, with `--baseline` set to the run's first Eval result, then
+4. **Evaluate** on the rungs that have an Eval, with `--baseline` set to the run's first candidate that has one (a
+   certified Eval's generality gate measures its package again beside the new one, about 9 minutes on a 27B), then
    `crit eval kernels` and `crit eval status RESULT --baseline PARENT_RESULT --kernels KERNELS`. Read every report
    status gives before the next plan ([Eval's reports](docs/BUILDING_ENGINES.md#run-the-common-eval-suite)). A failed
    gate, an exactness drop or a repeat difference is a bug and the next candidate's first item. Every lever gets a

@@ -8,12 +8,8 @@ FP8 MMA takes W8A8 rows (compute capability 8.9 on) and the block-scaled FP4 MMA
 operands as they are stored. A call can finish the work of the function that reads its products, `mm_prompt` gives any
 number of rows the same bits, and the two activation quantizers run alone for a provider's GEMM on the same activations.
 
-**Why it exists.** Decode steps, speculative verify windows and short prompts multiply a few rows by every weight: the
-weights' read is the cost, and for a small matrix the launch itself. A CUDA-core GEMV grows compute bound past a few
-rows, and a provider's GEMM picks its kernel, and so each output's sum, by the row count, so a row changes with the rows
-beside it. Here a call is one launch that reads each weight once, and a sum's order depends on the matrix alone: a row
-gets the same bits alone, in a decode call of 16 rows or in a prompt's chunk of 64, on any GPU and with any tuning,
-which keeps batched decoding, verify windows and padded prompt buckets equal to serial decoding.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 
@@ -142,7 +138,7 @@ widened to BF16 ([M][K], rows on 16-byte boundaries), `fp8_mma` the codes themse
 | fp4-tile | `mm_rows` with acts `nvfp4_mma` | as decode-tile's |
 | prompt-tile | `mm_prompt` on the BF16 MMA, any number of rows with the decode rows' bits | PW (warps a CTA), PT (rows a CTA), PK (CTAs a tile's splits of K run in; 0: one wave's rule), PS (staged sub-steps: 2, or 3 with one barrier a sub-step), PF (weights a step ahead, or at the step), PR (16-row groups a warp; 0: the waves rule) |
 | fp4-prompt-tile | `mm_prompt` with acts `nvfp4_mma` | PW (consumer warps a CTA), PR (16-row tiles a warp), PT (tokens a CTA), PK (CTAs a tile's splits of K run in; 0: the prompt tile's rule where the tiles fill a sixteenth of the resident CTAs at most) |
-| quantizers | `quantize_fp8_rows`, `quantize_nvfp4` | none |
+| quantizers | `quantize_fp8_rows`, `quantize_nvfp4`, `quantize_nvfp4_rows` (an input scale a row) | none |
 
 The row tile's knobs are 0 unless a tuning names a matrix and row count, and 0 is a rule on the call's shape and the
 GPU's size:

@@ -32,7 +32,7 @@ std::size_t next_waiting(const std::deque<std::shared_ptr<detail::Request>>& wai
 }
 void Engine::Impl::admit() {
     std::unique_lock lock(wakeup->mutex);
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = Clock::now();
     for(auto it=waiting.begin();it!=waiting.end();) {
         auto r = *it;
         if(*r->cancelled || stopping) {

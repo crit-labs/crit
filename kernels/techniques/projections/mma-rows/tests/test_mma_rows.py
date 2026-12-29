@@ -357,6 +357,29 @@ def test_the_quantizers_give_the_torch_quantizers_bits():
     assert torch.equal(blocked, to_blocked(want_scales.view(torch.uint8)))
 
 
+def test_nvfp4_rows_are_quantized_each_under_its_own_scale():
+    for m, k in ((37, 2048), (3, 12288), (130, 256)):
+        x = activations(m, k, seed=3) * torch.logspace(-3, 3, m, device=dev, dtype=torch.bfloat16)[:, None]
+        x[1, :100], x[2] = 0, 0   # blocks of zeros, a row of them
+        codes = torch.empty(m, k // 2, dtype=torch.uint8, device=dev)
+        blocked = torch.full((-(-m // 128) * 128 * -(-k // 64) * 4,), 0x55, dtype=torch.uint8, device=dev)
+        row_scale = torch.empty(m, device=dev)
+        mr.quantize_nvfp4_rows(x, codes, blocked, row_scale)
+        largest = x.float().abs().amax(1)
+        assert torch.allclose(row_scale[largest > 0], largest[largest > 0] / 2688, rtol=1e-6)
+        scales = []
+        for row in range(m):
+            want_codes, want_scales = nvfp4_quantize(x[row:row + 1], float(1 / row_scale[row].double()))
+            if row != 2:
+                assert torch.equal(codes[row:row + 1], want_codes[:, 0::2] | (want_codes[:, 1::2] << 4)), (m, k, row)
+            scales.append(want_scales.view(torch.uint8))
+        assert not codes[2].any()
+        assert torch.equal(blocked, to_blocked(torch.cat(scales)))   # the padding is written too
+    x[0, 7], x[5, 3] = float("nan"), float("inf")
+    mr.quantize_nvfp4_rows(x, codes, blocked, row_scale)
+    assert row_scale.isnan().nonzero().flatten().tolist() == [0, 5]
+
+
 @pytest.mark.skipif(not (shutil.which("nvcc") or os.environ.get("CUDA_HOME")), reason="needs nvcc")
 def test_the_quantizers_quotient_is_the_rounded_divisions_at_every_value(tmp_path):
     nvcc = shutil.which("nvcc") or os.path.join(os.environ["CUDA_HOME"], "bin", "nvcc")

@@ -82,16 +82,18 @@ class PromptGraphs:
     `before`), for a forward that reads each token's ids with the ones before it. next_pools: the pools of a draft
     layer, which writes a prompt position's rows from the token after it: the driver keeps a second batch, `next`, of the
     same bucket and frontier whose tokens are the ones after the chunk's (as many as run() was given), which stages and
-    settles these pools and which the forward reads for them; None: no such batch."""
+    settles these pools and which the forward reads for them; None: no such batch. needs: the most device bytes a chunk
+    of so many rows takes (crit_plugins.steps.StepBudget.bytes), by which a capture made once the engine serves
+    (crit_plugins.rounds.captures "background") leaves the device's step arena and headroom free (capture)."""
 
     def __init__(self, forward, *, device, buckets=BUCKETS, parts=None, uses=None, pools=(), extra_parts=(),
-                 share_pool=None, history=0, next_pools=None):
+                 share_pool=None, history=0, next_pools=None, needs=None):
         import torch
         self.torch, self.forward, self.device = torch, forward, torch.device(device)
         buckets = sorted({int(b) for b in buckets})
         if not buckets or buckets[0] < 1:
             raise ValueError("prompt buckets are token counts of one or more")
-        self.buckets = buckets
+        self.buckets, self.needs = buckets, needs
         self.batch = PromptBatch(buckets[-1], self.device, history=history)
         self.next = None if next_pools is None else PromptBatch(buckets[-1], self.device)
         found, after = {}, {}
@@ -205,7 +207,9 @@ class PromptGraphs:
 
     def capture(self, bucket):
         """Capture the chunk of `bucket` tokens (crit_plugins.graphs.Capturing): the batch's derive() and the forward,
-        every run around the capture over padding alone, which changes no state."""
+        every run around the capture over padding alone, which changes no state. A graph keeps its memory for good:
+        once Core has sized the step arena, one that would take the arena's or the headroom's bytes is refused
+        (PromptsRefused; the chunk then runs eager, in the arena), or the engine's next large step would find none."""
         self.problems = self._problems()
         if self.problems:
             raise PromptsRefused("the prompt chunk cannot be captured: " + "; ".join(self.problems))
@@ -213,6 +217,7 @@ class PromptGraphs:
             raise ValueError("CUDA graphs need a CUDA device")
         if bucket not in self.buckets:
             raise ValueError(f"{bucket} is none of the buckets {self.buckets}")
+        self._leave_the_arena(bucket)
 
         def padding():
             self._reset()
@@ -229,6 +234,19 @@ class PromptGraphs:
         found = self.graphs[bucket] = self.capturing.capture(f"{bucket} tokens", chunk, padding)
         self._reset()
         return found.graph
+
+    def _leave_the_arena(self, bucket):
+        from .memory import of
+        memory = of(self.device)
+        if self.needs is None or not memory.arena:   # the load's own captures, before the arena is sized
+            return
+        needs = int(self.needs(bucket))
+        memory.need(needs)
+        free, kept = memory.free(release=True), memory.keeps()
+        if free is not None and free - needs < kept:
+            raise PromptsRefused(f"a captured {bucket}-token prompt chunk takes up to {needs / 2**20:,.0f} MiB for good, "
+                                 f"and of the {free / 2**20:,.0f} MiB free the engine's steps and the headroom need "
+                                 f"{kept / 2**20:,.0f} MiB")
 
     @property
     def captured_bytes(self):

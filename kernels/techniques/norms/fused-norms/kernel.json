@@ -64,7 +64,7 @@
       "bench": "bench.py:LongRows"
     },
     "act-mul": {
-      "what": "activation products (silu_mul, gelu_mul, sigmoid_mul): BLOCK values of one row a program, elementwise; silu_gates (a low-rank mix's activation and gates from one row of its down product) a row a program",
+      "what": "activation products (silu_mul, gelu_mul, sigmoid_mul, relu_square): BLOCK values of one row a program, elementwise; silu_gates (a low-rank mix's activation and gates from one row of its down product) a row a program",
       "call": "silu_mul",
       "rows": [1, 1048576],
       "tune_rows": [1, 8, 64, 512, 4096],

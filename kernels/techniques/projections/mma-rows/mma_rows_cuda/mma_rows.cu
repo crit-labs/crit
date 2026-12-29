@@ -95,6 +95,46 @@ __global__ void __launch_bounds__(256) nvfp4_codes_kernel(const __nv_bfloat16* _
   *reinterpret_cast<uint2*>(codes + (size_t)row * (K >> 1) + 8 * j) = make_uint2(lo, hi);
 }
 
+// Each row by its own scale: one CTA a padded row, a thread a block and as many passes as the row has blocks past the
+// CTA's threads. The row's largest |value| gives its input scale g = 6 * 448 / largest (the largest block scale E4M3
+// has), and row_scale[row] = 1 / g, which the row's products are multiplied by. A row holding a NaN or an infinity
+// gets a NaN one.
+constexpr float kRcp2688 = 1.0f / (6.0f * 448.0f);
+__global__ void __launch_bounds__(kRowThreads) nvfp4_rows_kernel(const __nv_bfloat16* __restrict__ x, int64_t ldx,
+                                                                 int M, int K, uint8_t* __restrict__ codes,
+                                                                 uint8_t* __restrict__ scales,
+                                                                 float* __restrict__ row_scale, int blocks_padded) {
+  __shared__ uint32_t part[kRowThreads / 32];
+  griddep_start();
+  const int row = blockIdx.x, blocks = K >> 4, warps = blockDim.x >> 5;
+  if (row >= M) {
+    for (int j = threadIdx.x; j < blocks_padded; j += blockDim.x) scales[scale_offset(row, j, 0, blocks_padded >> 2)] = 0;
+    return;
+  }
+  const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)row * ldx);
+  uint32_t most = 0u;
+  for (int j = threadIdx.x; j < blocks; j += blockDim.x)
+    most = max(most, larger(__vmaxu2(larger2(__ldg(src + 2 * j)), larger2(__ldg(src + 2 * j + 1)))));
+  most = __reduce_max_sync(0xffffffffu, most);
+  if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = most;
+  __syncthreads();
+  for (int w = 0; w < warps; ++w) most = max(most, part[w]);
+  const bool finite = most < 0x7F80u;
+  const float s = __uint_as_float(most << 16) * kRcp2688;
+  const float g = finite ? __frcp_rn(s < 1e-30f ? 1e-30f : s) : 1.f, g_rcp = __frcp_rn(g);
+  for (int j = threadIdx.x; j < blocks_padded; j += blockDim.x) {
+    const size_t at = scale_offset(row, j, 0, blocks_padded >> 2);
+    if (j >= blocks) {
+      scales[at] = 0;
+      continue;
+    }
+    uint32_t lo, hi;
+    scales[at] = static_cast<uint8_t>(nvfp4_block(__ldg(src + 2 * j), __ldg(src + 2 * j + 1), g, g_rcp, lo, hi));
+    *reinterpret_cast<uint2*>(codes + (size_t)row * (K >> 1) + 8 * j) = make_uint2(lo, hi);
+  }
+  if (threadIdx.x == 0) row_scale[row] = finite ? g_rcp : __int_as_float(0x7fc00000);
+}
+
 bool valid(const Problem& p) {
   return p.M >= 1 && p.M <= kMaxRows && p.K >= kStep && p.K % kStep == 0 && p.N >= 1 && p.splits >= 1 &&
          p.splits <= kMaxSplits && p.parts >= 1 && p.parts <= kMaxParts && p.N % p.parts == 0 &&
@@ -194,6 +234,14 @@ cudaError_t enqueue_quantize_nvfp4(const void* x, int64_t ldx, int M, int K, flo
   return launch_kernel(nvfp4_codes_kernel, dim3((unsigned)((threads + 255) / 256)), dim3(256), stream,
                        static_cast<const __nv_bfloat16*>(x), ldx, M, K, input_scale, input_rcp, codes, blocked_scales,
                        rows_padded, blocks_padded);
+}
+
+cudaError_t enqueue_quantize_nvfp4_rows(const void* x, int64_t ldx, int M, int K, std::uint8_t* codes,
+                                        std::uint8_t* blocked_scales, float* row_scale, cudaStream_t stream) {
+  if (M < 1 || K < 16 || K % 16) return cudaErrorInvalidValue;
+  return launch_kernel(nvfp4_rows_kernel, dim3((M + 127) / 128 * 128), dim3(kRowThreads), stream,
+                       static_cast<const __nv_bfloat16*>(x), ldx, M, K, codes, blocked_scales, row_scale,
+                       (K / 16 + 3) / 4 * 4);
 }
 
 }  // namespace crit::kernels::mma_rows

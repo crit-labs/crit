@@ -4,7 +4,8 @@ Its tokens are characters. The greedy reply is REPLY cut to max_tokens, one piec
 (--fast halves it); stop strings cut it. --render chars counts the prompt as the characters of the messages' contents,
 --render text as Eval's test tokenizer renders it ('<role>content' per message, then '<a>'). It writes its own process
 id, and with --child the id of a child process it starts and leaves running, one per line to --pids, so a test can
-check the whole process tree is gone once crit stops it, and its context (--context) to --pids too.
+check the whole process tree is gone once crit stops it, and its context (--context) to --pids too. --scores answers
+the scoring call's empty question as an engine that has the call does, and --no-usage leaves the usage out of a stream.
 """
 import argparse
 import json
@@ -26,6 +27,8 @@ def main():
     parser.add_argument("--child", action="store_true")
     parser.add_argument("--context", type=int)
     parser.add_argument("--pids")
+    parser.add_argument("--scores", action="store_true", help="Refuse an empty scoring call as an engine that has it")
+    parser.add_argument("--no-usage", action="store_true", help="Stream no usage, which Eval cannot measure")
     parser.add_argument("--exit", type=int, help="Exit with this code before serving")
     args = parser.parse_args()
     if args.exit is not None:
@@ -69,6 +72,9 @@ def main():
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            if args.scores and self.path == "/v1/crit/score":
+                self.send(400, {"error": {"message": "prompt_ids is missing"}})
+                return
             if self.path != "/v1/chat/completions":
                 self.send(404, {"error": {"message": f"{self.path} is not served"}})
                 return
@@ -105,7 +111,9 @@ def main():
                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
                 event({"id": "toy", "object": "chat.completion.chunk", "model": "toy",
                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
-                event({"id": "toy", "object": "chat.completion.chunk", "model": "toy", "choices": [], "usage": usage})
+                if not args.no_usage:
+                    event({"id": "toy", "object": "chat.completion.chunk", "model": "toy", "choices": [],
+                           "usage": usage})
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

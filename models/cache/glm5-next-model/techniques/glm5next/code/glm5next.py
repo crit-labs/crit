@@ -1,16 +1,7 @@
 """GLM-5.3-Flash's own pieces (transformers' glm5_next_text): a hybrid decoder over four residual streams mixed by
-manifold-constrained hyper-connections, of Kimi delta attention layers and latent attention layers without positions
+manifold-constrained hyper-connections (the technique hyper-streams), of Kimi delta attention layers and latent attention layers without positions
 whose indexer picks pools of four positions.
 
-    hyper-streams          the residual (mHC): S streams, each a copy of the embedding row at the start. Before each
-                           block the streams' flattened row is normed without a weight (FP32) and multiplied by the
-                           mix's fn (FP32) to (2 + S) S numbers: pre = sigmoid(scale_0 x + base) + eps, post =
-                           2 sigmoid(scale_1 x + base), comb = softmax(scale_2 x + base) + eps over a row, made doubly
-                           stochastic by Sinkhorn's iterations (a column pass, then hc_sinkhorn_iters - 1 row and
-                           column passes, each dividing by its sum + eps). The block reads RMSNorm(sum_s pre_s
-                           stream_s) (input_layernorm before the mixer, post_attention_layernorm before the FFN) and
-                           the streams become post_s * out + sum_r comb_rs stream_r (in the streams' dtype). The head
-                           reads the final norm of the streams' mean.
     kimi-delta             KDA over the recurrence slot (a decay a key row: the recurrence plugin's decays_keys): q, k
                            and v projections through one causal depthwise convolution (SiLU) of their three kernels,
                            the decay a channel g = lower_bound sigmoid(exp(A_log) (f_b(f_a(h)) + dt_bias)) (or
@@ -31,186 +22,10 @@ whose indexer picks pools of four positions.
                            its own: crit's indexed attention at blocks of index_kpool positions (each block's key the
                            pooled key, written at its last position). The MTP layer's attends its whole pool.
 
-The draft layer: the checkpoint's MTP layer (no streams), as DeepSeek's: eh_proj over [enorm(embedding of the next
-token), hnorm(the target's final-normed row)], a pre-norm decoder layer of latent attention and experts,
-shared_head.norm before the model's head. transformers has no code for it (its glm5_next ignores the layer): drafts
-are verified by the target, so the form decides only how many are accepted.
-
-The reference: transformers' modeling_glm5_next.py (Glm5NextTextHyperConnection, Glm5NextTextLinearAttention,
+The reference: transformers' modeling_glm5_next.py (Glm5NextTextLinearAttention,
 Glm5NextTextAttention and Glm5NextTextIndexer)."""
-from crit_plugins.arithmetic import ALONE, CALL, kept
-
-from ..core.template.blocks import _tensor, sigmoid
-from ..core.template.residual import _vector
+from ..core.template.blocks import _tensor, alone, alone_levels, sigmoid
 from ..core.indexed_attention.indexed_attention import IndexedAttention
-
-
-def _alone(m, ctx, fn, x):
-    """fn over rows x: decode rows (every row where the model's rows_alone) one at a time, so each has the bits it has
-    alone; a prompt group in one call."""
-    found = []
-    for first, end, prompt in ctx.groups:
-        if prompt and not m.rows_alone:
-            found.append(fn(x[first:end]))
-        else:
-            found += [fn(x[i:i + 1]) for i in range(first, end)]
-    return found[0] if len(found) == 1 else m.torch.cat(found)
-
-
-def _levels(m):
-    """The level of the products _alone makes (crit_plugins.exactness)."""
-    return kept(ALONE, ALONE if m.rows_alone else CALL)
-
-
-# -- the residual -----------------------------------------------------------------------------------------------------
-class _Mix:
-    """One hyper-connection: fn FP32 [(2 + S) S][S * hidden], base [(2 + S) S], scale [3], and the RMSNorm weight of
-    the block's input row."""
-    __slots__ = ("fn", "base", "scale", "norm")
-
-    def __init__(self, fn, base, scale, norm):
-        self.fn, self.base, self.scale, self.norm = fn, base, scale, norm
-
-
-class HyperStreams:
-    """The mHC residual (module docstring). Layout keys (beside `block`): count (the config key of S, hc_mult), mixer
-    and ffn (the two connections' prefixes before fn, base and scale: the release's hc_attn_, hc_ffn_)."""
-
-    name = "hyper-streams"
-
-    def __init__(self, model, spec):
-        m = self.m = model
-        self.count = int(m.setting(spec.get("count", "hc_mult")) or 0)
-        if self.count < 2:
-            raise ValueError(f"glm5next: hyper-connections join two streams or more, not {self.count}")
-        self.iterations = int(m.setting("hc_sinkhorn_iters") or 20)
-        self.epsilon = float(m.setting("hc_eps") or 1e-6)
-        self.attn, self.ffn = spec.get("mixer", "hc_attn_"), spec.get("ffn", "hc_ffn_")
-        self.pre = m.layout.get("pre_norm", "input_layernorm")
-        self.post = m.layout.get("post_norm", "post_attention_layernorm")
-        self.width = m.hidden   # a draft feature: the final-normed row
-        self.final = None
-
-    def anchor(self):
-        return self.pre + ".weight"
-
-    def names(self, prefix):
-        return [prefix + "norm.weight"]
-
-    def load(self, prefix):
-        self.final = _vector(self.m, prefix + "norm.weight")
-
-    def _mix(self, p, norm):
-        m, s = self.m, self.count
-        fn = _tensor(m, p + "fn").float().contiguous()
-        if tuple(fn.shape) != ((2 + s) * s, s * m.hidden):
-            raise ValueError(f"glm5next: {p}fn is {list(fn.shape)}, {s} streams of {m.hidden} take "
-                             f"{[(2 + s) * s, s * m.hidden]}")
-        return _Mix(fn, _tensor(m, p + "base").float(), _tensor(m, p + "scale").float(), norm)
-
-    def layer(self, p):
-        m = self.m
-        return (self._mix(p + self.attn, _vector(m, p + self.pre + ".weight")),
-                self._mix(p + self.ffn, _vector(m, p + self.post + ".weight")))
-
-    def carry(self, itemsize):
-        """The state's bytes a token: the streams."""
-        return self.count * self.m.hidden * itemsize
-
-    def weights(self, streams, mix, ctx):
-        """(pre, post, comb) FP32 of the streams [tokens][S][hidden]: [tokens][S], [tokens][S], [tokens][S][S]."""
-        m, torch, s, eps = self.m, self.m.torch, self.count, self.epsilon
-        t = streams.shape[0]
-        flat = streams.reshape(t, s * m.hidden).float()
-        normed = flat * torch.rsqrt(flat.square().mean(-1, keepdim=True) + m.eps)
-        mixed = _alone(m, ctx, lambda x: x @ mix.fn.T, normed)
-        pre_w, post_w, comb_w = mixed.split([s, s, s * s], dim=-1)
-        base, scale = mix.base, mix.scale
-        pre = sigmoid(pre_w * scale[0] + base[:s]) + eps
-        post = 2 * sigmoid(post_w * scale[1] + base[s:2 * s])
-        comb = torch.softmax(comb_w.view(t, s, s) * scale[2] + base[2 * s:].view(s, s), dim=-1) + eps
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-        for _ in range(self.iterations - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
-            comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
-        return pre, post, comb
-
-    def _input(self, streams, pre, norm):
-        """The block's input rows: RMSNorm(sum_s pre_s stream_s), the sum in FP32 rounded to the streams' dtype."""
-        collapsed = (pre[..., None] * streams).sum(dim=1).to(streams.dtype)
-        return self.m._norm(collapsed, norm)
-
-    def _join(self, streams, out, post, comb):
-        """post_s * out + sum_r comb_rs stream_r, as the reference's BF16 product and matmul: each product of 16-bit
-        values is exact in FP32, summed in FP32 and rounded once; the two terms rounded, then added."""
-        dtype = streams.dtype
-        spread = post.to(dtype)[:, :, None] * out.to(dtype)[:, None, :]
-        weights, rows = comb.to(dtype).float(), streams.float()
-        mixed = weights[:, 0, :, None] * rows[:, 0, None, :]
-        for r in range(1, self.count):
-            mixed = mixed + weights[:, r, :, None] * rows[:, r, None, :]
-        return spread + mixed.to(dtype)
-
-    def _block(self, streams, mix, block, ctx):
-        pre, post, comb = self.weights(streams, mix, ctx)
-        out = block.forward(self._input(streams, pre, mix.norm), ctx)
-        return self._join(streams, out, post, comb)
-
-    def begin(self, layers, x, ctx):
-        if any(layer.before for layer in layers):
-            raise ValueError("glm5next: hyper-streams add no rows before a layer")
-        return (x[:, None, :].repeat(1, self.count, 1),)
-
-    def advance(self, layers, i, state, ctx):
-        layer, mixes = layers[i], layers[i].res
-        streams = self._block(state[0], mixes[0], layer.mixer, ctx)
-        return (self._block(streams, mixes[1], layer.ffn, ctx),)
-
-    def end(self, layers, state, ctx):
-        """(h, feature): the final norm of the streams' mean (in FP32, rounded), which is the feature too."""
-        streams = state[0]
-        h = self.m._norm(streams.float().mean(dim=1).to(streams.dtype), self.final)
-        return h, h
-
-    def forward(self, layers, x, ctx):
-        state = self.begin(layers, x, ctx)
-        for i in range(len(layers)):
-            state = self.advance(layers, i, state, ctx)
-        return self.end(layers, state, ctx)
-
-    # -- the draft layer (the checkpoint's MTP layer, DeepSeek's form without streams): eh_proj over [enorm(embedding
-    #    of the next token), hnorm(the target's feature)], one pre-norm decoder layer of the model's latent attention
-    #    and experts, shared_head.norm, whose rows are the next step's feature and the draft head's input ------------
-    def draft_stored(self, p):
-        return p + "eh_proj.weight" in self.m.ck
-
-    def draft(self, p, encode):
-        m, lp = self.m, p + "layers.0."
-        return {"norm_e": _vector(m, p + "enorm.weight"), "norm_h": _vector(m, p + "hnorm.weight"),
-                "fc": m.matrices.load([p + "eh_proj"], "mtp_fc", encode),
-                "final": _vector(m, p + "shared_head.norm.weight"),
-                "pre": _vector(m, lp + self.pre + ".weight"), "post": _vector(m, lp + self.post + ".weight")}
-
-    def draft_input(self, d, embedded, feature, ctx):
-        m = self.m
-        joined = m.torch.cat([m._norm(embedded, d["norm_e"]), m._norm(feature, d["norm_h"])], dim=-1)
-        return ctx.mm(joined, d["fc"])
-
-    def draft_keys(self, d, x, ctx):
-        """The draft layer's mixer input of rows whose KV alone is written (prompt positions)."""
-        return self.m._norm(x, d["pre"])
-
-    def draft_forward(self, d, layer, x, ctx):
-        """(out, feature) of the draft layer over its input rows: the rows the draft head reads, the next step's
-        feature."""
-        m = self.m
-        h = m._norm(x, d["pre"])
-        h, x = m._norm(layer.mixer.forward(h, ctx), d["post"], residual=x)
-        out, _ = m._norm(layer.ffn.forward(h, ctx), d["final"], residual=x)
-        return out, out
-
-    def exactness(self):
-        return _levels(self.m)
 
 
 # -- Kimi delta attention ---------------------------------------------------------------------------------------------
@@ -400,9 +215,9 @@ class LatentIndexed(IndexedAttention):
 
     # -- the rows -----------------------------------------------------------------------------------------------------
     def _each(self, equation, x, weights, ctx):
-        """The per-head products of rows x ([tokens][heads][n]) with a matrix a head, in FP32 (_alone)."""
+        """The per-head products of rows x ([tokens][heads][n]) with a matrix a head, in FP32 (blocks.alone)."""
         torch = self.m.torch
-        return _alone(self.m, ctx, lambda rows: torch.einsum(equation, rows, weights), x.float())
+        return alone(self.m, ctx, lambda rows: torch.einsum(equation, rows, weights), x.float())
 
     def _rows(self, h, ctx):
         """(queries [tokens][heads][rank] absorbed into the latent space, the latent [tokens][1][rank], the queries'
@@ -422,7 +237,7 @@ class LatentIndexed(IndexedAttention):
         raw = ctx.mm(h, self.index_k)
         k = torch.nn.functional.layer_norm(raw.float(), (self.index_dim,), self.k_norm[0], self.k_norm[1],
                                            1e-6).to(h.dtype)
-        gate = _alone(m, ctx, lambda x: torch.nn.functional.linear(x, self.pool_gate), h.to(torch.bfloat16))
+        gate = alone(m, ctx, lambda x: torch.nn.functional.linear(x, self.pool_gate), h.to(torch.bfloat16))
         w = ctx.mm(h, self.index_w).float() * self.head_factor
         return q.contiguous(), torch.cat([k, gate.to(h.dtype)], dim=-1).contiguous(), w.contiguous()
 
@@ -454,9 +269,9 @@ class LatentIndexed(IndexedAttention):
         return keys.reshape(*slots.shape, 2 * self.index_dim)[..., :self.index_dim]
 
     def exactness(self):
-        """The lower of its per-head products' level (_alone) and its selection's (IndexedAttention)."""
+        """The lower of its per-head products' level (blocks.alone) and its selection's (IndexedAttention)."""
         from crit_plugins.exactness import PHASES, rank
-        own, picks = _levels(self.m), super().exactness()
+        own, picks = alone_levels(self.m), super().exactness()
         return {phase: (own[phase] if picks[phase] is None else min(own[phase], picks[phase], key=rank))
                 for phase in PHASES}
 
@@ -485,4 +300,3 @@ class LatentIndexed(IndexedAttention):
 
 
 BLOCKS = {"kimi-delta": KimiDelta, "glm5-latent-attention": LatentIndexed}
-RESIDUALS = {HyperStreams.name: HyperStreams}

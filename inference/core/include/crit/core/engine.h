@@ -19,7 +19,7 @@ namespace crit::core {
 namespace detail { struct RequestWakeup; }
 // Builds the model; it may keep the ledger for its own reservations.
 using Factory = std::function<std::unique_ptr<Model>(const Profile&, Resources&)>;
-// Host steady-clock phase durations Core observed for one request, in
+// Host phase durations (src/runtime/clock.h) Core observed for one request, in
 // nanoseconds; zero when a phase did not occur. Admission is when the worker
 // opens the request. Prefill ends when Core accepts progress reporting prefill
 // complete; token times are publications. These are host observations.

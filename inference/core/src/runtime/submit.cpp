@@ -182,7 +182,7 @@ Handle Engine::Impl::submit(std::vector<Token> prompt,std::uint32_t output,bool 
     auto handle = std::make_unique<Handle::Impl>();
     handle->engine = shared_from_this();
     request->id = ++next_request; request->result.request_id=request->id;
-    request->submitted=std::chrono::steady_clock::now();
+    request->submitted=detail::Clock::now();
     waiting.push_back(request);
     ++*outstanding; handle->outstanding=outstanding;
     // No throwing operation may follow attaching an uncompleted request to a

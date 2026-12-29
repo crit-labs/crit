@@ -6,13 +6,14 @@ them ([the plugin on CUDA](#the-plugin-on-cuda)). Beside it stand the formats' r
 integer codec with one FP32 scale per group, an E4M3FN/BF16 row codec with a double-accumulating oracle, and NVFP4.
 Encoded model formats are interchangeable only when their exact word, scale and layout semantics match.
 
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
+
 ## When to use it
 
 Use the plugin for the projections of a checkpoint in one of these formats (a GGUF file's go through
-[gguf-projections](../gguf-projections/README.md)). Use the codecs to reason about weight bandwidth, packing and
-numerical identity, or as a host oracle for an implementation of one of them. An existing encoded artifact
-needs its own decoder unless its layout and arithmetic match. Quantizing weights reduces
-traffic, but decode cost and approximation may outweigh the saving for a workload.
+[gguf-projections](../gguf-projections/README.md)), and the codecs as a host oracle for an implementation of one of
+them.
 
 ## The reference codecs
 
@@ -65,10 +66,8 @@ lowers the relative weight error from 0.0951 to 0.0870, and on one small model (
 
 ## Matched decode and prompt kernels
 
-Decode runs a projection on 1 to 8 rows, prefill on thousands, and the fast kernel for each sums in its own order, so a
-token's logits change with how it was computed: decoded, verified in a speculative round, prefilled or replayed from a
-prompt cache. crit's honesty, request-history and prompt-cache gates compare exactly those. A matched pair declares one
-per-output order that a decode kernel and a prompt GEMM both keep.
+crit's honesty, request-history and prompt-cache gates compare a token's logits decoded, verified, prefilled and
+replayed. A matched pair declares one per-output order that a decode kernel and a prompt GEMM both keep.
 
 ### FP8: MXFP8, 128 x 128 blocks, row scales
 
@@ -246,8 +245,20 @@ hands it plain rows.
 ### Prompt rows
 
 `prompt_gemm` chooses the GEMM; `activations` and `prompt` (weight-only NVFP4's prompt arithmetic: `bf16`, `fp8`,
-`fp16_acc`) choose what it multiplies. A model plugin may pass each matrix's role (`load(tensors, format, role)`), and
+`fp16_acc`, `nvfp4`) choose what it multiplies. A model plugin may pass each matrix's role (`load(tensors, format, role)`), and
 `prompt_roles` gives the roles it names their own arithmetic (`prompt: fp16_acc` with `prompt_roles: gate_up=fp8`).
+
+A weight-only NVFP4 matrix's prompt rows in `fp8` multiply its FP8 rows, decoded at every call, a chunk at a time, and
+that costs prompts most of what FP8 activations give them. With `prompt_copy` each target matrix keeps those rows on the
+device beside its codes, as an FP8 matrix of its own, and its prompt rows run that matrix's GEMM (the values are the
+same). Decode steps read the codes alone. It takes a byte a value more (`prompt_copies` in the facts, priced by
+`held_bytes`), so it is for a model whose matrices fit the device twice.
+
+With `prompt: nvfp4` they multiply the codes themselves with NVFP4 activation rows, W4A4 for a matrix whose checkpoint
+gives no input scale: `mma-rows` quantizes each row under a scale of its own (6 x 448 over its largest value), and
+`int-block-experts`' GEMM multiplies the row's products by it. Nothing is decoded or copied but the block scales. The
+facts then say `stored` of NVFP4's prompt activations, which is what the configuration asks. Its activations are the
+coarsest, so measure the drift (`crit run ablate --quality`).
 
 #### `native`
 
@@ -337,7 +348,7 @@ Option `fusion: off` turns the hooks off for an ablation, with the same bits.
 
 ### Re-encoding at load
 
-Three kinds of 16-bit matrix may be held in fewer bits, by one FP64 encoder at load: `fp8` is E4M3 with one FP32 scale
+Three kinds of 16-bit matrix, and FP8 ones by name, may be held in fewer bits, by one FP64 encoder at load: `fp8` is E4M3 with one FP32 scale
 a row, `nvfp4` E2M1 codes with an E4M3 scale per 16 values and one FP32 global scale, code for code this entry's
 `quantize_row`, and weight only, since no calibrated activation scale exists for it.
 
@@ -346,6 +357,7 @@ a row, `nvfp4` E2M1 codes with an E4M3 scale per 16 values and one FP32 global s
 | Draft-only (an MTP layer, a draft head) | The model plugin: `load(tensors, format, role, encode=...)`, also from FP8 to `nvfp4` | | |
 | The output head (role `head`) | Option `head`: `stored`, `fp8`, `nvfp4`, `auto` | `nvfp4` with exactness `relaxed`, else `fp8`; `fp8` too where the configuration asks `stored` prompt activations of NVFP4 | `stored` |
 | Every other 16-bit target matrix | Option `trunk`: the same values | `fp8` | `stored` |
+| Target matrices stored in FP8 | Option `fp8_nvfp4`: their roles, or `all` (not the head, nor `trunk_keep`'s) | none | none |
 
 - **Draft-only** encoding is outside the run's weights rule, since the stored target verifies every draft. An MTP layer
   and head of a 27B model move about 0.95 GB a draft step as NVFP4 instead of 1.7 GB as FP8.
@@ -354,6 +366,12 @@ a row, `nvfp4` E2M1 codes with an E4M3 scale per 16 values and one FP32 global s
   `stored` in a run whose `weights_policy` is `as_stored`. A 27B's head moves about 1.3 GB a step in FP8 instead of 2.5
   GB in BF16, and a W8A8 prompt row multiplies at twice the BF16 rate on a device with FP8 tensor cores. `auto` keeps
   the trunk in FP8 because weight-only NVFP4 takes longer there (Qwen4-35B-A3B: decode about 4 %, prefill 16 %).
+- **`fp8_nvfp4`** re-encodes stored FP8 matrices to NVFP4: a decode step reads 44 % less of them, and with `prompt:
+  nvfp4` their prompt rows run on the FP4 GEMM. It is a second rounding of the target's weights and never on by itself:
+  measure the drift role by role. On Qwen3.8-27B NVFP4 (RTX 5090) all of them made a drafting round 17.7 ms -> 15.6 and
+  a 1,024-token prompt 106 ms -> 84, with a prompt p99 KLD of 5.7 on one text; the last MLPs, the linear attention's
+  output and the head alone took 16.9 ms and 98 ms, with that text's p99 where it was (3.1 against 3.3). Prompt rows in
+  FP8 did not lower the drift: it is the weights'.
 - **`trunk_keep`** names the roles that stay as stored (default `router,shared_gate,index_qk`: small matrices whose
   outputs pick an expert or a key, where a 3-bit mantissa turns near-ties into other choices).
 - **Shapes.** FP8 rows that are no multiple of 16 are padded with zero rows (`row_padding`); a matrix whose columns are
@@ -361,13 +379,14 @@ a row, `nvfp4` E2M1 codes with an E4M3 scale per 16 values and one FP32 global s
 - **Memory.** The 16-bit copy goes back to the device at the plugin's next call after the model plugin dropped it
   (`release_dropped`), so an expert cache can use the bytes. A device plan made before the load prices a matrix at
   `held_bytes(format, rows, columns, stored, role)`.
-- **Facts.** `draft_encoding`, `head_encoding` and `trunk_encoding` record the stored and encoded format, bytes before
+- **Facts.** `draft_encoding`, `head_encoding`, `trunk_encoding` and `fp8_encoding` record the stored and encoded format, bytes before
   and after and what chose it; `ROLE:kept` and `trunk_kept` what stayed as stored, and why.
 
 A weight-only NVFP4 matrix, re-encoded or stored without an `input_scale` beside W4A4 ones (ModelOpt's `W4A16_NVFP4`
 group under `MIXED_PRECISION`), multiplies 16-bit decode rows through the NVFP4 GEMV and runs its prompt rows in
 `prompt`'s arithmetic (`auto`: what the configuration's prompt activations ask of NVFP4, else `bf16`). The facts'
-`prompt_activations` name such roles apart: `nvfp4_by_role` for re-encoded ones beside a checkpoint's W4A4 matrices,
+`prompt_activations` name such roles apart: `nvfp4_by_role` for re-encoded ones beside a checkpoint's W4A4 matrices
+where they multiply other activations than those (or, stored in FP8, than FP8 ones),
 `nvfp4_weight_only` for stored ones.
 
 ## What the code supplies
@@ -432,7 +451,7 @@ FP4 quantization writes the codes and scales in the swizzled layout cuBLASLt's N
 scales, tiled, not row-major); check them against this entry's codec on a few rows before trusting the layout. Check the
 prompt's drift against the reference, since activations are quantized too.
 
-## Costs and validation
+## Validation
 
 Storage is `ceil(R * W * bits / 8) + 4 * R * W / G` bytes with FP32 scales; smaller
 groups trade scale traffic for accuracy. The Python fallback dequantizes the whole

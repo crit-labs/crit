@@ -177,6 +177,16 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no library plugin of the attention slot provides attention:nothing"):
             candidate.serving("attention", {"attention:nothing"})
 
+    def test_several_updates_a_token_take_the_recurrence_that_counts_them(self):
+        draft = Tiny.get("draft")
+        found = candidate.facts(draft)
+        self.assertEqual((found["householder"], candidate.needed_facts(found)["recurrence"]), (1, set()))
+        with mock.patch("crit.models.options_for", return_value={}):
+            selection, plugins = candidate.library_selection(draft, {**found, "householder": 3, "routed": True})
+        self.assertEqual(selection["use"]["recurrence"], "householder-recurrence")
+        self.assertEqual(selection["options"]["householder-recurrence"], {"elastic": True})
+        self.assertIn("householder-recurrence", plugins)
+
     def test_recurrent_states_are_elastic_beside_an_expert_cache_as_the_kv_pools_are(self):
         draft = Tiny.get("draft")
         found = {**candidate.facts(draft), "routed": True}
@@ -184,6 +194,12 @@ class SelectionTests(unittest.TestCase):
             selection, _ = candidate.library_selection(draft, found)
         self.assertEqual(selection["options"]["attention-state"], {"elastic": True})
         self.assertEqual(selection["options"]["sequential-recurrence"], {"elastic": True})
+
+    def test_a_gguf_takes_the_projections_of_its_stored_blocks(self):
+        found = {**candidate.facts(Tiny.get("dense")), "stored": ["stored:gguf"]}
+        selection, plugins = candidate.library_selection(Tiny.get("dense"), found)
+        self.assertEqual(selection["use"]["projections"], "gguf-projections")
+        self.assertIn("gguf-projections", plugins)
 
     def test_a_checkpoint_no_model_plugin_serves_is_refused_by_name(self):
         found = {**candidate.facts(Tiny.get("dense")), "model_plugin": None}
@@ -210,6 +226,22 @@ class CutTests(unittest.TestCase):
 
 
 class BudgetTests(unittest.TestCase):
+    def test_a_cut_of_a_looped_decoder_keeps_layers_of_each_part_and_counts_them(self):
+        kinds = ["linear_attention", "mlp", "full_attention", "mlp"]
+        counted = {"num_hidden_layers": 12, "layer_types": kinds * 3, "n_input_layers": 4, "n_recurrent_layers": 6,
+                   "n_output_layers": 2, "n_recurrent_loops": 3}
+        bounded = {"num_hidden_layers": 12, "layer_types": kinds * 3, "loop_core_start": 4, "loop_core_end": 10,
+                   "loop_num_passes": 3}
+        for config, stated in ((counted, {"n_input_layers": 3, "n_recurrent_layers": 3, "n_output_layers": 2}),
+                               (bounded, {"loop_core_start": 3, "loop_core_end": 6})):
+            with self.subTest(config=sorted(stated)):
+                layers = cut.default_layers(config)
+                self.assertEqual(layers, [0, 1, 2, 4, 5, 6, 10, 11])
+                found = cut.Cut(layers, 12).config(config)
+                self.assertEqual({key: found[key] for key in stated}, stated)
+                self.assertEqual((found["num_hidden_layers"], len(found["layer_types"])), (8, 8))
+        self.assertEqual(cut.default_layers({"num_hidden_layers": 12, "layer_types": kinds * 3}), [0, 1, 2])
+
     def test_a_scenario_runs_only_where_its_estimate_fits_what_is_left(self):
         now = [0.0]
         budget = plan.Budget(100, {"prompt_32k": 50.0}, clock=lambda: now[0])

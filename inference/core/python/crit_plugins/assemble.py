@@ -6,9 +6,9 @@ import importlib.machinery
 import importlib.util
 from pathlib import Path
 import sys
-import time
 import types
 
+from crit_core import clock
 from .manifest import (HOST, ID, MANIFEST, REQUIRED_SLOTS, SLOT, PluginError, load_manifest, options_for,
                        source_plugin, unsupported)
 from .contracts import Contracts
@@ -887,13 +887,13 @@ def assemble(selection, registry, context=None, facts=(), budget=None, device=No
     try:
         for plugin_id in order:
             held, seen = measure(), len(observe.plans) if observe is not None else 0
-            began = time.perf_counter()
+            began = clock.now()
             module = load_module(registry[plugin_id])
             factory = getattr(module, registry[plugin_id]["entry"][1], None)
             if not callable(factory):
                 raise PluginError(f"{plugin_id}: {'.'.join(registry[plugin_id]['entry'])} is no function")
             instances[plugin_id] = factory(context, options[plugin_id], parts)
-            assembly.seconds[plugin_id] = time.perf_counter() - began
+            assembly.seconds[plugin_id] = clock.now() - began
             if device is not None and device != HOST:
                 for slot in registry[plugin_id]["fills"]:
                     lacking = registry.contracts.device_missing(slot, instances[plugin_id])

@@ -100,14 +100,6 @@ def rotate(q, inv_freq, position):
     return q * cos + turned * sin
 
 
-def package_module(name):
-    """A module of the package as an engine imports it (its core's code under .core)."""
-    import importlib
-    from crit_plugins.assemble import plugin_package
-    from crit_plugins.manifest import load_manifest
-    return importlib.import_module(f"{plugin_package(load_manifest(HERE)).__name__}.{name}")
-
-
 @unittest.skipIf(not available(), "transformers with Gemma4AssistantForCausalLM")
 class HostReferenceTests(unittest.TestCase):
     """The drafter's step() over FP32 host products against Gemma4AssistantForCausalLM."""
@@ -117,7 +109,7 @@ class HostReferenceTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.temp.name)
         cls.target, cls.folder, cls.official = checkpoints(cls.root)
-        cls.drafter = package_module("assistant_drafter.assistant_drafter")
+        cls.drafter = t.package_module(HERE, "assistant_drafter.assistant_drafter")
         g = torch.Generator().manual_seed(3)
         cls.ids = torch.randint(3, 256, (1, 40), generator=g)   # longer than the sliding window
         with torch.no_grad():
@@ -132,14 +124,14 @@ class HostReferenceTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def companion(self, folder, names=None):
-        return package_module("core.template.companion").Companion(folder, names)
+        return t.package_module(HERE, "core.template.companion").Companion(folder, names)
 
     def chain(self, companion, tokens, h, position):
         """The drafter's step() on the host over FP32 products and the official target's keys and values, a draft
         at the pending position each: [(logits, next h)]."""
         from crit_core.model import parse_model_config
         from crit_models.config import architecture
-        d, tables = self.drafter, package_module("core.rope.rope_table")
+        d, tables = self.drafter, t.package_module(HERE, "core.rope.rope_table")
         text = companion.text
         per, top = d.arrange(*d.weights(companion.ck, len(text["layer_types"]), lambda name, tensor: tensor.float()),
                              lambda g, u: torch.cat([g, u]))

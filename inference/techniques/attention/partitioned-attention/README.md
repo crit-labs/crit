@@ -1,45 +1,18 @@
 # Partitioned attention
 
-Split a long KV sequence across ranks so each evaluates the same queries over
-disjoint keys, then merge the partial results exactly. The technique's code is a
-host reference, not a distributed runtime; its plugin serves the technique on one
-GPU through attention-state's device form ([on one GPU](#on-one-gpu)).
+The technique's code is a host reference, not a distributed runtime; its plugin serves the technique on one GPU through
+attention-state's device form ([on one GPU](#on-one-gpu)).
 
-## When to use it
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
-Use it when replicating KV wastes memory, for dense or globally selected sparse
-keys. Short contexts may lose to communication overhead.
-
-## How it works
-
-`SequencePartition` assigns global position `p` to rank `p % world`, at local
-position `p // world`; counts differ by at most one. A causal query at `q` sees
-only positions `p <= q`, using **global** positions. For local output `o[r]` and
-log normalizer `L[r]`:
-
-```text
-M = max(L)
-w[r] = exp(L[r] - M) / sum(exp(L[s] - M))
-output = sum(w[r] * o[r])
-global_L = M + log(sum(exp(L[r] - M)))
-```
-
-An empty shard supplies zero output and `L = -inf`; all-empty attention, NaN and
-positive infinity are errors. The merge equals attention over the union of keys
-up to reduction-order rounding.
-
-## What the code and engine supply
+## What the code supplies
 
 [implementation.py](code/implementation.py) supplies `SequencePartition` (owner,
 local/global position, lengths, page addresses), `attention_partial` (stable
 single-query attention with causal positions and optional selected keys),
 `merge_partials`, and `combine_and_scatter`, which reduces `[rank][query][head]`
 partials into `[rank][local_head][query]` (heads must divide evenly).
-
-The engine applies query/key transforms, passes rows as
-`(global_position, key, value)` with identical query, scale and selection on every
-rank, guarantees disjoint, complete ownership, and supplies collectives and
-buffers (a native path all-gathers normalizers and reduce-scatters weighted outputs).
 
 ## Worked example
 
@@ -63,20 +36,17 @@ assert attention_partial((1., 1.), rows, value_width=1,
 
 ## On one GPU
 
-The plugin's device form is this technique within one device, through
-attention-state's device form ([device_attention.py](../attention-state/code/device_attention.py))
-and crit's kernel `paged-kv-attention` (built for the engine's device, tuned or
-default knobs). A decode or verify row's keys are split into partitions, each
-partition's partial output and log-sum-exp are computed in parallel, and the partials
-merge in partition order by the formula above. A long row's work so spreads over the
-GPU and follows its own length, read on the device, so one CUDA graph serves every
-length. How the keys are split depends on the option `reader`
-([what reads the pages](../attention-state/README.md#what-reads-the-pages)):
+The plugin's device form is this technique within one device, through attention-state's device form
+([device_attention.py](../attention-state/code/device_attention.py)) and crit's kernel `paged-kv-attention` (built for
+the engine's device, tuned or default knobs). A decode or verify row's keys are split into partitions, each partition's
+partial output and log-sum-exp are computed in parallel, and the partials merge in partition order. The length is read
+on the device, so one CUDA graph serves every length. How the keys are split depends on the option `reader` ([what reads
+the pages](../attention-state/README.md#what-reads-the-pages)):
 
 - `auto` (the default) and `cuda`: contiguous splits of one chunk of positions per
   pool, read by the kernel's CUDA tile; `auto` takes `split` for a pool the tile does
   not take.
-- `split`: the interleaved ownership above at piece granularity, piece `i` (16 to 128
+- `split`: interleaved ownership at piece granularity, piece `i` (16 to 128
   positions, by the head width and page kind or the engine's tuning; option `piece`)
   to partition `i mod P` (option `partitions`).
 - `flash`: contiguous splits too, read by Triton tiles that pack a window's columns
@@ -105,18 +75,4 @@ Like softmax-attention it provides `attention:fused`: a gated attention's output
 in the merge's launch (attention-state's [On the device](../attention-state/README.md#on-the-device);
 option `fusion`).
 
-## Adapting it
-
-Every visible key contributes once. Preserve global causal positions, query/head
-order, scale and sparse selection. Changing partition count requires remapping
-live KV and invalidating graph bindings. Interleaving, page size, tiles and
-transport are adaptable.
-
-## Costs and validation
-
-Sharded KV approaches `1/world` per rank. Missing
-ranks, duplicated keys or mismatched masks give plausible wrong answers; failed
-collectives must block publication. [Host fixtures](../../../../tests/test_reusable_techniques.py)
-compare dense and sparse partitions with direct softmax, including uneven and
-empty shards and extreme normalizers. Native attention, collectives and
-performance are unqualified.
+[Host fixtures](../../../../tests/test_reusable_techniques.py) compare dense and sparse partitions with direct softmax.

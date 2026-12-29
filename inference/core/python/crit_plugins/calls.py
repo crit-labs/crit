@@ -47,7 +47,7 @@ def _given(found, outs, written=None):
 
 # -- norms ----------------------------------------------------------------------------------------------------------------
 @_records("norms")
-def rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None, out=None, quantize=None, **more):
+def rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None, out=None, quantize=None, bias=None, **more):
     return _given(locals(), [_like(x if residual is None else residual, out_dtype)], residual)
 
 
@@ -68,7 +68,8 @@ def rope(x, positions, freqs, rotary_dim=None, style="half", scale=1.0, out_dtyp
 
 
 @_records("norms")
-def gated_rms_norm(x, z, weight, eps, offset=0.0, activation="silu", out_dtype=None, out=None, quantize=None, **more):
+def gated_rms_norm(x, z, weight, eps, offset=0.0, activation="silu", out_dtype=None, out=None, quantize=None,
+                   first=False, **more):
     return _given(locals(), [_like(x, out_dtype)])
 
 
@@ -94,6 +95,11 @@ def gelu_mul(x, up=None, layout="halves", approximate="none", out_dtype=None, ou
 @_records("norms")
 def sigmoid_mul(x, gate, out_dtype=None, out=None, quantize=None, **more):
     return _given(locals(), [_like(x, out_dtype, gate.shape)])
+
+
+@_records("norms")
+def relu_square(x, out_dtype=None, out=None, quantize=None, **more):
+    return _given(locals(), [_like(x, out_dtype)])
 
 
 @_records("norms")

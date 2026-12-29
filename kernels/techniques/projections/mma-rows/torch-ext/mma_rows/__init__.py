@@ -42,7 +42,7 @@ STREAM_PARTS = (2, 4)       # the streams stream_sum takes, each of a multiple o
 __all__ = ["ACTS", "EPILOGUES", "FP4_STEP", "FP8_STEP", "MAX_ROWS", "PROMPT_TOKENS", "QUANTIZED", "STEP",
            "STREAM_PARTS", "VALUES", "WEIGHTS", "eligible", "fp4_mma", "fp8_mma", "interleave_glu", "mm_prompt",
            "mm_rows", "order_splits", "owns_rows", "partial_elements", "plan", "prompt_ctas", "quantize_fp8_rows",
-           "quantize_nvfp4", "row_tiles", "scratch_bytes"]
+           "quantize_nvfp4", "quantize_nvfp4_rows", "row_tiles", "scratch_bytes"]
 
 
 def eligible(rows: int, columns: int) -> bool:
@@ -225,3 +225,10 @@ def quantize_nvfp4(x: torch.Tensor, input_scale: float, codes: torch.Tensor, sca
     mm_rows' nvfp4 activations (K a multiple of 16)."""
     ops.quantize_nvfp4(x, float(input_scale), codes.view(torch.uint8), scales.view(torch.uint8))
     return codes, scales
+
+
+def quantize_nvfp4_rows(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, row_scale: torch.Tensor):
+    """quantize_nvfp4 with an input scale a row, 6 x 448 over the row's largest |value|, and row_scale [M] FP32, one over
+    it: a row's products times its row_scale are the products of its values. For matrices that carry no input scale."""
+    ops.quantize_nvfp4_rows(x, codes.view(torch.uint8), scales.view(torch.uint8), row_scale)
+    return codes, scales, row_scale

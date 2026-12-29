@@ -4,7 +4,7 @@ serves it.
 It reads the engine's card (from a crit-hub checkout with --hub, else crit-hub's index.json), checks the card's
 requirements against this machine (a crit eval probe result, and nvcc), fetches the engine's source at the commit
 the card pins (from a crit-engines checkout with --engines, else its repository), checks its configuration against
-the sealed run's in card.lock.json, fetches the checkpoint at its pinned Hugging Face revision (or takes a local
+the sealed run's in card.lock.json and its plugins against the installed Core, fetches the checkpoint at its pinned Hugging Face revision (or takes a local
 folder with --model) and checks every file against card.lock.json, fetches and checks the card's drafter downloads
 the same way, runs the card's build command (or unpacks a prebuilt artifact whose toolchain matches this machine
 instead), and adds the built package to the engine in the store as the checkpoint's route (crit.engine.routes): a
@@ -468,6 +468,12 @@ def pull(engine, store, project=ROOT, hub=None, index=None, checkout=None, model
         if route.get("source_digest") and source_digest != route["source_digest"]:
             raise ValueError(f"{engine}'s {where} at {card['source']['revision'][:12]} is not the route the card "
                              "publishes: its route digest differs from card.lock.json's")
+        from crit_core.engine import check_interface, check_package
+        from crit_plugins import PluginError
+        try:   # an engine written for an earlier crit is refused before its checkpoint is downloaded
+            check_interface(package, configuration)
+        except PluginError as exc:
+            raise ValueError(f"{engine} is no engine Core can load: {exc}") from None
         sources = {row["path"]: row["sha256"] for row in inventory(package)}
         model_folder, model_from = fetch_checkpoint(store, entry, model)
         drafters = fetch_drafters(store, card, lock, downloads)
@@ -485,8 +491,6 @@ def pull(engine, store, project=ROOT, hub=None, index=None, checkout=None, model
             build(package, command, staging / "logs" / "build.log", build_seconds)
         files = inventory(package)
         outputs = [row["path"] for row in files if sources.get(row["path"]) != row["sha256"]]
-        from crit_core.engine import check_package
-        from crit_plugins import PluginError
         try:
             check_package(package, store.root / model_folder, configuration)
         except PluginError as exc:

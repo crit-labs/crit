@@ -1,0 +1,57 @@
+{
+  "id": "fixed-tile-gemm",
+  "category": "projections",
+  "summary": "A 16-bit matrix product in fixed tiles whose rows do not depend on how many there are",
+  "agent_guidance": {
+    "use_when": "Prompts share a pass or are cut into chunks, and a row must keep its bits",
+    "avoid_when": "Operands are quantized and have matrix instructions of their own, or only repeating the same call matters",
+    "provides": [
+      "Dense BF16 or FP16 products with FP32 sums",
+      "A variant that splits the sum for small calls"
+    ],
+    "engine_supplies": [
+      "Row-major 16-bit operands"
+    ],
+    "preserve": [
+      "One step size and split a shape",
+      "FP32 sums rounded once"
+    ],
+    "adapt": [
+      "Tile sizes",
+      "The CUDA or the Triton kernel"
+    ]
+  },
+  "symptoms": [
+    "output-varies",
+    "slow-prefill",
+    "slow-matmul"
+  ],
+  "sources": [
+    {
+      "title": "Defeating Nondeterminism in LLM Inference",
+      "url": "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/",
+      "for": "why results change with the batch size and what to do about it"
+    },
+    {
+      "title": "Triton",
+      "url": "https://github.com/triton-lang/triton",
+      "for": "the language of one version"
+    },
+    {
+      "title": "cuBLAS documentation",
+      "url": "https://docs.nvidia.com/cuda/cublas/",
+      "for": "the library it was measured against"
+    }
+  ],
+  "own_work": "the fixed tiles for this purpose",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++ or Triton",
+    "model": "BF16 or FP16 matrices, or weights decoded to 16 bits",
+    "workload": "Prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests, with a row's bits at every row count",
+    "performance": "RTX 5090: 0.92 to 1.26 times cuBLAS's speed, tuned"
+  }
+}

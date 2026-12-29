@@ -5,6 +5,9 @@ where the checkpoint compresses them), several matrices that read the same input
 matrix only a drafter reads may be stored in a format the slots do not take (FP8 in blocks, as an NVFP4 checkpoint
 keeps its MTP layer's experts): it is re-encoded at load (crit_plugins.encodings), and the stored target verifies every
 draft."""
+import functools
+import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -269,6 +272,26 @@ def stop_tokens(whole):
     return sorted(set(eos if isinstance(eos, list) else [eos]))
 
 
+class Made:
+    """A matrix a model plugin makes from stored ones (Matrices.load's made): `make(values)` gives its FP32 values from
+    theirs (Matrices.dense), `names` are the other tensors it reads, and `identity`, a JSON value, says what it does
+    with them (what makes two matrices of the same tensors differ, such as a loop's pass). `code` is a digest of the
+    file `make` is written in, so a matrix an earlier start encoded and kept is not taken for one that is made
+    differently since."""
+
+    def __init__(self, make, names, identity):
+        self.make, self.names, self.identity = make, tuple(names), identity
+
+    @property
+    def code(self):
+        return _file_digest(getattr(self.make, "func", self.make).__code__.co_filename)
+
+
+@functools.lru_cache(maxsize=None)
+def _file_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 class Matrices:
     """A checkpoint's matrices as the projections slot's load() and the experts slot's load() take them."""
 
@@ -441,16 +464,64 @@ class Matrices:
                 tensors["input_scale"] = inputs[0]
         return fmt, tensors
 
-    def load(self, bases, role, encode=None, rows=None):
+    def load(self, bases, role, encode=None, rows=None, made=None):
         """The matrices `bases` stacked into one, loaded in the projections slot (re-encoded to `encode` when only a
         drafter reads it: by the slot, or here where the slot does not take the stored format). Loaded once: the
         layers that run one checkpoint layer (a looped decoder's passes) get the same loaded matrix. rows: the
-        first rows alone (a head stored with padded rows past the vocabulary)."""
-        key = (id(self.proj), tuple(bases), role, encode, rows)   # what one projections slot loaded
+        first rows alone (a head stored with padded rows past the vocabulary). made: the matrix is made from the
+        stored one (Made: a looped layer's matrix with one pass's conditioning in it)."""
+        # what one projections slot loaded
+        key = (id(self.proj), tuple(bases), role, encode, rows, made and json.dumps(made.identity, sort_keys=True))
         cache = self.__dict__.setdefault("_loaded", {})
         if key not in cache:
-            cache[key] = self._load(bases, role, encode, rows)
+            cache[key] = self._load(bases, role, encode, rows) if made is None else self._load_made(bases, role, made, encode)
         return cache[key]
+
+    def dense(self, bases):
+        """The values of matrices `bases` stacked by output rows, FP32 on the device, whatever each is stored as (the
+        last stack asked is kept until load() makes a matrix of it)."""
+        from crit_plugins import encodings
+        held = self.__dict__.get("_dense")
+        if held is None or held[0] != tuple(bases):
+            self._dense = None   # freed before the next is read
+            found = []
+            for base in bases:
+                fmt, tensors = self.stored(base)
+                found.append(tensors["weight"].float() if fmt == "bf16" else encodings.values(
+                    tensors, fmt, self.device, 0, tensors["weight"].shape[0]).float())
+            held = self._dense = (tuple(bases), found[0] if len(found) == 1 else self.torch.cat(found))
+        return held[1]
+
+    def _load_made(self, bases, role, made, encode=None):
+        """load() of a matrix `made` makes from the values of `bases`: a 16-bit target matrix to the projections slot,
+        which re-encodes it as any other and keeps what it encoded under the tensors it is made from and how; a
+        drafter's own (encode) re-encoded to that at every load."""
+        torch = self.torch
+
+        def make():
+            return {"weight": made.make(self.dense(bases)).to(torch.bfloat16).contiguous()}
+        try:
+            if encode is not None:
+                return self.proj.load(make(), "bf16", role=role, encode=encode)
+            key = self._key(bases, None, made)
+            if key is not None and self._takes("fetch"):
+                shapes = [self._matrix(base).shape for base in bases]
+                meta = torch.empty(sum(s[0] for s in shapes), shapes[0][1], dtype=torch.bfloat16, device="meta")
+                return self.proj.load({"weight": meta}, "bf16", role=role, key=key, fetch=make)
+            return self.proj.load(make(), "bf16", role=role, **({} if key is None else {"key": key}))
+        finally:
+            self._dense = None
+
+    def _takes(self, name):
+        """Whether the projections slot's load() takes the argument `name`."""
+        import inspect
+        found = self.__dict__.setdefault("_load_takes", {})
+        if name not in found:
+            try:
+                found[name] = name in inspect.signature(self.proj.load).parameters
+            except (TypeError, ValueError):
+                found[name] = False
+        return found[name]
 
     def _load(self, bases, role, encode=None, rows=None):
         if encode is not None and any(self.format(b) == "fp8:block" for b in bases):
@@ -493,15 +564,7 @@ class Matrices:
         """(key, tensors on the meta device) of 16-bit matrices `bases` for a slot whose load() takes fetch= (and
         key=): their shapes from the headers alone, so a matrix the slot kept re-encoded is never read; None where
         the slot takes no fetch or a matrix is stored otherwise."""
-        import inspect
-        takes = self.__dict__.get("_takes_fetch")
-        if takes is None:
-            try:
-                takes = "fetch" in inspect.signature(self.proj.load).parameters
-            except (TypeError, ValueError):
-                takes = False
-            self._takes_fetch = takes
-        if not takes or not hasattr(self.ck, "shape") or any(self.format(b) != "bf16" for b in bases):
+        if not self._takes("fetch") or not hasattr(self.ck, "shape") or any(self.format(b) != "bf16" for b in bases):
             return None
         key = self._key(bases, rows)
         if key is None:
@@ -514,25 +577,20 @@ class Matrices:
         torch = self.torch
         return key, {"weight": torch.empty(total, shapes[0][1], dtype=torch.bfloat16, device="meta")}
 
-    def _key(self, bases, rows):
-        """What matrices `bases` are read from (Checkpoint.identity_of: each stored tensor's file and span) and the rows
-        taken, for a projections slot whose load() takes key=; None where it takes none or the checkpoint cannot say."""
-        import inspect
-        takes = self.__dict__.get("_takes_key")
-        if takes is None:
-            try:
-                takes = "key" in inspect.signature(self.proj.load).parameters
-            except (TypeError, ValueError):
-                takes = False
-            self._takes_key = takes
+    def _key(self, bases, rows, made=None):
+        """What matrices `bases` are read from (Checkpoint.identity_of: each stored tensor's file and span), the rows
+        taken and what is made of them, for a projections slot whose load() takes key=; None where it takes none or the checkpoint cannot say."""
         identity = getattr(self.ck, "identity_of", None)
-        if not takes or identity is None:
+        if not self._takes("key") or identity is None:
             return None
         names = []
         for base in bases:
             p = self._matrix(base)
             names += [n for n in (p.codes, p.scales, p.global_scale, p.global_denominator, p.input_scale) if n]
-        return {"tensors": identity(names), "rows": rows}
+        found = {"tensors": identity(names), "rows": rows}
+        if made is None:
+            return found
+        return {**found, "made": made.identity, "code": made.code, "of": identity(list(made.names))}
 
     def together(self, bases, role, encode=None):
         """The matrices `bases` (one input) as the fewest loaded matrices whose rows side by side are theirs in order:

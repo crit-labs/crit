@@ -21,13 +21,16 @@ DEVICE_DEFAULTS = {"placement": "device-placement", "projections": "quantized-pr
                    "sampler": "token-constraints", "norms": "fused-norms", "embeddings": "lookup-table-rows",
                    "recurrence": "sequential-recurrence", "router": "topk-router", "experts": "expert-offload",
                    "expert_source": "expert-tensors", "drafter": "greedy-head-drafter"}
-# The plain plugin where the device default does not fit: projections of matrices stored in 16 bits.
+# The plugin where the device default does not fit: projections of matrices stored in 16 bits, and of a GGUF's.
 PLAIN_FOR = {"quantized-projections": "projections-dense"}
+GGUF_FOR = {"quantized-projections": "gguf-projections"}
 # The library's plugins of a slot whose facts a checkpoint's layers may need, in the order the selection tries them:
 # the device default first, then the next one that provides every fact the checkpoint's layers need of the slot
 # (needed_facts). A sliding-window or latent checkpoint so takes softmax-attention, which serves every layer kind,
 # where partitioned-attention provides neither attention:sliding nor attention:latent.
-SLOT_ORDER = {"attention": ("partitioned-attention", "softmax-attention")}
+# Layers of several delta-rule updates a token take the recurrence that counts them.
+SLOT_ORDER = {"attention": ("partitioned-attention", "softmax-attention"),
+              "recurrence": ("sequential-recurrence", "householder-recurrence")}
 # The drafter a run's drafting through the drafter seam serves (scenarios: drafting_drafter_seam), copied beside.
 SEAM_DRAFTER = "mtp-decode"
 # The drafter of a companion drafter folder (EAGLE-3, DFlash, DSpark: hidden-state-drafters' README). A companion the
@@ -67,6 +70,7 @@ def facts(model, plugin=None):
     stored = sorted(fact for fact in architecture_facts(model) if fact.startswith("stored:"))
     return {"model_plugin": (plugin or {}).get("id"), "routed": bool(config.moe is not None and config.routed_layers()),
             "recurrent": "linear_attention" in kinds,
+            "householder": int(config.section.get("linear_num_householder") or 1) if "linear_attention" in kinds else 1,
             "draft_layer": drafts,
             "draft_prefix": prefix, "stored": stored, "sliding_window": config.sliding_window,
             "draft_companion": (layout.get("draft") or {}).get("companion"),
@@ -78,7 +82,8 @@ def facts(model, plugin=None):
 def needed_facts(found):
     """{slot: facts} every layer kind of the checkpoint needs a slot's plugin to provide (the facts the models core's
     mixers refuse to load without): attention:sliding for sliding-window layers, attention:latent for latent (MLA)
-    attention, attention:sinks for stored attention sinks."""
+    attention, attention:sinks for stored attention sinks, recurrence:householder for a recurrence that updates its
+    state several times a token."""
     attention = set()
     if "sliding_attention" in found.get("layer_kinds", ()):
         attention.add("attention:sliding")
@@ -86,7 +91,8 @@ def needed_facts(found):
         attention.add("attention:latent")
     if found.get("sinks"):
         attention.add("attention:sinks")
-    return {"attention": attention}
+    recurrence = {"recurrence:householder"} if (found.get("householder") or 1) > 1 else set()
+    return {"attention": attention, "recurrence": recurrence}
 
 
 def serving(slot, needs, registry=None):
@@ -129,6 +135,8 @@ def library_selection(model, found=None, tables_off_device=False, companion=Fals
             use[slot] = serving(slot, needs)
     if use["projections"] == "quantized-projections" and found["stored"] in ([], ["stored:plain"]):
         use["projections"] = PLAIN_FOR["quantized-projections"]
+    elif use["projections"] in GGUF_FOR and "stored:gguf" in found["stored"]:
+        use["projections"] = GGUF_FOR[use["projections"]]
     options = {}
     if found["draft_layer"]:
         options[use["model"]] = {"mtp": True}
@@ -140,7 +148,7 @@ def library_selection(model, found=None, tables_off_device=False, companion=Fals
         # hold what their open sequences use and the expert cache the rest
         options["attention-state"] = {"elastic": True}
         if found["recurrent"]:
-            options["sequential-recurrence"] = {"elastic": True}
+            options[use["recurrence"]] = {"elastic": True}
     plugins = list(dict.fromkeys(use.values()))
     if found["draft_layer"]:
         plugins.append(SEAM_DRAFTER)

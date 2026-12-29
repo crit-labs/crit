@@ -23,6 +23,7 @@
     "draft:head",
     "draft:head-device",
     "draft:head-tree",
+    "taps:hidden-states",
     "captures:model"
   ],
   "devices": [

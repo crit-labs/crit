@@ -4,6 +4,9 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
 (softmax-attention, partitioned-attention). Operations: `paged-attention` (attention-state) and
 `partial-attention-merge` (partitioned-attention).
 
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
+
 ## Which call reads what
 
 | To read | Call | Structures | A token's bits |
@@ -14,7 +17,7 @@ Triton kernels for attention over paged KV caches, used by crit's attention-stat
 | The same windows on the flash tiles, faster on wide windows and prompts | `attend(flash=True)`, `attend(flash="cuda")` | `flash-window`, `flash-fused`; `cuda-window`, `cuda-fused` | its own, another reduction than the split launch's |
 | A causal prompt chunk | `prefill`, `prefill_rows` | `prefill` | its own position's, another reduction than a decode's |
 | The fastest prompt chunk | `prefill(flash=True)`, `prefill(flash="cuda")` | `flash-prefill`, `cuda-prefill` | follow the chunk's length |
-| A prompt chunk in low precision (quality mode speed) | `prefill_low` | `low-prefill` | its own position's |
+| A prompt chunk in low precision (quality mode speed) | `prefill_low` | `low-prefill`, `cuda-low-prefill` (FP8 pages) | its own position's |
 
 A cache keeps one reduction for the rows that must agree: an engine whose prompt rows must have their decode bits reads
 them through `attend(..., fused=True)`. In an engine, the attention plugins' `reader` and `prompt_reader` options
@@ -97,7 +100,15 @@ those). `low_prompt()` is the feature check: INT8 from compute capability 8.0, F
 10.0 (block-scaled FP4 tensor cores; elsewhere `dot_scaled` would emulate it in BF16); it names what a GPU lacks,
 and the caller keeps the 16-bit chunk beside it. The arithmetic, its FP64 host form and its torch fallback are
 attention-state's `code/low_precision.py` (`prompt_attention`); the contract's variants `int8-qk`,
-`int8-qk-fp8-pv` and `fp4-qk-fp8-pv` bound its error against exact attention (crit_kernels.contracts).
+`int8-qk-fp8-pv`, `fp4-qk-fp8-pv` and `fp8-qk-fp8-pv` bound its error against exact attention (crit_kernels.contracts).
+
+`qk="fp8"` (with `pv="fp8"`, groups of 64) is structure `cuda-low-prefill` (`cuda_low.cu`), the fast form over `fp8` and
+`fp8:row` pages with 64- or 128-wide heads and BF16 queries. The tensor cores multiply the E4M3 keys and values as the
+pages store them, so nothing is converted or quantized again in a tile. A query takes two E4M3 terms (its value and what
+the first rounding leaves), and a group's probabilities are relative to the row's largest score of that group, so a
+group far below the maximum keeps its precision. It reads every position from the pages: a call with fresh rows is
+refused. Its times beside `prefill(flash="cuda")`
+and `low-prefill`: [the page](TECHNIQUE.md#what-was-measured).
 
 ### `flash=True`: the Triton flash structures
 
@@ -277,7 +288,7 @@ E4M3 codes convert with the hardware conversion from sm_89 on and with integer a
 
 ## Structures and knobs
 
-`kernel.json` lists fourteen structures; their knobs are read at each call from the build's tuning
+`kernel.json` lists fifteen structures; their knobs are read at each call from the build's tuning
 (`_crit_tuning.knobs()`). An untuned build runs the kernel's rules; a knob of 0 means "the rule". `write` and `prefill`
 read their knobs by the tokens of a step or a prompt chunk: a shape's first call compiles the kernel for every knob set
 its row counts can read, so a prompt chunk of another length compiles nothing.
@@ -298,6 +309,7 @@ its row counts can read, so a prompt chunk of another length compiles nothing.
 | `cuda-fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS`, `STAGES`, `VWARPS`, `CONVERT` as `cuda-window`'s, `VSPLIT` (0: one), `SERIAL` (0: 125, the percent of the programs the device holds at once from which a launch's tiles take the serial form); the block and chunk `cuda-window`'s |
 | `cuda-prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_N` (0: 32), `WARPS` (0: four), `STAGES` (0: two), `SPLITS` (0: about two programs an SM); `exactness: repeatable` |
 | `low-prefill` | D, HQ, HKV, PAGE, KIND, QK, PV, GROUP | chunk tokens | `BLOCK_M` (64 rows: tokens times query heads), `WARPS` (4): order knobs (one value a shape for every chunk length: a group's mean and a row's sums may follow the tile's layout); `STAGES` (0: two) |
+| `cuda-low-prefill` | D, HQ, HKV, PAGE, KIND | chunk tokens | `WARPS` (0: four), `STAGES` (0: two): speed only |
 
 KIND is the page kind's number (0 16-bit, 1 `fp8`, 2 `fp8:row`, 3 `int8`, 4 `nvfp4`), INT8 whether the chunk takes
 `int8_qk`; QK 8 (INT8) or 4 (MXFP4), PV 8 (FP8) or 16, GROUP the positions a group of `prefill_low`.
@@ -361,7 +373,6 @@ poisoned positions past the row, prompt chunks, and that speed knobs keep every 
 | `tests/test_wide_heads.py` | 512-wide heads on the split, fused and sparse launches and the prompt chunks, `head_chunk()` and the structures that refuse them |
 | `tests/test_derived_keys.py` | Derived keys against float64 attention over keys derived in float64 |
 
-
 `bench.py` holds one bench a structure: the model's attention shape (head widths, query and KV heads, 16-position
 pages) for BF16, `fp8:row` and INT8 pages (other kinds through `--shapes`, e.g. `{"window": [{"D": 128, "DV": 128,
 "HQ": 56, "HKV": 8, "PAGE": 16, "KIND": 1, "kind": "fp8"}]}`); a shape may also set the context `N`, the batch rows `R`
@@ -386,18 +397,18 @@ chunk's `BLOCK_N` 16. A piece of 32 positions would not fit an SM's shared memor
 ## Measured
 
 One RTX 5090, CUDA graph replays, the GPU alone unless said otherwise, FlashInfer 0.7.3 as the
-[yardstick](#yardstick). Shapes: Qwen3.8-27B's 24 query / 2 KV heads x 256, Nanbeige4.3-33B's 56 / 8 x 128, and 32 / 8 x
-128.
+[yardstick](#yardstick). Shapes: Qwen3.8-Flash-Next's 24 query / 2 KV heads x 256, Nanbeige4.3-33B's 56 / 8 x 128, and
+32 / 8 x 128.
 
 **Decode rows and windows on the CUDA tile**, after a sweep at 4 rows of 4K positions (a split of 320 positions, no
 ramp). FlashInfer's time over crit's (above 1 crit is faster), for 1 / 4 / 16 columns:
 
 | Shape, rows | 4K positions | 32K | 131K |
 | --- | --- | --- | --- |
-| Qwen3.8-27B BF16, 1 | 0.57 / 0.62 / 0.69 | 0.88 / 0.82 / 0.83 | 0.90 / 0.85 / 0.76 |
-| Qwen3.8-27B BF16, 4 | 1.07 / 1.00 / 0.88 | 0.95 / 0.90 / 0.76 | 0.96 / 0.85 / 0.75 |
-| Qwen3.8-27B FP8, 1 | 0.77 / 0.75 / 1.00 | 0.88 / 0.94 / 0.96 | 0.81 / 0.89 / 0.85 |
-| Qwen3.8-27B FP8, 4 | 1.00 / 1.02 / 1.00 | 0.88 / 0.94 / 0.84 | 0.87 / 0.82 / 0.81 |
+| Qwen3.8-Flash-Next BF16, 1 | 0.57 / 0.62 / 0.69 | 0.88 / 0.82 / 0.83 | 0.90 / 0.85 / 0.76 |
+| Qwen3.8-Flash-Next BF16, 4 | 1.07 / 1.00 / 0.88 | 0.95 / 0.90 / 0.76 | 0.96 / 0.85 / 0.75 |
+| Qwen3.8-Flash-Next FP8, 1 | 0.77 / 0.75 / 1.00 | 0.88 / 0.94 / 0.96 | 0.81 / 0.89 / 0.85 |
+| Qwen3.8-Flash-Next FP8, 4 | 1.00 / 1.02 / 1.00 | 0.88 / 0.94 / 0.84 | 0.87 / 0.82 / 0.81 |
 | Nanbeige4.3-33B INT8, 1 | 1.00 / 0.92 / 0.93 | 1.42 / 1.36 / 0.69 | 1.47 / 1.36 / 0.66 |
 | Nanbeige4.3-33B INT8, 4 | 1.63 / 1.65 / 0.83 | 1.59 / 1.47 / 0.68 | 1.69 / 1.49 / 0.65 |
 
@@ -449,7 +460,7 @@ per position and head are widened to BF16 once outside the timed call (the same 
 once outside the timed call; the library runs eagerly behind the sweep's GPU spin, the template as graph replays.
 
 One sweep of each structure, `vs_library` (above 1 crit is faster),
-Qwen3.8-27B's attention over BF16 pages unless named:
+Qwen3.8-Flash-Next's attention over BF16 pages unless named:
 
 | Structure | Workload | vs_library |
 | --- | --- | --- |
@@ -463,7 +474,7 @@ Qwen3.8-27B's attention over BF16 pages unless named:
 | `prefill` | one chunk after 1,024 positions | 16 tokens 0.36, 256: 0.60, 2,048: 0.68 |
 | `flash-window` | 4 rows of N columns at 4K positions | 1: 1.07, 4: 1.0, 16: 0.63, 64: 0.60 |
 | `flash-window` | the same, Nanbeige4.3-33B over INT8 pages | 1: 2.50, 4: 2.42, 16: 0.99, 64: 0.65 |
-| `flash-fused` | the same windows, Qwen3.8-27B / Nanbeige4.3-33B | 1: 0.17 / 0.34, 16: 0.27 / 0.38, 64: 0.54 / 0.65 |
+| `flash-fused` | the same windows, Qwen3.8-Flash-Next / Nanbeige4.3-33B | 1: 0.17 / 0.34, 16: 0.27 / 0.38, 64: 0.54 / 0.65 |
 | `flash-prefill` | one chunk after 1,024 positions, the same two | 16 tokens 1.29 / 1.52, 256: 0.77 / 0.95, 2,048: 0.87 / 0.93 |
 | `cuda-prefill` | the same chunks | 16 tokens 1.0 / 1.0, 256: 0.91 / 1.06, 2,048: 0.94 / 0.83 |
 

@@ -1,55 +1,15 @@
 # Read lookup-table rows from disk without read-ahead
 
-Token embeddings and hashed n-gram embedding tables are read a few rows per token, never whole. They can stay on
-disk even when they are larger than the rest of the model, and recon's placement puts them wherever room is left.
-What makes them slow is the operating system: a row read through a file the kernel takes for a sequential stream,
-or a page fault on a default mapping, pulls in the whole read-ahead window, often megabytes for a row of a few
-kilobytes. This entry opens the table for random access, reads only the rows a token needs with positioned reads in
-parallel, and keeps an optional cache of hot rows.
+Recon's placement puts lookup tables wherever room is left, in files too. This entry holds and reads them: on the
+device, in host memory or in files.
 
-## When to use it
-
-Use it when a gathered table (embedding or n-gram rows) stays in a file or a mapping instead of device or host
-memory, as recon's placement scenario says for lookup tables on disk. It is unnecessary when the table fits host
-memory and is loaded once, or when the device holds it.
-
-## How it works
-
-**Random-access advice.** On the file, `posix_fadvise(POSIX_FADV_RANDOM)` over the table's region; on a mapping,
-`madvise(MADV_RANDOM)`. Either stops the kernel from reading ahead, so a cold row costs one small read. Windows has
-no file advice: there the reads must be positioned reads of exactly one row, never a sequential stream.
-
-**Exact positioned reads.** A row is `row_bytes` at `offset + row * row_bytes`. Each read is `pread` of exactly that
-range (a locked seek and read where `pread` is missing), checked for its full length.
-
-**Parallel cold rows.** One token's rows are independent, and an SSD serves many reads at once, so the rows a
-gather misses are read by a small worker pool. Rows asked for twice are read once, and the result keeps request
-order.
-
-**Hot rows.** An optional least-recently-used cache holds rows that recur (frequent tokens and n-grams). Its size is
-an engine choice charged against host memory.
-
-**Rows of draft tokens, while drafting.** In a speculative round, a draft token's rows are known the moment the token
-exists, one draft step before the next and several before verify reads them. `RowPrefetch` starts them right then:
-`start(rows)` queues a token's rows and returns a ticket, a service thread gathers every queued request in one batch
-(consecutive draft tokens share the disk's parallelism), and `wait(ticket)` blocks only for rows still in flight. Read
-after drafting instead, a round's rows (16 a token from an SSD) leave the GPU idle for the whole read. A rejected
-draft's rows cost a read and stay in the hot-row cache. `stats()` reports how often a wait found its rows ready and
-how long waits blocked, the idle time a round account charges to the table.
-
-**Rows in a block format.** A table a GGUF stores quantized (an n-gram table IQ4_NL, token rows Q8_0 or IQ4_XS) opens
-with `format="gguf:<TYPE>"` (the fact `embeddings:gguf`): a row is the file's blocks for its values, read and
-gathered as stored, and a lookup decodes the rows it read on the device with crit's kernel gguf-rows' `dequantize`
-(the format's own values, one rounding to the table's dtype), which a captured round runs as any other kernel. Where
-gguf-rows does not build, Core's host decoders decode them (`round_problems()` then says a captured round cannot).
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## How a table is held and where it lives
 
-**Held in BF16, re-encoded only for room.** A lookup reads a few rows a token, so a table's format does not set a
-step's speed the way a matrix's does: a row of a few kilobytes costs about the same gathered on the device, over the
-link or as one random read of a disk (which reads a whole page of at least 4 KiB), and a quantized row is decoded on
-top. What the format changes is capacity: a table a quarter of the size may live in a faster place, leaves the device's
-memory to the KV, and in files reads fewer pages and keeps more of itself in the page cache. So the `rows` option
+**Held in BF16, re-encoded only for room.** A table's format changes how much room it takes, not a step's speed, so the
+`rows` option
 ([`table_encoding.py`](code/table_encoding.py)) holds every table in BF16 by default and re-encodes only when asked:
 
 | `rows` | A table stored in 16 or 32 bits | A table stored quantized (NVFP4, FP8, GGUF blocks) |
@@ -88,9 +48,8 @@ but `files`.
 **The device form.** A table on the device is indexed by `index_select`. A table in host memory (a tensor's rows,
 or a file with `mapped=True`) lives in memory registered for the device, and `lookup` gathers the step's rows over
 the link by `index_select` on a CUDA view of it: no device memory for the table, no copy per step, capture-safe
-(memory-table-rows' `host` option is this). The gather loads 16 bytes at a time only from rows at
-16-byte addresses, else a byte, and a checkpoint file's rows start where its header ends: such rows are gathered from
-the 16-byte address below them and cut on the device (4,096 rows of 4 KiB: 0.66 ms instead of 2.5, RTX 5090). A table in files is read by the native reader: `lookup(ids)` copies the
+(memory-table-rows' `host` option is this). Unaligned rows are gathered from the 16-byte address below them and cut on
+the device. A table in files is read by the native reader: `lookup(ids)` copies the
 ids into pinned memory, enqueues the reader's gather as a host function on the stream (a CUDA graph captures it as a
 host node), and copies the rows to the device, so a captured round reads its rows with no Python on the way.
 `prefetch(ids)` starts reading rows known ahead (the next prompt chunk's, a round's pending tokens') into the hot-row
@@ -109,6 +68,16 @@ of codes and scales read from disk never exists decoded. Inside a captured round
 the device; the copy, host node and copy above are the graph asking the host for its rows, so no mailbox is needed,
 but the stream waits for the reads: rows the host knows ahead (the pending tokens, the next prompt chunk) belong in
 `prefetch` so the host node only copies them.
+
+**Rows in a block format.** A table a GGUF stores quantized (an n-gram table IQ4_NL, token rows Q8_0 or IQ4_XS) opens
+with `format="gguf:<TYPE>"` (the fact `embeddings:gguf`): a row is the file's blocks for its values, read and
+gathered as stored, and a lookup decodes the rows it read on the device with crit's kernel gguf-rows' `dequantize`
+(the format's own values, one rounding to the table's dtype), which a captured round runs as any other kernel. Where
+gguf-rows does not build, Core's host decoders decode them (`round_problems()` then says a captured round cannot).
+
+**Rows of draft tokens.** `RowPrefetch.start(rows)` queues a token's rows and returns a ticket, a service thread gathers
+every queued request in one batch, and `wait(ticket)` blocks only for rows still in flight. `stats()` reports how often
+a wait found its rows ready and how long waits blocked, the idle time a round account charges to the table.
 
 **An engine that stages rows itself** gathers each step's rows into a slot of pinned host memory, copies the slot to
 the device on the step's stream and records an event after the copy, so a slot is overwritten only after its copy has
@@ -145,20 +114,7 @@ with tempfile.TemporaryDirectory() as folder:
     table.close()
 ```
 
-## Adapting it
-
-Preserve: no read-ahead on the table (advice, or reads of exactly one row); reads checked for their full length;
-rows returned in request order; a prefetched token's rows written before its wait returns. Free: native reads
-(`io_uring`, overlapped I/O on Windows, Core's `ReadOnlyFile` mapping with random advice), batching a whole prompt's
-rows, a host cache in pinned memory, and where a token's rows come from (a host drafter's token at once, a device
-drafter's from mapped memory it writes, as [device-speculative-round](../../speculation/device-speculative-round/README.md) shows).
-
-## Costs and validation
-
-A cold row costs one disk round trip; a warm one a memory copy. For scale only: one engine for a model with a 51 GB
-n-gram table on WSL2 read 16 cold rows per token in 500 to 700 ms through a default mapping (8 MB of read-ahead per
-row), and in 2 to 5 ms with random-access advice and parallel positioned reads. The page cache keeps rows that recur,
-so a warm table can approach memory speed.
+## Validation
 
 [Python fixtures](../../../../tests/test_techniques.py) check request order, duplicate rows, cache hits and eviction,
 counters, rows outside the table, a file shorter than the table and short reads, and prefetched rows per token, each

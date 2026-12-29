@@ -141,7 +141,8 @@ reads a crit-hub checkout instead), then takes these steps, and installs nothing
    what was not met.
 2. **Source.** Fetches the commit the card pins, that commit only (`--engines PATH` takes it from a crit-engines
    checkout), and checks the route's folder (`routes.<model>.path` in `card.lock.json`) against its `source_digest`, its
-   provenance and the configuration the sealed run measured.
+   provenance and the configuration the sealed run measured. An engine whose plugins were written for an earlier
+   crit is refused here, before anything else is downloaded.
 3. **Checkpoint.** Fetches it at its pinned Hugging Face revision into the store's `models/`, or takes a local copy with
    `--model PATH`, and checks every file by size and SHA-256. `--checkpoint MODEL` picks one when the card measured
    several, `--route NAME` one of several routes for it.
@@ -168,7 +169,7 @@ folder under `STORE/.legacy-installs/`.
 
 #### An engine of routes
 
-An engine that `crit engine add` grew ([an engine of routes](PLUGINS.md#an-engine-of-routes)) holds one route per
+An engine that `crit engine add` grew ([an engine of routes](ROUTES.md)) holds one route per
 model, and `crit serve --engine ENGINE` serves them all: `/v1/models` lists the routes, and a request's `model` picks
 one.
 
@@ -570,7 +571,7 @@ reads both fields, as crit Eval does, would read the reasoning twice.
 
 Hybrid reasoning models turn thinking on or off, or set its effort, through a variable of their chat template:
 `enable_thinking` (Qwen3, GLM) or `thinking` (DeepSeek-V3.1, Granite), booleans, and `reasoning_effort` (gpt-oss,
-Qwen3.8), `low`, `medium` or `high` and, where the template takes them, `minimal`, `xhigh` or `max`. Core's adapter
+Qwen3.8), `low`, `medium` or `high` and, where the template takes them, `minimal`, `xhigh`, `max` or `no_think`. Core's adapter
 declares `chat-template-kwargs-v1` and a capability for each variable the templates read. Each dialect's control then
 sets them for one request, over the variables the candidate's configuration freezes:
 
@@ -583,8 +584,8 @@ sets them for one request, over the variables the candidate's configuration free
 | Anthropic | `output_config.effort` | `low`, `medium`, `high`, `xhigh` and `max` (both as `high`) turn thinking on at that effort |
 | `/api/chat` | `think` | `true` and `false` turn thinking on and off; `low`, `medium` and `high` turn it on at that effort |
 
-An effort sets `reasoning_effort` when the template reads it, and the switch. A template with `reasoning_effort` and no
-switch always thinks, so turning thinking off there is a 400, as is a variable the package does not declare, a value it
+An effort sets `reasoning_effort` when the template reads it, and the switch. Turning thinking off sets the switch, or
+`reasoning_effort` to `no_think` where the template takes that (Hy4.1-flash). A template with neither always thinks, so turning thinking off there is a 400, as is a variable the package does not declare, a value it
 or the table does not take, and two fields setting one variable differently. For a package without
 `chat-template-kwargs-v1`, OpenAI's two fields are a 400 and the Anthropic and `/api/chat` controls are ignored and
 listed. [`--lenient`](#lenient-requests) ignores and lists the ones a package cannot apply in every dialect. A request

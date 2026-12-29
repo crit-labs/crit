@@ -21,7 +21,7 @@ residuals the core has.
 | Part | What it does | File |
 | --- | --- | --- |
 | Layouts | Data, a model plugin's `layout.json`: which block each layer kind of the config runs, the FFN of each layer, how the blocks join the residual, the draft layer, the tensor names and the config values the family's reference assumes ([its fields](#the-layout)) | [models/cache](../../cache/README.md) |
-| Residuals | How blocks read and write the row a layer hands on: `pre-norm`, `sandwich`, `streams` (hyper-connections), `block-attention` (attention over blocks of layers). Each is a model technique; the protocol (`begin`, `advance`, `end`, `carry`) is in residual.py | [models/techniques](../../techniques/README.md), [code/residual.py](code/residual.py) |
+| Residuals | How blocks read and write the row a layer hands on: `pre-norm`, `sandwich`, `streams` and `hyper-streams` (hyper-connections), `block-attention` (attention over blocks of layers). Each is a model technique; the protocol (`begin`, `advance`, `end`, `carry`) is in residual.py | [models/techniques](../../techniques/README.md), [code/residual.py](code/residual.py) |
 | Loops | How a looped decoder runs its layers several times over the same weights: the config's schedule (crit_models reads every known spelling and refuses a loop setting it does not know), the seam between two passes (`pass-norm`, `damp`, `pass-messages`) and the mixers of the later passes (`pass-attention`: the first pass's keys and values beside a window of the pass's own). Every pass of a layer is a layer application with KV of its own, so pools, prompt passes, rounds and the prompt cache follow a loop as they follow any decoder | [code/loop.py](code/loop.py), [models/techniques](../../techniques/README.md) |
 | Blocks | The arithmetic of each layer part over the other slots' plugins: `attention`, `indexed-attention`, `latent-attention`, `relative-attention`, `pass-attention`, `token-indexed-latent-attention`, `gated-delta`, `swiglu`, `moe`, `parallel-moe`, and `ngram-rows` ahead of a layer. Each is a model technique the core's manifest mounts as a source, found by `blocks.library()`; the block contract and the helpers they share (`Context`, `row_sum`) are in blocks.py | [models/techniques](../../techniques/README.md), [code/blocks.py](code/blocks.py) |
 | The draft layer | The checkpoint's multi-token-prediction layer as the device draft head of Core's captured rounds: one decoder layer of the model's own blocks in its own pools, entered and left as the residual does it | [code/model.py](code/model.py) `MtpHead`, [code/residual.py](code/residual.py) |
@@ -45,6 +45,7 @@ check against transformers.
   and spare cache positions, and makes its head (`feature_head`), which reads each prompt's feature rows (the tapped
   rows, then the final-normed row) as its chunks run, eager or captured. A head that keeps its own cache of the
   committed positions extends `FeatureCache` and gives its rows (`cache_rows`).
+  A technique that drafts from the target's own weights says `of_target`, and its draft names no prefix.
 - **A companion drafter** is a draft model in a folder of its own beside the checkpoint, the layout's draft `{block,
   companion: MODEL_TYPE, names}`. The folder is option `draft_folder` (a run's `--drafter`), else the one beside the
   checkpoint that holds that model_type and that the technique's `fits(config, shape)` accepts; the technique reads it
@@ -268,7 +269,7 @@ The format of `layout.json` is the finished plugins' ([models/cache](../../cache
 | `routed_if` | The config key that switches the family's experts on |
 | `embed_scale`, `logit_softcap`, `logit_multiplier` | `sqrt_hidden`; the config key of a tanh cap on the logits; the config key of a fixed factor ahead of the cap |
 | `logit_scale` | A learned factor a token of the vocabulary on the logits: `{tensor, over}`, the tensor beside the head and the config key it is divided by (none: 1) |
-| `expert_caps`, `mlp_clamp` | The config keys of a capped SwiGLU's two caps; the config key of the limit a clamped SwiGLU clamps its gate below and its up within |
+| `expert_caps`, `mlp_clamp`, `expert_clamp` | The config keys of a capped SwiGLU's two caps; the config key of the limit a clamped SwiGLU clamps its gate below and its up within, in the experts and the MLPs (`mlp_clamp`) or in the routed experts alone (`expert_clamp`) |
 | `head_rows` | The config key of the rows the head predicts where it stores more |
 | `names` | Rules that rename a checkpoint's own tensor names to the ones the blocks read: [pattern, replacement] regular expressions, a third entry shifting the number the first group matched, a fourth dividing it after that (a layer the checkpoint keeps as two) |
 | `unread` | The checkpoint's tensors the layout knowingly leaves unread, each `{names, beside (optional: the dtype its matrix's weight is stored in), reason}`; tests/test_checkpoint_manifests.py fails on any other unread tensor |
@@ -364,7 +365,7 @@ plugin's layout: `gguf` maps each general.architecture to an entry of
 | `squeezed` | A unit axis dropped |
 | `permuted-rotary`, `tiled-heads` | Query and key rows interleaved per head, heads tiled where the Hugging Face layout groups them: moved back as whole rows, or as whole blocks of the stored format, so a quantized matrix is never decoded for it |
 | `joined-rows`, `joined-columns`, `split-rows` | Tensors the converter wrote as one, or one written as several parts |
-| `split-heads` | A matrix split by heads into a key part (each head's rows transposed) and a value part: joined back and decoded, as latent attention reads it |
+| `split-heads` | A matrix split by heads into a key part (each head's rows transposed) and a value part: joined back and decoded, as latent attention reads it. `heads`, `rows` (the key rows a head) and `values` (its value rows) are checked where given |
 
 A tensor that maps to no name is refused at load, so a converter's new part fails there and not as a wrong answer.
 

@@ -19,7 +19,7 @@ for _folder in ("inference/core/python", "tests"):
 
 from core_text_fixtures import llama_files, write_files  # noqa: E402
 from crit_core import engine as core_engine  # noqa: E402
-from crit_core.engine import (capabilities, check_package, eval_v1, load, resident, selection,  # noqa: E402
+from crit_core.engine import (capabilities, check_interface, check_package, eval_v1, load, resident, selection,  # noqa: E402
                               serving_problems)
 from crit_core.native import NativeError  # noqa: E402
 from crit_core.serving import CONCURRENT_CAPABILITY, LOGPROBS_CAPABILITY, PLAIN_CAPABILITY, SCORE_CAPABILITY  # noqa: E402
@@ -69,6 +69,24 @@ class PackageCheckTests(PackageFixture, unittest.TestCase):
         shutil.rmtree(self.package / "plugins")
         with self.assertRaisesRegex(PluginError, "has no plugins/ folder: an engine package is its plugins"):
             check_package(self.package, self.model, device="cpu")
+
+    def test_an_engine_written_for_an_earlier_crit_is_refused(self):
+        # It loads and fails at its first request (crit_plugins.interface): the check says so before
+        plugin = self.package / "plugins" / "toy-model" / "plugin.py"
+        plugin.write_text(plugin.read_text(encoding="utf-8") + "\n\ndef old(sequence, device):\n"
+                          "    from crit_plugins import StepBatch\n"
+                          "    return StepBatch.build([(sequence, 0, 4)], device)\n", encoding="utf-8")
+        with self.assertRaisesRegex(PluginError, r"another version of crit .* plugins/toy-model/plugin.py:\d+: "
+                                                 r"StepBatch.build takes rows of"):
+            check_package(self.package, self.model, device="cpu")
+
+    def test_the_interface_alone_is_checked_without_the_checkpoint(self):
+        check_interface(self.package)   # crit pull asks before it downloads one
+        plugin = self.package / "plugins" / "toy-model" / "plugin.py"
+        plugin.write_text(plugin.read_text(encoding="utf-8") + "\nfrom crit_plugins import no_such_name\n",
+                          encoding="utf-8")
+        with self.assertRaisesRegex(PluginError, "another version of crit .* crit_plugins has no no_such_name"):
+            check_interface(self.package)
 
     def test_a_configuration_without_a_selection_is_refused(self):
         with self.assertRaisesRegex(PluginError, "the configuration names no plugins"):
@@ -137,6 +155,9 @@ class PackageCheckTests(PackageFixture, unittest.TestCase):
         self.assertEqual(activation_problems(None, served), [])
         self.assertEqual(activation_problems({"nvfp4": "stored", "mxfp8": "bf16"}, served), [])
         self.assertEqual(activation_problems("stored", {}), [])   # no quantized format's prompt rows
+        own = {"prompt_activations": {"nvfp4": "stored", "fp8": "stored"}}   # a format's own name asks stored
+        self.assertEqual(activation_problems({"nvfp4": "stored", "fp8": "fp8"}, own), [])
+        self.assertEqual(len(activation_problems("fp8", own)), 1)   # W8A8 of the NVFP4 matrices is another activation
         problem, = activation_problems("stored", served)
         self.assertIn('multiply {"mxfp8": "bf16", "nvfp4": "stored"}', problem)
         self.assertIn("mxfp8_activations auto by quality mode preserve", problem)
@@ -626,6 +647,10 @@ class LoadTests(PackageFixture, unittest.TestCase):
         for row, prompt in zip(drawn["requests"], prompts):
             alone = evaluated.generate_sampled(prompt, 4, lambda tokens: None, {"temperature": 1.0, "seed": row["client"]})
             self.assertEqual(row["tokens"], alone["tokens"])
+        # More requests at once than Core holds: the rest wait for a place, none is refused.
+        many = [[5 + i % 7] for i in range(4 * evaluated.capacity())]
+        crowded = evaluated.arrivals(many, 6, [0.0] * len(many))
+        self.assertEqual([row["tokens"] for row in crowded["requests"]], [oracle(p, 6, stops=()) for p in many])
 
     def test_a_drafting_engine_decodes_plainly_on_request_and_eval_s_plain_engine_drafts_nothing(self):
         drafting = write_package(self.root / "drafting", drafting=True)

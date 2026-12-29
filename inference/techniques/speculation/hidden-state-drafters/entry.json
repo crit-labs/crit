@@ -33,6 +33,28 @@
       "The confidence source (a confidence head or the drafter's top probability)"
     ]
   },
+  "symptoms": [
+    "weak-speculation",
+    "slow-decode"
+  ],
+  "sources": [
+    {
+      "title": "EAGLE-3: Scaling up Inference Acceleration of Large Language Models via Training-Time Test",
+      "url": "https://arxiv.org/abs/2503.01840",
+      "for": "drafting from several of the model's hidden states"
+    },
+    {
+      "title": "DFlash: Block Diffusion for Flash Speculative Decoding",
+      "url": "https://arxiv.org/abs/2602.06036",
+      "for": "drafting a block in one pass"
+    },
+    {
+      "title": "DSpark: Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation",
+      "url": "https://arxiv.org/abs/2607.05147",
+      "for": "a block drafter with a confidence head"
+    }
+  ],
+  "own_work": "one numbering of layers for all formats and the cut learned while running",
   "path": "inference/techniques/speculation/hidden-state-drafters/README.md",
   "code_path": "inference/techniques/speculation/hidden-state-drafters/code",
   "code_files": [

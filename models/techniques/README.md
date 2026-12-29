@@ -33,6 +33,7 @@ its code names them: [what a technique reads](#what-a-technique-reads)), whose t
 | mixers | [pass-attention](mixers/pass-attention/README.md) | block: `pass-attention` | Attention of a loop's later passes: a token reads the keys and values the loop's first pass kept of every position and, behind a window, its own pass's, the two mixes joined by a gate |
 | mixers | [token-indexed-latent-attention](mixers/token-indexed-latent-attention/README.md) | block: `token-indexed-latent-attention` | Latent attention over the positions an indexer picks a token, layers that share picks, and a loop's later passes over the first pass's rows and their own window |
 | residuals | [block-attention](residuals/block-attention/README.md) | residual: `block-attention` | Attention residuals over blocks of layers: each block of a layer reads an attention over the rows the blocks before it left |
+| residuals | [hyper-streams](residuals/hyper-streams/README.md) | residual: `hyper-streams` | Several residual streams joined by hyper-connections: a block reads a sigmoid-weighted sum of them, and they mix by Sinkhorn or each keeps itself |
 | residuals | [pre-norm](residuals/pre-norm/README.md) | residual: `pre-norm` | One residual stream: an RMSNorm before each block, its output added, a final norm |
 | residuals | [sandwich](residuals/sandwich/README.md) | residual: `sandwich` | One residual stream, each block between two norms, a scalar a layer |
 | residuals | [streams](residuals/streams/README.md) | residual: `streams` | Several residual streams (hyper-connections) mixed by weights the streams compute themselves |
@@ -99,7 +100,7 @@ transformers 5.23:
   block-attention's block queries (`attention_input`, `mlp_input`, `final_input`, `q_input_layernorm`, ...).
 - transformers' names, which one family brought: entropy-canvas (`pre_norm`, and swiglu's three projections).
 - Its own, where transformers spells none: block-drafter, pass-messages (`message_input.*`,
-  `*_message_gate.*`), the draft layers' `fc` and `pre_fc_norm_*` (pre-norm, streams).
+  `*_message_gate.*`), hyper-streams (`hc_attn_fn`, `hc_attn_base`, `hc_attn_scale` and the same of `hc_ffn_`), the draft layers' `fc` and `pre_fc_norm_*` (pre-norm, streams).
 - Not held to the rule yet: gated-delta's projections are one family line's (`in_proj_qkvz` and `in_proj_ba`, or
   `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`), while transformers also spells gated delta-rule layers as
   separate `q_proj`, `k_proj`, `v_proj`, `a_proj`, `b_proj`, `g_proj`, `o_proj`, which no rename reaches (the

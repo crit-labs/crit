@@ -44,10 +44,8 @@ mma.sync m16n8k16 (FP16, FP32 accumulation), ldmatrix and cp.async, all from sm_
 instruction. The prefills take up to 98,816 bytes of shared memory a block (the tensor-core prefill's two stages at
 dk 128; the FP32 passes up to 96 KB), within the 99 KB a block every one of those GPUs offers.
 
-Measured on one RTX 5090 at Qwen3.8-27B's shape (16 key and 48 value heads, dk = dv = 128), us a layer: 5.4 for one
-sequence's decode token, 12.0 for an 8-column verify row and 56.4 for 8 sequences x 8 columns (deferred commit); a
-48-layer round of convolution, scan and commit captured as one CUDA graph takes 0.51, 1.06 and 4.28 ms. Per-column
-checkpoints cost up to 2.5x that, the recompute commit up to 1.7x.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## The prefill on tensor cores (`delta-prefill-tc`)
 

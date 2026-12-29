@@ -1,10 +1,11 @@
-"""crit's kernels: templates with knobs, built and tuned on the engine's device (list, build, sweep), and the
+"""crit's kernels: templates with knobs, found (list, search), built and tuned on the engine's device (build, sweep), and the
 workbench for a kernel an engine writes (new). Nothing is downloaded."""
 import argparse
 import json
 from pathlib import Path
 import sys
 
+from crit import techniques
 from crit.records import read_json
 
 
@@ -40,6 +41,7 @@ def parser():
     sub.add_parser("list", help="crit's kernels (kernels/techniques/<family>/<id>/kernel.json): their operations and "
                                 "structures, each structure's exactness level (declared, exact, row-exact, "
                                 "repeatable) and, for an exact one, the structure whose bits it has")
+    techniques.add_search(sub, "kernels")
     built = sub.add_parser("build", help="Build one of crit's kernels for this machine's GPU (with a tuning table, or "
                                          "its default knobs) and print where it went")
     built.add_argument("kernel")
@@ -121,11 +123,13 @@ def main(argv=None):
     args = command.parse_args(argv)
     try:
         if args.command is None:
-            print("crit Kernels: crit's kernel templates (list, build, sweep, ship, gates, report) and the kernel "
+            print("crit Kernels: crit's kernel templates (list, search, build, sweep, ship, gates, report) and the kernel "
                   "workbench (new)")
             print("Guide: kernels/README.md in the crit repository")
             print("Use kernels --help. Nothing is downloaded; build and sweep compile crit's kernel sources here.")
             return 0
+        if args.command == "search":
+            return techniques.run_search(args, techniques.load(kinds=("kernels",)), name=lambda t: t.id)
         if args.command == "new":
             from .workbench import new
             result = new(args.name, args.op, args.root, args.fmt, args.shape, args.model,

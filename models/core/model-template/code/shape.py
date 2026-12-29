@@ -144,7 +144,10 @@ class Shape:
         draft = layout.get("draft") or {}
         self.draft_prefix = draft.get("prefix")
         kind = draft.get("block", "mtp")
-        wanted = bool(options["mtp"]) and drafter and (self.draft_prefix is not None or bool(draft.get("companion")))
+        # stored under its prefix, in a companion folder, or the target's own weights (a technique's of_target)
+        given = (self.draft_prefix is not None or bool(draft.get("companion"))
+                 or getattr(self.drafters.get(kind), "of_target", False))
+        wanted = bool(options["mtp"]) and drafter and given
         self.mtp = wanted and kind == "mtp" and self.residual.draft_stored(self.draft_prefix)
         # A drafter technique's draft block beside the model (DRAFTERS: its own layers and cache, no MTP pool), stored
         # in the checkpoint under the draft prefix or in a companion folder of its own (companion.py)

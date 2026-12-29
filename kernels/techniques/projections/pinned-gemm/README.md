@@ -4,14 +4,10 @@ Prompt GEMMs whose rows do not depend on the row count, from [crit](https://gith
 quantized-projections technique: cuBLASLt with one split-K-free algorithm per GEMM shape and format, chosen once and
 run for every row count, for BF16, FP16, FP32, FP8 (tensor or row scales), MXFP8, MXFP4 and NVFP4 operands.
 
-**Why it exists.** cuBLAS's heuristics pick a GEMM's algorithm by its row count, and algorithms split a row's sum
-differently (split-K, stream-K, other K tiles). A prompt row then computes other bits when the prompt is longer, is
-cut into other chunks, is padded to a captured bucket or shares a pass with another sequence: a prefix scores its
-tokens differently from the whole prompt, and where activations are quantized (W4A4, W8A8) one moved ulp flips codes
-downstream. Here a plan holds one algorithm and multiplies any row count with it, so a row's bits depend on its own
-values, the matrix and the plan only, at cuBLASLt's own speed.
-
 **Built from the kernel core** (`kernels/core`): the blocked block-scale layout's size is `crit_kcore/formats.cuh`'s.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 
@@ -25,7 +21,7 @@ values, the matrix and the plan only, at cuBLASLt's own speed.
 | Numerics | cuBLASLt's: FP32 accumulation (CUBLAS_COMPUTE_32F), scales and alpha in the epilogue, one rounding to the output type. Within FP32 accumulation of the FP64 product of the dequantized operands (`tests/test_pinned_gemm.py`) |
 | Determinism | a row's bits are the same at every row count from 1 to 4096, at any offset, and on a repeat (the algorithm has no split of K and no reduction scheme) |
 | Capture | a call with `out` given allocates nothing and runs on the current stream without host synchronization: a CUDA graph captures it. A plan checks a row count with cuBLASLt (host only, cached) the first time it meets it |
-| Measured speed | [Measured](#measured) |
+| Measured speed | [Measured](#measured); against cuBLASLt unpinned through torch, the sweep's yardstick: [the page](TECHNIQUE.md#what-was-measured) |
 
 ## Structures and knobs
 
@@ -56,17 +52,6 @@ M), us at 128 / 512 / 2048 / 8192 rows: 34816 x 5120 66 / 196 / 686 / 2815 again
 the caller) 16384 x 5120 at 8192 rows 3052 us for the GEMM against 3349 for torch's rowwise scaled matmul. `pin` takes
 0.03-0.1 s a shape (the first in a process about 0.4 s).
 
-### Yardstick
-
-cuBLASLt unpinned through torch on the same operands (torch.matmul / torch.mm with out_dtype for 16-bit inputs,
-torch._scaled_mm for FP8 and NVFP4; NVFP4's global alpha left out): the heuristic's algorithm at each row count, split-K
-included (kernel.json `yardstick`, the sweep's library_us). RTX 5090, `crit kernels sweep`, tuned pin vs unpinned in us
-at 64 / 512 / 4096 rows: BF16 into BF16 34816 x 5120 235 / 891 / 6841 against 236 / 905 / 6901 (1.00-1.02x the library's
-speed); BF16 into FP32 5120 x 17408 124 / 520 / 3858 against 120 / 474 / 3466 (0.97 / 0.91 / 0.90x: one algorithm a
-shape, picked for the shape's rows as a whole); FP8 into FP32 16384 x 5120 71 / 211 / 1324 against 61 / 232 / 1560 (0.86
-/ 1.10 / 1.18x); NVFP4 into BF16 34816 x 5120 70 / 213 / 1402 against 71 / 216 / 1407, 5120 x 17408 58 / 102 / 687
-against 59 / 102 / 689 (1.00-1.02x).
-
 ## Build, test, tune
 
 ```sh
@@ -88,4 +73,3 @@ tuning (`CRIT_KERNEL_TUNING`) or the default knobs.
 
 The cuBLASLt calls follow the pinned GEMMs of crit's former recorded-selection technique (Apache-2.0), with the
 choice made without timing and the library opened from the process.
-

@@ -33,6 +33,35 @@
       "Pool capacity, lending and the elastic range"
     ]
   },
+  "symptoms": [
+    "context-too-large",
+    "weak-speculation",
+    "prompts-recomputed",
+    "slow-long-context"
+  ],
+  "sources": [
+    {
+      "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+      "url": "https://arxiv.org/abs/2309.06180",
+      "for": "pages, page tables and sharing them between sequences"
+    },
+    {
+      "title": "SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization",
+      "url": "https://arxiv.org/abs/2411.10958",
+      "for": "low-precision prompt attention with smoothed INT8 keys"
+    },
+    {
+      "title": "SageAttention3: Microscaling FP4 Attention for Inference and An Exploration of 8-Bit Training",
+      "url": "https://arxiv.org/abs/2505.11594",
+      "for": "its FP4 form"
+    },
+    {
+      "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+      "url": "https://arxiv.org/abs/2104.09864",
+      "for": "rotary positions"
+    }
+  ],
+  "own_work": "the commit and rollback rules, and quantized rows in the pages",
   "path": "inference/techniques/attention/attention-state/README.md",
   "code_path": "inference/techniques/attention/attention-state/code",
   "code_files": [

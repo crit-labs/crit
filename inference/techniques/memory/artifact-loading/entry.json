@@ -31,6 +31,18 @@
       "Chunk size, alignment, direct versus buffered I/O and overlap"
     ]
   },
+  "symptoms": [
+    "slow-load",
+    "wrong-output"
+  ],
+  "sources": [
+    {
+      "title": "Safetensors",
+      "url": "https://github.com/safetensors/safetensors",
+      "for": "a file format whose header gives each tensor's byte range"
+    }
+  ],
+  "own_work": "the per-region checks and the rule that keeps both ends of a copy alive",
   "path": "inference/techniques/memory/artifact-loading/README.md",
   "code_path": "inference/techniques/memory/artifact-loading/code",
   "code_files": [

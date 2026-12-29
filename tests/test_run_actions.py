@@ -2,17 +2,26 @@
 import json
 import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_run_measure as run_measure
 from support.runs import RunFixture, with_plugins
+from crit.decisions import contexts_of
 from crit.run import served
 from crit.run.build import build
 from crit.run.capture import capture
 from crit.run.checks import from_eval
 from crit.run.measure import check_case_prompts
+from crit.run.recorded import answers, package
 from crit.run.records import digest, file_sha, now, read_json
+from crit.run.store import configuration_text
+from crit_core.engine import PLUGIN_CACHE, engine_identity_of
+from crit_plugins import decisions
+
+RECIPE = {"build": {"toolchain": {"python": sys.version.split()[0]}, "dependencies": [],
+                    "command": [sys.executable, "--version"]}}
 
 
 class CaptureTests(RunFixture, unittest.TestCase):
@@ -56,6 +65,13 @@ KERNEL = "__global__ void toy() {}\n"
 
 
 class BuildTests(RunFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Recording loads the engine, which these do not: RecordedTests holds what a build and a package record
+        found = patch("crit.run.recorded.record", return_value=False)
+        self.recorded = found.start()
+        self.addCleanup(found.stop)
+
     def built_candidate(self):
         if not (self.directory / "inputs.json").exists():
             self.resolve()
@@ -150,6 +166,114 @@ def gates(**states):
     return [{"name": n, "state": states.get(n, "pass"), "detail": n + " detail"} for n in names]
 
 
+class RecordedTests(RunFixture, unittest.TestCase):
+    """What an engine times at load is in its package: recorded as crit run packages it, unless it is already."""
+    COMMAND = ("plugins", "decisions")
+
+    def setUp(self):
+        super().setUp()
+        self.resolve()
+        self.loads = []
+        found = patch("crit.run.build._run", self.run_command)
+        found.start()
+        self.addCleanup(found.stop)
+        self.failure = None
+
+    def run_command(self, command, cwd, log_path, deadline_at, variables=None):
+        """crit plugins decisions without the loads: the record it writes, the configuration it names it in."""
+        if tuple(command[3:5]) != self.COMMAND:
+            return "completed", None, True, 0
+        folder = Path(command[5])
+        self.loads.append((folder, command[6:], variables))
+        log_path.write_text("out of memory\n" if self.failure else "", encoding="utf-8")
+        if self.failure:
+            return "failed", self.failure, True, 1
+        self.write_record(folder, contexts_of(int(command[9])))
+        configuration = read_json(folder / "configuration.json")
+        (folder / "configuration.json").write_text(json.dumps({**configuration, "decisions": "decisions.json"}))
+        return "completed", None, True, 0
+
+    def write_record(self, folder, contexts, first_load=False):
+        rows = [{"plugin": "model", "name": "spans", "key": {"context": context}, "choice": 1, "measurement": 1,
+                 "conditions": {"first_load": first_load}} for context in contexts]
+        decisions.write(folder / "decisions.json", rows, engine_identity_of(folder, read_json(
+            folder / "configuration.json")))
+
+    def source(self):
+        source = with_plugins(self.root / "engine-source")
+        candidate = self.store.candidate(self.run_id, source, self.proposal())["candidate_id"]
+        self.context = self.run["spec"]["hardware_constraints"]["kv_tokens"]
+        return source, candidate, self.directory / "candidates" / candidate
+
+    def package(self, candidate, source, **kwargs):
+        self.said = []
+        return package(self.store, self.run_id, candidate, source, RECIPE, log=self.said.append, **kwargs)
+
+    def completed(self, source, folder):
+        """The source as the candidate's package carries it."""
+        (source / "configuration.json").write_text(
+            configuration_text(read_json(folder / "candidate.json")["configuration"]), encoding="utf-8")
+
+    def test_a_package_without_a_record_gets_one_and_the_source_stays_as_it_was(self):
+        source, candidate, folder = self.source()
+        manifest = self.package(candidate, source)
+        (loaded, arguments, variables), = self.loads
+        self.assertEqual(arguments, ["--model", self.run["spec"]["model_path"], "--context", str(self.context)])
+        self.assertEqual(variables, {PLUGIN_CACHE: str(self.directory / ".plugin-cache")})
+        self.assertIn("decisions.json", [row["path"] for row in manifest["files"]])
+        self.assertFalse((source / "decisions.json").exists())
+        configuration = read_json(folder / "candidate.json")["configuration"]
+        self.assertEqual(read_json(folder / "package/configuration.json"), configuration)
+        self.assertTrue(answers(folder / "package", configuration, self.context))
+        self.assertEqual(self.store.get(self.run_id)["errors"], [])
+
+    def test_a_record_that_answers_is_kept_and_one_that_does_not_is_made_again(self):
+        source, candidate, folder = self.source()
+        configuration = read_json(folder / "candidate.json")["configuration"]
+        self.completed(source, folder)
+        contexts = contexts_of(self.context)
+        self.write_record(source, contexts)
+        self.assertTrue(answers(source, configuration, self.context))
+        self.write_record(source, contexts, first_load=True)
+        self.assertFalse(answers(source, configuration, self.context))   # timed on a cold load
+        self.write_record(source, [self.context * 2])
+        self.assertFalse(answers(source, configuration, self.context))   # at another context
+        self.write_record(source, contexts)
+        (source / "README.md").write_text("Edited after the record.\n", encoding="utf-8")
+        self.assertFalse(answers(source, configuration, self.context))   # the package's files changed
+        self.package(candidate, source)
+        self.assertEqual(len(self.loads), 1)
+        self.assertTrue(answers(folder / "package", configuration, self.context))
+
+    def test_nothing_is_loaded_where_the_record_answers_or_is_not_wanted(self):
+        source, candidate, folder = self.source()
+        self.completed(source, folder)
+        self.write_record(source, contexts_of(self.context))
+        self.package(candidate, source)
+        self.assertEqual(self.loads, [])
+        (source / "decisions.json").unlink()
+        candidate = self.store.candidate(self.run_id, source, self.proposal())["candidate_id"]
+        manifest = self.package(candidate, source, decisions=False)
+        self.assertEqual(self.loads, [])
+        self.assertNotIn("decisions.json", [row["path"] for row in manifest["files"]])
+
+    def test_an_engine_that_does_not_load_is_packaged_without_a_record_and_says_so(self):
+        source, candidate, folder = self.source()
+        self.failure = "exit code 1"
+        manifest = self.package(candidate, source)
+        self.assertNotIn("decisions.json", [row["path"] for row in manifest["files"]])
+        self.assertIn("no decisions recorded (exit code 1", self.said[-1])
+        self.assertIn("out of memory", self.said[-1])
+
+    def test_a_build_records_in_its_folder_before_it_packages(self):
+        source, candidate, folder = self.source()
+        built = build(self.store, self.run_id, candidate, RECIPE, log=lambda m: None)
+        self.assertEqual([loaded for loaded, *_ in self.loads], [self.directory / built["build_folder"]])
+        self.assertIn("decisions.json", [d["path"] for d in built["package"]["build"]["dependencies"]])
+        self.assertTrue(answers(folder / "package", read_json(folder / "candidate.json")["configuration"],
+                                self.context))
+
+
 class FromEvalTests(RunFixture, unittest.TestCase):
     exactness = "strict"   # strict runs, which judge the speculative match required whatever they name
 
@@ -178,6 +302,7 @@ class FromEvalTests(RunFixture, unittest.TestCase):
                                                   "sha256": file_sha(path)}])
         self.assertIn("quality pass: quality detail; sampling pass", checks[0]["rationale"])
         self.assertIn("GiB free at the required context", checks[2]["rationale"])
+        self.assertIn("not required, generality fail: generality detail", checks[1]["rationale"])
         view = self.store.get(self.run_id)
         self.assertEqual(view["errors"], [])
         self.assertEqual(view["candidates"][0]["gates"], {"arithmetic": "passed", "functional": "passed",
@@ -186,8 +311,10 @@ class FromEvalTests(RunFixture, unittest.TestCase):
     def test_a_strict_run_judges_a_speculative_engines_match_and_needs_none_from_a_plain_one(self):
         # A plain engine's result has no speculative_match gate (Eval checks speculative engines only): passed.
         candidate, path = self.evaluated(gates())
-        checks = {c["gate"]: c["status"] for c in from_eval(self.store, self.run_id, candidate)}
+        found = from_eval(self.store, self.run_id, candidate)
+        checks = {c["gate"]: c["status"] for c in found}
         self.assertEqual(checks["functional"], "passed")
+        self.assertIn("not required, generality", found[1]["rationale"])
         for state, expected in (("fail", "failed"), ("pass", "passed")):
             with self.subTest(state=state):
                 self.run_id = self.store.create(self.data)["run"]["run_id"]

@@ -17,7 +17,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import time
 
 TOKENS = 32   # the traced request's output tokens: enough decode steps to average, short enough to run in seconds
 # Kernel families by name, checked in order on the lower-cased demangled name: the first family with a part the
@@ -282,7 +281,7 @@ def profile(store, run_id, candidate_id, seconds=None, nvcc=None, hipcc=None, ca
     case) at `tokens` output tokens, traced on the profiler the run's device has. `families`: rules ahead of
     FAMILIES (family_rules). `tracer`: the Tracer to use instead (tests)."""
     from .attempt import Attempt, packaged, unsealed
-    from .external import serving
+    from .external import _stamps, serving
     from .measure import _request, case_body, case_request
     from .records import inputs, load_run, write_json
     root = store.directory(run_id)
@@ -320,9 +319,8 @@ def profile(store, run_id, candidate_id, seconds=None, nvcc=None, hipcc=None, ca
                     _, _, port = served.open()
                     body = case_body(request, port)
                     _request(port, body, served.timeout)   # warmup: graphs and workspaces for this length
-                    offset = now() - time.perf_counter_ns()
+                    stamp = _stamps(now)
                     started, first, last, usage, telemetry = _request(port, body, served.timeout)
-                    stamp = lambda t: offset + round(t * 1e9)   # noqa: E731
                     per_round = telemetry.get("tokens_per_round")   # crit serve's output tokens per decode round
                     mark = {"case_id": case["case_id"], "prompt_tokens": usage["prompt_tokens"],
                             "prefill_tokens": telemetry.get("prefill_tokens") or usage["prompt_tokens"],

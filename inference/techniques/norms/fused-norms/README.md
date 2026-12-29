@@ -1,17 +1,13 @@
 # The elementwise work around the matmuls, one launch per call
 
-Every transformer layer normalizes, rotates, gates and multiplies its activations between its matmuls: an RMSNorm
-before each block (after adding the block's output to the residual stream), query and key norms, rotary positions, the
-gated norm of a linear-attention output, an attention output gate, the SiLU product of the MLP's gate and up rows.
-Written by hand in torch, each of these is a chain of small kernels, so a decode round launches hundreds of kernels that
-each move a few kilobytes. This entry names those operations once, by what they compute, as the `norms` slot, and runs
-each as one kernel launch.
+The `norms` slot: each operation named once, by what it computes, and run as one kernel launch.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## When to use it
 
-Use it in a model plugin for every norm, rotary position and gated product of its layers. It is not needed where a
-matmul's epilogue already adds the residual or forms the gated product, or for a normalization the slot does not name
-(LayerNorm with a bias, group norms).
+Use it in a model plugin for every norm, rotary position and gated product of its layers.
 
 ## How it works
 
@@ -22,13 +18,14 @@ others may have any strides, so a query beside its gate in one projection's outp
 
 | Operation | Computes |
 | --- | --- |
-| `rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None)` | `x / sqrt(mean(x^2) + eps) * (offset + weight)` per row; with a residual, `residual += x` first, in place and in the residual's own dtype (an FP32 residual stream beside BF16 rows), and the sum as stored is normalized: `(y, residual)`. `offset` 1 for a weight stored as `weight - 1` |
+| `rms_norm(x, weight, eps, offset=0.0, residual=None, out_dtype=None, bias=None)` | `x / sqrt(mean(x^2) + eps) * (offset + weight)` per row; with a residual, `residual += x` first, in place and in the residual's own dtype (an FP32 residual stream beside BF16 rows), and the sum as stored is normalized: `(y, residual)`. `offset` 1 for a weight stored as `weight - 1`; `bias`, a row added after the weight (an adaptive norm's shift) |
 | `rms_norm_heads(x, weight, eps, offset=0.0)` | the same per head of `[tokens][heads][dim]` (query and key norms) |
 | `rope(x, positions, freqs, rotary_dim=None, style="half", scale=1.0)` | each head rotated at its token's position on its first `rotary_dim` values (partial rotation leaves the rest). `freqs` are `rotary_dim / 2` FP32 inverse frequencies, the angle `fp32(position) * freq` rounded to FP32 as checkpoints' reference code computes it, or a `[positions][rotary_dim]` table of cos then sin. `half` pairs `(j, j + rotary_dim / 2)` (rotate_half), `interleaved` pairs `(2j, 2j + 1)`; `scale` multiplies cos and sin (an attention factor). In place with `out=x` |
 | `rms_norm_rope(x, weight, eps, positions, freqs, ...)` | the head norm, then rope, FP32 between them |
-| `gated_rms_norm(x, z, weight, eps, offset=0.0, activation="silu")` | `rms_norm(x) * activation(z)`, silu or sigmoid (a gated linear-attention output) |
+| `gated_rms_norm(x, z, weight, eps, offset=0.0, activation="silu", first=False)` | `rms_norm(x) * activation(z)`, silu or sigmoid (a gated linear-attention output); `first`: `rms_norm(x * silu(z))` |
 | `silu_mul(x, up=None, layout="halves")`, `gelu_mul(..., approximate="none")` | `act(gate) * up`: two tensors, or one row holding both, `[gate \| up]` halves or interleaved |
 | `sigmoid_mul(x, gate)` | `x * sigmoid(gate)` (an attention output gate) |
+| `relu_square(x)` | `relu(x) ** 2` (an ungated MLP's activation) |
 | `l2_norm(x, eps=1e-6)` | `x / sqrt(sum(x^2) + eps)` per row |
 | `stream_sum(x, gate=None, activation="none", scale=1.0)` | for x `[tokens][streams][dim]`, `scale * sum_s activation(gate[t][s]) * x[t][s]` in stream order, the gate one per value or one per stream (`[tokens][streams]`), or none (`scale` 1 / streams: their mean): several residual streams mixed into one row |
 | `stream_add(streams, x, weights=None)` | `streams[t][s] += weights[t][s] * x[t]` for every stream, in place in the streams' dtype: one row added into every residual stream |
@@ -54,8 +51,8 @@ residual streams normalized in one call, its own weight.
 
 **Each row on its own.** A row's bits are independent of the rows beside it and of how many share the call: the
 reduction over a row runs in an order fixed by the row's width alone. So a token decoded alone, in a verify window and
-in a prompt chunk gives the same bits. torch's own `mean` and `sum` over the last dimension do not keep this on a GPU;
-torch's fused `rms_norm` does, so the torch form reduces through it.
+in a prompt chunk gives the same bits. The torch form reduces through torch's fused
+`rms_norm`, which keeps this on a GPU.
 
 A launch's specialization never depends on the row count: dimensions of size 1 keep their strides, and a layout the
 kernel cannot read aligned (a base address or a row stride that is not a multiple of 16, as at a width of 4,100 or a

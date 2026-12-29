@@ -13,7 +13,7 @@ from crit_kcore.records import device_bytes
 from ._crit_aliases import module as _alias
 from ._ops import ops
 
-__all__ = ["matrix_table", "row_jobs", "gemm_jobs", "rows", "gemm", "gemm_staged", "gemm_native", "tiled_supported", "TILED_ACTS", "TILED_WEIGHTS", "NATIVE_BF16_OUT", "NATIVE_COLUMN_SCALES", "NATIVE_TILED_SCALES", "quantize_e2m1x2", "quantize_nvfp4", "quantize_int8", "swiglu"]
+__all__ = ["matrix_table", "row_jobs", "gemm_jobs", "rows", "gemm", "gemm_staged", "gemm_native", "tiled_supported", "TILED_ACTS", "TILED_WEIGHTS", "NATIVE_BF16_OUT", "NATIVE_COLUMN_SCALES", "NATIVE_ROW_SCALES", "NATIVE_TILED_SCALES", "quantize_e2m1x2", "quantize_nvfp4", "quantize_int8", "swiglu"]
 
 _MATRIX = struct.Struct("<QQiifi")       # Matrix: codes, scales, rows, cols, post, int4
 _ROW_JOB = struct.Struct("<ii8i8i")      # RowJob: matrix, tokens, act_row[8], out_row[8]
@@ -71,14 +71,16 @@ def quantize_e2m1x2(x: torch.Tensor, global_scale: float):
 
 
 TILED_ACTS, TILED_WEIGHTS = 1, 2   # gemm_native's tiled: which scale bytes are in cuBLASLt's 128 x 4 tiled layout
-# What this build's gemm_native takes, for callers that also run older builds: a BF16 `out`, `col_scale`, `tiled`.
+# What this build's gemm_native takes, for callers that also run older builds: a BF16 `out`, `col_scale`, `row_scale`,
+# `tiled`.
 NATIVE_BF16_OUT = True
 NATIVE_COLUMN_SCALES = True
+NATIVE_ROW_SCALES = True
 NATIVE_TILED_SCALES = True
 
 
 def gemm_native(table, jobs, max_rows, max_count, codes, scales, global_scale, out, int4=False, col_scale=None,
-                tiled=0):
+                tiled=0, row_scale=None):
     """The prompt GEMM accumulated in the tensor cores (structure gemm-native) on quantize_nvfp4's activations: NOT the
     declared order, so not the bits of rows / gemm / gemm_staged or the CPU rows, and an output's bits may change with
     the tuning and the job's token count (not row invariant); within FP32 accumulation of the exact product. int4
@@ -88,11 +90,13 @@ def gemm_native(table, jobs, max_rows, max_count, codes, scales, global_scale, o
 
     out: FP32 or BF16 [rows, out_ld] (BF16: the FP32 result rounded once, to nearest even, in the epilogue).
     col_scale: optional FP32 [max_rows], output column c times col_scale[c] after the global scale.
+    row_scale: optional FP32 [rows], output row r times row_scale[r] after both (mma-rows' quantize_nvfp4_rows, whose
+    codes stand for each token's values over its own scale: global_scale 1).
     tiled: TILED_ACTS when `scales` is in cuBLASLt's 128 x 4 tiled layout (rows padded to 128; every job's first row a
     multiple of 128), TILED_WEIGHTS when every matrix's scales are (rows padded to 128); sm_120a's E2M1 path only
     (tiled_supported())."""
     ops.gemm_native(table, jobs, max_rows, max_count, codes, scales, float(global_scale), bool(int4), out, col_scale,
-                    int(tiled), getattr(table, "crit_host", None))
+                    int(tiled), getattr(table, "crit_host", None), row_scale)
 
 
 def tiled_supported(int4=False) -> bool:

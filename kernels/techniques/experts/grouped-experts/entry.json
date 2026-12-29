@@ -1,0 +1,67 @@
+{
+  "id": "grouped-experts",
+  "category": "experts",
+  "summary": "Routed gated experts grouped by expert on the GPU and multiplied as stored, for decode and prompts",
+  "agent_guidance": {
+    "use_when": "The model routes tokens to gated experts stored in BF16, FP8, NVFP4, MXFP4 or INT4, and a token must get the same result in any batch",
+    "avoid_when": "Only prompt speed on NVFP4 counts, or experts have another form",
+    "provides": [
+      "Grouping on the GPU without reading routes back",
+      "Gate, up, activation and down in a few launches",
+      "The same bits in decode and prompts"
+    ],
+    "engine_supplies": [
+      "A store of experts, its layout and a table from expert to place",
+      "Ids and weights of each token's experts",
+      "Work buffers for the largest call"
+    ],
+    "preserve": [
+      "One chain an output, in input order",
+      "Rows kept a route until the ordered sum",
+      "A stable sort of the routes"
+    ],
+    "adapt": [
+      "Tile and task sizes",
+      "4-bit or 8-bit activations where the checkpoint allows them"
+    ]
+  },
+  "symptoms": [
+    "slow-decode",
+    "slow-prefill",
+    "many-small-launches",
+    "output-varies"
+  ],
+  "sources": [
+    {
+      "title": "Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer",
+      "url": "https://arxiv.org/abs/1701.06538",
+      "for": "routed mixtures of experts"
+    },
+    {
+      "title": "Introducing NVFP4 for Efficient and Accurate Low-Precision Inference",
+      "url": "https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/",
+      "for": "the 4-bit format"
+    },
+    {
+      "title": "CUTLASS",
+      "url": "https://github.com/NVIDIA/cutlass",
+      "for": "warp-specialized matrix products, a model for the FP4 kernels"
+    },
+    {
+      "title": "FlashInfer",
+      "url": "https://github.com/flashinfer-ai/flashinfer",
+      "for": "the fused expert layer it was measured against"
+    }
+  ],
+  "own_work": "the grouping without a readback and the shared order of decode and prompts",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++; FP8 and FP4 activations need GPUs with those matrix units",
+    "model": "Mixture of experts of the form down(act(gate) * up)",
+    "workload": "Decode of a few tokens and prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests, with a route's bits alone, batched and split",
+    "performance": "RTX 5090, 512 NVFP4 experts of 2560 x 640, top 10: 30 us a layer for one token, 3.84 ms for 2,048"
+  }
+}

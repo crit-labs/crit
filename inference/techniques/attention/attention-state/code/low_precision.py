@@ -30,18 +30,29 @@ exponents, FP32 row sums in the kernel):
   - the row sum is that of the FP32 probabilities, not of their codes;
 - the group holding p: keys, values and probabilities in the queries' 16-bit type, products in FP32, causal.
 
-So what a row reads depends on nothing but its own position and the keys at or below it: not on where its chunk starts,
+The fp8 form (qk "fp8", pv "fp8", groups of 64; the kernel's structure cuda-low-prefill) is for pages that store E4M3
+codes and multiplies those codes as they are, with nothing converted or quantized again:
+- the row's queries at its own scale amax / 448 as two E4M3 terms, the nearest value and the nearest value of 16 times
+  what it leaves; keys as stored, so a score's error is the queries' second rounding (below BF16's own);
+- every group the same way, the one holding p with the positions past p masked;
+- the probabilities relative to the row's largest score of the group (not the running one: a group far below the
+  maximum keeps its codes' precision), times each position's value scale over the largest one the row sees in the
+  group, times 448, as E4M3, times the stored value codes, with FP32 sums a group.
+
+In every form what a row reads depends on nothing but its own position and the keys at or below it: not on where its chunk starts,
 the chunk's length, the prompt's length or the rows beside it (row-exact). The price is the arithmetic's error, which
-the contract's variants bound (crit_kernels.contracts, paged-attention: int8-qk, int8-qk-fp8-pv, fp4-qk-fp8-pv) and an
+the contract's variants bound (crit_kernels.contracts, paged-attention: int8-qk, int8-qk-fp8-pv, fp4-qk-fp8-pv, fp8-qk-fp8-pv) and an
 engine's drift check measures.
 """
 import torch
 
 # prompt_precision (the attention plugins' option) -> (qk, pv); "16-bit" is the plain prompt reader's.
-FORMS = {"int8": ("int8", "16"), "int8-fp8": ("int8", "fp8"), "fp4-fp8": ("fp4", "fp8")}
+FORMS = {"int8": ("int8", "16"), "int8-fp8": ("int8", "fp8"), "fp4-fp8": ("fp4", "fp8"),
+         "fp8-fp8": ("fp8", "fp8")}
 PRECISIONS = ("16-bit",) + tuple(FORMS)
 GROUPS = (32, 64, 128)   # positions a group (the kernel's key block); its FP8 products need at least 32
 GROUP = 64               # the default: SageAttention2's key block
+PAGES_ONLY = ("fp8",)    # the qk whose kernel reads every position from the pages (no fresh 16-bit rows)
 INT8_MAX, E4M3_MAX, E2M1_MAX, MX_BLOCK = 127.0, 448.0, 6.0, 32
 TINY = 1e-30
 
@@ -90,16 +101,41 @@ def _e4m3(x):
     return _nearest(x, "e4m3").to(x.dtype)
 
 
+def fp8_rows(x):
+    """Rows x [..., d] as the fp8 form's two E4M3 terms decode them: at the scale amax / 448 (at least 1e-30), the nearest
+    value plus a sixteenth of the nearest value of 16 times the rest."""
+    s = (x.abs().amax(-1) / E4M3_MAX).clamp(min=TINY)[..., None]
+    y = x / s
+    first = _e4m3(y)
+    return (first + _e4m3((y - first) * 16.0) / 16.0) * s
+
+
+def _fp8_group(rows, K, V, scales, seen, scale):
+    """One group of the fp8 form: (natural-log scores [R][n] with the unseen ones -inf, a function of the rows' running
+    maxima giving the group's P V)."""
+    s = (rows @ K.T) * scale
+    s = torch.where(seen, s, float("-inf"))
+    top = s.amax(1)
+    p = torch.exp(s - torch.where(top == float("-inf"), torch.zeros_like(top), top)[:, None])
+    v = torch.where(seen, scales[None, :], 0.0).amax(1).clamp(min=TINY)
+    codes = _e4m3(p * (scales[None, :] / v[:, None]) * E4M3_MAX)
+    pv = (codes @ (V / scales.clamp(min=TINY)[:, None])) * (v / E4M3_MAX)[:, None]
+    return s, lambda m: pv * torch.where(top == float("-inf"), torch.zeros_like(top), torch.exp(top - m))[:, None]
+
+
 def prompt_attention(q, keys, values, positions, *, qk="int8", pv="fp8", group=GROUP, scale=None, sinks=None,
-                     work=torch.float64):
+                     work=torch.float64, value_scales=None):
     """Prompt rows q [T][hq][d] (16-bit) over keys [n][hkv][d] and values [n][hkv][dv] as the pages decode them, each row
     at positions[t] seeing positions 0..positions[t] (< n) -> (out [T][hq][dv], lse [T][hq]) in `work` (FP64: the
     host form; FP32 on the device: the torch fallback). sinks: FP32 [hq] sink logits (one more position with no
-    value). The arithmetic is the module's."""
-    if qk not in ("int8", "fp4") or pv not in ("fp8", "16"):
-        raise ValueError(f"qk is int8 or fp4 and pv fp8 or 16, not {qk!r} and {pv!r}")
+    value). value_scales [n][hkv]: the fp8 form's scale of each stored value row (fp8:row pages; none: one for all).
+    The arithmetic is the module's."""
+    if qk not in ("int8", "fp4", "fp8") or pv not in ("fp8", "16"):
+        raise ValueError(f"qk is int8, fp4 or fp8 and pv fp8 or 16, not {qk!r} and {pv!r}")
     if group not in GROUPS:
         raise ValueError(f"group is one of {GROUPS}, not {group}")
+    if qk == "fp8" and (pv != "fp8" or group != 64):
+        raise ValueError("qk fp8 goes with pv fp8 and groups of 64")
     T, hq, d = q.shape
     n, hkv, dv = values.shape
     if keys.shape[:2] != (n, hkv) or keys.shape[2] != d or hq % hkv or (qk == "fp4" and d % MX_BLOCK):
@@ -117,9 +153,12 @@ def prompt_attention(q, keys, values, positions, *, qk="int8", pv="fp8", group=G
         rows = q[:, h * g:(h + 1) * g].reshape(R, d).to(work)
         if qk == "int8":
             qc, qs = int8_rows(rows)
+        elif qk == "fp8":
+            qc, qs = fp8_rows(rows), None
         else:
             qc, qs = fp4_rows(rows), torch.ones(R, dtype=work, device=q.device)
         K, V = keys[:, h].to(work), values[:, h].to(work)
+        vscale = torch.ones(n, dtype=work, device=q.device) if value_scales is None else value_scales[:, h].to(work)
         m = torch.full((R,), float("-inf"), dtype=work, device=q.device)
         l = torch.zeros(R, dtype=work, device=q.device)
         acc = torch.zeros(R, dv, dtype=work, device=q.device)
@@ -129,9 +168,14 @@ def prompt_attention(q, keys, values, positions, *, qk="int8", pv="fp8", group=G
             Kg = torch.zeros(group, d, dtype=work, device=q.device)
             Vg = torch.zeros(group, dv, dtype=work, device=q.device)
             Kg[live], Vg[live] = K[idx[live]], V[idx[live]]
-            low = pos >= b0 + group - 1
-            diag = ~low & (pos >= b0)
-            s = torch.full((R, group), float("-inf"), dtype=work, device=q.device)
+            fp8 = None
+            if qk == "fp8":
+                scales = torch.zeros(group, dtype=work, device=q.device)
+                scales[live] = vscale[idx[live]]
+                fp8 = _fp8_group(qc, Kg, Vg, scales, idx[None, :] <= pos[:, None], scale)
+            low = (pos >= b0 + group - 1) & (qk != "fp8")
+            diag = ~low & (pos >= b0) & (qk != "fp8")
+            s = torch.full((R, group), float("-inf"), dtype=work, device=q.device) if fp8 is None else fp8[0]
             if bool(low.any()):
                 mean = Kg.sum(0) / group
                 kc = Kg - mean
@@ -151,7 +195,7 @@ def prompt_attention(q, keys, values, positions, *, qk="int8", pv="fp8", group=G
             p = torch.exp(s - m_sub[:, None])
             alpha = torch.exp(m - m_sub)
             l = l * alpha + p.sum(1)
-            pv_rows = torch.zeros(R, dv, dtype=work, device=q.device)
+            pv_rows = torch.zeros(R, dv, dtype=work, device=q.device) if fp8 is None else fp8[1](m_sub)
             v16 = Vg.to(compute).to(work)
             if bool(low.any()):
                 if pv == "fp8":

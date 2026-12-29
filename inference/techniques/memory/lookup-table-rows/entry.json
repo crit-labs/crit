@@ -34,6 +34,23 @@
       "Cache size and policy"
     ]
   },
+  "symptoms": [
+    "model-too-large",
+    "gpu-waits-for-cpu"
+  ],
+  "sources": [
+    {
+      "title": "posix_fadvise(2)",
+      "url": "https://man7.org/linux/man-pages/man2/posix_fadvise.2.html",
+      "for": "the random-access advice that turns read-ahead off"
+    },
+    {
+      "title": "Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models",
+      "url": "https://arxiv.org/abs/2601.07372",
+      "for": "a model design with large n-gram tables of this kind"
+    }
+  ],
+  "own_work": "the row reader and starting rows while drafts are made",
   "path": "inference/techniques/memory/lookup-table-rows/README.md",
   "code_path": "inference/techniques/memory/lookup-table-rows/code",
   "code_files": [

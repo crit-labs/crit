@@ -13,7 +13,7 @@ import uuid
 from crit.cli import FAMILIES as COMMANDS
 
 # The command families, in the order tools/list shows them, and the module each one's parser comes from.
-FAMILIES = ("run", "eval", "pull", "serve", "kernels", "models", "inference")
+FAMILIES = ("run", "eval", "pull", "serve", "techniques", "kernels", "models", "inference")
 MODULES = {name: module for name, module, _ in COMMANDS} | {"inference": "crit.inference"}
 # Options a call may leave out that the server fills from its own settings: --project for every family that has
 # it, the run root for crit run, and crit serve's workspace (the folder of run-* directories, the same run root).
@@ -27,7 +27,8 @@ DEFAULTED = {"project": "project", ("run", "root"): "root", ("serve", "workspace
 # localhost. A tool this table does not name, such as a subcommand of a newer crit Eval, is taken as destructive and
 # open-world, the protocol's own defaults, until it is named here.
 READ_ONLY = {"crit_run_show", "crit_run_next", "crit_eval_context", "crit_eval_status", "crit_eval_journal", "crit_eval_compare",
-             "crit_kernels_list", "crit_kernels_rank", "crit_models_list", "crit_models_inspect", "crit_models_cache_check",
+             "crit_techniques_list", "crit_techniques_search", "crit_techniques_show",
+             "crit_kernels_list", "crit_kernels_search", "crit_kernels_rank", "crit_models_list", "crit_models_inspect", "crit_models_cache_check",
              "crit_inference_list",
              "crit_inference_search", "crit_inference_show", "crit_inference_check"}
 DESTRUCTIVE = {"crit_run_stop", "crit_run_seal", "crit_run_select", "crit_run_recover"}
@@ -37,7 +38,7 @@ ADDITIVE = {"crit_run_create", "crit_run_resolve", "crit_run_plan", "crit_run_ch
             "crit_run_ablate", "crit_run_record_routes", "crit_run_switch_check", "crit_run_kernels", "crit_run_profile", "crit_run_resume", "crit_run_cost", "crit_run_feedback", "crit_run_replay", "crit_run_preflight", "crit_eval_run",
             "crit_eval_precheck", "crit_eval_probe", "crit_eval_prepare", "crit_eval_reference", "crit_eval_fetch",
             "crit_eval_pack", "crit_eval_pin", "crit_eval_ab", "crit_eval_kernels", "crit_eval_workbench", "crit_pull",
-            "crit_serve", "crit_kernels_new", "crit_kernels_build", "crit_kernels_sweep", "crit_kernels_gates", "crit_kernels_report", "crit_kernels_ship",
+            "crit_serve", "crit_techniques_export", "crit_kernels_new", "crit_kernels_build", "crit_kernels_sweep", "crit_kernels_gates", "crit_kernels_report", "crit_kernels_ship",
             "crit_models_tiny", "crit_models_random", "crit_models_diff", "crit_models_cache_add"}
 OPEN_WORLD = {"crit_pull", "crit_eval_fetch", "crit_eval_run", "crit_run_eval"}
 

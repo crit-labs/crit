@@ -28,6 +28,23 @@
       "recurrent-state-recovery's commit strategy, prefill and scan choices, which apply to the sub-token rows unchanged"
     ]
   },
+  "symptoms": [
+    "format-not-supported",
+    "slow-decode"
+  ],
+  "sources": [
+    {
+      "title": "DeltaProduct: Improving State-Tracking in Linear RNNs via Householder Products",
+      "url": "https://arxiv.org/abs/2502.10297",
+      "for": "layers with several Householder updates a token"
+    },
+    {
+      "title": "Gated Delta Networks: Improving Mamba2 with Delta Rule",
+      "url": "https://arxiv.org/abs/2412.06464",
+      "for": "the gated delta rule each update follows"
+    }
+  ],
+  "own_work": "running them as sub-tokens of an ordinary delta-rule kernel",
   "path": "inference/techniques/recurrence/householder-recurrence/README.md",
   "code_path": "inference/techniques/recurrence/householder-recurrence/code",
   "code_files": [

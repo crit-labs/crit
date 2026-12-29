@@ -509,9 +509,11 @@ class AddTests(unittest.TestCase):
         report = add(self.dest, ["draft-trees", "experts-reference"])
         # the model's: the finished model plugins whose layout has a draft layer (Gemma 4's: its companion), or whose
         # residual gives its running row (a published hidden-state drafter's taps), provide it
-        self.assertEqual(report["unmet"]["draft:head"], ["deepseek-v3-model", "dory-model", "gemma4-model",
+        self.assertEqual(report["unmet"]["draft:head"], ["deepseek-v3-model", "dory-model", "dory2-model",
+                                                         "gemma4-model",
                                                          "glm5-4-model", "glm5-next-model",
-                                                         "inkling2-loop-model", "iquest-loopcoder-model",
+                                                         "hy4-flash-model", "inkling2-loop-model",
+                                                         "iquest-loopcoder-model",
                                                          "llama-qwen3-model", "muse-glimmer-model",
                                                          "nanbeige-model", "nemochonk-model",
                                                          "nemotron-h-model", "ouro-model", "qwen3-5-model",

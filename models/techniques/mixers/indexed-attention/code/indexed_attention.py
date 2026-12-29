@@ -61,6 +61,9 @@ class IndexedAttention(Attention):
     indexer_n_heads, indexer_kv_heads (1), indexer_head_dim, indexer_budget, indexer_compress_ratio; the spec's
     `indexer` is the indexer's tensor prefix under the attention's (indexer.)."""
 
+    # Whether a token always reads its own block beside the picks, also where the token completes it, and so never
+    # scores it (a family's rule). Off: a block a token completes competes with the others.
+    keeps_own = False
     score_bytes = 64 << 20   # the most a group of a step's tokens holds in scores and their sort keys at once
 
     @classmethod
@@ -265,6 +268,16 @@ class IndexedAttention(Attention):
                                  at=plan.at)
 
     # -- selection ---------------------------------------------------------------------------------------------------
+    def _from(self, positions):
+        """The positions the selection chooses from: the tokens' own, or with keeps_own the first of each token's
+        block, from where its own block is incomplete, so every rule here lists it and none scores it."""
+        return positions // self.block * self.block if self.keeps_own else positions
+
+    def _ends(self, plan, positions):
+        """The blocks each token chooses among: the plan's, those complete at the token, or with keeps_own (positions
+        _from's) the ones before its own."""
+        return (positions // self.block).to(self.m.torch.int32) if self.keeps_own else plan.ends
+
     def _own(self, call, positions):
         """The own= keyword of the kernel's `call` (topk or select) where it writes own_block's list itself (the
         picks, then the token's own block, in its last launch: _tail's list with no launch of its own), else {}."""
@@ -329,23 +342,23 @@ class IndexedAttention(Attention):
         token's weights of its heads' scores (None: every one 1)."""
         from crit_plugins.device import topk_blocks
         m, torch, size = self.m, self.m.torch, self.block
-        pool, plan, p = m.pools[self.index], self._plan(ctx), ctx.positions
+        pool, plan, p = m.pools[self.index], self._plan(ctx), self._from(ctx.positions)
         store = self._store(pool) if self.kernel is not None else None
         if self.kernel is not None and weights is None:
             weights = self._ones(q.shape[0], q.device)
         of = lambda first, end: None if weights is None else weights[first:end].contiguous()  # noqa: E731
         if ctx.batch.round:
             if self.kernel is not None:
-                scores = self.kernel.scores(q.contiguous(), store, weights, plan.ends,
-                                            slots=plan.keys, past=False)
-                return self._picked(self.kernel.topk(scores, plan.ends, self.top, **self._own("topk", p)), p,
+                ends = self._ends(plan, p)
+                scores = self.kernel.scores(q.contiguous(), store, weights, ends, slots=plan.keys, past=False)
+                return self._picked(self.kernel.topk(scores, ends, self.top, **self._own("topk", p)), p,
                                     "topk")
             return topk_blocks(self._scores(q, self._keys(pool, plan.keys), weights), self.top, p, size)
         if ctx.batch.prompt:   # a captured chunk: every block the pool holds, a token's own the ones before it
             if self.kernel is None:
                 raise RuntimeError("model-template: a captured prompt chunk's blocks are scored by crit's kernel "
                                    "sparse-indexer, which this indexer's shape or device does not take")
-            picked = self.kernel.select(q.contiguous(), store, weights, plan.ends, self.top,
+            picked = self.kernel.select(q.contiguous(), store, weights, self._ends(plan, p), self.top,
                                         slots=plan.keys, workspace=self._workspace(q.device, int(plan.keys.shape[0])),
                                         **self._own("select", p))
             return self._picked(picked, p, "select")

@@ -165,6 +165,14 @@ def _verdict(gate, ok, reason=None):
     return {"gate": gate, "verdict": "pass" if ok else "fail", **({} if ok else {"reason": reason})}
 
 
+def _reason(error):
+    """An error as a gate's reason: its first line and, where that only announces a compiler's output, the first error
+    in it."""
+    lines = str(error).splitlines() or [""]
+    found = next((line.strip() for line in lines[1:] if "error" in line.lower()), "") if lines[0].endswith(":") else ""
+    return f"{type(error).__name__}: {lines[0][:300]}{' ' + found[-300:] if found else ''}"
+
+
 def _na(gate, reason):
     return {"gate": gate, "verdict": "na", "reason": reason}
 
@@ -496,7 +504,7 @@ def run_structure(bench, module, spec, shape):
         try:
             results.append(call())
         except Exception as error:  # noqa: BLE001 - a gate's failure on one shape, reported with its reason
-            results.append(_verdict(gate, False, f"{type(error).__name__}: {str(error).splitlines()[0][:300] if str(error) else ''}"))
+            results.append(_verdict(gate, False, _reason(error)))
     return results
 
 
@@ -552,7 +560,7 @@ def build_gates(kernel_id, archs=None, root=None, log=print):
             try:
                 found[gate] = call(kernel_id, archs, root)
             except Exception as error:  # noqa: BLE001 - a build or a read that failed, reported with its reason
-                failed = f"{type(error).__name__}: {str(error).splitlines()[0][:300] if str(error) else ''}"
+                failed = _reason(error)
                 found[gate] = _verdict(gate, False, failed)
         log(f"{kernel_id} {gate}: {found[gate]['verdict']}")
     return found

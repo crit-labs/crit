@@ -7,7 +7,8 @@ from functools import lru_cache
 from crit_core.constraints import ByteGrammar, GrammarState, UnsupportedConstraint, compile_language, matches
 from crit_core.jsonfile import reject_constant as _reject_constant
 from crit_core.serving import SAMPLING as SAMPLING_FIELDS
-from crit_core.serving import (MAX_TEMPLATE_BYTES, PLAIN_CAPABILITY, PROMPT_CACHE_CAPABILITY, REQUEST_TEMPLATE_CAPABILITY,
+from crit_core.serving import (MAX_TEMPLATE_BYTES, NO_THINK, NO_THINK_CAPABILITY, PLAIN_CAPABILITY,
+                               PROMPT_CACHE_CAPABILITY, REQUEST_TEMPLATE_CAPABILITY,
                                STREAM_CAPABILITY, STRICT_TOOLS_CAPABILITY, TEMPLATE_KWARGS,
                                TEMPLATE_KWARGS_CAPABILITY, TOOL_CHOICE_CAPABILITY, TOOL_STREAM_CAPABILITY,
                                TOOL_TEMPLATE_CAPABILITY, TOOLS_CAPABILITY, sampling_capability,
@@ -159,11 +160,14 @@ def template_variables(capabilities):
 def thinking_kwargs(capabilities, enabled=None, effort=None, param="reasoning_effort", ignored=None):
     """The chat-template variables that turn thinking on or off (`enabled`) and set its effort (`effort`: low, medium
     or high, which turns it on), through those the package declares: a switch (enable_thinking or thinking) and
-    reasoning_effort. A template with reasoning_effort and no switch always thinks: turning it off is refused, or,
+    reasoning_effort, which turns it off where the template takes NO_THINK. A template with reasoning_effort and
+    neither of them always thinks: turning it off is refused, or,
     given an `ignored` list (crit serve --lenient), `param` is named there and no variable is set."""
     require(capabilities, TEMPLATE_KWARGS_CAPABILITY, param)
     declared = template_variables(capabilities)
     switches = [name for name in SWITCHES if name in declared]
+    if enabled is False and not switches and NO_THINK_CAPABILITY in capabilities:
+        return {"reasoning_effort": NO_THINK}
     if not declared or (enabled is False and not switches):
         if ignored is not None:
             ignored.append(param)

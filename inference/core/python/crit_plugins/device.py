@@ -385,6 +385,9 @@ def device_missing(slot, plugin):
     return [name for name in DEVICE_INTERFACES.get(slot, {}) if not callable(getattr(plugin, name, None))]
 
 
+ROW = ("sequence", "first position", "token count", "phase")   # a row as StepBatch.build takes it
+
+
 @dataclass
 class StepBatch:
     """One step's tokens for the device plugins: `sequences` (one per row), `starts` (the first token of each row,
@@ -417,8 +420,8 @@ class StepBatch:
         import torch
         sequences, starts, positions, row_of, phases = [], [0], [], [], []
         for r, row in enumerate(rows):
-            if len(row) != 4:
-                raise ValueError("a row is (sequence, first position, token count, phase): its phase, PREFILL or "
+            if len(row) != len(ROW):
+                raise ValueError(f"a row is ({', '.join(ROW)}): its phase, PREFILL or "
                                  "DECODE, is the model's to give, never inferred from its length")
             sequence, first, count, phase = row
             if count < 1 or first < 0:

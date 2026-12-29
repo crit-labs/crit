@@ -40,6 +40,15 @@ def test_a_fill_copies_its_bundles(vector, blocks):
     assert torch.equal(store, want)
 
 
+@pytest.mark.parametrize("vector", [4, 8, 16])
+def test_a_fill_of_bundles_smaller_than_their_slot_copies_their_own_bytes(vector):
+    source, store = store_of(9, 4096), torch.zeros(6, 4096, dtype=torch.uint8, device=dev)
+    jobs, count = jobs_of([(8, 0), (2, 5)])
+    ed.fill(source, store, jobs, count, 3, vector, torch.empty(0, **i32), 1040)
+    assert torch.equal(store[0, :1040], source[8, :1040]) and torch.equal(store[5, :1040], source[2, :1040])
+    assert not store[:, 1040:].any() and not store[1:5].any()
+
+
 def test_a_fill_of_a_range_copies_that_range_only():
     source, store = store_of(9, 256), torch.zeros(6, 256, dtype=torch.uint8, device=dev)
     jobs, _ = jobs_of([(1, 0), (2, 1), (3, 2), (4, 3)])

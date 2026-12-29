@@ -7,11 +7,8 @@ on the s8 tensor cores in the same order, so a prompt's rows have the decode row
 experts (a mixture of experts' prompt rows sorted by expert, each group times its own expert: one staging and one GEMM
 launch for every batch of experts the 128 MiB staging buffer holds); and the dequantization of a matrix.
 
-**Why it exists.** An engine on a GGUF checkpoint otherwise decodes every quantized matrix to 16 bits (reading and
-writing it once a token) or writes these kernels itself. Here the weights stay in their blocks, every format shares one
-kernel through the kernel core's decoders (`crit_kcore/gguf.cuh`: a new format is a decoder), and every row reduces in
-one declared order, so a row's bits are the same alone and beside up to seven others, and a gathered row equals the
-plain call on its expert.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 

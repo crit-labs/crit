@@ -22,13 +22,15 @@ PRODUCT_FOLDERS = ("inference", "kernels", "eval", "api", "mcp", "smoke", "tests
 class ProductTests(unittest.TestCase):
     def fixture(self, root):
         entry = copy.deepcopy(store.load()["entries"][0])
+        page = (ROOT / entry["path"]).with_name("TECHNIQUE.md").read_text(encoding="utf-8")
         entry.update(id="example", category="attention", path="inference/techniques/attention/example/README.md", code_path="inference/techniques/attention/example/code",
                      summary="Generic contract </script><img src=x>",
                      code_files=[{"path": "inference/techniques/attention/example/code/implementation.py", "purpose": "Never executed by navigation"}])
         feature = root / "inference/techniques/attention/example"
         (feature / "code").mkdir(parents=True)
         (feature / "entry.json").write_text(json.dumps(entry), encoding="utf-8")
-        (feature / "README.md").write_text("# Scoped contract\n", encoding="utf-8")
+        (feature / "TECHNIQUE.md").write_text(page, encoding="utf-8")
+        (feature / "README.md").write_text("# Scoped contract\n\n[The page](TECHNIQUE.md)\n", encoding="utf-8")
         (feature / "code/implementation.py").write_text("raise RuntimeError('must never import during navigation')\n", encoding="utf-8")
         return entry
 

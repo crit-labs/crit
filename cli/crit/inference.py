@@ -1,18 +1,17 @@
 """Query/check the crit inference techniques; never import implementation code."""
 import argparse
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 import sys
+
+from . import techniques
+from .techniques import ROOT
 
 # crit's plugin library, LIBRARY (inference/techniques/), and ROOT, the folder holding it, which the entries' paths
 # (inference/techniques/ID/...) are relative to: the checkout's, beside the cli/ folder this crit runs from (installed
 # editable or not), else the copy crit's wheel ships as package data, crit/library/inference/techniques (pyproject.toml).
 TECHNIQUES = "inference/techniques"
-CHECKOUT = Path(__file__).resolve().parents[2]
-ROOT = CHECKOUT if (CHECKOUT / TECHNIQUES).is_dir() else Path(__file__).resolve().parent / "library"
 LIBRARY = ROOT / TECHNIQUES
-GUIDANCE_TEXT = ("use_when", "avoid_when")
-GUIDANCE_LISTS = ("provides", "engine_supplies", "preserve", "adapt")
 # A technique's operations.json: per operation it needs on a device, what it computes, its CPU reference and how a
 # kernel is verified against it. No kernel lists: kernels come from libraries (kernels/README.md#libraries) and crit's kernel
 # templates (kernels/techniques/<family>/<id>); a plugin declares crit's kernels it loads in its plugin.json.
@@ -140,7 +139,9 @@ def load(root=ROOT):
 
 
 def check(root=ROOT):
-    errors = []
+    """Errors in the techniques: their facts and pages (crit.techniques, as for kernels), and what an inference
+    technique has beyond them (its code, contracts and operations)."""
+    errors = techniques.check(root, ("inference",))
     store = load(root)
     ids = set()
     if not store["entries"]:
@@ -157,24 +158,10 @@ def check(root=ROOT):
         ids.add(ident)
         if any(field in entry for field in ("donors", "origin_path", "source_bundle_path", "code_locations")):
             errors.append(f"{ident}: external source-bundle metadata is not a crit technique")
-        if not entry["summary"] or not entry["implementation_scope"] or not entry["code_files"]:
+        if not entry["implementation_scope"] or not entry["code_files"]:
             errors.append(f"{ident}: description and actual implementation required")
         if entry.get("implementation_status") not in {"reference", "native_source"}:
             errors.append(f"{ident}: explicit reference/native-source scope required")
-        if any(not entry.get("validation", {}).get(field) for field in ("host", "native", "performance")):
-            errors.append(f"{ident}: host/native/performance status must be explicit")
-        guidance = entry.get("agent_guidance")
-        if not isinstance(guidance, dict):
-            errors.append(f"{ident}: agent selection, implementation and adaptation guidance required")
-        else:
-            for field in GUIDANCE_TEXT:
-                value = guidance.get(field)
-                if not isinstance(value, str) or not value.strip():
-                    errors.append(f"{ident}: agent_guidance.{field} must be nonempty text")
-            for field in GUIDANCE_LISTS:
-                value = guidance.get(field)
-                if not isinstance(value, list) or not value or any(not isinstance(item, str) or not item.strip() for item in value):
-                    errors.append(f"{ident}: agent_guidance.{field} must list concrete responsibilities or choices")
         if entry["code_path"] != f"{home}/code" or entry["path"] != f"{home}/README.md":
             errors.append(f"{ident}: technique-local description/code required")
         if not under(root, entry["path"]).is_file():
@@ -182,9 +169,6 @@ def check(root=ROOT):
         for field in ("input", "output", "ownership", "failure", "core_boundary"):
             if not entry["contract"].get(field):
                 errors.append(f"{ident}: missing {field} contract")
-        for field in ("hardware", "model", "workload"):
-            if not entry["requires"].get(field):
-                errors.append(f"{ident}: missing {field} requirement")
         actual = False
         listed = set()
         for code in entry["code_files"]:
@@ -215,12 +199,11 @@ def parser():
     """The arguments of crit inference (crit mcp offers its tools from them)."""
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    for name, text in (("list", "List the techniques by category"),
-                       ("search", "The techniques whose metadata holds every word of the query"),
-                       ("show", "One technique's guidance, symbols and files")):
-        sub = subs.add_parser(name, help=text)
-        if name != "list":
-            sub.add_argument("query")
+    listed = subs.add_parser("list", help="List the techniques by category")
+    techniques.add_search(subs, "techniques")
+    show = subs.add_parser("show", help="One technique's guidance, symbols and files")
+    show.add_argument("query")
+    for sub in (listed, show):
         sub.add_argument("--json", action="store_true")
     subs.add_parser("check", help="Check the techniques' code against their metadata")
     return parser
@@ -242,15 +225,14 @@ def main(argv=None, root=ROOT):
             if errors:
                 raise ValueError("\n".join(errors))
             print("crit Inference passed: actual technique code and authored metadata.")
+        elif args.command == "search":
+            return techniques.run_search(args, techniques.load(root, ("inference",)), root, lambda t: t.id)
         else:
             entries = load(root)["entries"]
             if args.command == "show":
                 entries = [e for e in entries if e["id"] == args.query]
                 if not entries:
                     raise ValueError("unknown technique")
-            elif args.command == "search":
-                words = args.query.casefold().split()
-                entries = [e for e in entries if all(w in json.dumps(e).casefold() for w in words)]
             if args.json:
                 print(json.dumps(entries[0] if args.command == "show" else entries, indent=2))
             elif args.command == "list":
@@ -261,39 +243,31 @@ def main(argv=None, root=ROOT):
                         for entry in group:
                             print("  " + entry["id"] + ": " + entry["summary"])
             else:
-                for entry in entries:
-                    print(entry["id"] + ": " + entry["summary"])
-                    if args.command == "show":
-                        print("Category: " + str(entry.get("category")))
-                        print("Scope: " + entry["implementation_scope"])
-                        guidance = entry["agent_guidance"]
-                        print("Use when: " + guidance["use_when"])
-                        print("Consider another approach when: " + guidance["avoid_when"])
-                        for title, field in (("Supplied here", "provides"), ("Engine supplies", "engine_supplies"),
-                                             ("Preserve", "preserve"), ("Adapt", "adapt")):
-                            print(title + ":")
-                            for item in guidance[field]:
-                                print("  - " + item)
-                        print("Description and worked example: " + entry["path"])
-                        print("Code:")
-                        for code in entry["code_files"]:
-                            print("  " + code["path"])
-                        built = plugins(root, entry["id"])
-                        if built:
-                            print("Plugins (crit plugins add ENGINE/plugins ID copies one into an engine):")
-                            for plugin_id, title, folder in built:
-                                where = "this technique" if folder == folder_of(root, entry["id"]) else folder
-                                print("  " + plugin_id + " (" + where + "): " + title)
-                        found = operations(root, entry["id"])
-                        if found:
-                            print("Operations (" + folder_of(root, entry["id"]) + "/" + OPERATIONS_FILE + "; kernels for them: "
-                                  "crit's kernel templates, crit kernels list, and kernels/README.md#libraries):")
-                            for op in found["operations"]:
-                                print("  " + op["id"] + ": " + op["what"])
-                                print("    verify against " + op["reference"]["path"] + " " + op["reference"]["symbol"]
-                                      + ": " + op["verify"])
-                                if op.get("invariance"):
-                                    print("    invariance: " + op["invariance"])
+                (entry,) = entries
+                print(entry["id"] + ": " + entry["summary"])
+                print("Category: " + str(entry.get("category")))
+                print("Scope: " + entry["implementation_scope"])
+                techniques.print_facts(techniques.Technique("inference", folder_of(root, entry["id"]), entry))
+                print("Description and worked example: " + entry["path"])
+                print("Code:")
+                for code in entry["code_files"]:
+                    print("  " + code["path"])
+                built = plugins(root, entry["id"])
+                if built:
+                    print("Plugins (crit plugins add ENGINE/plugins ID copies one into an engine):")
+                    for plugin_id, title, folder in built:
+                        where = "this technique" if folder == folder_of(root, entry["id"]) else folder
+                        print("  " + plugin_id + " (" + where + "): " + title)
+                found = operations(root, entry["id"])
+                if found:
+                    print("Operations (" + folder_of(root, entry["id"]) + "/" + OPERATIONS_FILE + "; kernels for them: "
+                          "crit's kernel templates, crit kernels list, and kernels/README.md#libraries):")
+                    for op in found["operations"]:
+                        print("  " + op["id"] + ": " + op["what"])
+                        print("    verify against " + op["reference"]["path"] + " " + op["reference"]["symbol"]
+                              + ": " + op["verify"])
+                        if op.get("invariance"):
+                            print("    invariance: " + op["invariance"])
         return 0
     except (ValueError, OSError, KeyError, TypeError) as exc:
         print("ERROR: " + str(exc), file=sys.stderr)

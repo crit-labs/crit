@@ -631,7 +631,9 @@ def _advancing(at, row):
     if state == "created":
         yield Step("build", f"build --candidate {cid} --record recipe.json",
                    "Build and package the retained source: build runs the recipe's build.command on a copy of it. A "
-                   "source with no build step (plugins and configuration only) is packaged as it is instead: "
+                   "source with no build step (plugins and configuration only) is packaged as it is instead. Either one "
+                   "loads the engine on the device first, to record what its plugins time at load, where the source "
+                   "has no record that answers for it: "
                    f'package --candidate {cid} --source "{at.root / "candidates" / cid / "source"}" --record '
                    "recipe.json, the recipe's build naming its toolchain, dependencies and the command that made the "
                    "source", cid)

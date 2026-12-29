@@ -28,6 +28,33 @@
       "Any Core TokenMatcher implementation with exact isolated forks and complete rewind"
     ]
   },
+  "symptoms": [
+    "constrained-output",
+    "weak-speculation"
+  ],
+  "sources": [
+    {
+      "title": "Efficient Guided Generation for Large Language Models",
+      "url": "https://arxiv.org/abs/2307.09702",
+      "for": "guiding generation with regular expressions and grammars"
+    },
+    {
+      "title": "XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models",
+      "url": "https://arxiv.org/abs/2411.15100",
+      "for": "computing grammar masks quickly"
+    },
+    {
+      "title": "llguidance",
+      "url": "https://github.com/guidance-ai/llguidance",
+      "for": "another library that computes such masks"
+    },
+    {
+      "title": "Fast Inference from Transformers via Speculative Decoding",
+      "url": "https://arxiv.org/abs/2211.17192",
+      "for": "the acceptance rule and its residual"
+    }
+  ],
+  "own_work": "putting the mask before the filters of both laws inside a decode round",
   "path": "inference/techniques/sampling/token-constraints/README.md",
   "code_path": "inference/techniques/sampling/token-constraints/code",
   "code_files": [

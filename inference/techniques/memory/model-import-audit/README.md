@@ -1,42 +1,25 @@
 # Audit model imports and requested capabilities
 
-Check a Safetensors checkpoint's metadata against an engine's exact tensor roles before
-loading any payload. A converted, renamed, fused or sharded checkpoint can contain many
-plausible names and still omit a requested MTP projection or pair packed weights with
-the wrong scale geometry; counts and a descriptive BF16 label cannot prove the stored
-dtype. The audit reads headers through Core's strict reader
-(`crit_core.model.inspect_safetensors` and `inspect_model`,
-[Core model files](../../../core/python/crit_core/model/README.md)) and never loads tensor
-values.
+The audit reads headers through Core's strict reader (`crit_core.model.inspect_safetensors` and `inspect_model`,
+[Core model files](../../../core/python/crit_core/model/README.md)) and never loads tensor values. Architecture
+configuration, tokenizer semantics, codecs and inference remain engine work.
 
-## When to use it
-
-Use it before an engine loads tensor payloads, for single files and strict shard
-indexes. Use an already qualified importer instead when it supplies equivalent checks.
-GGUF, pickle/PyTorch files, remote URLs and sub-byte dtypes are unsupported; FP8 support
-covers only storage size and dtype/shape checks. Architecture configuration, tokenizer
-semantics, codecs and inference remain engine work.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## How it works
 
-**Container.** The audit calls Core's reader with `index_policy="strict"`,
-`follow_symlinks=False` and its own `Limits`. The reader parses the
-bounded header JSON (duplicate fields and non-integer numbers are errors), computes
-each tensor's storage bytes from its actual `dtype`, `shape` and `data_offsets`, and
-requires ordered, nonoverlapping, exact coverage of the payload with no truncation.
-`__metadata__` must map strings to strings and never overrides a dtype. This follows
-the public [Safetensors container layout](https://github.com/safetensors/safetensors#format).
+**Container.** The audit calls Core's reader with `index_policy="strict"`, `follow_symlinks=False` and its own `Limits`.
+`__metadata__` must map strings to strings and never overrides a dtype. This follows the public [Safetensors container
+layout](https://github.com/safetensors/safetensors#format).
 
 The audit then accepts only `BOOL`, `U8`-`U64`, `I8`-`I64`, `F8_E4M3`, `F8_E5M2`,
 `F16`, `BF16`, `F32` and `F64` (names and widths from the public
 [storage dtype definitions](https://github.com/safetensors/safetensors/blob/main/safetensors/src/tensor.rs)),
-rejecting `F8_E8M0` and the F4/F6 formats Core itself accepts. It cannot detect NaNs,
-bad scales, a wrong codebook or a dishonest storage label in the payload.
+rejecting `F8_E8M0` and the F4/F6 formats Core itself accepts.
 
 **Indexes.** A `.safetensors.index.json` may hold only `weight_map` and optional
-`metadata.total_size`. Every referenced header is read; the union of header tensors
-must equal the index keys, each in its declared shard with no duplicates, and
-`total_size` must equal the summed extents. Shard names must be portable relative ASCII
+`metadata.total_size`. Shard names must be portable relative ASCII
 paths ending in a `.safetensors` filename (a subfolder such as `tensors/` is allowed).
 Absolute paths, `..`, drive and stream names, reserved Windows device names and static
 symlinks are rejected.
@@ -52,19 +35,8 @@ disabled feature's roles are still required, so omit optional roles from the sch
 **Packed matrices.** `PackedMatrix` declares a codec identity, a matrix prefix (data
 and scale keys must start with it plus a dot), data/scale roles, rows, full logical K,
 group width, bits and the local slice `[k_begin,k_end)`. It covers 4/8-bit codes packed
-into `U8` or `I32` words with `F16`/`BF16`/`F32`/`F64` group scales. With
-`P = storage_word_bits / bits` and `K = k_end - k_begin`:
-
-```text
-packed_data.shape = (rows, ceil(K / P))
-group_scales.shape = (rows, ceil(K / group_size))
-k_begin aligns to both group_size and P
-k_end aligns to both, unless it is the final full_k boundary
-```
-
-This rejects full-size scales paired with local packed weights. It applies to repacked
-contiguous local tensors, not strided views. Code order, signedness, zero points and
-kernel layouts need the codec's own validation.
+into `U8` or `I32` words with `F16`/`BF16`/`F32`/`F64` group scales. It applies to
+repacked contiguous local tensors, not strided views.
 
 ## What the code supplies
 
@@ -109,19 +81,9 @@ from example import run
 run()
 ```
 
-## Adapting it
+## Validation
 
-Preserve exact name/shape/storage-dtype matching and the relationship between local K
-words, scale groups and matrix namespace. New dtypes, nested indexes, codebooks or
-layouts need explicit validation. A file that parses is not runtime-compatible:
-container, architecture and encoding support are separate, and a schema can be wrong
-even when every check passes. Record the codec, source identity and adaptation with the
-engine candidate, and keep model-specific names in the engine.
-
-## Costs and validation
-
-Only bounded headers and indexes are read: O(B + T) metadata memory and O(T log T)
-sorting for T tensors and B metadata bytes. Malformed or duplicate JSON, unsupported
+Malformed or duplicate JSON, unsupported
 dtypes, bad offsets, holes, overlap, truncation, contradictory indexes, missing roles
 and packed-slice errors raise `AuditError`; filesystem and hook errors propagate.
 

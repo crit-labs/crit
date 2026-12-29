@@ -125,7 +125,7 @@ __device__ __forceinline__ float erf(float x) {
 }
 
 // The activation of code `act` (epilogue.py's act()).
-enum Act : int { kSilu = 0, kGelu = 1, kGeluTanh = 2, kSigmoid = 3, kIdentity = 4 };
+enum Act : int { kSilu = 0, kGelu = 1, kGeluTanh = 2, kSigmoid = 3, kIdentity = 4, kRelu = 5 };
 __device__ __forceinline__ float activation(float g, int act) {
     if(act == kSigmoid) return sigmoid(g);
     if(act == kSilu) return __fmul_rn(g, sigmoid(g));
@@ -134,6 +134,7 @@ __device__ __forceinline__ float activation(float g, int act) {
         const float inner = __fmul_rn(0.79788456f, __fmaf_rn(__fmul_rn(__fmul_rn(0.044715f, g), g), g, g));
         return __fmul_rn(g, sigmoid(__fmul_rn(2.0f, inner)));
     }
+    if(act == kRelu) return g > 0.0f ? g : 0.0f;
     return g;
 }
 

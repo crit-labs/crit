@@ -34,6 +34,34 @@
       "Further fusions (q and k in one launch, norm and rope with the KV write)"
     ]
   },
+  "symptoms": [
+    "many-small-launches",
+    "output-varies",
+    "slow-decode"
+  ],
+  "sources": [
+    {
+      "title": "Root Mean Square Layer Normalization",
+      "url": "https://arxiv.org/abs/1910.07467",
+      "for": "the normalization"
+    },
+    {
+      "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+      "url": "https://arxiv.org/abs/2104.09864",
+      "for": "rotary positions"
+    },
+    {
+      "title": "GLU Variants Improve Transformer",
+      "url": "https://arxiv.org/abs/2002.05202",
+      "for": "gated products such as SwiGLU"
+    },
+    {
+      "title": "Hyper-Connections",
+      "url": "https://arxiv.org/abs/2409.19606",
+      "for": "several residual streams and their mixing"
+    }
+  ],
+  "own_work": "the list of fused calls and the rule that a row's bits depend on its width alone",
   "path": "inference/techniques/norms/fused-norms/README.md",
   "code_path": "inference/techniques/norms/fused-norms/code",
   "code_files": [
@@ -82,6 +110,7 @@
     "silu_mul",
     "gelu_mul",
     "sigmoid_mul",
+    "relu_square",
     "l2_norm",
     "against_rows",
     "rows_alone",

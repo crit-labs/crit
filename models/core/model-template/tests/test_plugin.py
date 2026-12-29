@@ -1104,6 +1104,28 @@ class LogitTests(PluginTestCase):
         engine.mtp = True
         self.assertEqual(engine._shortlists_asked({"draft_vocab": 16384}, None), {"draft_vocab": 16384})
 
+    def test_a_draft_shortlist_leaves_no_whole_draft_head_copy(self):
+        # draft_head nvfp4 with draft_vocab: the drafts read the shortlist's rows alone, so no whole copy is made, and
+        # a draft step's bytes count those rows of the head.
+        from types import SimpleNamespace
+        model = template("model")
+        engine = object.__new__(model.ComposedModel)
+        engine.mtp, engine.vocabulary, engine.shortlist_asked = True, 1000, {}
+        engine.head_base, engine.draft_prefix, engine.config = "lm_head", "mtp.", SimpleNamespace(moe=None)
+        engine._draft_experts = lambda: "mtp.experts."
+        engine.ck = SimpleNamespace(names=lambda: ["mtp.a", "lm_head.weight"],
+                                    nbytes={"mtp.a": 300, "lm_head.weight": 8000}.get)
+        for stored, copied in (("BF16", 2000), ("F8_E4M3", 4000)):
+            engine.ck.headers = {"lm_head.weight": SimpleNamespace(dtype=stored)}
+            engine.options, engine.shortlist_asked = {"draft_head": "nvfp4"}, {}
+            self.assertTrue(engine._copies_draft_head(engine.options))
+            self.assertEqual(engine._draft_bytes(False, None), 300 + copied)
+            engine.shortlist_asked = {"draft_vocab": 250}
+            self.assertFalse(engine._copies_draft_head(engine.options))
+            self.assertEqual(engine._draft_bytes(False, None), 300 + copied // 4)
+        engine.shortlist_asked = {}
+        self.assertFalse(engine._copies_draft_head({"draft_head": "shared"}))
+
     def test_shortlist_rows_keep_the_special_tokens_then_the_most_counted(self):
         import json
         import tempfile

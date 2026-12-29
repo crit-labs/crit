@@ -1,28 +1,14 @@
 # Representation-bound prefix checkpoints
 
-Store opaque serialized state under a compatible identity and exact input prefix,
-then find the longest reusable prefix without rerunning its computation. Around
-that store the entry adds complete component bundles with private restoration,
-paced transfers, residency tiers, prefix/layout coordination, cost-based source
-selection and live prefetch.
-
-## When to use it
-
-Use this when repeated requests share meaningful prefixes and restoring state costs
-less than recomputing it. The engine needs a deterministic prefix encoding and a
-state codec. Unique workloads or expensive-to-restore state may do better with
-ordinary recomputation.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## How it works
 
-A record binds a state fingerprint, a codec identifier and exact prefix bytes; its
-payload is opaque. The fingerprint must cover everything that changes restored-state
-meaning: weights, state representation, position rules and other engine-specific
-interpretation. This module cannot infer it.
-
-`CheckpointStore` uses one fingerprint/codec per directory. `put` writes a
-versioned envelope to a temporary file, fsyncs it and atomically replaces the
-target, within a storage budget:
+`CheckpointStore` keeps records of state fingerprint, codec identifier and exact prefix bytes with an opaque payload;
+the fingerprint is the engine's, since this module cannot infer what changes a state's meaning. It uses one
+fingerprint/codec per directory. `put` writes a versioned envelope to a temporary file, fsyncs it and atomically
+replaces the target, within a storage budget:
 
 ```text
 header: 8-byte magic, three little-endian uint32 lengths, SHA-256 of body
@@ -63,9 +49,7 @@ adapters; durable commit (flush, fsync, atomic rename) stays with the caller.
 (page bytes, page count, power-of-two alignment) its own aligned region and checks
 the total against a budget. `common_prefix` finds the greatest boundary every
 `PrefixFrontier` accepts, combining alignment quanta by least common multiple and
-intersecting exact checkpoint lists until stable. Taking the minimum of each
-component's longest hit once is wrong for recurrent state that cannot restore
-every shorter prefix. Zero means recompute.
+intersecting exact checkpoint lists until stable.
 
 **Tiers.** `MemoryTier` holds complete immutable blobs under a byte capacity.
 `TierLease` pins one generation; eviction hides it but keeps it charged until the
@@ -80,19 +64,16 @@ header, then the data at the next 4 KiB boundary, padded to 4 KiB. `put(name,
 header, buffer, nbytes)` writes it to a temporary file, fsyncs it and replaces
 the target; `read(name, buffer)` reads the data straight into the caller's buffer.
 Both use direct I/O (O_DIRECT) where the OS and the file system take it and the
-buffer is aligned, buffered I/O otherwise: on a fast NVMe disk large direct reads
-run several times faster than buffered ones from a cold page cache. The data has
+buffer is aligned, buffered I/O otherwise. The data has
 no checksum (the header's CRC names it, the atomic replace covers a cut write);
 the budget drops the least recently used files first, and `put` returns their
 names so the caller's index forgets them. Core's prompt cache keeps its disk tier
 here.
 
 **Source selection.** `choose_prefix` gates each `PrefixSource` on exact prefix,
-fingerprint, codec, complete component set and readiness, then compares restore
-cost (`bytes/bandwidth + batches*latency` per declared edge, no assumed overlap)
-plus remaining prefill against recomputation. For `s` tokens after frontier `b`,
-prefill is `ceil(s/chunk) * call + s * token + (b*s + s*(s+1)/2) * attention_pair`.
-Ties keep recomputation. Coefficients must come from calibration.
+fingerprint, codec, complete component set and readiness, then compares restore cost
+plus remaining prefill against recomputation (the page's formula, with no overlap assumed between declared edges).
+Ties keep recomputation.
 `plan_captures` suggests a bounded set of capture points (semantic hints, prompt
 tail, geometric history ladder) that avoid indivisible regions such as image spans.
 
@@ -119,27 +100,7 @@ representation identity, with a codec that keeps everything needed to continue.
 Enumerate **all** continuation components (attention KV, recurrent matrix,
 convolution windows, target/draft state, and any other carry) and bind codec
 versions, weights, conditioning, position interpretation, topology and dtypes in
-the fingerprint. Bind weights to verified content or a package seal; matching
-names and shapes cannot detect rewritten values.
-
-Choose a prefix encoding whose byte-prefix relation is a valid semantic prefix,
-such as fixed-width token IDs written at token boundaries. Arbitrary text prefixes
-do not establish identical tokenization. For rendered conversations compare the
-next request's actual canonical input with the captured input: a generated reply
-can render differently next turn. Include non-token conditioning (media,
-preprocessing, positions) in the input or fingerprint. After lookup, validate the
-restored position and consume only the unmatched suffix.
-
-Capture only where all continuation state is recoverable; recurrent state cannot
-be sliced out of a later checkpoint. Restore into separately reserved storage and
-establish readiness before publishing to a live session. After choosing a source,
-revalidate and acquire a complete lease, and keep it through all physical copies.
-
-An engine serving one session at a time can apply the same rule without
-serialization: keep live state when the next request extends the processed tokens,
-keep one in-memory recurrent capture at the end of each prompt for when the
-rendered reply differs, and reset otherwise. A failed or interrupted forward must
-invalidate the live state. With Core, report the kept prefix through
+the fingerprint. Bind weights to verified content or a package seal. With Core, report the kept prefix through
 `Progress::reused_prompt_tokens`.
 
 ## Worked example
@@ -228,12 +189,6 @@ python -B inference/techniques/memory/checkpoint-storage/code/prefetch_example.p
 ```
 
 ## Adapting it
-
-Compatibility is prefix bytes plus codec plus fingerprint. Retain only committed
-state; roll back speculative suffixes first. Verify both the envelope and the
-restored semantic position. An index, trie, chunked payload, compression or
-eviction policy can replace the linear scan; a multi-writer store needs locking or
-conditional publication, since `os.replace` alone does not protect the budget.
 
 A device retained-state tier is additional engine work: keep a chosen source
 leased through restore, charge shared storage once per physical owner, and compare

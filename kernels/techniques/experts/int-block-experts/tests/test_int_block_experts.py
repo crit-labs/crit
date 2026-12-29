@@ -162,7 +162,7 @@ def _blocked(scales):
 @pytest.mark.parametrize("knobs", [None, {"EPI": 0, "SPLIT": 2}, {"TM": 192, "WM": 6, "WN": 2, "STAGES": 3}],
                          ids=["defaults", "register-stores", "192-rows"])
 def test_the_native_gemm_writes_bf16_with_column_scales_and_reads_tiled_scales(knobs):
-    """BF16 output (the FP32 result rounded once), column scales after the global scale, tiled scale bytes for the
+    """BF16 output (the FP32 result rounded once), column scales after the global scale, row scales after them, tiled scale bytes for the
     activations and the weights (sm_120a's path), the tensor-map copies (a matrix_table table) and the cp.async ones (a
     table without its host record), K split over CTAs (a short prompt on a long K), the same bits on a repeat; with
     the untuned knobs (TMA-store epilogue), register stores with stream-K past the last wave, and 192-row tiles (12
@@ -195,6 +195,10 @@ def test_the_native_gemm_writes_bf16_with_column_scales_and_reads_tiled_scales(k
                 error = (outs[0].double() - value).abs()
                 assert bool((error <= magnitude * 2e-6 + value.abs() * 2.0 ** -8 + 1e-30).all()), (rows, cols, tiled, host)
                 assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+                row = torch.exp2(torch.arange(tokens, device=dev) % 7 - 3.0)   # powers of two: exact in BF16
+                ib.gemm_native(t, jobs, rows, tokens, codes_x, scales_x, 3.0, out, col_scale=col, tiled=tiled,
+                               row_scale=row)
+                assert torch.equal(out, outs[0] * row.bfloat16()[:, None])
 
 
 @pytest.mark.kernels_ci

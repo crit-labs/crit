@@ -333,6 +333,7 @@ __device__ __forceinline__ void store_pair(const NativeOut& o, std::size_t row, 
         v0 = __fmul_rn(v0, o.col[col]);
         if(two) v1 = __fmul_rn(v1, o.col[col + 1]);
     }
+    if(o.row) v0 = __fmul_rn(v0, o.row[row]), v1 = __fmul_rn(v1, o.row[row]);
     const std::size_t at = row * std::size_t(o.ld) + std::size_t(col);
     if(o.bf16) {
         __nv_bfloat16* p = static_cast<__nv_bfloat16*>(o.data) + at;
@@ -537,8 +538,8 @@ __device__ __forceinline__ void native_tiles(const Matrix& m, const ActsFp4& act
         const int next = linear + int(gridDim.x);
         const bool more = next < total;
         Tile nx;
-        // EPI 1 stages FP32 rows through shared memory; BF16 outputs and column scales take the register stores.
-        const bool staged = EPI == 1 && !out.bf16 && !out.col;
+        // EPI 1 stages FP32 rows through shared memory; BF16 outputs, column and row scales take the register stores.
+        const bool staged = EPI == 1 && !out.bf16 && !out.col && !out.row;
         if(!staged) {
             if(more) {
                 __syncthreads();   // every warp's last reads of the ring are done
@@ -1075,12 +1076,14 @@ __global__ void __launch_bounds__(32 * (WM * WN + 1), 1)
 #pragma unroll
                     for(int h = 0; h < 2; ++h) {
                         const int r = gid + 8 * h;
+                        const float token = out.row ? out.row[t.token0 + std::size_t(wm0 + 16 * i + r)] : 1.0f;
 #pragma unroll
                         for(int j = 0; j < NT; ++j) {
                             const int c = 8 * j + 2 * tig;
                             float v0 = acc[i][j][2 * h] * scale, v1 = acc[i][j][2 * h + 1] * scale;
                             const int col = t.n0 + wn0 + c;
                             if(out.col) v0 = __fmul_rn(v0, out.col[col]), v1 = __fmul_rn(v1, out.col[col + 1]);
+                            if(out.row) v0 = __fmul_rn(v0, token), v1 = __fmul_rn(v1, token);
                             *reinterpret_cast<__nv_bfloat162*>(box + ws::store_swizzle<RB>(uint32_t(r * RB + c * 2))) =
                                 __floats2bfloat162_rn(v0, v1);
                         }

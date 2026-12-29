@@ -16,6 +16,7 @@ import time
 from urllib.parse import parse_qs
 import uuid
 
+from crit_core import clock
 from crit_core.constraints import UnsupportedConstraint, compile_language, json_object_matches, matches
 from crit_core.serving import (COMPLETION_CAPABILITY, CONSTRAINTS_CAPABILITY, CONTINUE_CAPABILITY, FIT_OUTPUT_CAPABILITY,
                                 GRAMMAR_CAPABILITY, IMAGES_CAPABILITY, LOGPROBS_CAPABILITY, REQUEST_FACTS,
@@ -1896,9 +1897,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, api_chat.show(card))
 
     def api_chat_complete(self, request, cancel, generate=False):
-        model, started = request["requested_model"] or request["model"], time.perf_counter()
+        model, started = request["requested_model"] or request["model"], clock.now()
         self.reply("api_chat", request, cancel,
-                   lambda text, ran: api_chat.reply(model, text, ran, time.perf_counter() - started, generate))
+                   lambda text, ran: api_chat.reply(model, text, ran, clock.now() - started, generate))
 
     def api_chat_stream(self, request, cancel, generate=False):
         self.streamed("api_chat", request, cancel,

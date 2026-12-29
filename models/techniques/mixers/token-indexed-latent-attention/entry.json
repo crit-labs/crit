@@ -39,8 +39,7 @@
     ],
     "layout": [
       "indexer",
-      "module",
-      "window"
+      "module"
     ]
   }
 }

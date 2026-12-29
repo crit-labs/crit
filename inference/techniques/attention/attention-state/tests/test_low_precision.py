@@ -1,5 +1,5 @@
 """attention-state's low-precision prompt attention (code/low_precision.py): its host form within the contract's
-variants of exact attention (crit_kernels.contracts, paged-attention: int8-qk, int8-qk-fp8-pv, fp4-qk-fp8-pv), keys'
+variants of exact attention (crit_kernels.contracts, paged-attention: int8-qk, int8-qk-fp8-pv, fp4-qk-fp8-pv, fp8-qk-fp8-pv), keys'
 smoothing against a shared channel bias, a row's bits following its own position only, the group holding a row's own
 position in 16 bits, the quantizers' rules, and the torch fallback (FP32) beside the host form (FP64). CPU only."""
 import importlib.util
@@ -44,6 +44,25 @@ class LowPrecisionTests(unittest.TestCase):
                         got, _ = lp.prompt_attention(q, keys, values, positions, qk=qk, pv=pv, group=group)
                         name = lp.arithmetic(next(k for k, v in lp.FORMS.items() if v == (qk, pv)))
                         self.assertIsNone(contracts.check("paged-attention", got, want, arithmetic=name))
+
+    def test_the_fp8_form_multiplies_stored_codes_within_its_variant_of_exact_attention(self):
+        # Keys and values as fp8:row pages hold them (E4M3 codes at a row's scale)
+        for d in (64, 128):
+            q, keys, values, positions = inputs(d=d)
+            stored = []
+            for x in (keys, values):
+                s = (x.double().abs().amax(-1) / lp.E4M3_MAX).clamp(min=lp.TINY)
+                stored.append((lp._e4m3(x.double() / s[..., None]) * s[..., None], s))
+            (keys, _), (values, scales) = stored
+            want = exact(q, keys, values, positions)
+            got, _ = lp.prompt_attention(q, keys, values, positions, qk="fp8", pv="fp8", value_scales=scales)
+            self.assertIsNone(contracts.check("paged-attention", got, want, arithmetic=lp.arithmetic("fp8-fp8")))
+            for rows in (slice(0, 1), slice(37, 101)):
+                part, _ = lp.prompt_attention(q[rows], keys, values, positions[rows], qk="fp8", pv="fp8",
+                                              value_scales=scales)
+                self.assertLess((part - got[rows]).abs().max().item(), 1e-12)   # (FP64 products in another batch)
+        with self.assertRaisesRegex(ValueError, "groups of 64"):
+            lp.prompt_attention(q, keys, values, positions, qk="fp8", pv="16")
 
     def test_smoothing_keeps_a_shared_key_bias_out_of_the_error(self):
         # Keys with a channel bias 50 times their spread: unsmoothed INT8 keys would lose the spread to the bias
@@ -107,7 +126,7 @@ class LowPrecisionTests(unittest.TestCase):
 
     def test_what_it_refuses(self):
         q, keys, values, positions = inputs(n=64, T=8)
-        with self.assertRaisesRegex(ValueError, "qk is int8 or fp4"):
+        with self.assertRaisesRegex(ValueError, "qk is int8, fp4 or fp8"):
             lp.prompt_attention(q, keys, values, positions, qk="int4")
         with self.assertRaisesRegex(ValueError, "group is one of"):
             lp.prompt_attention(q, keys, values, positions, group=16)

@@ -506,6 +506,17 @@ class TemplateKwargsTests(unittest.TestCase):
                 engine.generate(request(template_kwargs=refused), threading.Event())
         self.assertEqual(len(engine.calls), generated)
 
+    def test_an_effort_that_turns_thinking_off_is_declared(self):
+        for effort, extra in (("no_think", ["chat-template-no-think-v1"]), ("low", [])):
+            template = TEMPLATE + "{% if reasoning_effort == '" + effort + "' %}(brief){% endif %}"
+            with self.subTest(effort=effort), tempfile.TemporaryDirectory() as temp:
+                model = write_files(Path(temp) / "model", llama_files(**{"chat_template.jinja": template}))
+                engine = Decoder(types.SimpleNamespace(configuration={}, limits={"kv_tokens": 4096}), model)
+                self.assertEqual([c for c in capabilities(engine.text) if c.startswith("chat-template-")],
+                                 ["chat-template-kwargs-v1", "chat-template-reasoning-effort-v1"] + extra)
+                engine.generate(request(template_kwargs={"reasoning_effort": effort}), threading.Event())
+                self.assertIn("(brief)", engine.text.tokenizer.decode(engine.calls[-1][0]))
+
     def test_without_its_own_kwargs_an_engine_serves_the_variables_recon_froze(self):
         frozen = {"recon": {"template_variables": {"enable_thinking": False}}}
         engine = Decoder(types.SimpleNamespace(configuration=frozen, limits={"kv_tokens": 4096}), self.model)
@@ -855,6 +866,26 @@ class ThinkingBudgetTests(unittest.TestCase):
         # The continuation's prefill and decode count as the reply's decode time; the prefill is the first part's.
         self.assertEqual((telemetry["prefill_ms"], telemetry["ttft_ms"], telemetry["decode_ms"]), (2.0, 2.5, 8.0))
         self.assertEqual(telemetry["decode_tokens"], telemetry["output_tokens"] - 1)
+
+    def test_a_measured_request_s_first_generation_is_kept_for_its_continuation(self):
+        # Eval's 200,000-token request stopped for 134 s at its 128th token: the whole prompt was prefilled again
+        from crit_plugins.prompt_cache import KEEP
+        asked = []
+
+        class Cached(Rambler):
+            prompt_cache = True
+
+            def generate_tokens(self, *args, prompt_cache=True):
+                asked.append(prompt_cache)
+                return super().generate_tokens(*args)
+        engine = Cached(self.context, self.model)
+        engine.generate(self.budget(5, prompt_cache=False), threading.Event())
+        self.assertEqual(len(asked), 2)
+        self.assertIs(asked[0], KEEP)
+        self.assertIs(asked[1], True)
+        asked.clear()
+        engine.generate(request(limits={"max_output_tokens": 16, "kv_tokens": 4096}, prompt_cache=False), threading.Event())
+        self.assertEqual(asked, [False])
 
     def test_without_a_budget_or_within_it_the_reply_is_one_generation(self):
         for limits in ({"max_output_tokens": 16, "kv_tokens": 4096},

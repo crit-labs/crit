@@ -44,9 +44,10 @@ config key or a list of them multiplied: [["num_key_heads", "key_head_dim", 2], 
                       widths, whole blocks of the stored format)
     split-rows        {name: {parts, rows}}: one tensor the converter wrote as several parts by rows, read joined
                       (`rows`: the first part's, checked)
-    split-heads       {name: {parts: [key, value], heads, rows}}: a matrix the converter split by heads into a key part
-                      [heads][inputs][rows] (each head's key rows transposed) and a value part [heads][rows][inputs],
-                      read joined back and decoded (a plain matrix); heads and rows (the key rows a head) checked
+    split-heads       {name: {parts: [key, value], heads, rows, values}}: a matrix the converter split by heads into a
+                      key part [heads][inputs][rows] (each head's key rows transposed) and a value part
+                      [heads][rows][inputs], read joined back and decoded (a plain matrix); heads, rows (the key rows a
+                      head) and values (its value rows) checked where given (heads left out where the layers' differ)
 
 The names a step gives are in its part's place: under the part's layer, or under the draft prefix for a part the draft
 table names. Moves of whole rows or blocks apply to quantized matrices without decoding them.
@@ -169,9 +170,10 @@ def _transform_problems(step, spec):
         return each(lambda v: isinstance(v, dict) and set(v) <= {"parts", "rows"} and _names(v.get("parts"), 2) and (
             "rows" not in v or _is_size(v["rows"])), "{name: {parts: [GGUF parts in row order], rows: the first's}}")
     if step == "split-heads":
-        return each(lambda v: isinstance(v, dict) and set(v) <= {"parts", "heads", "rows"} and _names(
-            v.get("parts"), 2) and len(v["parts"]) == 2 and all(_is_size(v[k]) for k in ("heads", "rows") if k in v),
-            "{name: {parts: [key, value], heads, rows: the key rows a head}}")
+        return each(lambda v: isinstance(v, dict) and set(v) <= {"parts", "heads", "rows", "values"} and _names(
+            v.get("parts"), 2) and len(v["parts"]) == 2 and all(_is_size(v[k]) for k in ("heads", "rows", "values")
+                                                                if k in v),
+            "{name: {parts: [key, value], heads, rows: the key rows a head, values: its value rows}}")
     return [f"{step} is no step this reader takes ({', '.join(TRANSFORMS)})"]
 
 
@@ -427,9 +429,10 @@ class GgufCheckpoint:
             raise ValueError(f"model-template: {key.name} {list(key.shape)} and {value.name} {list(value.shape)} are "
                              "not one matrix's key and value rows by heads")
         heads, rank, rows = key.shape
-        for what, stored in (("heads", heads), ("rows", rows)):
+        for what, stored in (("heads", heads), ("rows", rows), ("values", value.shape[1])):
             if what in spec and stored != self._size(spec[what]):
-                raise ValueError(f"model-template: {key.name} holds {stored} {what}, the config "
+                raise ValueError(f"model-template: {(value if what == 'values' else key).name} holds {stored} {what}, "
+                                 "the config "
                                  f"{self._size(spec[what])}")
         self._add(at + name + suffix,
                   Entry((heads * (rows + value.shape[1]), rank), (key, value), key.dtype, heads=(heads, rows)))

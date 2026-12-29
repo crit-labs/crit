@@ -10,13 +10,8 @@ scale per 32 inputs (W8A16), BF16, or INT4 with a zero point a group (AWQ, GPTQ:
 | gemv-triton | `gemv_any`; `gemv_triton` (NVFP4, the fma path, 1 to 8 rows); `gemv_fp8_dot` (FP8, the dot path) | Triton, the same five formats: FP32 sums a 16-value group on the CUDA cores (fma), or tl.dot on the values exact in 16 bits (dot) |
 | decode-nvfp4 | the decoders | An NVFP4 matrix's values (BF16/FP16, or FP8 rows in units of a row scale) for a provider's GEMM |
 
-**Why it exists.** cuBLASLt does not multiply 16-bit activations by NVFP4 or FP8 weights (its block-scaled and FP8
-GEMMs take the narrow format on both operands; flashinfer's mm_bf16_fp4 does W4A16, see the yardsticks), and a
-provider's GEMM picks its kernel, and so each output's sum, by the row count: a decode row then changes with the rows
-beside it, and batched decoding or a speculative verify window stops matching serial decoding. Here every row reduces
-in one fixed order whatever the row count (the rows a warp takes are a choice of speed, never of order), so a row's
-result is the same bits alone and beside up to 15 others, and a 16-bit decode row reads each weight once, at about the
-device's streaming rate.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 

@@ -140,6 +140,28 @@ class ReaderTests(GgufFiles):
             find_gguf(self.root)
 
 
+    def test_a_model_names_the_file_that_holds_its_lookup_table(self):
+        named = [("general.architecture", "qwen3"), ("qwen3.ple.file", "table.gguf")]
+        self.write(gguf_bytes(named, [("a", "F32", (4,))]), "m.gguf")
+        with self.assertRaisesRegex(GgufError, "table.gguf, which holds more of the model's tensors, is missing"):
+            inspect_gguf_model(self.root)
+        self.write(gguf_bytes([("general.architecture", "qwen3")], [("t", "BF16", (3, 8))]), "table.gguf")
+        self.assertEqual(find_gguf(self.root).name, "m.gguf")
+        model = inspect_gguf_model(self.root)
+        self.assertEqual({name: info.shard.name for name, info in model.tensors.items()},
+                         {"a": "m.gguf", "t": "table.gguf"})
+        self.write(gguf_bytes([("general.architecture", "llama")], [("t", "BF16", (3, 8))]), "table.gguf")
+        with self.assertRaisesRegex(GgufError, "general.architecture is 'llama'"):
+            inspect_gguf_model(self.root)
+        self.write(gguf_bytes(), "other.gguf")   # a file no model names is another model
+        with self.assertRaisesRegex(GgufError, "keep one model per folder"):
+            find_gguf(self.root)
+        (self.root / "other.gguf").unlink()
+        self.write(gguf_bytes([named[0], ("qwen3.ple.file", "../table.gguf")], [("a", "F32", (4,))]), "m.gguf")
+        with self.assertRaisesRegex(GgufError, "not the name of another .gguf file beside it"):
+            find_gguf(self.root)
+
+
 class FolderCheckTests(GgufFiles):
     def folder(self, metadata=None, config=None, vocab=None, merges=("a b",), template=None):
         self.write(gguf_bytes(metadata or model_metadata(), TENSORS))
@@ -184,6 +206,20 @@ class FolderCheckTests(GgufFiles):
                                      config).errors, ("sliding head size: GGUF 16, config.json 8",))
         self.assertEqual(self.folder(model_metadata(**{**metadata, "qwen3.attention.key_length": 8}), config).errors,
                          ("head size: GGUF 8, config.json 16",))
+
+    def test_latent_attention_whose_sliding_layers_have_heads_of_their_own(self):
+        config = {**CONFIG, "num_key_value_heads": 4, "head_dim": 2, "layer_types": ["sparse", "sliding_attention"],
+                  "sliding_window": 64, "swa_num_attention_heads": 8, "kv_lora_rank": 16, "qk_rope_head_dim": 2,
+                  "qk_nope_head_dim": 6, "v_head_dim": 8}
+        metadata = {"qwen3.attention.head_count": [4, 8], "qwen3.attention.head_count_kv": 1,
+                    "qwen3.attention.key_length": 18, "qwen3.attention.value_length": 16,
+                    "qwen3.attention.key_length_mla": 8, "qwen3.attention.value_length_mla": 8}
+        self.assertEqual(self.folder(model_metadata(**metadata), config).errors, ())
+        self.assertEqual(self.folder(model_metadata(**{**metadata, "qwen3.attention.head_count": [4, 4]}),
+                                     config).errors,
+                         ("attention heads: GGUF 4 at layer 1 (sliding_attention), config.json 8",))
+        self.assertEqual(self.folder(model_metadata(**{**metadata, "qwen3.attention.key_length": 17}), config).errors,
+                         ("cached key width: GGUF 17, config.json 18",))
 
     def test_tokenizer_disagreements(self):
         self.assertEqual(self.folder(vocab={"a": 0, "b": 1, "x": 2, "ab": 3}).errors,

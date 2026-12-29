@@ -15,16 +15,16 @@ import os
 import struct
 import sys
 import threading
-import time
 from collections import OrderedDict, deque, namedtuple
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from crit_core import jsonfile
+from crit_core import clock, jsonfile
 from crit_core.machine import under_wsl
 from crit_core.serving import SAMPLING, ScoreRows
 from crit_plugins.device import Allowed
 from crit_plugins.memory import of as memory_of, release_cached
+from crit_plugins.prompt_cache import KEEP
 
 ABI = 10
 NONFINITE = "nonfinite"   # a round counter of that name fails the request it is not zero for
@@ -156,7 +156,8 @@ class _Runtime(_Requests):
         constraint that cannot continue, or a token outside it, fails the request with NativeError. inputs: what the
         model's prepare() made of the prompt's images, which its open() gets as StepRequest.inputs. prompt_cache: the
         request may be served from the model's prompt cache (StepRequest.prompt_cache, crit_plugins.prompt_cache): off
-        unless asked for, so a request measured or scored prefills every prompt token; a replay never is.
+        unless asked for, so a request measured or scored prefills every prompt token (KEEP: it does, and is kept for the
+        generation that continues it); a replay never is.
         decode_via_prompt: a debug request whose decode rows the model computes as one-token prompt chunks, never in a
         native round (StepRequest.decode_via_prompt, on a model whose info says decode_via_prompt). priority: the order
         Core's runtime admits the request in while it waits for a lane, a lower value first, the oldest first among
@@ -165,9 +166,9 @@ class _Runtime(_Requests):
         tokens returned are those of the request without them; a replay or a plain request has none."""
         if cancelled and cancelled():
             return None, {"cancelled": True}
-        prompt_cache = bool(prompt_cache) and replay is None
+        prompt_cache = False if replay is not None else _cached(prompt_cache)
         prediction = None if replay is not None or plain or not prediction else [int(t) for t in prediction]
-        if constraint is None and inputs is None and not prompt_cache and prediction is None:
+        if constraint is None and inputs is None and prompt_cache is False and prediction is None:
             return self._run(prompt, output_tokens, stop_tokens, sampling, replay, plain, logprobs, on_tokens,
                              cancelled, None, decode_via_prompt, priority)
         if replay is not None:
@@ -470,6 +471,11 @@ class _TokenSet:
         pass
 
 
+def _cached(prompt_cache):
+    """A request's word on the prompt cache: true, false or KEEP (crit_plugins.prompt_cache)."""
+    return prompt_cache if prompt_cache is KEEP else bool(prompt_cache)
+
+
 class _Attached:
     """A request's state on the host side of Core's runtime (its HostAttachment): a constraint's matcher (None when
     unconstrained), the token its last row produced (appended once Core keeps it), the mask that row had and why it
@@ -480,7 +486,7 @@ class _Attached:
 
     def __init__(self, matcher, inputs=None, prompt_cache=False, prediction=None):
         self.matcher, self.inputs, self.pending, self.allowed, self.failure = matcher, inputs, None, None, None
-        self.prompt_cache = bool(prompt_cache)
+        self.prompt_cache = _cached(prompt_cache)
         self.prediction = prediction
 
     def close(self):
@@ -926,7 +932,7 @@ class NativeRounds:
 # forced continuation (replay) or plain decoding (crit/native_engine.h's ReplayContinuation and PlainDecoding, which
 # every constrained request has); the inputs the model's prepare() made of the prompt's images (None: none); and
 # whether the request may be served from the model's prompt cache (crit_plugins.prompt_cache: False for a request that
-# prefills every prompt token, as Eval's timed and scored ones do); and decode_via_prompt, a debug request whose decode
+# prefills every prompt token, as Eval's timed and scored ones do, KEEP for one that does and is continued); and decode_via_prompt, a debug request whose decode
 # rows the model computes as one-token prompt chunks (its prompt arithmetic) and Core never runs in a native round, on a
 # model whose info says decode_via_prompt (crit smoke tells a decode gap's rounding from a fault by it); and prediction,
 # the tokens of the reply the request predicts (None: none), which a model hands its round driver for a drafter that
@@ -1302,7 +1308,7 @@ class StepEngine(_Runtime):
                            {key: options[key] for key in SAMPLING if key in options},
                            options.get("stop_tokens", []), options.get("logprobs"), options.get("replay"),
                            bool(options.get("plain")), None if holder is None else holder.inputs,
-                           bool(holder is not None and holder.prompt_cache), bool(options.get("decode_via_prompt")),
+                           False if holder is None else holder.prompt_cache, bool(options.get("decode_via_prompt")),
                            None if holder is None else holder.prediction, int(options.get("replayed", 0)))
 
     def _held(self, attachment):
@@ -1427,7 +1433,7 @@ class StepEngine(_Runtime):
         and the device work still queued then), so a step past the cancel grace says which part took it there."""
         if torch is not None:
             torch.cuda.synchronize()
-        seconds = round(time.perf_counter() - started, 6)
+        seconds = round(clock.now() - started, 6)
         found = self._probed.setdefault(kind, {"steps": 0, "slowest_seconds": 0.0,
                                                "recent": deque(maxlen=PROBE_RECENT)})
         found["steps"] += 1
@@ -1447,7 +1453,7 @@ class StepEngine(_Runtime):
         def run():
             probing = self._probed is not None
             torch = self._probe_start() if probing else None
-            started = time.perf_counter()
+            started = clock.now()
             constrained, sessions = self._constrained, self._sessions
             packed = ctypes.string_at(rows, count * _ROW.size)
             handles = [entry[0] for entry in _ROW.iter_unpack(packed)]
@@ -1469,14 +1475,14 @@ class StepEngine(_Runtime):
             for begin in self._begin:
                 begin(prompt_tokens)
             results = free = None
-            entered = stepped = time.perf_counter()
+            entered = stepped = clock.now()
             try:
                 with self._step_pool():
                     results = self.model.step(scheduled)
                 if not isinstance(results, (list, tuple)):
                     results = list(results)
             finally:
-                stepped = time.perf_counter()
+                stepped = clock.now()
                 if probing:
                     free = self._probe_free(torch)
                 if self._end:   # a row still prefilling after the step (StepResult.prefill_complete): another follows
@@ -1532,7 +1538,7 @@ class StepEngine(_Runtime):
             counted["rows"] += count
             counted["prompt_tokens"] += prefilled
             counted["pass_steps"] += 1 if passing else 0
-            counted["step_s"] += time.perf_counter() - started
+            counted["step_s"] += clock.now() - started
             if probing:
                 # A step that prefills any row is a prompt step: Core settles a cancel only between steps.
                 self._probe_end(torch, kind, started, free, made, (entered - started, stepped - entered))

@@ -200,6 +200,13 @@ class ReconTests(unittest.TestCase):
         self.store.recon(self.run_id, force=True)
         self.assertEqual(notes.read_text(encoding="utf-8"), "my findings")
 
+    def test_a_template_that_spells_thinking_off_as_an_effort_is_served_with_it(self):
+        (self.model / "chat_template.jinja").write_text(
+            "{{ messages[0].content }}{% if reasoning_effort == 'no_think' %}</think>{% endif %}", encoding="utf-8")
+        value = self.store.recon(self.run_id)
+        self.assertEqual(value["frozen"]["template_variables"], {"reasoning_effort": "no_think"})
+        self.assertIn("Thinking is off by default", (self.directory / recon.RECON_MD).read_text(encoding="utf-8"))
+
     def test_inputs_are_refused_when_a_case_renders_otherwise_than_candidates_serve_it(self):
         from crit_core.model import open_model
         from crit_core.text import load_model_text

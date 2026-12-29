@@ -1,9 +1,11 @@
 # Offload routed experts
 
-Serve a mixture of experts whose routed experts do not fit on the device, with one plugin in the experts slot. The
-model plugin calls it exactly as it calls experts that fit; the plugin decides where every expert lives, who computes
-each route and how prompt chunks run, sizes itself on the device's free memory while the engine serves, and says what
-it decided.
+One plugin in the experts slot serves routed experts wherever they fit. The model plugin calls it exactly as it calls
+experts that fit; the plugin decides where every expert lives, who computes each route and how prompt chunks run, sizes
+itself on the device's free memory while the engine serves, and says what it decided.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## When to use it
 
@@ -13,8 +15,6 @@ It also serves experts that do fit (the device tier), so an engine need not know
 Experts gated by GELU (Gemma 4's) are served as SwiGLU ones are: the model plugin calls `activate("gelu_tanh")`
 before `open()` (the fact `experts:activations`), the device rows take the gate in the grouped-experts kernel, and
 every miss goes over the link, since the CPU tier computes SiLU-gated NVFP4 and INT4 experts.
-
-Don't use it for a model without routed experts.
 
 ## How it works
 
@@ -92,9 +92,6 @@ kernel's tensor arithmetic (the bits they had held whole). `reasons.link_layers`
 
 ### Prompts: a layer's experts once a span
 
-A prompt chunk of a hundred tokens or more routes nearly every expert of a layer, so chunk by chunk every chunk brings
-every layer's non-resident experts over the link: on Qwen3.8-Flash-Next (69.7 GB of experts, of which the cache holds
-about 20) some 48 GB and 2.2 to 2.3 s a chunk whatever its size. The order of the model's loops avoids it.
 `stages_prompts()` tells the model plugin that prompt chunks stage so. A model plugin that then runs every chunk of a
 span through one layer before the next (model-template's passes) calls `forward(layer, ..., prompt=True)` once a chunk
 for the same layer, and the cache serves the later calls from what the first staged: each layer's experts cross the link
@@ -105,13 +102,8 @@ borrowed with the layer staged in it, decode rows of other requests plan beside 
 their plans pushed out of the cache. The ring goes back when no prompt is in flight, or when the request that held it is
 cancelled.
 
-Measured through model-template on an RTX 5090 with every option at its default, the same tokens either way
-([the table](../../../../models/core/model-template/README.md#the-serving-contracts)):
-
-| Model, 16,384-token prompt | Layer by layer | Chunk by chunk |
-| --- | --- | --- |
-| Qwen3.8-Flash-Next | 2,131 tok/s | 555 tok/s |
-| Gemma 4 26B (46 GB of BF16 experts) | 4,727 tok/s | 1,050 tok/s |
+Measured through model-template: [the page](TECHNIQUE.md#what-was-measured) and
+[the serving contracts](../../../../models/core/model-template/README.md#the-serving-contracts).
 
 The measured times of the link and the CPU tier size the plan and change no bit, so a package's decisions record keeps
 them (keyed by the device, the bundle size and the tier's shape) and a later start reads them instead of measuring. On a
@@ -251,7 +243,6 @@ elastic cache's size and what prompt chunks took, who holds the device's memory 
 weights, pools and workspaces in torch's allocator, what is free), and `diagnosis`, one line: the hit rate over the
 slots, where the misses went, those shares, and the next lever when the hit rate is low.
 
-
 ### Experts a GGUF checkpoint stores (format `gguf`)
 
 A GGUF file quantizes each layer's expert stacks in a block format of its own, so `begin(..., "gguf", ...,
@@ -260,14 +251,15 @@ them: its gate and up rows, then at the next 64-byte boundary its down rows
 ([code/gguf_experts.py](code/gguf_experts.py)). Bundles are cached, staged and streamed over the link as any other.
 
 - **The slot** is the smallest layer bundle past which the wider layers hold at most a sixteenth of the experts' bytes.
-  A narrower layer's bundle is padded to it. A wider layer's is stored in pieces of a slot and kept whole on the device,
+  A narrower layer's bundle is padded to it on the device; in host memory the padding's pages are one shared filler's,
+  so the ram tier holds the experts' own bytes, and a miss or a staged layer brings those alone over the link. A wider layer's is stored in pieces of a slot and kept whole on the device,
   outside the cache (`reasons.outsized`).
 - **The arithmetic** is crit's kernel gguf-rows', read where the rows lie in the cache's slots: decode rows on its
   gathered gemv, a prompt chunk's routes grouped by slot on its matmul, which has the same bits, so a prompt row has its
   decode row's bits.
 - **The CPU tier** computes GGUF misses in torch on the host in gguf-rows' declared order (`GgufCpuTier`), with the bits
   the route has in a slot. It is not native, so a round with it is not captured (`round_problems` says so). `misses:
-  auto` takes it where the cache is too small for link misses, or where it is timed faster than the link.
+  auto` takes it only where the cache is too small for link misses: it is not timed, and the link serves the others.
 - The model plugin hands GGUF experts as stored only to an experts plugin that provides `experts:gguf`, as this one
   does.
 
@@ -305,6 +297,7 @@ assert cache_slots(24 * GIB, 3 * GIB, 2_780_176) == 8109    # every free byte pa
 assert choose_misses("nvfp4", True, measured={"cpu": 464.0, "link": 102.0}) == "link"
 assert choose_misses("nvfp4", True, measured={"cpu": 60.0, "link": 102.0}) == "cpu"
 assert choose_misses("bf16", True) == "link"                # a format the CPU tier does not compute
+assert choose_misses("gguf", True) == "link"                # a tier in torch, taken only where it is asked for
 ```
 
 ## Tuning
@@ -389,10 +382,9 @@ it is a [measured decision](../../../../docs/PLUGINS.md#measured-decisions): a p
 plugins decisions`) takes the same path in every process (`miss_times_from`: `recorded`), and without one each load
 measures.
 
-Qwen3.8-Flash-Next (`keep_routes` 7) on an RTX 5090 and a Ryzen 5 9600 under WSL chooses the link: a missed expert costs
-its layer 121 us over the link and 145 on the CPU (109 to compute, 36 for the handoff). Decode agrees: 12.3 ms a step
-over the link and 13.3 on the CPU (12 prompts of 26 to 3,584 tokens, greedy, no drafter, a warm cache). The CPU reads an
-expert from the same host memory the copy beside it reads, so there it saves little of the copy's time.
+Qwen3.8-Flash-Next (`keep_routes` 7) on an RTX 5090 and a Ryzen 5 9600 under WSL chooses the link ([the
+times](TECHNIQUE.md#what-was-measured); 12 prompts of 26 to 3,584 tokens, greedy, no drafter, a warm cache): the CPU
+reads an expert from the same host memory the copy beside it reads, so there it saves little of the copy's time.
 
 ### `keep_routes`: a changed model
 
@@ -415,18 +407,14 @@ second all-routes run repeats the first bit for bit.
 
 ## Costs and validation
 
-Measured on Qwen3.8-Flash-Next FP4-Local (49 expert layers of 512 experts, 2.78 MB a bundle, 68 GB in host memory),
-one RTX 5090 and a Ryzen 5 9600 under WSL2.
+On the page's machine and model, the plugin alone (bench.py). Of the page's round times the CPU tier takes:
 
-The plugin alone (bench.py, 1,232 recorded decode rounds of about 1,250 distinct expert reads each, about 11,000
-cache slots, nothing else on the device):
-
-| Residency | Hits | Misses and copies a round | Round | of which the CPU tier |
-| --- | --- | --- | --- | --- |
-| `ranked`, every 3 rounds, 96 swaps | 85.4% | 183, 34 | 40.5 ms | 26.3 ms |
-| `recent`, `swaps` 96 | 90.5% | 119, 61 | 22.1 ms | 15.2 ms |
-| `recent`, `swaps` 256 | 93.6% | 80, 72 | 17.0 ms | 10.8 ms |
-| `recent`, `swaps` 512 | 94.1% | 74, 74 | 16.4 ms | 10.2 ms |
+| Residency | Misses and copies a round | The CPU tier |
+| --- | --- | --- |
+| `ranked`, every 3 rounds, 96 swaps | 183, 34 | 26.3 ms |
+| `recent`, `swaps` 96 | 119, 61 | 15.2 ms |
+| `recent`, `swaps` 256 | 80, 72 | 10.8 ms |
+| `recent`, `swaps` 512 | 74, 74 | 10.2 ms |
 
 `fill_blocks` 4, 16, 32, 64: 18.6, 17.0, 16.7 and 16.8 ms a round; the CPU tier took 133 to 137 us a missed expert
 whatever the fill's rate (host memory reads 49 GB/s here, the tier and the copies together use about half).

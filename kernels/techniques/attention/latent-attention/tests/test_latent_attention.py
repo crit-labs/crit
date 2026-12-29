@@ -455,3 +455,19 @@ def test_one_cuda_graph_replays_lists_at_device_positions():
         blocks.copy_(_lists([at + t + 1 for t in range(T)], 129, 1, at + 1))
         graph.replay()
         assert torch.equal(out, la.prefill(q, cache.cache, cache.tables[0], at, 64, blocks=blocks, **given)), at
+
+
+def test_block_lists_compile_one_kernel_for_every_chunk_table_and_list_length():
+    kernel = la._kernels._listed_fused_kernel
+
+    def compiled():
+        return sum(len(cache[0]) for cache in kernel.device_caches.values())
+    found = []
+    for pages, T, k in ((1, 16, 16), (7, 5, 9), (16, 1, 32), (3, 23, 7)):
+        cache = Cache(128, 64, 64, [pages * 64])
+        first = pages * 64 - T
+        q = _q(T, 8, 192, 70)
+        la.prefill(q, cache.cache, cache.tables[0][:pages], first, 64, rank=128, scale=192 ** -0.5,
+                   blocks=_lists([first + t + 1 for t in range(T)], k, 1, 71), block_size=1)
+        found.append(compiled())
+    assert found == found[:1] * 4

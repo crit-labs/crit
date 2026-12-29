@@ -1,0 +1,68 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "dfly-drafter",
+  "category": "drafters",
+  "summary": "Hy4's DFly drafter (the release's dfly_layers, or a GGUF of its own, in a folder of its own) as the device draft head: latent-attention layers that fill a block of drafts in one pass over the target's own cached rows at the groups its indexer picked, then a low-rank correction that gives each draft the token before it",
+  "provides": {
+    "drafters": [
+      "hy4-dfly"
+    ]
+  },
+  "source": "dfly_drafter",
+  "needs_sources": [
+    "template",
+    "latent_attention"
+  ],
+  "path": "models/cache/hy4-flash-model/techniques/dfly-drafter/README.md",
+  "code_path": "models/cache/hy4-flash-model/techniques/dfly-drafter/code",
+  "code_files": [
+    {
+      "path": "models/cache/hy4-flash-model/techniques/dfly-drafter/code/dfly_drafter.py",
+      "purpose": "The drafter technique (DRAFTERS), its draft head and the settings it reads of the companion's config"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "logit_correction.down_proj.weight",
+      "logit_correction.embed_norm.weight",
+      "logit_correction.gate_proj.weight",
+      "logit_correction.hidden_norm.weight",
+      "logit_correction.out_proj.weight",
+      "logit_correction.slot_scale",
+      "logit_correction.up_proj.weight",
+      "model.layers.N.input_layernorm.weight",
+      "model.layers.N.mlp.down_proj.weight",
+      "model.layers.N.mlp.gate_proj.weight",
+      "model.layers.N.mlp.up_proj.weight",
+      "model.layers.N.post_attention_layernorm.weight",
+      "model.layers.N.post_self_attn_layernorm.weight",
+      "model.norm.weight",
+      "mtp_fusion.eh_proj.weight",
+      "mtp_fusion.enorm.weight",
+      "mtp_fusion.gate",
+      "mtp_fusion.gate1",
+      "mtp_fusion.gate2",
+      "mtp_fusion.hnorm.weight"
+    ],
+    "config": [
+      "attn_causal",
+      "context_local_window",
+      "enable_hidden_correction",
+      "enable_logit_correction",
+      "has_own_lm_head",
+      "hidden_size",
+      "index_topk",
+      "logit_correction_num_slots",
+      "mask_token_id",
+      "mlp_type",
+      "mtp_fusion",
+      "num_hidden_layers",
+      "rms_norm_eps",
+      "sample_from_anchor",
+      "target_index_layer",
+      "target_kv_layers"
+    ],
+    "layout": []
+  },
+  "reads_of": "companion"
+}

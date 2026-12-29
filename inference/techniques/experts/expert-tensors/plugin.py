@@ -75,7 +75,7 @@ class ExpertTensors:
                 store.kept = True
                 return store
             return keep("expert-tensors:store", key, made, close=lambda store: store.close(),
-                        nbytes=int(layers) * int(experts) * int(layout["bundle_bytes"]))
+                        nbytes=expert_store.host_bytes(layout, layers, experts))
         store = build()
         self.stores.append(store)
         return store

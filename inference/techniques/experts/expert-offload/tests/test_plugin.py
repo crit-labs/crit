@@ -197,6 +197,9 @@ class ExpertOffloadTests(PluginTestCase):
             store_files.check_named(again.path, index, 6 * 8192)       # store_path: this store and no other
             with self.assertRaisesRegex(ValueError, "holds another store"):
                 store_files.check_named(again.path, dict(index, identity="another"), 6 * 8192)
+            with self.assertRaisesRegex(ValueError, "laid out for the tier disk.*on the tier ram .90 GB available"):
+                store_files.check_named(again.path, {k: v for k, v in index.items() if k != "pitch"}, 6 * 5000,
+                                        "90 GB available")
             again.put(0, 0, rows[1])                                   # its bytes change: it is not complete any more
             again.close()
             self.assertFalse(opened(folder).complete)
@@ -275,6 +278,30 @@ class GgufBundleTests(PluginTestCase):
                                  ("clamped_silu", None, "positive caps")):
             with self.subTest(refused=name), self.assertRaisesRegex(ValueError, said):
                 gguf_experts.GgufRoutes(None, found, activation=name, caps=caps)
+
+    def test_only_routes_with_a_slot_read_it_on_the_device(self):
+        # The gathered gemv reads any slot it is given: a route the CPU tier computes (slot -2) and one to no expert
+        # (id -1) read slot 0, the others the slot the table names.
+        import torch
+        found = gguf_experts.layout({0: ("Q8_0", "Q8_0")}, 64, 32)
+        read = []
+
+        class Kernel:
+            MAX_ROWS = 64
+
+            @staticmethod
+            def GgufMatrix(blocks, type_id, k):
+                return blocks.shape[1]
+
+            @staticmethod
+            def gemv(x, rows, slot):
+                read.append(slot.tolist())
+                return torch.zeros(len(slot), rows, dtype=torch.bfloat16)
+        part = gguf_experts.GgufRoutes(Kernel, found)
+        store = torch.zeros(6, found["bundle_bytes"], dtype=torch.uint8)
+        slots = torch.tensor([-1, 5, -2, 3], dtype=torch.int32)
+        part.route_outputs(0, torch.zeros(1, 64), torch.tensor([[1, 2, 3, -1]]), store, slots)
+        self.assertEqual(read, [[5, 0, 3, 0]] * 2)
 
     def test_the_layout_holds_every_layers_formats_in_bundles_of_one_size(self):
         found = gguf_experts.layout({0: ("IQ2_XXS", "Q2_0"), 1: ("IQ2_S", "IQ4_NL")}, 2560, 640)

@@ -11,7 +11,8 @@ modified files. Project attribution is included in `LICENSE`. Source snapshots
 include it, Python wheels and source distributions retain it in their metadata, and
 installed Core SDKs include it at `share/licenses/crit/`.
 
-The repository bundles no third-party source files. crit Eval's repository holds the DeepSeek V4
+The repository bundles no third-party source files. The model vendors' icons in the README are
+their owners' trademarks ([notice](assets/icons/NOTICE.md)). crit Eval's repository holds the DeepSeek V4
 chat template crit renders that family with, a port of DeepSeek's DeepSeek V4 encoder, and the
 encoder's golden tests, released under the MIT License and kept there with its notice
 ([crit-eval's DeepSeek V4 fixtures](https://github.com/crit-labs/crit-eval/blob/main/tests/fixtures/deepseek_v4/NOTICE.md)).

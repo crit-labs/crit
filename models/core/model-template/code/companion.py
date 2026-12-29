@@ -6,7 +6,8 @@ the checkpoint.
 
 DRAFTER is a drafter technique (a model technique's DRAFTERS, the library's or the plugin's own); MODEL_TYPE the
 companion's config.json `model_type`; `names` the rules that rename the companion's tensors to the names the drafter
-reads, as a layout's `names` do the checkpoint's. The folder is the plugin's option `draft_folder` where it names one
+reads, as a layout's `names` do the checkpoint's, and an entry `gguf` maps a companion's GGUF as the layout's own does
+the checkpoint's (its config.json beside it). The folder is the plugin's option `draft_folder` where it names one
 (a run's `--drafter`), else the one folder near the checkpoint that holds such a companion and that the drafter
 technique says fits the model (its `fits(config, shape)`): a folder beside the checkpoint's own (a sibling, or a
 sibling's subfolder: the snapshot folders a download keeps), looked for first beside the checkpoint, then one level
@@ -42,24 +43,24 @@ def _config(folder):
 class Companion:
     """A companion drafter's folder: Core's description of it (`source`: crit_core.model.open_model), its config
     (`config`, and `text`: its text section over the root's keys), its tensors (`ck`: a Checkpoint of its safetensors
-    under the layout's draft `names`) and their stored bytes."""
+    under the layout's draft `names`, or of its GGUF under its draft `gguf` entry) and their stored bytes."""
 
-    def __init__(self, folder, names=None):
+    def __init__(self, folder, names=None, gguf=None):
         from crit_core.model import open_model
         from crit_core.model.config import text_section
         self.folder = Path(folder)
         self.source = open_model(self.folder)
         self.config = self.source.json("config.json") or {}
         self.text = text_section(self.config)
-        self.names = names
+        self.names, self.gguf = names, gguf
         self._ck = None
 
     @property
     def ck(self):
         """The companion's tensors (opened at the first read: a dry resolve reads the config alone)."""
         if self._ck is None:
-            from .checkpoint import Checkpoint
-            self._ck = Checkpoint(self.folder, self.names)
+            from .checkpoint import open_checkpoint
+            self._ck, _ = open_checkpoint(self.folder, self.config, {"names": self.names, "gguf": self.gguf})
         return self._ck
 
     def stored_bytes(self):
@@ -142,7 +143,7 @@ def find(spec, checkpoint, given, drafter, shape):
     if given:
         folder = Path(given).expanduser()
         try:
-            companion = Companion(folder, spec.get("names"))
+            companion = Companion(folder, spec.get("names"), spec.get("gguf"))
         except ValueError as error:
             raise ValueError(f"model-template: the draft folder {folder}: {error}") from None
         wrong = problem(companion.config)
@@ -157,5 +158,5 @@ def find(spec, checkpoint, given, drafter, shape):
             raise ValueError(f"model-template: {len(fit)} {model_type} drafters fit the model beside its checkpoint "
                              f"({', '.join(str(f) for f in fit)}): option draft_folder names the one to draft from")
         if fit:
-            return Companion(fit[0], spec.get("names"))
+            return Companion(fit[0], spec.get("names"), spec.get("gguf"))
     return None

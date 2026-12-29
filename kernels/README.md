@@ -26,6 +26,9 @@ with it as a [shipped tuning](#shipped-tunings). Each is checked against its ope
 the best vendor or open library at the same arithmetic (its README names the library; in a run, `crit eval status
 --kernels`).
 
+`crit kernels search "what you see"` finds a kernel in plain words, and [the technique library](../docs/TECHNIQUES.md)
+lists them by symptom beside the inference techniques.
+
 An external engine takes a template into its own code: `crit kernels build ID --tuning FILE` builds it and prints the
 package, which it loads with `crit_kernels.build.load`, and `crit kernels sweep` tunes it without any plugin.
 
@@ -117,6 +120,8 @@ device it suits. A contribution never adds a constant chosen on one GPU; an engi
 until it does.
 A mechanism mined from an engineered kernel is welcome as a core block or a structure ([how the kernels get
 better](#salvage)), with the notice its license asks for where code is adapted.
+A new kernel is accepted with its page and its facts filled in, `TECHNIQUE.md` and `entry.json`
+([what both hold](../inference/README.md#writing-a-technique)).
 [TEMPLATES.md](TEMPLATES.md) is the contract: the folder, kernel.json, knobs in CUDA and Triton code, the core, the
 sweep's bench.
 

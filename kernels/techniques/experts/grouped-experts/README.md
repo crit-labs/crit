@@ -23,6 +23,9 @@ are quantized once per route (a pre-pass) for both.
 **The gate** is the layout's (`Layout.activation`, the module's `ACTIVATIONS`): SiLU, or GELU in its tanh form. The
 declared intermediate (W4A4) is defined for SiLU and refuses another gate.
 
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
+
 ## The arithmetics
 
 | Arithmetic | Takes | Multiplies |

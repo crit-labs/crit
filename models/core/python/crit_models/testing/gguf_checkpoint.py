@@ -161,7 +161,8 @@ def write_gguf(folder, out, arch, quantize=True, dense=(), layout=None):
     hf = {}
     for shard in sorted(folder.glob("*.safetensors")):
         hf.update(load_file(str(shard)))
-    prefix = next(n[:-len("embed_tokens.weight")] for n in hf if n.endswith("embed_tokens.weight"))
+    prefix = next((n[:-len("embed_tokens.weight")] for n in hf if n.endswith("embed_tokens.weight")),
+                  g.PREFIX)   # a companion drafter has no embedding of its own
     layers = c["num_hidden_layers"]
     drafts = 1 if draft and any(n.startswith(draft) for n in hf) else 0
     if drafts and rules.draft is None:
@@ -288,8 +289,9 @@ def write_gguf(folder, out, arch, quantize=True, dense=(), layout=None):
                 if arch in FUSED_GATE_UP:   # stored [experts][2 * inter][hidden] and [experts][hidden][inter]
                     stack = w
                 else:
-                    stack = w if part.endswith("down_proj") or w.shape[1] != c["hidden_size"] else w.transpose(1, 2)
-                    if part.endswith("down_proj") and stack.shape[1] != c["hidden_size"]:
+                    width = c[layout["expert_hidden"]] if layout.get("expert_hidden") else c["hidden_size"]
+                    stack = w if part.endswith("down_proj") or w.shape[1] != width else w.transpose(1, 2)
+                    if part.endswith("down_proj") and stack.shape[1] != width:
                         stack = stack.transpose(1, 2)
                 if part.endswith("gate_up_proj"):
                     inter = stack.shape[1] // 2
@@ -316,7 +318,8 @@ def write_gguf(folder, out, arch, quantize=True, dense=(), layout=None):
             continue
         if not own and base in split_heads:
             spec = split_heads[base]
-            heads, key_rows = size(spec["heads"]), size(spec["rows"])
+            key_rows = size(spec["rows"])   # the heads: the config's, or as many as the matrix has (layers of several)
+            heads = size(spec["heads"]) if "heads" in spec else w.shape[0] // (key_rows + size(spec["values"]))
             kv = w.float().reshape(heads, -1, w.shape[-1])
             key, value = kv[:, :key_rows].transpose(1, 2).contiguous(), kv[:, key_rows:].contiguous()
             back = []

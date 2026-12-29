@@ -226,7 +226,7 @@ def _listed_piece(i, blk_ptr, tab_ptr, tab_width, n_blocks, block_size, lim, PIE
     return pg.to(tl.int64) * PAGE + n % PAGE, nm
 
 
-@triton.jit(do_not_specialize=[])
+@triton.jit(do_not_specialize=["tab_stride", "tab_width", "blk_stride", "n_blocks", "count_all"])
 def _listed_kernel(q_ptr, c_ptr, cs_ptr, tab_ptr, trow_ptr, start_ptr, count_ptr, first_ptr, blk_ptr, po_ptr, pm_ptr,
                    pl_ptr, stride_qt, stride_qh, tab_stride, tab_width, blk_stride, n_blocks, block_size, n_parts,
                    sm_scale, count_all,
@@ -272,7 +272,7 @@ def _listed_kernel(q_ptr, c_ptr, cs_ptr, tab_ptr, trow_ptr, start_ptr, count_ptr
         tl.store(pl_ptr + idx, l_i, mask=live & (vs == 0))
 
 
-@triton.jit(do_not_specialize=[])
+@triton.jit(do_not_specialize=["tab_stride", "tab_width", "blk_stride", "n_blocks", "count_all"])
 def _listed_fused_kernel(q_ptr, c_ptr, cs_ptr, tab_ptr, trow_ptr, start_ptr, count_ptr, first_ptr, blk_ptr, out_ptr,
                          lse_ptr, sink_ptr, stride_qt, stride_qh, tab_stride, tab_width, blk_stride, n_blocks,
                          block_size, n_parts, sm_scale, count_all, stride_ot, stride_oh,

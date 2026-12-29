@@ -495,6 +495,22 @@ def _served_sampling(cases, supported):
     return out
 
 
+def _open(served, variant, log):
+    """The variant served: asked the prompt activations the candidate's configuration asks, by which its plugins settle
+    the options left to them, so the engine as built is the engine measured. A variant whose plugins or options serve
+    other ones, which Core refuses of a candidate, is served again asked none (its facts say which it serves)."""
+    configuration = {"plugins": variant["plugins"],
+                     **({"exactness": variant["exactness"]} if variant.get("exactness") else {})}
+    try:
+        return served.open(configuration=configuration)
+    except Exception as error:
+        if served.expired or isinstance(error, Expired) or "prompt_activations" not in str(error):
+            raise
+        log(f"crit run ablate: {variant['name']} serves other prompt activations than the candidate's configuration "
+            "asks: served again asked none")
+        return served.open(configuration={**configuration, "prompt_activations": None})
+
+
 def _variant(store, run_id, served, variant, cases, smoke, smoke_tests, log, judge=None):
     """One variant served, checked to run the plugins it names, benched and smoke-tested, and with `judge`
     (_quality_terms) its quality texts scored (_quality)."""
@@ -513,10 +529,7 @@ def _variant(store, run_id, served, variant, cases, smoke, smoke_tests, log, jud
     closes = len(served.closes)
     try:
         started = time.perf_counter()
-        # A variant is asked no prompt activations: it measures what other plugins or options serve (its facts say
-        # which), where the candidate's configuration asks its plan's.
-        engine, api, port = served.open(configuration={"plugins": variant["plugins"], "prompt_activations": None, **(
-            {"exactness": variant["exactness"]} if variant.get("exactness") else {})})
+        engine, api, port = _open(served, variant, log)
         load_ms = (time.perf_counter() - started) * 1000
         smoke_module = _import("crit_smoke")
         client = smoke_module.Client(f"http://127.0.0.1:{port}", timeout=min(served.timeout, 120))

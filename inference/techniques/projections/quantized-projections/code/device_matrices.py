@@ -58,8 +58,9 @@ from crit_plugins.device import DECODE_ROWS, device_key
 from crit_plugins.kernels import allows, order
 
 from .int4 import INT4_FORMATS, repack_int4
-from .quantizers import (MX_GROUP, _mx_input, constants, decode_e2m1, from_blocked, mx_values, nvfp4_values,
-                         process_kept, quantized_fp8_rows, quantized_nvfp4_rows, to_blocked)
+from .quantizers import (MX_GROUP, _mx_input, constants, decode_e2m1, from_blocked, mx_values, nvfp4_row_scales,
+                         nvfp4_values, own_scale_nvfp4_rows, process_kept, quantized_fp8_rows, quantized_nvfp4_rows,
+                         to_blocked)
 
 # The folder of the plugin whose plugin.json declares the crit kernels device_nvfp4 loads (decode-gemv, fixed-tile-gemm,
 # mma-rows, pinned-gemm): quantized-projections' plugin.py sets it.
@@ -98,6 +99,8 @@ class Matrix:
     mma = mma_acts = None    # mma-rows' module where its tile takes them, with the activations' name there by phase
     gemv_rows = tile_rows = 0   # the most rows a decode call sends a GEMV before the tile, a prompt call the tile
     pinned = native_gemm = pin_rows = tiles = chunks = prompt_tile = runs = None   # what its prompt GEMM runs with
+    copy = None              # the matrix a weight-only NVFP4 one's prompt rows multiply: its FP8 copy (load's
+                             # prompt_copy), or itself as a W4A4 one (prompt nvfp4: the same codes)
     paths = None
 
     def __init__(self, format, rows, columns, tensors, activations="bf16"):
@@ -120,9 +123,10 @@ class Matrix:
 
 
 # A weight-only NVFP4 matrix's prompt arithmetics (PROMPTS): its values decoded to BF16 with FP32 sums or to FP16 with
-# FP16 sums, or rounded to FP8 rows and multiplied with FP8 activation rows.
+# FP16 sums, or rounded to FP8 rows and multiplied with FP8 activation rows, or its codes as they are with NVFP4
+# activation rows (W4A4, each row under an input scale of its own).
 WEIGHT_ONLY = {"bf16": Arithmetic("bf16"), "fp16_acc": Arithmetic("fp16", sums="fp16"),
-               "fp8": Arithmetic("fp8", weights="fp8_rows")}
+               "fp8": Arithmetic("fp8", weights="fp8_rows"), "nvfp4": Arithmetic("nvfp4")}
 
 
 def operands(format, activations, decode="prompt", prompt="bf16", exact=False):
@@ -147,7 +151,7 @@ def _scalar(tensor, what):
     return float(values[0])
 
 
-PROMPTS = ("bf16", "fp16_acc", "fp8")
+PROMPTS = ("bf16", "fp16_acc", "fp8", "nvfp4")
 GEMMS = ("provider", "fixed_tiles", "pinned", "pinned_cublaslt", "tile", "native", "auto")
 # prompt_gemm auto: crit's prompt GEMMs for every prompt arithmetic (crit runs its own kernels; the providers are
 # yardsticks, prompt_gemm provider or pinned_cublaslt), by the matrix's prompt arithmetic (_auto_kind). Measured on an
@@ -193,7 +197,7 @@ LANE_BYTES = 4 * COUNTERS  # a branch lane's own buffer (crit_plugins.branches):
 
 def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm="provider", gemv="auto",
          decode="prompt", decode_rows=TILE_ROWS, tile_rows="auto", fp8_activations="fp8", mx_activations="bf16",
-         fp8_block_layout="plain"):
+         fp8_block_layout="plain", prompt_copy=False):
     """A Matrix on `device` (the weight's own unless given) from a checkpoint's tensors by role, with the paths its rows
     take (Matrix.paths). By option:
 
@@ -212,7 +216,9 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
 
     activations (ACTIVATIONS): an nvfp4 matrix's, nvfp4 for W4A4 or bf16 for weight only; `prompt` (PROMPTS) is then its
     prompt arithmetic: decoded to BF16 with FP32 sums, to FP16 with FP16 sums, or to FP8 rows against FP8 activation
-    rows. fp8_activations (FP8_ACTIVATIONS), mx_activations (MX_ACTIVATIONS): the same choice for fp8 and mxfp8 ones.
+    rows, or (nvfp4) as stored against NVFP4 activation rows, each under an input scale of its own, on the W4A4 GEMMs. prompt_copy: with fp8 prompts, the matrix's FP8 rows stay on the device beside its codes (a byte a value),
+    and its prompt rows multiply them as an FP8 matrix's do, where they are else decoded at every call.
+    fp8_activations (FP8_ACTIVATIONS), mx_activations (MX_ACTIVATIONS): the same choice for fp8 and mxfp8 ones.
 
     gemm (GEMMS), the prompt GEMM. provider: torch's (cuBLAS, cuBLASLt). native: crit's GEMMs accumulated in the tensor
     cores (_native_plan; 16-bit operands on fixed-tile-gemm's, K split). pinned: those GEMMs in one configuration a
@@ -243,6 +249,7 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
                          f"not {gemv!r}")
     if decode not in DECODES:
         raise ValueError(f"decode rows take {', '.join(DECODES)} activations, not {decode!r}")
+    asked = gemm
     if gemm == "auto":   # crit's prompt GEMM or the provider's, by what the sweep measured (_auto_gemm)
         stored = tensors["qweight" if format in INT4_FORMATS else "weight"]
         gemm = _auto_gemm(_auto_kind(format, activations, prompt, fp8_activations, mx_activations),
@@ -284,7 +291,33 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
     # fixed_tiles multiplies 16-bit operands; an INT4 matrix has crit's one prompt kernel
     if format not in INT4_FORMATS and not (gemm == "fixed_tiles" and m.activations in ("fp8", "nvfp4")):
         m.gemm = gemm
+    if prompt_copy and format == "nvfp4" and m.activations == "bf16" and prompt == "fp8":
+        m.copy = _fp8_copy(m, device, asked, decode_rows)
+    elif format == "nvfp4" and m.activations == "bf16" and prompt == "nvfp4":
+        m.copy = _w4a4(m, tensors["global_scale"], device, asked, decode_rows)
     return _finish(m, device, gemv, decode_rows, tile_rows)
+
+
+def _fp8_copy(m, device, gemm, decode_rows):
+    """A weight-only NVFP4 matrix's FP8 rows (device_nvfp4.decode_fp8, the values a prompt call decodes a chunk at a
+    time) as an FP8 matrix of its own, whose prompt GEMM the matrix's prompt rows take; no decode row reads it."""
+    import torch
+    from . import device_nvfp4
+    t, weight = m.tensors, torch.empty(m.rows, m.columns, dtype=torch.float8_e4m3fn, device=device)
+    device_nvfp4.decode_fp8(t["codes"], t["scale"], t["fp8_factor"], weight, m.modules["rows"])
+    return load({"weight": weight, "scale": t["row_scale"]}, "fp8:channel", device, gemm=gemm, gemv="native",
+                decode_rows=decode_rows, tile_rows=0)
+
+
+def _w4a4(m, global_scale, device, gemm, decode_rows):
+    """A weight-only NVFP4 matrix as a W4A4 one over the same codes, whose prompt GEMM its prompt rows take
+    (_own_scale_rows): its input scale is 1, each row bringing its own; it holds its block scales once more, in the
+    tiled layout."""
+    import torch
+    t = m.tensors
+    return load({"weight": t["codes"], "scale": t["scale"], "global_scale": global_scale,
+                 "input_scale": torch.ones(1)}, "nvfp4", device, activations="nvfp4", gemm=gemm, gemv="native",
+                decode_rows=decode_rows, tile_rows=0)
 
 
 def _bf16(tensors, format, device, activations, prompt):
@@ -478,7 +511,7 @@ def _finish(m, device, gemv, decode_rows, tile_rows):
     elif m.gemm in ("native", "pinned"):
         m.native_gemm = _native_plan(m, device)
         m.pin_rows = PIN_ROWS if m.gemm == "pinned" else None
-        m.chunks = _fp8_chunks(m, device) if m.gemm == "native" and m.prompt == "fp8" else None
+        m.chunks = _fp8_chunks(m, device) if m.gemm == "native" and m.prompt == "fp8" and m.copy is None else None
     if m.format == "int4_zp":
         _int4_prompt_plan(m, device)
     prompt = _prompt_paths(m)
@@ -562,6 +595,10 @@ def _prompt_gemm(m):
     """The path of prompt calls of any length: the matrix's prompt GEMM (GEMMS), by what its rows multiply."""
     way = partial(_path, m, "prompt")
     rows = m.operands["prompt"]
+    if m.copy is not None:   # the copy's GEMM, over the copy
+        path = m.copy.paths["prompt"][-1]
+        return path._replace(arithmetic=path.arithmetic._replace(weights=rows.weights),
+                             run=partial(_own_scale_rows if m.prompt == "nvfp4" else _copy_rows, path.run))
     if m.format == "int4_zp":
         if m.prompt_tile is None:
             return way("torch", _int4_prompt_values)
@@ -589,6 +626,31 @@ def _prompt_gemm(m):
     provider = way("provider", _scaled_fp8 if fp8 else _scaled_nvfp4)
     # pinned: a matrix whose GEMM is not here still keeps each prompt row's bits its own
     return one_row_a_call(provider, "provider, one row a call") if m.gemm.startswith("pinned") else provider
+
+
+def _copy_rows(run, x, m, out_dtype):
+    return run(x, m.copy, out_dtype)
+
+
+def _own_scale_rows(run, x, m, out_dtype):
+    """Prompt rows in NVFP4, each under an input scale of its own (quantizers.nvfp4_row_scales), through the matrix's W4A4
+    GEMM: on crit's, the rows quantized with their scales in one kernel and those in the GEMM's epilogue; else (`run`)
+    rows divided by them before it and its products multiplied by them after."""
+    import torch
+    from crit_plugins.device import prompt_job
+    w, module = m.copy, m.modules["quantize"]
+    p, tokens = w.native_gemm, x.shape[0]
+    if p is None or not p["tiled"] or not getattr(p["module"], "NATIVE_ROW_SCALES", False) or \
+            (p["rows_inverse"] and p["columns"] is None) or not hasattr(module, "quantize_nvfp4_rows") or \
+            x.dtype != torch.bfloat16:
+        scale = nvfp4_row_scales(x)[:, None]
+        return _out(run(x.float() / scale, w, torch.float32) * scale, out_dtype)
+    codes, blocked, row_scale = own_scale_nvfp4_rows(x, module)
+    direct = out_dtype in (None, torch.bfloat16) and getattr(p["module"], "NATIVE_BF16_OUT", False)
+    out = torch.empty(tokens, m.rows, dtype=torch.bfloat16 if direct else torch.float32, device=x.device)
+    p["module"].gemm_native(p["table"], prompt_job(x.device, tokens), m.rows, tokens, codes, blocked, 1.0, out,
+                            int4=False, col_scale=p["columns"], tiled=p["tiled"], row_scale=row_scale)
+    return out if direct else _out(out, out_dtype)
 
 
 def _sixteen_bit_gemm(m, way):
@@ -1080,7 +1142,7 @@ def _auto_kind(format, activations, prompt, fp8_activations, mx_activations):
     (weight-only NVFP4 prompts in fp8: FP8-decoded chunks against FP8 activation rows, on fp8-block-rows' per-channel
     GEMM), or None (weight-only prompts in fp16_acc, FP16 sums no crit kernel computes; INT4 rows, crit's tile)."""
     if format == "nvfp4":
-        return "nvfp4" if activations == "nvfp4" else "bf16" if prompt == "bf16" else \
+        return "nvfp4" if "nvfp4" in (activations, prompt) else "bf16" if prompt == "bf16" else \
             "fp8_decoded" if prompt == "fp8" else None
     if format == "mxfp8":
         return "mx" if mx_activations == "mxfp8" else "bf16"

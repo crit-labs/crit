@@ -242,6 +242,21 @@ class Store:
         """Its memory and files go."""
 
 
+def padding(layout, layers, experts):
+    """[(first, end)] in a store of `layout`'s slots: each bundle's bytes past its layer's own (the layout's `sizes`,
+    {layer: bytes}, where layers' bundles are smaller than the slot; empty without them)."""
+    slot = int(layout["bundle_bytes"])
+    sizes = {int(layer): int(size) for layer, size in (layout.get("sizes") or {}).items()}
+    return [(key * slot + size, (key + 1) * slot) for layer, size in sorted(sizes.items())
+            if size < slot and layer < layers for key in range(layer * experts, (layer + 1) * experts)]
+
+
+def host_bytes(layout, layers, experts):
+    """The host memory a BundleStore of `layout` takes: every bundle's slot but its padding."""
+    return int(layers) * int(experts) * int(layout["bundle_bytes"]) - sum(
+        end - first for first, end in padding(layout, int(layers), int(experts)))
+
+
 class BundleStore(Store):
     """Bundles of every (layer, expert) key in host memory a device reads (crit_plugins.device DEVICE_EXTENSIONS
     "experts:store"): key = layer * experts + expert, bundle_bytes each, in key order, as the experts plugin's layout()
@@ -259,6 +274,9 @@ class BundleStore(Store):
     20 seconds, at the drive's rate, and a store just built is registered where put() left it. Nor does the file
     pass through the page cache on its way out: a store that fills host memory, written through it bundle by
     bundle, left the host its swap to make room in.
+
+    Where the layout gives layers' own bundle sizes (`sizes`: a GGUF's layers in formats of their own), a bundle's bytes
+    past its layer's size take no host memory: their whole pages are the same filler's from the start.
 
     region() -> (host uint8 tensor [keys * bundle_bytes], CUDA uint8 tensor over its device address); address(layer,
     expert) -> a bundle's device address; read(keys, into) copies bundles into a host or device tensor [n][bundle_bytes].
@@ -285,6 +303,8 @@ class BundleStore(Store):
         self.layers, self.experts = int(layers), int(experts)
         self.keys = self.layers * self.experts
         self.size = self.keys * self.bundle_bytes
+        self._padding = padding(self.layout, self.layers, self.experts)
+        self._own = {first // self.bundle_bytes: first % self.bundle_bytes for first, _ in self._padding}
         self.compressed = tuple(self.layout["compressed"]) if "program" in self.layout else ()
         self.device = device
         self.path = Path(path) if path else None
@@ -306,7 +326,12 @@ class BundleStore(Store):
             return
         if self.path is not None:
             _unlink(Path(str(self.path) + ".json"))   # an index names complete bytes only: gone before they change
+        self._map()
+
+    def _map(self):
+        """The store's memory, its padding on the filler before a page of it is written."""
         self._mapping = self._memory.map_anonymous(self.size)
+        self._memory.leave_out(self._mapping, self._padding)
         self._memory.lock(self._mapping)
 
     @staticmethod
@@ -339,8 +364,8 @@ class BundleStore(Store):
         data = bundle.detach().contiguous().cpu().numpy().tobytes() if hasattr(bundle, "numpy") else bytes(bundle)
         if len(data) != self.bundle_bytes:
             raise ValueError(f"a bundle is {self.bundle_bytes} bytes, not {len(data)}")
-        at = self.key(layer, expert) * self.bundle_bytes
-        ctypes.memmove(self._mapping.address + at, data, len(data))
+        key = self.key(layer, expert)
+        ctypes.memmove(self._mapping.address + key * self.bundle_bytes, data, self._own.get(key, len(data)))
 
     def leave(self, keys):
         """Bundles the host is not to hold (a cache's pinned core, layers kept whole on the device). Before the
@@ -384,11 +409,12 @@ class BundleStore(Store):
         return self._from_file(self.key(layer, expert))
 
     def _read_file(self, reads=None, report=True):
-        """A complete store file into the store's memory, the left bundles' whole pages apart (the filler's): direct
+        """A complete store file into the store's memory, the left bundles' and the padding's whole pages apart (the
+        filler's): direct
         reads of READ_PIECE bytes at a queue depth, each landing where it goes. reads: Core's reads to use (the
         store's own by default); report: whether the owner's working() is told how far it is."""
         B = self.bundle_bytes
-        left = self._memory.whole_pages([(key * B, (key + 1) * B) for key in self.left], self.size)
+        left = self._memory.whole_pages([(key * B, (key + 1) * B) for key in self.left] + self._padding, self.size)
         pieces, at = [], 0
         for first, end in left + [(self.size, self.size)]:
             while at < first:   # up to the next left range (or the end), a piece at a time
@@ -412,8 +438,7 @@ class BundleStore(Store):
         if self.path is None or not self.complete or self._mapping is not None or self._registered is not None:
             return False
         from crit_plugins.host import current
-        self._mapping = self._memory.map_anonymous(self.size)
-        self._memory.lock(self._mapping)
+        self._map()
         # reads of its own, made on the engine's thread (Core's host is the engine's): peek() reads the store's
         # beside it, and the owner's working() is not told from the thread
         host = current()
@@ -434,7 +459,6 @@ class BundleStore(Store):
             self._leave_out()
             self._register()
             return
-        memory = self._memory
         if self.path is not None and not self.complete:   # built here: the file a later load reads in
             from crit_plugins.host import write_memory
             report = self.working
@@ -444,8 +468,7 @@ class BundleStore(Store):
             self.complete = True
         stored = self._mapping is None   # a complete file opened without puts: read into memory now
         if stored:
-            self._mapping = memory.map_anonymous(self.size)
-            memory.lock(self._mapping)
+            self._map()
         self._leave_out()                # before the registration, which holds the pages it finds
         if stored:
             self._read_file()

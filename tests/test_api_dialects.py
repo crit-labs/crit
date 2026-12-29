@@ -533,6 +533,24 @@ class ReasoningEffortTests(ThinkingFixture, unittest.TestCase):
         self.assertIn("thinking", json.loads(data)["capabilities"])
 
 
+class NoThinkEffortTests(ThinkingFixture, unittest.TestCase):
+    """A package whose chat template turns thinking off with reasoning_effort no_think, as Hy4.1-flash's does."""
+    extra_capabilities = ("chat-template-kwargs-v1", "chat-template-reasoning-effort-v1", "chat-template-no-think-v1")
+
+    def test_each_dialect_turns_thinking_off(self):
+        off, high = {"reasoning_effort": "no_think"}, {"reasoning_effort": "high"}
+        for path, options, expected in (("/v1/chat/completions", {"reasoning_effort": "none"}, off),
+                                        ("/v1/chat/completions", {"chat_template_kwargs": off}, off),
+                                        ("/v1/chat/completions", {"reasoning_effort": "high"}, high),
+                                        ("/v1/responses", {"reasoning": {"effort": "none"}}, off),
+                                        ("/v1/messages", {"thinking": {"type": "disabled"}}, off),
+                                        ("/api/chat", {"think": False}, off),
+                                        ("/api/chat", {"think": True}, None)):
+            with self.subTest(path=path, options=options):
+                response, sent = self.sent(path, **options)
+                self.assertEqual((response.status, sent), (200, expected))
+
+
 class LenientThinkingTests(ThinkingFixture, unittest.TestCase):
     """crit serve --lenient over a package whose chat template always thinks and reads reasoning_effort: a control or
     variable it cannot apply is ignored and listed, once its value is checked."""

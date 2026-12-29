@@ -406,9 +406,8 @@ def kernels(store, run_id, candidate_id, seconds=None, nvcc=None):
                     for case in cases:
                         body = case_body(case)
                         _request(port, body, served.timeout)   # warmup: graphs and workspaces for this length
-                        offset = now() - time.perf_counter_ns()
+                        stamp = _stamps(now)
                         started, first, last, usage, telemetry = _request(port, body, served.timeout)
-                        stamp = lambda t: offset + round(t * 1e9)   # noqa: E731
                         marks["cases"].append({"id": case["case_id"], "prompt_tokens": usage["prompt_tokens"],
                                                "output_tokens": usage["completion_tokens"],
                                                "rounds": telemetry.get("decode_rounds"),
@@ -428,6 +427,14 @@ def kernels(store, run_id, candidate_id, seconds=None, nvcc=None):
     attempt.finish()
     return {"attempt": result, "report": report.relative_to(root).as_posix(), "available": found["available"],
             **({"reason": found["reason"]} if not found["available"] else {})}
+
+
+def _stamps(now):
+    """stamp(t): a request's time (measure._request, on the clock crit Eval times with) on the tracer's clock, whose
+    nanoseconds now() reads."""
+    from crit_eval.run.clock import now as seconds
+    offset = now() - round(seconds() * 1e9)
+    return lambda t: offset + round(t * 1e9)
 
 
 def _tracer_clock(library, clock="cupti"):

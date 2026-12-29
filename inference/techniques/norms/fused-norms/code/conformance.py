@@ -101,6 +101,14 @@ def against_rows(case, norms, device, dtypes=None):
                        what + " offset 1")
             _close(case, norms.rms_norm(x, None, 1e-6, out_dtype=torch.float32),
                    rows.rms_norm_rows(_lists(x), None, 1e-6), torch.float32, f"rms_norm without a weight {dtype}")
+            shift = g.normal(width, scale=0.5)
+            _close(case, norms.rms_norm(x, w, 1e-6, out_dtype=torch.float32, bias=shift),
+                   rows.rms_norm_rows(_lists(x), _lists(w), 1e-6, bias=_lists(shift)), torch.float32,
+                   f"rms_norm with a bias {dtype} width {width}")
+            residual = r.float().clone()
+            y, _ = norms.rms_norm(x, w, 1e-6, residual=residual, out_dtype=torch.float32, bias=shift)
+            _close(case, y, rows.rms_norm_rows(_lists(residual), _lists(w), 1e-6, bias=_lists(shift)), torch.float32,
+                   f"rms_norm with a residual and a bias {dtype} width {width}")
             residual = r.float().clone()
             y, kept = norms.rms_norm(x, w, 1e-6, residual=residual, out_dtype=torch.float32)
             expected, sums = rows.rms_norm_rows(_lists(x), _lists(w), 1e-6, residual=_lists(r.float()))
@@ -145,6 +153,9 @@ def against_rows(case, norms, device, dtypes=None):
                 _close(case, norms.gated_rms_norm(x, z, w, 1e-6, activation=activation, out_dtype=torch.float32),
                        rows.gated_rms_norm_rows(heads_rows, _flat(z), _lists(w), 1e-6, activation=activation),
                        torch.float32, f"gated_rms_norm {activation} {dtype}")
+            _close(case, norms.gated_rms_norm(x, z, w, 1e-6, out_dtype=torch.float32, first=True),
+                   rows.gated_rms_norm_rows(heads_rows, _flat(z), _lists(w), 1e-6, first=True), torch.float32,
+                   f"gated_rms_norm, the gate first {dtype}")
             _close(case, norms.l2_norm(x, 1e-6, out_dtype=torch.float32), rows.l2_norm_rows(heads_rows, 1e-6),
                    torch.float32, f"l2_norm {dtype} {heads}x{dim}")
         x = g.normal(4, 2 * 384, scale=3.0, dtype=dtype)
@@ -163,6 +174,8 @@ def against_rows(case, norms, device, dtypes=None):
                rows.act_mul_rows(*pairs, "gelu_tanh"), torch.float32, f"gelu_mul tanh interleaved {dtype}")
         _close(case, norms.sigmoid_mul(x[:, 384:], x[:, :384], out_dtype=torch.float32),
                rows.act_mul_rows(halves[0], halves[1], "sigmoid"), torch.float32, f"sigmoid_mul {dtype}")
+        _close(case, norms.relu_square(x, out_dtype=torch.float32), rows.act_mul_rows(_lists(x), _lists(x), "relu"),
+               torch.float32, f"relu_square {dtype}")
         streams = g.normal(5, 4, 320, scale=2.0, dtype=dtype)               # 5 tokens of 4 residual streams
         grouped = g.normal(4, 320, scale=0.3) + 1.0
         _close(case, norms.rms_norm(streams, grouped, 1e-6, offset=1.0, out_dtype=torch.float32),
@@ -231,6 +244,8 @@ def _calls(norms, g, width, heads, dim, rotary, dtype, rows_count=320):
         "rms_norm offset": lambda n: norms.rms_norm(x[:n].clone(), w, 1e-6, offset=1.0, out_dtype=torch.float16),
         "rms_norm residual": lambda n: torch.cat([t.float() for t in norms.rms_norm(
             x[:n].clone(), w, 1e-6, residual=r[:n].clone(), out_dtype=torch.bfloat16)], -1),
+        "rms_norm bias": lambda n: norms.rms_norm(x[:n].clone(), w, 1e-6, residual=r[:n].clone(), bias=w.float(),
+                                                  out_dtype=torch.bfloat16)[0],
         "rms_norm_heads": lambda n: norms.rms_norm_heads(h[:n].clone(), hw, 1e-6, offset=1.0),
         "rms_norm_heads 16-bit weight": lambda n: norms.rms_norm_heads(h[:n].clone(), hw16, 1e-6, offset=1.0),
         "rms_norm 16-bit weight offset": lambda n: norms.rms_norm(x[:n].clone(), w, 1e-6, offset=1.0),
@@ -238,6 +253,8 @@ def _calls(norms, g, width, heads, dim, rotary, dtype, rows_count=320):
                                                        rotary_dim=rotary),
         "rope": lambda n: norms.rope(h[:n].clone(), positions[:n].clone(), freqs, style="interleaved"),
         "gated_rms_norm": lambda n: norms.gated_rms_norm(h[:n].clone(), z[:n].clone(), hw, 1e-6),
+        "gated_rms_norm first": lambda n: norms.gated_rms_norm(h[:n].clone(), z[:n].clone(), hw, 1e-6, first=True),
+        "relu_square": lambda n: norms.relu_square(x[:n].clone()),
         "l2_norm": lambda n: norms.l2_norm(h[:n].clone()),
         "silu_mul": lambda n: norms.silu_mul(gate_up[:n].clone()),
         "gelu_mul": lambda n: norms.gelu_mul(gate_up[:n].clone(), layout="interleaved"),
@@ -327,6 +344,8 @@ def strided(case, norms, device):
         (lambda t: norms.l2_norm(t), q),
         (lambda t: norms.sigmoid_mul(t, gate), q),
         (lambda t: norms.gated_rms_norm(t, gate, w, 1e-6), q),
+        (lambda t: norms.gated_rms_norm(t, gate, w, 1e-6, first=True), q),
+        (lambda t: norms.relu_square(t), q),
     )
     for i, (call, view) in enumerate(pairs):
         if not torch.equal(call(view), call(view.contiguous())):
@@ -402,6 +421,8 @@ def outputs(case, norms, device):
                 lambda: norms.rope(x, positions[:2], freqs),
                 lambda: norms.rope(x, positions, inv_freq(80, 1e4, device)),
                 lambda: norms.gated_rms_norm(x, x[:2], w, 1e-6),
+                lambda: norms.gated_rms_norm(x, x, w, 1e-6, activation="sigmoid", first=True),
+                lambda: norms.rms_norm(x, w, 1e-6, bias=g.normal(32)),
                 # an out whose last dimension is not contiguous
                 lambda: norms.rms_norm(x.view(6, 64), w, 1e-6, out=torch.empty(64, 6, dtype=x.dtype,
                                                                                device=device).t()),

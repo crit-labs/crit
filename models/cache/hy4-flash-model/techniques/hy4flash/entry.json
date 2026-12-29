@@ -1,0 +1,66 @@
+{
+  "schema": "crit-model-technique-v1",
+  "id": "hy4flash",
+  "category": "mixers",
+  "summary": "Hy4.1-flash's own pieces: latent attention over the groups of positions a compressed indexer picks (hy4-indexed-latent-attention), the hashed n-gram memory gated into the residual streams (hy4-engram)",
+  "provides": {
+    "blocks": [
+      "hy4-indexed-latent-attention",
+      "hy4-engram"
+    ]
+  },
+  "source": "hy4flash",
+  "needs_sources": [
+    "template",
+    "indexed_attention",
+    "latent_attention",
+    "ngram_rows"
+  ],
+  "path": "models/cache/hy4-flash-model/techniques/hy4flash/README.md",
+  "code_path": "models/cache/hy4-flash-model/techniques/hy4flash/code",
+  "code_files": [
+    {
+      "path": "models/cache/hy4-flash-model/techniques/hy4flash/code/hy4flash.py",
+      "purpose": "The blocks (BLOCKS)"
+    }
+  ],
+  "reads": {
+    "tensors": [
+      "engram.embedding.weight",
+      "engram.head_offsets",
+      "engram.head_vocab_sizes",
+      "engram.layer_multipliers",
+      "engram.token_map",
+      "indexer.k_norm.weight",
+      "indexer.key_compressor.gate_proj.weight",
+      "indexer.key_compressor.norm.weight",
+      "indexer.key_compressor.position_bias",
+      "indexer.key_compressor.value_proj.weight",
+      "indexer.weights_proj",
+      "indexer.wk",
+      "indexer.wq_b",
+      "key_projs.N",
+      "key_projs.N.bias",
+      "key_value",
+      "key_value.bias",
+      "lookup_norms.weight",
+      "lookup_table",
+      "multi_head_embedding.embedding.weight",
+      "norm_key_query.weight",
+      "stream_scales.weight",
+      "unified_pre_gamma",
+      "value_proj",
+      "value_proj.bias"
+    ],
+    "config": [
+      "compressed_indexer_compress_ratio",
+      "index_head_dim",
+      "index_n_heads",
+      "index_topk",
+      "indexer_types"
+    ],
+    "layout": [
+      "module"
+    ]
+  }
+}

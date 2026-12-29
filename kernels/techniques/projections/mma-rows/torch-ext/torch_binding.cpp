@@ -13,6 +13,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("owns_rows(int m, int n, int k, int weights, int acts, int splits) -> bool");
   ops.def("quantize_fp8_rows(Tensor x, Tensor! q, Tensor! scale) -> ()");
   ops.def("quantize_nvfp4(Tensor x, float input_scale, Tensor! codes, Tensor! scales) -> ()");
+  ops.def("quantize_nvfp4_rows(Tensor x, Tensor! codes, Tensor! scales, Tensor! row_scale) -> ()");
   ops.def("step_values(int weights) -> int");
   ops.def("fp4_mma(Tensor like) -> bool");
   ops.def("fp8_mma(Tensor like) -> bool");
@@ -28,6 +29,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("owns_rows", &owns_rows);
   ops.impl("quantize_fp8_rows", torch::kCUDA, &quantize_fp8_rows);
   ops.impl("quantize_nvfp4", torch::kCUDA, &quantize_nvfp4);
+  ops.impl("quantize_nvfp4_rows", torch::kCUDA, &quantize_nvfp4_rows);
   ops.impl("step_values", &step_values);
   ops.impl("fp4_mma", torch::kCUDA, &fp4_mma);
   ops.impl("fp8_mma", torch::kCUDA, &fp8_mma);

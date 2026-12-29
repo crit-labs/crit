@@ -16,11 +16,21 @@ run in its absorbed form: the query's first part is multiplied into the latent s
 slot attends the cached rows with latent=R and returns each head's mix of latents, and V_h maps it to the head's
 values; no key or value per head is ever stored. The layers keep no KV in the model's pools: one pool of keys
 only, a row [R + P] a position (`pools`). The per-head maps U_h and V_h are plain matrices (the checkpoint's
-kv_b_proj, 16-bit or FP32), multiplied a token at a time for one-token rows and a chunk at a time for a prompt
-chunk, so a decode row's bits are its own. Rotary pairs are interleaved where the config says so
+kv_b_proj, 16-bit or FP32; a GPU holds BF16 ones as stored), multiplied a token at a time for one-token rows and
+a chunk at a time for a prompt chunk, so a decode row's bits are its own. Rotary pairs are interleaved where the config says so
 (rope_interleave; the spec's `interleave` renames the key), and the scale is (N + P) ** -0.5, times the squared
 YaRN magnitude scale where the config's rope parameters give mscale_all_dim. Config: kv_lora_rank,
 qk_rope_head_dim, qk_nope_head_dim, v_head_dim, q_lora_rank (none: one q_proj).
+
+A checkpoint may add to it:
+
+- **a sliding window** (the layer kind `sliding_attention`, or the spec's `window`): its layers keep a pool of their own,
+  a ring of the window
+- **heads of the layer kind's own** (the spec's `heads`: the config key that counts them)
+- **attention sinks** (where the layer stores `sinks`): one logit a head in the softmax, without a value
+- **an output gate** (the spec's `output_gate: sigmoid`): the heads' outputs times `sigmoid(gate_proj(h))` ahead of o_proj
+
+The rotary table is the layer type's where the config keys its rope by layer type.
 
 ## Use it
 

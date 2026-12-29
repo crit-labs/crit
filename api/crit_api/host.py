@@ -1,7 +1,7 @@
 """Resident host with bounded request isolation and exclusive model lifecycle work."""
 import time
 
-BEGAN = time.monotonic()   # the host's start, before its imports: a load's start counts the process's seconds from here
+BEGAN = time.monotonic()   # the host's start, on the system's clock: crit_core.clock is not importable yet
 
 import json   # noqa: E402 - after the clock
 from pathlib import Path   # noqa: E402
@@ -25,7 +25,7 @@ from crit_api.logprobs import RESPONDING, response_bytes
 from crit_api.models import ModelContext, ModelPool
 from crit_api.stream import StreamWriter
 from crit_api.options import MAX_CHAT_RECORD
-from crit_core import engine as core_engine
+from crit_core import clock, engine as core_engine
 from crit_core.engine import full_speed
 from crit_plugins.memory import of as memory_of
 from crit_core.serving import (CONCURRENT_CAPABILITY, CONFIG_CAPABILITY, LOGPROBS_CAPABILITY, SCORE_CAPABILITY, STREAM_CAPABILITY,
@@ -218,12 +218,12 @@ class Host:
         # configuration (an ablation's variant): the engine is closed and built again; the model's pool, its mapped
         # files and device weights, stays.
         closing = self.engine is not None
-        made_room = time.monotonic()
+        made_room = clock.now()
         self.detach()
-        closed = time.monotonic()
+        closed = clock.now()
         close_seconds = closed - made_room if closing else None
         # The process's own start counts toward its first load only: a later load in this host starts with it running.
-        process = closed - BEGAN if self.loads == 0 and self.closes == 0 else None
+        process = time.monotonic() - BEGAN if self.loads == 0 and self.closes == 0 else None
         model_id = digest(spec['model_manifest'])
         free_seconds = None
         if self.pool.model_id is not None and self.pool.model_id != model_id:
@@ -236,8 +236,8 @@ class Host:
             except BaseException:
                 self.blocked = True
                 raise
-            free_seconds = time.monotonic() - closed
-        began = time.monotonic()
+            free_seconds = clock.now() - closed
+        began = clock.now()
         if model_id not in self.pools:
             self.pools[model_id] = ModelPool(self.root / 'models' / model_id, self.host_limit, self.device_limit)
         self.pool = self.pools[model_id]
@@ -248,7 +248,7 @@ class Host:
                        native_files='chat-model-file-v1' in spec.get('capabilities', []),
                        verify=bool(spec.get('verify_model')),
                        progress=lambda value: self.status("loading_model", progress=value))
-        files = time.monotonic() - began
+        files = clock.now() - began
         def loading(state, **extra):
             self.status(state, model_reused=not loaded, model_bytes=self.pool.host_bytes,
                         model_device_bytes=self.pool.device_bytes, **extra)
@@ -301,7 +301,7 @@ class Host:
                 self.detach()  # close the constructed engine and its context before rejecting
                 raise ValueError(problem)
         self.identity, self.limits, self.configuration = identity, spec.get("limits", {}), spec.get("configuration")
-        self.start = start_report(process, files, time.monotonic() - began - files, self.engine, not loaded,
+        self.start = start_report(process, files, clock.now() - began - files, self.engine, not loaded,
                                   close_seconds, free_seconds)
         self.loads += 1
         self.status("ready")

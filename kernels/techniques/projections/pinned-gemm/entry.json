@@ -1,0 +1,50 @@
+{
+  "id": "pinned-gemm",
+  "category": "projections",
+  "summary": "cuBLASLt pinned to one algorithm a shape, so that a prompt row does not depend on the row count",
+  "agent_guidance": {
+    "use_when": "cuBLASLt already multiplies the prompts and rows must keep their bits when prompts are padded, cut or shared",
+    "avoid_when": "The last digits may vary, or prompt rows must equal decode rows",
+    "provides": [
+      "A choice of algorithm by shape and format, without timing",
+      "Calls with that algorithm at any row count"
+    ],
+    "engine_supplies": [
+      "Shapes and operands in cuBLASLt's layouts",
+      "The library version the framework loaded"
+    ],
+    "preserve": [
+      "No split of the inputs and no reduction scheme",
+      "A new choice after a library update"
+    ],
+    "adapt": [
+      "When shapes are chosen: at load or at first use"
+    ]
+  },
+  "symptoms": [
+    "output-varies"
+  ],
+  "sources": [
+    {
+      "title": "cuBLAS documentation",
+      "url": "https://docs.nvidia.com/cuda/cublas/",
+      "for": "cuBLASLt and its algorithm queries"
+    },
+    {
+      "title": "Defeating Nondeterminism in LLM Inference",
+      "url": "https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/",
+      "for": "why the row count changes results"
+    }
+  ],
+  "own_work": "the rule that picks an algorithm",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, CUDA C++ host code, cuBLASLt",
+    "model": "Matrices in a format cuBLASLt multiplies",
+    "workload": "Prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "A row's bits at many row counts, for each format",
+    "performance": "RTX 5090: level with the library's own choice for BF16 and NVFP4 with BF16 results, within 18% either way elsewhere"
+  }
+}

@@ -47,6 +47,7 @@ the same rules and reports what it finds ([serving check](RUN_RECORDS.md#serving
 - **Held by:**
   - [tests/test_systems.py](../tests/test_systems.py): code that imports code by its path
   - [inference/core/python/crit_plugins/assemble.py](../inference/core/python/crit_plugins/assemble.py): the loader refuses a selection with an unfilled, doubled or undeclared slot, and a model plugin that never called a computing slot
+  - [tests/test_interface.py](../tests/test_interface.py): an engine whose plugins call Core as an earlier crit was called is refused before it loads, and the library's own are not
   - [tests/test_core_layering.py](../tests/test_core_layering.py): Core imports nothing above it and names no plugin of the library
   - [tests/test_plugins.py](../tests/test_plugins.py): the loader's refusals
 - **Exceptions:**

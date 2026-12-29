@@ -7,8 +7,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-# act(): 0 silu, 1 gelu (erf), 2 gelu_tanh, 3 sigmoid, 4 none (the value itself).
-SILU, GELU, GELU_TANH, SIGMOID, IDENTITY = 0, 1, 2, 3, 4
+# act(): 0 silu, 1 gelu (erf), 2 gelu_tanh, 3 sigmoid, 4 none (the value itself), 5 relu.
+SILU, GELU, GELU_TANH, SIGMOID, IDENTITY, RELU = 0, 1, 2, 3, 4, 5
 
 
 @triton.jit
@@ -30,6 +30,8 @@ def act(g, ACT: tl.constexpr):
         out = g * sigmoid(2.0 * inner)
     elif ACT == 3:
         out = sigmoid(g)
+    elif ACT == 5:
+        out = tl.where(g > 0.0, g, 0.0)
     else:
         out = g
     return out

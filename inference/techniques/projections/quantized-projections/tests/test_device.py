@@ -896,6 +896,105 @@ class DraftEncodingTests(PluginTestCase):
             x = self.torch.randn(n, 96, generator=self.torch.Generator().manual_seed(n)).to(self.where).to(w.dtype)
             self.assertEqual(tuple(plugin.matmul(x, odd, prompt=long_call(x, plugin)).shape), (n, 40))
 
+    def test_stored_fp8_matrices_are_held_in_nvfp4_for_the_roles_fp8_nvfp4_names(self):
+        torch = self.torch
+        w = torch.randn(48, 128, generator=torch.Generator().manual_seed(7)).to(self.where).to(torch.bfloat16)
+        fp8 = self.reencoding.reencode({"weight": w}, "bf16", "fp8")
+        w4a4 = dict(self.reencoding.reencode({"weight": w}, "bf16", "nvfp4")[0], input_scale=torch.tensor(64.0))
+
+        def held(prompt="nvfp4", **options):
+            plugin = self.assemble(options={"prompt": prompt, **options})["projections"]
+            plugin.load(dict(w4a4), "nvfp4", role="gate_up")
+            return plugin, {role: plugin.load(dict(fp8[0]), fp8[1], role=role) for role in ("down", "o", "router", "head")}
+        formats = lambda found: {role: m.format.split(":")[0] for role, m in found.items()}
+        every = {"down": "fp8", "o": "fp8", "router": "fp8", "head": "fp8"}
+        plugin, found = held()
+        self.assertEqual((formats(found), "fp8_encoding" in plugin.facts()), (every, False))
+        plugin, found = held(fp8_nvfp4="all")   # not the head, nor what trunk_keep names
+        self.assertEqual(formats(found), {**every, "down": "nvfp4", "o": "nvfp4"})
+        plugin, found = held(fp8_nvfp4="down,head")
+        self.assertEqual(formats(found), {**every, "down": "nvfp4", "head": "nvfp4"})
+        facts = plugin.facts()
+        self.assertEqual((facts["fp8_encoding"]["matrices"], facts["fp8_encoding"]["roles"]), (2, ["down", "head"]))
+        self.assertEqual(plugin.decode_arithmetic("nvfp4"), "nvfp4")   # the stored W4A4 matrix's
+        self.assertEqual(facts["prompt_activations"], {"fp8": "stored", "nvfp4": "stored"})   # all NVFP4 rows alike
+        self.assertEqual(plugin.held_bytes(fp8[1], 48, 128, 48 * 132, "o"), 48 * 132)
+        self.assertLess(plugin.held_bytes(fp8[1], 48, 128, 48 * 132, "down"), 48 * 132)
+        codes = self.reencoding.reencode(dict(fp8[0]), fp8[1], "nvfp4")[0]
+        self.assertTrue(torch.equal(found["down"].tensors["codes"].view(torch.uint8), codes["weight"].view(torch.uint8)))
+        x = torch.randn(40, 128, generator=torch.Generator().manual_seed(8)).to(self.where).to(w.dtype)
+        exact = x.float() @ w.float().T
+        for prompt in (False, True):
+            got = plugin.matmul(x[:4] if not prompt else x, found["down"], torch.float32, prompt=prompt)
+            want = exact[:4] if not prompt else exact
+            self.assertLess(float((got - want).norm() / want.norm()), 0.3)
+        for prompt, by_role in (("fp8", None), ("bf16", {"down": "bf16"})):   # FP8 rows are what an FP8 matrix stores
+            facts = held(prompt, fp8_nvfp4="down")[0].facts()
+            self.assertEqual(facts["prompt_activations"].get("nvfp4_by_role"), by_role)
+
+    def test_prompt_copy_multiplies_prompt_rows_by_the_fp8_rows_a_call_decodes(self):
+        # prompt_copy: the FP8 rows of a weight-only NVFP4 matrix, kept beside its codes; decode rows' bits stay, and
+        # prompt rows multiply the same values (another GEMM may sum them in another order)
+        torch, w = self.torch, self.weight().to(self.where)
+        found = {}
+        for copied in (False, True):
+            plugin = self.assemble(options={"trunk": "nvfp4", "prompt": "fp8", "prompt_copy": copied})["projections"]
+            m = plugin.load({"weight": w[:32]}, "bf16", role="down")
+            draft = plugin.load({"weight": w[:32]}, "bf16", role="fc", encode="nvfp4")
+            self.assertEqual((m.copy is not None, draft.copy), (copied, None))
+            facts = plugin.facts()
+            self.assertEqual(facts.get("prompt_copies"), {"matrices": 1, "bytes": 32 * 100} if copied else None)
+            self.assertEqual(facts["prompt_activations"]["nvfp4"], "fp8")
+            self.assertEqual(facts["prompt_arithmetic"]["nvfp4"]["weights"], "fp8_rows")
+            self.assertEqual(plugin.held_bytes("bf16", 32, 96, 32 * 96 * 2, "down"),
+                             32 * 96 // 2 + 32 * 96 // 16 + 4 + (32 * 100 if copied else 0))
+            x = [torch.randn(n, 96, generator=torch.Generator().manual_seed(n)).to(self.where).to(w.dtype)
+                 for n in (3, 40, 300)]
+            found[copied] = [plugin.matmul(x[0], m, prompt=False), *(plugin.matmul(v, m, torch.float32, prompt=True)
+                                                                     for v in x)]
+        self.assertTrue(torch.equal(found[False][0], found[True][0]))
+        for a, b in zip(found[False][1:], found[True][1:]):
+            self.assertLess(float((a - b).abs().max() / a.abs().max()), 1e-5)
+
+    def test_prompt_nvfp4_multiplies_the_codes_with_nvfp4_rows_under_their_own_scales(self):
+        # prompt nvfp4: W4A4 prompts of a matrix without an input scale. Decode rows' bits stay; a prompt row's product
+        # is its own NVFP4 values' with the matrix's, whatever its magnitude and the rows beside it
+        import importlib
+        torch, quantizers = self.torch, importlib.import_module(self.matrices.__package__ + ".quantizers")
+        w = torch.randn(48, 128, generator=torch.Generator().manual_seed(5)).to(self.where).to(torch.bfloat16)
+        x = torch.randn(300, 128, generator=torch.Generator().manual_seed(6)).to(self.where)
+        x = (x * torch.logspace(-4, 4, 300, device=self.where)[:, None]).to(torch.bfloat16)
+        x[7] = 0
+        found = {}
+        for prompt in ("fp8", "nvfp4"):
+            plugin = self.assemble(options={"trunk": "nvfp4", "prompt": prompt})["projections"]
+            m = plugin.load({"weight": w}, "bf16", role="down")
+            found[prompt] = plugin.matmul(x[:3], m, prompt=False)
+            facts = plugin.facts()
+        self.assertTrue(torch.equal(found["fp8"], found["nvfp4"]))
+        self.assertEqual(facts["prompt_activations"]["nvfp4"], "stored")
+        self.assertEqual(facts["prompt_arithmetic"]["nvfp4"],
+                         {"weights": "exact", "activations": "nvfp4", "sums": "fp32"})
+        self.assertNotIn("prompt_copies", facts)
+        self.assertEqual(plugin.held_bytes("bf16", 48, 128, 48 * 128 * 2, "down"), 48 * 128 // 2 + 48 * 128 // 8 + 4)
+        values = plugin.matmul(torch.eye(128, device=self.where, dtype=torch.bfloat16)[:64], m, torch.float32,
+                               prompt=False), plugin.matmul(
+            torch.eye(128, device=self.where, dtype=torch.bfloat16)[64:], m, torch.float32, prompt=False)
+        module = m.modules["quantize"]
+        if hasattr(module, "quantize_nvfp4_rows"):   # the kernel's own codes: a block scale on a tie may round otherwise
+            codes, blocked, scale = quantizers.own_scale_nvfp4_rows(x, module)
+            blocks = quantizers.from_blocked(blocked.view(torch.float8_e4m3fn), 300, 8).float()[..., None]
+            rows = (quantizers.decode_e2m1(codes).view(300, 8, 16) * blocks).view(300, 128) * scale[:, None]
+        else:
+            scale = quantizers.nvfp4_row_scales(x)[:, None]
+            rows = quantizers.nvfp4_values(x.float() / scale, 1.0) * scale
+        self.assertLess(float(((rows - x.float()).abs().amax(1) / (x.float().abs().amax(1) + 1e-30)).max()), 0.2)
+        want = rows.double() @ torch.cat(values).double()
+        for dtype in (torch.float32, None):
+            y = plugin.matmul(x, m, dtype, prompt=True).double()
+            self.assertLess(float(((y - want).abs().amax(1) / (want.abs().amax(1) + 1e-30)).max()), 0.005)
+            self.assertFalse(bool(y[7].any()))
+
     def test_grouped_epilogues_give_the_separate_calls_bits(self):
         """projections:fused on the FP8 dot GEMV, the epilogues over a matrix's row parts: a gate|up product's gated
         product (act_mul), a mix's gated stream sum (stream_sum, asked with its streams) and a b|a product's decay and

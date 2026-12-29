@@ -1,0 +1,268 @@
+{
+ "schema": "crit-model-layout-v1",
+ "gguf": {
+  "hy_v4_flash": {
+   "parts": {
+    "attn_sinks.weight": "self_attn.sinks",
+    "attn_gate": "self_attn.gate_proj",
+    "attn_q_a": "self_attn.q_a_proj",
+    "attn_q_a_norm": "self_attn.q_a_layernorm",
+    "attn_q_b": "self_attn.q_b_proj",
+    "attn_kv_a_mqa": "self_attn.kv_a_proj_with_mqa",
+    "attn_kv_a_norm": "self_attn.kv_a_layernorm",
+    "post_attention_norm": "post_self_attn_layernorm",
+    "post_ffw_norm": "post_mlp_layernorm",
+    "hc_attn_fn.weight": "hc_attn_fn",
+    "hc_attn_base.weight": "hc_attn_base",
+    "hc_attn_scale.weight": "hc_attn_scale",
+    "hc_ffn_fn.weight": "hc_ffn_fn",
+    "hc_ffn_base.weight": "hc_ffn_base",
+    "hc_ffn_scale.weight": "hc_ffn_scale",
+    "indexer.attn_q_b": "self_attn.indexer.wq_b",
+    "indexer.attn_k": "self_attn.indexer.wk",
+    "indexer.k_norm": "self_attn.indexer.k_norm",
+    "indexer.proj": "self_attn.indexer.weights_proj",
+    "indexer_compressor_ape.weight": "self_attn.indexer.key_compressor.position_bias",
+    "indexer_compressor_gate": "self_attn.indexer.key_compressor.gate_proj",
+    "indexer_compressor_value": "self_attn.indexer.key_compressor.value_proj",
+    "indexer_compressor_norm": "self_attn.indexer.key_compressor.norm",
+    "ffn_routed_down": "mlp.pre_expert_proj",
+    "ffn_routed_up": "mlp.post_expert_proj",
+    "ffn_gate_shexp": "mlp.shared_experts.gate_proj",
+    "ffn_up_shexp": "mlp.shared_experts.up_proj",
+    "ffn_down_shexp": "mlp.shared_experts.down_proj",
+    "exp_probs_b.bias": "mlp.gate.e_score_correction_bias",
+    "engram_kv": "engram_layer.key_value",
+    "engram_kv_b.weight": "engram_layer.key_value.bias",
+    "engram_gate": "engram_layer.norm_key_query",
+    "engram_hc_scale": "engram_layer.stream_scales",
+    "engram_lookup_norm": "engram_layer.lookup_norms",
+    "engram_pre_gamma.weight": "engram_layer.unified_pre_gamma"
+   },
+   "outside": {
+    "output_hc_fn.weight": "model.hc_head_fn",
+    "output_hc_base.weight": "model.hc_head_base",
+    "output_hc_scale.weight": "model.hc_head_scale",
+    "per_layer_token_embd.weight": "model.engram.embedding.weight"
+   },
+   "constants": {
+    ".ple.layer_multipliers": "model.engram.layer_multipliers",
+    ".ple.head_offsets": "model.engram.head_offsets",
+    ".ple.head_vocab_sizes": "model.engram.head_vocab_sizes",
+    ".engram.token_map": "model.engram.token_map"
+   },
+   "transforms": {
+    "split-heads": {
+     "self_attn.kv_b_proj": {
+      "parts": [
+       "attn_k_b",
+       "attn_v_b"
+      ],
+      "rows": "qk_nope_head_dim",
+      "values": "v_head_dim"
+     }
+    }
+   }
+  }
+ },
+ "names": [
+  [
+   "\\.hc_attn_layer\\.hc_pre\\.hc_",
+   ".hc_attn_"
+  ],
+  [
+   "\\.hc_mlp_layer\\.hc_pre\\.hc_",
+   ".hc_ffn_"
+  ],
+  [
+   "\\.hc_head\\.hc_head_",
+   ".hc_head_"
+  ],
+  [
+   "\\.self_attn\\.learnable_sink_param$",
+   ".self_attn.sinks"
+  ],
+  [
+   "\\.self_attn\\.linear_gate\\.",
+   ".self_attn.gate_proj."
+  ],
+  [
+   "\\.self_attn\\.post_proj_norm\\.",
+   ".post_self_attn_layernorm."
+  ],
+  [
+   "\\.mlp\\.(post_fc2_norm|combine_output_norm)\\.",
+   ".post_mlp_layernorm."
+  ],
+  [
+   "\\.mlp\\.routed_expert_down_proj\\.",
+   ".mlp.pre_expert_proj."
+  ],
+  [
+   "\\.mlp\\.routed_expert_up_proj\\.",
+   ".mlp.post_expert_proj."
+  ],
+  [
+   "\\.compressed_indexer\\.query_projection\\.",
+   ".indexer.wq_b."
+  ],
+  [
+   "\\.compressed_indexer\\.head_weight_projection\\.",
+   ".indexer.weights_proj."
+  ],
+  [
+   "\\.compressed_indexer\\.token_key_projection\\.",
+   ".indexer.wk."
+  ],
+  [
+   "\\.compressed_indexer\\.token_key_norm\\.",
+   ".indexer.k_norm."
+  ],
+  [
+   "\\.compressed_indexer\\.intra_group_ape$",
+   ".indexer.key_compressor.position_bias"
+  ],
+  [
+   "\\.compressed_indexer\\.key_gate_projection\\.",
+   ".indexer.key_compressor.gate_proj."
+  ],
+  [
+   "\\.compressed_indexer\\.key_value_projection\\.",
+   ".indexer.key_compressor.value_proj."
+  ],
+  [
+   "\\.compressed_indexer\\.key_norm\\.",
+   ".indexer.key_compressor.norm."
+  ]
+ ],
+ "norm_offset": 0.0,
+ "defaults": {
+  "scoring_func": "sigmoid",
+  "norm_topk_prob": true,
+  "rope_interleave": true,
+  "hc_mult": 4,
+  "hc_eps": 1e-06,
+  "engram_max_ngram_size": 3,
+  "engram_n_head_per_ngram": 8,
+  "engram_n_embed_per_ngram": 768,
+  "engram_seed": 0
+ },
+ "expert_clamp": "swiglu_limit",
+ "expert_hidden": "routed_expert_hidden_size",
+ "residual": {
+  "block": "hyper-streams",
+  "join": "independent",
+  "magnitude": "hc_magnitude",
+  "after": [
+   "post_self_attn_layernorm",
+   "post_mlp_layernorm"
+  ]
+ },
+ "before": [
+  {
+   "block": "hy4-engram",
+   "prefix": "engram_layer.",
+   "layers": "engram_layer_ids"
+  }
+ ],
+ "mixers": {
+  "deepseek_sparse_attention": {
+   "block": "hy4-indexed-latent-attention",
+   "prefix": "self_attn.",
+   "output_gate": "sigmoid"
+  },
+  "sliding_attention": {
+   "block": "latent-attention",
+   "prefix": "self_attn.",
+   "output_gate": "sigmoid",
+   "heads": "swa_num_attention_heads"
+  }
+ },
+ "ffn": {
+  "block": "auto",
+  "prefix": "mlp."
+ },
+ "unread": [
+  {
+   "names": "^(model\\.)?(vit|visual)\\.",
+   "reason": "the image and video encoder: this engine serves text"
+  },
+  {
+   "names": "^(model\\.)?dfly",
+   "reason": "the release's DFly drafter, which drafts from a folder of its own (the layout's draft)"
+  }
+ ],
+ "draft": {
+  "block": "hy4-dfly",
+  "companion": "hy_v4_dfly",
+  "names": [
+   [
+    "^model\\.dfly_layers\\.(\\d+)\\.",
+    "model.layers.\\1."
+   ],
+   [
+    "^model\\.dfly_layers\\.final_norm\\.",
+    "model.norm."
+   ],
+   [
+    "^model\\.dfly_layers\\.",
+    ""
+   ],
+   [
+    "\\.self_attn\\.learnable_sink_param$",
+    ".self_attn.sinks"
+   ],
+   [
+    "\\.self_attn\\.linear_gate\\.",
+    ".self_attn.gate_proj."
+   ],
+   [
+    "\\.self_attn\\.post_proj_norm\\.",
+    ".post_self_attn_layernorm."
+   ]
+  ],
+  "gguf": {
+   "hy_v4_next_dfly": {
+    "parts": {
+     "attn_sinks.weight": "self_attn.sinks",
+     "attn_gate": "self_attn.gate_proj",
+     "attn_q_a": "self_attn.q_a_proj",
+     "attn_q_a_norm": "self_attn.q_a_layernorm",
+     "attn_q_b": "self_attn.q_b_proj",
+     "attn_kv_a_mqa": "self_attn.kv_a_proj_with_mqa",
+     "attn_kv_a_norm": "self_attn.kv_a_layernorm",
+     "post_attention_norm": "post_self_attn_layernorm"
+    },
+    "outside": {
+     "dfly_fusion_eh.weight": "mtp_fusion.eh_proj.weight",
+     "dfly_fusion_enorm.weight": "mtp_fusion.enorm.weight",
+     "dfly_fusion_hnorm.weight": "mtp_fusion.hnorm.weight",
+     "dfly_fusion_gate.weight": "mtp_fusion.gate",
+     "dfly_fusion_gate1.weight": "mtp_fusion.gate1",
+     "dfly_fusion_gate2.weight": "mtp_fusion.gate2",
+     "dfly_correction_hnorm.weight": "logit_correction.hidden_norm.weight",
+     "dfly_correction_enorm.weight": "logit_correction.embed_norm.weight",
+     "dfly_correction_gate.weight": "logit_correction.gate_proj.weight",
+     "dfly_correction_up.weight": "logit_correction.up_proj.weight",
+     "dfly_correction_down.weight": "logit_correction.down_proj.weight",
+     "dfly_correction_out.weight": "logit_correction.out_proj.weight",
+     "dfly_correction_scale.weight": "logit_correction.slot_scale",
+     "dfly_confidence.weight": "confidence_head.proj.weight",
+     "dfly_confidence.bias": "confidence_head.proj.bias"
+    },
+    "transforms": {
+     "split-heads": {
+      "self_attn.kv_b_proj": {
+       "parts": [
+        "attn_k_b",
+        "attn_v_b"
+       ],
+       "rows": "qk_nope_head_dim",
+       "values": "v_head_dim"
+      }
+     }
+    }
+   }
+  }
+ }
+}

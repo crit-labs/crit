@@ -13,7 +13,7 @@ import tempfile
 
 from crit.records import digest, inventory, number, read_json, safe_path
 
-from .routes import model_id
+from .routes import CONFIGURATION, DRAFT_FOLDER, model_id
 
 LIMITS = ("kv_tokens", "vram_headroom_bytes", "ram_headroom_bytes")
 
@@ -71,6 +71,37 @@ def from_candidate(workspace, run_id, candidate_id=None):
                         "package_sha256": digest(manifest), "configuration_sha256": digest(candidate["configuration"]),
                         "model_manifest_sha256": digest(rows),
                         **({"derived_from": derived} if derived else {})})
+
+
+def named_drafters(configuration):
+    """The companion drafter folders a configuration's plugin options name (draft_folder)."""
+    options = (configuration.get("plugins") or {}).get("options") or {}
+    return sorted({values[DRAFT_FOLDER] for values in options.values()
+                   if isinstance(values, dict) and values.get(DRAFT_FOLDER)})
+
+
+def drafters(package, folder=None):
+    """The drafter records of a route made from `package`: the companion drafter its configuration names (a plugin's
+    option draft_folder), read from `folder` where one is given, else where the configuration has it. The package keeps
+    the folder it was measured with, so its digest does not change; the route loads the recorded one (given_drafters).
+    `folder` is refused when its config and weights are not those of the configuration's folder, while that exists."""
+    named = named_drafters(read_json(Path(package) / CONFIGURATION))
+    if folder is None:
+        return [{"path": path} for path in named[:1]]
+    folder = Path(folder).expanduser().resolve()
+    if not named:
+        raise ValueError(f"{package} drafts with no companion drafter (no plugin option {DRAFT_FOLDER}), so it takes "
+                         "none")
+    from crit_core.model import open_model
+    if not folder.is_dir() or open_model(folder).json("config.json") is None:
+        raise ValueError(f"{folder} is no drafter folder: it holds no config.json")
+
+    def held(path):
+        return {row["path"]: row["sha256"] for row in inventory(path)
+                if row["path"] == "config.json" or row["path"].endswith(".safetensors")}
+    if Path(named[0]).is_dir() and held(folder) != held(named[0]):
+        raise ValueError(f"{folder} is another drafter than the one the package was measured with, {named[0]}")
+    return [{"path": str(folder)}]
 
 
 @contextlib.contextmanager

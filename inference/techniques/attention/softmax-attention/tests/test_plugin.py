@@ -176,6 +176,31 @@ class SoftmaxAttentionTests(PluginTestCase):
         self.assertEqual(calls, [("16-bit", 0, False)])
         self.assertEqual(form.facts()["prompt_precision_pools"]["int8 d64"], "FP8 P V needs FP8 tensor cores")
 
+    def test_stored_fp8_codes_as_they_are_where_a_chunk_brings_no_fresh_rows(self):
+        import types
+        import torch
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        kernels.use_quality_mode("speed")
+        form = self.assemble(USE, options={"prompt_precision": "fp8-fp8"})["attention"].device_form
+        self.assertRegex(form.facts()["prompt_precision"], "through paged-kv-attention's cuda-low-prefill")
+        real, calls = form.kernels, []
+
+        class Stand(types.SimpleNamespace):
+            def __getattr__(self, name):
+                return getattr(real, name)
+        form.kernels = Stand(low_prompt=lambda *a: None, cuda_prompt=lambda *a: False,
+                             prefill_low=lambda *a, **kw: calls.append((kw["qk"], kw["pv"], kw["group"])),
+                             prefill=lambda *a, **kw: calls.append("16-bit"))
+        pages = tuple(torch.zeros(1) for _ in range(4))
+        pool = types.SimpleNamespace(head_dim=128, value_dim=128, dtype="fp8:row", page=16, layers={0: 0},
+                                     layer_pages=lambda layer: pages)
+        q = torch.zeros(4, 2, 128, dtype=torch.bfloat16)
+        form._chunk(0, q, pool, None, 0, 0.1, torch.empty_like(q), None, None)
+        form._chunk(0, q, pool, None, 0, 0.1, torch.empty_like(q), None, (q, q))
+        self.assertEqual(calls, [("fp8", "fp8", 64), "16-bit"])
+        self.assertEqual(form.facts()["prompt_precision_pools"], {"fp8:row d128": "cuda-low-prefill"})
+
     def test_its_facts_say_how_this_gpu_reads_wide_windows(self):
         attention = self.assemble(USE)["attention"]
         facts = attention.facts()

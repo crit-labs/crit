@@ -40,6 +40,9 @@ too, so a row's arithmetic is one whatever shares its step. Config keys (the spe
 indexer_n_heads, indexer_kv_heads (1), indexer_head_dim, indexer_budget, indexer_compress_ratio; the spec's
 `indexer` is the indexer's tensor prefix under the attention's (indexer.).
 
+A technique over this one may set `keeps_own`: a token then always reads its own block, also where the token completes
+it, and scores the blocks before it alone.
+
 ## Use it
 
 A layout names it as a mixer, an FFN or a `before` block (`indexed-attention`); the model plugin mounts [code/indexed_attention.py](code/indexed_attention.py) as its source `indexed_attention`, beside the sources it imports (attention). What it reads is in [entry.json](entry.json) (`reads`): the tensors after the block's prefix and the config keys, as its code names them.

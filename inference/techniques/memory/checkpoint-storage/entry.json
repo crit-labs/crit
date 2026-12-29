@@ -48,6 +48,18 @@
       "Additional retained tiers with restore leases, mutable clones and measured cost-aware selection"
     ]
   },
+  "symptoms": [
+    "prompts-recomputed",
+    "slow-prefill"
+  ],
+  "sources": [
+    {
+      "title": "Marconi: Prefix Caching for the Era of Hybrid LLMs",
+      "url": "https://arxiv.org/abs/2411.19379",
+      "for": "prefix caching for models with recurrent layers, whose states cannot be cut to a shorter prefix"
+    }
+  ],
+  "own_work": "the store, the all-or-nothing restore and the cost comparison",
   "path": "inference/techniques/memory/checkpoint-storage/README.md",
   "code_path": "inference/techniques/memory/checkpoint-storage/code",
   "code_files": [

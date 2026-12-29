@@ -16,19 +16,15 @@ earlier, starts, target, ends = block_plan(positions, slots, block)   # a round'
 pooled = pooled_keys(store, earlier_slots, own, scale)   # a block key's sum, its earlier rows read in place
 ```
 
-**Why it exists.** At long contexts the selection is most of a sparse layer's work: a token's score over N keys is
-H x D x N products (64 heads of 128 over 50,000 keys at a 200,000-token context: 410 million multiply-adds a token),
-and a prompt chunk scores every token. Done as torch ops it writes every head's products to memory before the ReLU
-and the head sum, and the selection sorts. Here a tile of a few tokens times their heads multiplies a block of keys on
-the tensor cores and reduces the heads in registers, so only one FP32 score a token and key leaves the tile, and a
-radix select finds the k best without sorting.
-
 **Keys in place.** A pool keeps a sequence's keys in pages, wherever its pages are. With `slots` the kernel reads each
 key from the pool's store: `keys` is the store `[rows][dim]`, `slots` the sequence's slots `[n]` (int32 or int64), or
 `[groups][n]` for a round whose rows are sequences (the tokens in equal runs, a run a group), and key j of a token is
 `store[slots[...][j]]`. Nothing is gathered (at a 200,000-token context a copy is 50,000 keys a row, layer and round),
 and the scores have the bits the gathered keys give: the same products in the same order. E4M3 stores take `key_scales`
 over the store's rows.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 
@@ -80,18 +76,8 @@ two paths.
 
 ## Measured speed
 
-RTX 5090, a call's GPU time in a captured graph, 64 index heads of 128, k 512, BF16 keys, against the same arithmetic
-as torch ops (one batched matmul, ReLU, the weighted head sum, torch.topk, the positions sorted):
-
-| Keys | Tokens | scores | topk | torch |
-| --- | --- | --- | --- | --- |
-| 8,192 | 1 | 8.2 us | 9.1 us | 77.8 us |
-| 8,192 | 2,048 | 1.67 ms (165 TFLOPS) | 0.14 ms | 17.9 ms |
-| 50,000 | 1 | 10.2 us | 13.2 us | 116 us |
-| 50,000 | 4 | 32.7 us | 13.2 us | 222 us |
-| 50,000 | 256 | 1.30 ms (161 TFLOPS) | 0.13 ms | 13.7 ms |
-| 50,000 | 2,048 | 9.7 ms | 0.83 ms | (several seconds: its products do not fit the memory) |
-| 200,000 | 1 | | 18.5 us | |
+The times by keys and tokens, against the same arithmetic as torch ops, are [the
+page's](TECHNIQUE.md#what-was-measured), on an RTX 5090 with 64 index heads of 128, k 512 and BF16 keys. The same setup:
 
 A captured round's select has room for every key the pool can hold, and its time follows the keys the token sees (one
 token's list with its own block, `own=`; four tokens take the same):

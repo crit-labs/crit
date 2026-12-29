@@ -29,9 +29,25 @@
       "Partition layout and page size",
       "Kernel tiling, fusion and transport",
       "All-gather normalizers with weighted reduce-scatter or another equivalent reduction",
-      "Prompt chunks' precision (option prompt_precision: 16-bit, or low-prefill's INT8 or FP4 Q K^T with FP8 P V in quality mode speed, after the drift check)"
+      "Prompt chunks' precision (option prompt_precision: 16-bit, or low-prefill's INT8 or FP4 Q K^T with FP8 P V, or cuda-low-prefill's stored FP8 codes, in quality mode speed, after the drift check)"
     ]
   },
+  "symptoms": [
+    "slow-long-context",
+    "context-too-large"
+  ],
+  "sources": [
+    {
+      "title": "Ring Attention with Blockwise Transformers for Near-Infinite Context",
+      "url": "https://arxiv.org/abs/2310.01889",
+      "for": "attention over keys that are spread over several devices"
+    },
+    {
+      "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+      "url": "https://arxiv.org/abs/2501.01005",
+      "for": "attention kernels that split a row's keys over blocks and merge the parts"
+    }
+  ],
   "path": "inference/techniques/attention/partitioned-attention/README.md",
   "code_path": "inference/techniques/attention/partitioned-attention/code",
   "code_files": [

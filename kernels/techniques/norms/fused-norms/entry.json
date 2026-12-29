@@ -1,0 +1,75 @@
+{
+  "id": "fused-norms",
+  "category": "norms",
+  "summary": "Norms, rotary positions, gates and stream sums, each chain of elementwise operations in one launch",
+  "agent_guidance": {
+    "use_when": "A profile shows chains of small kernels between the matrix products, in decode or prompts",
+    "avoid_when": "The neighbouring matrix product can do the work itself, or a library call already covers the chain",
+    "provides": [
+      "RMS norms with a residual, a gate or rotary positions",
+      "Activation products and sums over residual streams",
+      "Rows written quantized for the next product"
+    ],
+    "engine_supplies": [
+      "Rows with a contiguous last dimension",
+      "Norm weights, epsilon, and rotary frequencies or a table"
+    ],
+    "preserve": [
+      "FP32 inside and one rounding at the end",
+      "Reductions laid out by width alone",
+      "Fused forms with the separate calls' bits"
+    ],
+    "adapt": [
+      "Block and vector sizes",
+      "Which neighbours are fused"
+    ]
+  },
+  "symptoms": [
+    "many-small-launches",
+    "slow-decode",
+    "output-varies"
+  ],
+  "sources": [
+    {
+      "title": "Root Mean Square Layer Normalization",
+      "url": "https://arxiv.org/abs/1910.07467",
+      "for": "the normalization"
+    },
+    {
+      "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+      "url": "https://arxiv.org/abs/2104.09864",
+      "for": "rotary positions"
+    },
+    {
+      "title": "GLU Variants Improve Transformer",
+      "url": "https://arxiv.org/abs/2002.05202",
+      "for": "gated activations"
+    },
+    {
+      "title": "Hyper-Connections",
+      "url": "https://arxiv.org/abs/2409.19606",
+      "for": "several residual streams"
+    },
+    {
+      "title": "mHC: Manifold-Constrained Hyper-Connections",
+      "url": "https://arxiv.org/abs/2512.24880",
+      "for": "constrained mixing of them"
+    },
+    {
+      "title": "FlashInfer",
+      "url": "https://github.com/flashinfer-ai/flashinfer",
+      "for": "the kernels it was measured against"
+    }
+  ],
+  "own_work": "the fused forms and their fixed reductions",
+  "requires": {
+    "hardware": "NVIDIA GPU from compute capability 8.0, Triton",
+    "model": "RMS norms, rotary positions and gated activations",
+    "workload": "Decode rows, verify windows and prompt chunks"
+  },
+  "validation": {
+    "host": "None: the kernel runs on a GPU only",
+    "native": "Compared with an FP64 reference by the kernel's tests, with a row's bits alone, batched and in a repeat",
+    "performance": "RTX 5090: a norm with residual 2.4 us against 11.2 for torch at one row; 0.57 to 2.5 times FlashInfer's speed"
+  }
+}

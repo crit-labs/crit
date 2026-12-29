@@ -1,35 +1,19 @@
 # Recover accepted recurrent state without per-token matrix snapshots
 
-Speculative verification of a gated-delta recurrent layer can keep the starting
-matrix and step inputs, compute verification outputs without saving a matrix per
-token, then reconstruct only the accepted state. This trades state storage for
-repair work. The entry supplies a bounded single-head host reference, the CUDA device
-commit of a captured round's accepted prefix, the recurrence slot's device form (a
-pool of every sequence's state and convolution window with three commit
+The entry supplies a bounded single-head host reference, the CUDA device commit of a captured round's accepted prefix,
+the recurrence slot's device form (a pool of every sequence's state and convolution window with three commit
 strategies), and a two-pass chunked prefill reference.
 
-## When to use it
-
-Use it when verification needs a large recurrent state but only a short accepted
-prefix is committed. Measure total proposal, verification and recovery cost
-before choosing it. The code has no draft head, tokenizer, sampling policy or
-transformer; it verifies one selected rooted chain at a time and does not evaluate
-a branching tree in parallel.
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## How it works
 
 For key width `K` and value width `V`, the matrix holds `K * V` elements in
 `matrix[k * V + v]` order. Each step supplies query `q[K]`, key `k[K]`, value
 `v[V]`, `log_decay <= 0` and `beta` in `[0, 1]`; the engine computes projections,
-convolutions, gating and head mappings beforehand. With optional query/key
-normalization `x / sqrt(sum(x*x) + epsilon)`:
-
-```text
-G      = exp(log_decay) * H
-delta  = beta * (v - transpose(k) * G)
-H_next = G + outer(k, delta)
-output = query_scale * transpose(q) * H_next
-```
+convolutions, gating and head mappings beforehand; query/key normalization `x / sqrt(sum(x*x) + epsilon)` and an output
+`query_scale` are optional.
 
 The host reference uses FP64 with `math.fsum`. A device
 adaptation must state where activations, beta, outputs and state are rounded and
@@ -44,8 +28,6 @@ compare a kernel using it against its own decode contract.
 
 **One update expression everywhere.** Decode, verify, prefill and deferred replay
 must evaluate the step with the same operations in the same order.
-`fmaf(S, decay, k * delta)` and `fmaf(k, delta, S * decay)` round differently,
-and the drift only shows near ties, which a short exactness check can miss.
 crit's kernel recurrent-scans routes every pool path (verify, checkpoint, stash replay,
 recompute) through one `fmaf(k, delta, S * decay)`, and the device form's torch
 formula through one expression of its own.
@@ -154,25 +136,19 @@ of the same `export_identity()` ([the prompt cache](../../../../docs/PLUGINS.md#
 
 **Which strategy suits which regime.** A decode or verify row of a large state is
 bound by reading and writing that state: deferred reads and writes it once per row,
-recompute once more at commit, checkpoints writes it `columns + 1` times. Measured on
-one RTX 5090 at 48 layers of 48 value heads x 128 x 128 (16 key heads), every layer's convolution, scan and the commit
-captured as one CUDA graph:
+recompute once more at commit, checkpoints writes it `columns + 1` times. The page has the round's
+times ([measured](TECHNIQUE.md#what-was-measured)); of them, at any width, the commit takes:
 
-| Rows x columns | Deferred: round (commit) | Recompute: round (commit) | Checkpoints: round (commit) |
+| Rows | Deferred: commit | Recompute: commit | Checkpoints: commit |
 | --- | --- | --- | --- |
-| 1 x 1 | 0.51 ms (0.01) | 0.71 ms (0.23) | 1.01 ms (0.42) |
-| 1 x 4 | 0.76 ms (0.01) | 0.90 ms (0.23) | 1.44 ms (0.43) |
-| 1 x 8 | 1.06 ms (0.01) | 1.14 ms (0.22) | 1.94 ms (0.42) |
-| 4 x 1 | 1.19 ms (0.02) | 2.05 ms (0.84) | 3.19 ms (1.61) |
-| 4 x 4 | 1.79 ms (0.01) | 2.53 ms (0.84) | 4.49 ms (1.61) |
-| 4 x 8 | 2.60 ms (0.01) | 3.13 ms (0.85) | 6.50 ms (1.61) |
-| 8 x 8 | 4.28 ms (0.01) | | |
+| 1 | 0.01 ms | 0.23 ms | 0.42 ms |
+| 4 | 0.01 to 0.02 ms | 0.84 ms | 1.61 ms |
 
-| Strategy | Keeps beside the states, 48 layers at 8 columns |
+| Strategy | Keeps beside the states |
 | --- | --- |
-| Deferred | A stash of 25 MB per sequence: `columns * (key_heads * keys + heads + heads * values)` values per layer |
-| Recompute | One state per round row: 144 MiB |
-| Checkpoints | `columns + 1` states per round row: 1.3 GiB |
+| Deferred | A stash per sequence: `columns * (key_heads * keys + heads + heads * values)` values per layer |
+| Recompute | One state per round row |
+| Checkpoints | `columns + 1` states per round row |
 
 Deferred is faster in every regime measured and is the default of both plugins (`commit: deferred`). Recompute suits an
 engine that reads the live state right after each commit, checkpoints a small state (a few KiB per layer). The torch
@@ -353,12 +329,7 @@ chunked = two_pass((0.1, -0.2), steps, geometry, chunk_size=2)
 assert max_difference(direct, chunked) < 1e-12
 ```
 
-## Adapting it
-
-Preserve one update expression on every path, after-token checkpoint identity,
-all-or-nothing commit, and idempotent device commit from round-start state. The
-strategy, storage precision and bounds are adaptable; an engine with BF16 state or
-activations must state its own cast points.
+## States in BF16
 
 An engine that stores state in BF16 rounds it once per token, and round to nearest
 pushes a slowly changing value the same way each time. Stochastic rounding, up with
@@ -369,12 +340,7 @@ and checkpoint and recompute stay bitwise identical. No code here does it (the p
 keeps FP32 states), and whether it brings a BF16-state engine closer to the reference
 over long outputs is not measured.
 
-## Costs and validation
-
-For state size `S`, step input size `I`, output width `V` and chain length `D`, a
-retained round uses `O(S + nodes*I + D*V)` instead of `O(D*S)` snapshots, but
-recovery still recomputes the recurrence. The device strategies' costs are measured
-above.
+## Validation
 
 The plugin's tests check the device form as stated above, on CPU, on CUDA with recurrent-scans and with the torch
 formula; `sequential-recurrence`'s, that every autotuned kernel fla's chunked path reaches holds its stated tile. The

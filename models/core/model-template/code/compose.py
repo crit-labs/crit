@@ -26,7 +26,7 @@ SCHEMA = "crit-model-layout-v1"
 LAYOUT = "layout.json"   # a model plugin's layout, beside its plugin.json
 KEYS = {"schema", "norm_offset", "mixers", "ffn", "draft", "pre_norm",
         "post_norm", "residual", "before", "defaults", "embed_scale", "logit_softcap", "logit_multiplier", "logit_scale", "routed_if", "requires",
-        "names", "expert_caps", "mlp_clamp", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images",
+        "names", "expert_caps", "expert_clamp", "mlp_clamp", "head_rows", "gguf", "companions", "expert_hidden", "unread", "images",
         "canvas", "loop"}
 
 # The options every composed model reads, with their defaults: this core's plugin.json declares the same
@@ -78,11 +78,13 @@ def check(layout, where="layout", blocks=None, residuals=None):
                         "routed and dense layers)")
     draft = layout.get("draft")
     if draft is not None and (not isinstance(draft, dict) or draft.get("block") not in {"mtp", *drafts}
-                              or not (draft.get("prefix") or draft.get("companion"))
+                              or not (draft.get("prefix") or draft.get("companion")
+                                      or getattr(drafts.get(draft.get("block")), "of_target", False))
                               or (draft.get("companion") and (draft.get("block") == "mtp" or draft.get("prefix")
                                                               or not isinstance(draft["companion"], str)))):
         problems.append(f"{where}: draft is {{block, prefix}} (block mtp or a drafter technique's: "
-                        f"{', '.join(sorted(drafts)) or 'none mounted'}) for a draft block stored in the checkpoint, "
+                        f"{', '.join(sorted(drafts)) or 'none mounted'}) for a draft block stored in the checkpoint "
+                        "(no prefix for a technique that drafts from the target's own weights, of_target), "
                         "or {block, companion} for a drafter technique's companion folder (companion: its config's "
                         "model_type, companion.py)")
     companions = layout.get("companions", {})

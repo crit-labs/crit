@@ -11,11 +11,6 @@ a few queries over a span of a row's cached positions without a causal mask, and
 row's block of positions whose taps are a base kernel plus values the row computes (a block drafter's dynamic
 convolution).
 
-**Why it exists.** In torch each of these is a chain of small kernels (casts, squares, sums, sigmoids, products), and a
-decode round runs them in every layer; torch's own row reductions also do not keep a row's bits across row counts.
-Here each call is one launch that reads its inputs once, and every reduction runs in an order fixed by the row's width
-and the structure's order knobs alone.
-
 **Who calls it.** A model technique asks the model for it (`model.kernel("row-ops")`, declared by the models core's
 plugin.json) and falls back to its own torch form where it does not load (no CUDA or Triton, crit's kernels package
 not installed). The operations, with their FP64 references, are the techniques' (`operations.json` of
@@ -25,6 +20,9 @@ not installed). The operations, with their FP64 references, are the techniques' 
 [block-drafter](../../../../models/techniques/drafters/block-drafter/README.md) and
 [dflash-drafter](../../../../models/techniques/drafters/dflash-drafter/README.md)); `crit_kernels.contracts` holds the
 tolerances. No function names a model: a call gives the shapes.
+
+What it is, when it helps, how to port it and what was measured: [TECHNIQUE.md](TECHNIQUE.md). This page is its use
+in crit.
 
 ## Applicability
 
