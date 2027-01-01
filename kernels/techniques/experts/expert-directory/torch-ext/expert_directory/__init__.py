@@ -7,8 +7,9 @@ rule is device_cache.LayerDirectory's, bit for bit. An empty tensor stands for a
 
     plan(key_slot, slot_key, slot_ref, slot_pin, state, counters, seen, route_counts, quota, admit_quota, layer,
          experts, ids, top, rows, row_counters, ring, out, jobs, job_count, slot_last, victims, recent, pending,
-         range, link)
-    fill(source, store, jobs, job_count, blocks, vector, job_first, bytes=0)   # bytes: a bundle's own, in its slot
+         range, link, place=None, kinds=None, kind=0)   # slots of several kinds: where each lies, its kind, the layer's
+    fill(source, store, jobs, job_count, blocks, vector, job_first, bytes=0, spans=None, experts=0)
+        # bytes: a bundle's own, in its slot; spans [layers][2]: a flat source, each layer's first byte and bundle bytes
     fill_program(source, store, jobs, job_count, program, shared, blocks)
     post(words, capacity, jobs, job_count, prior)
     exchange(words, capacity, host, store, jobs, job_count, prior, state, blocks)
@@ -18,6 +19,8 @@ posted into a slot of one of the host's handoffs (words: the slot's four device 
 Handoff.words), and after the handoff's join each slot swapped with the host row that holds its bundle. capacity: the
 most copies a job lists; job_bytes(capacity) is its payload.
 """
+import torch
+
 from ._ops import ops
 
 __all__ = ["exchange", "fill", "fill_program", "job_bytes", "plan", "post"]
@@ -25,14 +28,17 @@ __all__ = ["exchange", "fill", "fill_program", "job_bytes", "plan", "post"]
 
 def plan(key_slot, slot_key, slot_ref, slot_pin, state, counters, seen, route_counts, quota, admit_quota, layer,
          experts, ids, top, rows, row_counters, ring, out, jobs, job_count, slot_last, victims, recent, pending, range_,
-         link):
+         link, place=None, kinds=None, kind=0):
     ops.plan(key_slot, slot_key, slot_ref, slot_pin, state, counters, seen, route_counts, quota, int(admit_quota),
              int(layer), int(experts), ids, int(top), rows, row_counters, ring, out, jobs, job_count, slot_last,
-             victims, recent, pending, range_, bool(link))
+             victims, recent, pending, range_, bool(link), quota[:0] if place is None else place,
+             slot_ref[:0] if kinds is None else kinds, int(kind))
 
 
-def fill(source, store, jobs, job_count, blocks, vector, job_first, bytes=0):
-    ops.fill(source, store, jobs, job_count, int(blocks), int(vector), job_first, int(bytes))
+def fill(source, store, jobs, job_count, blocks, vector, job_first, bytes=0, spans=None, experts=0):
+    if spans is None:
+        spans = job_first.new_zeros(0, dtype=torch.int64)
+    ops.fill(source, store, jobs, job_count, int(blocks), int(vector), job_first, int(bytes), spans, int(experts))
 
 
 def fill_program(source, store, jobs, job_count, program, shared, blocks):

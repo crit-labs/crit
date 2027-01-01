@@ -24,6 +24,11 @@
       "purpose": "The FP64 references of its row operations (operations.json), which crit's kernel row-ops is held to"
     }
   ],
+  "loop_rows": [
+    "message_input.key_value",
+    "message_input.query",
+    "message_input.query_mlp"
+  ],
   "reads": {
     "tensors": [
       "k_message_gate.down_proj",

@@ -12,6 +12,7 @@
   ],
   "provides": [
     "rounds:projections",
+    "prompts:projections",
     "projections:lanes",
     "packed:projections",
     "captures:projections",

@@ -10,7 +10,8 @@ namespace {
 
 template <int WF>
 struct Bf16Mma {
-  static constexpr int SUBS = Row<WF>::SUBS, STEP = 128 * SUBS;
+  static constexpr int SUBS = Row<WF>::SUBS, STEP = 128 * SUBS, TERMS = 1;
+  static constexpr float SECOND = 0.f;
   static constexpr bool ROW_SCALED = kRowScaled<WF>;
   static constexpr bool OWNS = WF == kNvfp4 || WF == kFp8;   // the formats quantized rows meet
   static constexpr int RUNS = kSplit<WF> ? 1 : SUBS;   // split values take two MMAs for each of the others'

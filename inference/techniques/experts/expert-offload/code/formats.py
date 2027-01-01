@@ -4,6 +4,7 @@ from crit_plugins import primitives
 
 from . import cpu_bundles, cpu_tier, device_dispatch, gguf_experts
 from .decide import CPU_FORMATS
+from .slot_sizes import UNIT
 
 
 class Tensors:
@@ -24,6 +25,14 @@ class Tensors:
     def layout(self, hidden, inter, gated):
         return self.bundles.layout(self.name, hidden, inter, **({} if gated else {"gated": False}))
 
+    def format_of(self, layer):
+        """The format of one layer's experts (None: of the engine's)."""
+        return self.name
+
+    def layout_of(self, layout, layer):
+        """The layout of one layer's bundles, of the engine's (layout())."""
+        return layout
+
     def pack(self, gate_up, down, layer, layout, gated):
         return self.bundles.pack(gate_up, down, self.name, **({} if gated else {"gated": False}))
 
@@ -36,7 +45,12 @@ class Tensors:
         _, _, format, hidden, inter = offload.shape
         return device_dispatch.KernelRoutes(
             offload.kernel, offload.bundle_layout, self.code["grouped_bundles"].kernel_layout, format, hidden, inter,
-            a4=offload.a4, scratch=offload.scratch(), activation=offload.activation, caps=offload.caps)
+            a4=offload.a4, scratch=offload.scratch(), activation=offload.activation, caps=offload.caps,
+            layouts=self.layouts(offload.bundle_layout))
+
+    def layouts(self, layout):
+        """{layer: its bundles' layout} where layers differ, else None."""
+        return None
 
     def tier_gates(self):
         """The gates the CPU tier computes."""
@@ -47,6 +61,51 @@ class Tensors:
         _, _, format, hidden, inter = offload.shape
         return cpu_tier.CpuTier(hidden, inter, format, self.code["arithmetic"], self.code["quantized"], native=True,
                                 workers=offload.options["workers"], pin=offload.options["pin"], gated=offload.gated)
+
+
+class Mixed(Tensors):
+    """Stored tensors in a format a layer (a checkpoint that keeps some layers' experts wider than the rest): each
+    layer's bundles in its own format's layout, the kernel's rows read each layer as it is stored. The slots' memory is
+    in rows of the narrowest format's bundle (the layout's `unit`) and a wider bundle takes whole rows of it, so every
+    format's matrices keep a stride the kernel's copy engine reads. The CPU tier computes one format, so every miss goes
+    over the link, where the cache's slots are of a few sizes (slot_sizes.py)."""
+
+    def __init__(self, code, layers, formats):
+        self.name, self.code = "mixed", code
+        self.formats = {int(k): str(v) for k, v in dict(formats or {}).items()}
+        if sorted(self.formats) != list(range(int(layers))):
+            raise ValueError(f"mixed experts take the format of every layer 0 .. {int(layers) - 1}, not of "
+                             f"{sorted(self.formats)}")
+        self.kinds = {name: Tensors(name, code) for name in sorted(set(self.formats.values()))}
+
+    def content(self):
+        return [sorted(self.formats.items())]
+
+    def format_of(self, layer):
+        if layer is None:   # the engine's: the 4-bit one its options speak of, where it has one
+            return "nvfp4" if "nvfp4" in self.kinds else next(iter(self.kinds))
+        return self.formats[int(layer)]
+
+    def layout(self, hidden, inter, gated):
+        found = {name: kind.layout(hidden, inter, gated) for name, kind in self.kinds.items()}
+        unit = -(-min(int(own["bundle_bytes"]) for own in found.values()) // UNIT) * UNIT
+        size = {name: -(-int(own["bundle_bytes"]) // unit) * unit for name, own in found.items()}
+        return {"bundle_bytes": max(size.values()), "format": self.name, "hidden": int(hidden), "inter": int(inter),
+                "gated": bool(gated), "unit": unit, "formats": dict(self.formats), "layouts": found, "components": {},
+                "sizes": {layer: size[name] for layer, name in self.formats.items()}}
+
+    def layout_of(self, layout, layer):
+        return layout["layouts"][self.format_of(layer)]
+
+    def layouts(self, layout):
+        return {layer: self.layout_of(layout, layer) for layer in self.formats}
+
+    def pack(self, gate_up, down, layer, layout, gated):
+        import torch
+        own = self.kinds[self.format_of(layer)].pack(gate_up, down, layer, None, gated).view(-1)
+        bundle = torch.zeros(int(layout["bundle_bytes"]), dtype=torch.uint8, device=own.device)
+        bundle[:own.numel()] = own
+        return bundle
 
 
 class Gguf(Tensors):
@@ -88,9 +147,12 @@ class Gguf(Tensors):
 
 
 def stored(format, code, layers, formats):
-    """The format experts are begun in: a GGUF's with every layer's types, else the tensors' of that name."""
+    """The format experts are begun in: a GGUF's with every layer's types, mixed with every layer's format, else the
+    tensors' of that name."""
     if format == "gguf":
         return Gguf(layers, formats)
+    if format == "mixed":
+        return Mixed(code, layers, formats)
     if formats is not None:
-        raise ValueError("formats are a GGUF checkpoint's (format gguf)")
+        raise ValueError("formats are a GGUF checkpoint's (format gguf) or of experts stored in several (format mixed)")
     return Tensors(format, code)

@@ -553,7 +553,8 @@ def _over(at):
         late = [plan["plan_id"] for plan in at.plans if plan["retroactive"]]
         yield Step("hand_off", None, f"The run stopped ({reason}). Write summary.md, record the cost (crit run ... "
                    "cost --transcript ...), run crit serve --write-launchers for the selected candidate and hand off "
-                   "(AGENTS.md section 5)"
+                   "(AGENTS.md section 5). It lists the defaults the build never tested and what limits its speed "
+                   "(crit run ... show: state.left_open)"
                    + (f". Retroactive plans, recorded after their change was measured: {', '.join(late)}; summary.md "
                       "names them" if late else "")
                    + (f". {uncertified}: summary.md says so" if uncertified else ""))
@@ -700,7 +701,8 @@ def _planning(at):
               else "select the best eligible candidate (crit run ... select)")
 
     def stop(reason, why):
-        return Step("stop", "stop --record stop.json", f"{why}: {select}, then stop with {reason}",
+        return Step("stop", "stop --record stop.json", f"{why}: {select}, then stop with {reason} (stop --draft writes "
+                    "the record's skeleton with the defaults nothing tested and what limits the speed)",
                     asked={"reason": reason})
     newest = next((plan for plan in reversed(at.plans) if plan["superseded_by"] is None), None)
     if newest and newest["decision"] == "stop" and newest["segment_id"] == at.bounds["segment_id"]:

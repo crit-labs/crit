@@ -108,29 +108,36 @@ def score_kernel(q_ptr, k_ptr, ks_ptr, w_ptr, end_ptr, out_ptr, slot_ptr, T, N, 
 
 # ends, and select's out and own_block positions, are slices of a call's at any offset (select's groups of tokens):
 # one specialization whatever their offsets, so a call after load compiles nothing its round or prompt chunk did not
-@triton.jit(do_not_specialize=["N", "SLICE", "stride_st", "stride_ot"],
+@triton.jit(do_not_specialize=["N", "SLICE", "PART", "stride_st", "stride_ot"],
             do_not_specialize_on_alignment=["end_ptr", "out_ptr", "own_ptr"])
-def topk_kernel(s_ptr, pos_ptr, end_ptr, out_ptr, sout_ptr, own_ptr, N, K, SLICE, stride_st, stride_ot, block,
+def topk_kernel(s_ptr, pos_ptr, end_ptr, out_ptr, sout_ptr, own_ptr, N, K, SLICE, PART, stride_st, stride_ot, block,
                 BLOCK: tl.constexpr, KB: tl.constexpr, POS: tl.constexpr, ENDS: tl.constexpr, SOUT: tl.constexpr,
                 OWN: tl.constexpr = False, PDL: tl.constexpr = 0):
     """Program (token t, slice p): the k best of the token's valid scores in positions p x SLICE .. (p + 1) x SLICE
     - 1, written at out[t][p x K ..] (ascending, then -1). POS: the scores are candidates whose positions pos_ptr holds
     ([tokens][N], -1 for none): a candidate's position is written, not its index, and its order among equal scores is
-    its index's (candidates come in position order). SOUT: the chosen scores too, beside their positions. OWN (one
-    slice): own_block's list, K + 1 columns: the picks, then the block token t's position (own_ptr) lies in where that
-    one is not complete, then -1. PDL: _dependent."""
+    its index's (candidates come in position order); they are the picks of slices of PART positions, K a slice, so those
+    of the slices past the token's end, all -1, are not read. A slice of K valid scores or fewer takes them all: no digit
+    pass. SOUT: the chosen scores too, beside their positions. OWN (one slice): own_block's list, K + 1 columns: the
+    picks, then the block token t's position (own_ptr) lies in where that one is not complete, then -1. PDL:
+    _dependent."""
     _dependent(PDL)
     t = tl.program_id(0)
     p = tl.program_id(1)
     end = N
     if ENDS:
-        end = tl.maximum(tl.minimum(tl.load(end_ptr + t), N), 0)
+        end = tl.maximum(tl.load(end_ptr + t), 0)
+        if POS:
+            end = tl.cdiv(end, PART) * K
+        end = tl.minimum(end, N)
     lo = p * SLICE
     hi = tl.minimum(end, lo + SLICE)
     row = s_ptr + t.to(tl.int64) * stride_st
     prow = pos_ptr + t.to(tl.int64) * stride_st
     orow = out_ptr + t.to(tl.int64) * stride_ot + p * K
     srow = sout_ptr + t.to(tl.int64) * stride_ot + p * K
+    every = hi - lo <= K
+    ranked = tl.where(every, lo, hi)   # the digit passes' end
     need = K
     prefix = tl.zeros((), tl.uint32)
     bins = tl.arange(0, 512)
@@ -138,7 +145,7 @@ def topk_kernel(s_ptr, pos_ptr, end_ptr, out_ptr, sout_ptr, own_ptr, N, K, SLICE
     for d in tl.static_range(4):
         shift = 24 - 8 * d
         hist = tl.zeros((512,), tl.int32)
-        for n0 in range(lo, hi, BLOCK):
+        for n0 in range(lo, ranked, BLOCK):
             n = n0 + tl.arange(0, BLOCK)
             nm = n < hi
             if POS:
@@ -173,7 +180,7 @@ def topk_kernel(s_ptr, pos_ptr, end_ptr, out_ptr, sout_ptr, own_ptr, N, K, SLICE
         key = radix.radix_key(x)
         tie = nm & (key == prefix)
         tie_rank = ties + tl.cumsum(tie.to(tl.int32), 0) - 1
-        take = nm & ((key > prefix) | (tie & (tie_rank < need)))
+        take = nm & (every | (key > prefix) | (tie & (tie_rank < need)))
         at = written + tl.cumsum(take.to(tl.int32), 0) - 1
         tl.store(orow + at, where, mask=take)
         if SOUT:

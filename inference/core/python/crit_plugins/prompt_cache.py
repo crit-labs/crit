@@ -18,7 +18,8 @@ reused only where they stood: at the end of a kept sequence, or at a position th
 With states the prefix reused is the longest such position the new prompt still shares. A sequence that resumed at a
 mark holds that mark too, the same state copy and no second one, beside the `marks` it makes itself, so a
 conversation keeps the place its last turn resumed from: a turn sent again with another last message resumes there.
-A kept sequence that a newer one extends hands its marks on as it leaves.
+It holds the kept sequence's marks before that place as well, thinned with its own, so they stay where the kept sequence
+has to leave for it. A kept sequence that a newer one extends hands its marks on as it leaves.
 
 Which marks a sequence keeps is the cache's rule, not the model's: the model marks every chunk's end. By default
 the newest `marks` stay, so a prompt resumes near a kept one's end. With `spread` (a token count) they thin out with
@@ -39,8 +40,9 @@ tag). With `tail` the cache also marks a place that many tokens before a prompt'
 there, which the model's prompt chunk does not pass (crit_core.batch step_item's stop), and the model marks it as
 it commits that chunk, and the prompt's end as it commits the next. The shorter chunk costs the prompt a step, so
 a prompt has no stop where the step would not pay: one that resumed at a kept prompt's end (its conversation
-repeats its prompts whole, and it holds that place for the turn sent again), and one shorter than `tail_least`
-(prefilled whole in about a step's time).
+repeats its prompts whole, and it holds that place for the turn sent again), and one that computes fewer than
+`tail_least` tokens after the place it resumed from (the next turn computes those again in about a step's time; once
+a conversation's turns add up to that many, one of them has its stop).
 
 A model that keeps state of its own beside the pools (a hidden row its draft layer reads, say) hands it over where it
 stood: mark(sequence, position, payload) and retire(sequence, tokens, payload), and resumed(sequence) gives back the
@@ -141,7 +143,7 @@ class PromptCache:
     one it resumed from (0: resumed at a kept sequence's end only); at_marks: resume only where a sequence ended or was marked, also without state pools
     (a model whose own payload stands there); marking: the most open sequences that make marks at once (None: any);
     tail: a prompt chunk ends this many tokens before the prompt's end, a place marked beside the end (0: no such
-    place); tail_least: the shortest prompt that has it; spread: the marks kept thin out with their distance from
+    place); tail_least: the fewest tokens a prompt computes that has it; spread: the marks kept thin out with their distance from
     the newest, none but the newest closer than this many tokens to the one before it (0: the newest `marks`); shared_least: a place a prompt shares
     with a kept sequence this many tokens past where it resumes is stopped at and kept as a shared mark (0: none)."""
 
@@ -236,6 +238,11 @@ class PromptCache:
         if mark is not None and self.marks:   # the place it resumed from stays one of its own
             mark.holders += 1
             self.live[sequence][length], self.origin[sequence] = mark, length
+        if self.marks:   # and the kept one's marks before it, which so outlive the kept sequence
+            for position, held in entry.marks.items():
+                if position < length:
+                    held.holders += 1
+                    self.live[sequence][position] = held
         if mark.end if mark is not None else self.at_marks:   # a kept prompt's end, or a kept sequence's
             self.whole.add(sequence)
         self.payloads[sequence] = payload
@@ -255,7 +262,7 @@ class PromptCache:
         or `frontier`, the prompt tokens computed so far, where the model passes it), then the position `tail`
         tokens before the prompt's end. None without a tail, for a cache that resumes anywhere or holds no marks,
         for a sequence whose request did not allow the cache or that may not mark, for one that resumed at a kept
-        prompt's end and for a prompt shorter than tail_least."""
+        prompt's end and for one with fewer than tail_least tokens to compute after the place it resumed from."""
         cut = self.cuts.get(sequence)
         if cut is not None and frontier is not None and frontier >= cut:
             del self.cuts[sequence]
@@ -265,7 +272,7 @@ class PromptCache:
         length = self.lengths.get(sequence, 0)
         place = length - self.tail
         if (not self.tail or not self.at_marks or not self.marks or sequence not in self.live
-                or sequence in self.whole or length < self.tail_least or place < self.least
+                or sequence in self.whole or length - self.origin.get(sequence, 0) < self.tail_least or place < self.least
                 or not self._may_mark(sequence)):
             return None
         return place

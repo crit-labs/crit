@@ -384,14 +384,18 @@ cudaError_t rows_launch(const DeltaShape& d, const RowInputs& in, const PoolDelt
 // barrier); written here for crit's [dk][dv] state layout and its sums, no code adapted.
 
 // A stage: the tile, then kPipeTokens tokens of q and k (32 R elements each, zeros past dk) and v (the slot's 32
-// columns, zeros past dv) as T, then their betas. A row's tokens past kPipeTokens load from global memory.
+// columns, zeros past dv) as T, then their betas. A longer row goes on in windows of kPipeTokens tokens, each staged while
+// the one before it runs, by turns into one more window's bytes past the stages and the stage's own: no token of a prompt
+// waits on global memory.
 constexpr int kPipeTokens = 8;
 template <int R>
 constexpr int pipe_token_elements() { return 2 * 32 * R + 32; }
 template <int R, class T>
-constexpr std::size_t pipe_stage_bytes() {
-    return std::size_t(32 * R * 32) * 4 + std::size_t(kPipeTokens) * pipe_token_elements<R>() * sizeof(T) + kPipeTokens * 4;
+constexpr std::size_t pipe_window_bytes() {
+    return std::size_t(kPipeTokens) * pipe_token_elements<R>() * sizeof(T) + kPipeTokens * 4;
 }
+template <int R, class T>
+constexpr std::size_t pipe_stage_bytes() { return std::size_t(32 * R * 32) * 4 + pipe_window_bytes<R, T>(); }
 
 // Stage the first n (<= kPipeTokens) tokens of a row: 16-byte copies where the rows and the shape allow, else loads.
 template <int R, class T, int NT>
@@ -523,11 +527,11 @@ __global__ void __launch_bounds__(slot_threads<CW>(), MINB) pool_delta_pipe_kern
         kcore::cp_async_wait<STAGES - 1>();
         __syncthreads();   // item i's tile, tokens and decays are in shared memory
         const unsigned char* stage = stages + (i % STAGES) * kStage;
-        const unsigned char* staged = stage + kTile * 4;
+        unsigned char* const windows[2] = {stages + (i % STAGES) * kStage + kTile * 4, stages + STAGES * kStage};
         float S[R][CW];
-        Token<R, CW> u;   // the next token: token 0 here, then the next past the staged ones
+        Token<R, CW> u;   // token 0, read before the buffer may take another item
         if(!skip) kcore::scan::read_columns<R, CW>(S, reinterpret_cast<const float*>(stage), lane, jl);
-        if(tokens) pipe_token<R, T, CW>(u, staged, 0, lane, jl);
+        if(tokens) pipe_token<R, T, CW>(u, windows[0], 0, lane, jl);
         if(!late) {   // every lane has what it reads of the buffer: it takes item i + STAGES
             __syncthreads();
             issue(i + STAGES);
@@ -567,11 +571,21 @@ __global__ void __launch_bounds__(slot_threads<CW>(), MINB) pool_delta_pipe_kern
                         __syncthreads();
                     }
                     for(int t = t0; t < min(w.count, t0 + kDecays); ++t) {
+                        const int window = t / kPipeTokens, ahead_at = (window + 1) * kPipeTokens;
+                        if(t % kPipeTokens == 0) {   // (uniform in the block)
+                            if(t) {   // this window is in shared memory, and every thread is done with the last one's
+                                kcore::cp_async_wait_all();
+                                __syncthreads();
+                            }
+                            if(ahead_at < w.count) {
+                                pipe_stage_tokens<R, T, kThreads>(windows[(window + 1) & 1], d, in, w.first + ahead_at,
+                                                                  min(w.count - ahead_at, kPipeTokens), h, kh, column * kRowColumns);
+                                kcore::cp_async_commit();
+                            }
+                        }
                         Token<R, CW> now;
-                        if(t == 0 || t >= kPipeTokens) now = u;
-                        else pipe_token<R, T, CW>(now, staged, t, lane, jl);
-                        if(t + 1 >= kPipeTokens && t + 1 < w.count)   // in flight meanwhile
-                            token_load<R, T, CW>(u, d, in, w.first + t + 1, h, kh, lane, j0);
+                        if(t == 0) now = u;
+                        else pipe_token<R, T, CW>(now, windows[window & 1], t % kPipeTokens, lane, jl);
                         const float e = dec[t - t0];
                         float kn[R], delta[CW], o[CW];
                         token_step<R, CW>(S, now, in, e, kn, delta, o);
@@ -613,7 +627,7 @@ cudaError_t pipe_launch_config(const DeltaShape& d, const RowInputs& in, const P
     const int per_head = (d.dv + kRowColumns - 1) / kRowColumns;
     const long long items = (long long)s.rows * d.v_heads * per_head;
     if(items > 0x7fffffffLL) return cudaErrorInvalidValue;
-    constexpr std::size_t smem = std::size_t(STAGES) * pipe_stage_bytes<R, T>();
+    constexpr std::size_t smem = std::size_t(STAGES) * pipe_stage_bytes<R, T>() + pipe_window_bytes<R, T>();
     if constexpr(STAGES > 1 && smem > 96 * 1024)   // past a block's shared memory with the decays: one stage
         return pipe_launch_config<R, T, CW, ITEMS, 1, MINB>(d, in, p, s, stream);
     auto kernel = pool_delta_pipe_kernel<R, T, CW, ITEMS, STAGES, MINB>;
@@ -684,31 +698,45 @@ __device__ __forceinline__ void pool_conv_shift(float (&win)[kSpan<W, D>], float
     win[kSpan<W, D> - 1] = xt;
 }
 
-// One layer of one row for one channel: the pending inputs shifted in, then the row's inputs.
+// One layer of one row for one channel: the pending inputs shifted in, then the row's inputs. A step's reads that need no
+// result of one another are issued together (the window beside the pending rows that replace it, kConvReads inputs at a
+// time beside the taps), so a launch of a few rows waits for memory a few times, not once a row.
+constexpr int kConvReads = 8;
 template <int W, int D, class T>
 __device__ __forceinline__ void conv_layer(const ConvInputs& c, const PoolConv& p, const Row& w, int layer, int ch, int n) {
     constexpr int S = kSpan<W, D>;
     float* window = p.window + layer * p.window_layer + w.sequence * p.window_sequence + std::int64_t(ch) * S;
     const float* stash_in = p.stash + layer * p.stash_layer + w.sequence * p.stash_sequence;
-    float win[S];
+    float win[S], wt[W];
 #pragma unroll
-    for(int i = 0; i < S; ++i) win[i] = window[i];
-    for(int t = 0; t < n; ++t) pool_conv_shift<W, D>(win, stash_in[std::int64_t(t) * c.channels + ch]);
+    for(int i = 0; i < S; ++i) {   // the last S of the window's inputs, then the n pending ones
+        const int at = n - S + i;
+        win[i] = at >= 0 ? stash_in[std::int64_t(at) * c.channels + ch] : window[S + at];
+    }
     if(n)
 #pragma unroll
         for(int i = 0; i < S; ++i) window[i] = win[i];
     if(w.kind == kFlush || w.count <= 0) return;
-    float wt[W];
 #pragma unroll
     for(int i = 0; i < W; ++i) wt[i] = c.weight[std::int64_t(ch) * W + i];
     const float b = c.bias ? c.bias[ch] : 0.f;
     float* stash_out = p.stash + layer * p.stash_layer + w.sequence * p.stash_sequence;
-    for(int t = 0; t < w.count; ++t) {
-        const std::int64_t row = w.first + t;
-        const float xt = as_float<T>(static_cast<const T*>(c.x)[row * c.x_row + ch]);
-        static_cast<T*>(c.out)[row * c.out_row + ch] = of_float<T>(pool_conv_value<W, D>(win, wt, b, xt, c.silu));
-        pool_conv_shift<W, D>(win, xt);
-        if(w.kind == kStash && t < p.capacity) stash_out[std::int64_t(t) * c.channels + ch] = xt;
+    for(int t0 = 0; t0 < w.count; t0 += kConvReads) {
+        const int m = min(kConvReads, w.count - t0);
+        T read[kConvReads];
+#pragma unroll
+        for(int i = 0; i < kConvReads; ++i)   // past the row's end its last input again, unused
+            read[i] = static_cast<const T*>(c.x)[(w.first + std::int64_t(t0 + min(i, m - 1))) * c.x_row + ch];
+#pragma unroll
+        for(int i = 0; i < kConvReads; ++i) {
+            if(i >= m) break;
+            const int t = t0 + i;
+            const float xt = as_float<T>(read[i]);
+            static_cast<T*>(c.out)[(w.first + std::int64_t(t)) * c.out_row + ch] =
+                of_float<T>(pool_conv_value<W, D>(win, wt, b, xt, c.silu));
+            pool_conv_shift<W, D>(win, xt);
+            if(w.kind == kStash && t < p.capacity) stash_out[std::int64_t(t) * c.channels + ch] = xt;
+        }
     }
     if(w.kind == kFinal) {
         float* to = p.scratch + std::int64_t(w.slot) * p.scratch_slot + std::int64_t(ch) * S;

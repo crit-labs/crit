@@ -248,6 +248,78 @@ def dynamic_conv_kernel(h_ptr, d_ptr, b_ptr, out_ptr, stride_d, stride_tap, bloc
     tl.store(out_ptr + r * H + c, acc.to(out_ptr.dtype.element_ty), mask=cm)
 
 
+# -- tap-join ----------------------------------------------------------------------------------------------------------
+@triton.jit(do_not_specialize=[])
+def tap_join_kernel(b_ptr, o_ptr, s_ptr, x_ptr, out_ptr, stride_b, stride_o, stride_x, C, D, scale, TAPS: tl.constexpr,
+                    BLOCK: tl.constexpr):
+    # One token, BLOCK of its channels: ((the sum over the taps, in tap order, of back[k] * (static[k] + the head's own
+    # tap k)) + x) * scale in FP32, stored in the output's dtype.
+    t = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    cm = c < C
+    own = o_ptr + t * stride_o + (c // D) * TAPS
+    acc = tl.zeros([BLOCK], tl.float32)
+    for k in tl.static_range(TAPS):
+        back = tl.load(b_ptr + t * stride_b + k * C + c, mask=cm, other=0.0).to(tl.float32)
+        tap = tl.load(s_ptr + k * C + c, mask=cm, other=0.0).to(tl.float32)
+        tap += tl.load(own + k, mask=cm, other=0.0).to(tl.float32)
+        acc += back * tap
+    x = tl.load(x_ptr + t * stride_x + c, mask=cm, other=0.0).to(tl.float32)
+    tl.store(out_ptr + t * C + c, ((acc + x) * scale).to(out_ptr.dtype.element_ty), mask=cm)
+
+
+# -- gated-step --------------------------------------------------------------------------------------------------------
+@triton.jit(do_not_specialize=[])
+def gated_step_kernel(r_ptr, s_ptr, e_ptr, id_ptr, w_ptr, new_ptr, low_ptr, stride_r, stride_s, stride_n, R,
+                      BR: tl.constexpr, BK: tl.constexpr):
+    # One token, BR of its state's values i: [gate | cand | out] = rows + w . [state, table[id]] at i, R + i and 2R + i
+    # (FP32 sums over the inputs in BK lanes); state' = g * state + (1 - g) * tanh(cand), g = sigmoid(gate), and
+    # tanh(out) in the output's dtype.
+    t = tl.program_id(0)
+    i = tl.program_id(1) * BR + tl.arange(0, BR)
+    im = i < R
+    state = s_ptr + t * stride_s
+    row = e_ptr + tl.load(id_ptr + t).to(tl.int64) * R
+    a0 = tl.zeros([BR, BK], tl.float32)
+    a1 = tl.zeros([BR, BK], tl.float32)
+    a2 = tl.zeros([BR, BK], tl.float32)
+    for c0 in range(0, R, BK):
+        c = c0 + tl.arange(0, BK)
+        cm = c < R
+        m = im[:, None] & cm[None, :]
+        sv = tl.load(state + c, mask=cm, other=0.0).to(tl.float32)
+        ev = tl.load(row + c, mask=cm, other=0.0).to(tl.float32)
+        at = w_ptr + i[:, None] * 2 * R + c[None, :]
+        a0 += tl.load(at, mask=m, other=0.0) * sv[None, :] + tl.load(at + R, mask=m, other=0.0) * ev[None, :]
+        at += 2 * R * R
+        a1 += tl.load(at, mask=m, other=0.0) * sv[None, :] + tl.load(at + R, mask=m, other=0.0) * ev[None, :]
+        at += 2 * R * R
+        a2 += tl.load(at, mask=m, other=0.0) * sv[None, :] + tl.load(at + R, mask=m, other=0.0) * ev[None, :]
+    rows = r_ptr + t * stride_r + i
+    g = 1.0 / (1.0 + tl.exp(-(tl.load(rows, mask=im, other=0.0) + tl.sum(a0, axis=1))))
+    cand = libdevice.tanh(tl.load(rows + R, mask=im, other=0.0) + tl.sum(a1, axis=1))
+    low = libdevice.tanh(tl.load(rows + 2 * R, mask=im, other=0.0) + tl.sum(a2, axis=1))
+    s = tl.load(state + i, mask=im, other=0.0).to(tl.float32)
+    tl.store(new_ptr + t * stride_n + i, g * s + (1.0 - g) * cand, mask=im)
+    tl.store(low_ptr + t * R + i, low.to(low_ptr.dtype.element_ty), mask=im)
+
+
+# -- capped-add --------------------------------------------------------------------------------------------------------
+@triton.jit(do_not_specialize=[])
+def capped_add_kernel(a_ptr, b_ptr, bias_ptr, out_ptr, stride_a, stride_b, N, cap, CAP: tl.constexpr,
+                      BLOCK: tl.constexpr):
+    # One row, BLOCK of its values: a + b + bias in FP32, with CAP cap * tanh(that / cap).
+    t = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    cm = c < N
+    y = tl.load(a_ptr + t * stride_a + c, mask=cm, other=0.0).to(tl.float32)
+    y += tl.load(b_ptr + t * stride_b + c, mask=cm, other=0.0).to(tl.float32)
+    y += tl.load(bias_ptr + c, mask=cm, other=0.0).to(tl.float32)
+    if CAP:
+        y = libdevice.tanh(y / cap) * cap
+    tl.store(out_ptr + t * N + c, y, mask=cm)
+
+
 # -- low-rank-gates -----------------------------------------------------------------------------------------------------
 @triton.jit(do_not_specialize=["T"])
 def gate_down_kernel(x_ptr, m_ptr, w_ptr, g_ptr, T, H, R, sx_t, sx_g, sm_t, sm_g, eps, BR: tl.constexpr,
@@ -322,27 +394,28 @@ def span_part_kernel(q_ptr, k_ptr, v_ptr, first_ptr, last_ptr, acc_ptr, ml_ptr, 
     r = rk // KVH
     lo = tl.maximum(sp * CHUNK, tl.load(first_ptr + r))
     hi = tl.minimum(sp * CHUNK + CHUNK, tl.load(last_ptr + r) + 1)
+    if lo >= hi:
+        return   # a split outside the row's span, which the merge does not read
     g = tl.arange(0, G)
     d = tl.arange(0, D)
     m_i = tl.full([G], float("-inf"), tl.float32)
     l_i = tl.zeros([G], tl.float32)
     acc = tl.zeros([G, D], tl.float32)
-    if lo < hi:
-        q = tl.load(q_ptr + rk * G * D + g[:, None] * D + d[None, :])
-        base = rk.to(tl.int64) * T * D
-        for start in range(lo, hi, BN):
-            n = start + tl.arange(0, BN)
-            nm = n < hi
-            kt = tl.load(k_ptr + base + n[None, :] * D + d[:, None], mask=nm[None, :], other=0.0)
-            sc = tl.dot(q, kt) * scale
-            sc = tl.where(nm[None, :], sc, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(sc, 1))
-            p = tl.exp(sc - m_new[:, None])
-            alpha = tl.exp(m_i - m_new)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            vt = tl.load(v_ptr + base + n[:, None] * D + d[None, :], mask=nm[:, None], other=0.0)
-            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vt)
-            m_i = m_new
+    q = tl.load(q_ptr + rk * G * D + g[:, None] * D + d[None, :])
+    base = rk.to(tl.int64) * T * D
+    for start in range(lo, hi, BN):
+        n = start + tl.arange(0, BN)
+        nm = n < hi
+        kt = tl.load(k_ptr + base + n[None, :] * D + d[:, None], mask=nm[None, :], other=0.0)
+        sc = tl.dot(q, kt) * scale
+        sc = tl.where(nm[None, :], sc, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(sc, 1))
+        p = tl.exp(sc - m_new[:, None])
+        alpha = tl.exp(m_i - m_new)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        vt = tl.load(v_ptr + base + n[:, None] * D + d[None, :], mask=nm[:, None], other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vt)
+        m_i = m_new
     at = rk * SPLITS + sp
     tl.store(acc_ptr + at * G * D + g[:, None] * D + d[None, :], acc)
     tl.store(ml_ptr + at * G * 2 + g * 2, m_i)
@@ -350,17 +423,20 @@ def span_part_kernel(q_ptr, k_ptr, v_ptr, first_ptr, last_ptr, acc_ptr, ml_ptr, 
 
 
 @triton.jit(do_not_specialize=[])
-def span_merge_kernel(acc_ptr, ml_ptr, out_ptr, SPLITS, G: tl.constexpr, D: tl.constexpr):
-    # One row's kv head: its splits' partials merged in split order, BF16 out.
+def span_merge_kernel(acc_ptr, ml_ptr, first_ptr, last_ptr, out_ptr, KVH, SPLITS, G: tl.constexpr, D: tl.constexpr,
+                      CHUNK: tl.constexpr):
+    # One row's kv head: the partials of the splits its span reaches merged in split order, BF16 out.
     rk = tl.program_id(0)
+    start = (tl.load(first_ptr + rk // KVH) // CHUNK).to(tl.int32)
+    end = (tl.load(last_ptr + rk // KVH) // CHUNK).to(tl.int32) + 1
     g = tl.arange(0, G)
     d = tl.arange(0, D)
     m = tl.full([G], float("-inf"), tl.float32)
-    for sp in range(0, SPLITS):
+    for sp in range(start, end):
         m = tl.maximum(m, tl.load(ml_ptr + (rk * SPLITS + sp) * G * 2 + g * 2))
     l = tl.zeros([G], tl.float32)
     acc = tl.zeros([G, D], tl.float32)
-    for sp in range(0, SPLITS):
+    for sp in range(start, end):
         at = rk * SPLITS + sp
         w = tl.exp(tl.load(ml_ptr + at * G * 2 + g * 2) - m)
         l += w * tl.load(ml_ptr + at * G * 2 + g * 2 + 1)

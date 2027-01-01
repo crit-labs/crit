@@ -16,6 +16,7 @@ loader holds the load to it.
 import json
 
 from crit_plugins.kernels import kv_pages_refused, quality_mode
+from crit_plugins.prompt_cache import SHARED
 from crit_plugins.steps import CHUNK, CORE
 
 from .blocks import library, seam_blocks
@@ -67,10 +68,10 @@ def kv_pages(asked, scales):
         raise ValueError(f"model-template: {refused}")
     if kind == "nvfp4" and quality_mode() != "speed":
         raise ValueError("model-template: nvfp4 KV pages are quality mode speed's (every attention read changes "
-                         "more than fp8:row's): state quality speed, or choose kv bf16 or fp8:row")
+                         "more than fp8:row's): state quality speed, or choose kv bf16, int8 or fp8:row")
     if kind == "fp8" and not scales:
         raise ValueError("model-template: fp8 KV pages take the checkpoint's static k_scale and v_scale, which it "
-                         "does not store: choose kv bf16 or fp8:row")
+                         "does not store: choose kv bf16, int8 or fp8:row")
     return kind
 
 
@@ -137,6 +138,7 @@ class Shape:
         self.chunk = self.step_plan.chunk(int(options["prefill_chunk"]))
         self.sequences = self.concurrency + 1   # every request decoding at once, and a score's
         self.kept = int(options["prompt_cache"])
+        self.keep_marks(int(options["prompt_marks"]))
         self.ck = ck = checkpoint
         self.residual = self.residuals[res["block"]](self, res)
         # How a looped decoder's passes follow each other (loop.py: its seam and its later passes' mixers), or None
@@ -221,11 +223,19 @@ class Shape:
         while self.chunk_chosen and self.chunk > max(self.context, CHUNK):
             self.chunk //= 2   # no prompt is longer than the context
 
+    def keep_marks(self, marks):
+        """The places of a prompt whose recurrent states the prompt cache keeps (prompt_marks), and with them the state
+        pools' sequences: the requests', or where that is more a kept prompt's (its end, its marks with one it took over,
+        its shared marks) and a new request's."""
+        self.prompt_marks = marks
+        self.state_sequences = max(self.sequences, marks + SHARED + 3) if self.kept and marks > 2 else self.sequences
+
     # -- the KV pools ----------------------------------------------------------------------------------------------------
     def planned_pools(self):
         """The KV pools the model makes, in the order it makes them: each window's layers ("kv", or ("kv", window) for
         a sliding window, a ring of pages a sequence), the draft layer's ("mtp", at option mtp_kv) and the pools of
-        keys blocks declare (BF16, value_dim 0; `sliding`: a ring of its window). The recurrence's state pools
+        keys blocks declare (BF16, value_dim 0; `sliding`: a ring of its window; `stride`: one row every so many
+        positions). The recurrence's state pools
         are not KV: none is listed."""
         found = []
         held = lambda window: (self.sequences * (window + self.chunk + 2 * self.page) if window  # noqa: E731 - a ring
@@ -234,24 +244,25 @@ class Shape:
             heads, dim = self.shapes[window]
             found.append({"key": ("kv", window) if window else "kv", "kind": "kv", "layers": list(layers),
                           "kv_heads": heads, "head_dim": dim, "value_dim": None, "dtype": self.kv_dtype,
-                          "tokens": held(window), "sliding": window})
+                          "tokens": held(window), "sliding": window, "stride": 1})
         if self.mtp:
             # the draft layer's attention as its spec states it (a latent attention's one head of kv_lora_rank)
             heads, dim = self.kv_shape(self.layers, self._spec("full_attention"))
             found.append({"key": "mtp", "kind": "mtp", "layers": [self.layers], "kv_heads": heads,
                           "head_dim": dim, "value_dim": None, "dtype": self.options["mtp_kv"],
-                          "tokens": self.kv_tokens, "sliding": 0})
+                          "tokens": self.kv_tokens, "sliding": 0, "stride": 1})
         for d in self.declared:
             if d["kind"] == "keys":
                 found.append({"key": d["key"], "kind": "keys", "layers": list(d["layers"]), "kv_heads": d["heads"],
                               "head_dim": d["dim"], "value_dim": 0, "dtype": d.get("dtype", "bf16"),
-                              "tokens": held(d.get("sliding", 0)), "sliding": d.get("sliding", 0)})
+                              "tokens": held(d.get("sliding", 0)), "sliding": d.get("sliding", 0),
+                              "stride": d.get("stride", 1)})
         return found
 
     @staticmethod
     def _price(pool, price):
         return int((price or _own_price)(len(pool["layers"]), pool["kv_heads"], pool["head_dim"], pool["dtype"],
-                                         pool["value_dim"]))
+                                         pool["value_dim"])) // pool["stride"]
 
     def kv_device_bytes(self, price=None):
         """The device bytes the KV pools take, whole pages (the placement plan's "kv"): price, the kv_cache plugin's
@@ -274,7 +285,8 @@ class Shape:
                 # (crit_plugins.assemble.PRICES) crit Eval multiplies by its protocol's KV precision
                 "kv_elements_per_token": sum(len(pool["layers"]) * pool["kv_heads"]
                                              * (pool["head_dim"] + (pool["head_dim"] if pool["value_dim"] is None
-                                                                    else pool["value_dim"])) for pool in grown)}
+                                                                    else pool["value_dim"])) // pool["stride"]
+                                             for pool in grown)}
 
     def layer_prefix(self, layer):
         """The tensor prefix of the checkpoint layer that layer `layer` runs (its source)."""

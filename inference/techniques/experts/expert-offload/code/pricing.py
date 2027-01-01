@@ -117,9 +117,8 @@ def miss_times(offload, layers, experts, hidden, size, rounds=24):
     # The experts the rounds route, twice what the caches hold, each read once by the host: its first read of a
     # store just loaded takes a virtual machine's memory half a millisecond, which a served expert pays once.
     held = {layer: held[layer][:top + 2 * own] for layer in served}
-    store = offload.store.region()[0].view(-1, size)
     with current().readers("expert-offload", "price", 8) as lane:
-        list(lane.map(lambda key: store[key, ::PAGE].sum(),
+        list(lane.map(lambda key: offload.store.bundle(*divmod(key, experts))[::PAGE].sum(),
                       [layer * experts + expert for layer in served for expert in held[layer]]))
     trials = []
     try:
@@ -159,20 +158,22 @@ def link_trials(offload, size, count=64, seconds=1.0, most=256):
         return None
     if mapped is None or offload.device.type != "cuda":
         return None
-    flat, total = mapped.view(-1), offload.shape[0] * offload.shape[1]
+    flat, total, store = mapped.view(-1), offload.shape[0] * offload.shape[1], offload.store
     left = offload.store.left   # held on the device alone: not in host memory
     keys = [key for key in (((7 + i) * 9973) % total for i in range(count)) if key not in left]
     if not keys:
         return None
+    spans = [store.span(key) for key in keys]
+    share = len(keys) * size / sum(own for _, own in spans)   # bundles of their layers' own bytes, told for a slot's
     target = torch.empty(len(keys), size, dtype=torch.uint8, device=offload.device)
     found, began, woke = [], None, None
     while len(found) < most and (began is None or len(found) < 5 or time.perf_counter() - began < seconds):
         torch.cuda.synchronize(offload.device)
         started = time.perf_counter()
-        for i, key in enumerate(keys):
-            target[i].copy_(flat[key * size:(key + 1) * size], non_blocking=True)
+        for i, (at, own) in enumerate(spans):
+            target[i, :own].copy_(flat[at:at + own], non_blocking=True)
         torch.cuda.synchronize(offload.device)
-        found.append((time.perf_counter() - started) * 1e6 / len(keys))
+        found.append((time.perf_counter() - started) * 1e6 / len(keys) * share)
         if began is None:
             began = time.perf_counter()   # the first batch brought the pages in: the clock starts after it
         elif 2 * found[-1] < max(found[1:]) and (woke is None or 2 * found[-1] < found[woke]):

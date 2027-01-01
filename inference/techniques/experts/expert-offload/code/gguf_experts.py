@@ -7,7 +7,8 @@ projection Q2_0 or IQ4_NL), so the bundle layout is the layers' formats ({layer:
 expert's gate rows and up rows (one format: the model plugin stacks them) and, at the next 64-byte boundary, its down
 rows, all as the file stores them. The store's and the cache's slots are of one size, the bundle most layers need:
 the smallest layer bundle past which the layers left over (outsized: a few layers stored in a wider format) hold at
-most OUTSIZED of every expert's bytes. A smaller layer's bundle is padded to the slot; an outsized layer's bundle is
+most OUTSIZED of every expert's bytes. A smaller layer's bundle takes its own
+bytes in the store, and a slot of the smallest size that holds it (slot_sizes.py); an outsized layer's bundle is
 stored in pieces of a slot each (its first piece at its own key, the others in extra store layers after the model's),
 and the engine keeps such a layer whole on the device at its own size, outside the cache.
 
@@ -165,15 +166,17 @@ class GgufRoutes:
         pass
 
     def _views(self, layer, store):
-        """The layer's gate-up and down stacks over every slot of `store` (uint8 [slots][slot bytes]: the cache's
-        slots, or an outsized layer's own [experts][its size]), in place."""
+        """The layer's gate-up and down stacks over `store`, in place: uint8 rows [n][bytes], an expert from the start of
+        its row on (the cache's slots; an outsized layer's own [experts][its size]; or rows shorter than an expert, which
+        name where it lies among slots of several sizes)."""
         g, d = self.types[layer]
         rows_gu = _row_bytes_id(g, self.hidden)
         rows_dn = _row_bytes_id(d, self.inter)
-        slots, size = store.shape
+        size, at = store.shape[1], self.found["offsets"][layer]
         flat = store.view(-1)
+        slots = (flat.numel() - at - self.hidden * rows_dn) // size + 1   # the rows an expert starts at
         gate_up = flat.as_strided((slots, 2 * self.inter, rows_gu), (size, rows_gu, 1), 0)
-        down = flat.as_strided((slots, self.hidden, rows_dn), (size, rows_dn, 1), self.found["offsets"][layer])
+        down = flat.as_strided((slots, self.hidden, rows_dn), (size, rows_dn, 1), at)
         return (self.kernel.GgufMatrix(gate_up, g, self.hidden), self.kernel.GgufMatrix(down, d, self.inter))
 
     def _gate(self, both):
@@ -207,9 +210,8 @@ class GgufRoutes:
         # A prompt chunk: its routes sorted by slot, each slot's rows times its expert's matrices in gguf-rows' grouped
         # GEMM (one staging and one GEMM launch a batch of experts; each row the bits of the plain call on its expert)
         order = torch.argsort(slot, stable=True)
-        counts = torch.bincount(slot.to(torch.long), minlength=store.shape[0])
-        used = counts.nonzero().flatten()
-        experts, rows = used.tolist(), counts.index_select(0, used).tolist()   # one synchronization
+        used, counts = torch.unique_consecutive(slot.index_select(0, order), return_counts=True)
+        experts, rows = torch.stack([used.to(torch.long), counts]).tolist()   # one synchronization
         h = self._gate(self.kernel.gemm_experts(xr.index_select(0, order).contiguous(), gate_up, experts, rows))
         y = torch.empty(routes, self.hidden, dtype=torch.bfloat16, device=x.device)
         y.index_copy_(0, order, self.kernel.gemm_experts(h, down, experts, rows))

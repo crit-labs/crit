@@ -31,7 +31,7 @@ HYV4FlashEngramLayer)."""
 from ..core.indexed_attention.indexed_attention import IndexedAttention
 from ..core.latent_attention.latent_attention import LatentAttention
 from ..core.ngram_rows.reference import ngram_hash as hashed_rows
-from ..core.template.blocks import _tensor, row_sum, sigmoid
+from ..core.template.blocks import _tensor, alone, row_sum, sigmoid
 
 
 class IndexedLatentAttention(LatentAttention, IndexedAttention):
@@ -122,13 +122,11 @@ class IndexedLatentAttention(LatentAttention, IndexedAttention):
         earlier, _ = pool.rows_at(self.layer, plan.previous, dtype=own.dtype)
         last = own if plan.at is None else own.index_select(0, plan.at)
         group = torch.cat([earlier.reshape(n, size - 1, dim), last[:, None, :]], dim=1).float()
-        found = []
-        # a group at a time where its key must not follow how many groups the call completes (blocks.alone's rule)
-        apart = m.rows_alone or not ctx.prompt
-        for one in (group.split(1) if apart else (group,)):
-            weights = torch.softmax(one @ self.group_gate + self.group_bias, dim=1)
-            found.append((weights * (one @ self.group_value)).sum(dim=1))
-        pooled = found[0] if len(found) == 1 else torch.cat(found)
+
+        def pool_of(groups):
+            weights = torch.softmax(groups @ self.group_gate + self.group_bias, dim=1)
+            return (weights * (groups @ self.group_value)).sum(dim=1)
+        pooled = alone(pool_of, group)   # a group's key does not follow how many groups the call completes
         key = (pooled * torch.rsqrt(row_sum(pooled * pooled) / dim + m.eps)[:, None] * self.group_norm).to(own.dtype)
         pool.write(self.layer, plan.target, self._turned(key[:, None, :], ctx, plan.starts), None)
 

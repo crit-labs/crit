@@ -92,12 +92,13 @@ class DeviceExpertsTests(PluginTestCase):
         self.torch = __import__("torch") if self.device() else None
 
     def experts(self, fmt, activations="bf16", kernel=True, E=6, seed=0, arithmetic="tensor", layer=3, inputs=True,
-                into=None, where=None, prompt_routes="auto"):
+                into=None, where=None, prompt_routes="auto", prompt_arithmetic="auto"):
         """A plugin (or `into`) with E experts of `fmt` loaded in `layer`, their matrices carrying input_scale (each
         expert's pair kept in self.inputs) unless inputs is False."""
         torch = self.torch
         experts = into or self.assemble(USE, {"activations": activations, "kernel": kernel,
-                                              "arithmetic": arithmetic, "prompt_routes": prompt_routes})["experts"]
+                                              "arithmetic": arithmetic, "prompt_routes": prompt_routes,
+                                              "prompt_arithmetic": prompt_arithmetic})["experts"]
         g = torch.Generator().manual_seed(seed)
         self.inputs = {}
         for e in range(E):
@@ -446,14 +447,17 @@ class DeviceExpertsTests(PluginTestCase):
                 self.assertEqual(auto.facts()["experts"]["layers"]["3"]["arithmetic"], runs)
                 same = self.experts(fmt, "nvfp4", True, E=8, seed=21, arithmetic=runs, inputs=inputs)
                 self.assertTrue(torch.equal(got, same.forward(3, x, ids, w)))
-                # an NVFP4 layer without input scales: its prompt rows on the FP4 tensor cores at each route's own
-                # scale (fp4-row) where the GPU has them and nothing asks the prompt rows exact; decode rows tensor
-                split = fmt == "nvfp4" and not inputs and probe.fp4_available()
-                prompt = auto.forward(3, x, ids, w, prompt=True)
-                rows = self.experts(fmt, "nvfp4", True, E=8, seed=21, arithmetic="fp4-row" if split else runs,
-                                    inputs=inputs)
-                self.assertTrue(torch.equal(prompt, rows.forward(3, x, ids, w)))
-                self.assertEqual(auto.exactness(), {"decode": "row-exact", "prompt": "row-exact" if split else "exact"})
+                # a prompt row is the decode row's arithmetic, an NVFP4 layer without input scales on 16-bit
+                # activations: 4-bit ones at each route's own scale (fp4-row) only where the option names them
+                self.assertTrue(torch.equal(auto.forward(3, x, ids, w, prompt=True), got))
+                self.assertEqual(auto.exactness(), {"decode": "row-exact", "prompt": "exact"})
+                if fmt == "nvfp4" and not inputs and probe.fp4_available():
+                    split = self.experts(fmt, "auto", True, E=8, seed=21, arithmetic="auto", inputs=inputs,
+                                         prompt_arithmetic="fp4-row")
+                    rows = self.experts(fmt, "nvfp4", True, E=8, seed=21, arithmetic="fp4-row", inputs=inputs)
+                    self.assertTrue(torch.equal(split.forward(3, x, ids, w, prompt=True), rows.forward(3, x, ids, w)))
+                    self.assertTrue(torch.equal(split.forward(3, x, ids, w), got))
+                    self.assertEqual(split.exactness(), {"decode": "row-exact", "prompt": "row-exact"})
 
     def test_prompt_routes_in_16_bits_keep_a_prompt_rows_own_bits_and_say_so(self):
         # Where the engine asks its prompt rows less than exact, their routes stay in BF16 until the combine: close to the

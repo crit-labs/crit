@@ -24,6 +24,10 @@ it), crit run ... eval records the rung unreachable on the run and reserves noth
 cap, since Eval's work scales with the model and the device: it may run to the
 segment's deadline, and each request is bounded by the rates the engine measured in it (crit_eval.run.deadline), so a
 hung engine stops the attempt.
+
+An Eval that does not certify scores no fixed text again that an earlier Eval of the same engine scored (scores_key):
+crit-eval carries the scores out of that attempt's journal (crit_eval.run.carry), the result names each one, and
+everything else is measured. `--fresh` scores them all again.
 """
 import contextlib
 import os
@@ -185,14 +189,18 @@ def settle_abandoned(store, run_id, root, folder, name, journal):
 def baseline_result(store, run_id, value):
     """The Eval result --baseline names: a candidate of the run (its newest completed Eval result), a path in the run
     folder (candidates/ID/eval/ATTEMPT.json, as crit prints them), or any other path, absolute or from the working
-    directory."""
+    directory. None for a packaged candidate without a completed Eval (sealed on its checks): the generality gate
+    measures its package (baseline_package) beside this one and needs no result of it; nothing else compares with it."""
     from .checks import eval_results
     root = store.directory(run_id)
     text = str(value)
     if (root / "candidates" / text).is_dir() and "/" not in text and "\\" not in text:
         found = eval_results(root / "candidates" / text)
         if not found:
-            raise ValueError(f"--baseline {text}: the candidate has no completed Eval result")
+            if baseline_package(store, run_id, value) is None:
+                raise ValueError(f"--baseline {text}: the candidate has no completed Eval result and no package the "
+                                 "generality gate could measure")
+            return None
         return read_json(found[-1])
     path = Path(text)
     if not path.is_absolute() and not path.is_file() and (root / path).is_file():
@@ -219,13 +227,57 @@ def baseline_package(store, run_id, value):
     return package if (package / "manifest.json").is_file() and candidate_spec(folder) is None else None
 
 
-def eval_key(package_sha, device, prepared, data, options, parts):
-    """The measurement key of an Eval (crit.measurements): the package it measured, the GPU, the checkpoint as Eval
-    identifies it, crit Eval's protocol and version, and every option that changes what it measures, the prepared
-    data's sha256 among them (the baseline as the digest of the result it is). The label is a name, not a
-    measurement, and stays out."""
+def eval_protocol():
+    """crit Eval as a measurement's key names it: its version, protocol and code (a checkout changes
+    between versions)."""
     import crit_eval
     from crit_eval import EVAL_DIR, load_json
+    from crit_eval.run.carry import code_sha256
+    return {"crit_eval": crit_eval.__version__, "protocol": load_json(EVAL_DIR / "protocol.json")["protocol"],
+            "code_sha256": code_sha256()}
+
+
+def scores_key(folder, configuration, device, prepared, environment, kv_tokens, one_process):
+    """(key, why not) of the fixed texts' scores by the candidate packaged in `folder` (crit.measurements, eval-scores).
+    The subject is what the engine is (package_digest): its configuration and files, not its candidate, so an engine
+    packaged again is the same one. No key for an engine whose arithmetic the package does not settle: an external one,
+    and one that times its choices when it loads."""
+    from crit.engine.routes import gpu_of, package_digest
+    from crit.measurements import measurement_key
+    from .external import spec_of
+    from .recorded import answers
+    if spec_of(configuration) is not None:
+        return None, "an external engine's code is not in its package"
+    try:
+        subject = {"engine_sha256": package_digest(folder / "package")}
+    except ValueError as refused:
+        return None, str(refused)
+    if not answers(folder / "package", configuration, kv_tokens):
+        return None, "the package holds no decisions record, so each load times its choices again"
+    return measurement_key("eval-scores", subject, gpu_of(device), prepared["model"]["sha256"], eval_protocol(),
+                           {"context_tokens": kv_tokens, "one_process": bool(one_process)}, environment), None
+
+
+def kept_scores(measurements, key, log):
+    """The journal of the kept Eval that scored the fixed texts under exactly `key`; None without one, the log
+    saying why."""
+    found = measurements.lookup(key)
+    if "reuse" not in found:
+        log(f"crit run eval: every fixed text is scored: {found['refused']}")
+        return None
+    kept = found["reuse"]["result"]
+    path = measurements.root.parent / kept["path"]
+    if not path.is_file() or file_sha(path) != kept["sha256"]:
+        log(f"crit run eval: every fixed text is scored: the kept journal {kept['path']} is gone or changed")
+        return None
+    return path
+
+
+def eval_key(package_sha, device, prepared, data, options, parts, environment):
+    """The measurement key of an Eval (crit.measurements): the package it measured, the GPU, the checkpoint as Eval
+    identifies it, crit Eval itself (eval_protocol), the environment (crit.environment) and every option that changes
+    what it measures, the prepared data's sha256 among them (the baseline as the digest of the result it is). The label
+    is a name, not a measurement, and stays out."""
     from crit_eval.quality.prepare import PREPARED
     from crit.engine.routes import gpu_of
     from crit.measurements import measurement_key
@@ -239,12 +291,13 @@ def eval_key(package_sha, device, prepared, data, options, parts):
     if options.get("baseline_package") is not None:
         chosen["baseline_package"] = digest(read_json(Path(options["baseline_package"]) / "manifest.json"))
     return measurement_key("eval", {"package_sha256": package_sha}, gpu_of(device), prepared["model"]["sha256"],
-                           {"crit_eval": crit_eval.__version__, "protocol": load_json(EVAL_DIR / "protocol.json")["protocol"]},
-                           {**chosen, "parts": sorted(parts), "prepared_sha256": file_sha(Path(data) / PREPARED)})
+                           eval_protocol(),
+                           {**chosen, "parts": sorted(parts), "prepared_sha256": file_sha(Path(data) / PREPARED)},
+                           environment)
 
 
 def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, seconds=None, label=None, stage=None,
-             certify=False, budget_seconds=None, resume=None, reuse=False, baseline_package=None):
+             certify=False, budget_seconds=None, resume=None, reuse=False, baseline_package=None, fresh=False):
     """Reserve, score the data's quality texts on the run's model unless stored, serve the candidate, run Eval on it
     over the chat API, stop the server and settle. baseline_package: the baseline
     engine's package folder (baseline_package()), for the generality gate. stage, certify and budget_seconds: how far Eval measures
@@ -253,12 +306,16 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     relative to the run, sha256) and its status. Every completed Eval is kept in the workspace's measurements/ by its
     key (eval_key, crit.measurements); `reuse` takes the one kept under this Eval's exact key instead of measuring
     (an attempt that copies it, labelled `reused` with where and why), and is refused, naming the fields that differ,
-    where the key changed."""
+    where the key changed. An Eval that does not certify takes the fixed texts' scores of an earlier one of the same
+    engine (scores_key); `fresh` scores them again."""
     from crit_eval import load_json, machine_settings
     from crit_eval.quality.prepare import PREPARED, model_identity, prepared_template
     from crit_eval.run.journal import path_for
     from crit_eval.run.runner import PARTS
     from .external import candidate_spec
+    if fresh and (reuse or resume):
+        raise ValueError("--fresh measures everything; --reuse and --resume take what an earlier Eval measured: "
+                         "give one")
     root = store.directory(run_id)
     run = load_run(root)
     folder = unsealed(root, candidate_id)
@@ -299,6 +356,7 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
     settings = machine_settings()
     reserve = settings.get("context_reserve_gib")
     earlier = resumable(store, run_id, root, folder, None if resume is True else resume) if resume else None
+    from crit.environment import environment
     from crit.measurements import FOLDER, MeasurementStore, reused_label
     measurements = MeasurementStore(store.root / FOLDER)
     package_sha = digest(read_json(folder / "package" / "manifest.json"))
@@ -313,7 +371,11 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
         vram_headroom_bytes=constraints["vram_headroom_bytes"],
         context_reserve_bytes=round(reserve * (1 << 30)) if reserve is not None else None, stage=stage,
         certify=certify, budget_seconds=budget_seconds)
-    key = eval_key(package_sha, device, prepared, data, key_options, parts)
+    configuration = read_json(folder / "candidate.json")["configuration"]
+    around = environment(model, configuration, store.project)
+    key = eval_key(package_sha, device, prepared, data, key_options, parts, around)
+    scores, unkept = scores_key(folder, configuration, device, prepared, around, constraints["kv_tokens"],
+                                Served.one_process)
     found = measurements.lookup(key)
     reused = None
     if reuse:
@@ -346,7 +408,7 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
                    # What makes this attempt's measurements the ones a resumed attempt may answer from.
                    identity={"run_id": run_id, "candidate_id": candidate_id, "package_sha256": reservation["package_sha256"],
                              "parts": sorted(parts), "label": label},
-                   resume=earlier)
+                   resume=earlier, scores_key=scores)
     out = folder / "eval" / f"{attempt.id}.json"
     journal = path_for(out)
     store.eval_started(run_id, reservation, journal, earlier)
@@ -362,15 +424,26 @@ def evaluate(store, run_id, candidate_id, data, parts=None, baseline=None, secon
             if "reuse" in found:
                 log(f"crit run eval: an Eval of this exact key is kept ({found['reuse']['key_sha256'][:12]}); "
                     "--reuse takes it instead of measuring")
+            if "quality" in parts and not (certify or stage == "full" or fresh or resume):
+                if scores is None:
+                    log(f"crit run eval: every fixed text is scored: {unkept}")
+                else:
+                    options["carry"] = kept_scores(measurements, scores, log)
             result = _measure(store, run_id, candidate_id, attempt, attempt.deadline_at, model, data, out, parts,
                               options, log)
     # Eval and the server ran in this process; the resident host's exit is part of the cleanup. The journal and the
     # result (complete, or what an attempt that stopped measured) are evidence beside the log.
     settled = attempt.settle(evidence=(journal, out))
     if (settled.get("outcome") == "completed" and reused is None and out.is_file()
-            and (result.get("status") or {}).get("gates") is not None):
+            and (result.get("status") or {}).get("gates") is not None
+            # Changed while it measured (crit edited, a library installed): nobody can say which one it measured.
+            and environment(model, configuration, store.project) == around):
+        source = {"run_id": run_id, "candidate_id": candidate_id, "attempt": attempt.id}
         measurements.record(key, result={"path": out.relative_to(store.root).as_posix(), "sha256": file_sha(out)},
-                            source={"run_id": run_id, "candidate_id": candidate_id, "attempt": attempt.id})
+                            source=source)
+        if scores is not None and (result.get("quality") or {}).get("status") == "scored" and journal.is_file():
+            measurements.record(scores, result={"path": journal.relative_to(store.root).as_posix(),
+                                                "sha256": file_sha(journal)}, source=source)
     attempt.finish(f"; its journal keeps what it measured: crit run --id {run_id} eval --candidate {candidate_id} "
                    f"--resume {attempt.id} goes on from there" if journal.is_file() else "")
     # A candidate created from a plan gets the plan's outcome: its forecast next to what Eval measured.

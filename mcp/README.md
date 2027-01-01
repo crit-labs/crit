@@ -91,7 +91,7 @@ on, and `crit_run_recover` proves an abandoned lease.
 
 AGENTS.md and the guides it links (Improving an engine, Techniques, Building engines, Run records, Plugins, Routes,
 Serving, the contribution criteria,
-Contributing and the CLI, Inference, Kernels, Models, smoke and MCP READMEs) are resources, `crit://AGENTS.md`,
+Contributing and the CLI, Inference, Kernels, Models, smoke and MCP READMEs) and `settings.example.toml` are resources, `crit://AGENTS.md`,
 `crit://docs/PLUGINS.md` and so on, for an agent that does not share the checkout's filesystem. The server's instructions tell the agent to read AGENTS.md first. A crit
 installed from its wheel carries them all (in `crit/library/guides`), so `crit mcp` serves the guides of the
 release it runs without a checkout.

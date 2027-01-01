@@ -156,6 +156,9 @@ def test_products(dtype):
           ref_act("gelu_tanh", x[:, 0::2]) * x[:, 1::2].double())
     close(fn.sigmoid_mul(up, gate, out_dtype=torch.float32), up.double() * torch.sigmoid(gate.double()))
     close(fn.relu_square(x, out_dtype=torch.float32), torch.relu(x.double()).square())
+    capped = fn.relu_square(x, out_dtype=torch.float32, cap=3.0)
+    close(capped, torch.relu(3.0 * torch.tanh(x.double() / 3.0)).square())
+    assert torch.equal(capped, torch.relu(3.0 * torch.tanh(x.float() / 3.0)).square())   # torch's ops, bit for bit
     big = torch.tensor([[-100.0, 100.0, -30.0, 0.0]], device=dev)
     assert torch.isfinite(fn.silu_mul(big, big)).all() and torch.isfinite(fn.gelu_mul(big, big, approximate="tanh")).all()
 
@@ -187,6 +190,10 @@ def test_a_weight_per_stream_and_the_stream_mixes(dtype):
         expected = kept.double() + factor * row.double()[:, None, :]
         assert fn.stream_add(kept, row, weights) is kept
         close(kept, expected)
+        forgetting = (per_stream[:1] * 0.1 + 0.5).expand(5, 4)        # one factor a stream, expanded over the tokens
+        kept = streams.float().clone()
+        expected = kept.double() * forgetting.double()[:, :, None] + factor * row.double()[:, None, :]
+        close(fn.stream_add(kept, row, weights, keep=forgetting), expected)
 
 
 # -- rows alone and beside others ----------------------------------------------------------------------------------
@@ -228,6 +235,7 @@ def calls(width, heads, dim, rotary, fn=fn):
         "rms_norm bias": lambda k: fn.rms_norm(x[:k].clone(), w, 1e-6, residual=r[:k].clone(), bias=w,
                                                out_dtype=torch.bfloat16)[0],
         "relu_square": lambda k: fn.relu_square(x[:k].clone()),
+        "relu_square capped": lambda k: fn.relu_square(x[:k].clone(), cap=3.0),
         "l2_norm": lambda k: fn.l2_norm(h[:k].clone()),
         "silu_mul": lambda k: fn.silu_mul(gate_up[:k].clone()),
         "gelu_mul": lambda k: fn.gelu_mul(gate_up[:k].clone(), layout="interleaved"),
@@ -235,6 +243,8 @@ def calls(width, heads, dim, rotary, fn=fn):
         "rms_norm per stream": lambda k: fn.rms_norm(streams[:k].clone(), sw, 1e-6, offset=1.0, out_dtype=torch.bfloat16),
         "stream_sum": lambda k: fn.stream_sum(streams[:k].clone(), gates[:k].clone(), "sigmoid", 0.25),
         "stream_add": added,
+        "stream_add keep": lambda k: fn.stream_add(streams[:k].clone(), x[:k].clone(), per_stream[:k].clone(),
+                                                   keep=(per_stream[:1] * 0.1 + 0.5).expand(k, -1)),
         "stream_add_norm": added_normed,
         "rms_norm_rope_pair": lambda k: torch.cat([t.flatten(1) for t in fn.rms_norm_rope_pair(
             h[:k].clone(), kv[:k].clone(), hw, hw, 1e-6, positions[:k].clone(), freqs, offset=1.0)], -1),

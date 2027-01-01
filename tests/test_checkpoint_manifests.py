@@ -135,6 +135,50 @@ class LayerCutTests(unittest.TestCase):
             self.assertEqual(os.stat(source / "table.safetensors").st_ino,
                              os.stat(Path(folder, "prefix", "table.safetensors")).st_ino)
 
+    def test_a_gguf_is_cut_block_by_block_with_its_metadata(self):
+        import json
+        from crit.preflight import cut as layer_cut
+        from crit_core.model import open_model
+        from gguf_writer import gguf_bytes
+        arch = "deepseek2"
+        metadata = [("general.architecture", arch), (f"{arch}.block_count", 5), (f"{arch}.nextn_predict_layers", 1),
+                    (f"{arch}.leading_dense_block_count", 1), (f"{arch}.attention.window", [True, False, True, False, False]),
+                    (f"{arch}.ple.layers", [0, 2]), (f"{arch}.ple.offsets", [1, 2, 3, 4, 5, 6]),
+                    (f"{arch}.ple.file", "table.gguf"), ("tokenizer.ggml.tokens", ["a", "b", "c", "d", "e"]),
+                    ("general.name", "probe")]
+        tensors = [("token_embd.weight", "F32", (5, 4), bytes(range(80)))]
+        tensors += [(f"blk.{i}.ffn_up.weight", "Q8_0", (3, 32), bytes([i]) * 102) for i in range(5)]
+        config = {"model_type": "probe", "num_hidden_layers": 4, "joined": [1, 3],
+                  "layer_types": ["full_attention", "sliding_attention", "full_attention", "full_attention"]}
+        plugin = {"layout": {"before": [{"block": "table", "layers": "joined"}]}}
+        self.assertEqual(layer_cut.table_keys(plugin), ("ple_layer_ids", "joined"))
+        self.assertEqual(layer_cut.default_layers(config, ("joined",)), [0, 1])
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder, "source"), Path(folder, "cut")
+            source.mkdir()
+            (source / "model.gguf").write_bytes(gguf_bytes(metadata, tensors))
+            (source / "table.gguf").write_bytes(gguf_bytes([("general.architecture", arch)],
+                                                           [("per_layer_token_embd.weight", "BF16", (6, 4))]))
+            (source / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            summary = layer_cut.cut(source, target, [0, 1, 2], tables=("joined",))
+            self.assertEqual((summary["linked"], summary["written"]), (["table.gguf"], ["model.gguf"]))
+            found, whole = open_model(target), open_model(source)
+            get = found.weights.get
+            self.assertEqual((get(".block_count"), get(".leading_dense_block_count"), get(".attention.window")),
+                             (4, 1, (True, False, True, False)))   # three layers and the draft block
+            self.assertEqual(found.draft_blocks, {3})
+            self.assertEqual((get(".ple.layers"), get(".ple.offsets")), ((0, 2), (1, 2, 3, 4, 5, 6)))
+            self.assertEqual(get("tokenizer.ggml.tokens"), ("a", "b", "c", "d", "e"))
+            self.assertEqual(found.weights.files[0].value_types, whole.weights.files[0].value_types)
+            self.assertEqual(found.json("config.json")["num_hidden_layers"], 3)
+            for new, old in enumerate((0, 1, 2, 4)):
+                tensor = found.tensors[f"blk.{new}.ffn_up.weight"]
+                self.assertEqual(tensor.shard.read_bytes()[tensor.data_begin:tensor.data_end], bytes([old]) * 102)
+            layer_cut.cut(source, Path(folder, "one"), [1, 2], tables=("joined",))   # a layer renumbered
+            get = open_model(Path(folder, "one")).weights.get
+            self.assertEqual((get(".ple.layers"), get(".ple.offsets"), get(".leading_dense_block_count")),
+                             ((1,), (4, 5, 6), 0))
+
 
 @unittest.skipIf(torch is None, "torch")
 class DeclaredUnreadTests(unittest.TestCase):

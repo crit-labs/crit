@@ -781,4 +781,6 @@ class CudaLowPrefill(LowPrefill):
 
     def valid_for(self, knobs, shape):
         capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
-        return int(shape["KIND"]) in (1, 2) and int(shape["D"]) in (64, 128) and capability >= (8, 9)
+        if int(shape["D"]) == 256 and (knobs.get("WARPS") or 0) > 4:
+            return False   # (the tile takes four there: two warps a row group)
+        return int(shape["KIND"]) in (1, 2) and int(shape["D"]) in (64, 128, 256) and capability >= (8, 9)

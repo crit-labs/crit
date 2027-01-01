@@ -186,6 +186,58 @@ def test_dynamic_conv(ops):
         ops.dynamic_conv(h, both[:, :, 0], base, 32)
 
 
+def test_span_attention_reads_only_its_span(ops):
+    """A long cache's splits outside the span are neither written nor merged: the bits of the same span in a cache that
+    ends behind it, wherever the span lies."""
+    q = randn(60, 2, 2, 16, 128, dtype=BF16)
+    k, v = randn(61, 2, 2, 9000, 128, dtype=BF16), randn(62, 2, 2, 9000, 128, dtype=BF16)
+    first, last = torch.tensor([0, 1500], device="cuda"), torch.tensor([600, 2559], device="cuda")
+    found = ops.span_attention(q, k, v, first, last)
+    ok("span-attention", found, contracts.reference("span-attention")(q, k, v, first, last))
+    short = ops.span_attention(q, k[:, :, :2560].contiguous(), v[:, :, :2560].contiguous(), first, last)
+    assert torch.equal(found, short)
+
+
+def test_tap_join(ops):
+    t, heads, d, taps = 6, 8, 96, 3
+    rows, back = randn(63, t, heads * d + heads * taps, dtype=BF16), randn(64, t, taps * heads * d)
+    x, own, static = rows[:, :heads * d], rows[:, heads * d:], randn(65, taps, heads * d)   # views of one product's rows
+    reference = contracts.reference("tap-join")
+    found = ops.tap_join(back, own, static, x, 0.4)
+    assert found.dtype == BF16
+    ok("tap-join", found, reference(back, own, static, x, 0.4))
+    ok("tap-join", ops.tap_join(back.to(BF16), own, static, x, 0.4, torch.float32),
+       reference(back.to(BF16), own, static, x, 0.4), "fp32-output")
+    assert torch.equal(found, ops.tap_join(back, own.contiguous(), static, x.contiguous(), 0.4))
+    alone(lambda b, o, r: ops.tap_join(b, o, static, r, 0.4), back, own, x)
+    with pytest.raises(ValueError):
+        ops.tap_join(back, own[:, :-1], static, x, 0.4)
+
+
+def test_gated_step(ops):
+    t, r = 6, 200                                            # a width that is no block's
+    rows, w, table = randn(66, t, 3 * r), randn(67, 3 * r, 2 * r, scale=0.07), randn(68, 50, r, dtype=BF16)
+    states, ids = randn(69, t, 3, r).tanh(), torch.tensor([4, 49, 0, 7, 7, 21], device="cuda")
+    want = contracts.reference("gated-step")(rows, states[:, 0], table, ids, w)
+    state, low = ops.gated_step(rows, states[:, 0], table, ids, w)
+    ok("gated-step", state, want[0], "state")
+    ok("gated-step", low, want[1])
+    kept, out = states[:, 0].clone(), states[:, 1]
+    again = ops.gated_step(rows, states[:, 0], table, ids, w, state_out=out)   # into the next step's rows
+    assert torch.equal(states[:, 1], state) and torch.equal(again[1], low) and torch.equal(states[:, 0], kept)
+    for part in (0, 1):
+        alone(lambda a, s, i: ops.gated_step(a, s, table, i, w)[part], rows, kept, ids)
+    with pytest.raises(ValueError):
+        ops.gated_step(rows, kept, table, ids, w, state_out=kept)
+
+
+def test_capped_add(ops):
+    a, b, bias = randn(70, 6, 2, 5000, scale=20.0), randn(71, 6, 5000, dtype=BF16), randn(72, 5000)
+    for cap in (0.0, 30.0):
+        ok("capped-add", ops.capped_add(a[:, 0], b, bias, cap), contracts.reference("capped-add")(a[:, 0], b, bias, cap))
+    alone(lambda x, y: ops.capped_add(x, y, bias, 30.0), a[:, 1], b)
+
+
 def test_a_graph_replays_the_eager_bits(ops):
     x, scale = randn(25, 6, 24, 128), randn(26, 24, 128).abs() + 0.5
     eager = ops.head_clip(x, 2.0, scale)

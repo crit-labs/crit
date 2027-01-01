@@ -124,6 +124,7 @@ def compare(a, b, tolerance):
 # position offset or a stale cache makes the text's tokens more or less likely on the faulty path (a lean: a signed
 # mean past BIAS_ERRORS standard errors and past BIAS_SHARE of the rows' mean |difference|).
 BIAS_ERRORS, BIAS_SHARE = 3.0, 0.25
+PARTS_AT_END, LEANS = "the prefix's last rows part most", "the whole prompt leans"   # how fault_shape names them
 END_ROWS = 4   # the last rows of a prefix a leaking mask moves (the ones that could see past its end)
 
 
@@ -157,6 +158,18 @@ def at_end(a, b, tolerance):
     else:
         ending = within(rest, tolerance) and not within(last, tolerance)
     return ending, last["mean"], rest["mean"]
+
+
+def fault_shape(a, b, tolerance):
+    """The shape of a fault in how a prefix's rows part from the whole prompt's, in words, or "" where they part as
+    rounding does: at its end, as a leaking mask moves them (at_end), or leaning, as a wrong position or a stale cache
+    does (lean)."""
+    ending, last, rest = at_end(a, b, tolerance)
+    if ending:
+        return (f"; {PARTS_AT_END} (mean delta {last:.4f} against {rest:.4f} before them), as a mask that shows later "
+                "tokens would")
+    leaning = lean(a, b)
+    return f"; {LEANS}: " + lean_summary(leaning) if leaning["leans"] else ""
 
 
 def lean_summary(found):

@@ -5,7 +5,7 @@
   "title": "Attention over paged KV caches in Triton: page writes (BF16, FP16, FP8, INT8, NVFP4), split-KV decode and verify windows merged by their log-sum-exps, causal prompt chunks, and flash structures (grouped heads packed into tensor-core tiles, contiguous KV splits) for windows and prompt chunks, a CUDA flash tile (queries in shared memory, 16 rows a warp) for both, and low-precision prompt chunks (INT8 or FP4 queries times smoothed keys, FP8 P V; over FP8 pages the stored codes on FP8 tensor cores) for quality mode speed",
   "package": "paged_kv_attention",
   "language": "triton",
-  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_gate_kernel", "_low_prefill_kernel", "_merge_kernel", "_prefill_kernel", "_round_slots_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cw_low", "cw_merge", "cw_merge2", "cw_union", "cw_window"],
+  "launches": ["_decode_nvfp4_kernel", "_flash_kernel", "_flash_merge_kernel", "_gate_kernel", "_low_prefill_kernel", "_merge_kernel", "_prefill_kernel", "_round_slots_kernel", "_sparse_kernel", "_window_kernel", "_write_kernel", "cl_merge", "cw_low", "cw_merge", "cw_merge2", "cw_union", "cw_window"],
   "capabilities": [
     "8.0",
     "8.6",
@@ -706,7 +706,7 @@
       "bench": "bench.py:FlashFused"
     },
     "cuda-low-prefill": {
-      "what": "a causal prompt chunk of one sequence over FP8 pages in low precision (prefill_low with qk fp8, pv fp8; quality mode speed only): the chunk's tokens times a KV head's query heads in tiles of 16 rows a warp, the positions in blocks of 64 from position 0, the stored E4M3 key and value codes multiplied on the FP8 tensor cores as they are, the queries as two E4M3 terms, the probabilities relative to the block's largest as E4M3 with FP32 sums a block: a row's bits follow its own position only",
+      "what": "a causal prompt chunk of one sequence over FP8 pages in low precision (prefill_low with qk fp8 or fp8x1, pv fp8; quality mode speed only): the chunk's tokens times a KV head's query heads in tiles of 16 rows a warp, the positions in blocks of 64 from position 0 (32 a warp past 128-wide heads for qk fp8), at most 32,768 of them a program with their states merged after, the stored E4M3 key and value codes multiplied on the FP8 tensor cores as they are, the queries as two E4M3 terms (fp8x1: one), the probabilities relative to the block's largest as E4M3 with FP32 sums a block: a row's bits follow its own position only",
       "operations": [
         "paged-attention"
       ],
@@ -735,7 +735,7 @@
             8
           ],
           "default": 0,
-          "what": "warps a CTA, 16 query rows each (0: four): speed only, each warp owns its rows' softmax"
+          "what": "warps a CTA, 16 query rows each (0: eight, but four up to 128-wide heads where a row reads one range; qk fp8 past 128-wide heads: pairs of warps, four pairs at most): speed only, a row's sums never follow it"
         },
         "STAGES": {
           "values": [
@@ -743,7 +743,7 @@
             3
           ],
           "default": 0,
-          "what": "cp.async stages of a block's keys and values (0: two; fewer where the GPU's shared memory does not hold them)"
+          "what": "cp.async stages of a block's keys and values (0: two, three for fp8x1 past 128-wide heads; fewer where the GPU's shared memory does not hold them)"
         }
       },
       "yardstick": {
@@ -1001,7 +1001,7 @@
       "bench": "bench.py:CudaWindow"
     },
     "cuda-fused": {
-      "what": "the CUDA flash tile's fused launch (attend(..., flash=\"cuda\", fused=True), prompt rows as windows of up to 64 columns): the cuda window launch's tiles, splits and blocks with no partials a split, each tile's split states folded in split order with the merge's steps, over VSPLIT parts of the value columns: the cuda window launch's bits. Where the launch's tiles fill the GPU (SERIAL), one program a tile walks its row's splits in turn and folds each into the tile's running state as it ends (64 query rows a program, the queries in shared memory, the running outputs in registers up to 128 value columns a program and in the launch's workspace past them); below that one program a split, each writing its state into a ring its tile owns, the next group's programs folding a group's states (or, where the partials fit, the window launch and its merge): short launches over long rows still fill the GPU. A workspace that follows the tiles; its block and chunk cuda-window's",
+      "what": "the CUDA flash tile's fused launch (attend(..., flash=\"cuda\", fused=True), prompt rows as windows of up to 64 columns): the cuda window launch's tiles, splits and blocks with no partials a split, each tile's split states folded in split order with the merge's steps, over VSPLIT parts of the value columns: the cuda window launch's bits. Where the launch's tiles fill the GPU (SERIAL), one program a tile, past 8,192 positions a chain of programs of that many each, walks its row's splits in turn, folds each into the tile's running state as it ends and hands it on (64 query rows a program, the queries in shared memory, the running outputs in registers up to 128 value columns a warp, which 8-bit pages get past them by two warps a row group, else in the launch's workspace); below that one program a split, each writing its state into a ring its tile owns, the next group's programs folding a group's states (or, where the partials fit, the window launch and its merge): short launches over long rows still fill the GPU. A workspace that follows the tiles; its block and chunk cuda-window's",
       "operations": [
         "paged-attention"
       ],
@@ -1090,7 +1090,7 @@
             100000
           ],
           "default": 0,
-          "what": "the launch's tiles, as a percent of the programs the device holds at once, from which each tile is one program walking its splits in turn (0: 125; 1: every launch; 100000: none, every launch a program a split): speed only, the same states folded in the same order"
+          "what": "the launch's tiles, as a percent of the programs the device holds at once, from which each tile's splits are walked in turn (0: 125, past 8,192 positions 100; 1: every launch; 100000: none, every launch a program a split): speed only, the same states folded in the same order"
         }
       },
       "yardstick": {

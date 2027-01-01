@@ -11,7 +11,7 @@ import torch  # noqa: E402
 
 from crit_plugins import quantized  # noqa: E402
 from crit_plugins.arithmetic import (ALONE, CALL, DECLARED, Arithmetic, Path, alike, compute, kept, levels,  # noqa: E402
-                                     one_row_a_call, pick, row_invariance)
+                                     in_slabs, one_row_a_call, pick, row_invariance, slabs_a_call)
 from crit_plugins.exactness import lowest  # noqa: E402
 from crit_plugins.kernels import order  # noqa: E402
 
@@ -73,6 +73,23 @@ class LevelTests(unittest.TestCase):
         self.assertEqual((alone.kernel, alone.rows), ("alone", 1))
         self.assertEqual(levels({"decode": [alone], "prompt": [alone]}), {"decode": "row-exact", "prompt": "exact"})
         self.assertEqual(one_row_a_call(path(TILE), "alone").arithmetic, TILE)   # which it has already
+
+    def test_calls_of_one_row_count_give_a_row_the_bits_it_has_alone(self):
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            calls, matrix = [], torch.randn(1024, 24, device=device)
+
+            def product(x, matrix, out_dtype):
+                calls.append(x.shape[0])
+                return x @ matrix
+            slabs = slabs_a_call(path(FOLLOWS, run=product), "slabs")
+            self.assertEqual(levels({"decode": [slabs], "prompt": [slabs]}), {"decode": "row-exact", "prompt": "exact"})
+            x = torch.randn(150, 1024, device=device)
+            alone = torch.cat([compute([slabs], x[t:t + 1], matrix) for t in range(150)])
+            for first, count in ((0, 150), (3, 2), (85, 65), (20, 64)):
+                self.assertTrue(torch.equal(compute([slabs], x[first:first + count], matrix),
+                                            alone[first:first + count]), (device, first, count))
+            self.assertEqual(set(calls), {64 if device == "cuda" else 1})
+            self.assertTrue(torch.allclose(in_slabs(lambda rows: rows @ matrix, x), x @ matrix, atol=1e-3))
 
     def test_the_facts_and_the_lowest_level(self):
         for level, chunks, decoded in ((None, False, False), ("repeatable", False, False), ("row-exact", True, False),

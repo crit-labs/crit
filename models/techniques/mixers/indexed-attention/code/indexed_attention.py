@@ -16,9 +16,10 @@ INDEXER = {"heads": "indexer_n_heads", "kv_heads": "indexer_kv_heads", "dim": "i
 class _BlockPlan:
     """One step's block bookkeeping, shared by its indexed layers (they keep one pool, so one set of slots): the
     tokens that end a block (`at`: their indices, None for every token), the slots of each such block's earlier
-    positions (`previous` [n][block - 1], oldest first), the position it starts at (`starts`), the slot its key is
-    written at (`target`: the token's own; -1 where a round's or a captured chunk's token ends none), and what
-    selection reads: per row of a step (first token, end, blocks complete after it, the slots of its blocks' keys),
+    positions (`previous` [n][block - 1], oldest first; None where the model keeps them in a window), the position it
+    starts at (`starts`), the pool's row its key is written at (`target`: the token's own; -1 where a round's or a
+    captured chunk's token ends none), and what
+    selection reads: per row of a step (first token, end, blocks complete after it, the rows of its blocks' keys),
     or for a round `keys` [rows][blocks] and `ends` [tokens], for a captured prompt chunk `keys` [blocks] and `ends`
     [tokens]."""
     __slots__ = ("at", "previous", "starts", "target", "rows", "keys", "ends")
@@ -37,10 +38,15 @@ class IndexedAttention(Attention):
     token scores a block by the sum over its index heads of relu(query . key) / sqrt(dim), queries normed and rotated
     at the token's position, and keeps its highest-scoring blocks (crit's canonical choice: ties to the lower block).
 
-    Keys: the layers keep one pool of keys only, a row a position (`pools`): a position's raw key, and at a block's
-    last position, once the block is complete, the block's key in its place (the raw key of a block's last position
-    is read by nothing else). So the pool follows a sequence exactly as its KV does, through steps, rounds, forks and
-    truncations, and a block's key is rewritten whenever its last position is computed again.
+    Keys: the layers keep one pool of keys only (`pools`), which follows a sequence exactly as its KV does, through
+    steps, rounds, forks and truncations: a block's key is rewritten whenever its last position is computed again. In
+    a model with recurrent layers (`by_block`) it holds a row a block, its key, and the raw keys of the last
+    block - 1 positions are a convolution window of the recurrence slot's (a block's mean is the causal convolution of
+    `block` taps of 1 / block at its last position), which steps, rounds, forks and kept places carry as they carry
+    the layers' states. Such a model resumes a sequence only where its states stand; another resumes one at any
+    position, inside a block too, so there the pool holds a row a position: its raw key, and at a block's last
+    position, once the block is complete, the block's key in its place (the raw key of a block's last position is read
+    by nothing else).
 
     Selection runs on crit's kernel sparse-indexer where it loads and takes the indexer's shape (the keys read in
     place through their slots), else in torch a token at a time, so a token's blocks never depend on the tokens
@@ -64,6 +70,7 @@ class IndexedAttention(Attention):
     # Whether a token always reads its own block beside the picks, also where the token completes it, and so never
     # scores it (a family's rule). Off: a block a token completes competes with the others.
     keeps_own = False
+    open = None              # the window pool of the last positions' raw keys, where the index holds a row a block
     score_bytes = 64 << 20   # the most a group of a step's tokens holds in scores and their sort keys at once
 
     @classmethod
@@ -83,7 +90,20 @@ class IndexedAttention(Attention):
         if not found["sparse"]:
             return []
         key = "index" if not spec.get("pool") else f"{spec['pool']}-index"
-        return [{"key": key, "kind": "keys", "layers": list(layers), "heads": 1, "dim": found["dim"]}]
+        keys = {"key": key, "kind": "keys", "layers": list(layers), "heads": 1, "dim": found["dim"]}
+        if not cls.by_block(model, spec, found["block"]):
+            return [keys]
+        return [{**keys, "stride": found["block"]},
+                {"key": f"{key}-open", "kind": "window", "layers": list(layers), "channels": found["dim"],
+                 "kernel": found["block"]}]
+
+    @staticmethod
+    def by_block(model, spec, block):
+        """Whether the index holds a row a block and a window the raw keys before it (the class's Keys): in a model
+        whose recurrent layers fill the recurrence slot, over a kv_cache plugin with kv:stride, for blocks the
+        convolutions take (2 to 8 taps). Not the draft layer's, whose rows are written from the token after."""
+        return (not spec.get("pool") and "linear_attention" in model.kinds and 2 <= block <= 8
+                and "kv:stride" in model.slot_facts("kv_cache"))
 
     def __init__(self, model, layer, prefix, spec):
         super().__init__(model, layer, prefix, spec)
@@ -110,6 +130,11 @@ class IndexedAttention(Attention):
         self.index_q_norm = _tensor(m, ip + "q_layernorm.weight").float()
         self.index_k_norm = _tensor(m, ip + "k_layernorm.weight").float()
         self.index = "index" if self.pool == "kv" else f"{self.pool}-index"
+        if any(d["key"] == f"{self.index}-open" for d in m.declared):
+            self.open = f"{self.index}-open"
+            self.windows = (self.open,)   # the state pools that follow the layer (model-template's layer_states)
+            self.taps = m.torch.full((self.index_dim, self.block), 1.0 / self.block, dtype=m.torch.float32,
+                                     device=m.device)
         self._selection()
 
     def _selection(self):
@@ -162,7 +187,8 @@ class IndexedAttention(Attention):
             for b in range(position // size, done):
                 last = b * size + size - 1
                 at.append(first + last - position)
-                previous.append([table[q // page] * page + q % page for q in range(b * size, last)])
+                if self.open is None:
+                    previous.append([table[q // page] * page + q % page for q in range(b * size, last)])
                 starts.append(b * size)
             keys = None
             if done > self.top:   # past the budget: the row's tokens choose among its blocks' keys
@@ -171,15 +197,19 @@ class IndexedAttention(Attention):
                 # sequence's read as its last one, its keys masked), else the row's complete blocks
                 blocks = m.kv_tokens // size if self.full_scores else done
                 where = torch.arange(blocks, dtype=torch.int64, device=m.device) * size + (size - 1)
-                keys = pages[(where // page).clamp(max=len(table) - 1)] * page + where % page
+                keys = self._stored(pool, pages[(where // page).clamp(max=len(table) - 1)] * page + where % page)
             plan.rows.append((first, first + count, done, keys))
         long = dict(dtype=torch.int64, device=m.device)
         plan.at = torch.tensor(at, **long)
-        plan.previous = torch.tensor(previous, **long).view(len(at), size - 1)
+        plan.previous = torch.tensor(previous, **long).view(len(at), size - 1) if self.open is None else None
         plan.starts = torch.tensor(starts, **long)
-        plan.target = ctx.slots[self.index].index_select(0, plan.at)
+        plan.target = self._stored(pool, ctx.slots[self.index].index_select(0, plan.at))
         plan.keys = plan.ends = None
         return plan
+
+    def _stored(self, pool, slots):
+        """The index pool's rows at position slots: the slots, or where it holds a row a block the block's."""
+        return slots if self.open is None else pool.stored_rows(slots)
 
     def _round_plan(self, ctx):
         """A round's tokens at fixed shapes, on the device alone: every token is treated as the end of the block of
@@ -197,9 +227,11 @@ class IndexedAttention(Attention):
             plan.ends = ((p + 1) // size).to(torch.int32)
         # each token's earlier positions through its row's round slot, and every row's block ends through its own
         # (the pool reads one slot for each group of positions: no slot repeated)
-        plan.previous = pool.slots_at(batch.slots_t, earlier, rows=batch.rows_t)
+        plan.previous = pool.slots_at(batch.slots_t, earlier, rows=batch.rows_t) if self.open is None else None
+        plan.target = self._stored(pool, plan.target)
         blocks = self._block_ends.shape[0]
-        plan.keys = pool.slots_at(batch.slots_t[:rows], self._block_ends[None, :].expand(rows, blocks))
+        plan.keys = self._stored(pool, pool.slots_at(batch.slots_t[:rows],
+                                                     self._block_ends[None, :].expand(rows, blocks)))
         plan.rows = None
         return plan
 
@@ -215,10 +247,11 @@ class IndexedAttention(Attention):
         at = (size - 1 - batch.frontier_t) % size + torch.arange(-(-bucket // size), **long) * size
         last = batch.frontier_t + at   # the positions that end a block
         plan.at = at.clamp(max=bucket - 1)
-        plan.previous = pool.slots_at(None, last[:, None] - self._back[None, :])
+        plan.previous = pool.slots_at(None, last[:, None] - self._back[None, :]) if self.open is None else None
         plan.starts = last - (size - 1)
-        plan.target = torch.where(at < batch.count_t, ctx.slots[self.index].index_select(0, plan.at), -1)
-        plan.keys = pool.slots_at(None, self._block_ends)
+        plan.target = self._stored(pool, torch.where(at < batch.count_t,
+                                                     ctx.slots[self.index].index_select(0, plan.at), -1))
+        plan.keys = self._stored(pool, pool.slots_at(None, self._block_ends))
         plan.ends = ((ctx.positions + 1) // size).to(torch.int32)
         plan.rows = None
         return plan
@@ -234,16 +267,21 @@ class IndexedAttention(Attention):
         return q, qk[:, width:]
 
     def _write_index(self, raw, ctx):
-        """The step's raw index keys at their positions, then the keys of the blocks its tokens complete at the
-        blocks' last positions: the mean of the block's raw keys in position order (the earlier ones read back from
+        """The step's raw index keys into the window, or at their positions, then the keys of the blocks its tokens
+        complete: the mean of the block's raw keys in position order (the earlier ones the window's, or read back from
         the pool), normed and rotated at the block's first position."""
         m, torch = self.m, self.m.torch
         pool, plan, size, dim = m.pools[self.index], self._plan(ctx), self.block, self.index_dim
-        pool.write(self.layer, ctx.slots[self.index], raw.reshape(-1, 1, dim), None)   # the projection's columns
         n = plan.target.shape[0]
+        if self.open is not None:   # every token's mean of the block of positions up to it; the window moves on
+            pooled = m.recurrence.convolve(self.layer, raw, self.taps, None, m.pools[self.open], ctx.batch, None)
+            if n and plan.at is not None:
+                pooled = pooled.index_select(0, plan.at)
+        else:
+            pool.write(self.layer, ctx.slots[self.index], raw.reshape(-1, 1, dim), None)   # the projection's columns
+            pooled = self._pooled(pool, plan, raw) if n else None
         if not n:
             return
-        pooled = self._pooled(pool, plan, raw)
         if pooled is None:
             earlier, _ = pool.rows_at(self.layer, plan.previous, dtype=raw.dtype)
             own = raw if plan.at is None else raw.index_select(0, plan.at)
@@ -340,7 +378,7 @@ class IndexedAttention(Attention):
     def _select(self, q, ctx, weights=None):
         """The block list of every token of the step ([tokens][top + 1] int32); weights: FP32 [tokens][heads], each
         token's weights of its heads' scores (None: every one 1)."""
-        from crit_plugins.device import topk_blocks
+        from crit_plugins.device import every_block, topk_blocks
         m, torch, size = self.m, self.m.torch, self.block
         pool, plan, p = m.pools[self.index], self._plan(ctx), self._from(ctx.positions)
         store = self._store(pool) if self.kernel is not None else None
@@ -366,8 +404,7 @@ class IndexedAttention(Attention):
         for first, end, done, slots in plan.rows:
             positions = p[first:end]
             if slots is None:   # no more blocks than the budget: every complete block, whatever its score
-                zeros = torch.zeros(end - first, max(done, 1), dtype=torch.float32, device=q.device)
-                found.append(topk_blocks(zeros, self.top, positions, size))
+                found.append(every_block(positions, self.top, size))
             elif self.kernel is not None:
                 ends = ((positions + 1) // size).to(torch.int32)
                 picked = self.kernel.select(q[first:end].contiguous(), store, of(first, end), ends,

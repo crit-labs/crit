@@ -11,6 +11,7 @@ loader times each step of its load and counts what it added to those caches, and
      "built": {"crit_kernels": 2, "triton": 14, "plugin_cache": 0},     # new entries in each cache, where it is known
      "carried": {"crit_kernels": 11, "triton": 98},     # new entries copied from the package's compiled kernels
      "cold": True,                                      # the load built something: a later start reopens it
+     "file_bytes": 458362908, "budget_seconds": 30.0,   # read from files, and what a warm start may take with them
      "reads": {"taken": 521, "ahead": 519, "bytes": 458362908, "waited_s": 0.02},   # tensors the load took from files,
                                                         # those there before it asked (crit_plugins.load_reads)
      "prepared": {"<plugin>": {"found": 40}}}           # tensors kept across starts (crit_plugins.prepared)
@@ -25,8 +26,14 @@ from pathlib import Path
 
 from crit_core import clock
 
-# A warm start's budget: crit run serve --check and crit Eval say when a start that built nothing took longer.
+# A warm start's budget: crit run serve --check and crit Eval say when a start that built nothing took longer. Its
+# files' reading is in it up to HELD_BYTES; a start that has more to read (the experts a mixture keeps in host memory)
+# may take a second for each READ_RATE bytes past them. An NVMe drive reads three to six times as fast into memory the
+# host has at hand, and about at this rate where the host has to find the memory first (WSL just after another engine's
+# close: 57 GiB of experts in 50 s, in 15 on a host at rest).
 WARM_BUDGET_SECONDS = 30.0
+HELD_BYTES = 16 << 30
+READ_RATE = 1 << 30
 
 
 def cache_folders(plugin_cache=None):
@@ -75,6 +82,24 @@ def _entries(folder, nested=False):
     return names
 
 
+def _file_bytes():
+    try:
+        from crit_plugins.host.files import read_bytes
+    except ImportError:   # no plugins half: nothing counts the reads
+        return 0
+    return read_bytes()
+
+
+def warm_budget(file_bytes):
+    """The seconds a warm start that reads `file_bytes` from files may take."""
+    return WARM_BUDGET_SECONDS + max(0, int(file_bytes) - HELD_BYTES) / READ_RATE
+
+
+def budget_of(start):
+    """The warm budget of a start (a report): its own, or the plain one where it has none."""
+    return float((start or {}).get("budget_seconds") or WARM_BUDGET_SECONDS)
+
+
 class Start:
     """One load's clock and its caches' entries when it began. lap(name) ends a phase: the seconds since the last lap
     (or the start) are `name`'s; plugin(id, seconds) records one plugin's import and factory; report() is the start
@@ -88,6 +113,7 @@ class Start:
         self.load_checks = 0
         self.folders = cache_folders(plugin_cache)
         self.before = {name: _entries(folder, name in NESTED) for name, folder in self.folders.items()}
+        self.read_before = _file_bytes()
 
     def lap(self, name):
         now = self.clock()
@@ -107,7 +133,9 @@ class Start:
         built = {name: len(entries - copied.get(name, set())) for name, entries in new.items()}
         built["load_checks"] = self.load_checks
         found = {name: len(entries & copied.get(name, set())) for name, entries in new.items()}
+        read = _file_bytes() - self.read_before
         return {"seconds": round(self.clock() - self.began, 3),
+                "file_bytes": read, "budget_seconds": round(warm_budget(read), 1),
                 "phases": {name: round(seconds, 3) for name, seconds in self.phases.items()},
                 "plugins": {plugin_id: round(seconds, 3) for plugin_id, seconds in
                             sorted(self.plugins.items(), key=lambda item: -item[1])},
@@ -115,9 +143,16 @@ class Start:
                 "cold": any(built.values())}
 
 
-def over_budget(start, budget=WARM_BUDGET_SECONDS):
-    """Whether a start (a report, or None) is warm and took longer than `budget` seconds: the one a cache cannot
-    explain."""
+def slowed(start):
+    """Whether a start (a report) built something as it loaded: what its plugins timed is then a slower engine than any
+    later start's. A start that only ran its load checks (load_checks) timed the engine as it is."""
+    return any(count for name, count in start["built"].items() if name != "load_checks")
+
+
+def over_budget(start, budget=None):
+    """Whether a start (a report, or None) is warm and took longer than its budget (`budget` seconds where given): the
+    one neither a cache nor its files' size explains."""
+    budget = budget_of(start) if budget is None else budget
     return bool(start) and not start.get("cold") and float(start.get("seconds") or 0.0) > budget
 
 

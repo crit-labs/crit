@@ -133,6 +133,9 @@ from . import read_ahead
 CAPTURES = "CRIT_CAPTURES"                     # when an engine captures its rounds (captures())
 MODES = ("greedy", "sampled", "replay", "forced")
 FOLLOW = {None: 0, "replay": 1, "forced": 2}   # a row's own continuation inside a greedy or sampled round
+# LoadWidth's options where experts miss: a memory of some 20 rounds, since three rejected rounds in a row are chance
+# at the acceptance that pays (at 0.7 it left drafting that paid for most of a reply).
+TRIALS = {"trial": 8, "decay": 0.95, "again": 32, "rarest": 512}
 WARM_SECONDS = 0.5                             # rounds replayed before calibrate() times any (times_in_turn)
 FORMS = ("plain", "logprobs")                  # a round's forms, by its key's fourth entry (False, True)
 PACKED = ("rounds", "columns", "full_columns")  # the packed rounds' telemetry: rounds, columns verified, rectangular's
@@ -521,13 +524,24 @@ class LoadWidth(RateWidth):
       draft width (row_limits(), which the driver drafts and packs by) and the row count the widest of them. Rows that
       do not draft, and rows whose drafts keep failing, then cost one column each.
 
+    With `trial` (rounds; 0: none) it weighs no width by its calibrated time alone. calibrate() replays held rows, which
+    take the same token every time, so where experts are offloaded a round without drafts finds them all in the device
+    cache: it was priced at 9 ms where served text takes 17, a drafting round at 37 (served 35), and a policy at width
+    0 never ran the round that would tell (one such engine: 58 tok/s, 89 with every round drafting). So each row
+    count first runs every captured width for `trial` judged rounds, its cost is what its served rounds took
+    (`cost_decay`), a width that is not chosen runs again for `trial` rounds after `again` rounds without it, twice
+    as long after each trial it loses up to `rarest`, and a round without drafts leaves the acceptance rates as they are.
+
     Like every width policy it changes which drafts are verified, never what a row emits. Without a device clock (a
     CPU, a backend without one) the costs stay the calibrated ones and the rest holds."""
     name, adaptive, timed = "load", True, True
 
     def __init__(self, start=None, decay=0.7, weight=4.0, prior=0.5, column_cost=0.05, cost_decay=0.9,
-                 cost_weight=1.0):
+                 cost_weight=1.0, trial=0, again=32, rarest=512):
         super().__init__(start=start, decay=decay, weight=weight, prior=prior, column_cost=column_cost)
+        if trial < 0 or not 0 < again <= rarest:
+            raise ValueError("a trial of 0 or more rounds, repeated after 1 .. rarest rounds")
+        self.trial, self.again, self.rarest = int(trial), int(again), int(rarest)
         if not 0.0 < cost_decay <= 1.0 or cost_weight <= 0:
             raise ValueError("a cost decay in (0, 1] and a positive cost weight")
         self.cost_decay, self.cost_weight = cost_decay, cost_weight
@@ -546,10 +560,49 @@ class LoadWidth(RateWidth):
                               device=rounds.device)
         self.row_numbers = torch.arange(rows, dtype=torch.long, device=rounds.device)
         self.width_index = {w: i for i, w in enumerate(rounds.round_widths)}
+        # Per row count and width: the trial's rounds left, the judged rounds since it last ran, how many of those
+        # bring its next trial, and its served rounds' decayed times (ms) and their weight.
+        whole = dict(dtype=torch.long, device=rounds.device)
+        self.trials = torch.full((rows, widths), self.trial, **whole)
+        self.idle = torch.zeros(rows, widths, **whole)
+        self.wait = torch.full((rows, widths), self.again, **whole)
+        self.served = torch.zeros(rows, widths, **double)
+        self.serves = torch.zeros(rows, widths, **double)
 
     def state(self):
         return {**super().state(), "row_reached": self.row_reached, "row_accepted": self.row_accepted,
-                "observed": self.observed, "observations": self.observations, "own": self.own}
+                "observed": self.observed, "observations": self.observations, "own": self.own,
+                "trials": self.trials, "idle": self.idle, "wait": self.wait, "served": self.served,
+                "serves": self.serves}
+
+    def _serve(self, rows, width, ms):
+        """With trials: one served round's time into its row count's and width's cost (capture-safe; ms 0: none)."""
+        at, seen = (rows - 1, self.width_index[width]), ms.view(()) > 0
+        decay = self.torch.where(seen, self.cost_decay, 1.0)
+        self.served[at] = self.served[at] * decay + self.torch.where(seen, ms.view(()), 0.0)
+        self.serves[at] = self.serves[at] * decay + seen.double()
+        self.costs[at] = self.torch.where(self.serves[at] > 0, self.served[at] / self.serves[at].clamp(min=1e-9),
+                                          self.costs[at])
+
+    def _try(self, rounds, rows, width, ran, chosen):
+        """With trials: the round's part in them, then `chosen` ([rows], each row count's width) with the width on
+        trial in its place where one is (capture-safe). ran: whether the round judged a row."""
+        torch, row, here = self.torch, rows - 1, self.width_index[width]
+        step = ran.long()
+        left = self.trials[row]
+        left[here] = (left[here] - step).clamp(min=0)
+        self.idle[row] += step
+        self.idle[row, here] = torch.where(ran, 0, self.idle[row, here])
+        wins = self.values.long() == chosen[row].long()
+        settled = ran & (left.sum() == 0)
+        self.wait[row] = torch.where(settled & wins, self.again, self.wait[row])
+        due = settled & ~wins & (self.idle[row] >= self.wait[row])
+        self.trials[row] = torch.where(due, self.trial, self.trials[row])
+        self.serves[row] = torch.where(due, 0.0, self.serves[row])   # a new trial's times, not an old text's
+        self.served[row] = torch.where(due, 0.0, self.served[row])
+        self.wait[row] = torch.where(due, (self.wait[row] * 2).clamp(max=self.rarest), self.wait[row])
+        trying = self.trials > 0
+        return torch.where(trying.any(1), self.values.index_select(0, trying.long().argmax(1)), chosen)
 
     def start_row(self, slot):
         """A new request in `slot`: its acceptance starts from the pooled rates again, and its width from the widest."""
@@ -606,11 +659,12 @@ class LoadWidth(RateWidth):
         torch, width, rows = rounds.torch, view.width, view.rows
         count = judged.sum()
         # The pooled rates, as RateWidth counts them (the rows' prior), then each row's own counts.
-        self.reached.mul_(torch.where(count > 0, self.decay, 1.0))
-        self.accepted.mul_(torch.where(count > 0, self.decay, 1.0))
         mine = judged[:, None] > 0
-        self.row_reached[:rows].mul_(torch.where(mine, self.decay, 1.0))
-        self.row_accepted[:rows].mul_(torch.where(mine, self.decay, 1.0))
+        if width or not self.trial:
+            self.reached.mul_(torch.where(count > 0, self.decay, 1.0))
+            self.accepted.mul_(torch.where(count > 0, self.decay, 1.0))
+            self.row_reached[:rows].mul_(torch.where(mine, self.decay, 1.0))
+            self.row_accepted[:rows].mul_(torch.where(mine, self.decay, 1.0))
         if width:
             matched = rounds.n_matched[:rows].clamp(max=width)[:, None]
             depth = self.depth[None, :width]
@@ -625,6 +679,8 @@ class LoadWidth(RateWidth):
         if span is not None:
             deepest = torch.where(decoded, rounds.start["frontier"][:rows], 0).max()
             packed = view.total is not None and getattr(rounds, "packed_cost", None) is not None
+            if self.trial and not packed and width in self.width_index:
+                self._serve(rows, width, torch.where(decoded.any(), span, torch.zeros_like(span)))
             self.correct(rows, width, context_bucket(deepest.view(1)),
                          torch.where(decoded.any(), span, torch.zeros_like(span)),
                          rounds.packed_cost[rows - 1, rounds.round_widths.index(width), view.total] if packed else None)
@@ -648,6 +704,11 @@ class LoadWidth(RateWidth):
         self.own.copy_(torch.where(decoding & (count > 0), own, self.own.long()).int())
         if getattr(rounds, "packed", False) and getattr(rounds, "packed_cost", None) is not None:
             self._packed_choice(rounds, decoding, decoded.any())
+        if self.trial and width in self.width_index:
+            tried = self._try(rounds, rows, width, count > 0, torch.where(table >= 0, table, chosen))
+            table.copy_(torch.where((table >= 0) & (count > 0), tried, table))
+            self.own.copy_(torch.where(decoding & (self.trials.index_select(0, n.view(1)).sum() > 0),
+                                       tried.index_select(0, n.view(1)), self.own))
 
     def _packed_choice(self, rounds, decoding, ran):
         """A packed driver's next round for the rows that decode next (the class docstring; capture-safe): their
@@ -842,8 +903,22 @@ def fitted_costs(table, widths):
     return out
 
 
+def draft_widths(policy, widths, widest, misses=False):
+    """(policy, round widths) of a model plugin's options: its `width_policy` with `auto` settled, its `widths` and the
+    widest. misses: whether a round's routed experts may lie off the device (the experts plugin's experts:offload).
+    There every verified draft brings experts of its own, whose copies a round waits for, so drafting can cost more
+    than it brings and only the rounds' own times say when: `auto` is `load` there, with width 0 among its widths, a
+    round that drafts nothing. Elsewhere it is `fixed` at the widest."""
+    found = {int(width) for width in widths} | {int(widest)}
+    if policy == "auto":
+        policy = "load" if misses else "fixed"
+        found |= {0} if misses else set()
+    return policy, sorted(found)
+
+
 def width_policy(name, **options):
-    """The width policy `name` (fixed, step or rate) with its options: what a model plugin's option selects."""
+    """The width policy `name` (fixed, step, rate or load) with its options: what a model plugin's option selects, once
+    draft_widths() settled it."""
     if name not in WIDTH_POLICIES:
         raise ValueError(f"width policies are {', '.join(WIDTH_POLICIES)}, not {name!r}")
     return WIDTH_POLICIES[name](**options)
@@ -2493,6 +2568,6 @@ class TokenRing:
 
 
 __all__ = ["CONTEXT_BUCKETS", "FORMS", "HEAD", "MODES", "WIDTH_POLICIES", "FixedWidth", "LoadWidth", "RateWidth",
-           "RoundClock", "context_bucket", "RoundView", "Rounds", "RoundsRefused",
+           "TRIALS", "RoundClock", "context_bucket", "RoundView", "Rounds", "RoundsRefused",
            "SpeculativeRounds", "StepWidth", "TokenRing", "round_fact",
-           "packed_fact", "packed_problems", "round_problems", "width_policy"]
+           "packed_fact", "packed_problems", "round_problems", "draft_widths", "width_policy"]

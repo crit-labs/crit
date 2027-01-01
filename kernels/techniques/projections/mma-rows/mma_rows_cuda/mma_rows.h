@@ -33,6 +33,12 @@
 //                448)), d = b * fp32(1 / g), code = nearest E2M1 magnitude of x / d (ties to the even code; 0 when d is
 //                0), value = e2m1(code) * b; out = (sum * row_scale[n]) * fp32(1 / g).
 //   kActFp8Mma, kActNvfp4Mma  the same quantized rows, multiplied as codes on the instructions for them (enum Acts).
+//   kActNvfp4Pair, kActFp8Pair  a row as the sum of two quantized rows under one scale s_r of the row, the second the
+//                first's error quantized again, both multiplied as codes: out = ((sum1 + u sum2) * row_scale[n]) * s_r,
+//                each sum a chain a split of its own. NVFP4 (u = 1): s_r = amax_r * fp32(1 / 2688), a block's scale
+//                b = e4m3(amax * fp32(1 / s_r) * fp32(1 / 6)), its codes those of x / (b s_r); the error e, in units of
+//                b s_r, in E2M1 again under e4m3(amax(|e| b) * fp32(1 / 6)): within 1 / 36 of a block's largest value. FP8
+//                (u = 1 / 16): kActFp8Rows' codes q, then e4m3(16 (x / s_r - q)): 8 significant bits, as BF16 has.
 // The quantizers are those of quantize_fp8_rows and quantize_nvfp4 (the same bits as the prompt rows' quantization).
 // On mma.m16n8k16 (BF16 operands) every value enters exactly: an E2M1 code times its E4M3 block scale, an E4M3 code
 // (times its E8M0 power of two for MXFP8), a BF16 weight; a BF16 activation or its quantized value. Row and input
@@ -72,7 +78,19 @@ enum Weights : int { kNvfp4 = 0, kFp8 = 1, kMxfp8 = 2, kBf16 = 3, kInt4Zp = 4 };
 //   kActNvfp4Mma  kActNvfp4's on the block-scaled FP4 MMA (E2M1 x E2M1 with each operand's UE4M3 scale per 16 along K):
 //                 NVFP4 weights with blocked scales, K a multiple of 128, where fp4_mma().
 //   kActFp8Mma    kActFp8Rows' on the E4M3 MMA: FP8 weights, where fp8_mma().
-enum Acts : int { kActBf16 = 0, kActFp8Rows = 1, kActNvfp4 = 2, kActNvfp4Mma = 3, kActFp8Mma = 4 };
+//   kActNvfp4Pair NVFP4 weights with blocked scales on the FP4 MMA (as kActNvfp4Mma), kActFp8Pair FP8 weights on the
+//                 E4M3 MMA, K a multiple of 64, where fp8_pair(): two code rows an activation row, side by side in the
+//                 MMA's B operand, so that one lane holds both sums of an output.
+enum Acts : int { kActBf16 = 0, kActFp8Rows = 1, kActNvfp4 = 2, kActNvfp4Mma = 3, kActFp8Mma = 4, kActNvfp4Pair = 5,
+                  kActFp8Pair = 6 };
+// The code rows an activation row takes.
+__host__ __device__ constexpr int terms_of(int acts) { return acts == kActNvfp4Pair || acts == kActFp8Pair ? 2 : 1; }
+// The acts the code tiles run (code_tile.cuh, code_prompt.cuh), and the values of K a step of them covers: 64 bytes of
+// a weight row, two MMAs.
+__host__ __device__ constexpr bool on_code_tile(int acts) {
+  return acts == kActNvfp4Mma || acts == kActNvfp4Pair || acts == kActFp8Pair;
+}
+__host__ __device__ constexpr int code_step(int weights) { return weights == kNvfp4 ? 128 : 64; }
 enum Out : int { kOutF32 = 0, kOutBf16 = 1, kOutF16 = 2 };
 enum Epilogue : int { kPlain = 0, kGlu = 1, kSiluGates = 2, kStreamSum = 3 };
 constexpr int kMaxParts = 4;     // matrix rows an output takes at most: kGlu 2, kStreamSum 2 or 4 (a tile holds them all)
@@ -82,12 +100,16 @@ __host__ __device__ constexpr int step_values(int weights) {
   return 4 * kLaneBytes * (weights == kNvfp4 || weights == kInt4Zp ? 2 : 1) / (weights == kBf16 ? 2 : 1);
 }
 // Bytes of `scratch` a call's quantized activations take: their values in BF16 (kActFp8Rows, kActNvfp4) or codes
-// (kActFp8Mma), then the rows' scales; for kActNvfp4Mma codes [M][K / 2], then blocked scales of rows padded to 128.
+// (kActFp8Mma), then the rows' scales; for kActNvfp4Mma codes [M][K / 2], then blocked scales of rows padded to 128; for
+// the pairs their 2 M code rows so, then the rows' scales.
 inline std::size_t scratch_bytes(int M, int K, int acts) {
   const std::size_t half = (std::size_t)M * K / 2, rows = (std::size_t)M;
   auto whole = [](std::size_t bytes) { return (bytes + 15) / 16 * 16; };
   if (acts == kActBf16) return 0;
-  if (acts == kActNvfp4Mma) return whole(half) + (rows + 127) / 128 * 128 * ((K / 16 + 3) / 4 * 4);
+  auto blocks = [K](std::size_t n) { return (n + 127) / 128 * 128 * ((K / 16 + 3) / 4 * 4); };
+  if (acts == kActNvfp4Mma) return whole(half) + blocks(rows);
+  if (acts == kActNvfp4Pair) return whole(2 * half) + blocks(2 * rows) + rows * 4;
+  if (acts == kActFp8Pair) return whole(4 * half) + rows * 4;
   return whole(half * (acts == kActFp8Mma ? 2 : 4)) + rows * 4;
 }
 
@@ -115,8 +137,9 @@ struct Problem {
   const float* act_scale = nullptr;  // the FP8 row scales: the pre-pass's (in scratch), or the caller's (quantized)
   const std::uint8_t* act_blocks = nullptr;   // kActNvfp4Mma's block scales, in the blocked layout (the pre-pass's)
   bool quantized = false;            // x holds the rows as their quantizer gives them: each value in BF16, or for
-                                     // kActFp8Mma and kActNvfp4Mma the codes (ldx bytes a row), and act_scale the FP8
-                                     // rows' scales [M]. The pre-pass's, or the caller's FP8 rows (no scratch then)
+                                     // kActFp8Mma and the code tiles' acts the codes (ldx bytes a row, a pair's two code
+                                     // rows one after the other), and act_scale the FP8 rows' and pairs' scales [M].
+                                     // The pre-pass's, or the caller's FP8 rows (no scratch then)
   const std::uint8_t* zeros = nullptr;   // kInt4Zp: zero points [N][K / group]
   int group = 0;                         // kInt4Zp: inputs a scale and zero point cover
   int epilogue = kPlain;                 // what the products go through before out (above)
@@ -145,6 +168,7 @@ cudaError_t prepass(Problem& p, cudaStream_t stream);
 // instruction.
 bool fp8_mma();
 bool fp4_mma();
+bool fp8_pair();   // kActFp8Pair (kActNvfp4Pair runs where fp4_mma())
 
 // The activations' quantizers alone, for a provider's GEMM on the same activations (prompt rows):
 // FP8 rows: q [M][K] E4M3 bytes, scale [M] FP32, as kActFp8Rows. NVFP4: codes [M][K / 2] (two per byte, low nibble

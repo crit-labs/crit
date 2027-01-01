@@ -34,6 +34,27 @@ class ExpertOffloadTests(PluginTestCase):
             self.assertEqual(experts.exactness(), {"decode": "row-exact", "prompt": "exact"})
         kernels.use_exactness("exact")   # an option set to one arithmetic is that arithmetic, whatever is asked
         self.assertEqual(self.assemble(USE, {"prompt_arithmetic": "tensor"})["experts"]._asked_arithmetic(), "tensor")
+        self.assertEqual(self.assemble(USE, {"prompt_arithmetic": "fp4-row"})["experts"]._asked_arithmetic(), "tensor")
+
+    def test_weight_only_prompt_rows_take_4_bit_activations_only_where_the_option_names_them(self):
+        # NVFP4 experts without input scales: no calibration fitted 4-bit activations to them, so quality mode speed
+        # keeps their prompts on 16-bit ones, and prompt_arithmetic fp4-row is the engine's own choice
+        from types import SimpleNamespace
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_quality_mode, None)
+        self.addCleanup(kernels.use_exactness, None)
+        kernels.use_quality_mode("speed")
+        kernels.use_exactness({"decode": "row-exact", "prompt": "row-exact"})
+        cores = SimpleNamespace(fp4_available=lambda device=None: True)
+        for option, arithmetic, level in (("auto", "tensor", "exact"), ("tensor", "tensor", "exact"),
+                                          ("fp4-row", "fp4-row", "row-exact")):
+            experts = self.assemble(USE, {"prompt_arithmetic": option})["experts"]
+            experts.kernel, experts.shape, experts.a4, experts.misses = cores, (2, 4, "nvfp4", 256, 128), False, "link"
+            self.assertEqual(experts._tensor(0, True), arithmetic, option)
+            self.assertEqual(experts._tensor(0), "tensor", option)          # decode rows keep 16 bits
+            self.assertEqual(experts.exactness()["prompt"], level, option)
+            experts.a4 = True                                               # calibrated experts take their own cores
+            self.assertEqual(experts._tensor(0, True), "fp4", option)
 
     def test_the_tier_follows_the_memory_each_holds(self):
         tier = decide.choose_tier
@@ -366,6 +387,80 @@ class GgufBundleTests(PluginTestCase):
             experts.begin(2, 4, "gguf", 256, 128, formats={0: ("Q8_0", "Q8_0")}, device="cpu")
         with self.assertRaisesRegex(ValueError, "formats are a GGUF checkpoint's"):
             self.assemble(USE)["experts"].begin(2, 4, "bf16", 256, 128, formats={}, device="cpu")
+
+
+class MixedBundleTests(PluginTestCase):
+    """Experts a checkpoint stores in several formats (format mixed): each layer's bundles in its own format's layout, a
+    wider one in whole rows of the narrowest's."""
+    FORMATS = {0: "nvfp4", 1: "nvfp4", 2: "mxfp8"}
+
+    def matrices(self, format, hidden=256, inter=128):
+        import torch
+        def matrix(rows, columns):
+            if format == "bf16":
+                return torch.randn(rows, columns).bfloat16()
+            if format == "mxfp8":
+                return {"weight": torch.randn(rows, columns).to(torch.float8_e4m3fn),
+                        "scale": torch.randint(120, 130, (rows, columns // 32), dtype=torch.uint8)}
+            return {"weight": torch.randint(0, 256, (rows, columns // 2), dtype=torch.uint8),
+                    "scale": torch.randint(0x28, 0x48, (rows, columns // 16), dtype=torch.uint8),
+                    "global_scale": torch.tensor(80.0), "input_scale": torch.tensor(4.0)}
+        return matrix(2 * inter, hidden), matrix(hidden, inter)
+
+    def folder(self):
+        """A stores' folder, removed after the stores made in it are closed (Windows removes no open file)."""
+        import tempfile
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return folder.name
+
+    def begun(self, folder, formats=None, **options):
+        experts = self.assemble(USE, {"store_dir": folder, "tier": "disk", **options})["experts"]
+        self.addCleanup(experts.close)
+        formats = formats or self.FORMATS
+        experts.begin(len(formats), 4, "mixed", 256, 128, formats=formats, device="cpu", identity="a checkpoint")
+        return experts
+
+    def test_each_layer_is_packed_in_its_own_format_and_reopened(self):
+        import torch
+        folder = self.folder()
+        experts = self.begun(folder)
+        found = experts.bundle_layout
+        unit = found["unit"]
+        narrow, wide = (found["layouts"][name]["bundle_bytes"] for name in ("nvfp4", "mxfp8"))
+        self.assertTrue(narrow <= unit < narrow + 64 and wide <= found["bundle_bytes"])
+        self.assertEqual(found["sizes"], {0: unit, 1: unit, 2: 2 * unit})
+        for layer, format in self.FORMATS.items():
+            with self.assertRaisesRegex(ValueError, f"of layer {layer} were begun as {format}, not bf16"):
+                experts.load(layer, 0, *self.matrices("bf16"))
+            for expert in range(4):
+                gate_up, down = self.matrices(format)
+                alone = offload_code.module("formats").Tensors(format, experts.code)
+                want = alone.pack(gate_up, down, layer, None, True).view(-1).cpu()
+                experts.load(layer, expert, gate_up, down, format)
+                kept = torch.empty(1, found["bundle_bytes"], dtype=torch.uint8)
+                experts.store.read([layer * 4 + expert], kept)
+                self.assertTrue(torch.equal(kept[0, :want.numel()], want), (layer, expert))
+        self.assertEqual(experts.a4_layers, {0: True, 1: True})
+        facts = experts.facts()["expert_offload"]
+        self.assertEqual((facts["format"], facts["formats"]), ("mixed", {"nvfp4": [0, 1], "mxfp8": [2]}))
+
+    def test_another_division_of_the_formats_is_another_store(self):
+        folder = self.folder()
+        first, second = self.begun(folder), self.begun(folder, {0: "nvfp4", 1: "mxfp8", 2: "nvfp4"})
+        self.assertNotEqual(first.store.path, second.store.path)
+        with self.assertRaisesRegex(ValueError, "the format of every layer 0 .. 2"):
+            self.assemble(USE)["experts"].begin(3, 4, "mixed", 256, 128, formats={0: "nvfp4"}, device="cpu")
+
+    def test_the_kernel_reads_a_layer_at_its_format_over_the_rows_it_is_given(self):
+        grouped = offload_code.module("bundles", "grouped")
+        layouts = {0: grouped.layout("nvfp4", 256, 128), 1: grouped.layout("mxfp8", 256, 128)}
+        routes = offload_code.module("device_dispatch").KernelRoutes(None, {}, grouped.kernel_layout, "mixed", 256, 128,
+                                                                     a4=True, layouts=layouts)
+        for layer, own in layouts.items():
+            plain = grouped.kernel_layout(own)
+            self.assertEqual(routes.layout_of(layer, own["bundle_bytes"]), plain)
+            self.assertEqual(routes.layout_of(layer, 4096), [plain[0], 4096, *plain[2:]])   # the stride alone
 
 
 class StoreCacheTests(PluginTestCase):

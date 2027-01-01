@@ -23,10 +23,13 @@
   "provides": [
     "experts:offload",
     "experts:activations",
+    "experts:ahead",
     "rounds:experts",
     "packed:experts",
     "prompts:experts",
-    "experts:gguf"
+    "experts:gguf",
+    "experts:mixed",
+    "experts:mxfp8"
   ],
   "sources": {
     "offload": "code",
@@ -135,9 +138,10 @@
       "choices": [
         "auto",
         "declared",
-        "tensor"
+        "tensor",
+        "fp4-row"
       ],
-      "description": "a prompt chunk's rows when the CPU computes decode misses: auto (the default), the faster arithmetic that keeps the level the engine's configuration asks of its prompt rows (exactness, docs/PLUGINS.md#exactness): tensor where it asks repeatable or row-exact, declared where it asks exact, declared or nothing; declared, the CPU's integer order (the decode rows' bits: exact honesty, slower prefill); tensor, the kernel's tensor cores (for an engine that asks repeatable or row-exact prompt rows). With misses over the link every row is the tensor arithmetic"
+      "description": "a prompt chunk's rows when the CPU computes decode misses: auto (the default), the faster arithmetic that keeps the level the engine's configuration asks of its prompt rows (exactness, docs/PLUGINS.md#exactness): tensor where it asks repeatable or row-exact, declared where it asks exact, declared or nothing; declared, the CPU's integer order (the decode rows' bits: exact honesty, slower prefill); tensor, the kernel's tensor cores (for an engine that asks repeatable or row-exact prompt rows). With misses over the link every row is the tensor arithmetic; fp4-row, tensor, but the prompt rows of NVFP4 experts without input scales run on the FP4 tensor cores at a scale of each route's own: about 1.6x their 16-bit prompt rate, on 4-bit activations the checkpoint was not calibrated for, so a lever to judge by quality"
     },
     "reserve_mib": {
       "type": "int",

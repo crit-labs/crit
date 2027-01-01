@@ -35,7 +35,8 @@ class Toy:
     260 tokens as decode_drift moves decode rows (a chunked recurrence past its scan rows: a long prefill rounds apart
     from the same tokens decoded, a prompt of the decode's own length does not). length_noise moves the prompt rows of
     prompts over 260 tokens (past their first 20 rows) by noise that leaves the text's tokens as likely as before on average (a long prefill's other
-    sum order, rounding apart from its prefixes without a lean). tile_rounding moves every prompt row past the first 20
+    sum order, rounding apart from its prefixes without a lean). end_noise moves three prompt rows of prompts over 1,100
+    tokens, the last ones of their 1,025-token prefix (rounding that happens to fall where a leaking mask would show). tile_rounding moves every prompt row past the first 20
     that a prompt chunk of more than one token computes, as decode_drift moves decode rows (a chunked recurrence whose
     rows follow their tiles: a long prefill and the same tokens prefilled as one prompt round apart from the tokens
     decoded through the prompt path, the same tokens prefilled in the decode's own chunking do not).
@@ -92,6 +93,8 @@ class Toy:
             values = [v * 0.55 for v in values]
         if self.bug == "length_noise" and not decode and len(ids) > 260 and p >= 20:
             values = [v + 1.2 * (((t * 7919 + p * 15485863) % 1000) / 500 - 1) for t, v in enumerate(values)]
+        if self.bug == "end_noise" and not decode and len(ids) > 1100 and 1021 <= p <= 1023:
+            values[p * 37 % VOCAB] += 12
         every = {"decode_flip": 1, "decode_flips_few": 12, "decode_flips_many": 4}.get(self.bug)
         if every and decode and not via_prompt and p % every == 0:
             values[(max(range(VOCAB), key=values.__getitem__) + 1) % VOCAB] += 12
@@ -408,12 +411,14 @@ class SmokeTests(unittest.TestCase):
     def test_a_prefix_that_rounds_by_the_prompts_length_without_a_lean_is_priced_in_exactness_relaxed(self):
         """Repeatable prompt rows may round a long prompt apart from its prefixes (a chunked recurrence past its scan
         rows, a GEMM picked by row count). In relaxed such a gap passes causal, priced by the drift budget, while it
-        keeps the top-1 limit and does not lean; a mask that sees later tokens leans and fails in every setting."""
+        keeps the top-1 limit, does not lean and no row changes with the tokens after it; a mask that sees later tokens
+        fails in every setting."""
         priced = self.results("length_noise", only={"causal"}, exactness="relaxed")["causal"]
         self.assertEqual(priced["state"], "passed", priced)
         self.assertIn("passed as rounding by the prompt's length, priced by crit Eval's drift budget in exactness "
                       "relaxed", priced["detail"])
-        self.assertIn("spread over its rows: neither the end a leaking mask moves nor the lean", priced["detail"])
+        self.assertIn("without the lean a position or a stale cache gives, and its rows stay the same when the tokens "
+                      "after it change", priced["detail"])
         for setting in ("strict", None):
             with self.subTest(setting=setting):
                 kept = self.results("length_noise", only={"causal"}, exactness=setting)["causal"]
@@ -421,10 +426,25 @@ class SmokeTests(unittest.TestCase):
         leak = self.results("leak", only={"causal"}, exactness="relaxed")["causal"]
         self.assertEqual(leak["state"], "failed", leak)
         self.assertIn("the prefix's last rows part most", leak["detail"])
+        self.assertIn("a row sees later tokens", leak["detail"])
         # An engine that asks row-exact prompt rows keeps causal's bits in relaxed too
         asked = {"exactness": {"asked": {"decode": "row-exact", "prompt": "row-exact"}}}
         kept = self.results("length_noise", facts=asked, only={"causal"}, exactness="relaxed")["causal"]
         self.assertEqual(kept["state"], "failed", kept)
+
+    def test_rounding_on_a_long_prefixs_last_rows_is_told_from_a_mask_that_shows_later_tokens(self):
+        """Past 1k tokens the same rule holds: large deltas on a prefix's last rows alone look like a leaking mask, and
+        the whole prompt with other tokens after the prefix decides, for its rows move only where one sees them."""
+        rounded = self.results("end_noise", only={"causal_long"}, exactness="relaxed")["causal_long"]
+        self.assertEqual(rounded["state"], "passed", rounded)
+        self.assertIn("1 of them over the limit passed as rounding by the prompt's length", rounded["detail"])
+        for setting in ("strict", None):
+            with self.subTest(setting=setting):
+                kept = self.results("end_noise", only={"causal_long"}, exactness=setting)["causal_long"]
+                self.assertEqual(kept["state"], "failed", kept)
+        leak = self.results("leak_long", only={"causal_long"}, exactness="relaxed")["causal_long"]
+        self.assertEqual(leak["state"], "failed", leak)
+        self.assertIn("a row sees later tokens", leak["detail"])
 
     def test_an_engine_that_asks_exact_rows_is_judged_by_them(self):
         """The level an engine asks of its rows (its facts' exactness.asked) decides where smoke is strict: decode

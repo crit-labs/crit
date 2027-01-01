@@ -35,16 +35,15 @@ def blocks(type_id, n, k, seed, experts=None):
 
 class HostFormTests(PluginTestCase):
     def test_it_has_the_projections_interface(self):
-        for options in ({}, {"prompt": "exact"}):
+        for options in ({}, {"prompt": "dequantize"}):
             self.assertImplements(self.assemble(options=options))
 
-    def test_prompt_auto_follows_the_level_the_engine_asks_of_its_prompt_rows(self):
+    def test_prompt_rows_are_exact_whatever_level_the_engine_asks_of_them(self):
         self.addCleanup(kernels.use_exactness, None)
-        for asked, prompt in ((None, "dequantize"), ("repeatable", "dequantize"), ("row-exact", "exact"),
-                              ("exact", "exact"), ("declared", "exact")):
+        for asked in (None, "repeatable", "row-exact", "exact", "declared"):
             kernels.use_exactness(asked and {"decode": "row-exact", "prompt": asked})
             plugin = self.assemble()["projections"]
-            self.assertEqual(plugin.prompt, prompt, asked)
+            self.assertEqual(plugin.prompt, "exact", asked)
             # no matrix loaded: it computes no rows yet (None)
             self.assertEqual(plugin.exactness(), {"decode": None, "prompt": None})
         kernels.use_exactness("exact")   # an option set to one path is that path, whatever is asked
@@ -90,7 +89,7 @@ class DeviceTests(PluginTestCase):
 
     def test_every_format_loads_from_its_stored_rows_and_decode_rows_are_the_kernels_bits(self):
         torch = self.torch
-        plugin = self.plugin()
+        plugin = self.plugin(prompt="dequantize")
         record = kernels.loaded()["gguf-rows"]
         self.assertIn(record["source"], kernels.SOURCES)
         for name, type_id in TYPES.items():
@@ -122,7 +121,7 @@ class DeviceTests(PluginTestCase):
 
     def test_calls_are_captured_at_once(self):
         # captures:projections: prompt rows and decode rows of the block formats and of a dense matrix, none run before
-        for prompt in ("auto", "exact"):
+        for prompt in ("dequantize", "exact"):
             plugin = self.plugin(prompt=prompt)
             stored = [({"weight": blocks(type_id, 32, 512, seed=type_id)}, f"gguf:{name}")
                       for type_id, name in ((12, "Q4_K"), (23, "IQ4_XS"))]
@@ -174,7 +173,38 @@ class DeviceTests(PluginTestCase):
         y = plugin.matmul(x, matrix, prompt=False)
         self.assertTrue(torch.equal(y[1:2], plugin.matmul(x[1:2], matrix, prompt=False)))
         self.assertEqual(plugin.facts()["prompt"], "fallback")
-        self.assertEqual(plugin.exactness(), {"decode": "row-exact", "prompt": "repeatable"})
+        self.assertEqual(plugin.exactness(), {"decode": "row-exact", "prompt": "exact"})
+        x = self.activations(150, 256)
+        whole = plugin.matmul(x, matrix, prompt=True)
+        for first, count in ((0, 1), (3, 40), (64, 64), (85, 65)):   # a chunk of any length, and a row decoded
+            self.assertTrue(torch.equal(plugin.matmul(x[first:first + count], matrix, prompt=True),
+                                        whole[first:first + count]), (first, count))
+        self.assertTrue(torch.equal(plugin.matmul(x[:3], matrix, prompt=False), whole[:3]))
+
+    def test_a_chunk_padded_into_a_captured_bucket_has_the_unpadded_chunks_rows(self):
+        # prompts:projections through crit_plugins.prompt_graphs, on both prompt paths
+        from crit_plugins.prompt_graphs import PromptGraphs
+        torch = self.torch
+        table = self.activations(97, 512)
+        tokens = [(7 * t) % 97 for t in range(128)]
+        for prompt in ("exact", "dequantize"):
+            plugin = self.plugin(prompt=prompt)
+            for tensors, format in (({"weight": blocks(12, 32, 512, seed=6)}, "gguf:Q4_K"),
+                                    ({"weight": torch.randn(32, 512)}, "bf16")):
+                matrix = plugin.load(tensors, format)
+
+                def forward(batch):
+                    return plugin.matmul(table.index_select(0, batch.tokens_t), matrix, prompt=True)
+                prompts = PromptGraphs(forward, device="cuda", buckets=(16, 128))
+                self.assertEqual(prompts.prepare(), [16, 128])
+                for count in (3, 16, 40, 128):
+                    with self.subTest(prompt=prompt, format=format, rows=count):
+                        got = prompts.run(0, 0, tokens[:count])[:count]
+                        want = plugin.matmul(table[tokens[:count]], matrix, prompt=True)
+                        if prompt == "exact":
+                            self.assertTrue(torch.equal(got, want))
+                        else:   # its rows follow the bucket's length: the same values, rounded apart
+                            torch.testing.assert_close(got, want, atol=0.3, rtol=1e-2)
 
     def test_dense_tensors_load_as_bf16_and_other_formats_are_refused(self):
         torch = self.torch

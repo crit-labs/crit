@@ -11,6 +11,26 @@
       },
       "verify": "on the target against the FP64 reference: within 8e-3 absolute plus 2e-2 relative (BF16 probabilities times BF16 values, FP32 sums, one rounding of the output)",
       "invariance": "a row's bits independent of the rows beside it and of the row count"
+    },
+    {
+      "id": "gated-step",
+      "what": "one step of the recurrent head: a gated state over the token embedding of the draft before, and the row the head's own term reads",
+      "reference": {
+        "path": "models/techniques/drafters/block-drafter/code/reference.py",
+        "symbol": "gated_step"
+      },
+      "verify": "on the target against the FP64 reference: the state within 1e-4 absolute plus 1e-4 relative, the output row within that and one BF16 rounding",
+      "invariance": "a row's bits independent of the rows beside it and of the row count"
+    },
+    {
+      "id": "capped-add",
+      "what": "the draft's logits: the target head's of its hidden row, the recurrent head's own and a bias, softly capped",
+      "reference": {
+        "path": "models/techniques/drafters/block-drafter/code/reference.py",
+        "symbol": "capped_add"
+      },
+      "verify": "on the target against the FP64 reference: within 1e-5 absolute plus 1e-5 relative",
+      "invariance": "a row's bits independent of the rows beside it and of the row count"
     }
   ]
 }

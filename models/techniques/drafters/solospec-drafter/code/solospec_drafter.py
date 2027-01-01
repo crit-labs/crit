@@ -189,6 +189,7 @@ class SoloSpecDrafter:
     """The drafter format solospec as the models core asks a drafter technique (DRAFTERS)."""
     name = "SoloSpec LoRA draft pass"   # the facts' drafter_kind
     spare = 0   # the draft pass writes the verify's own positions
+    target_pass = True   # a draft pass reads the target's layers and head beside weight_bytes
 
     @staticmethod
     def stored(ck, prefix):
@@ -199,6 +200,10 @@ class SoloSpecDrafter:
         if companion is None:
             raise ValueError("solospec-drafter: the adapter is a drafter folder (option draft_folder)")
         self.m, self.companion = model, companion
+
+    @property
+    def drafts_per_pass(self):
+        return max(int(self.m.width), 1)   # a pass fills the round's whole block
 
     def taps(self, applications):
         return ()

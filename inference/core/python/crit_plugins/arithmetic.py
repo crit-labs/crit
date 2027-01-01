@@ -71,6 +71,30 @@ def one_row_a_call(path, kernel):
     return Path(kernel, how, path.run, 1)
 
 
+SLAB = 64   # the rows a call of in_slabs() holds on a GPU: a decode row costs about what it costs by itself, a long chunk
+#             about what one call of it does (RTX 5090, 128 heads of 64 by 512: 27 us against 24, 3.3 ms against 2.9)
+
+
+def in_slabs(fn, x):
+    """fn over rows x, a product of a library, each row with the bits it has alone: decoded, in a chunk of any length or
+    beside other requests. On a GPU every call holds SLAB rows, zeros past the last: the library picks its kernel by a
+    call's shape, so one shape is one kernel, and a row's sums do not follow its place in it. On the CPU, whose
+    libraries split a call's rows among threads, a row a call."""
+    import torch
+    count, slab = x.shape[0], SLAB if x.is_cuda else 1
+    if count % slab:
+        x = torch.cat([x, x.new_zeros((slab - count % slab, *x.shape[1:]))])
+    found = [fn(rows) for rows in x.split(slab)]
+    return (found[0] if len(found) == 1 else torch.cat(found))[:count]
+
+
+def slabs_a_call(path, kernel):
+    """`path` taken in calls of one row count (in_slabs), as `kernel` in the facts: a row's order is then its own."""
+    def run(x, matrix, out_dtype):
+        return in_slabs(lambda rows: path.run(rows, matrix, out_dtype), x)
+    return Path(kernel, path.arithmetic._replace(order=("calls of one row count", path.kernel)), run)
+
+
 def reached(paths, rows=None):
     """The paths that calls of 1 to `rows` rows take (None: of any number)."""
     found = []
@@ -141,5 +165,5 @@ def row_invariance(rows, kept):
             "prompt_exact": kept is not None and keeps("prompt", kept, "exact")}
 
 
-__all__ = ["ALONE", "Arithmetic", "CALL", "DECLARED", "Path", "alike", "compute", "kept", "level", "levels", "one_row_a_call", "pick", "reached",
-           "row_invariance"]
+__all__ = ["ALONE", "Arithmetic", "CALL", "DECLARED", "Path", "alike", "compute", "in_slabs", "kept", "level", "levels", "one_row_a_call", "pick", "reached",
+           "row_invariance", "slabs_a_call"]

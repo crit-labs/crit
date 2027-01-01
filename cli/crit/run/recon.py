@@ -352,6 +352,7 @@ def gather(model, run=None, drafters=()):
         "model_card": MODEL_CARD if card is not None else None,
         # Files the weights' own metadata supplied (a GGUF without the base model's files beside it).
         "derived_files": list(source.derived_names),
+        "activation_calibration": activation_calibration(source),
         "drafters": _drafters(drafters, _target(config), model),
         "family": family(model),   # the model plugin's own pieces (models/cache/README.md)
     }
@@ -414,6 +415,39 @@ def weight_layout(source):
     return {pattern: [{"dtype": dtype, "shape": list(shape), "count": count}
                       for (dtype, shape), count in sorted(variants.items())]
             for pattern, variants in sorted(layout.items())}
+
+
+# An NVFP4 matrix's global factor, whose tensor every way of storing one has, and the static input scale beside it (None:
+# that way stores none), as crit_core.model.schemes.matrix_parts reads them.
+NVFP4_GLOBALS = {"weight_scale_2": "input_scale", "weight_global_scale": "input_global_scale", "weight_amax": None}
+
+
+def activation_calibration(source):
+    """{"calibrated": {matrix pattern: count}, "weight_only": {matrix pattern: count}} of the checkpoint's NVFP4
+    matrices: those it stores an input scale for, calibrated for 4-bit activations, and those it does not."""
+    found = {"calibrated": {}, "weight_only": {}}
+    if source.format is None:
+        return found
+    names = {tensor.name for shard in source.weight_files(drafts=True) for tensor in shard.tensors}
+    for name in sorted(names):
+        base, _, suffix = name.rpartition(".")
+        if suffix in NVFP4_GLOBALS:
+            scale = NVFP4_GLOBALS[suffix]
+            kind = found["calibrated" if scale and f"{base}.{scale}" in names else "weight_only"]
+            kind[_pattern(base)] = kind.get(_pattern(base), 0) + 1
+    return found
+
+
+def _calibration(found):
+    """recon.md's word on the activations the NVFP4 matrices were calibrated for; "" where all of them were."""
+    if not (found or {}).get("weight_only"):
+        return ""
+    rows = "".join(f"- `{pattern}`: {count:,}\n" for pattern, count in found["weight_only"].items())
+    return ("## Matrices not calibrated for 4-bit activations\n\nThe checkpoint stores these NVFP4 matrices without an "
+            "input scale: their weights are 4 bits, and nothing fitted 4-bit activations to them.\n\n" + rows
+            + "\nQuality mode speed keeps routed experts among them on 16-bit activations. Four-bit ones at each route's "
+            "own scale read prompts faster (`prompt_arithmetic: fp4-row` of grouped-experts and expert-offload) and can "
+            "take the drift past the budget: a change of its own, judged by quality.\n\n")
 
 
 def fingerprint(source, files, architecture, chat, generation, tokenizer):
@@ -826,7 +860,7 @@ Other keys the config sets (the family's own, not in the fingerprint; the refere
 does):
 
 {_items(g.get('architecture_other') or {})}
-## Fingerprint
+{_calibration(g.get('activation_calibration'))}## Fingerprint
 
 `{g['fingerprint']['sha256']}` ({g['fingerprint']['version']}): architecture `{g['fingerprint']['hashes']['architecture'][:16]}`,
 weights `{g['fingerprint']['hashes']['weights'][:16]}`, tokenizer `{g['fingerprint']['hashes']['tokenizer'][:16]}`,

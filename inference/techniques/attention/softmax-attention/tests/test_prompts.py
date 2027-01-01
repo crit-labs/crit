@@ -57,6 +57,27 @@ class PromptChunkTests(PluginTestCase):
             self.skipTest("captured prompt chunks run on CUDA")
         self.torch = __import__("torch")
 
+    def test_queries_of_the_other_16_bit_type_are_read_in_the_pages_and_answered_in_their_own(self):
+        # FP16 queries (a product that accumulates in FP16) over FP8 pages: the kernels compute and write in BF16, and
+        # an output buffer in the queries' type stopped the launch.
+        torch = self.torch
+        from crit_plugins.device import DECODE
+        for blocks in (False, True):
+            model = Model(self, "fp8:row")
+            batch = StepBatch.build([(0, 0, 200, PREFILL), (1, 0, 1, DECODE)], "cuda")
+            q = model.inputs[:201, 0, :16]   # four query heads a KV head: the shared block lists' launch takes them
+            slots = model.pool.reserve(batch)
+            model.pool.write(0, slots, model.inputs[:201, 1, :HKV], model.inputs[:201, 2, :HKV])
+            listed = {"blocks": torch.arange(4, device="cuda", dtype=torch.int32).repeat(201, 1),
+                      "block_size": 64} if blocks else {}
+            self.assertTrue(model.attention.device_form.shares_prompt_blocks(model.pool, 16, torch.bfloat16))
+            want = model.attention.forward(0, q, model.pool, batch, **listed)
+            got, lse = model.attention.forward(0, q.to(torch.float16), model.pool, batch, lse=True, **listed)
+            with self.subTest(blocks=blocks):
+                self.assertEqual((want.dtype, got.dtype, lse.dtype), (torch.bfloat16, torch.float16, torch.float32))
+                self.assertTrue(torch.equal(model.attention.forward(
+                    0, q.to(torch.float16), model.pool, batch, **listed), want.to(torch.float16)))
+
     def test_it_provides_the_prompt_facts(self):
         from crit_plugins.prompt_graphs import prompt_problems
         assembly, registry = self.assemble(USE), self.registry()

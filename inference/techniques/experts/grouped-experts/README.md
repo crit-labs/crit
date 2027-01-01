@@ -91,7 +91,9 @@ at g = 6 * 448 / amax of the row by crit's declared NVFP4 quantizer, one FP4 ter
 
 `prompt_arithmetic` gives prompt rows (the calls a model marks prompt, experts:phases) another arithmetic than decode
 rows': `prompt_arithmetic: fp4-row` speeds prompts while decode rows keep `arithmetic`. A prompt row's bits are then its
-own (`row-exact`), not the decoded route's. Layers of other formats run the tensor arithmetic.
+own (`row-exact`), not the decoded route's. Layers of other formats run the tensor arithmetic. No default takes it for
+experts without input scales: their checkpoint was not calibrated for 4-bit activations, and both weight-only models it
+was judged on went past the speed budget with it. Try it as a change of its own and judge its quality.
 
 **Prompt route rows** (`prompt_routes`): a prompt chunk's routes each write a whole row, which the combine reads back
 (at 4,096 tokens of 8 routes and 2,048 values, 268 MB in FP32 each way, a layer). `auto` keeps them in BF16 on the fp4

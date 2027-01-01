@@ -136,5 +136,8 @@ def check_named(path, want, nbytes, tier=""):
             raise ValueError(f"store_path {path} is laid out for the tier {there}, and this load keeps its experts on "
                              f"the tier {here} ({tier}): set the option tier to {there}, or build a store for {here} "
                              "with store_dir")
+        if differ == ["packed"]:
+            raise ValueError(f"store_path {path} is laid out as an earlier crit kept it, each expert in the largest "
+                             "layer's room: build the store again with store_dir")
         raise ValueError(f"store_path {path} holds another store (index differs in {', '.join(differ) or 'size'}): "
                          "it is opened only as it is, never rebuilt")

@@ -193,9 +193,18 @@ On cold states, as a model's 48 layers are, us at the shape above:
 | The same, 16 calls back to back in one graph, a call | 5.1 / 7.6 / 13.3 / 22.1 / 37.9 | | 5.1 / 8.1 / 16.1 / 32.9 / 66.5 |
 | 1 / 4 / 16 verify rows of 4 tokens | 10.2 / 22.5 / 53.2 | 14.3 / 26.6 to 36.8 / 73.7 to 88.6 | 10.2 / 19.6 / 48.3 |
 
-A scanned prompt row of 64 tokens runs its tokens past the 8 staged as `pool-delta` does, so a tuning picked on decode
-rows may suit it less (4 sequences: 178 us untuned, `pool-delta` 135 to 248 by configuration). Not built: programmatic
-dependent launch, which would overlap a call's chain of loads with the previous kernel's tail in a model's graph.
+A scanned prompt row goes on in windows of 8 tokens, each staged while the one before it runs, into the stage's own bytes
+and one more window's (4,640 bytes at dk 128, BF16) by turns. One row, us, eight states (RTX 5090, 16 key and 48 value
+heads of 128 x 128, default knobs; two runs each):
+
+| Tokens | Windows staged | Tokens past 8 loaded a lane at a time |
+| --- | --- | --- |
+| 4 | 20 / 21 | 21 / 20 |
+| 64 | 55 / 55 | 69 / 70 |
+| 1,024 | 694 / 691 | 938 / 944 |
+
+`ITEMS` 1 is the fastest for these rows at every `LANE_COLS`; a block that runs several slots one after another takes 1.5
+to 4 times as long, so a tuning picked on decode rows may suit a prompt less.
 
 ## Build, test, sweep
 

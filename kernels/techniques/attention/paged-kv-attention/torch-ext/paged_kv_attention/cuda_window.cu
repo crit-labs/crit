@@ -340,13 +340,19 @@ constexpr int SYNC_HEAD = 2;
 // What a program does with its splits (a tile's FORM): one split, its state a partial for the merge (FORM_SPLIT: window
 // launches, and prompt chunks in one range or in splits of their own); one split, its state into its tile's ring, folded
 // by the next group's programs (FORM_RING); every split of its tile in turn, each folded into the tile's running state
-// as it ends (FORM_SERIAL). The three fold the same states in the same order with the merge's steps: the same bits.
-enum : int { FORM_SPLIT = 0, FORM_RING = 1, FORM_SERIAL = 2 };
+// as it ends (FORM_SERIAL); a segment of its tile's splits (p.group of them) the same way, the running state handed to
+// the program of the next segment (FORM_CHAIN): a tile's segments fold one after another while the GPU's other programs
+// walk other tiles', so it stays full whatever the launch's tiles leave over a multiple of the programs it holds. The
+// four fold the same states in the same order with the merge's steps: the same bits.
+enum : int { FORM_SPLIT = 0, FORM_RING = 1, FORM_SERIAL = 2, FORM_CHAIN = 3 };
+__host__ __device__ constexpr bool walks(int form) { return form == FORM_SERIAL || form == FORM_CHAIN; }
 
 // A serial tile's running outputs (FP32, one a row and value column): in registers beside the split's accumulators
-// where both fit a thread (up to 128 value columns a program), else in the launch's workspace, read and written once a
-// split (a thread's NVW x 4 floats as float4, one after another across the CTA's threads: coalesced).
-__host__ __device__ constexpr bool run_in_registers(int dvp) { return dvp <= 128; }
+// where both fit a thread (up to RUN_COLUMNS value columns a warp: over 8-bit pages the rule gives a wider program's row
+// groups the warps for it), else in the launch's workspace, read and written once a split (a thread's NVW x 4 floats as
+// float4, one after another across the CTA's threads: coalesced).
+constexpr int RUN_COLUMNS = 128;
+__host__ __device__ constexpr bool run_in_registers(int dvp, int vw) { return dvp / vw <= RUN_COLUMNS; }
 
 // WARPS row groups of 16 query rows, VW warps a row group: the group's warps share its rows' scores (each computing
 // some of a block's positions, n8 tiles of the scores, which they exchange through shared memory) and split its value
@@ -383,8 +389,8 @@ struct Tile {
     // evenly over the group's warps, else single tiles.
     static constexpr bool PAIRS = (NT / 2) % VW == 0;
     __host__ __device__ static constexpr int owner(int t) { return PAIRS ? (t / 2) % VW : t % VW; }
-    // FORM_SERIAL: FP32 floats of a tile's running outputs kept in the launch's workspace (0: in registers)
-    static constexpr int RUN_FLOATS = FORM == FORM_SERIAL && !run_in_registers(DVP) ? ROWS * DVP : 0;
+    // Serial forms: FP32 floats of a tile's running outputs kept in the launch's workspace (0: in registers)
+    static constexpr int RUN_FLOATS = walks(FORM) && !run_in_registers(DVP, VW) ? ROWS * DVP : 0;
 };
 
 // What a fused program owes: its ticket's work, then (when its group is complete) the group's fold.
@@ -395,7 +401,7 @@ struct Work {
 template <int DVP, int BN, int WARPS, int VW, int STAGES, bool IREG, int FORM>
 __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned char* smem) {
     using C = Tile<DVP, BN, WARPS, VW, STAGES, IREG, FORM>;
-    constexpr bool FUSED = FORM == FORM_RING, SERIAL = FORM == FORM_SERIAL;
+    constexpr bool FUSED = FORM == FORM_RING, SERIAL = walks(FORM), CHAIN = FORM == FORM_CHAIN;
     constexpr int ROWS = C::ROWS, THREADS = C::THREADS, NT = C::NT, NV = C::NV, KSTEPS = C::KSTEPS;
     constexpr int NVW = C::NVW;
     constexpr int Q_BYTES = C::Q_BYTES, STAGE_K = C::STAGE_K, STAGE_V = C::STAGE_V, STAGE_BYTES = C::STAGE_BYTES;
@@ -438,15 +444,27 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
     if(flags & F_DEV_CHUNK) chunk = int(cdivll(cdivll(first + count, p.n_parts), BN) * BN);
     int lo, hi;
     const int vofs = FUSED || SERIAL ? b * DVP : 0;
-    int s_at = 0, s_end = 0;   // FORM_SERIAL: the split being walked and the position it ends at
+    int s_at = 0, s_end = 0;   // SERIAL: the split being walked and the position it ends at
+    bool seg_first = true, seg_last = true;   // CHAIN: the tile's first and last segment with splits to walk
     if constexpr(SERIAL) {
         // Every split of the tile in turn, from the first one a split program would run (the splits wholly below the
         // tile's window hold nothing) to the one holding its last column: the same blocks as those programs', one
-        // after another.
+        // after another. CHAIN: those of the program's segment.
         const int wlo = first + c_lo - p.window + 1;
         s_at = p.window > 0 && wlo > 0 ? int(splits_to(wlo, chunk, p.ramp, p.ramp_k)) - 1 : 0;
         const Split sp = split_of(s_at, chunk, p.ramp, p.ramp_k);
         lo = sp.lo, hi = n_keys, s_end = sp.lo + sp.size;
+        if constexpr(CHAIN) {
+            const int splits = int(splits_to(n_keys, chunk, p.ramp, p.ramp_k)), next = (w.split + 1) * p.group;
+            if(w.split * p.group >= splits || next <= s_at) return;   // no split of the tile's
+            seg_first = w.split == s_at / p.group, seg_last = next >= splits;
+            if(!seg_first) {
+                s_at = w.split * p.group;
+                const Split at = split_of(s_at, chunk, p.ramp, p.ramp_k);
+                lo = at.lo, s_end = at.lo + at.size;
+            }
+            if(!seg_last) hi = split_of(next, chunk, p.ramp, p.ramp_k).lo;
+        }
     } else if(one_split) {
         lo = 0, hi = LISTS ? p.list_n[mt] * p.list_block : n_keys;   // (LISTS: places in the tile's list)
         if(flags & F_SEGMENT) {
@@ -487,7 +505,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
     }
     if constexpr(SERIAL) {
         // (a first split wholly below the window holds no block: an empty state, which folds as nothing)
-        while(lo >= s_end) {
+        while(lo >= s_end && (!CHAIN || lo < hi)) {
             const Split sp = split_of(++s_at, chunk, p.ramp, p.ramp_k);
             s_end = sp.lo + sp.size;
         }
@@ -787,7 +805,7 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
     // -- FORM_SERIAL: the tile's running state (the merge's: FP32 outputs, maximum, sum), each split folded into it as
     // it ends, in split order, with the merge's steps on the split's state as a split program writes it (its outputs
     // rounded to BF16). A row folds the splits its merge folds: those holding its positions, from its window's on.
-    constexpr int RUN_REG = SERIAL && run_in_registers(DVP) ? NVW : 1;
+    constexpr int RUN_REG = SERIAL && run_in_registers(DVP, VW) ? NVW : 1;
     float run[RUN_REG][4];
 #pragma unroll
     for(int t = 0; t < RUN_REG; ++t) run[t][0] = run[t][1] = run[t][2] = run[t][3] = 0.0f;
@@ -803,10 +821,32 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
                 s_first[h] = min(s_last[h], int(splits_to(lim[h] - win + 1, chunk, p.ramp, p.ramp_k)) - 1);
         }
         if constexpr(C::RUN_FLOATS != 0) {
-            const long long chain = ((long long)rk * (DV / DVP) + b) * gridDim.x + mt;
+            const long long chain = ((long long)rk * (DV / DVP) + b) * p.tiles + mt;
             run_mem = reinterpret_cast<float4*>(p.run) + chain * (NVW * THREADS) + tid;
         }
     }
+    // CHAIN: the state a tile's segments hand on: each thread's running outputs (where registers hold them), maxima and
+    // sums, as float4 one after another across the CTA's threads; the tile's flag counts the segments that left it.
+    const long long seg_chain = CHAIN ? ((long long)rk * (DV / DVP) + b) * p.tiles + mt : 0;
+    constexpr int SEG_WORDS = CHAIN && C::RUN_FLOATS == 0 ? NVW : 0;
+    float4* seg_state =
+        CHAIN ? reinterpret_cast<float4*>(p.po) + seg_chain * ((SEG_WORDS + 1) * THREADS) + tid : nullptr;
+    int* seg_flag = CHAIN ? p.sync + SYNC_HEAD + seg_chain : nullptr;
+    // The state the segment before this one left. Its program took an earlier ticket, so it runs or is done.
+    auto take_state = [&]() {
+        if(tid == 0)
+            while(ld_acquire(seg_flag) < w.split) __nanosleep(64);
+        __syncthreads();
+        __threadfence();
+#pragma unroll
+        for(int t = 0; t < SEG_WORDS; ++t) {
+            const float4 x = __ldcg(seg_state + t * THREADS);
+            run[t][0] = x.x, run[t][1] = x.y, run[t][2] = x.z, run[t][3] = x.w;
+        }
+        const float4 x = __ldcg(seg_state + SEG_WORDS * THREADS);
+        m_run[0] = x.x, m_run[1] = x.y, l_run[0] = x.z, l_run[1] = x.w;
+        folded = true;
+    };
     // The split that ends: its state folded into the running one (`last`: the tile's last split, into the outputs).
     auto fold_split = [&](int s, bool last) {
         kc::SoftmaxFold2 f[2];
@@ -902,6 +942,8 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
             kc::cp_async_commit();
         }
     }
+    if constexpr(CHAIN)
+        if(!seg_first) take_state();   // (its first blocks' loads are under way)
     for(int it = 0; it < nblk; ++it) {
         const int n0 = lo + it * BN;
         const int s = it % STAGES;
@@ -1205,14 +1247,32 @@ __device__ __forceinline__ void cw_tile(const Params& p, const Work w, unsigned 
             // The split's last block (the tile's: the last of all): its state into the running one, the next split
             // from an empty state. (A warp past its rows folds states that hold nothing for them.)
             if(n0 + BN >= min(s_end, hi)) {
-                if(warp_live) fold_split(s_at, it + 1 == nblk);
+                if(warp_live) fold_split(s_at, seg_last && it + 1 == nblk);
                 const Split sp = split_of(++s_at, chunk, p.ramp, p.ramp_k);
                 s_end = sp.lo + sp.size;
             }
         }
     }
     kc::cp_async_wait<0>();
-    if constexpr(SERIAL) return;
+    if constexpr(SERIAL && !CHAIN) return;
+    if constexpr(CHAIN) {
+        if(!seg_last) {
+            if constexpr(C::RUN_FLOATS != 0) {
+                if(!folded)   // (a window's first segment without a block: the next one reads the outputs)
+#pragma unroll
+                    for(int t = 0; t < NVW; ++t) run_mem[t * THREADS] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+#pragma unroll
+            for(int t = 0; t < SEG_WORDS; ++t)
+                __stcg(seg_state + t * THREADS, make_float4(run[t][0], run[t][1], run[t][2], run[t][3]));
+            __stcg(seg_state + SEG_WORDS * THREADS, make_float4(m_run[0], m_run[1], l_run[0], l_run[1]));
+        }
+        __threadfence();
+        __syncthreads();
+        // the tile's last segment leaves its flag zero for the next launch
+        if(tid == 0) st_release(seg_flag, seg_last ? 0 : w.split + 1);
+        return;
+    }
 
     if(flags & F_STATE_OUT) {   // a chunk's first pass: the state for its second
 #pragma unroll
@@ -1439,8 +1499,9 @@ __global__ void __launch_bounds__(32 * WARPS * VW) cw_window(const Params p) {
         const Work w{int(gridDim.x - 1 - blockIdx.x), int(blockIdx.y), int(blockIdx.z), 0};
         cw_tile<DVP, BN, WARPS, VW, STAGES, IREG, FORM_SERIAL>(p, w, smem);
     } else {
-        // A ticket in split order (every tile's first split, the longest tiles first, then every tile's second...):
-        // a program waits only for programs of its tile's earlier splits, which hold earlier tickets and run already,
+        // A ticket in split order (every tile's first split, or segment of splits (FORM_CHAIN), the longest tiles
+        // first, then every tile's second...): a program waits only for programs of its tile's earlier splits, which
+        // hold earlier tickets and run already,
         // and the programs in flight spread over every tile (so their groups fill and fold side by side, not one
         // tile's splits waiting for its ring while the others wait for the GPU).
         __shared__ int s_ticket;
@@ -1452,7 +1513,7 @@ __global__ void __launch_bounds__(32 * WARPS * VW) cw_window(const Params p) {
         const int split = t / chains, chain = t % chains;
         const int mt = p.tiles - 1 - chain % p.tiles, rest = chain / p.tiles;
         const Work w{mt, rest % (DV / DVP), rest / (DV / DVP), split};
-        cw_tile<DVP, BN, WARPS, VW, STAGES, IREG, FORM_RING>(p, w, smem);
+        cw_tile<DVP, BN, WARPS, VW, STAGES, IREG, FORM>(p, w, smem);
         __syncthreads();
         if(threadIdx.x == 0 && atomicAdd(p.sync + 1, 1) == total - 1) {
             p.sync[0] = 0;   // every program is done: the counters are ready for the next launch
@@ -1797,11 +1858,12 @@ __host__ __device__ constexpr int rule_shape(long long query_rows) {
 // groups' scores and value columns (VW); a tuning's warps without VWARPS one warp a row group; the caller's overrides
 // win; fewer stages, then fewer warps, where the GPU's shared memory does not hold the tile.
 constexpr Resolved resolve(int bn, int warps, int stages, int vsplit, bool fused, bool prefill = false, int vw = 0,
-                           int shape = RULE_SHAPES - 1, int convert = 0, bool fresh = true) {
+                           int shape = RULE_SHAPES - 1, int convert = 0, bool fresh = true, bool serial = false) {
     const bool narrow = !prefill && !BYTE_PAGES;
     bn = bn ? bn : (narrow ? 16 : 32);
     const bool rule = !CRIT_VARIANT_W && !warps && !prefill;
     warps = CRIT_VARIANT_W ? CRIT_VARIANT_W : (warps ? warps : (prefill ? 4 : RULE_WARPS[shape]));
+    const bool given = vw != 0;
     vw = prefill ? 1 : (vw ? vw : (rule ? RULE_VW[shape] : 1));
     int split = 1;
     if(fused) {
@@ -1809,6 +1871,10 @@ constexpr Resolved resolve(int bn, int warps, int stages, int vsplit, bool fused
         while(split > 1 && (DV / split < 64 || DV % split)) split /= 2;
     }
     const int dvp = DV / split;
+    // A serial tile over 8-bit pages keeps its running outputs in registers (run_in_registers). Over 16-bit pages, with
+    // no conversion to share out, a warp more a row group costs more than the workspace does (1.2-1.4x, RTX 5090).
+    if(serial && !given && BYTE_PAGES)
+        while(!run_in_registers(dvp, vw)) vw *= 2;
     // 8-bit pages' codes converted in registers (convert 2, the rule) or in a shared 16-bit block (1, and every launch
     // with fresh rows: those positions come as 16-bit rows). nvfp4 prompt chunks take the shared block: their row
     // groups each decode every fragment again in registers (four rows' nibbles and scales a value fragment), which
@@ -1881,7 +1947,7 @@ int launch_tile(const Params* p, cudaStream_t stream, int gx, int gy, int gz) {
                                                         C::THREADS, C::SMEM);
     }
     if(e != cudaSuccess) return int(e);
-    // ring: gy splits times the value split's programs; serial: the value split's programs
+    // ring: gy splits, chain: gy segments of splits, serial: 1, each times the value split's programs
     cw_window<DVP, BN, WARPS, VW, STAGES, IREG, FORM><<<dim3(gx, FORM == FORM_SPLIT ? gy : gy * (DV / DVP), gz),
                                                          C::THREADS, C::SMEM, stream>>>(*p);
     return int(cudaGetLastError());
@@ -1917,10 +1983,10 @@ Launch window_entry() {
 // Fused entries: (fused configuration, window configuration for one row: the block, the rule's tile shape, fresh rows
 // or not), NF x NW x VARIANTS.
 template <int I>
-constexpr Resolved fused_resolved() {
+constexpr Resolved fused_resolved(bool serial = false) {
     constexpr int c = I / VARIANTS / NW, o = I / VARIANTS % NW, shape = I % VARIANTS / 2;
     return resolve(kWindow[o].bn, kFused[c].warps, kFused[c].stages, kFused[c].vsplit, true, false, kFused[c].vwarps,
-                   shape, kFused[c].convert, I % 2);
+                   shape, kFused[c].convert, I % 2, serial);
 }
 template <int I>
 Launch fused_entry() {
@@ -1928,12 +1994,12 @@ Launch fused_entry() {
     if constexpr(BUILD_FUSED && !LISTS && r.ok) return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM_RING>;
     else return nullptr;
 }
-// Serial entries: the fused launch's tiles, one program a tile walking its splits in turn (the fused configuration's
-// warps, stages and value split, the window configuration's block).
-template <int I>
+// Serial entries: the fused launch's tiles, one program (FORM_CHAIN: a chain of them) walking its splits in turn (the
+// fused configuration's warps, stages and value split, the window configuration's block).
+template <int I, int FORM>
 Launch serial_entry() {
-    constexpr Resolved r = fused_resolved<I>();
-    if constexpr(BUILD_FUSED && !LISTS && r.ok) return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM_SERIAL>;
+    constexpr Resolved r = fused_resolved<I>(true);
+    if constexpr(BUILD_FUSED && !LISTS && r.ok) return &launch_tile<r.dvp, r.bn, r.warps, r.vw, r.stages, r.ireg, FORM>;
     else return nullptr;
 }
 template <int I>
@@ -1960,9 +2026,9 @@ const Launch* fused_table(std::integer_sequence<int, I...>) {
     static const Launch t[] = {fused_entry<I>()...};
     return t;
 }
-template <int... I>
+template <int FORM, int... I>
 const Launch* serial_table(std::integer_sequence<int, I...>) {
-    static const Launch t[] = {serial_entry<I>()...};
+    static const Launch t[] = {serial_entry<I, FORM>()...};
     return t;
 }
 template <int... I>
@@ -1975,9 +2041,9 @@ const Resolved* window_info(std::integer_sequence<int, I...>) {
     static const Resolved t[] = {window_resolved<I>()...};
     return t;
 }
-template <int... I>
+template <bool SERIAL, int... I>
 const Resolved* fused_info(std::integer_sequence<int, I...>) {
-    static const Resolved t[] = {fused_resolved<I>()...};
+    static const Resolved t[] = {fused_resolved<I>(SERIAL)...};
     return t;
 }
 template <int... I>
@@ -1986,13 +2052,15 @@ const Resolved* prefill_info(std::integer_sequence<int, I...>) {
     return t;
 }
 
-// S_SERIAL: the fused launch's serial form (the fused structure's configurations and entries).
-enum : int { S_WINDOW = 0, S_FUSED = 1, S_PREFILL = 2, S_SERIAL = 3 };
+// S_SERIAL, S_CHAIN: the fused launch's serial form, a program or a chain of them a tile (the fused structure's
+// configurations and entries).
+enum : int { S_WINDOW = 0, S_FUSED = 1, S_PREFILL = 2, S_SERIAL = 3, S_CHAIN = 4 };
 
 static const Launch* table_of(int structure) {
     if(structure == S_WINDOW) return window_table(std::make_integer_sequence<int, WINDOW_PAIRS * VARIANTS>{});
     if(structure == S_FUSED) return fused_table(std::make_integer_sequence<int, NF * NW * VARIANTS>{});
-    if(structure == S_SERIAL) return serial_table(std::make_integer_sequence<int, NF * NW * VARIANTS>{});
+    if(structure == S_SERIAL) return serial_table<FORM_SERIAL>(std::make_integer_sequence<int, NF * NW * VARIANTS>{});
+    if(structure == S_CHAIN) return serial_table<FORM_CHAIN>(std::make_integer_sequence<int, NF * NW * VARIANTS>{});
     return prefill_table(std::make_integer_sequence<int, NP * 2>{});
 }
 
@@ -2021,11 +2089,12 @@ extern "C" int crit_cw_plan(int structure, long long hq, long long hkv, long lon
         }
         entry = (SWEEP ? i : i * NW + j) * VARIANTS + variant;
         info = window_info(std::make_integer_sequence<int, WINDOW_PAIRS * VARIANTS>{});
-    } else if(structure == S_FUSED || structure == S_SERIAL) {
+    } else if(structure == S_FUSED || structure == S_SERIAL || structure == S_CHAIN) {
         const int i = crit_lookup_cuda_fused(D, DV, hq, hkv, page, TUNED_KIND, rows, length);
         const int j = crit_lookup_cuda_window(D, DV, hq, hkv, page, TUNED_KIND, 1, length);
         entry = (i * NW + j) * VARIANTS + variant;
-        info = fused_info(std::make_integer_sequence<int, NF * NW * VARIANTS>{});
+        using Entries = std::make_integer_sequence<int, NF * NW * VARIANTS>;
+        info = structure != S_FUSED ? fused_info<true>(Entries{}) : fused_info<false>(Entries{});
     } else {
         entry = crit_lookup_cuda_prefill(D, hq, hkv, page, TUNED_KIND, 0, rows) * 2 + (fresh ? 1 : 0);
         info = prefill_info(std::make_integer_sequence<int, NP * 2>{});
@@ -2033,7 +2102,8 @@ extern "C" int crit_cw_plan(int structure, long long hq, long long hkv, long lon
     const Resolved r = info[entry];
     out[0] = entry, out[1] = r.warps, out[2] = r.stages, out[3] = r.bn, out[4] = r.vsplit;
     out[5] = smem_bytes(r.dvp, r.bn, r.warps, r.stages, r.vw, r.ireg), out[6] = r.vw, out[7] = r.ireg;
-    out[8] = structure == S_SERIAL && !run_in_registers(r.dvp) ? 16 * r.warps * r.dvp : 0;
+    const bool serial = structure == S_SERIAL || structure == S_CHAIN;
+    out[8] = serial && !run_in_registers(r.dvp, r.vw) ? 16 * r.warps * r.dvp : 0;
     if(!r.ok) return 2;
     return table_of(structure)[entry] ? 0 : 1;
 }

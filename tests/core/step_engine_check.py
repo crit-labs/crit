@@ -1165,6 +1165,39 @@ def prefill_passes(library):
         raise AssertionError("passes without prefill_pass_steps must not open")
 
 
+def passes_together(library):
+    """Rows that hold a pass are in every step, whatever the step's token work: with room for one prompt chunk a step
+    (the chunk as the work quantum), the passes of four requests submitted together come to run beside one another."""
+    class Together(PassModel):
+        LAYERS = 8
+
+        def __init__(self):
+            super().__init__(declared=self.LAYERS - 1)
+            self.beside = 0
+
+        def info(self):
+            return {**super().info(), "prefill_chunk": 8, "prefill_work_quantum": 8, "max_batch_tokens": 12}
+
+        def step(self, rows):
+            self.beside = max(self.beside, sum(not row.prefill_complete for row in rows))
+            return super().step(rows)
+
+    model = Together()
+    model.gate = threading.Event()
+    engine = StepEngine(model, library)
+    prompts = [list(range(at, at + 20)) for at in range(4)]
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            found = [pool.submit(engine.generate, p, 6, stop_tokens=[]) for p in prompts]
+            time.sleep(0.2)   # the first step waits at the gate until all four are queued
+            model.gate.set()
+            expect([f.result(timeout=30)[0] for f in found] == [oracle(p, 6) for p in prompts],
+                   "the tokens of prompts whose passes share their steps")
+        expect(model.beside == 4, ("four passes in one step", model.beside))
+    finally:
+        engine.close()
+
+
 class CanvasModel(ToyStepModel):
     """ToyStepModel whose decode rows take PASSES steps to produce up to WIDTH tokens together, nothing before the
     last. `declared`: the steps in a row without a token it tells Core of (PASSES - 1 is what it takes)."""
@@ -1356,6 +1389,7 @@ def main(library):
     request_facts(library)
     prefill_quantum(library)
     prefill_passes(library)
+    passes_together(library)
     decode_passes(library)
     cancellation_and_retirement(library)
     admission(library)

@@ -14,7 +14,7 @@ import time
 from crit_plugins.exactness import LEVELS, PHASES, SETTING_LEVELS, label
 
 from .client import CONCURRENT, LOGPROBS, PLAIN, SCORE, TOKENIZE, Unsupported
-from .compare import (DECODE, ROUNDING, TOLERANCES, at_end, compare, is_choice, lean, lean_summary, measure, nll,
+from .compare import (DECODE, ROUNDING, TOLERANCES, compare, fault_shape, is_choice, lean, lean_summary, measure, nll,
                       same_tokens, summary, within)
 from .reference import ABSOLUTE_PERPLEXITY, LIMITS, judge, validate
 from .texts import PROMPTS, PROSE, recall_words
@@ -218,38 +218,61 @@ def causal(ctx):
         ok, summary = compare(rows, full[:n - 1], ctx.prompt_tolerance)
         if not ok:
             failed = f"prefix of {n} tokens against the whole prompt of {len(ids)}: {summary}"
-            if priced_by_length(ctx):
-                expected = full[:n - 1]
-                measured, leaning = measure(rows, expected, ctx.prompt_tolerance), lean(rows, expected)
-                ending, last, rest = at_end(rows, expected, ctx.prompt_tolerance)
-                if "problem" not in measured and within(measured, ctx.prompt_tolerance, ("disagree",)) \
-                        and not leaning["leans"] and not ending:
-                    priced.append((n, summary, leaning))
-                    continue
-                failed += (f"; the prefix's last rows part most (mean delta {last:.4f} against {rest:.4f} before "
-                           "them), as a mask that shows later tokens would" if ending else
-                           "; the whole prompt leans: " + lean_summary(leaning) if leaning["leans"] else
-                           "; top-1 disagreements beyond the limit")
-            return "failed", failed + row_paths(ctx.client.facts()) + asked_note(ctx)
+            rounds, shape = prefix_gap(ctx, ids, full, n, rows)
+            if rounds:
+                priced.append((n, summary, lean(rows, full[:n - 1])))
+                continue
+            return "failed", failed + shape + row_paths(ctx.client.facts()) + asked_note(ctx)
         worst = worst or summary
-    said = f"{len(lengths)} prefixes ({lengths[0]} to {lengths[-1]} tokens) match the whole prompt"
-    if priced:
-        n, summary, leaning = max(priced, key=lambda found: found[2]["apart"])
-        said += (f"; {len(priced)} of them over the limit passed as rounding by the prompt's length, priced by crit "
-                 f"Eval's drift budget in exactness relaxed: the widest, {n} tokens, {summary}, leaves "
-                 + lean_summary(leaning) + ", spread over its rows: neither the end a leaking mask moves nor the lean "
-                 "a position or a stale cache gives" + row_paths(ctx.client.facts()))
-    return "passed", said
+    return "passed", f"{len(lengths)} prefixes ({lengths[0]} to {lengths[-1]} tokens) match the whole prompt" \
+                     + priced_note(ctx, priced)
 
 
 def priced_by_length(ctx):
     """Whether a prefix that rounds apart from the whole prompt may pass, priced by crit Eval's drift budget: in the
     relaxed exactness setting, where the engine's prompt rows may follow the prompt's length (judged by the profile's
-    loose limit, not the bits row-exact prompt rows promise). causal passes such a gap when it keeps the top-1 limit
-    and has neither fault's shape: a mask that shows later tokens moves the prefix's last rows most (compare.at_end),
-    and a wrong position or a stale cache makes the text's tokens more or less likely on one path (compare.lean);
-    rounding spreads over the rows and leaves them as likely on both."""
+    loose limit, not the bits row-exact prompt rows promise)."""
     return ctx.setting == "relaxed" and ctx.prompt_tolerance is TOLERANCES["loose"]
+
+
+def sees_later(ctx, ids, full, n):
+    """Whether a row of the first `n` tokens sees a later token: the prompt `ids` (its rows: `full`) scored again with
+    other tokens after them. Both prompts have one length, so both run the same kernels on the same chunks, and
+    rounding moves nothing."""
+    others = ctx.client.tokenize(recall_words(2 * (len(ids) - n), seed=n), False)[:len(ids) - n]
+    again = ctx.client.score(list(ids[:n]) + others)[0]
+    return not compare(again[:n - 1], full[:n - 1], TOLERANCES["strict"])[0]
+
+
+def prefix_gap(ctx, ids, full, n, rows):
+    """(rounds, shape) of a prefix of `n` tokens whose last rows (`rows`) part from the whole prompt's (`full`) beyond
+    the tolerance: whether it is rounding by the prompt's length, which priced_by_length lets pass, and otherwise the
+    fault's shape in words. Rounding keeps the top-1 limit, does not lean (compare.lean: a wrong position or a stale
+    cache makes the text's tokens more or less likely on one path), and leaves every row alone when only later tokens
+    change (sees_later). Which rows part most does not decide it: a single large delta may fall on the last ones."""
+    expected = full[n - 1 - len(rows):n - 1]
+    shape = fault_shape(rows, expected, ctx.prompt_tolerance)
+    if not priced_by_length(ctx):
+        return False, shape
+    measured = measure(rows, expected, ctx.prompt_tolerance)
+    if "problem" in measured or lean(rows, expected)["leans"]:
+        return False, shape
+    if not within(measured, ctx.prompt_tolerance, ("disagree",)):
+        return False, shape or "; top-1 disagreements beyond the limit"
+    if sees_later(ctx, ids, full, n):
+        return False, shape + "; its rows change with the tokens after it, at one prompt length: a row sees later tokens"
+    return True, ""
+
+
+def priced_note(ctx, priced):
+    """What a passed test says of the prefixes prefix_gap priced ([(tokens, summary, lean)]), "" with none."""
+    if not priced:
+        return ""
+    n, summary, leaning = max(priced, key=lambda found: found[2]["apart"])
+    return (f"; {len(priced)} of them over the limit passed as rounding by the prompt's length, priced by crit "
+            f"Eval's drift budget in exactness relaxed: the widest, {n} tokens, {summary}, leaves "
+            + lean_summary(leaning) + ", without the lean a position or a stale cache gives, and its rows stay the "
+            "same when the tokens after it change: no row sees a later token" + row_paths(ctx.client.facts()))
 
 
 # The levels at which a plugin's prompt row has the bits of the same row decoded (crit_plugins.exactness): a plugin
@@ -410,6 +433,7 @@ def causal_long(ctx):
     lengths = [n for n in LONG_PREFIXES if n < len(ids)]
     if not lengths:
         return "skipped", f"the longest prompt is {len(ids)} tokens (--long, the context)"
+    priced = []
     for n in lengths:
         rows = ctx.client.score(ids[:n])[0]
         if len(rows) != n - 1:
@@ -417,10 +441,14 @@ def causal_long(ctx):
         start = max(0, n - 1 - WINDOW)
         ok, summary = compare(rows[start:], full[start:n - 1], ctx.prompt_tolerance)
         if not ok:
+            rounds, shape = prefix_gap(ctx, ids, full, n, rows[start:])
+            if rounds:
+                priced.append((n, summary, lean(rows[start:], full[start:n - 1])))
+                continue
             return "failed", f"prefix of {n} tokens against the whole prompt of {len(ids)}, rows {start} to {n - 2}: " \
-                             + summary + row_paths(ctx.client.facts()) + asked_note(ctx)
+                             + summary + shape + row_paths(ctx.client.facts()) + asked_note(ctx)
     return "passed", f"{len(lengths)} prefixes ({lengths[0]} to {lengths[-1]} tokens) match the whole prompt of " \
-                     f"{len(ids)} on their last {WINDOW} rows"
+                     f"{len(ids)} on their last {WINDOW} rows" + priced_note(ctx, priced)
 
 
 @test(SCORE, TOKENIZE)

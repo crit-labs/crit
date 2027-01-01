@@ -56,6 +56,12 @@ position older than the window aliases a newer one's page, which the window neve
 paged-kv-attention reads it unchanged. A sequence holds at most its ring whatever its length, a fork shares the ring
 until either writes, and the plugin's facts count these pools as `kv_sliding_bytes_per_sequence`.
 
+**One row every few positions (`kv:stride`).** A pool of keys only made with `pool(..., value_dim=0, stride=N)` stores
+one row for each block of N positions, N a divisor of the page: an indexer's block keys. Sequences, lengths, page tables
+and slots are of positions as in every pool, so forks, truncations, rounds and the prompt cache's tiers follow a sequence
+as they do its KV; a page holds page / N rows, and `stored_rows(slots)` gives the rows that `write`, `rows_at` and
+`layer_pages` take.
+
 **Lending the pool's unused pages.** The device pool ([pages.py](code/pages.py) `KVPool`) keeps its page tensors in
 one allocation, with `spare` bytes after them for a borrower, and takes the lowest free page first, so every page at
 or past its `floor` holds no KV. A device expert cache borrows that memory: `lendable()` gives the allocation, each
@@ -216,10 +222,10 @@ output in one launch of the kernel's own (`sigmoid_gate`). The bits are the norm
 
 The attention plugins' option `prompt_precision` (default `16-bit`) reads prompt chunks in low precision for quality
 mode speed: `int8` (INT8 queries times smoothed INT8 keys, P V in 16 bits), `int8-fp8` (and P V in FP8), `fp4-fp8`
-(MXFP4 queries and keys) or `fp8-fp8` (the codes FP8 pages store, multiplied as they are; below). The arithmetic is
-[low_precision.py](code/low_precision.py)'s:
+(MXFP4 queries and keys), `fp8-fp8` (the codes FP8 pages store, multiplied as they are; below) or `fp8x1-fp8` (the
+same with coarser queries). The arithmetic is [low_precision.py](code/low_precision.py)'s:
 
-- positions go in groups of 64 from position 0;
+- positions go in groups of 64 from position 0 (32 in `fp8-fp8` past 128-wide heads, not in `fp8x1-fp8`);
 - a group a row sees wholly takes the row's queries at their own scale times the
   group's keys with the group's mean key subtracted (the row's query times the mean
   added back to its scores, which the group-by-group online softmax needs);
@@ -228,10 +234,13 @@ mode speed: `int8` (INT8 queries times smoothed INT8 keys, P V in 16 bits), `int
 - the group holding the row's own position stays in 16 bits.
 
 `fp8-fp8` is the fast one on long prompts, where a chunk's attention reads the whole
-context again. It takes FP8 pages (`fp8`, `fp8:row`) with 64- or 128-wide heads and
-converts nothing: the stored keys and values go to the FP8 tensor cores, each query as
+context again. It takes FP8 pages (`fp8`, `fp8:row`) with 64-, 128- or
+256-wide heads and converts nothing: the stored keys and values go to the FP8 tensor cores, each query as
 two FP8 terms, and every group, the row's own included, has its probabilities relative
 to its own largest. A call with fresh 16-bit rows (`fresh_mib`) keeps the 16-bit reader.
+
+`fp8x1-fp8` is `fp8-fp8` with each query as one FP8 term, rounded as the stored keys
+are: a third fewer products. Compare the quality of both in the engine.
 
 So a prompt row's bits follow its own position only: not where its chunk starts,
 the chunk's length or the prompt's (row-exact, as the 16-bit prompt reader).

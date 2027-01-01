@@ -8,7 +8,7 @@ import torch
 from test_mma_rows import (FORMATS, INPUT_SCALE, KINDS, activations, call, configurations, configured, dev, matrix, mr,
                            same, scratch, to_blocked)
 
-PROMPTS = FORMATS + [kind for kind in KINDS if kind[1] == "nvfp4_mma"]   # the FP8 MMA has no prompt tile
+PROMPTS = FORMATS + [kind for kind in KINDS if kind[1] in mr.CODE_STEPS]   # the FP8 MMA has no prompt tile
 
 
 def interleaved(gate, up, blocked):

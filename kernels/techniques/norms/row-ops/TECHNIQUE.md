@@ -35,6 +35,9 @@ where the model's reference rounds. Sums follow an order set by the row's width.
 | Summary mix, pair norm | softmax attention of learned queries over a token's earlier layer summaries, and the norm before it |
 | Gated join, low-rank gates | a row and a message combined through gates of two thin matrices |
 | Span attention | a few queries over a span of cached positions, without a causal mask |
+| Tap join | a causal convolution whose taps the token computes, joined to the token's own row |
+| Gated step | one step of a gated recurrent state over a table's row, and the row its output reads |
+| Capped add | two rows and a bias, softly capped |
 | Dynamic convolution | a grouped causal convolution whose taps are a base kernel plus values from the row |
 
 ## Port it to your engine

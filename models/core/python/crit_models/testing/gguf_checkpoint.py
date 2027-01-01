@@ -21,9 +21,9 @@ import json
 from pathlib import Path
 import re
 import shutil
-import struct
 
-ALIGN = 32
+from crit_core.model.gguf import GGML_TYPES, header
+
 F32, Q8_0 = 0, 8
 # The converters that keep the routed experts' gate and up projections as one stack (ffn_gate_up_exps), each expert's
 # [2 x inter][hidden] as the Hugging Face checkpoint stacks it.
@@ -104,39 +104,22 @@ class _Tensor:
         self.name, self.kind, self.shape, self.data = name, kind, tuple(shape), data
 
 
-def _string(text):
-    data = text.encode("utf-8")
-    return struct.pack("<Q", len(data)) + data
-
-
-def _metadata(key, value):
+def _type(value):
+    """The GGUF value type a metadata value is written as."""
     if isinstance(value, str):
-        return _string(key) + struct.pack("<I", 8) + _string(value)
+        return "STRING"
     if isinstance(value, (list, tuple)):
-        big = any(v >= 1 << 31 for v in value)
-        kind, fmt = (11, "<q") if big else (5, "<i")
-        return (_string(key) + struct.pack("<IIQ", 9, kind, len(value))
-                + b"".join(struct.pack(fmt, int(v)) for v in value))
-    return _string(key) + struct.pack("<I", 4) + struct.pack("<I", int(value))
+        return "ARRAY[INT64]" if any(v >= 1 << 31 for v in value) else "ARRAY[INT32]"
+    return "UINT32"
 
 
 def _write(path, metadata, tensors):
-    entries = [_metadata(k, v) for k, v in metadata.items()]
-    table, payload, cursor = [], [], 0
-    for t in tensors:
-        cursor = -(-cursor // ALIGN) * ALIGN
-        ne = tuple(reversed(t.shape))
-        table.append(_string(t.name) + struct.pack("<I", len(ne)) + b"".join(struct.pack("<Q", n) for n in ne)
-                     + struct.pack("<IQ", t.kind, cursor))
-        payload.append((cursor, t.data))
-        cursor += len(t.data)
-    head = b"GGUF" + struct.pack("<IQQ", 3, len(table), len(entries)) + b"".join(entries) + b"".join(table)
-    head += bytes(-len(head) % ALIGN)
-    body = bytearray()
-    for start, data in payload:
-        body += bytes(start - len(body)) + data
-    body += bytes(-len(body) % ALIGN)
-    path.write_bytes(head + bytes(body))
+    head, offsets = header([(t.name, GGML_TYPES[t.kind].name, t.shape, len(t.data)) for t in tensors], metadata,
+                           {key: _type(value) for key, value in metadata.items()})
+    with open(path, "wb") as out:
+        out.write(head)
+        for tensor, offset in zip(tensors, offsets):
+            out.write(bytes(len(head) + offset - out.tell()) + tensor.data)
 
 
 def write_gguf(folder, out, arch, quantize=True, dense=(), layout=None):

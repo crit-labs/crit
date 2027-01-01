@@ -68,6 +68,58 @@ class NativeServingOptionsTests(unittest.TestCase):
         resident.score_tokens([1, 2], [3], 2, lambda: False, False)
         self.assertEqual(resident.native.generate.call_args.kwargs["sampling"], neutral)
 
+    def test_eval_ends_the_reasoning_at_a_budget_and_names_the_answer(self):
+        from types import SimpleNamespace
+        from crit_core.text.reasoning import reasoning_format
+        tokenizer = Tokenizer.from_bytes(byte_level_json())
+        encode = lambda text: tokenizer.encode(text, add_special_tokens=False)   # noqa: E731
+        text = SimpleNamespace(tokenizer=tokenizer,
+                               text_stream=lambda ids, **options: TextStream(tokenizer, ids, **options))
+        library, asked = Mock(), []
+        library.return_value.info.return_value = {"sampling": {}, "speculative": False, "context": 4096}
+        engine = self.eval_engine(library)
+        engine.__dict__["_thinking"] = (text, reasoning_format("think-tags"), set())
+        self.assertTrue(engine.thinking_budget)
+
+        def model(reply):
+            """Writes `reply` token after token, and past a closing marker it did not write itself "ANSWER"s."""
+            def generate(ids, count, on_tokens, cancelled=None, prompt_cache=False, **options):
+                asked.append((count, bool(prompt_cache)))
+                written = tokenizer.decode(ids).partition("Q")[2]
+                rest = reply[len(written):] if reply.startswith(written) else "ANSWER" * 20
+                tokens = (encode(rest) + encode(" x" * 200))[:count]
+                for token in tokens:
+                    on_tokens([token])
+                    if cancelled is not None and cancelled():
+                        return None, {"cancelled": True}
+                return tokens, {"timing": {"decode_steps": len(tokens) - 1, "prefill_ms": 1.0, "decode_ms": 1.0,
+                                           "first_token_ms": 1.0}}
+            library.return_value.generate.side_effect = generate
+
+        def ask(prompt, reply, count=60, budget=12):
+            asked.clear()
+            model(reply)
+            streamed = []
+            out = engine.generate(encode(prompt), count, streamed.extend, thinking_tokens=budget)
+            self.assertEqual((streamed, len(streamed)), (out["tokens"], count))
+            return out, tokenizer.decode(out["tokens"]), tokenizer.decode(out["answer_tokens"]) if "answer_tokens" in out \
+                else None
+        endless = "thinking on and on " * 20
+        # the reasoning opened by the prompt, and by the reply itself (Q ends the question)
+        for prompt, start in (("Q<think>", ""), ("Q", "<think>")):
+            with self.subTest(prompt=prompt):
+                out, reply, answer = ask(prompt, "<think>" + endless)
+                self.assertTrue(answer.startswith("ANSWER"), answer)
+                self.assertTrue(reply.startswith(start + "thinking on"), reply)
+                self.assertEqual(reply.count("</think>"), 1)
+                reuses = [reuse for _, reuse in asked]
+                self.assertEqual((reuses[0], reuses[-1]), (False, True))   # the rest reads the kept prompt
+        out, reply, answer = ask("Q<think>", "<think>short</think>found it")   # ended by itself, before the budget
+        self.assertTrue(answer.startswith("found it"), answer)
+        out, reply, answer = ask("Q", "found it")   # no reasoning: one generation, judged whole
+        self.assertEqual((answer, len(asked)), (None, 1))
+        self.assertTrue(reply.startswith("found it"))
+
     def test_eval_generations_carry_the_engines_own_prefill_and_first_token_times(self):
         facts = {"sampling": {"temperature": True}, "speculative": True, "plain": True, "context": 4096}
         library = Mock()

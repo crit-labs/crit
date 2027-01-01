@@ -13,10 +13,16 @@ pk = load("paged-kv-attention")
 CUDA = dict(flash="cuda")
 SHAPES = [(8, 2, 128, 128), (24, 2, 256, 256), (56, 8, 128, 128), (8, 4, 64, 128), (12, 2, 256, 128)]
 
-# FUSED_SERIAL (a fused launch's form): every launch one program a tile; none (a program a split, through the ring
+# FUSED_SERIAL (a fused launch's form): every launch a tile's splits in turn; none (a program a split, through the ring
 # or as the window launch and its merge)
-SERIAL, RING = 1, 100000
-_SERIAL_STRUCTURE = 3
+SERIAL, RING = (1, 1), (100000, 100000)
+SEGMENTS = [pk.SERIAL_SEGMENT, 256]   # a program a tile at these tests' lengths, and a chain of them
+_SERIAL_STRUCTURE, _CHAIN_STRUCTURE = 3, 4
+
+
+def _walk(cache):
+    """The serial form a launch over the cache's page tables takes: a program a tile, or a chain of them."""
+    return _CHAIN_STRUCTURE if cache.tables.shape[1] * 16 > pk.SERIAL_SEGMENT else _SERIAL_STRUCTURE
 
 
 def _launched(monkeypatch):
@@ -625,15 +631,17 @@ def test_a_graph_captured_before_the_workspace_grows_still_replays_its_own_bits(
     assert torch.isnan(junk).all()   # and other tensors keep their values
 
 
-# -- the fused launch's serial form (one program a tile, walking its splits in turn) --------------------------------------
+# -- the fused launch's serial form (a tile's splits walked in turn, by a program or a chain of them) ----------------------
 @pytest.mark.kernels_ci
 @pytest.mark.parametrize("kind", ["bf16", "fp8:row", "int8", "fp8", "fp16"])
 @pytest.mark.parametrize("hq,hkv,d,dv", SHAPES)
-def test_a_serial_cuda_launch_has_the_split_launchs_bits(kind, hq, hkv, d, dv, monkeypatch):
-    # One program a tile, walking its row's splits in turn and folding each into the tile's running state (in registers
-    # up to 128 value columns a program, in the workspace past them): every column has the split launch's bits and
+@pytest.mark.parametrize("segment", SEGMENTS)
+def test_a_serial_cuda_launch_has_the_split_launchs_bits(kind, hq, hkv, d, dv, segment, monkeypatch):
+    # One program a tile, or a chain of them handing its running state on, walks its row's splits in turn and folds each
+    # into that state: every column has the split launch's bits and
     # log-sum-exps, in rows of one split and of many, in tiles whose rows end in different splits, in windows of 1 to
     # 64 columns of other counts, under a ramp and with a value split.
+    monkeypatch.setattr(pk, "SERIAL_SEGMENT", segment)
     monkeypatch.setattr(pk, "FUSED_SERIAL", SERIAL)
     seen = _launched(monkeypatch)
     for length, chunk, ramp, vsplit in ((40, None, None, None), (2100, None, None, 2), (5000, 128, None, None),
@@ -656,16 +664,18 @@ def test_a_serial_cuda_launch_has_the_split_launchs_bits(kind, hq, hkv, d, dv, m
             want = cache.attend(q, rows, starts, firsts, cols, counts=counts, lse=want_lse, **kw)
             del seen[:]
             got = cache.attend(q, rows, starts, firsts, cols, counts=counts, lse=lse, fused=True, vsplit=vsplit, **kw)
-            assert seen == [_SERIAL_STRUCTURE], (length, cols)
+            assert seen == [_walk(cache)], (length, cols)
             assert torch.equal(got, want) and torch.equal(lse, want_lse), (kind, length, chunk, ramp, cols)
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.parametrize("kind", ["bf16", "int8"])
 @pytest.mark.parametrize("hq,hkv,d", [(24, 2, 256), (56, 8, 128)])
-def test_a_serial_cuda_launch_keeps_sinks_and_sliding_windows(kind, hq, hkv, d, monkeypatch):
+@pytest.mark.parametrize("segment", SEGMENTS)
+def test_a_serial_cuda_launch_keeps_sinks_and_sliding_windows(kind, hq, hkv, d, segment, monkeypatch):
     # Sinks fold into a row's final state after its splits, and a sliding window skips the splits and blocks below it:
     # the serial form keeps the split launch's bits with both, in windows narrower than a block and wider than splits.
+    monkeypatch.setattr(pk, "SERIAL_SEGMENT", segment)
     monkeypatch.setattr(pk, "FUSED_SERIAL", SERIAL)
     seen = _launched(monkeypatch)
     cache = Cache(kind, hkv, d, d, 16, [2600, 900], seed=6)
@@ -681,13 +691,14 @@ def test_a_serial_cuda_launch_keeps_sinks_and_sliding_windows(kind, hq, hkv, d, 
             want = cache.attend(q, rows, starts, firsts, 64, lse=want_lse, **kw)
             del seen[:]
             got = cache.attend(q, rows, starts, firsts, 64, lse=lse, fused=True, **kw)
-            assert seen == [_SERIAL_STRUCTURE]
+            assert seen == [_walk(cache)]
             assert torch.equal(got, want) and torch.equal(lse, want_lse), (kind, sliding, given is not None)
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.parametrize("kind", ["fp8:row", "int8", "bf16"])
-def test_a_serial_cuda_chunk_reads_its_own_keys_and_values_fresh_and_replays(kind, monkeypatch):
+@pytest.mark.parametrize("segment", SEGMENTS)
+def test_a_serial_cuda_chunk_reads_its_own_keys_and_values_fresh_and_replays(kind, segment, monkeypatch):
     # A captured chunk's pieces through the serial form: one graph replayed at other positions and first fresh
     # positions gives the bits of the ring's programs over the same rows (fresh rows from `first` on, the pages below).
     cache = Cache(kind, 2, 256, 256, 16, [1500])
@@ -714,11 +725,12 @@ def test_a_serial_cuda_chunk_reads_its_own_keys_and_values_fresh_and_replays(kin
     out, lse = torch.empty_like(q), torch.empty(T, 24, device=dev)
     want, want_lse = torch.empty_like(q), torch.empty(T, 24, device=dev)
     monkeypatch.setattr(pk, "FUSED_PARTIALS", 0)
+    monkeypatch.setattr(pk, "SERIAL_SEGMENT", segment)
     monkeypatch.setattr(pk, "FUSED_SERIAL", SERIAL)
     seen = _launched(monkeypatch)
     serial = launcher(out, lse)
     serial()
-    assert seen == [_SERIAL_STRUCTURE]
+    assert seen == [_walk(cache)]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         serial()
@@ -735,9 +747,11 @@ def test_a_serial_cuda_chunk_reads_its_own_keys_and_values_fresh_and_replays(kin
 
 
 @pytest.mark.kernels_ci
-def test_a_serial_cuda_row_keeps_its_bits_beside_a_later_tokens_nan(monkeypatch):
+@pytest.mark.parametrize("segment", SEGMENTS)
+def test_a_serial_cuda_row_keeps_its_bits_beside_a_later_tokens_nan(segment, monkeypatch):
     # A tile's rows end at different positions: a later token's value (NaN here) lies in a split an earlier row's merge
     # never folds, so that row keeps the bits it has decoded alone, as the split launch gives it.
+    monkeypatch.setattr(pk, "SERIAL_SEGMENT", segment)
     monkeypatch.setattr(pk, "FUSED_SERIAL", SERIAL)
     seen = _launched(monkeypatch)
     cache = Cache("bf16", 2, 256, 256, 16, [300])
@@ -747,16 +761,26 @@ def test_a_serial_cuda_row_keeps_its_bits_beside_a_later_tokens_nan(monkeypatch)
     want = cache.attend(q, [0], [0], [first], 8, chunk=128, **CUDA)
     del seen[:]
     got = cache.attend(q, [0], [0], [first], 8, chunk=128, fused=True, **CUDA)
-    assert seen == [_SERIAL_STRUCTURE]
+    assert seen == [_walk(cache)]
     assert bool(torch.isfinite(want[:4].float()).all()) and bool(torch.isnan(want[6:].float()).any())
     assert torch.equal(got[:4], want[:4])
     assert torch.equal(torch.isnan(got.float()), torch.isnan(want.float()))
 
 
 @pytest.mark.kernels_ci
+def test_a_serial_tile_keeps_256_value_columns_in_registers_over_8_bit_pages_only():
+    # Two warps a row group hold a wide tile's running outputs over 8-bit pages; over 16-bit pages one does, with the
+    # outputs in the workspace (a speed rule: the forms' bits are the tests' above, over both).
+    for kind, k_kind in (("bf16", 0), ("int8", 3)):
+        lib = pk._cuda_lib(dev, T=0, KIND=k_kind, D=256, DV=256, W=0, S=0, VS=0)
+        floats, warps = pk._cuda_plan(lib, _SERIAL_STRUCTURE, 24, 2, 16, 64)[5:]
+        assert (floats > 0, warps) == ((True, 1) if kind == "bf16" else (False, 2)), kind
+
+
+@pytest.mark.kernels_ci
 def test_the_serial_knob_chooses_the_form_by_the_programs_the_gpu_holds_and_keeps_every_bit(monkeypatch):
     # cuda-fused's SERIAL: the launch's tiles as a percent of the programs the device holds at once from which each
-    # tile is one program (0: FUSED_SERIAL; 1: every launch; a large value: none). A speed knob: the same bits.
+    # tile is walked in turn (0: FUSED_SERIAL; 1: every launch; a large value: none). A speed knob: the same bits.
     seen = _launched(monkeypatch)
     cache = Cache("bf16", 2, 256, 256, 16, [1200, 1200, 1200, 1200])
     hq = 24
@@ -776,7 +800,7 @@ def test_the_serial_knob_chooses_the_form_by_the_programs_the_gpu_holds_and_keep
     lib = pk._cuda_lib(dev, T=0, KIND=0, D=256, DV=256, W=0, S=0, VS=0)
     held = pk._cuda_resident(lib, _SERIAL_STRUCTURE, pk._cuda_plan(lib, _SERIAL_STRUCTURE, hq, 2, 16, 64)[0], dev)
     assert held >= torch.cuda.get_device_properties(dev).multi_processor_count   # a tile an SM at least
-    fills = -(-held * pk.FUSED_SERIAL // (100 * 24))   # pieces whose tiles (12 x 2 KV heads) reach the default share
+    fills = -(-held * pk.FUSED_SERIAL[0] // (100 * 24))   # pieces whose tiles (12 x 2 KV heads) reach the default share
     assert launch(pk, fills) == _SERIAL_STRUCTURE
     if fills > 1:
         assert launch(pk, fills - 1) != _SERIAL_STRUCTURE

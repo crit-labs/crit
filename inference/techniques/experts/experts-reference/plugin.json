@@ -65,7 +65,7 @@
       },
       "experts:offload": {
         "methods": {
-          "begin": "begin(layers, experts, format, hidden, inter, device_bytes=0, identity=None, device='cuda', formats=None) -> tier: the routed experts' geometry before the first load() (every layer whose experts load, a draft layer's included), the device bytes the model still allocates after the loads (KV, state, prompt pools); format gguf (a plugin that provides experts:gguf) takes each layer's formats, {layer: (gate_up type, down type)}; returns device, ram or disk",
+          "begin": "begin(layers, experts, format, hidden, inter, device_bytes=0, identity=None, device='cuda', formats=None) -> tier: the routed experts' geometry before the first load() (every layer whose experts load, a draft layer's included), the device bytes the model still allocates after the loads (KV, state, prompt pools); format gguf (a plugin that provides experts:gguf) takes each layer's formats, {layer: (gate_up type, down type)}, format mixed (one that provides experts:mixed) each layer's format name, {layer: name}; returns device, ram or disk",
           "open": "open(lend=None): after the model's pools, the cache in the free memory past its reserve (or in a KV pool's spare bytes and idle pages) and the CPU tier; forward() opens it at its first call otherwise (outside capture)",
           "end_step": "end_step(prompts_open=False): a step that ran prompt chunks ended. Core calls it (STEP_FRAMES); a model served outside Core calls it itself (the next decode plan ends the step too). While a prompt goes on (prompts_open) what it staged for the layer under way stays staged",
           "stages_prompts": "stages_prompts() -> bool, after open(): a prompt chunk brings its layers' experts to the device (experts kept off it), and a layer staged for one chunk serves the chunks that read it next. A model plugin then runs a prompt's spans layer by layer, every chunk through one layer before the next layer, so a layer's experts are staged once a span",
@@ -76,6 +76,16 @@
       "experts:mxfp8": {
         "methods": {},
         "about": "MXFP8 experts (E4M3 codes, an E8M0 exponent a 32) taken as stored: load(..., \"mxfp8\") with {weight, scale}."
+      },
+      "experts:mixed": {
+        "methods": {},
+        "about": "Experts of a checkpoint that stores its layers' in several formats, each layer as stored: begin(..., \"mixed\", ..., formats={layer: format}), then load(layer, ..., format) in the layer's own."
+      },
+      "experts:ahead": {
+        "methods": {
+          "route_ahead": "route_ahead(layer, ids, rows=None): a decode layer's routes as soon as the model has them, before the work in front of the layer; forward() with the same ids follows, no other routed layer in between. The plugin plans the layer then, and what it has to bring to the device comes beside that work"
+        },
+        "about": "Experts whose misses are brought in ahead of their layer where a model routes it early (from rows of before the layer's own mixer): the same bits as forward() alone."
       },
       "experts:activations": {
         "methods": {

@@ -9,7 +9,8 @@ namespace crit::kernels::mma_rows {
 namespace {
 
 struct Fp8Mma {
-  static constexpr int STEP = kFp8Step;
+  static constexpr int STEP = kFp8Step, TERMS = 1;
+  static constexpr float SECOND = 0.f;
   static constexpr bool ROW_SCALED = true, OWNS = true;
   static constexpr int RUNS = 1;
   static constexpr int hoist(int) { return 2; }

@@ -83,6 +83,15 @@ class NemoChonkTests(t.Layout):
         finally:
             self.mean_limit, self.flips = saved
 
+    def test_the_plan_knows_the_role_each_mixer_and_mlp_matrix_loads_with(self):
+        # The device plan prices a matrix kept in 16 bits (trunk_keep) by its role before its block loads it.
+        model = self.engine.model
+        named = ("gdp_in", "linear_out", "up", "down", "latent_in", "latent_out")
+        loaded = {base: key[2] for key in model.matrices._loaded for base in key[1]
+                  if key[2] in named and "mtp_layers" not in base}
+        self.assertEqual(set(loaded.values()), set(named))
+        self.assertEqual({base: model.residual.role(base) for base in loaded}, loaded)
+
 
 class NemoChonkDraftTests(NemoChonkTests):
     """The engine drafting from the checkpoint's MTP layer (mtp.py: one stream, sparse MQA and the latent shortcut MoE)

@@ -21,6 +21,10 @@ import unittest
 import venv
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "inference" / "core" / "python")]
+
+from crit import techniques  # noqa: E402
+
 LAUNCHER = ROOT / "tests" / "run_crit.py"
 PLUGIN = "projections-dense"   # a plain plugin on torch's CPU tensors, whose tests take seconds
 BUILD = "import sys; from setuptools.build_meta import build_wheel; build_wheel(sys.argv[1])"
@@ -133,9 +137,25 @@ class WheelInstallTests(unittest.TestCase):
         self.assertEqual(checkout - shipped, set())
         self.assertEqual(shipped - checkout, set())
 
+    def test_the_wheel_carries_the_core_source_that_crit_core_build_builds(self):
+        # The checkout's source with its stamp, found without a network and configured by CMake where there is one.
+        probe = run([str(self.python), "-c", "import json; from crit.core import source; from crit_core.native import "
+                     "source_digest; core, folder = source(); print(json.dumps([str(core), str(folder), source_digest(core)]))"],
+                    cwd=self.work, timeout=60)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        core, folder, stamp = json.loads(probe.stdout)
+        self.assertEqual(Path(core).resolve(), self.purelib / "crit" / "library" / "core")
+        self.assertFalse(Path(folder).is_relative_to(self.purelib))
+        from crit_core.native import source_digest
+        self.assertEqual(stamp, source_digest(self.source / "inference" / "core"))
+        if shutil.which("cmake") is None:
+            self.skipTest("CMake configures the source")
+        made = run(["cmake", "--fresh", "-S", core, "-B", str(self.work / "core-build"), "-DBUILD_TESTING=OFF"], timeout=100)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+
     def test_an_installed_crit_mcp_serves_every_guide(self):
         # Outside every checkout, crit mcp's resources are the guides the wheel carries: AGENTS.md first, as its
-        # instructions ask, the same bytes as the checkout's.
+        # instructions ask, the checkout's text with its links pinned to the release.
         messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                         "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -160,7 +180,30 @@ class WheelInstallTests(unittest.TestCase):
         listed = [resource["uri"] for resource in answers[2]["resources"]]
         self.assertEqual(listed[0], "crit://AGENTS.md")
         self.assertEqual(sorted(listed), sorted("crit://" + guide for guide in guides))
-        self.assertEqual(answers[3]["contents"][0]["text"], (self.source / "AGENTS.md").read_text(encoding="utf-8"))
+        source = (self.source / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertEqual(answers[3]["contents"][0]["text"],
+                         techniques.pinned(source, "AGENTS.md", {guide: guide for guide in guides},
+                                           shipped["project"]["version"], self.source))
+
+    def test_every_link_of_an_installed_guide_leads_somewhere(self):
+        """To another installed guide, or to a file of the repository at the release's tag."""
+        shipped = tomllib.loads((self.source / "pyproject.toml").read_text(encoding="utf-8"))
+        guides, tag = self.purelib / "crit" / "library" / "guides", "v" + shipped["project"]["version"]
+        self.assertTrue((guides / "settings.example.toml").is_file())
+        pinned = 0
+        for page in guides.rglob("*.md"):
+            for target in re.findall(r"\]\(([^)\s]+)\)", page.read_text(encoding="utf-8")):
+                target = target.partition("#")[0]
+                with self.subTest(page=page.relative_to(guides).as_posix(), target=target):
+                    if target.startswith(techniques.REPOSITORY + "/blob/v") or \
+                            target.startswith(techniques.REPOSITORY + "/tree/v"):
+                        found, file = target.removeprefix(techniques.REPOSITORY).split("/", 3)[2:]
+                        self.assertEqual(found, tag)
+                        self.assertTrue((self.source / file).exists())
+                        pinned += 1
+                    elif target and ":" not in target:
+                        self.assertTrue((page.parent / target).is_file())
+        self.assertGreater(pinned, 100)
 
     def test_an_installed_crit_names_the_crit_eval_release_it_pins(self):
         # Without crit Eval, an installed crit says to install the release it pins, not a checkout beside it.

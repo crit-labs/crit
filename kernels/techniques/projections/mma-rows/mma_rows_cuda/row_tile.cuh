@@ -15,7 +15,9 @@
 // The chains and the order they are added in are the matrix's (Problem::splits). The tile's rows and columns, the steps of
 // weights loaded together, how the rows are read and the rows beside a row change no bit of it.
 //
-// An arithmetic F (Fp8Mma in fp8_mma.cu, Fp4Mma in fp4_mma.cu, Bf16Mma in bf16_mma.cuh) gives
+// An arithmetic F (Fp8Mma in fp8_mma.cu, CodeMma in code_tile.cuh, Bf16Mma in bf16_mma.cuh) gives
+//   TERMS, SECOND the rows of the B operand an activation row takes, side by side (a column then holds kColumn / TERMS
+//                 activation rows), and what the second's sum counts for beside the first's
 //   STEP          the values of K a step covers
 //   hoist(cols), OWNS  untuned: the steps of weights a warp of a CTA of so many columns loads together, and whether a CTA
 //                 ever quantizes its rows itself (owns)
@@ -146,7 +148,7 @@ __device__ __forceinline__ void finish_output(const Problem& p, int tok, int d, 
 }
 
 // The outputs of a CTA's tile, a thread each.
-template <int COLS>
+template <class F, int COLS>
 __device__ __forceinline__ void finish(const Problem& p, const Sums<COLS>& sums, const float* row_scale,
                                        const float* act_scale) {
   const int outputs = 16 * p.groups / p.parts, first = blockIdx.y * outputs, all = p.N / p.parts;
@@ -155,7 +157,9 @@ __device__ __forceinline__ void finish(const Problem& p, const Sums<COLS>& sums,
     if (first + e >= all) continue;
     finish_output(p, tok, first + e, [&](int k) {
       const int r = ((e >> 3) * p.parts + k) * 8 + (e & 7);
-      return out_rounded(p, scaled(p, sums.total(p, r, tok), row_scale[r], act_scale[tok]));
+      float sum = sums.total(p, r, tok * F::TERMS);
+      if constexpr (F::TERMS == 2) sum += F::SECOND * sums.total(p, r, tok * 2 + 1);
+      return out_rounded(p, scaled(p, sum, row_scale[r], act_scale[tok]));
     });
   }
 }
@@ -163,7 +167,7 @@ __device__ __forceinline__ void finish(const Problem& p, const Sums<COLS>& sums,
 // U: the steps of weights a warp loads together (knob HOIST). The grid: COLS columns of activation rows by a tile.
 template <class F, int U, Reads READS, int COLS>
 __global__ void __launch_bounds__(32 * kTileWarps, 1) row_kernel(const Problem call) {
-  constexpr int kActs = COLS * kColumn;
+  constexpr int kActs = COLS * kColumn / F::TERMS;
   extern __shared__ __align__(16) unsigned char row_smem[];
   __shared__ float row_scale[kTileRows], act_scale[kActs], act_inverse[kActs];
   const Problem p = rows_of(call, blockIdx.x, kActs);
@@ -215,12 +219,12 @@ __global__ void __launch_bounds__(32 * kTileWarps, 1) row_kernel(const Problem c
   }
   if (threadIdx.x < rows) row_scale[threadIdx.x] = scale;
   __syncthreads();
-  finish(rows_of(call, blockIdx.x, kActs), sums, row_scale, act_scale);   // its own copy: the products' registers hold none
+  finish<F>(rows_of(call, blockIdx.x, kActs), sums, row_scale, act_scale);   // its own copy: the products' registers hold none
 }
 
 template <class F, Reads READS, int COLS>
 size_t shared_bytes(const Problem& p) {
-  return Sums<COLS>::bytes(p) + F::template Rows<READS>::bytes(rows_of(p, 0, COLS * kColumn));
+  return Sums<COLS>::bytes(p) + F::template Rows<READS>::bytes(rows_of(p, 0, COLS * kColumn / F::TERMS));
 }
 
 // The matrix's splits as this instruction's steps cut them: a split has a step at least (Problem::splits).
@@ -240,7 +244,7 @@ bool tile(Problem& p, int rows) {
   const int all = (p.N + 15) / 16, least = std::max(1, p.parts / 2), held = crit::kcore::multiprocessors();
   int picked = rows ? rows / 16 : std::max(std::min((all + kTiles - 1) / kTiles, kTileWarps / p.splits),
                                            (all + held - 1) / held);
-  const int64_t chains = (int64_t)all * p.splits * ((p.M + kColumn - 1) / kColumn);
+  const int64_t chains = (int64_t)all * p.splits * ((p.M * F::TERMS + kColumn - 1) / kColumn);
   if (!rows && READS != kOwn && COLS == 1 && 2 * chains >= (int64_t)kTileWarps * held)
     picked = std::min(picked, std::max(1, all / (kSpread * held)));
   p.groups = std::max(least, std::min(picked, kTileRows / 16) / least * least);
@@ -253,7 +257,7 @@ bool tile(Problem& p, int rows) {
 // read and decoded once serves every row it can, where the GPU has no warp for every split of every column at once; else
 // one, a CTA a column at work side by side.
 inline int columns(const Problem& p, int given) {
-  const int all = (p.M + kColumn - 1) / kColumn;
+  const int all = (p.M * terms_of(p.acts) + kColumn - 1) / kColumn;
   if (all < 2) return 1;
   const int64_t chains = (int64_t)((p.N + 15) / 16) * p.splits * all;
   const int picked = given ? given : chains > (int64_t)kTileWarps * crit::kcore::multiprocessors() ? kPromptColumns : 1;
@@ -280,7 +284,7 @@ cudaError_t launch_tile(Problem p, int rows, cudaStream_t stream) {
   static crit::kcore::PerDevice<cudaError_t> optin;
   const cudaError_t e = crit::kcore::shared_memory_optin(optin, kernel, kTileShared);
   if (e != cudaSuccess) return e;
-  constexpr int kActs = COLS * kColumn;
+  constexpr int kActs = COLS * kColumn / F::TERMS;
   const dim3 grid((p.M + kActs - 1) / kActs, (p.N + 16 * p.groups - 1) / (16 * p.groups));
   // A warp a split of a group; while the GPU holds every CTA, as many more as finish two outputs a thread and hold in
   // their registers the rows the CTA quantizes (quantize_fp8 reads them twice else).

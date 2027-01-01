@@ -115,23 +115,17 @@ def row_sum(x):
     return x[..., 0]
 
 
-def alone(model, ctx, fn, x):
-    """fn over rows x, a block's own product of them: decode rows (every row where the model's rows_alone) one at a
-    time, so each has the bits it has alone; a prompt group in one call. Its level is alone_levels()."""
-    found = []
-    for first, end, prompt in ctx.groups:
-        if prompt and not model.rows_alone:
-            found.append(fn(x[first:end]))
-        else:
-            found += [fn(x[i:i + 1]) for i in range(first, end)]
-    return found[0] if len(found) == 1 else model.torch.cat(found)
+def alone(fn, x):
+    """fn over rows x, a block's own product of them, each row with the bits it has alone (crit_plugins.arithmetic's
+    in_slabs). Its level is alone_levels()."""
+    from crit_plugins.arithmetic import in_slabs
+    return in_slabs(fn, x)
 
 
-def alone_levels(model):
-    """The level of the products alone() makes (crit_plugins.exactness): decode rows a row at a time (row-exact),
-    prompt rows the same where the model's rows_alone, else one product a chunk (repeatable)."""
-    from crit_plugins.arithmetic import ALONE, CALL, kept
-    return kept(ALONE, ALONE if model.rows_alone else CALL)
+def alone_levels():
+    """The level of the products alone() makes (crit_plugins.exactness): decode rows row-exact, prompt rows exact."""
+    from crit_plugins.arithmetic import ALONE, kept
+    return kept(ALONE, ALONE)
 
 
 def scaled(x, factor):

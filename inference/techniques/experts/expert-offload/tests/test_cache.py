@@ -946,35 +946,158 @@ class DeviceTests(PluginTestCase):
         self.assertEqual(sorted(cache.directory.key_slot[:layers * experts].tolist()),
                          sorted(int(v) if v >= 0 else -1 for v in twin.key_slot))
 
-    def test_a_smaller_layers_padding_takes_no_host_memory(self):
-        # Layers of several bundle sizes in slots of one: the pages past a layer's own size are the filler's, built and
-        # reopened from the file, and every bundle keeps its bytes.
+    def test_a_smaller_layers_bundles_take_their_own_bytes_of_host_memory_and_file(self):
+        # Layers of several bundle sizes: each layer's bundles lie one after another at their own size, built and
+        # reopened from the file, and every bundle keeps its bytes. A file from before that (each bundle in a slot's
+        # bytes, an index that does not say packed) is built again.
+        import json
         import tempfile
         torch, device = self.torch, self.device()
         layers, experts, B, own = 3, 8, 1 << 16, {0: 5 * 4096 + 64, 1: 1 << 16, 2: 9 * 4096}
         layout = {"bundle_bytes": B, "sizes": own}
         self.assertEqual(expert_store.host_bytes(layout, layers, experts), experts * sum(own.values()))
+        self.assertEqual(expert_store.host_bytes({"bundle_bytes": B}, layers, experts), layers * experts * B)
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "experts.bin"
         g = torch.Generator().manual_seed(6)
         bundles = torch.randint(1, 256, (layers * experts, B), dtype=torch.uint8, generator=g)
         for key in range(layers * experts):
             bundles[key, own[key // experts]:] = 0
-        for load in ("built", "reopened"):
-            store = expert_store.BundleStore(layout, layers, experts, device, path=Path(folder.name) / "experts.bin",
-                                             identity={"test": 2})
+        for load in ("built", "reopened", "from before"):
+            if load == "from before":
+                index = json.loads(Path(f"{path}.json").read_text(encoding="utf-8"))
+                self.assertTrue(index.pop("packed"))
+                Path(f"{path}.json").write_text(json.dumps(index), encoding="utf-8")
+            store = expert_store.BundleStore(layout, layers, experts, device, path=path, identity={"test": 2})
             self.assertEqual(store.complete, load == "reopened")
             if not store.complete:
                 for key in range(layers * experts):
                     store.put(key // experts, key % experts, bundles[key])
             host, _ = store.region()
-            self.assertTrue(torch.equal(host.view(layers * experts, B), bundles), load)
-            with open("/proc/self/maps") as maps:
-                start = store._mapping.address
-                spans = [[int(x, 16) for x in line.split()[0].split("-")] for line in maps if "crit-left-out" in line]
-            filled = sum(b - a for a, b in spans if start <= a < start + store.size)
-            self.assertEqual(filled, experts * ((B - 6 * 4096) + (B - 9 * 4096)), load)
+            self.assertEqual((host.numel(), path.stat().st_size), (experts * sum(own.values()),) * 2, load)
+            into = torch.full((layers * experts, B), 255, dtype=torch.uint8)
+            store.read(range(layers * experts), into)
+            self.assertTrue(torch.equal(into, bundles), load)
+            for key in (0, 7, 8, 23):
+                layer, expert = divmod(key, experts)
+                self.assertTrue(torch.equal(store.bundle(layer, expert), bundles[key, :own[layer]]), (load, key))
+                self.assertEqual(store.address(layer, expert) - store.address(0, 0), store.span(key)[0])
             store.close()
+
+    def sized(self, native=True, max_slots=0, layers=24, experts=8, slots=96, **options):
+        """A cache over layers of three bundle sizes with slots of several, and its store."""
+        torch, device = self.torch, self.device()
+        own = {layer: (1024, 1536, 4096)[layer % 3] for layer in range(layers)}
+        layout = {"bundle_bytes": 4096, "sizes": own}
+        store = expert_store.BundleStore(layout, layers, experts, device)
+        self.addCleanup(store.close)
+        for key in range(layers * experts):
+            store.put(key // experts, key % experts, torch.full((4096,), key + 1, dtype=torch.uint8))
+        cache = self.cache(store, layers, experts, slots, layout=layout, policy="clock", native=native,
+                           max_slots=max_slots, **options)
+        return cache, own
+
+    def held(self, cache, own, layer, store, table, experts):
+        """The slots a table names hold their experts' bundles."""
+        flat, pitch, E = store.view(-1), store.shape[1], cache.experts
+        for e in experts:
+            at = table[e] * pitch
+            self.assertGreaterEqual(at, 0, (layer, e))
+            self.assertTrue(bool((flat[at:at + own[layer]] == layer * E + e + 1).all()), (layer, e))
+
+    def test_layers_of_several_sizes_take_slots_of_their_own_kinds(self):
+        # More slots in the same memory, every plan's and prompt's table naming where its experts lie, the kernel's
+        # plans the torch ops', and no miss lost when a plan asks for a layer's every expert.
+        torch, device = self.torch, self.device()
+        if device == "cuda" and True not in self.kernels():
+            self.skipTest("slots of several sizes are the directory kernel's on a CUDA device")
+        seen = []
+        for native in self.kernels() if device != "cuda" else (True,):
+            cache, own = self.sized(native)
+            geometry = cache.geometry
+            self.assertGreater(len(geometry.sizes), 1)
+            self.assertGreater(len(cache.own), 96)
+            self.assertLessEqual(geometry.bytes, 97 * 4096)
+            rng, tables = random.Random(4), []
+            for step in range(12):
+                for layer in range(24):
+                    ids = [rng.randrange(8) for _ in range(6)] if step % 4 else list(range(8))
+                    table = cache.plan(layer, torch.tensor(ids, device=device).view(-1, 2)).tolist()
+                    self.held(cache, own, layer, cache.store, table, set(ids))
+                    tables.append(table)
+                if step % 5 == 2:
+                    for layer in range(24):
+                        store, table = cache.prompt(layer, torch.arange(8, device=device).view(1, -1))
+                        if device == "cuda":
+                            torch.cuda.synchronize()
+                        self.held(cache, own, layer, store, table.tolist(), range(8))
+                    cache.end_prompt()
+            key_slot, slot_key = cache.directory.snapshot()
+            for slot, key in enumerate(slot_key):
+                if key >= 0:
+                    self.assertEqual(geometry.kinds[slot], geometry.layer_kind[key // 8])
+            self.assertEqual(cache.telemetry(sync=True)["failure"], 0)
+            seen.append(tables)
+        if device == "cuda":   # the torch ops' plans of the same routes
+            directory = offload_code.module("device_directory")
+            spans = cache.directory.spans
+            twin = directory.DeviceDirectory(24, 8, cache.total, device, kernel=False, spans=spans, geometry=geometry)
+            twin.set_unavailable([0])
+            fast = directory.DeviceDirectory(24, 8, cache.total, device, spans=spans, geometry=geometry)
+            fast.set_unavailable([0])
+            rng = random.Random(9)
+            for _ in range(300):
+                layer = rng.randrange(24)
+                ids = torch.tensor([rng.randrange(8) for _ in range(rng.choice([2, 6, 12]))], device=device)
+                for d in (twin, fast):
+                    d.plan(layer, ids, 2)
+                n = int(fast.copy_count[layer])
+                self.assertEqual(int(twin.copy_count[layer]), n)
+                self.assertTrue(torch.equal(twin.tables[layer], fast.tables[layer]))
+                self.assertTrue(torch.equal(twin.copies[layer][:n], fast.copies[layer][:n]))
+                self.assertTrue(torch.equal(twin.state, fast.state))
+                self.assertTrue(torch.equal(twin.slot_key, fast.slot_key))
+
+    def test_a_cache_of_several_slot_sizes_gives_memory_back_and_takes_it_again(self):
+        torch, device = self.torch, self.device()
+        from crit_plugins.memory import of
+        if device != "cuda" or not of(device).elastic_ranges or True not in self.kernels():
+            self.skipTest("an elastic cache: a CUDA device's virtual memory and the directory's kernel")
+        cache, own = self.sized(max_slots=24 * 8)
+        self.addCleanup(cache.close)
+        self.assertGreater(len(cache.geometry.sizes), 1)
+        self.assertEqual(len(cache.own), 24 * 8)   # room for every expert, at its kind's size
+
+        def rounds():
+            for layer in range(24):
+                table = cache.plan(layer, torch.arange(8, device=device).view(-1, 2)).tolist()
+                self.held(cache, own, layer, cache.store, table, range(8))
+        rounds()
+        before = cache.backed_slots()
+        self.assertGreater(before, 96)
+        self.assertLess(cache.give(24 * 4096), before)
+        rounds()
+        least = cache.shrink(0)
+        self.assertEqual(least, cache.geometry.least - 1)
+        rounds()
+        self.assertEqual(cache.take(1 << 30), 24 * 8)
+        rounds()
+        self.assertEqual(cache.telemetry(sync=True)["failure"], 0)
+
+    def test_a_profile_fills_the_slots_of_each_size(self):
+        torch, device = self.torch, self.device()
+        if device == "cuda" and True not in self.kernels():
+            self.skipTest("slots of several sizes are the directory kernel's on a CUDA device")
+        cache, own = self.sized()
+        pairs = cache.preload(range(24 * 8))
+        self.assertGreater(len(pairs), 96)
+        for key, slot in pairs:
+            self.assertEqual(cache.geometry.kinds[slot], cache.geometry.layer_kind[key // 8])
+            self.assertTrue(bool((cache._slot(slot)[:own[key // 8]] == key + 1).all()), (key, slot))
+        for layer in range(24):   # the clock starts after them, and plans go on
+            table = cache.plan(layer, torch.tensor([[1, 6]], device=device)).tolist()
+            self.held(cache, own, layer, cache.store, table, (1, 6))
 
     def test_a_smaller_layers_misses_copy_its_own_bytes(self):
         torch, device = self.torch, self.device()

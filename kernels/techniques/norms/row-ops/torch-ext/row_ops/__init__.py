@@ -19,6 +19,11 @@ mixer or a residual computes on each row between its matmuls, where torch would 
     span_attention(q, k, v, first, last)    queries over a span of each row's cached positions, no causal mask
     dynamic_conv(h, dynamic, base, group)   a grouped causal convolution over a row's block of positions whose
                                             taps are a base kernel plus one computed value a group
+    tap_join(back, own, static, x, scale)   a causal convolution whose taps a token computes, from its rows `lag`
+                                            tokens back, joined to its own row
+    gated_step(rows, state, table, ids, w)  one step of a gated recurrent state over a table's row, and the row its
+                                            output reads
+    capped_add(a, b, bias, cap)             a + b + bias, softly capped (cap * tanh(. / cap))
 
 Inputs BF16, FP16 or FP32 on a CUDA device (the BF16 inputs a function names); FP32 inside. Each row's bits are
 independent of the rows beside it and of the row count: a launch never specializes on the row count, and a row's
@@ -28,9 +33,9 @@ call once its shape has been compiled.
 
 Knobs: each kernel's launch constants (blocks, chunks, warps) come from the build's tuning (_crit_tuning, written by
 crit_kernels.build from a sweep's table or kernel.json's defaults). The structures whose programs reduce (head-clip,
-summary-mix, pair-norm, low-rank-gates, span-attention) look their knobs up by the shape alone, so a row's sums keep
-one order at every row count; the elementwise ones (small-product, sink-gate, scaled-add, gated-join, dynamic-conv,
-whose few taps add in tap order whatever the knobs), ngram-hash (integer arithmetic) and root-gate (its sum's pairwise
+summary-mix, pair-norm, low-rank-gates, span-attention, gated-step) look their knobs up by the shape alone, so a row's sums keep
+one order at every row count; the elementwise ones (small-product, sink-gate, scaled-add, capped-add, gated-join,
+dynamic-conv and tap-join, whose few taps add in tap order whatever the knobs), ngram-hash (integer arithmetic) and root-gate (its sum's pairwise
 order written out) by the row count too, their knobs changing speed only. The references are the operations'
 (operations.json of the model techniques that compute them, crit_kernels.contracts).
 """
@@ -38,8 +43,9 @@ import torch
 
 from . import _crit_tuning, _triton
 
-__all__ = ["dynamic_conv", "gated_join", "head_clip", "low_rank_gates", "ngram_hash", "pair_norm", "root_gate",
-           "scaled_add", "sink_gate", "small_product", "span_attention", "summary_mix"]
+__all__ = ["capped_add", "dynamic_conv", "gated_join", "gated_step", "head_clip", "low_rank_gates", "ngram_hash", "pair_norm", "root_gate",
+           "scaled_add", "sink_gate", "small_product", "span_attention", "summary_mix",
+           "tap_join"]
 
 EPS = 1e-6
 _KNOBS = {}
@@ -304,7 +310,8 @@ def low_rank_gates(x, message, down, up):
 def span_attention(q, k, v, first, last):
     """[rows][kv heads][G][D] BF16: each row's queries q (G a kv head's, a power of two of at least 16) over its keys
     and values k, v [rows][kv heads][T][D] (BF16, contiguous) at positions first[r] .. last[r] (int tensors), every
-    query seeing all of them (no causal mask); programs past a row's last position return at once."""
+    query seeing all of them (no causal mask); programs outside a row's span return at once, and the merge reads the
+    splits the span reaches alone."""
     _cuda(q, "q")
     rows, kvh, g, d = q.shape
     t = k.shape[2]
@@ -321,7 +328,8 @@ def span_attention(q, k, v, first, last):
                 dict(G=g, D=d, CHUNK=chunk, BN=step, num_warps=kn["WARPS"]))
 
     def merge(kn):
-        return ((rows * kvh,), (acc, ml, out, splits), dict(G=g, D=d, num_warps=kn["WARPS"]))
+        return ((rows * kvh,), (acc, ml, first, last, out, kvh, splits), dict(G=g, D=d, CHUNK=chunk,
+                                                                              num_warps=kn["WARPS"]))
     _launch(_triton.span_part_kernel, "span-attention", 1, part, G=g, D=d)
     _launch(_triton.span_merge_kernel, "span-attention", 1, merge, G=g, D=d)
     return out
@@ -349,4 +357,75 @@ def dynamic_conv(h, dynamic, base, group, out_dtype=None):
                     (h, dynamic, base, out, dynamic.stride(1), dynamic.stride(2), block, hidden, group),
                     dict(TAPS=taps, BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
         _launch(_triton.dynamic_conv_kernel, "dynamic-conv", rows * block, call, H=hidden)
+    return out
+
+
+def _rows(x, width, what):
+    """x [t][width] with contiguous rows (a copy where they are not)."""
+    _cuda(x, what)
+    if x.dim() != 2 or x.shape[1] != width:
+        raise ValueError(f"{what} is [tokens][{width}], not {tuple(x.shape)}")
+    return x if x.stride(1) == 1 else x.contiguous()
+
+
+def tap_join(back, own, static, x, scale, out_dtype=None):
+    """[t][C] in out_dtype (x's by default): ((the sum over the taps k, in tap order, of back[:, k, c] * (static[k][c]
+    + own[:, h, k])) + x) * scale, h the head of channel c. back [t][taps * C], a token's rows k tokens back side by
+    side; own [t][heads * taps], the taps each token computes for each of its heads (C / heads channels wide); static
+    [taps][C]; x [t][C]; any float dtypes, rows at any stride."""
+    taps, channels = static.shape
+    t = x.shape[0]
+    heads = own.shape[-1] // taps
+    if heads < 1 or own.shape[-1] % taps or channels % heads:
+        raise ValueError(f"own is [tokens][heads * {taps}] for {channels} channels, not {tuple(own.shape)}")
+    back, own = _rows(back, taps * channels, "back"), _rows(own, heads * taps, "own")
+    x, static = _rows(x, channels, "x"), static.contiguous()
+    out = torch.empty(t, channels, dtype=out_dtype or x.dtype, device=x.device)
+    if t:
+        def call(k):
+            return ((t, _cdiv(channels, k["BLOCK"])),
+                    (back, own, static, x, out, back.stride(0), own.stride(0), x.stride(0), channels,
+                     channels // heads, float(scale)), dict(TAPS=taps, BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
+        _launch(_triton.tap_join_kernel, "tap-join", t, call, C=channels)
+    return out
+
+
+def gated_step(rows, state, table, ids, w, state_out=None, out_dtype=None):
+    """One step of a gated recurrent state of width R: [gate | cand | out] = rows + w [3R][2R] . [state, table[ids]],
+    (g * state + (1 - g) * tanh(cand), tanh(out)) with g = sigmoid(gate): the new state FP32 [t][R] (in state_out where
+    given, which is not the state read) and tanh(out) in out_dtype (BF16 by default). rows [t][3R] and state [t][R]
+    FP32, rows at any stride; table [V][R] any float dtype; ids [t] integers; w FP32."""
+    R = table.shape[1]
+    if tuple(w.shape) != (3 * R, 2 * R) or any(z.dtype != torch.float32 for z in (rows, state, w)):
+        raise ValueError(f"FP32 rows, state and w [{3 * R}][{2 * R}], not {rows.dtype}, {state.dtype} and {w.dtype} "
+                         f"{tuple(w.shape)}")
+    rows, state = _rows(rows, 3 * R, "rows"), _rows(state, R, "state")
+    t = rows.shape[0]
+    new = torch.empty(t, R, dtype=torch.float32, device=rows.device) if state_out is None else state_out
+    if tuple(new.shape) != (t, R) or new.dtype != torch.float32 or new.stride(1) != 1 \
+            or new.data_ptr() == state.data_ptr():
+        raise ValueError(f"state_out is another FP32 [{t}][{R}] of contiguous rows than the state read")
+    low = torch.empty(t, R, dtype=out_dtype or torch.bfloat16, device=rows.device)
+    if t:
+        ids, w, table = ids.contiguous(), w.contiguous(), table.contiguous()
+
+        def call(k):
+            return ((t, _cdiv(R, k["BR"])), (rows, state, table, ids, w, new, low, rows.stride(0), state.stride(0),
+                                             new.stride(0), R), dict(BR=k["BR"], BK=k["BK"], num_warps=k["WARPS"]))
+        _launch(_triton.gated_step_kernel, "gated-step", 1, call, R=R)   # order knobs: by the width
+    return new, low
+
+
+def capped_add(a, b, bias, cap=0.0):
+    """[t][N] FP32: a + b + bias [N], and with a cap above 0 cap * tanh(that / cap); a and b [t][N], any float dtype,
+    rows at any stride."""
+    n = bias.shape[0]
+    a, b, bias = _rows(a, n, "a"), _rows(b, n, "b"), bias.contiguous()
+    t = a.shape[0]
+    out = torch.empty(t, n, dtype=torch.float32, device=a.device)
+    if t:
+        def call(k):
+            return ((t, _cdiv(n, k["BLOCK"])), (a, b, bias, out, a.stride(0), b.stride(0), n, float(cap)),
+                    dict(CAP=cap > 0, BLOCK=k["BLOCK"], num_warps=k["WARPS"]))
+        _launch(_triton.capped_add_kernel, "capped-add", t, call)
     return out

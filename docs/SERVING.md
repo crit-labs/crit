@@ -87,8 +87,9 @@ Ready in 41.3 s, process 2.1 s, model files 0.4 s; engine 38.6 s, warm; plugins 
 
 Every kernel, extension and store an engine's plugins build is cached (crit's kernel cache, Triton's, torch's
 extensions, the plugin cache `CRIT_PLUGIN_CACHE`), so only the first start after a build or an update, a **cold** one,
-builds them. A **warm** start has a budget of 30 seconds (`crit_core.start.WARM_BUDGET_SECONDS`): a longer one
-recomputes something it could keep, the ready line says so, and `crit run serve --check` fails its `start_time` item.
+builds them. A **warm** start has a budget of 30 seconds, and a second more for each GiB it reads from files past the
+first 16 (`crit_core.start.warm_budget`; the experts an engine keeps in host memory are read at every start): a longer
+one recomputes something it could keep, the ready line says so, and `crit run serve --check` fails its `start_time` item.
 `GET /health` returns the times in `engine.start` (`seconds`, `process_seconds`, `model_files_seconds`,
 `engine_seconds`, `model_reused`, `cold`, and Core's account by phase and plugin as `core`), and `GET /metrics` as
 `crit_serve_engine_start_seconds{cold=...}`.
@@ -97,7 +98,8 @@ What an engine finds out at a start it does not find out again: the choices its 
 decisions](PLUGINS.md#measured-decisions)), the sizes of its largest steps and the order in which it takes its files
 stay in crit's cache (`start-records`) for every later start with the same files, code and GPU, which reads the files
 ahead in that order. Tensors its plugins make from the checkpoint (packed experts, matrices held in another format) stay
-in the plugin cache. `load.start.reads` and `load.start.prepared` count both.
+in the plugin cache. `load.start.reads` and `load.start.prepared` count both, and `load.start.file_bytes` everything the
+start read from files.
 
 Each load records which kernels it built, in which variants and formats (`kernel-shapes` in crit's cache), and the next
 cold start builds exactly those side by side (`crit_plugins.ahead`). A package carries that record for other machines
@@ -674,10 +676,10 @@ when it is in a valid form; `null` when the model is not loaded or reports none:
 | Fact | Meaning |
 | --- | --- |
 | `speculative`, `plain` | Whether it drafts, and can also decode without drafting |
-| `draft_width`, `draft_bytes_per_step`, `draft_ms` | Its draft width, and a draft step's bytes and time |
+| `draft_width`, `draft_bytes_per_step`, `drafts_per_pass`, `draft_ms` | Its draft width, and a draft step's bytes, drafts (1 by default, a block drafter's whole block) and time |
 | `bytes_per_pass`, `host_bytes_per_pass` | Bytes one model pass reads, and the part from host memory (`{"link", "cpu"}`) |
 | `kv_bytes_per_token` | Device bytes one more token of context takes in the KV pools |
-| `prompt_activations` | The activation format of the quantized matrices' prompt GEMMs, `bf16`, `fp16_acc`, `fp8` or `stored`: for all, per stored format, or as shares of a format's FLOPs |
+| `prompt_activations` | The activation format of the quantized matrices' prompt GEMMs, `bf16`, `fp16_acc`, `fp8`, `stored` or `pair` (each row the sum of two in the stored format): for all, per stored format, or as shares of a format's FLOPs |
 | `prompt_cache` | `false` when the engine keeps no prompt cache |
 | `plugins`, `kernels` | The plugin filling each slot; each kernel with how it was built (`tuned`, `built` or `fallback`), its tuning file and, for a fallback, why ([kernels and plugins](PLUGINS.md#kernels-and-plugins)) |
 | `exactness` | The [exactness](PLUGINS.md#exactness) levels the configuration asks per phase, and the lowest its plugins keep |

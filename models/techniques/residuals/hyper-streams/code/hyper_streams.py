@@ -96,18 +96,19 @@ class HyperStreams:
         """The state's bytes a token: the streams."""
         return self.count * self.m.hidden * itemsize
 
-    def _numbers(self, streams, mix, ctx):
-        """The connection's numbers of the streams [tokens][S][hidden], before their scales and bases: FP32."""
-        m, torch, t = self.m, self.m.torch, streams.shape[0]
-        flat = streams.reshape(t, self.count * m.hidden).float()
-        normed = flat * torch.rsqrt(flat.square().mean(-1, keepdim=True) + m.eps)
-        return alone(m, ctx, lambda x: x @ mix.fn.T, normed)
+    def _numbers(self, streams, mix):
+        """The connection's numbers of the streams [tokens][S][hidden], before their scales and bases: FP32. The norm is
+        the norms slot's, whose sum over a row has one order in any call: torch's own over a row this long takes another
+        for a row alone, so a decode row's bits would follow the requests beside it."""
+        m, t = self.m, streams.shape[0]
+        normed = m.norms.rms_norm(streams.reshape(t, self.count * m.hidden), None, m.eps, out_dtype=m.torch.float32)
+        return alone(lambda x: x @ mix.fn.T, normed)
 
-    def weights(self, streams, mix, ctx):
+    def weights(self, streams, mix):
         """(pre, post, comb) FP32 of the streams [tokens][S][hidden]: [tokens][S], [tokens][S], [tokens][S][S] (None
         where the streams are not mixed among themselves)."""
         torch, s, eps, t = self.m.torch, self.count, self.epsilon, streams.shape[0]
-        mixed, base, scale = self._numbers(streams, mix, ctx), mix.base, mix.scale
+        mixed, base, scale = self._numbers(streams, mix), mix.base, mix.scale
         pre = sigmoid(mixed[:, :s] * scale[0] + base[:s]) + eps
         post = self.magnitude * sigmoid(mixed[:, s:2 * s] * scale[1] + base[s:2 * s])
         if not self.mixes:
@@ -138,7 +139,7 @@ class HyperStreams:
         return spread + mixed.to(dtype)
 
     def _block(self, streams, mix, block, ctx, keep=None):
-        pre, post, comb = self.weights(streams, mix, ctx)
+        pre, post, comb = self.weights(streams, mix)
         row = self._summed(streams, pre)
         if keep is not None:
             keep.append(row)
@@ -170,7 +171,7 @@ class HyperStreams:
         if self.last is None:
             row = streams.float().mean(dim=1).to(streams.dtype)
         else:
-            row = self._summed(streams, sigmoid(self._numbers(streams, self.last, ctx) * self.last.scale
+            row = self._summed(streams, sigmoid(self._numbers(streams, self.last) * self.last.scale
                                                 + self.last.base) + self.epsilon)
         h = self.m._norm(row, self.final)
         return h, h
@@ -214,7 +215,7 @@ class HyperStreams:
 
     def exactness(self):
         """The level of its connections' products (blocks.alone)."""
-        return alone_levels(self.m)
+        return alone_levels()
 
 
 RESIDUALS = {HyperStreams.name: HyperStreams}

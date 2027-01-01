@@ -362,6 +362,115 @@ class DynamicConv(_Bench):
         return rows * int(shape["H"]) * (4 * (1 + self.TAPS) + 4)
 
 
+class TapJoin(_Bench):
+    """tap_join of BF16 rows of the keys' width, TAPS taps, one computed value a tap and key head."""
+    structure = "tap-join"
+    TAPS = 4
+
+    def shapes(self, model):
+        heads, d = _heads(model)
+        kv = int(model.get("num_key_value_heads") or heads or 0)
+        return [{"C": kv * d, "kv": kv}] if heads else []
+
+    def valid(self, knobs):
+        return knobs["BLOCK"] >= 32 * knobs["WARPS"]
+
+    def inputs(self, shape, rows, device):
+        c, kv, k = int(shape["C"]), int(shape["kv"]), self.TAPS
+        back, own, static, x = self._cached(("taps", c, kv), lambda: (
+            _normal((MOST, k * c), c, device), _normal((MOST, kv * k), c + 1, device, BF16),
+            _normal((k, c), c + 2, device), _normal((MOST, c), c + 3, device, BF16)))
+        return {"back": back[:rows], "own": own[:rows], "static": static, "x": x[:rows], "rows": rows,
+                "key": ("taps", c, kv)}
+
+    def run(self, module, s):
+        return _replay(s, lambda: module.tap_join(s["back"], s["own"], s["static"], s["x"], 1 / 3))
+
+    def _reference(self, s):
+        return (contracts.reference("tap-join")(*self._data[s["key"]], 1 / 3).float(),)
+
+    def check(self, got, want, s):
+        return contracts.check("tap-join", got.float(), want[0])
+
+    def bytes(self, shape, rows):
+        return rows * int(shape["C"]) * (8 * self.TAPS + 4)
+
+
+class GatedStep(_Bench):
+    """gated_step at each state width R of the checkpoint's [3R][2R + 2 hidden] matrices (a recurrent head's product of
+    its state, a table's row and two hidden rows)."""
+    structure = "gated-step"
+    TABLE, MOST_ROWS = 8192, 512
+
+    def shapes(self, model):
+        hidden = _hidden(model)
+        found = {int(shape[0]) // 3 for _, shape in model.tensors.values()
+                 if hidden and len(shape) == 2 and shape[0] % 3 == 0 and shape[1] == shape[0] // 3 * 2 + 2 * hidden}
+        return [{"R": r} for r in sorted(found)]
+
+    def valid(self, knobs):
+        return knobs["BR"] * knobs["BK"] >= 32 * knobs["WARPS"]
+
+    def inputs(self, shape, rows, device):
+        rows, r = min(rows, self.MOST_ROWS), int(shape["R"])
+        x, state, table, w = self._cached(("step", r), lambda: (
+            _normal((self.MOST_ROWS, 3 * r), r, device), _normal((self.MOST_ROWS, r), r + 1, device).tanh(),
+            _normal((self.TABLE, r), r + 2, device, BF16), _normal((3 * r, 2 * r), r + 3, device, scale=r ** -0.5)))
+        ids = torch.arange(self.MOST_ROWS, device=device) * 7 % self.TABLE
+        return {"x": x[:rows], "state": state[:rows], "table": table, "ids": ids[:rows], "w": w, "rows": rows,
+                "key": ("step", r)}
+
+    def run(self, module, s):
+        return _replay(s, lambda: module.gated_step(s["x"], s["state"], s["table"], s["ids"], s["w"]))
+
+    def first_row(self, out):
+        return torch.cat([out[0][0], out[1][0].float()])
+
+    def _reference(self, s):
+        x, state, table, w = self._data[s["key"]]
+        ids = torch.arange(self.MOST_ROWS, device=x.device) * 7 % self.TABLE
+        return tuple(t.float() for t in contracts.reference("gated-step")(x, state, table, ids, w))
+
+    def check(self, got, want, s):
+        return contracts.check("gated-step", got[0], want[0], arithmetic="state") or \
+            contracts.check("gated-step", got[1].float(), want[1])
+
+    def bytes(self, shape, rows):
+        return rows * int(shape["R"]) ** 2 * 24
+
+
+class CappedAdd(_Bench):
+    """capped_add of FP32 rows as wide as the vocabulary."""
+    structure = "capped-add"
+    MOST_ROWS = 8
+
+    def shapes(self, model):
+        n = model.get("vocab_size")
+        return [{"N": int(n)}] if n else []
+
+    def valid(self, knobs):
+        return knobs["BLOCK"] >= 32 * knobs["WARPS"]
+
+    def inputs(self, shape, rows, device):
+        rows, n = min(rows, self.MOST_ROWS), int(shape["N"])
+        a, b, bias = self._cached(("cap", n), lambda: (
+            _normal((self.MOST_ROWS, n), 1, device, scale=8.0), _normal((self.MOST_ROWS, n), 2, device),
+            _normal((n,), 3, device)))
+        return {"a": a[:rows], "b": b[:rows], "bias": bias, "rows": rows, "key": ("cap", n)}
+
+    def run(self, module, s):
+        return _replay(s, lambda: module.capped_add(s["a"], s["b"], s["bias"], 30.0))
+
+    def _reference(self, s):
+        return (contracts.reference("capped-add")(*self._data[s["key"]], 30.0).float(),)
+
+    def check(self, got, want, s):
+        return contracts.check("capped-add", got, want[0])
+
+    def bytes(self, shape, rows):
+        return rows * int(shape["N"]) * 16
+
+
 class LowRankGates(_Bench):
     """low_rank_gates of three gates over FP32 rows at each low rank of the checkpoint's [rank][2 hidden] matrices."""
     structure = "low-rank-gates"

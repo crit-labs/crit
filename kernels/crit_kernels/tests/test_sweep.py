@@ -59,7 +59,7 @@ def test_a_given_shape_without_a_field_of_the_key_is_refused_by_name():
 
 def test_one_order_group_for_every_length_and_speed_knobs_by_length():
     shapes = {"s": sweep._at_lengths(MANIFEST["structures"]["s"], [{"D": 64}])}
-    tuning, report = sweep.choose(MANIFEST, ["s"], shapes, _results(_times()), {}, {"s": object()})
+    tuning, report = sweep.choose(MANIFEST, ["s"], shapes, _results(_times()), {}, {"s": object()}, orders=True)
     t = tuning["structures"]["s"]
     picked = [t["configs"][e["config"]] for e in t["table"]]
     assert len({c["CHUNK"] for c in picked}) == 1            # one order group (CHUNK 0: 32K loses least overall)
@@ -133,11 +133,38 @@ def test_without_lengths_the_table_is_as_before():
     times = {k: v for k, v in _times().items() if k[0] == 4096}
     results = {("s", (64,), r, json.dumps({"CHUNK": c, "STAGES": st}, sort_keys=True)): t
                for (_, r, c, st), t in times.items()}
-    tuning, report = sweep.choose(manifest, ["s"], {"s": [{"D": 64}]}, results, {}, {"s": object()})
+    tuning, report = sweep.choose(manifest, ["s"], {"s": [{"D": 64}]}, results, {}, {"s": object()}, orders=True)
     table = tuning["structures"]["s"]["table"]
     assert table == [{"key": {"D": 64}, "rows": [1, 64], "config": 1}]
     assert tuning["structures"]["s"]["configs"][1] == {"CHUNK": 256, "STAGES": 3}
     assert all("length" not in e for e in report["structures"]["s"])
+
+
+def test_the_table_keeps_the_summation_order_and_reports_a_faster_one():
+    """An order knob changes the engine's results: the sweep's table leaves it at its default and takes the fastest
+    speed knobs of that order; the faster order is named, with what it saves, and its table is a separate one."""
+    manifest = json.loads(json.dumps(MANIFEST))
+    del manifest["structures"]["s"]["lengths"]
+    results = {("s", (64,), r, json.dumps({"CHUNK": c, "STAGES": st}, sort_keys=True)): t
+               for (n, r, c, st), t in _times().items() if n == 4096}
+    given = (manifest, ["s"], {"s": [{"D": 64}]}, results, {}, {"s": object()})
+    tuning, report = sweep.choose(*given)
+    picked = [tuning["structures"]["s"]["configs"][e["config"]] for e in tuning["structures"]["s"]["table"]]
+    assert picked == [{"CHUNK": 0, "STAGES": 3}]
+    assert kbuild.changed_orders(manifest, tuning) == {}
+    other, faster = sweep.choose(*given, orders=True)
+    orders = kbuild.changed_orders(manifest, other)
+    assert orders == {"s": {"CHUNK": {"default": 0, "tuned": [256]}}}
+    sweep._reordered(report, faster, orders)
+    for entry in report["structures"]["s"]:
+        assert entry["config"] == {"CHUNK": 0, "STAGES": 3}
+        assert entry["reordered"] == {"config": {"CHUNK": 256, "STAGES": 3}, "tuned_us": 8.55, "saves": 0.1}
+    # a shape only another order runs keeps the defaults
+    only = {k: t for k, t in results.items() if json.loads(k[3])["CHUNK"] == 256}
+    assert sweep.choose(manifest, ["s"], {"s": [{"D": 64}]}, only, {}, {"s": object()})[0]["structures"]["s"] == {
+        "configs": [{"CHUNK": 0, "STAGES": 0}], "table": []}
+    # entries a shipped table filled in are the untuned build's own order, not a change
+    assert kbuild.changed_orders(manifest, dict(other, shipped={"s": [{"D": 64}]})) == {}
 
 
 def test_a_stop_while_measuring_ends_the_measuring_not_the_sweep():
@@ -231,7 +258,7 @@ def _pipeline(monkeypatch, stop_after=None):
     monkeypatch.setattr(kbuild, "load", lambda *a, **k: "module")
     monkeypatch.setattr(sweep, "_lock", lambda path: Handle())
     monkeypatch.setattr(sweep, "Timer", lambda *a: "timer")
-    monkeypatch.setattr(sweep, "choose", lambda *a: ({}, {}))
+    monkeypatch.setattr(sweep, "choose", lambda *a, **k: ({}, {}))
     monkeypatch.setattr(sweep, "_confirm", lambda *a: events.append(("confirmed", lock_held[-1])))
     monkeypatch.setattr(sweep, "_yardsticks", lambda *a: {})
     results, dropped = {}, {}
@@ -283,6 +310,44 @@ class _Valid:
 
 VALID = {"id": "toy2", "structures": {"s": {"key": ["D"], "knobs": {
     "STAGES": {"values": [0, 3], "default": 0}, "CONVERT": {"values": [0, 1], "default": 0}}}}}
+
+
+def test_a_row_of_the_library_comparison_ends_its_graphs_before_the_next_captures(monkeypatch):
+    # torch frees the capture stream's cuBLAS workspaces when any graph captured on it is destroyed: one destroyed after
+    # the next row's capture left that row's graph writing freed memory.
+    import torch
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(sweep.kbuild, "select", lambda *a: None)
+    live, at_capture = [], []
+
+    class Replay:
+        def __init__(self):
+            live.append(id(self))
+
+        def __del__(self):
+            live.remove(id(self))
+
+    class Timer:
+        def graph_of(self, fn):
+            at_capture.append(len(live))
+            return Replay()
+
+        def __call__(self, replay):
+            return 2.0
+
+    class Bench:
+        def inputs(self, shape, rows, device):
+            return rows
+
+        def yardstick(self, state):
+            return lambda: None
+
+    manifest = {"structures": {"s": {"key": ["N"], "tune_rows": [1, 32, 64], "yardstick": {"library": "l"}}}}
+    report = {"structures": {"s": [{"shape": {"N": 8}, "rows": r, "config": {"A": 1}} for r in (1, 32, 64)]}}
+    found = sweep._yardsticks(manifest, ["s"], {"s": [{"N": 8}]}, {"s": Bench()}, Timer(), report,
+                              {("s", json.dumps({"A": 1})): ("module", 0)})
+    assert found == {("s", (8,), r): (2.0, "graph", 2.0) for r in (1, 32, 64)}
+    assert at_capture == [0, 1] * 3
 
 
 def test_configurations_that_run_no_shape_are_not_built():

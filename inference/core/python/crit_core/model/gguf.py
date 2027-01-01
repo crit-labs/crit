@@ -73,6 +73,7 @@ _VALUE_TYPES = {0: ("UINT8", "<B"), 1: ("INT8", "<b"), 2: ("UINT16", "<H"), 3: (
                 4: ("UINT32", "<I"), 5: ("INT32", "<i"), 6: ("FLOAT32", "<f"), 7: ("BOOL", "<B"),
                 8: ("STRING", None), 9: ("ARRAY", None), 10: ("UINT64", "<Q"), 11: ("INT64", "<q"),
                 12: ("FLOAT64", "<d")}
+_TYPE_IDS = {name: kind for kind, (name, _) in _VALUE_TYPES.items()}
 
 
 class GgufError(ValueError):
@@ -320,6 +321,37 @@ def _parse(path, view, size, info, limits):
     digest = hashlib.sha256(view[:data_offset]).hexdigest()
     return GgufFile(path.absolute(), size, version, digest, _identity(info), MappingProxyType(metadata),
                     MappingProxyType(value_types), tuple(infos), alignment, data_offset)
+
+
+def _packed(name, value):
+    """The bytes of a metadata value of type `name` as GgufFile.value_types names it."""
+    if name == "STRING":
+        data = value.encode("utf-8")
+        return struct.pack("<Q", len(data)) + data
+    if name.startswith("ARRAY["):
+        element = name[len("ARRAY["):-1]
+        fmt = _VALUE_TYPES[_TYPE_IDS[element.partition("[")[0]]][1]
+        body = struct.pack(f"<{len(value)}{fmt[1]}", *value) if fmt else b"".join(_packed(element, v) for v in value)
+        return struct.pack("<IQ", _TYPE_IDS[element.partition("[")[0]], len(value)) + body
+    return struct.pack(_VALUE_TYPES[_TYPE_IDS[name]][1], value)
+
+
+def header(tensors, metadata, value_types, alignment=DEFAULT_ALIGNMENT, version=VERSIONS[-1]):
+    """(the bytes a GGUF of `tensors` begins with, each one's offset after them): tensors [(name, ggml type name,
+    row-major shape, bytes)] in the order their bytes follow, each padded to `alignment`; metadata {key: value} of
+    value_types {key: type name}, as GgufFile holds them."""
+    def string(text):
+        return _packed("STRING", text)
+    entries = [string(key) + struct.pack("<I", _TYPE_IDS[value_types[key].partition("[")[0]])
+               + _packed(value_types[key], value) for key, value in metadata.items()]
+    table, offsets, at = [], [], 0
+    for name, dtype, shape, nbytes in tensors:
+        table.append(string(name) + struct.pack(f"<I{len(shape)}Q", len(shape), *reversed(shape))
+                     + struct.pack("<IQ", TYPE_BY_NAME[dtype].id, at))
+        offsets.append(at)
+        at = -(-(at + nbytes) // alignment) * alignment
+    data = MAGIC + struct.pack("<IQQ", version, len(table), len(entries)) + b"".join(entries) + b"".join(table)
+    return data + bytes(-len(data) % alignment), offsets
 
 
 def _gguf_files(directory):

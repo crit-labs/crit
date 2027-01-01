@@ -8,6 +8,7 @@ the build's tuning (kernel.json's knobs).
 """
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from crit_kcore import epilogue   # the kernel core's sigmoid and activations (kernels/core)
 from crit_kcore.load import HAS_GDC, gdc_relay   # noqa: F401 - HAS_GDC: the package reads it here
@@ -455,11 +456,12 @@ def long_rows_kernel(x_ptr, sxa, sxb, r_ptr, sra, srb, z_ptr, sza, szb, w_ptr, g
 
 @triton.jit(do_not_specialize=["n_rows", "B"])
 def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B, N, n_blocks, q_ptr, sq, s_ptr,
-                   ACT: tl.constexpr, INTERLEAVED: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0,
-                   QUANT: tl.constexpr = False):
+                   cap, inverse, ACT: tl.constexpr, INTERLEAVED: tl.constexpr, BLOCK: tl.constexpr,
+                   PDL: tl.constexpr = 0, QUANT: tl.constexpr = False, CAP: tl.constexpr = False):
     """y[row][i] = act(g[row][i]) * u[row][i] for BLOCK columns of one row a program; INTERLEAVED: g and u alternate
     in one row of x (g_ptr), read as pairs. QUANT (a row one program, y BF16): the row also as the projections' FP8
-    row quantizer gives it, values q[row * sq + i] (each E4M3 value in BF16) and the scale s[row]. PDL: a programmatic
+    row quantizer gives it, values q[row * sq + i] (each E4M3 value in BF16) and the scale s[row]. CAP: g and u
+    softly capped first, cap * tanh(x * inverse) (inverse torch's FP32 reciprocal of cap). PDL: a programmatic
     dependent (gdc_relay)."""
     gdc_relay(PDL)
     pid = tl.program_id(0)
@@ -476,6 +478,9 @@ def act_mul_kernel(g_ptr, sga, sgb, u_ptr, sua, sub, y_ptr, sya, syb, n_rows, B,
     else:
         g = tl.load(g_ptr + a * sga + b * sgb + i, mask=m, other=0.0).to(tl.float32)
         u = tl.load(u_ptr + a * sua + b * sub + i, mask=m, other=0.0).to(tl.float32)
+    if CAP:
+        g = libdevice.tanh(g * inverse) * cap
+        u = libdevice.tanh(u * inverse) * cap
     y = epilogue.act_mul(g, u, ACT)
     tl.store(y_ptr + a * sya + b * syb + i, y.to(y_ptr.dtype.element_ty), mask=m)
     if QUANT:
@@ -566,10 +571,10 @@ def gated_add_kernel(x_ptr, sx, y_ptr, sy, g_ptr, sg, o_ptr, so, D, n_blocks,
 
 
 @triton.jit(do_not_specialize=[])
-def stream_add_kernel(h_ptr, sht, shs, x_ptr, sxt, w_ptr, swt, sws, S, D, n_blocks,
-                      HAS_W: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0):
+def stream_add_kernel(h_ptr, sht, shs, x_ptr, sxt, w_ptr, swt, sws, k_ptr, skt, sks, S, D, n_blocks,
+                      HAS_W: tl.constexpr, BLOCK: tl.constexpr, PDL: tl.constexpr = 0, HAS_K: tl.constexpr = False):
     """h[t][s][d] += w[t][s] * x[t][d] for every stream s (w 1 without weights), in place, BLOCK values of one token a
-    program; FP32 inside, stored in h's dtype. PDL: a programmatic dependent (gdc_relay)."""
+    program; FP32 inside, stored in h's dtype. HAS_K: h times k[t][s] first. PDL: a programmatic dependent (gdc_relay)."""
     gdc_relay(PDL)
     pid = tl.program_id(0)
     t = (pid // n_blocks).to(tl.int64)
@@ -582,7 +587,10 @@ def stream_add_kernel(h_ptr, sht, shs, x_ptr, sxt, w_ptr, swt, sws, S, D, n_bloc
             add = tl.load(w_ptr + t * swt + s * sws).to(tl.float32) * x
         else:
             add = x
-        tl.store(at, (tl.load(at, mask=m, other=0.0).to(tl.float32) + add).to(h_ptr.dtype.element_ty), mask=m)
+        h = tl.load(at, mask=m, other=0.0).to(tl.float32)
+        if HAS_K:
+            h = h * tl.load(k_ptr + t * skt + s * sks).to(tl.float32)
+        tl.store(at, (h + add).to(h_ptr.dtype.element_ty), mask=m)
 
 
 # QUANT: 1 FP8 rows (E4M3 codes, one FP32 scale a row: amax / 448, at least 1e-12), 2 NVFP4 (E2M1 codes, one E4M3 scale

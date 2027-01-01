@@ -141,6 +141,54 @@ class OffloadDeviceTests(PluginTestCase):
         self.assertEqual(offloaded.exactness(), {"decode": "row-exact", "prompt": "exact"})
         self.assertEqual(fits.exactness(), {"decode": "row-exact", "prompt": "exact"})
 
+    def test_a_layer_routed_ahead_gives_the_bits_and_the_slots_of_one_routed_at_its_rows(self):
+        plain, ahead = self.offload(tier="ram", misses="link"), self.offload(tier="ram", misses="link")
+        rng = random.Random(21)
+        rows = torch.zeros(4, dtype=torch.int64, device="cuda")
+
+        def same(layer, call, routed=True):
+            x, ids, weights = call
+            want = plain.forward(layer, x, ids, weights, rows=rows, prompt=False)
+            if routed:
+                ahead.route_ahead(layer, ids, rows=rows)
+            got = ahead.forward(layer, x, ids, weights, rows=rows, prompt=False)
+            self.assertTrue(torch.equal(bits(got), bits(want)))
+            self.assertTrue(torch.equal(ahead.cache.directory.slot_key, plain.cache.directory.slot_key))
+
+        for step in range(8):
+            for layer in range(LAYERS):
+                same(layer, self.routes(rng), routed=step % 3 != 2)
+        # A step that fails after routing a layer ahead, then slots withdrawn between a layer's routes and its rows
+        ahead.route_ahead(0, self.routes(rng)[1], rows=rows)
+        x, ids, weights = self.routes(rng)
+        want = plain.forward(1, x, ids, weights, prompt=False)
+        self.assertTrue(torch.equal(bits(ahead.forward(1, x, ids, weights, prompt=False)), bits(want)))
+        ahead.route_ahead(0, ids)
+        ahead.cache.directory.set_unavailable(ahead.cache.directory.tables[0][ids[ids >= 0]][:1].tolist())
+        self.assertTrue(torch.equal(bits(ahead.forward(0, x, ids, weights, prompt=False)),
+                                    bits(plain.forward(0, x, ids, weights, prompt=False))))
+
+    def test_a_captured_round_replays_a_layer_routed_ahead(self):
+        fits, ahead = self.offload(), self.offload(tier="ram", misses="link")
+        rng = random.Random(22)
+        x, ids, weights = self.routes(rng)
+
+        def step():
+            ahead.route_ahead(1, ids)
+            beside = x * 2                      # the work the copies go beside
+            return ahead.forward(1, x, ids, weights, prompt=False), beside
+        step()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ahead.start_round(None)
+            out, _ = step()
+        for _ in range(6):
+            new = self.routes(rng)
+            for old, value in zip((x, ids, weights), new):
+                old.copy_(value)
+            graph.replay()
+            self.assertTrue(torch.equal(bits(out), bits(fits.forward(1, *new, prompt=False))))
+
     def test_in_quality_mode_speed_device_rows_run_the_fp4_tensor_cores_in_every_tier(self):
         # W4A4 NVFP4 experts in speed: every device row (held whole, over the link, a staged prompt chunk) is the
         # kernel's fp4 arithmetic where it has the FP4 tensor cores here, the bits of the layer held whole; a prompt
@@ -214,15 +262,17 @@ class OffloadDeviceTests(PluginTestCase):
         apart = (found["row-exact"] - plain).abs().max() / plain.abs().max()
         self.assertTrue(0 < float(apart) < 1e-2, float(apart))
 
-    def test_in_quality_mode_speed_weight_only_prompt_rows_run_fp4_at_each_routes_scale_where_row_exact(self):
-        # NVFP4 experts without input scales (W4A16) in speed, prompt rows asked row-exact (speed's level): a prompt
-        # chunk's rows are fp4-row's bits, decode rows tensor's, and the prompt level the plugin keeps is row-exact.
+    def test_weight_only_prompt_rows_run_fp4_at_each_routes_scale_where_the_option_names_it(self):
+        # NVFP4 experts without input scales (W4A16) in speed with prompt_arithmetic fp4-row: a prompt chunk's rows are
+        # fp4-row's bits, decode rows tensor's, and the prompt level the plugin keeps is row-exact; with auto a prompt
+        # row multiplies 16-bit activations as a decode row does (exact).
         from crit_plugins import kernels
         self.addCleanup(kernels.use_quality_mode, None)
         self.addCleanup(kernels.use_exactness, None)
         kernels.use_quality_mode("speed")
         kernels.use_exactness({"decode": "row-exact", "prompt": "row-exact"})
-        offloaded = self.assemble(USE, {"workers": 3, "pin": False, "max_tokens": 16, "tier": "ram", "misses": "link"})
+        offloaded = self.assemble(USE, {"workers": 3, "pin": False, "max_tokens": 16, "tier": "ram", "misses": "link",
+                                        "prompt_arithmetic": "fp4-row"})
         offloaded = offloaded["experts"]
         self.addCleanup(offloaded.close)
         offloaded.begin(LAYERS, EXPERTS, "nvfp4", HIDDEN, INTER)
@@ -241,10 +291,21 @@ class OffloadDeviceTests(PluginTestCase):
                                                                prompt=long_route_call(ids, offloaded))), bits(want)), tokens)
             offloaded.end_step(False)
         self.assertEqual(offloaded.exactness(), {"decode": "row-exact", "prompt": "row-exact"})
-        kernels.use_exactness({"decode": "row-exact", "prompt": "exact"})   # exact prompt rows: never fp4-row
-        exact = self.offload(tier="ram", misses="link")
-        exact.open()
-        self.assertFalse(exact._row_prompts())
+        wide = self.assemble(USE, {"workers": 3, "pin": False, "max_tokens": 16, "tier": "ram",
+                                   "misses": "link"})["experts"]
+        self.addCleanup(wide.close)
+        wide.begin(LAYERS, EXPERTS, "nvfp4", HIDDEN, INTER)
+        generator = torch.Generator().manual_seed(4)
+        for layer in range(LAYERS):
+            for e in range(EXPERTS):
+                wide.load(layer, e, *weight_only(stored(generator)), "nvfp4")
+        wide.open()
+        x, ids, weights = self.routes(rng, tokens=37)
+        want = self.all_device(wide, 1, x, ids, weights, "tensor")
+        self.assertTrue(torch.equal(bits(wide.forward(1, x, ids, weights, prompt=long_route_call(ids, wide))),
+                                    bits(want)))
+        wide.end_step(False)
+        self.assertEqual(wide.exactness()["prompt"], "exact")
 
     def test_misses_on_the_cpu_give_the_declared_all_device_bits(self):
         offloaded = self.offload(tier="ram", misses="cpu")
@@ -794,6 +855,71 @@ class OffloadDeviceTests(PluginTestCase):
         self.assertEqual(offloaded.routes(), want)
 
 
+def stored_mxfp8(generator):
+    def matrix(rows, columns):
+        return {"weight": torch.randn(rows, columns, generator=generator).to(torch.float8_e4m3fn),
+                "scale": torch.randint(120, 130, (rows, columns // 32), dtype=torch.uint8, generator=generator)}
+    return matrix(2 * INTER, HIDDEN), matrix(HIDDEN, INTER)
+
+
+@unittest.skipIf(torch is None or not torch.cuda.is_available(), "the device form runs on CUDA")
+class MixedOffloadTests(PluginTestCase):
+    """Experts stored in a format a layer (format mixed): in every tier a layer's rows have the bits they have in an
+    engine whose every layer is stored in its format."""
+
+    def setUp(self):
+        super().setUp()
+        from crit_plugins import memory
+        device = memory.of("cuda")
+        self.addCleanup(setattr, device, "headroom", device.headroom)
+        device.headroom = 0
+
+    def offload(self, formats, **options):
+        experts = self.assemble(USE, {"workers": 3, "pin": False, "max_tokens": 16, **options})["experts"]
+        self.addCleanup(experts.close)
+        several = len(set(formats.values())) > 1
+        experts.begin(len(formats), EXPERTS, "mixed" if several else formats[0], HIDDEN, INTER,
+                      **({"formats": formats} if several else {}))
+        for layer, format in formats.items():
+            for e in range(EXPERTS):   # an expert's tensors are its layer's, its number's and its format's
+                generator = torch.Generator().manual_seed(100 * layer + e)
+                experts.load(layer, e, *(stored(generator) if format == "nvfp4" else stored_mxfp8(generator)), format)
+        experts.open()
+        return experts
+
+    def test_every_tier_gives_each_layer_the_bits_of_its_format_alone(self):
+        # Half the layers wide: the cache's slots are of two sizes. A sixth of them: too few for slots of their own in a
+        # cache this small, and every slot is the wide one's.
+        layers = 24
+        alone = {name: self.offload(dict.fromkeys(range(layers), name), tier="device") for name in ("nvfp4", "mxfp8")}
+        for every, sizes in ((2, 2), (6, None)):
+            formats = {layer: "nvfp4" if (layer + 1) % every else "mxfp8" for layer in range(layers)}
+            self.tiers(formats, alone, sizes)
+
+    def tiers(self, formats, alone, sizes):
+        with tempfile.TemporaryDirectory() as folder:
+            settings = Path(folder) / "offload.json"
+            settings.write_text(json.dumps({"slots": 8 * EXPERTS}), encoding="utf-8")
+            held = self.offload(formats, tier="device")
+            cached = self.offload(formats, tier="ram", settings=str(settings))
+        self.assertEqual((held.misses, cached.misses), ("device", "link"))
+        self.assertLess(held.stores[0].shape[1], held.stores[5].shape[1])   # no layer padded to another's size
+        geometry = cached.cache.geometry
+        self.assertEqual(len(geometry.sizes) if geometry is not None else None, sizes)
+        rng = random.Random(17)
+        for tokens in (1, 3, 40):
+            for layer, format in formats.items():
+                ids = torch.tensor([rng.sample(range(EXPERTS), 3) for _ in range(tokens)]).cuda()
+                generator = torch.Generator().manual_seed(layer)
+                x = torch.randn(tokens, HIDDEN, generator=generator).bfloat16().cuda()
+                weights = torch.rand(tokens, 3, generator=generator).cuda()
+                want = alone[format].forward(layer, x, ids, weights, prompt=long_route_call(ids, alone[format]))
+                for experts in (held, cached):
+                    got = experts.forward(layer, x, ids, weights, prompt=long_route_call(ids, experts))
+                    self.assertTrue(torch.equal(bits(got), bits(want)), (tokens, layer, format, experts.tier))
+            cached.end_step(False)
+
+
 GGUF_FORMATS = {0: ("Q8_0", "Q2_0"), 1: ("IQ2_XXS", "Q8_0")}   # each layer its own formats, as GGUF files have
 
 
@@ -824,10 +950,12 @@ class GgufOffloadTests(PluginTestCase):
         self.addCleanup(setattr, device, "headroom", device.headroom)
         device.headroom = 0
 
-    def offload(self, formats=GGUF_FORMATS, **options):
+    def offload(self, formats=GGUF_FORMATS, load=True, **options):
         experts = self.assemble(USE, {"workers": 3, "pin": False, "max_tokens": 16, **options})["experts"]
         self.addCleanup(experts.close)
         experts.begin(len(formats), EXPERTS, "gguf", HIDDEN, INTER, formats=formats)
+        if not load:
+            return experts
         generator = torch.Generator().manual_seed(9)
         self.parts = {}
         for layer, (gate_up, down) in formats.items():
@@ -912,6 +1040,39 @@ class GgufOffloadTests(PluginTestCase):
                     offloaded.end_step(False)
                 self.assertTrue(torch.equal(bits(got), bits(fits.forward(layer, x, ids, weights,
                                                                          prompt=long_route_call(ids, fits)))), (layer, tokens))
+
+    def test_layers_of_several_formats_share_a_cache_of_slots_of_several_sizes(self):
+        # Twenty-four layers in two formats, the cache too small for them all: slots of two sizes hold more experts in
+        # the same memory, and every decode row and prompt chunk has the bits of every expert on the device.
+        formats = {layer: ("IQ2_XXS", "Q2_0") if layer % 2 else ("Q8_0", "Q8_0") for layer in range(24)}
+        fits = self.offload(formats)
+        slots = 8 * EXPERTS
+        with tempfile.TemporaryDirectory() as folder:
+            settings = Path(folder) / "offload.json"
+            settings.write_text(json.dumps({"slots": slots}), encoding="utf-8")
+            stored = self.offload(formats, tier="ram", misses="link", settings=str(settings), store_dir=folder)
+            stored.open()
+            path = stored.store.path
+            stored.close()
+            offloaded = self.offload(formats, load=False, tier="ram", misses="link", settings=str(settings),
+                                     store_path=str(path))   # the store file by its name, reopened whole
+            self.assertTrue(offloaded.complete)
+            offloaded.open()
+        geometry = offloaded.cache.geometry
+        self.assertEqual(len(geometry.sizes), 2)
+        self.assertGreater(offloaded.slots, 1.2 * slots)
+        self.assertIn("slots of 2 sizes", offloaded.reasons["slot_sizes"])
+        rng = random.Random(13)
+        for turn in range(3):
+            for tokens in (1, 3, 40):
+                for layer in range(24):
+                    x, ids, weights = self.routes(rng, tokens=tokens)
+                    prompt = long_route_call(ids, offloaded)
+                    got = offloaded.forward(layer, x, ids, weights, prompt=prompt)
+                    want = fits.forward(layer, x, ids, weights, prompt=long_route_call(ids, fits))
+                    self.assertTrue(torch.equal(bits(got), bits(want)), (turn, layer, tokens))
+                offloaded.end_step(False)
+        self.assertEqual(offloaded.telemetry()["expert_offload"]["expert_cache"]["failure"], 0)
 
     def test_the_cpu_tier_computes_gguf_misses_in_the_devices_bits(self):
         # The CPU tier computes a GGUF expert in gguf-rows' declared order on the host (Core's declared_rows, the

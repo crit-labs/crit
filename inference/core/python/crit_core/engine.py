@@ -24,6 +24,7 @@ import base64
 import binascii
 from contextlib import contextmanager
 import copy
+import functools
 import json
 import os
 import re
@@ -34,7 +35,7 @@ from pathlib import Path
 
 from crit_core import clock
 from crit_core.native import NativeError, StepEngine
-from crit_core.start import Start
+from crit_core.start import Start, slowed
 from crit_core.start_record import load_files, load_sizes, start_record
 from crit_core.serving import (DRY_FIELDS, ENGINE_FACTS, EXPERT_FACTS, REQUEST_FACTS, SAMPLING, TOP_LOGPROBS,
                                PreparedPrompt, RequestRejected, ResidentChat, ScoreRows, image_parts)
@@ -707,7 +708,7 @@ class LoadContext:
         self.prepared = Prepared(self.cache, self.reads)
         # The engine's step plan: what Core decides of its steps (lanes, waiting places, spans, the release threshold)
         # and its prompt-step budgets, which Core's step engine tells each step's time.
-        self.steps = Steps(max_concurrent_requests, release_override(self.configuration), self.memory)
+        self.steps = Steps(max_concurrent_requests, release_override(self.configuration), self.memory, device)
 
     def fingerprint(self):
         """The engine fingerprint (crit_plugins.fingerprint.engine_fingerprint over this load's checkpoint and
@@ -983,6 +984,7 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         frames = list({id(part): part for part in (
             unwrap(assembly.get(slot)) for slot, chosen in assembly.use.items()
             if chosen is not None and slot != "model") if part is not None}.values())
+        frames.append(context.steps)   # (last: its clock starts beside the model's step)
         watched = {}   # the compile watch Core keeps once the engine serves (crit_plugins.compiles)
 
         def telemetry():
@@ -1096,7 +1098,7 @@ def _load(package, model, configuration, policy, *, context_tokens, speculative,
         record.keep_reads(load_files(context), context.reads.order())
 
         def keep_decisions():   # for the later starts; a start that built something measured a slower engine
-            if settles and not load["start"]["cold"]:
+            if settles and not slowed(load["start"]):
                 record.keep_decisions(policy.decisions.known())
         keep_decisions()
         # Round captures left for after the load (crit_plugins.rounds.captures "background") start now: the engine
@@ -1357,7 +1359,7 @@ class EvalEngine:
         configuration = {**read_configuration(package), **given}
         # Eval's speculative=False (plain one-token decoding on a second engine) empties the drafting slots.
         speculative = bool(context.get("speculative", True))
-        self.configuration = configuration
+        self.configuration, self._source = configuration, (package, context["model"])
         self.native = load(package, context["model"], configuration, context_tokens=context.get("context_tokens"),
                            speculative=speculative, kept=eval_kept(context["model"]))
         self.facts = self.native.info()
@@ -1390,10 +1392,113 @@ class EvalEngine:
         out = {"tokens": tokens, "rounds": decode_rounds(tokens, result, self.speculative), **request_facts(result)}
         return {**out, **engine_times(result)}
 
-    def generate(self, prompt_ids, max_new_tokens, on_tokens):
+    def generate(self, prompt_ids, max_new_tokens, on_tokens, thinking_tokens=None):
+        """thinking_tokens: the reasoning ends at that many tokens, as crit serve ends it (chat-thinking-budget-v1),
+        and the result names the reply without it (answer_tokens); a reply that does not reason is generated as
+        without one."""
+        if thinking_tokens and self.thinking_budget:
+            return self._generate_thinking(list(prompt_ids), int(max_new_tokens), on_tokens, int(thinking_tokens))
         tokens, result = self.native.generate(list(prompt_ids), int(max_new_tokens), stop_tokens=[],
                                               sampling=self.sampling, on_tokens=on_tokens)
         return self._result(tokens, result)
+
+    @property
+    def thinking_budget(self):
+        """Whether generate() ends reasoning at a budget: the package or the model's chat template names its markers."""
+        return self._thinking is not None
+
+    @functools.cached_property
+    def _thinking(self):
+        """(the model's text, its ReasoningFormat, the special tokens the reply text leaves out), None without one."""
+        from crit_core.model import open_model
+        from crit_core.serving import spelled_special_ids, template_reasoning
+        from crit_core.text import TextError, load_model_text
+        from crit_core.text.reasoning import reasoning_format as registered
+        package, model = self._source
+        try:
+            text = load_model_text(open_model(model).files, clock=None)
+        except (TextError, ValueError):   # a checkpoint without its text files: Eval's token ids need none
+            return None
+        found = reasoning_format(package, self.configuration) or template_reasoning(text)
+        if found is None:
+            return None
+        found = registered(found)
+        kept = spelled_special_ids(text, (found.opening, found.closing, *found.headers))
+        return text, found, set(text.tokenizer.special_ids) - kept
+
+    def _generate_thinking(self, ids, count, on_tokens, budget):
+        """A reply whose reasoning ends after `budget` tokens: the format's closing marker is written there and the
+        engine goes on from the prompt and everything so far. A reply that opens its reasoning itself, instead of its
+        prompt, shows that only in its first tokens: it is generated again, up to the budget."""
+        from crit_core.serving import continued_timing
+        from crit_core.text import MarkerDecoder, ReasoningSplitter
+        from crit_core.text.markers import prompt_ends_with
+        from crit_plugins.prompt_cache import KEEP
+        text, thinking, dropped = self._thinking
+        tokenizer, generate = text.tokenizer, functools.partial(self.native.generate, stop_tokens=[],
+                                                                sampling=self.sampling)
+
+        def reader():
+            """The splitter of a reply to `ids`, and what gives it a token."""
+            splitter = ReasoningSplitter(thinking, tokenizer=tokenizer)
+            stream = MarkerDecoder(tokenizer, markers={v: k for k, v in splitter.token_ids.items()},
+                                   stream=text.text_stream(ids, skip_special_tokens=False))
+
+            def push(token):
+                if token not in dropped:
+                    for part in stream.push([token]):
+                        splitter.push(part)
+            return splitter, push
+        splitter, push = reader()
+        if prompt_ends_with(tokenizer, ids, thinking.opening, splitter.token_ids):
+            splitter.state = "reasoning"
+        else:
+            held = []
+
+            def watch(new):   # delivered once they are known to be no reasoning
+                held.extend(new)
+                for token in new:
+                    if splitter.state == "start":
+                        push(token)
+                if splitter.state not in ("start", "reasoning"):
+                    on_tokens(list(held))
+                    held.clear()
+            tokens, result = generate(ids, count, on_tokens=watch, cancelled=lambda: splitter.state == "reasoning")
+            if splitter.state != "reasoning":
+                if held:
+                    on_tokens(held)
+                return self._result(tokens, result)
+            splitter, push = reader()
+        stops, tokens, answer, results, reasoned = set(self.facts.get("stop_tokens") or ()), [], [], [], 0
+        ended = False   # a stop token inside the reasoning ends the reply: it gave no answer
+
+        def take(new):
+            nonlocal reasoned, ended
+            for token in new:
+                before = splitter.state
+                reasoned += before == "reasoning"
+                ended = ended or (before == "reasoning" and token in stops)
+                push(token)
+                if before != "reasoning" and splitter.state in ("after", "text") and not ended:
+                    answer.append(token)
+            tokens.extend(new)
+            on_tokens(list(new))
+        while len(tokens) < count:
+            inside = splitter.state in ("start", "reasoning")
+            if inside and reasoned >= budget:
+                closing = splitter.token_ids.get(thinking.closing)
+                take(([closing] if closing is not None else tokenizer.encode(
+                    thinking.closing, add_special_tokens=False))[:count - len(tokens)])
+                if splitter.state in ("start", "reasoning"):   # no room for the marker
+                    break
+                continue
+            left = count - len(tokens)
+            results.append(generate(ids + tokens, min(left, budget - reasoned) if inside else left, on_tokens=take,
+                                    prompt_cache=True if results else KEEP)[1])
+        timing = results[0]["timing"] if len(results) == 1 else continued_timing([r["timing"] for r in results],
+                                                                                 len(tokens))
+        rounds = sum(int(r["timing"].get("decode_steps") or 0) for r in results)
+        return {"tokens": tokens, "answer_tokens": answer, "rounds": rounds, **engine_times({"timing": timing})}
 
     def _generate_sampled(self, prompt_ids, max_new_tokens, on_tokens, sampling, logprobs=None):
         """A sampled request; with logprobs n, the emitted token's log-probability and n alternatives per token.

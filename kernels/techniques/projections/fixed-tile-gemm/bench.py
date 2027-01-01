@@ -73,7 +73,7 @@ class Mm:
 
 
 class MmSplit(Mm):
-    """mm_split on the same operands (structure mm-split: K split over programs, not row invariant)."""
+    """mm_split on the same operands (structure mm-split: K split over programs)."""
     structure = "mm-split"
 
     def run(self, module, s):
@@ -103,7 +103,7 @@ class CudaMm(Mm):
 
 
 class CudaMmSplit(CudaMm):
-    """mm_cuda_split on the same operands (structure cuda-mm-split: K split over CTAs, not row invariant)."""
+    """mm_cuda_split on the same operands (structure cuda-mm-split: K split over CTAs)."""
     structure = "cuda-mm-split"
 
     def valid(self, knobs):

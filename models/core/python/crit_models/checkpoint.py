@@ -85,7 +85,12 @@ class CheckpointView:
     @property
     def draft_layers(self):
         """The draft (MTP, next-n) layers the config declares, 0 where none (config_keys.json draft_layers)."""
-        return int(next((self.config.get(k) for k in DRAFT_LAYER_KEYS if self.config.get(k)), 0) or 0)
+        for key in DRAFT_LAYER_KEYS:
+            section, _, name = key.rpartition(".")
+            found = (self.config.get(section) or {}).get(name) if section else self.config.get(name)
+            if found:
+                return int(found)
+        return 0
 
     @property
     def activation(self):
@@ -107,9 +112,8 @@ class CheckpointView:
 
     @property
     def expert_width(self):
-        """An expert's MLP width (crit_models.config's MoeConfig), None where the config routes none."""
-        moe = self.config.moe
-        return (moe.moe_intermediate_size if moe is not None else None) or None
+        """An expert's MLP width (crit_models.config's Architecture), None where the config routes none."""
+        return self.config.expert_width()
 
     # -- the names ----------------------------------------------------------------------------------------------------
     @property
@@ -125,9 +129,10 @@ class CheckpointView:
 
     def decoder_prefix(self, anchor=ANCHOR):
         """The decoder's tensor prefix ("model.", "model.language_model.", "backbone.", ""): of the prefixes under
-        which layer 0's `anchor` tensor is stored, outside the draft prefixes, the one whose layers holding `anchor`
-        are as many as the config's decoder layers (a vision tower's encoder layers are as many as its own config
-        says), else the one with the most such layers, the shortest among equals. ValueError where none is."""
+        which layer 0's `anchor` tensor is stored, outside the draft prefixes, the one whose layers are as many as the
+        config's decoder layers (a vision tower's encoder layers are as many as its own config says), else the one
+        with the most layers, the shortest among equals. The highest layer index stored counts them: a hybrid's layers
+        of another kind need not hold `anchor`, nor any tensor under the prefix. ValueError where none is."""
         tail = LAYER_ZERO + anchor
         found = {name[:-len(tail)] for name in self.stored if name.endswith(tail) and not self._drafted(name)}
         if not found:
@@ -135,12 +140,13 @@ class CheckpointView:
                              f"prefixes {list(self.draft_prefixes)}")
         if len(found) == 1:
             return found.pop()
-        counts = {prefix: 0 for prefix in found}
-        for prefix in found:
-            index = 0
-            while f"{prefix}layers.{index}.{anchor}" in self.stored:
-                index += 1
-            counts[prefix] = index
+        held = {prefix: set() for prefix in found}
+        for name in self.stored:
+            for prefix in found:
+                index = name[len(prefix) + len("layers."):].split(".", 1)[0] if name.startswith(prefix + "layers.") else ""
+                if index.isdigit():
+                    held[prefix].add(int(index))
+        counts = {prefix: max(at) + 1 for prefix, at in held.items()}
         layers = self.layers
         return min(found, key=lambda prefix: (counts[prefix] != layers, -counts[prefix], len(prefix), prefix))
 

@@ -559,7 +559,8 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         self.store.append(self.run_id, candidate["candidate_id"], "benchmark", data)
         self.store.seal(self.run_id, candidate["candidate_id"], "completed")
         self.assertTrue(self.store.select(self.run_id, candidate["candidate_id"])["state"]["target_satisfied"])
-        result = self.store.stop(self.run_id, "satisfied", critique="Bounded synthetic whole-engine critique", opportunities=[], cleanup="settled")
+        result = self.store.stop(self.run_id, "satisfied", critique="Bounded synthetic whole-engine critique", opportunities=[], cleanup="settled",
+                                 untested=self.untested())
         self.assertEqual(result["state"]["stopping_reason"], "satisfied")
 
     def test_voluntary_stop_requires_an_account_of_every_kpi(self):
@@ -590,7 +591,8 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         kept = self.directory / ".plugin-cache" / "expert-offload" / "experts-0.bin"   # what its engines kept
         kept.parent.mkdir(parents=True)
         kept.write_bytes(b"store")
-        result = self.store.stop(self.run_id, "search_exhausted", critique="critique", headroom=account)
+        result = self.store.stop(self.run_id, "search_exhausted", critique="critique", headroom=account,
+                                 untested=self.untested())
         self.assertEqual(result["state"]["stopping_reason"], "search_exhausted")
         self.assertFalse((self.directory / ".plugin-cache").exists())   # a stopped run keeps no rebuildable files
 
@@ -614,7 +616,8 @@ class RunRecordTests(RunFixture, unittest.TestCase):
         second = self.on_ladder(self.candidate(parent_candidate_id=first))
         with self.assertRaisesRegex(ValueError, "candidate budget \\(2 candidates on the candidate ladder\\) is used"):
             self.candidate(parent_candidate_id=second)
-        self.store.stop(self.run_id, "budget_exhausted", critique="critique", headroom=headroom)
+        self.store.stop(self.run_id, "budget_exhausted", critique="critique", headroom=headroom,
+                        untested=self.untested())
         result = self.store.resume(self.run_id, attempt_limit=8, external_cleanup_confirmed=True, candidates=4)
         self.assertEqual(result["segment"]["limits"]["candidate_budget"], 4)
         self.assertIsNotNone(self.candidate(parent_candidate_id=second))

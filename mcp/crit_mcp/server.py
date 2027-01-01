@@ -44,7 +44,7 @@ from .tools import FAMILIES, defaults_for, tools
 GUIDES = ("AGENTS.md", "docs/IMPROVING_ENGINES.md", "docs/TECHNIQUES.md", "docs/BUILDING_ENGINES.md",
           "docs/RUN_RECORDS.md", "docs/PLUGINS.md", "docs/ROUTES.md", "docs/SERVING.md",
           "docs/CONTRIBUTION_CRITERIA.md", "docs/CONTRIBUTING.md", "docs/SYSTEMS.md", "cli/README.md",
-          "inference/README.md", "kernels/README.md", "smoke/README.md", "mcp/README.md")
+          "inference/README.md", "kernels/README.md", "smoke/README.md", "mcp/README.md", "settings.example.toml")
 # Characters of a command's output and errors a result carries; the rest stays in the job's logs.
 OUTPUT_CHARACTERS = 60000
 ERROR_CHARACTERS = 8000
@@ -144,7 +144,8 @@ class Server:
             path = self.guide(guide)
             if path:
                 app.add_resource(FileResource(uri="crit://" + guide, name=guide, title=guide, path=path.resolve(),
-                                              mime_type="text/markdown", encoding="utf-8"))
+                                              mime_type="application/toml" if guide.endswith(".toml") else "text/markdown",
+                                              encoding="utf-8"))
         return app
 
     def command_tool(self, tool):

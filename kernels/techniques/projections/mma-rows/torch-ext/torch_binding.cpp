@@ -17,6 +17,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("step_values(int weights) -> int");
   ops.def("fp4_mma(Tensor like) -> bool");
   ops.def("fp8_mma(Tensor like) -> bool");
+  ops.def("fp8_pair(Tensor like) -> bool");
   ops.def("scratch_bytes(int rows, int k, int acts) -> int");
   ops.def(
       "mm_prompt(Tensor x, Tensor w, Tensor? scales, Tensor? row_scale, int weights, int acts, float input_scale, "
@@ -33,6 +34,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("step_values", &step_values);
   ops.impl("fp4_mma", torch::kCUDA, &fp4_mma);
   ops.impl("fp8_mma", torch::kCUDA, &fp8_mma);
+  ops.impl("fp8_pair", torch::kCUDA, &fp8_pair);
   ops.impl("scratch_bytes", &scratch_bytes);
   ops.impl("mm_prompt", torch::kCUDA, &mm_prompt);
   ops.impl("prompt_ctas", &prompt_ctas);

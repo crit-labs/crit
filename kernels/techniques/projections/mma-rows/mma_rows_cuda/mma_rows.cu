@@ -1,7 +1,7 @@
 // The activations' quantizers and the row tile's dispatch (mma_rows.h): the tile's kernels and launches are row_tile.cuh's,
-// compiled an arithmetic and weight format a file (fp8_mma.cu, fp4_mma.cu, tile_formats.h's).
+// compiled an arithmetic and weight format a file (fp8_mma.cu, code_tile.cuh's, tile_formats.h's).
 #include "mma_rows.h"
-#include "fp4_mma.h"
+#include "code_mma.h"
 #include "fp8_mma.h"
 #include "tile_parts.cuh"
 #include "tile_formats.h"
@@ -99,7 +99,6 @@ __global__ void __launch_bounds__(256) nvfp4_codes_kernel(const __nv_bfloat16* _
 // CTA's threads. The row's largest |value| gives its input scale g = 6 * 448 / largest (the largest block scale E4M3
 // has), and row_scale[row] = 1 / g, which the row's products are multiplied by. A row holding a NaN or an infinity
 // gets a NaN one.
-constexpr float kRcp2688 = 1.0f / (6.0f * 448.0f);
 __global__ void __launch_bounds__(kRowThreads) nvfp4_rows_kernel(const __nv_bfloat16* __restrict__ x, int64_t ldx,
                                                                  int M, int K, uint8_t* __restrict__ codes,
                                                                  uint8_t* __restrict__ scales,
@@ -135,6 +134,39 @@ __global__ void __launch_bounds__(kRowThreads) nvfp4_rows_kernel(const __nv_bflo
   if (threadIdx.x == 0) row_scale[row] = finite ? g_rcp : __int_as_float(0x7fc00000);
 }
 
+// Rows as pairs (kActNvfp4Pair, kActFp8Pair), one CTA a row: its two code rows one after the other, their block scales
+// (NVFP4, in the blocked layout of 2 M rows) and its scale.
+template <int WF>
+__global__ void __launch_bounds__(kRowThreads) pair_rows_kernel(const __nv_bfloat16* __restrict__ x, int64_t ldx, int K,
+                                                                uint8_t* __restrict__ codes,
+                                                                uint8_t* __restrict__ blocks,
+                                                                float* __restrict__ scale) {
+  __shared__ float row_scale[1], inverse[1];
+  if (threadIdx.x == 0) row_scale[0] = 0.f;
+  __syncthreads();
+  griddep_start();
+  const int row = blockIdx.x, words = WF == kFp8 ? 2 : 1;   // of a chunk of 8 values
+  uint32_t* const out = reinterpret_cast<uint32_t*>(codes) + (size_t)row * 2 * (K >> 3) * words;
+  quantize_rows(x + (size_t)row * ldx, ldx, 1, K, row_scale, inverse, pair_row_scale<WF>,
+                [&](int, int i, const uint4& v, float s, float r) {
+                  const PairCodes<WF> pair = pair_codes<WF>(v, s, r);
+                  if (i < 0) return;
+#pragma unroll
+                  for (int term = 0; term < 2; ++term) {
+                    uint32_t* const at = out + (term * (K >> 3) + i) * words;
+                    if constexpr (WF == kFp8) {
+                      *reinterpret_cast<uint2*>(at) = make_uint2(pair.code[term][0], pair.code[term][1]);
+                    } else {
+                      *at = pair.code[term][0];
+                      if (!(i & 1))
+                        blocks[scale_offset(2 * row + term, i >> 1, 0, (K / 16 + 3) / 4)] =
+                            static_cast<uint8_t>(pair.scale[term]);
+                    }
+                  }
+                });
+  if (threadIdx.x == 0) scale[row] = row_scale[0];
+}
+
 bool valid(const Problem& p) {
   return p.M >= 1 && p.M <= kMaxRows && p.K >= kStep && p.K % kStep == 0 && p.N >= 1 && p.splits >= 1 &&
          p.splits <= kMaxSplits && p.parts >= 1 && p.parts <= kMaxParts && p.N % p.parts == 0 &&
@@ -144,11 +176,12 @@ bool valid(const Problem& p) {
 // A call on the arithmetic of its activations, for the weight formats the build compiled (crit_formats.h).
 cudaError_t dispatch(const Problem& p, cudaStream_t stream) {
 #if CRIT_FORMAT_nvfp4
-  if (p.weights == kNvfp4 && p.acts == kActNvfp4Mma) return decode_fp4_mma(p, stream);
+  if (p.weights == kNvfp4 && (p.acts == kActNvfp4Mma || p.acts == kActNvfp4Pair)) return decode_fp4_mma(p, stream);
   if (p.weights == kNvfp4 && (p.acts == kActBf16 || p.acts == kActNvfp4)) return decode_nvfp4(p, stream);
 #endif
 #if CRIT_FORMAT_fp8
   if (p.weights == kFp8 && p.acts == kActFp8Mma) return decode_fp8_mma(p, stream);
+  if (p.weights == kFp8 && p.acts == kActFp8Pair) return decode_fp8_pair(p, stream);
   if (p.weights == kFp8 && (p.acts == kActBf16 || p.acts == kActFp8Rows)) return decode_fp8(p, stream);
 #endif
 #if CRIT_FORMAT_mxfp8
@@ -167,6 +200,7 @@ cudaError_t dispatch(const Problem& p, cudaStream_t stream) {
 
 bool fp8_mma() { return (crit::kcore::instructions() & crit::kcore::kFp8Mma) != 0; }
 bool fp4_mma() { return (crit::kcore::instructions() & crit::kcore::kBlockScaledMma) != 0; }
+bool fp8_pair() { return fp8_mma() && fp4_mma(); }
 
 cudaError_t prepass(Problem& p, cudaStream_t stream) {
   if (p.acts == kActBf16) return cudaSuccess;
@@ -181,6 +215,15 @@ cudaError_t prepass(Problem& p, cudaStream_t stream) {
     e = enqueue_quantize_nvfp4(x, p.ldx, p.M, p.K, p.input_scale, p.input_rcp, p.scratch, blocks, stream, false);
     p.act_blocks = blocks;
     ldx = p.K / 2;
+  } else if (terms_of(p.acts) == 2) {
+    const size_t row_bytes = (size_t)p.K * 2 / (p.acts == kActNvfp4Pair ? 2 : 1), codes = (p.M * row_bytes + 15) / 16 * 16;
+    std::uint8_t* blocks = p.scratch + codes;
+    float* scales = reinterpret_cast<float*>(p.scratch + scratch_bytes(p.M, p.K, p.acts) - (size_t)p.M * 4);
+    e = launch_kernel(p.acts == kActNvfp4Pair ? pair_rows_kernel<kNvfp4> : pair_rows_kernel<kFp8>, dim3(p.M),
+                      dim3(kRowThreads), stream, x, p.ldx, p.K, p.scratch, blocks, scales);
+    p.act_blocks = p.acts == kActNvfp4Pair ? blocks : nullptr;
+    p.act_scale = scales;
+    ldx = (int64_t)row_bytes;
   } else if (fp8) {
     const size_t row_bytes = (size_t)p.K * (p.acts == kActFp8Rows ? 2 : 1);
     float* scales = reinterpret_cast<float*>(p.scratch + (p.M * row_bytes + 15) / 16 * 16);
@@ -206,11 +249,12 @@ cudaError_t enqueue(const Problem& p, cudaStream_t stream) {
 bool owns_rows(const Problem& p) {
   if (!valid(p)) return false;
 #if CRIT_FORMAT_nvfp4
-  if (p.weights == kNvfp4 && p.acts == kActNvfp4Mma) return owns_fp4_mma(p);
+  if (p.weights == kNvfp4 && (p.acts == kActNvfp4Mma || p.acts == kActNvfp4Pair)) return owns_fp4_mma(p);
   if (p.weights == kNvfp4 && p.acts == kActNvfp4) return owns_nvfp4(p);
 #endif
 #if CRIT_FORMAT_fp8
   if (p.weights == kFp8 && p.acts == kActFp8Mma) return owns_fp8_mma(p);
+  if (p.weights == kFp8 && p.acts == kActFp8Pair) return owns_fp8_pair(p);
   if (p.weights == kFp8 && p.acts == kActFp8Rows) return owns_fp8(p);
 #endif
   return false;

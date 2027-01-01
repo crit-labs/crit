@@ -131,9 +131,32 @@ def test_a_stack_in_slots_with_other_bytes_reads_as_the_contiguous_stack(fmt):
     for e in range(experts):
         assert torch.equal(gr.dequantize(gr.GgufMatrix(strided, fmt, k), torch.float32, expert=e),
                            gr.dequantize(plain, torch.float32, expert=e))
-    with pytest.raises(RuntimeError, match="do not overlap"):
-        gr.gemv(x, gr.GgufMatrix(slots.view(-1).as_strided((experts, n, raw.shape[2]), (8, raw.shape[2], 1)), fmt,
-                                 k), ids)
+
+
+@pytest.mark.parametrize("fmt", [8, 16, 20, 22, 29, 42])
+def test_experts_named_by_where_they_lie_read_as_the_contiguous_stack(fmt):
+    # Slots of several sizes in one memory: a stride shorter than an expert, its number the strides to its first row.
+    n, k, experts = 24, 512, 5
+    raw = blocks(fmt, n, k, seed=fmt + 4, experts=experts)
+    size, unit = raw.shape[1] * raw.shape[2], 64
+    places, at = [], 0
+    for e in range(experts):   # each expert after other bytes, more after some than others
+        places.append(at // unit + 1 + e % 3)
+        at = (places[-1] + 1) * unit + size
+    memory = torch.randint(0, 256, (at // unit * unit + unit,), dtype=torch.uint8, device=dev)
+    for e, place in enumerate(places):
+        memory[place * unit:place * unit + size] = torch.from_numpy(raw[e].reshape(-1)).to(dev)
+    rows = (memory.numel() - size) // unit + 1
+    stack = gr.GgufMatrix(memory.as_strided((rows, n, raw.shape[2]), (unit, raw.shape[2], 1)), fmt, k)
+    plain = gr.GgufMatrix(torch.from_numpy(raw).to(dev), fmt, k)
+    order = [4, 0, 2, 2, 1, 3]
+    ids = torch.tensor(order, dtype=torch.int32, device=dev)
+    lie = torch.tensor([places[e] for e in order], dtype=torch.int32, device=dev)
+    x = activations(6, k, dev)
+    assert torch.equal(gr.gemv(x, stack, lie), gr.gemv(x, plain, ids)), NAMES[fmt]
+    used, counts = [0, 1, 3, 4], [2, 1, 1, 2]
+    assert torch.equal(gr.gemm_experts(x, stack, [places[e] for e in used], counts),
+                       gr.gemm_experts(x, plain, used, counts)), NAMES[fmt]
 
 
 def test_a_nan_reaches_its_rows_outputs_and_no_others():

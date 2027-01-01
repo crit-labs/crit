@@ -99,10 +99,10 @@ class BlockAttention:
         return row_sum((p[..., None] * stacked[:, None]).transpose(-1, -2))          # summed over the n + 1
 
     def _norm(self, x, weight, dtype):
-        x = x.float()
-        return self.m.norms.rms_norm(x if x.is_contiguous() else x.contiguous(), weight, self.m.eps, out_dtype=dtype)
+        return self.m.norms.rms_norm(x.float(), weight, self.m.eps, out_dtype=dtype)   # rows at any stride
 
     def _layer(self, layer, source, h, blocks, join, ctx):
+        """(the row after the layer, the summaries after it: with h's where the layer starts a block)."""
         torch = self.m.torch
         attention, ffn, norms, post = layer.res
         dtype = h.dtype
@@ -135,8 +135,8 @@ class BlockAttention:
         y = layer.ffn.forward(self._norm(x, post, dtype), ctx)
         y = layer.mixer.post_convolution("ffn", y, ctx)
         if quick:
-            return self.ops.scaled_add(r, y, 1.0, dtype)
-        return (r + y.float()).to(dtype)
+            return self.ops.scaled_add(r, y, 1.0, dtype), blocks
+        return (r + y.float()).to(dtype), blocks
 
     def begin(self, layers, x, ctx):
         """(h, summaries) before layer 0."""
@@ -153,11 +153,7 @@ class BlockAttention:
 
     def advance(self, layers, i, state, ctx, join=None):
         h, blocks = state
-        source = self.m.sources[i]
-        out = self._layer(layers[i], source, h, blocks, join, ctx)
-        if source % self.size == 0:
-            blocks = self.m.torch.cat([blocks, h[:, None, :]], dim=1)
-        return out, blocks
+        return self._layer(layers[i], self.m.sources[i], h, blocks, join, ctx)
 
     def end(self, layers, state, ctx):
         h, blocks = state

@@ -38,6 +38,11 @@ class SwitchCheckTests(ServeFixture, unittest.TestCase):
                 switch.switch_check(self.store, self.run_id, prompt="reply:x", log=lambda line: None)
         self.assertFalse(read_json(self.directory / "work" / "switch-check.json")["same_reply"])
 
+    def test_a_reply_that_is_all_reasoning_is_compared_by_it(self):
+        self.assertEqual(switch._text({"content": "", "reasoning_content": "rivers"}), "rivers")
+        self.assertEqual(switch._text({"content": "Rhine", "reasoning_content": "rivers: "}), "rivers: Rhine")
+        self.assertEqual(switch._text({"content": None}), "")
+
     def test_the_pair_is_the_selected_candidate_and_another_sealed_one(self):
         view = self.store.get(self.run_id)
         self.assertEqual(switch.sealed_pair(view), (self.a, self.b))

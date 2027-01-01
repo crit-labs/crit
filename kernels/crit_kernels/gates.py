@@ -656,9 +656,15 @@ class _ChunkMixes(_RunningSum):
 
 
 class _Atomic(_RowSum):
-    """Row sums by atomic adds in an order that changes from call to call: fails repeat."""
+    """Row sums by atomic adds in an order that changes from call to call: fails repeat. Its terms are positive, so no
+    sum cancels to near zero, where the order's rounding alone would pass check's tolerance and fail edges too."""
     structure = "control-atomic"
     K = 1 << 16
+
+    def inputs(self, shape, rows, device):
+        s = _RowSum.inputs(self, shape, rows, device)
+        s["x"].abs_()
+        return s
 
     def run(self, module, s):
         import torch

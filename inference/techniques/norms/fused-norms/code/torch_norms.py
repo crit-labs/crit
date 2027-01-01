@@ -215,9 +215,11 @@ def gelu_mul(x, up=None, layout="halves", approximate="none", out_dtype=None, ou
     return _deliver(y.to(out_dtype or x.dtype), out)
 
 
-def relu_square(x, out_dtype=None, out=None):
-    """relu(x) ** 2 element by element in FP32 (an ungated MLP's activation)."""
-    y = _torch().relu(x.float())
+def relu_square(x, out_dtype=None, out=None, cap=0.0):
+    """relu(x) ** 2 element by element in FP32 (an ungated MLP's activation); with a cap above 0 x is softly capped
+    first: cap * tanh(x / cap)."""
+    torch = _torch()
+    y = torch.relu(cap * torch.tanh(x.float() / cap) if cap else x.float())
     return _deliver((y * y).to(out_dtype or x.dtype), out)
 
 
@@ -275,19 +277,22 @@ def stream_sum(x, gate=None, activation="none", scale=1.0, out_dtype=None, out=N
     return _deliver(total.to(out_dtype or x.dtype), out)
 
 
-def stream_add(streams, x, weights=None):
-    """streams[t][s] += weights[t][s] * x[t] for every stream, in place (weights [tokens][streams] or None for 1)."""
+def stream_add(streams, x, weights=None, keep=None):
+    """streams[t][s] += weights[t][s] * x[t] for every stream, in place (weights [tokens][streams] or None for 1); keep
+    [tokens][streams]: the streams times it first."""
     if streams.dim() != 3 or tuple(x.shape) != (streams.shape[0], streams.shape[2]):
         raise ValueError(f"streams [tokens][streams][dim] and x [tokens][dim], not {tuple(streams.shape)} and "
                          f"{tuple(x.shape)}")
-    if weights is not None and tuple(weights.shape) != tuple(streams.shape[:2]):
-        raise ValueError(f"weights of shape {tuple(weights.shape)}: one per token and stream")
+    for name, factors in (("weights", weights), ("keep", keep)):
+        if factors is not None and tuple(factors.shape) != tuple(streams.shape[:2]):
+            raise ValueError(f"{name} of shape {tuple(factors.shape)}: one per token and stream")
     add = x.float()[:, None, :]
     if weights is not None:
         add = add * weights.float()[:, :, None]
     else:
         add = add.expand(streams.shape)
-    streams.copy_(streams.float() + add)
+    kept = streams.float() if keep is None else streams.float() * keep.float()[:, :, None]
+    streams.copy_(kept + add)
     return streams
 
 

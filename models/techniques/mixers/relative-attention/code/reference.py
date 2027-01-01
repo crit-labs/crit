@@ -1,5 +1,5 @@
 """relative-attention's row operations in float64: the references of its operations (operations.json), which crit's
-kernel row-ops (structures head-clip, small-product, sink-gate, scaled-add) is held to. The roundings to BF16 that
+kernel row-ops (structures head-clip, small-product, sink-gate, scaled-add, tap-join) is held to. The roundings to BF16 that
 the operations name are part of them; everything else is exact arithmetic on the inputs as given."""
 import torch
 
@@ -32,3 +32,13 @@ def sink_gate(a, lse, sink, gate):
 def scaled_add(y, x, scale):
     """(y + x) * scale."""
     return (y.double() + x.double()) * scale
+
+
+def tap_join(back, own, static, x, scale):
+    """[t][C]: (the sum over the taps k of back [t][taps][C] * (static [taps][C] + own [t][heads][taps], a head's tap
+    for each of its C / heads channels) + x [t][C]) * scale; back and own flat after the token."""
+    taps, channels = static.shape
+    own = own.double().reshape(x.shape[0], -1, taps).transpose(1, 2)                      # [t][taps][heads]
+    own = own.repeat_interleave(channels // own.shape[2], dim=2)
+    back = back.double().reshape(x.shape[0], taps, channels)
+    return ((back * (static.double() + own)).sum(1) + x.double()) * scale

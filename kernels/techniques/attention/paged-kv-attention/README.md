@@ -102,12 +102,19 @@ and the caller keeps the 16-bit chunk beside it. The arithmetic, its FP64 host f
 attention-state's `code/low_precision.py` (`prompt_attention`); the contract's variants `int8-qk`,
 `int8-qk-fp8-pv`, `fp4-qk-fp8-pv` and `fp8-qk-fp8-pv` bound its error against exact attention (crit_kernels.contracts).
 
-`qk="fp8"` (with `pv="fp8"`, groups of 64) is structure `cuda-low-prefill` (`cuda_low.cu`), the fast form over `fp8` and
-`fp8:row` pages with 64- or 128-wide heads and BF16 queries. The tensor cores multiply the E4M3 keys and values as the
+`qk="fp8"` (with `pv="fp8"`, groups of 64, or of 32 past 128-wide heads: `low_group()`) is structure `cuda-low-prefill` (`cuda_low.cu`), the fast form over `fp8` and
+`fp8:row` pages with 64-, 128- or 256-wide heads and BF16 queries. The tensor cores multiply the E4M3 keys and values as the
 pages store them, so nothing is converted or quantized again in a tile. A query takes two E4M3 terms (its value and what
 the first rounding leaves), and a group's probabilities are relative to the row's largest score of that group, so a
-group far below the maximum keeps its precision. It reads every position from the pages: a call with fresh rows is
-refused. Its times beside `prefill(flash="cuda")`
+group far below the maximum keeps its precision. `qk="fp8x1"` takes the first term alone, a third
+fewer products, in groups of 64 at every width. It reads every position from the pages: a call with fresh rows is
+refused. GPUs with block-scaled FP8 tensor cores (compute capability 10.0 on) multiply through them, at scale one: the
+same bits. Past 128-wide heads two warps of an `fp8` tile share a row, each with half of a block's positions and half of
+the value columns. A block's keys and values cross the L2 cache once a program, which is most of a deep chunk's time, so
+a program there holds as many rows as its registers allow (128; 64 for `fp8` past 128-wide heads). A program reads at most `LOW_RANGE` (32,768) positions, so a deep chunk keeps every SM busy to its end, and a
+second launch folds the ranges' states in order; those states take `low_floats()` floats a token from `workspace` (the
+caller's, or the module's), and a chunk the workspace does not hold whole runs in several launches with the same bits.
+Its times beside `prefill(flash="cuda")`
 and `low-prefill`: [the page](TECHNIQUE.md#what-was-measured).
 
 ### `flash=True`: the Triton flash structures
@@ -154,7 +161,7 @@ window, packed, fused or split, whatever the rows beside it, the warps or the ti
 | Window | `attend` | The staged merge (`cw_merge2`): one program a column's query head, its splits' outputs streamed through shared memory in batches of 32 (16 where its programs outnumber the SMs) |
 | Fused, ring | `fused=True` | The same programs with no partials: each writes its state into a ring of two groups of slots its tile owns, and the next group's programs fold it. The workspace follows the tiles, not the row's length (`FUSED_GROUP` splits a group at most, fewer past `FUSED_WORKSPACE` bytes) |
 | Fused, as a window launch | A fused launch whose partials fit `FUSED_PARTIALS` bytes, with no `offsets` and no caller workspace (0 keeps the ring) | The staged merge, spread over the GPU |
-| Fused, serial | A fused launch whose tiles fill the GPU by themselves (`FUSED_SERIAL`, 125 percent of the programs the device holds at once; cuda-fused's knob `SERIAL`) | One program a tile walks its row's splits in turn: no partials, ring or sync words, the keys and values read once a tile. A step's prompt rows in the decode's reduction are such launches: the exact prompt path |
+| Fused, serial | A fused launch whose tiles fill the GPU by themselves (`FUSED_SERIAL`, 125 percent of the programs the device holds at once, 100 for a chain; cuda-fused's knob `SERIAL`) | One program a tile walks its row's splits in turn: no partials, ring or sync words, the keys and values read once a tile. Past `SERIAL_SEGMENT` (8,192) positions a chain of programs does, that many positions each, handing the tile's running state on, so the GPU stays full where the tiles are no multiple of the programs it holds. Over 8-bit pages with more than 128 value columns two warps share a row group, so the running outputs stay in registers. A step's prompt rows in the decode's reduction are such launches: the exact prompt path |
 
 Every form gives the same bits.
 
@@ -306,7 +313,7 @@ its row counts can read, so a prompt chunk of another length compiles nothing.
 | `flash-fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `STAGES` as `flash-window`'s, `VSPLIT` (0: two from 128 value columns, else one); the tile, block and chunk `flash-window`'s |
 | `flash-prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_M`, `BLOCK_N` (0: 32), `WARPS` (0: four), `STAGES` (0: one past 128-wide heads, two up to them), `SPLITS` (0: about two programs an SM); `exactness: repeatable` |
 | `cuda-window` | D, DV, HQ, HKV, PAGE, KIND | columns | `CHUNK` (0: the GPU's rule, below), `BLOCK_N` (0: 16 over 16-bit pages, 32 over 8-bit pages): order knobs; `WARPS` (row groups of 16 rows; 0: the rule's tile shape, below), `STAGES` (0: one over 16-bit pages and 8-bit pages read in registers, keys and values in buffers of their own; two over 8-bit pages), `VWARPS` (warps a row group; 0: the rule's), `CONVERT` (8-bit pages; 0: in registers, 1: a shared 16-bit block), `RAMP` (1; an order knob, below) |
-| `cuda-fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS`, `STAGES`, `VWARPS`, `CONVERT` as `cuda-window`'s, `VSPLIT` (0: one), `SERIAL` (0: 125, the percent of the programs the device holds at once from which a launch's tiles take the serial form); the block and chunk `cuda-window`'s |
+| `cuda-fused` | D, DV, HQ, HKV, PAGE, KIND | columns | `WARPS`, `STAGES`, `VWARPS`, `CONVERT` as `cuda-window`'s, `VSPLIT` (0: one), `SERIAL` (0: 125, or 100 past 8,192 positions, the percent of the programs the device holds at once from which a launch's tiles take the serial form); the block and chunk `cuda-window`'s |
 | `cuda-prefill` | D, HQ, HKV, PAGE, KIND, INT8 | chunk tokens | `BLOCK_N` (0: 32), `WARPS` (0: four), `STAGES` (0: two), `SPLITS` (0: about two programs an SM); `exactness: repeatable` |
 | `low-prefill` | D, HQ, HKV, PAGE, KIND, QK, PV, GROUP | chunk tokens | `BLOCK_M` (64 rows: tokens times query heads), `WARPS` (4): order knobs (one value a shape for every chunk length: a group's mean and a row's sums may follow the tile's layout); `STAGES` (0: two) |
 | `cuda-low-prefill` | D, HQ, HKV, PAGE, KIND | chunk tokens | `WARPS` (0: four), `STAGES` (0: two): speed only |
@@ -424,11 +431,15 @@ cache geometries (geometric mean of 92 cases; the worst 1.18x, one row of 1K-4K 
 | 24 / 2 x 256, BF16 | 1 x 512 @ 0 | 91 (ring) | |
 | 24 / 2 x 256, BF16 | 1 x 2,048 @ 1,024 | 1,190 (serial) | 654 |
 | 24 / 2 x 256, BF16 | 1 x 8,192 @ 0 | 7,361 (serial) | 4,281 |
-| 24 / 2 x 256, FP8 | 1 x 2,048 @ 1,024 | 1,637 (serial) | 767 |
+| 24 / 2 x 256, FP8 | 1 x 2,048 @ 1,024 | 1,170 (serial) | 767 |
+| 24 / 2 x 256, BF16 | 1 x 2,048 @ 100,000 | 36,600 (chain) | |
+| 24 / 4 x 256, FP8 | 1 x 512 @ 198,464 | 20,900 (chain) | |
+| 24 / 4 x 256, FP8 | 1 x 1,024 @ 197,952 | 41,000 (chain) | |
+| 24 / 8 x 128, FP8 | 1 x 1,024 @ 100,000 | 8,370 (chain) | |
 | 56 / 8 x 128, INT8 | 1 x 2,048 @ 1,024 | 1,035 (serial) | 707 |
 | 32 / 8 x 128, BF16 | 1 x 2,048 @ 1,024 | 687 (serial) | 474 |
 
-Over 56 steps of 64 to 1,024 tokens at 0 to 16,384 cached positions, `FUSED_SERIAL` 125 takes the faster of ring and
+Over 56 steps of 64 to 1,024 tokens at 0 to 16,384 cached positions, 125 percent takes the faster of ring and
 serial within 2.6% on average (worst 1.34x). About a third of the time is the folds at each split's end, which the
 column's bits fix: the same launch at splits of 1,024 takes 816 us at 2,048 tokens against 1,168 at 128.
 
@@ -441,9 +452,10 @@ speed.
 `BLOCK_M` 32, `BLOCK_N` 32, 8 warps, 2 stages), and 0.12 ms for one decode token.
 
 **What did not make the CUDA tile faster**, so a new attempt starts elsewhere: two warps a row group at 16 columns (108
-us against 66), 2 or 3 stages (1.33-1.36x slower) or 8 warps (1.18x) on the serial form, reading a block's page a block
-ahead (FP8 pages 1,654 to 2,868 us), and a band of 32 splits in place of 16 for the ramp. At 16 columns and 131K
-positions FlashInfer's tensor pipe is busy 90% of the time against crit's 70%, with the same tensor-core instructions;
+us against 66), 2 or 3 stages (1.33-1.36x slower) or 8 warps (1.18x) on the serial form, a chain in place of one
+program a tile below 8,192 positions (up to 1.2x slower at 128 value columns), two warps a row group for 256 value
+columns of 16-bit pages (1.2-1.4x), reading a block's page a block ahead (FP8 pages 1,654 to 2,868 us), and a band of
+32 splits in place of 16 for the ramp. At 16 columns and 131K positions FlashInfer's tensor pipe is busy 90% of the time against crit's 70%, with the same tensor-core instructions;
 the overlap of the next block's scores with this block's values is not built.
 
 ## Yardstick

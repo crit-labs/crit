@@ -27,8 +27,8 @@ from .fused import PROLOGUES, gated_hook
 from .values import Value, half, whole
 
 BF16 = torch.bfloat16
-QUANTIZES = frozenset({"rms_norm", "gated_rms_norm", "silu_mul", "gelu_mul", "sigmoid_mul", "stream_sum", "silu_gates",
-                       "stream_add_norm"})   # the norms' functions that take quantize=
+QUANTIZES = frozenset({"rms_norm", "gated_rms_norm", "silu_mul", "gelu_mul", "sigmoid_mul", "relu_square",
+                       "stream_sum", "silu_gates", "stream_add_norm"})   # the norms' functions that take quantize=
 PAIRS = {"rms_norm_rope": "rms_norm_rope_pair", "rope": "rope_pair"}
 
 
@@ -210,7 +210,7 @@ def _added_and_normed(plan, at, launch, given):
                   and (plan.launches[i].writes or plan.launches[i].reads(streams._cell))), None)
     add = None if first is None else plan.launches[first]
     if (add is None or str(add.function) != "norms.stream_add" or not _same(add.call.written, streams)
-            or not plan.can_wait(first, at)):
+            or add.call.given["keep"] is not None or not plan.can_wait(first, at)):
         return
     row = add.call.given["x"]
     launch.function = program.faces["norms"].stream_add_norm

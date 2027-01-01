@@ -562,9 +562,10 @@ def rms_norm_rope(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, p
     return _rope(x, positions, freqs, rotary_dim, style, scale, weight, eps, offset, 1, out_dtype, out)
 
 
-def _product(gate, up, activation, out_dtype, out, interleaved=False, source=None, quantize=None):
+def _product(gate, up, activation, out_dtype, out, interleaved=False, source=None, quantize=None,
+             cap=0.0):
     """y = activation(gate) * up over every last-dimension row; interleaved: both alternate in `source`. quantize:
-    rows [tokens][width] also in that form (_quantized), a row one program."""
+    rows [tokens][width] also in that form (_quantized), a row one program. cap: gate and up softly capped first."""
     _check(gate if source is None else source)
     if up is not None:
         _check(up, "up", (gate if source is None else source).device)
@@ -579,7 +580,7 @@ def _product(gate, up, activation, out_dtype, out, interleaved=False, source=Non
         else:
             gate, up = gate.contiguous(), up.contiguous()
         target = y if _collapse(y.shape, [y]) is not None else torch.empty_like(y)
-        _product(gate, up, activation, y.dtype, target, interleaved, source, quantize)
+        _product(gate, up, activation, y.dtype, target, interleaved, source, quantize, cap)
         if target is not y:
             y.copy_(target)
             if hasattr(target, "quantized"):
@@ -601,8 +602,8 @@ def _product(gate, up, activation, out_dtype, out, interleaved=False, source=Non
         q, scale = quant if quant is not None else (y, y)
         return ((n_rows * n_blocks,),
                 (first, *sg, first if interleaved else up, *su, y, *sy, n_rows, B, width, n_blocks, q, q.stride(0),
-                 scale),
-                dict(ACT=activation, INTERLEAVED=interleaved, BLOCK=block, QUANT=quant is not None,
+                 scale, float(cap), _reciprocal(cap) if cap else 0.0),
+                dict(ACT=activation, INTERLEAVED=interleaved, BLOCK=block, QUANT=quant is not None, CAP=bool(cap),
                      num_warps=QUANT_WARPS if quant is not None else k["WARPS"], **_dependent(first.device)))
     with _on(first):
         _launch(_triton.act_mul_kernel, "act-mul", n_rows, call, N=width)
@@ -645,10 +646,11 @@ def gelu_mul(x: torch.Tensor, up: Optional[torch.Tensor] = None, layout: str = "
 
 
 def relu_square(x: torch.Tensor, out_dtype: Optional[torch.dtype] = None, out: Optional[torch.Tensor] = None,
-                quantize: Optional[str] = None) -> torch.Tensor:
-    """relu(x) ** 2 element by element in FP32 (an ungated MLP's activation). quantize: as silu_mul's."""
+                quantize: Optional[str] = None, cap: float = 0.0) -> torch.Tensor:
+    """relu(x) ** 2 element by element in FP32 (an ungated MLP's activation); with a cap above 0 x is softly capped
+    first, cap * tanh(x / cap), with the bits of torch's ops. quantize: as silu_mul's."""
     _check(x)
-    return _product(x, x, 5, out_dtype or x.dtype, out, quantize=quantize)
+    return _product(x, x, 5, out_dtype or x.dtype, out, quantize=quantize, cap=cap)
 
 
 def sigmoid_mul(x: torch.Tensor, gate: torch.Tensor, out_dtype: Optional[torch.dtype] = None,
@@ -792,27 +794,33 @@ def gated_add(x: torch.Tensor, y: torch.Tensor, gate: Optional[torch.Tensor] = N
     return o
 
 
-def stream_add(streams: torch.Tensor, x: torch.Tensor, weights: Optional[torch.Tensor] = None) -> torch.Tensor:
+def stream_add(streams: torch.Tensor, x: torch.Tensor, weights: Optional[torch.Tensor] = None,
+               keep: Optional[torch.Tensor] = None) -> torch.Tensor:
     """streams[t][s] += weights[t][s] * x[t] for every stream s, in place (weights [tokens][streams], or None for 1):
-    one row added into every residual stream; streams [tokens][streams][dim] in their own dtype, x [tokens][dim]."""
+    one row added into every residual stream; streams [tokens][streams][dim] in their own dtype, x [tokens][dim].
+    keep [tokens][streams]: streams[t][s] = keep[t][s] * streams[t][s] + weights[t][s] * x[t], in FP32 and rounded
+    once (a stream that forgets as it takes the row in). weights and keep may be views expanded over tokens."""
     _streams(streams, "streams")
     _check(x, "x", streams.device)
     tokens, count, width = streams.shape
     if tuple(x.shape) != (tokens, width):
         raise ValueError(f"x of shape {tuple(x.shape)} for streams of shape {tuple(streams.shape)}")
-    if weights is not None and (weights.device != streams.device or tuple(weights.shape) != (tokens, count)):
-        raise ValueError(f"weights of shape {tuple(weights.shape)} on {weights.device}: one per token and stream, on "
-                         f"{streams.device}")
+    for name, factors in (("weights", weights), ("keep", keep)):
+        if factors is not None and (factors.device != streams.device or tuple(factors.shape) != (tokens, count)):
+            raise ValueError(f"{name} of shape {tuple(factors.shape)} on {factors.device}: one per token and stream, on "
+                             f"{streams.device}")
     if tokens == 0:
         return streams
     sw = (weights.stride(0), weights.stride(1)) if weights is not None else (0, 0)
+    sk = (keep.stride(0), keep.stride(1)) if keep is not None else (0, 0)
 
     def call(k):
         n_blocks = _cdiv(width, k["BLOCK"])
         return ((tokens * n_blocks,),
                 (streams, streams.stride(0), streams.stride(1), x, x.stride(0),
-                 weights if weights is not None else x, *sw, count, width, n_blocks),
-                dict(HAS_W=weights is not None, BLOCK=k["BLOCK"], num_warps=k["WARPS"], **_dependent(streams.device)))
+                 weights if weights is not None else x, *sw, keep if keep is not None else x, *sk, count, width,
+                 n_blocks),
+                dict(HAS_W=weights is not None, HAS_K=keep is not None, BLOCK=k["BLOCK"], num_warps=k["WARPS"], **_dependent(streams.device)))
     with _on(streams):
         _launch(_triton.stream_add_kernel, "stream-add", tokens, call, S=count, D=width)
     return streams

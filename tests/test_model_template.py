@@ -112,8 +112,10 @@ class PromptBucketTests(t.Engines):
     def test_captured_prompt_chunks_decode_what_eager_chunks_decode(self):
         # Prompt buckets over a projections plugin whose prompt form captures (prompts:projections): a chunk that fits
         # a bucket replays its captured graph (padding changes no state), and greedy replies are the eager engine's.
-        # projections-dense's prompt form does not capture: its engine names why and runs every chunk eager.
-        self.assertIn("prompts:projections", " ".join(self.load(prompt_buckets="16").model.prompts.problems))
+        # projections-dense's prompts capture too, but not a row a launch: that engine names why and runs them eager.
+        self.assertEqual(self.load(prompt_buckets="16").model.prompts.problems, [])
+        rows = self.load(prompt_buckets="16", plugins={"projections-dense": {"prompt": "rows"}})
+        self.assertIn("a launch a row", " ".join(rows.model.prompts.problems))
         use = {"projections": "quantized-projections"}
         eager, graphed = self.load(use), self.load(use, prompt_buckets="16,64")
         self.assertEqual(graphed.model.prompts.problems, [])
@@ -422,7 +424,7 @@ class DraftExpertTierTests(t.Engines):
     use = {**t.USE, **t.MOE, "experts": "expert-offload", "recurrence": "sequential-recurrence",
            "drafter": "greedy-head-drafter"}
     devices = ("cuda",)
-    options = {**t.OPTIONS, "mtp": True, "width": 2}
+    options = {**t.OPTIONS, "mtp": True, "width": 2, "width_policy": "fixed"}   # every round drafts: its misses are tested
     plugin_options = {"topk-router": {"score_before_selection": True, "renormalize": True},
                       "expert-offload": {"tier": "device"}}
     sharp_routes = True
@@ -440,8 +442,9 @@ class DraftExpertTierTests(t.Engines):
         super().setUpClass()
         (cls.package / "offload.json").write_text('{"options": {"expert-offload": {"slots": 32}}}', encoding="utf-8")
 
-    def tier(self, **options):
-        return self.load(plugins={"expert-offload": {"settings": "offload.json", "elastic": False, **options}})
+    def tier(self, width_policy="fixed", **options):
+        return self.load(plugins={"expert-offload": {"settings": "offload.json", "elastic": False, **options}},
+                         width_policy=width_policy)
 
     def replies(self, engine):
         return [engine.generate(p, 16, stop_tokens=[], sampling=GREEDY) for p in self.prompts(3, 15)]
@@ -487,6 +490,15 @@ class DraftExpertTierTests(t.Engines):
         self.assertEqual(offloaded.model.experts.resident, {})
         self.assertEqual([tokens for tokens, _ in self.replies(offloaded)],
                          [tokens for tokens, _ in self.replies(self.engine)])
+
+    def test_the_rounds_of_offloaded_experts_choose_whether_they_draft(self):
+        # width_policy auto, the default: the rounds' own times decide between the widest draft and none, and a greedy
+        # reply is the same at any width.
+        offloaded = self.tier(tier="ram", misses="link", width_policy="auto")
+        rounds = offloaded.model.rounds
+        self.assertEqual(rounds.width_facts(), {"draft_widths": [0, 2], "width_policy": "load"})
+        replies = self.replies(offloaded)
+        self.assertEqual([tokens for tokens, _ in replies], [tokens for tokens, _ in self.replies(self.engine)])
 
 
 @unittest.skipIf(torch is None, "torch")
@@ -538,6 +550,7 @@ class HybridDraftTests(t.Layout):
         self.assertTrue(info["speculative"])
         self.assertEqual(info["draft_width"], 2)   # an engine fact crit-eval's drafted ceilings read
         self.assertGreater(self.drafting.model.info()["draft_bytes_per_step"], 0)
+        self.assertEqual(self.drafting.model.info()["drafts_per_pass"], 1)
         prompts = self.prompts(3, 13)
         plain = [self.engine.generate(p, 20, stop_tokens=[], sampling=GREEDY)[0] for p in prompts]
         found = [self.drafting.generate(p, 20, stop_tokens=[], sampling=GREEDY) for p in prompts]

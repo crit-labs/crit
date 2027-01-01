@@ -1,5 +1,6 @@
 """qwen4-exp-model as a whole engine (crit_models.testing): a Qwen4Exp checkpoint against transformers'
 log-probabilities and greedy choices of the same checkpoint."""
+import json
 from pathlib import Path
 import unittest
 
@@ -130,15 +131,6 @@ class StreamsTests(t.Layout):
             self.engines.remove(refused)
             return
         graphed, graphs = self._bucketed(prefill_chunk=16, prompt_buckets="8,16")
-        own = self.use.get("projections")
-        if self.device == "cuda" and own != t.USE["projections"] and graphs.problems:
-            # projections whose prompt form is not known to run inside a captured graph (gguf-projections): the chunks
-            # stay eager, refused by name
-            self.assertEqual(sorted(graphs.graphs), [])
-            self.assertIn(f"{own} in projections does not provide prompts:projections", graphs.problems[0])
-            graphed.close()
-            self.engines.remove(graphed)
-            return
         eager = self.load(self._exact_prompts(), exactness=self._chunk_exactness(), prefill_chunk=16)
         if self.device == "cuda":
             self.assertEqual((graphs.problems, sorted(graphs.graphs)), ([], [8, 16]))
@@ -165,15 +157,6 @@ class StreamsTests(t.Layout):
         graphed, graphs = self._bucketed(drafting, prefill_chunk=16, prompt_buckets="8,16", mtp=True)
         self.assertTrue(graphed.model.chunk_streams)
         self.assertIsNone(graphed.model.prompts_refused)
-        own = self.use.get("projections")
-        if self.device == "cuda" and own != t.USE["projections"] and graphs.problems:
-            # projections whose prompt form is not known to run inside a captured graph (gguf-projections): the chunks
-            # stay eager, refused by name, as in test_captured_prompt_chunks_decode_what_eager_chunks_decode
-            self.assertEqual(sorted(graphs.graphs), [])
-            self.assertIn(f"{own} in projections does not provide prompts:projections", graphs.problems[0])
-            graphed.close()
-            self.engines.remove(graphed)
-            return
         if self.device == "cuda":
             self.assertEqual((graphs.problems, sorted(graphs.graphs)), ([], [8, 16]))
         eager = self.load({**(self._exact_prompts() or {}), **drafting}, exactness=self._chunk_exactness(),
@@ -207,6 +190,93 @@ class StreamsTests(t.Layout):
             self.assertGreaterEqual(float(row[token]), float(row.max()) - 0.25, (i, token, int(row.argmax())))
         short.close()
         self.engines.remove(short)
+
+
+@unittest.skipIf(torch is None, "torch")
+class IndexedStreamsTests(StreamsTests):
+    """The same checkpoint with a budget of four blocks, so its attention reads the blocks its indexer picks: the index
+    holds a row a block, and the raw keys of the open block are a window beside the recurrent states. The other
+    layout, a row a position, is the same engine's over a kv_cache plugin that does not offer kv:stride."""
+    budget = 16
+
+    def by_position(self, **options):
+        """An engine of the class's package whose index holds a row a position."""
+        import shutil
+        from crit_core.engine import load
+        from crit_plugins.assemble import Registry
+        package = self.package.parent / "by-position"
+        if not package.is_dir():
+            shutil.copytree(self.package, package)
+            path = Path(Registry.discover(package / "plugins")["attention-state"]["folder"]) / "plugin.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["provides"].remove("kv:stride")
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+        engine = load(package, self.model, self.configuration(self.selection(
+            {"drafter": "greedy-head-drafter"} if options.get("mtp") else None, **options), self.exactness),
+            device=self.device)
+        self.engines.append(engine)
+        self.assertEqual((engine.model.made_pools["index"].stride, "index-open" in engine.model.made_pools), (1, False))
+        return engine
+
+    def test_the_index_holds_a_row_a_block_and_the_open_block_is_a_state(self):
+        model = self.engine.model
+        pool = model.made_pools["index"]
+        self.assertEqual((pool.stride, pool.page_rows * 4, model.decoder[3].mixer.open), (4, pool.page, "index-open"))
+        self.assertIn("index-open", model.state_keys)
+        wide = self.by_position()
+        less = wide.info()["kv_bytes_per_token"] - self.engine.info()["kv_bytes_per_token"]
+        self.assertEqual(less, 64 * 2 * 3 // 4)   # of a layer's 64 BF16 values a position, three rows in four
+
+    def test_the_timed_prompt_steps_write_the_pools_own_rows(self):
+        # The load's timing of a chunk at the deepest position fills the pools before it (model-template's
+        # _measure_spans): the index at its rows, a row a block, not at the positions' slots.
+        if str(self.device).split(":")[0] != "cuda":
+            self.skipTest("a load times its prompt steps on a CUDA device")
+        model = self.engine.model
+        pool, written = model.made_pools["index"], []
+        write = pool.write
+
+        def seen(layer, slots, keys, values):
+            written.append(int(slots.max()))
+            return write(layer, slots, keys, values)
+        pool.write = seen
+        try:
+            model._measure_spans()
+        finally:
+            del pool.write
+        self.assertGreater(len(written), 3)
+        self.assertLess(max(written), pool.stored_slots)
+
+    def test_scores_and_replies_have_the_bits_of_a_row_a_position(self):
+        # Whole prompts, prompts in chunks that end inside a block, and scores.
+        for chunk in (64, 7):
+            options = {} if chunk == 64 else {"prefill_chunk": chunk}
+            by_block, wide = self.load(**options) if options else self.engine, self.by_position(**options)
+            for prompt in self.prompts(4, 61):   # 61, 65, 69, 73 tokens
+                for more in ([], [9], [9, 10], [9, 10, 11]):   # a prompt's end at every place of a block
+                    self.assertEqual(by_block.generate(prompt + more, 9, stop_tokens=[], sampling=GREEDY)[0],
+                                     wide.generate(prompt + more, 9, stop_tokens=[], sampling=GREEDY)[0])
+                found, expected = (e.score(prompt, 1, self.score_path, top_k=4) for e in (by_block, wide))
+                self.assertEqual((found.target, found.top), (expected.target, expected.top))
+
+    def test_rejected_drafts_and_kept_prompts_have_the_bits_of_a_row_a_position(self):
+        # Verify windows whose drafts are rejected at any place of a block, and prompts that continue a kept one from
+        # a place inside a block (the prompt cache's marks).
+        by_block = self.load({"drafter": "greedy-head-drafter"}, mtp=True)
+        wide = self.by_position(mtp=True)
+        plain = self.by_position()
+        for prompt in self.prompts(4, 58):
+            replies = [e.generate(prompt, 40, stop_tokens=[], sampling=GREEDY, prompt_cache=True)[0]
+                       for e in (by_block, wide, plain)]
+            self.assertEqual(replies[0], replies[1])
+            self.assertEqual(replies[0], replies[2])
+            for extra in range(1, 5):
+                longer = prompt + replies[0][:20 + extra] + [7] * extra
+                found = [e.generate(longer, 12, stop_tokens=[], sampling=GREEDY, prompt_cache=True)
+                         for e in (by_block, wide, plain)]
+                self.assertEqual(found[0][0], found[1][0])
+                self.assertEqual(found[0][0], found[2][0])
+        self.assertGreater(by_block.model.cache.counted["hits"], 0)
 
 
 # A release's own spelling of the Qwen4Exp checkpoint and its draft layer (other prefixes, its layers numbered from 1,

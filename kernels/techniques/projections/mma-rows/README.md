@@ -19,6 +19,7 @@ in crit.
 | Activations | BF16 [M][K], M 1 to 64, rows on 16-byte boundaries; used as they are, or quantized in the call: FP8 rows (scale = amax * fp32(1 / 448), at least 1e-12; values e4m3(clamp(x / scale)), the scale after the sum) or NVFP4 blocks under the input scale g (block scale e4m3(min(amax * fp32(1 / 6) * g, 448)), values the nearest E2M1 magnitude, ties to the even code; fp32(1 / g) after the sum) |
 | FP8 MMA | acts `fp8_mma` (compute capability 8.9 on; `fp8_mma()` says whether the device runs it): FP8 weights times FP8 rows as codes on mma.m16n8k32, on sm_120a through the block-scaled MMA with unit scales, twice the plain one's rate |
 | FP4 MMA | acts `nvfp4_mma` (sm_120a, 121a; `fp4_mma()` says whether the device runs it): NVFP4 weights with their scales in the tiled layout, K a multiple of 128, times the rows in NVFP4 (the `quantize_nvfp4` op's bits) on `mma.sync` kind::mxf4nvf4 m16n8k64, both operands' E4M3 block scales applied inside the MMA |
+| Pairs | acts `nvfp4_pair` (NVFP4 weights with blocked scales, K a multiple of 128) and `fp8_pair` (FP8 weights, K a multiple of 64), on the sm_120 family (`pair_mma(weights)`): [a row as the sum of two quantized rows](#rows-as-pairs-of-quantized-rows) |
 | Output | FP32, BF16 or FP16, rounded once |
 | Shapes | K a multiple of 32, any N |
 | GPUs | NVIDIA sm_80 and newer (mma.m16n8k16 with BF16 operands); the hardware E2M1 conversion on sm_100a, 103a, 110a, 120a, 121a, the bit-pattern decode elsewhere (the same values); from sm_90 on every kernel is a programmatic dependent of the launch before it |
@@ -62,6 +63,34 @@ has several splits.
 chain is a warp's work, one MMA after another, so a sum takes many short ones: as many as leave every chain of the
 matrix a warp of its own in 170 CTAs of 16 warps, what a large GPU runs at once, each of at least one step of K (two on
 the FP8 and FP4 MMAs). `mm_rows` and `mm_prompt` take the same number.
+
+## Rows as pairs of quantized rows
+
+A 16-bit activation row on the BF16 MMA costs a prompt 4 times the FP8 MMA's time and 8 times the FP4 MMA's. With acts
+`nvfp4_pair` and `fp8_pair` a row is quantized twice, the second time what the first left over, and both code rows run
+on the fast MMA: half its rate, for almost 16-bit activations. ARCQuant (Sources in
+[TECHNIQUE.md](TECHNIQUE.md#sources)) adds the residual as further channels of the weights; here nothing in the weights
+changes, as both code rows meet the same ones.
+
+- The row's scale is its largest value's, so no calibrated input scale is needed.
+- NVFP4: the error is at most 1/36 of a 16-value block's largest value. FP8: 8 significant bits, as BF16 has.
+- The two code rows lie side by side in one MMA. Each keeps a sum of its own per split of K, and the two meet once at
+  the end, so decode rows and prompt rows give the same bits.
+
+In a hybrid 27B model with NVFP4 MLPs and FP8 attention projections, on 40 texts against the checkpoint's reference:
+mean KL 0.0216 and p99 0.202 with pairs, 0.0201 and 0.185 with BF16 rows, 0.0996 and 2.04 with
+each row quantized once.
+
+One RTX 5090, us a call in a captured graph with the weights read from device memory, BF16 rows / pairs:
+
+| Weights, outputs x inputs | 1,024 prompt rows | 1 decode row | 4 decode rows |
+| --- | --- | --- | --- |
+| NVFP4, 34816 x 5120 | 1,900 / 779 | 75 / 78 | 82 / 86 |
+| NVFP4, 5120 x 17408 | 1,044 / 413 | 39 / 50 | 43 / 47 |
+| FP8, 34816 x 5120 | 1,867 / 1,532 | 121 / 132 | 124 / 132 |
+| FP8, 16384 x 5120 | 1,044 / 751 | 60 / 66 | 60 / 68 |
+| FP8, 14336 x 5120 | 921 / 655 | 54 / 60 | 56 / 62 |
+| FP8, 5120 x 6144 | 371 / 298 | 25 / 29 | 27 / 33 |
 
 ## Prompt rows with the decode tile's bits
 
@@ -135,9 +164,9 @@ widened to BF16 ([M][K], rows on 16-byte boundaries), `fp8_mma` the codes themse
 | --- | --- | --- |
 | decode-tile | `mm_rows` on the BF16 MMA, every weight format (the key's weights code; a format is a `Row` decoder over the kernel core's, `tile_parts.cuh`) and activation quantization | TILE, HOIST, READS, COLS |
 | fp8-tile | `mm_rows` with acts `fp8_mma` | as decode-tile's |
-| fp4-tile | `mm_rows` with acts `nvfp4_mma` | as decode-tile's |
+| fp4-tile | `mm_rows` with acts `nvfp4_mma`, `nvfp4_pair` and `fp8_pair` | as decode-tile's |
 | prompt-tile | `mm_prompt` on the BF16 MMA, any number of rows with the decode rows' bits | PW (warps a CTA), PT (rows a CTA), PK (CTAs a tile's splits of K run in; 0: one wave's rule), PS (staged sub-steps: 2, or 3 with one barrier a sub-step), PF (weights a step ahead, or at the step), PR (16-row groups a warp; 0: the waves rule) |
-| fp4-prompt-tile | `mm_prompt` with acts `nvfp4_mma` | PW (consumer warps a CTA), PR (16-row tiles a warp), PT (tokens a CTA), PK (CTAs a tile's splits of K run in; 0: the prompt tile's rule where the tiles fill a sixteenth of the resident CTAs at most) |
+| fp4-prompt-tile | `mm_prompt` with acts `nvfp4_mma`, `nvfp4_pair` and `fp8_pair` | PW (consumer warps a CTA), PR (16-row tiles a warp), PT (tokens a CTA), PK (CTAs a tile's splits of K run in; 0: the prompt tile's rule where the tiles fill a sixteenth of the resident CTAs at most) |
 | quantizers | `quantize_fp8_rows`, `quantize_nvfp4`, `quantize_nvfp4_rows` (an input scale a row) | none |
 
 The row tile's knobs are 0 unless a tuning names a matrix and row count, and 0 is a rule on the call's shape and the

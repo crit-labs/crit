@@ -82,7 +82,7 @@ class Range:
     """An elastic range without a driver (crit_plugins.memory.ElasticRange's surface): its backed bytes are the
     device's while it is open."""
 
-    def __init__(self, max_bytes, device="cpu", initial=0):
+    def __init__(self, max_bytes, device="cpu", initial=0, pieces=None):
         self.size, self.mapped, self.gran, self.host_mapped = int(max_bytes), int(initial), 4096, 0
         self.tensor = torch.zeros(1 << 16, dtype=torch.uint8) if torch is not None else None
         self.closed = None

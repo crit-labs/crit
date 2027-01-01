@@ -13,8 +13,8 @@ it ran before knobs; at 1 to 32 rows (default_rows) a 16 x 64 tile in 4 warps an
 mm_split (structure mm-split, exactness repeatable): the same GEMM with K split over SPLIT programs a tile, each
 writing its FP32 partial sums, then one pass adding the partials in split order and rounding once: more programs for
 narrow matrices at a few rows (a matrix of 5,120 outputs has 40 to 80 tiles on a device of 170 multiprocessors). The
-sums follow the split. The untuned one is the matrix's own at every row count, so a row keeps its bits; a tuning may
-choose it by the row count (deterministic on a repeat). For prompts whose rows need not keep their bits (quantized-projections' prompt_gemm
+sums follow the split. It is the matrix's own at every row count, so a row keeps its bits: the rule's untuned, and a
+tuning holds one SPLIT a shape (an "order" knob; deterministic on a repeat). For prompts whose rows need not keep their bits (quantized-projections' prompt_gemm
 native); mm stays the row-invariant GEMM (fixed_tiles, pinned).
 
 mm_cuda / mm_cuda_split (structures cuda-mm, cuda-mm-split): the same GEMMs in CUDA (cuda_gemm.cu, compiled by the build
@@ -155,7 +155,7 @@ def _check(x, dense):
 
 def mm_split(x: torch.Tensor, dense: torch.Tensor, dtype=None) -> torch.Tensor:
     """x [M][K] times dense [N][K] as mm, with K split over split_tile()'s SPLIT programs a tile (their FP32 partials
-    added in split order, one rounding): row invariant unless a tuned SPLIT follows the row count; one split is mm's
+    added in split order, one rounding): row invariant, one split a matrix shape; one split is mm's
     launch in the split tile."""
     M, N, K = _check(x, dense)
     out = torch.empty(M, N, dtype=dtype or x.dtype, device=x.device)
@@ -266,6 +266,6 @@ def mm_cuda(x: torch.Tensor, dense: torch.Tensor, dtype=None) -> torch.Tensor:
 
 def mm_cuda_split(x: torch.Tensor, dense: torch.Tensor, dtype=None) -> torch.Tensor:
     """mm_cuda with K split over CTAs a tile (structure cuda-mm-split: SPLIT, or mm_split's rule), the FP32
-    partials added in split order and rounded once: row invariant unless a tuned SPLIT follows the row count;
+    partials added in split order and rounded once: row invariant, one split a matrix shape;
     deterministic."""
     return _cuda_mm(1, x, dense, dtype)

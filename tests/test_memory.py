@@ -103,6 +103,24 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.memory.need(5000), 100)             # the giver has 100 left: torch's unused blocks next
         self.assertEqual((self.readings.released, self.readings.bytes), (1, 1600))
 
+    def test_a_loads_captures_and_steps_find_room(self):
+        from unittest import mock
+        # a cache made itself by free memory that fell since: the driver's own share of the device grew
+        cache = Giver(self.readings, 4000, 100)
+        self.memory.give("cache", cache.release, cache.regrow)
+        with mock.patch.object(memory, "LOAD_ROOM", 1500):
+            self.assertEqual(self.memory.load_room(), 0)          # no engine loads
+            self.memory.load()
+            self.assertEqual(self.memory.load_room(), 500)
+            self.readings.bytes -= 300                            # a captured graph's
+            self.memory.begin_step(8)
+            self.assertEqual((cache.held, self.readings.bytes), (3200, 1500))
+            self.memory.serve()                                   # the cache takes it back
+            held = cache.held
+            self.assertGreater(held, 3200)
+            self.memory.begin_step(8)                             # a serving engine's room is its arena
+            self.assertEqual((self.memory.load_room(), cache.held), (0, held))
+
     def test_givers_grow_back_only_once_the_engine_serves(self):
         self.readings.unused = 100
         cache = Giver(self.readings, 4000, 300)
@@ -673,6 +691,25 @@ class DeviceTests(unittest.TestCase):
         r.close()
         self.assertEqual(r.mapped, 0)
         self.assertNotIn("test/range", self.memory.ranges)      # a closed range leaves the census
+
+    def test_a_large_range_in_few_pieces_has_larger_granules_that_grow_and_shrink_alike(self):
+        own, memory = self.gran, self.memory
+        one = memory.elastic("test", "few", 100 * own, pieces=100)
+        self.assertEqual(one.gran, own)
+        one.close()
+        made = memory.elastic("test", "few", 100 * own, pieces=25)
+        try:
+            self.assertEqual((made.gran, made.size), (4 * own, 100 * own))
+            self.assertEqual(made.grow(9 * own), 12 * own)
+            made.tensor[:12 * own] = 7
+            self.assertEqual(made.shrink(own), 4 * own)
+            self.assertEqual(made.grow(12 * own), 12 * own)
+            self.assertTrue(bool((made.tensor[:4 * own] == 7).all()) and not bool(made.tensor[4 * own:12 * own].any()))
+            self.assertEqual(made.back(20 * own, 21 * own), 4 * own)   # apart from the rest: a run of its own
+            made.tensor[20 * own:24 * own] = 3
+            self.assertEqual(made.mapped, 16 * own)
+        finally:
+            made.close()
 
     def test_a_range_is_backed_in_places_and_released_by_whole_granules(self):
         gran = self.gran

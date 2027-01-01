@@ -117,9 +117,10 @@
         "int8",
         "int8-fp8",
         "fp4-fp8",
-        "fp8-fp8"
+        "fp8-fp8",
+        "fp8x1-fp8"
       ],
-      "description": "prompt chunks' arithmetic, quality mode speed only (a preserve engine, or one that states no mode, refuses any but 16-bit; nothing picks one by itself: a run sets it after the drift check): 16-bit (the default): the prompt readers above; int8, int8-fp8, fp4-fp8: paged-kv-attention's low-prefill structure after SageAttention2 (INT8 queries times each 64-position group's smoothed INT8 keys, or MXFP4 with fp4; P V in 16 bits, or FP8 summed per group), the group holding a row's own position in 16 bits; fp8-fp8: its cuda-low-prefill structure, for FP8 KV pages with 64- or 128-wide heads (the stored keys and values multiplied as they are, queries as two FP8 terms), which is the fast one on long prompts; a row's bits follow its own position only (row-exact); for each pool and call the kernel's feature check serves (INT8 from compute capability 8.0, FP8 P V from 8.9, FP4 from 10.0) without a sliding window or distance bias, the 16-bit prompt reader for the others and wherever crit's kernel does not load (the facts' prompt_precision says which); not with prompt_reader decode"
+      "description": "prompt chunks' arithmetic, quality mode speed only (a preserve engine, or one that states no mode, refuses any but 16-bit; nothing picks one by itself: a run sets it after the drift check): 16-bit (the default): the prompt readers above; int8, int8-fp8, fp4-fp8: paged-kv-attention's low-prefill structure after SageAttention2 (INT8 queries times each 64-position group's smoothed INT8 keys, or MXFP4 with fp4; P V in 16 bits, or FP8 summed per group), the group holding a row's own position in 16 bits; fp8-fp8: its cuda-low-prefill structure, for FP8 KV pages with 64-, 128- or 256-wide heads (the stored keys and values multiplied as they are, queries as two FP8 terms), which is the fast one on long prompts; fp8x1-fp8: the same with one FP8 term a query, faster still and coarser; a row's bits follow its own position only (row-exact); for each pool and call the kernel's feature check serves (INT8 from compute capability 8.0, FP8 P V from 8.9, FP4 from 10.0) without a sliding window or distance bias, the 16-bit prompt reader for the others and wherever crit's kernel does not load (the facts' prompt_precision says which); not with prompt_reader decode"
     },
     "reader": {
       "type": "choice",

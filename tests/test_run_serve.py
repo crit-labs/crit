@@ -207,6 +207,15 @@ class CoreItemsTests(unittest.TestCase):
                                               "choice": {"c": 0.5}, "source": "recorded"}]}}
         self.assertEqual(self.items(upper, lower)["decisions_alike"]["state"], "passed")
 
+    def test_a_decision_that_parts_at_two_contexts_is_named_at_both(self):
+        def load(context, choice):
+            return {"decisions": {"decisions": [{"plugin": "model-template", "name": "spans",
+                                                 "key": {"context": context}, "choice": choice, "source": "measured"}]}}
+        item = self.items(load(49152, 1), load(200000, 2), load(49152, 3), load(200000, 4))["decisions_alike"]
+        self.assertEqual(item["state"], "failed")
+        for said in ("1 at load 1 and 3 at load 3", "2 at load 2 and 4 at load 4"):
+            self.assertIn(said, item["detail"])
+
     def test_a_drafting_engine_that_keeps_none_of_its_drafts_fails_the_check(self):
         def drafts(rounds, accepted, drafted=None):
             return {"drafts": {"requests": 3, "rounds": rounds, "accepted": accepted, "drafted": drafted}}
@@ -314,6 +323,16 @@ class StartItemTests(unittest.TestCase):
         self.assertEqual((slow["state"], slow["warm"]["seconds"]), ("failed", 61.0))
         self.assertIn("over its 30 s budget", slow["detail"])
         self.assertEqual(start_item([self.start(61.0, False)], logged.append, budget=90)["state"], "passed")
+
+    def test_a_start_with_much_to_read_is_judged_by_the_budget_core_gave_it(self):
+        from crit.run.checks import start_item
+        large = self.start(65.0, False)
+        large["core"].update(file_bytes=63 << 30, budget_seconds=77.0)
+        item = start_item([large], lambda line: None)
+        self.assertEqual((item["state"], item["budget_seconds"]), ("passed", 77.0))
+        self.assertIn("within the 77 s budget (63 GiB read from files)", item["detail"])
+        both = start_item([large, self.start(40.0, False)], lambda line: None)   # past its own budget, not the longest
+        self.assertEqual((both["state"], both["warm"]["seconds"], both["budget_seconds"]), ("failed", 40.0, 30.0))
 
     def test_without_a_warm_start_the_time_is_unverified(self):
         from crit.run.checks import start_item

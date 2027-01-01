@@ -94,11 +94,19 @@ length.
 
 A chunk of 2,048 tokens over FP8 pages with row scales, 24 query and 8 KV heads of 128:
 
-| Cached positions | 16-bit arithmetic | FP8 keys and values as stored |
-| --- | --- | --- |
-| 14,336 | 2.7 ms | 1.9 ms |
-| 100,352 | 18.1 ms | 12.5 ms |
-| 196,608 | 36.6 ms | 25.1 ms |
+| Cached positions | 16-bit arithmetic | FP8 keys and values as stored | with one-term queries (`fp8x1`) |
+| --- | --- | --- | --- |
+| 14,336 | 2.8 ms | 1.7 ms | 1.5 ms |
+| 100,352 | 17.5 ms | 8.5 ms | 7.2 ms |
+| 196,608 | 34.0 ms | 16.7 ms | 14.5 ms |
+
+A chunk of 1,024 tokens over FP8 pages with one scale a pool, 24 query and 4 KV heads of 256 (Qwen3.8-27B):
+
+| Cached positions | 16-bit arithmetic | FP8 keys and values as stored | with one-term queries (`fp8x1`) |
+| --- | --- | --- | --- |
+| 14,336 | 3.1 ms | 1.7 ms | 1.4 ms |
+| 100,000 | 20.5 ms | 8.6 ms | 6.3 ms |
+| 198,976 | 40.9 ms | 17.0 ms | 11.7 ms |
 
 A sliding window of 128 over 60,000 positions, 8 query and 2 KV heads of 128, one decode row: 10 to 12 us against 31 to
 49 for the whole row. [The kernel's full timing tables](README.md#measured) have more.

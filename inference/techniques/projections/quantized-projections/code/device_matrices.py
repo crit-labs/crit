@@ -81,8 +81,12 @@ TRITON_ROWS = 8   # the Triton NVFP4 GEMV
 PROMPT_ROWS = GEMV_ROWS + 1
 
 
-ACTIVATIONS = ("nvfp4", "bf16")
-FP8_ACTIVATIONS = ("fp8", "bf16")   # FP8 matrices' prompt rows: W8A8, or W8A16 (the E4M3 weights exact in BF16)
+# Each row as the sum of two quantized ones, the second the first's error quantized again (mma-rows' pair acts): nearly
+# BF16's precision on the format's own instruction, in both phases, so on the tile alone (gemm tile).
+PAIRS = {"nvfp4": "nvfp4_pair", "fp8": "fp8_pair"}
+ACTIVATIONS = ("nvfp4", "bf16", PAIRS["nvfp4"])
+# FP8 matrices' prompt rows: W8A8, or W8A16 (the E4M3 weights exact in BF16), or pairs
+FP8_ACTIVATIONS = ("fp8", "bf16", PAIRS["fp8"])
 
 
 class Matrix:
@@ -135,7 +139,7 @@ def operands(format, activations, decode="prompt", prompt="bf16", exact=False):
     (weight only). decode: what decode rows multiply (DECODES). prompt: a weight-only NVFP4 matrix's prompt
     arithmetic (PROMPTS). exact: prompt rows multiply what the decode rows do (the prompt tile)."""
     own = format.split(":")[0]
-    rows = Arithmetic(own if activations == own else "bf16")
+    rows = Arithmetic(activations if activations in (own, PAIRS.get(own)) else "bf16")
     decoded = rows if decode == "prompt" else Arithmetic("bf16")
     if exact:
         rows = decoded
@@ -214,11 +218,13 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
     is the tile's (all but weight-only NVFP4 prompts in fp16_acc or fp8) and the prompt GEMM is not one that keeps a
     prompt row's bits its own way.
 
-    activations (ACTIVATIONS): an nvfp4 matrix's, nvfp4 for W4A4 or bf16 for weight only; `prompt` (PROMPTS) is then its
-    prompt arithmetic: decoded to BF16 with FP32 sums, to FP16 with FP16 sums, or to FP8 rows against FP8 activation
+    activations (ACTIVATIONS): an nvfp4 matrix's, nvfp4 for W4A4, nvfp4_pair or bf16 for weight only; `prompt`
+    (PROMPTS) is then its prompt arithmetic: decoded to BF16 with FP32 sums, to FP16 with FP16 sums, or to FP8 rows against FP8 activation
     rows, or (nvfp4) as stored against NVFP4 activation rows, each under an input scale of its own, on the W4A4 GEMMs. prompt_copy: with fp8 prompts, the matrix's FP8 rows stay on the device beside its codes (a byte a value),
     and its prompt rows multiply them as an FP8 matrix's do, where they are else decoded at every call.
     fp8_activations (FP8_ACTIVATIONS), mx_activations (MX_ACTIVATIONS): the same choice for fp8 and mxfp8 ones.
+    Pairs (PAIRS) are mma-rows' tiles alone: gemm tile and gemv fp4. A matrix those do not take (its width, or a device
+    without the instruction) multiplies 16-bit activations.
 
     gemm (GEMMS), the prompt GEMM. provider: torch's (cuBLAS, cuBLASLt). native: crit's GEMMs accumulated in the tensor
     cores (_native_plan; 16-bit operands on fixed-tile-gemm's, K split). pinned: those GEMMs in one configuration a
@@ -285,6 +291,12 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
     if format == "fp8:block":
         return _fp8_block(tensors, device, gemm, decode_rows, modules, fp8_block_layout)
     own = {"fp8": fp8_activations, "mxfp8": mx_activations, "nvfp4": activations}.get(format.split(":")[0], "bf16")
+    if own in PAIRS.values():
+        if gemm != "tile" or gemv != "fp4":
+            raise ValueError(f"{own} activations run on mma-rows' tiles in both phases: prompt_gemm tile and gemv fp4, "
+                             f"not {gemm} and {gemv}")
+        own = own if _takes_pairs(modules["quantize"], format.split(":")[0], *_stored_shape(tensors, format),
+                                  device) else "bf16"
     m = PLACED[format](tensors, format, device, own, prompt)
     m.modules = modules
     m.decode = decode if m.activations != "bf16" else "bf16"
@@ -296,6 +308,14 @@ def load(tensors, format, device=None, activations="nvfp4", prompt="bf16", gemm=
     elif format == "nvfp4" and m.activations == "bf16" and prompt == "nvfp4":
         m.copy = _w4a4(m, tensors["global_scale"], device, asked, decode_rows)
     return _finish(m, device, gemv, decode_rows, tile_rows)
+
+
+def _takes_pairs(module, weights, rows, columns, device):
+    """Whether mma-rows' pair tiles take a rows x columns matrix on `device`."""
+    acts = PAIRS[weights]
+    return module is not None and acts in module.ACTS and columns % module.CODE_STEPS[acts] == 0 and \
+        module.eligible(rows, columns) and module.scratch_bytes(TILE_ROWS, columns, acts) <= SCRATCH_BYTES and \
+        module.pair_mma(weights, device)
 
 
 def _fp8_copy(m, device, gemm, decode_rows):
@@ -373,6 +393,9 @@ def _nvfp4(tensors, format, device, activations, prompt):
         m = Matrix(format, rows, columns, found)
         m.prompt = prompt
         return m
+    if activations == PAIRS["nvfp4"]:   # each row brings its scale; the codes are read with blocked scales
+        return Matrix(format, rows, columns, {"codes": codes, "scale": to_blocked(scales), "inverse": inverse},
+                      activations)
     if "input_scale" not in tensors:
         raise ValueError("an nvfp4 matrix with nvfp4 activations needs the activations' input_scale")
     # W4A4: the codes as cuBLASLt reads them, the block scales once in its tiled layout (the decode GEMV reads that
@@ -575,7 +598,8 @@ def _gemv_path(m, prompt):
 
 
 # mma-rows' activations -> its decode tile's structure for them, and the path's name in the facts
-TILES = {"nvfp4_mma": ("fp4-tile", "mma_fp4"), "fp8_mma": ("fp8-tile", "mma_fp8")}
+TILES = {"nvfp4_mma": ("fp4-tile", "mma_fp4"), "fp8_mma": ("fp8-tile", "mma_fp8"),
+         "nvfp4_pair": ("fp4-tile", "mma_fp4_pair"), "fp8_pair": ("fp4-tile", "mma_fp8_pair")}
 TILE_KERNELS = ("mma", *(kernel for _, kernel in TILES.values()))
 
 
@@ -605,7 +629,7 @@ def _prompt_gemm(m):
         return way("mma-rows prompt-tile", _int4_prompt_tile, **order("mma-rows", "prompt-tile", m.prompt_tile[1]))
     if m.gemm == "tile":
         acts = m.mma_acts["decode"]
-        structure = "fp4-prompt-tile" if acts == "nvfp4_mma" else "prompt-tile"
+        structure = "fp4-prompt-tile" if TILES.get(acts, ("",))[0] == "fp4-tile" else "prompt-tile"
         return way(f"mma-rows {structure}", _prompt_tile, form=_form(m, acts), **order("mma-rows", structure, m.splits))
     if m.native_gemm is not None:
         kernel = NATIVE_KERNELS[m.native_gemm["kind"]]
@@ -786,7 +810,9 @@ def _tile_plan(m, device, tile_rows, codes):
     weights = m.format.split(":")[0]   # mma-rows' names
     if weights == "int4_zp" and (m.group % 32 or m.columns % m.group):
         return
-    prompt = {"fp8": "fp8_rows", "nvfp4": "nvfp4"}.get(m.activations, "bf16")   # MXFP8's own are 16-bit values here
+    pair = m.activations in PAIRS.values()
+    prompt = m.activations if pair else \
+        {"fp8": "fp8_rows", "nvfp4": "nvfp4"}.get(m.activations, "bf16")   # MXFP8's own are 16-bit values here
     decode = prompt if m.decode == "prompt" else "bf16"
     if codes and decode in CODES and (decode == "nvfp4" and m.columns % module.FP4_STEP == 0 or
                                       decode == "fp8_rows" and m.gemm != "tile"):
@@ -1476,8 +1502,10 @@ def _prompt_tile(x, m, out_dtype):
                         act_scale=quantized[1], partial=partial, counters=buffers(x.device)["counters"])
         return out if out_dtype is None or out.dtype == out_dtype else out.to(out_dtype)
     x16 = device_nvfp4._aligned(x)
-    if acts == "nvfp4_mma":   # the FP4 prompt tile's scratch: codes, then block scales of rows padded to 128
-        row = m.columns // 2 + (m.columns // 16 + 3) // 4 * 4
+    if TILES.get(acts, ("",))[0] == "fp4-tile":   # the FP4 prompt tile's scratch, its code rows padded to 128: codes,
+        # block scales (NVFP4) and a pair's row scale
+        row = (2 * m.columns + 4 if acts == PAIRS["fp8"] else
+               (m.columns // 2 + (m.columns // 16 + 3) // 4 * 4) * (2 if acts in PAIRS.values() else 1) + 4)
         if x.shape[0] * row > SCRATCH_BYTES and WORKSPACE_BYTES > SCRATCH_BYTES:
             scratch = buffers(x.device)["workspace"].view(torch.uint8)
         step = max(TILE_ROWS, scratch.numel() // row // 128 * 128 - 128)
@@ -1519,6 +1547,8 @@ def _tile_operands(m):
         return t["codes"], t["scales"], None, False, 1.0
     if m.activations == "nvfp4":
         return t["codes"], t["scale"], t["inverse_rows"], True, t["input_scale"]
+    if m.activations == PAIRS["nvfp4"]:
+        return t["codes"], t["scale"], t["inverse"], True, 1.0
     return t["codes"], t["scale"], t["inverse"], False, 1.0
 
 

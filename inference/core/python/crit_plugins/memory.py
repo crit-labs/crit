@@ -30,6 +30,7 @@ pointing at it). The driver is reached through ctypes (libcuda on Linux, nvcuda 
     r.back(first, end, host=True)    # the same from host memory: the device reads it through the range, over the link
     r.release(first, end)        # gives back the granules wholly inside [first, end)
     r.close()
+    memory.elastic(owner, name, max_bytes, pieces=1024)   # a large range in larger granules, backed sooner
 
 memory.elastic_ranges says whether the device and driver have the API; where they do not, a tier keeps one fixed
 allocation. A tier that fills from its start (an expert cache's slots) grows and shrinks; one whose live parts lie
@@ -84,6 +85,7 @@ tier sized to every free byte costs no request its memory.
     memory.need(nbytes)          # before the allocation, outside a capture
     memory.settle()              # the device is quiet: each giver regrows into free memory, less what it keeps;
                                  # for SETTLE_S at most, and memory.owed says more is left for a later settle
+    memory.load_room()           # before a load's captures and steps (Core's): they find LOAD_ROOM bytes free
     memory.relieve()             # between steps: another program took memory, the givers hand theirs back now
 
 Every byte an engine's steps take is Core's to hand out: Core's step engine runs each step inside the device's
@@ -294,11 +296,25 @@ def granularity(index=0):
     return int(g.value)
 
 
+def _runs(granules):
+    """[(first, past the last)] of each run of consecutive numbers in ascending `granules`."""
+    runs = []
+    for g in granules:
+        if runs and runs[-1][1] == g:
+            runs[-1][1] = g + 1
+        else:
+            runs.append([g, g + 1])
+    return runs
+
+
 class ElasticRange:
     """One reserved address range of a CUDA device, backed granule by granule (the module's description). Made by
     DeviceMemory.elastic(), which lists it in the device's census until it is closed."""
 
-    def __init__(self, max_bytes, device="cuda", initial=0):
+    def __init__(self, max_bytes, device="cuda", initial=0, pieces=None):
+        """pieces: about the most granules the range is made of, each then as many of the driver's as that takes (a
+        power of two): the driver takes as long for a granule of any size, and a large range that gives memory back in
+        megabytes, not pages, is backed many times sooner. None: the driver's own."""
         import torch
         self.torch = torch
         self.device = torch.device(device)
@@ -309,6 +325,8 @@ class ElasticRange:
         self.gran = granularity(self.index)
         if not self.cu or not self.gran:
             raise RuntimeError("elastic range: the driver's virtual memory API is not reachable here")
+        while pieces and int(max_bytes) > pieces * self.gran:
+            self.gran *= 2
         self.size = -(-int(max_bytes) // self.gran) * self.gran
         va = ctypes.c_uint64()
         _check(self.cu.cuMemAddressReserve(ctypes.byref(va), ctypes.c_size_t(self.size), ctypes.c_size_t(0),
@@ -366,14 +384,9 @@ class ElasticRange:
         end_granule = -(-min(self.size, int(end)) // self.gran)
         if strict and any(g not in self.handles for g in range(int(first) // self.gran, end_granule)):
             raise MemoryError(f"elastic range: the device has no memory to back {int(end) - int(first):,} more bytes")
-        i = 0
-        while i < len(new):   # zero each run of new granules
-            j = i + 1
-            while j < len(new) and new[j] == new[j - 1] + 1:
-                j += 1
-            if self.tensor is not None:
-                self.tensor[new[i] * self.gran:(new[j - 1] + 1) * self.gran].zero_()
-            i = j
+        if self.tensor is not None:
+            for start, stop in _runs(new):
+                self.tensor[start * self.gran:stop * self.gran].zero_()
         return len(new) * self.gran
 
     def unbacked(self, spans):
@@ -392,27 +405,31 @@ class ElasticRange:
         if host:
             prop.location = _Location(_LOCATION_HOST, 0)
         new = []
-        for g in range(max(0, int(first)) // self.gran, -(-min(self.size, int(end)) // self.gran)):
-            if g in self.handles:
-                continue
-            h = ctypes.c_uint64()
-            code = self.cu.cuMemCreate(ctypes.byref(h), ctypes.c_size_t(self.gran), ctypes.byref(prop),
-                                       ctypes.c_uint64(0))
-            if code == _OUT_OF_MEMORY:   # keep what was mapped
-                break
-            _check(code, "cuMemCreate")
-            at = ctypes.c_uint64(self.base + g * self.gran)
-            code = self.cu.cuMemMap(at, ctypes.c_size_t(self.gran), ctypes.c_size_t(0), h, ctypes.c_uint64(0))
-            if code == 0:
+        try:
+            for g in range(max(0, int(first)) // self.gran, -(-min(self.size, int(end)) // self.gran)):
+                if g in self.handles:
+                    continue
+                h = ctypes.c_uint64()
+                code = self.cu.cuMemCreate(ctypes.byref(h), ctypes.c_size_t(self.gran), ctypes.byref(prop),
+                                           ctypes.c_uint64(0))
+                if code == _OUT_OF_MEMORY:   # keep what was mapped
+                    break
+                _check(code, "cuMemCreate")
+                code = self.cu.cuMemMap(ctypes.c_uint64(self.base + g * self.gran), ctypes.c_size_t(self.gran),
+                                        ctypes.c_size_t(0), h, ctypes.c_uint64(0))
+                if code != 0:
+                    self.cu.cuMemRelease(h)
+                    _check(code, "mapping a granule")
                 self.handles[g] = int(h.value)
                 self._prefix = None
                 if host:
                     self.host.add(g)
-                code = self.cu.cuMemSetAccess(at, ctypes.c_size_t(self.gran), ctypes.byref(access), ctypes.c_size_t(1))
-            else:
-                self.cu.cuMemRelease(h)
-            _check(code, "mapping a granule")
-            new.append(g)
+                new.append(g)
+        finally:   # one call opens a whole run of them to the device
+            for start, stop in _runs(new):
+                _check(self.cu.cuMemSetAccess(ctypes.c_uint64(self.base + start * self.gran),
+                                              ctypes.c_size_t((stop - start) * self.gran), ctypes.byref(access),
+                                              ctypes.c_size_t(1)), "opening granules to the device")
         return new
 
     def release(self, first, end, closing=False):
@@ -869,6 +886,10 @@ def kv_need(kv_bytes_per_token, tokens, *, headroom=HEADROOM, reserve=0, held=()
 # have it where the device has the memory, and counted (overflows); one that leaves less than the headroom free is
 # counted too (breaches): the serving checks fail on either, so an arena too small cannot hide.
 ARENA_SLACK = 1.125
+# What a load's captures and first steps find free, the givers making room (load_room()): a giver sized itself by the
+# device's free memory at its making, and that figure falls by more than an engine takes. Windows holds 1.6 GiB of a
+# 32 GiB card back once an engine has taken about 22 of it, and every captured graph takes tens of MB of the driver's.
+LOAD_ROOM = 2 << 30
 ALLOCATOR_SOURCE = "allocator.cpp"
 MEASURE_ATTEMPTS = 4   # a measured step that ran out of device memory runs again this often, the givers making room
 STEP_POOLS_NAMED = 64  # step pools named in `pools` before the names of those holding nothing any more go
@@ -969,6 +990,7 @@ class DeviceMemory:
         self.hungers = {}      # name -> a callable: whether that giver would take more than it holds
         self.held = None       # the last census: {"plugins": {plugin: bytes}, "graphs": bytes, "unattributed": bytes}
         self.serving = False   # the engine on this device serves (its load is over): settle() lets the givers grow
+        self.loading = False   # an engine loads on this device (load() to serve()): load_room() makes room
         self.served = threading.Event()   # set with serving: work a load leaves for after it waits for it
         self.owed = False      # a settle ran out of time with free memory the givers may still take
         self.pools = {}        # a captured graph's memory pool (torch's id) -> "owner/name"
@@ -1090,10 +1112,11 @@ class DeviceMemory:
         """Whether elastic ranges work here: a CUDA device whose driver has the virtual memory API."""
         return isinstance(self.readings, _Torch) and granularity(self.readings.index) > 0
 
-    def elastic(self, owner, name, max_bytes, initial=0):
+    def elastic(self, owner, name, max_bytes, initial=0, pieces=None):
         """An elastic range of `max_bytes` of address space for `owner` (a plugin's name), listed in the census as
-        owner/name (numbered when the owner makes several of a name) until it is closed."""
-        made = ElasticRange(max_bytes, self.device, initial)
+        owner/name (numbered when the owner makes several of a name) until it is closed. pieces: about the most
+        granules it is made of (ElasticRange)."""
+        made = ElasticRange(max_bytes, self.device, initial, pieces)
         key, n = f"{owner}/{name}", 1
         while key in self.ranges:
             n += 1
@@ -1413,11 +1436,17 @@ class DeviceMemory:
         """An engine starts to load on this device: until serve(), what its plugins leave free is the load's. Its
         steps' arena and counts start anew."""
         self._drain()
-        self.serving, self.held = False, None
+        self.serving, self.held, self.loading = False, None, True
         self.served.clear()
         self.arena, self.most, self._running, self.loaded = 0, {}, {}, None
         self.counts = {"steps": 0, "refused": 0, "overflows": 0, "breaches": 0, "least_free": None}
         self.segment_memory, self.segment_memory_cut, self.outside_at_serve = [], False, None
+
+    def load_room(self):
+        """Before a capture or a step of an engine that loads, outside a capture: the givers release what the device
+        lacks of LOAD_ROOM free bytes. They made themselves before the load's captures and requests, and grow back in
+        serve(). Nothing for an engine that serves, whose arena is sized. Returns the bytes released."""
+        return self.need(LOAD_ROOM) if self.loading and self.givers else 0
 
     def serve(self):
         """The load is over (Core calls it once the warm requests ran): torch's unused blocks go back to the driver
@@ -1426,7 +1455,7 @@ class DeviceMemory:
         requests did. Returns the bytes they took."""
         self.readings.release()
         self._drain()   # the load's segments, the load's counts
-        self.serving = True
+        self.serving, self.loading = True, False
         self.served.set()
         self.loaded = {key: value for key, value in self.counts.items() if key != "least_free"}
         self.counts = {"steps": 0, "refused": 0, "overflows": 0, "breaches": 0, "least_free": None}
@@ -1626,7 +1655,9 @@ class DeviceMemory:
     def begin_step(self, prompt_tokens, score=False):
         """Core's step frame (before every plugin's): a step of `prompt_tokens` prompt tokens (0: decode rows alone)
         or a score begins. Its temporaries come from the step pool (step_pool), within the arena the givers keep
-        free: nothing is made room for, since the arena is there whenever no step holds it."""
+        free: nothing is made room for, since the arena is there whenever no step holds it. A load, whose arena is not
+        sized yet, makes its room here (load_room)."""
+        self.load_room()
         self._drain()
         self._step = ["score" if score else "prompt" if prompt_tokens else "decode", self._pool_bytes, 0]
         self.counts["steps"] += 1

@@ -57,7 +57,8 @@ def parser():
     tune.add_argument("--model", type=Path, help="the checkpoint folder whose shapes to tune for")
     tune.add_argument("--shapes", type=Path, help="instead of --model: a JSON file {structure: [shape, ...]}")
     tune.add_argument("--structure", action="append", help="sweep only this structure (repeatable)")
-    tune.add_argument("--out", type=Path, required=True, help="folder for <kernel>.json and <kernel>.report.json")
+    tune.add_argument("--out", type=Path, required=True, help="folder for <kernel>.json and <kernel>.report.json, and "
+                      "orders/<kernel>.json where another summation order is faster")
     tune.add_argument("--jobs", type=int, help="parallel builds (default: CPU count less 2)")
     tune.add_argument("--lock", type=Path, help="a file to hold an exclusive lock on while timing (a shared GPU)")
     tune.add_argument("--repeat", type=int, default=25)

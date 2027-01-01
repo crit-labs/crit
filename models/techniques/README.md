@@ -71,6 +71,9 @@ compose it.
   models-core helper it hands the spec to reads (`kv_shape`: `head_dim`, `kv_heads`); the fields the core reads or
   sets on every block (`block`, `prefix`, `kind`) aside.
 
+A tensor that holds rows a looped layer, one layer's after another's, is named in `loop_rows` too, from where the
+technique's spelling starts: the preflight's cut of a checkpoint keeps the kept layers' rows of it.
+
 [tests/test_technique_reads.py](../../tests/test_technique_reads.py) derives the three lists from the code (its ast:
 constants, loops and comprehensions, calls within the technique's own files, closures, attributes set on self) and
 fails where an entry lacks a read or declares one its code never makes; `python tests/test_technique_reads.py --write`
@@ -126,7 +129,8 @@ placeholder made the positions its rows take, and the request's inputs), `soft(i
 their rows, on the device), `exactness()` and `facts()`. A draft block (`DRAFTERS`) is a class the core asks
 `stored(checkpoint, prefix)`, then makes as `Class(model, prefix, spec)` (spec: the layout's draft entry) while the model loads: its `name` (the facts'
 drafter_kind), `taps(applications)` (the layer applications whose entry rows it reads, which the core keeps for any residual that gives its running row: `row(state)`),
-`spare` (cache positions its pass writes past the pending token), `weight_bytes(ck, vocabulary)`,
+`spare` (cache positions its pass writes past the pending token), `weight_bytes(ck, vocabulary)`, `drafts_per_pass` (the
+drafts a pass yields, 1 where it names none), `target_pass` (true where its pass runs the target's own layers),
 `device_bytes(ck, vocabulary, rows, tokens)` and `head(taps, rows, widest, tokens, head_matrix)`: the model's device
 draft head, whose `prompt(rows, features)` reads each prompt's feature rows. Its code imports the core's helpers as `from ..template.blocks import Context,
 row_sum, _tensor` and another technique's class as `from ..KEY.KEY import Class` (that key listed in

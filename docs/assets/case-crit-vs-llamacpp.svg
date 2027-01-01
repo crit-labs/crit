@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 312" role="img" aria-label="Decode of crit and llama.cpp on the same Qwen4-35B-A3B NVFP4 checkpoint and RTX 5090, measured by crit Eval: 466 against 233 tok/s, at 32K context 458 against 212, at 200K 426 against 184">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 312" role="img" aria-label="Decode of crit and llama.cpp on the same Qwen4-35B-A3B NVFP4 checkpoint and RTX 5090, measured by crit Eval: 568 against 233 tok/s, at 32K context 552 against 212, at 200K 516 against 184">
 <title>crit vs llama.cpp, decode</title><style>svg{font-family:-apple-system,'Segoe UI',Inter,Helvetica,Arial,sans-serif}.title{fill:#7d8590;font-size:14px;font-weight:600}.subtitle,.tick{fill:#7d8590;font-size:12px}.cat{fill:#7d8590;font-size:12.5px}.value{fill:#7d8590;font-size:12.5px;font-weight:600}.grid{stroke:#7d8590;stroke-opacity:.25}.axis{stroke:#7d8590;stroke-opacity:.6}.crit{fill:#c4513e}.llama{fill:#9ea4ab}</style>
 <text x="0" y="20" class="title">Decode, tok/s</text>
 <text x="0" y="38" class="subtitle">Same checkpoint, same RTX 5090, one crit Eval run each; llama.cpp with MTP drafts of 2, its best setting.</text>
@@ -6,29 +6,31 @@
 <rect x="170" y="54" width="12" height="12" rx="3" class="llama"/><text x="188" y="64" class="cat">llama.cpp + MTP (2)</text>
 <line x1="190.0" x2="190.0" y1="80" y2="262" class="axis"/>
 <text x="190.0" y="278" class="tick" text-anchor="middle">0</text>
-<line x1="284.0" x2="284.0" y1="80" y2="262" class="grid"/>
-<text x="284.0" y="278" class="tick" text-anchor="middle">100</text>
-<line x1="378.0" x2="378.0" y1="80" y2="262" class="grid"/>
-<text x="378.0" y="278" class="tick" text-anchor="middle">200</text>
-<line x1="472.0" x2="472.0" y1="80" y2="262" class="grid"/>
-<text x="472.0" y="278" class="tick" text-anchor="middle">300</text>
-<line x1="566.0" x2="566.0" y1="80" y2="262" class="grid"/>
-<text x="566.0" y="278" class="tick" text-anchor="middle">400</text>
+<line x1="268.3" x2="268.3" y1="80" y2="262" class="grid"/>
+<text x="268.3" y="278" class="tick" text-anchor="middle">100</text>
+<line x1="346.7" x2="346.7" y1="80" y2="262" class="grid"/>
+<text x="346.7" y="278" class="tick" text-anchor="middle">200</text>
+<line x1="425.0" x2="425.0" y1="80" y2="262" class="grid"/>
+<text x="425.0" y="278" class="tick" text-anchor="middle">300</text>
+<line x1="503.3" x2="503.3" y1="80" y2="262" class="grid"/>
+<text x="503.3" y="278" class="tick" text-anchor="middle">400</text>
+<line x1="581.7" x2="581.7" y1="80" y2="262" class="grid"/>
+<text x="581.7" y="278" class="tick" text-anchor="middle">500</text>
 <line x1="660.0" x2="660.0" y1="80" y2="262" class="grid"/>
-<text x="660.0" y="278" class="tick" text-anchor="middle">500</text>
+<text x="660.0" y="278" class="tick" text-anchor="middle">600</text>
 <text x="178" y="108" class="cat" text-anchor="end">Sampled decode</text>
-<rect x="190" y="86" width="438.4" height="18" rx="4" class="crit"/>
-<text x="636.4" y="99.5" class="value">466.4</text>
-<rect x="190" y="108" width="218.8" height="18" rx="4" class="llama"/>
-<text x="416.8" y="121.5" class="value">232.8</text>
+<rect x="190" y="86" width="445.2" height="18" rx="4" class="crit"/>
+<text x="643.2" y="99.5" class="value">568.4</text>
+<rect x="190" y="108" width="182.4" height="18" rx="4" class="llama"/>
+<text x="380.4" y="121.5" class="value">232.8</text>
 <text x="178" y="170" class="cat" text-anchor="end">Sampled decode at 32K</text>
-<rect x="190" y="148" width="430.3" height="18" rx="4" class="crit"/>
-<text x="628.3" y="161.5" class="value">458</text>
-<rect x="190" y="170" width="199.3" height="18" rx="4" class="llama"/>
-<text x="397.3" y="183.5" class="value">212</text>
+<rect x="190" y="148" width="432.3" height="18" rx="4" class="crit"/>
+<text x="630.3" y="161.5" class="value">552</text>
+<rect x="190" y="170" width="166.1" height="18" rx="4" class="llama"/>
+<text x="364.1" y="183.5" class="value">212</text>
 <text x="178" y="232" class="cat" text-anchor="end">Sampled decode at 200K</text>
-<rect x="190" y="210" width="400.6" height="18" rx="4" class="crit"/>
-<text x="598.6" y="223.5" class="value">426</text>
-<rect x="190" y="232" width="173.0" height="18" rx="4" class="llama"/>
-<text x="371.0" y="245.5" class="value">184</text>
+<rect x="190" y="210" width="403.8" height="18" rx="4" class="crit"/>
+<text x="601.8" y="223.5" class="value">516</text>
+<rect x="190" y="232" width="144.1" height="18" rx="4" class="llama"/>
+<text x="342.1" y="245.5" class="value">184</text>
 </svg>

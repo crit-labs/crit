@@ -14,10 +14,20 @@ complete block's key is the mean of its positions' raw keys, normed and rotated 
 token scores a block by the sum over its index heads of relu(query . key) / sqrt(dim), queries normed and rotated
 at the token's position, and keeps its highest-scoring blocks (crit's canonical choice: ties to the lower block).
 
-Keys: the layers keep one pool of keys only, a row a position (`pools`): a position's raw key, and at a block's
-last position, once the block is complete, the block's key in its place (the raw key of a block's last position
-is read by nothing else). So the pool follows a sequence exactly as its KV does, through steps, rounds, forks and
-truncations, and a block's key is rewritten whenever its last position is computed again. The mean is the norms'
+Keys: the layers keep one pool of keys only (`pools`), which follows a sequence exactly as its KV does, through steps,
+rounds, forks and truncations: a block's key is rewritten whenever its last position is computed again. What a row of
+it is depends on where the model can resume a sequence:
+
+- A model with recurrent layers (Qwen4) resumes only where its states stand. There the pool holds a row a block, its
+  key (the kv_cache plugin's `kv:stride`), and the raw keys of the last `block` - 1 positions are a convolution window
+  of the recurrence slot's, which steps, rounds, forks and kept places carry as they carry the layers' states. A
+  block's mean is the causal convolution of `block` taps of 1 / `block` at its last position, in one launch. The
+  blocks are of 2 to 8 positions, as the convolutions' taps are. The draft layer keeps a row a position.
+- Another model resumes a sequence at any position, inside a block too, and the raw keys before it must still be there.
+  The pool holds a row a position: its raw key, and at a block's last position, once the block is complete, the
+  block's key in its place (the raw key of a block's last position is read by nothing else).
+
+With a row a position the mean is the norms'
 `stream_sum` of the block's raw keys (the earlier ones read back from the pool); on crit's kernel sparse-indexer,
 where the pool holds the keys as written and the norms plugin's `stream_sum` is the kernel core's, `pooled_keys`
 gives its bits in one launch, the earlier keys read in place (no gather and no concatenation before the sum). A

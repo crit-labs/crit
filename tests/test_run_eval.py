@@ -99,6 +99,8 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         super().setUp()
         for patcher in (patch.dict(os.environ, {"CRIT_ENGINE_LOCK": "off",
                                                 "CRIT_RUNTIME_DIRECTORY": str(self.root / "runtime")}),
+                        # crit's code stays as it is while a test runs (tests/test_environment.py changes it).
+                        patch("crit.environment.code", lambda: "code"),
                         # No published reference package: the tests reach no network (a fetch took the 2 s deadline
                         # test's whole reservation before the reference scored).
                         patch("crit_eval.quality.packages.source", lambda given=None: None),
@@ -213,6 +215,98 @@ class RunEvalTests(RunFixture, unittest.TestCase):
         self.assertEqual(result["status"], original["status"], "a reused Eval is the kept result, whole")
         self.assertEqual(len(list(MeasurementStore(self.store.root / FOLDER).entries("eval"))), 1,
                          "a reuse keeps nothing new")
+
+    def scoring(self, digest="engine", around=None):
+        """Eval's quality part on an engine whose package settles its scores (its digest and its decisions record are
+        given)."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch("crit.engine.routes.package_digest", lambda package: digest))
+        stack.enter_context(patch("crit.run.recorded.answers", lambda *args: True))
+        if around is not None:
+            stack.enter_context(patch("crit.environment.environment", lambda *args: around))
+        return stack
+
+    def quality(self, **options):
+        with patch("crit_eval.quality.reference.score_data", self.score):
+            found = evaluation.evaluate(self.store, self.run_id, self.candidate_id, self.eval_data, ("quality",),
+                                        **options)
+        return read_json(self.directory / found["result"]["path"])
+
+    def test_an_eval_carries_the_scores_of_an_earlier_one_of_the_same_engine(self):
+        with self.scoring():
+            first = self.quality()
+            again = self.quality()
+            self.assertNotIn("carried", first["quality"])
+            carried = again["quality"]["carried"]
+            self.assertTrue(carried)
+            self.assertEqual({row["from"]["journal"] for row in carried}, {"attempt-0001.journal.jsonl"})
+            self.assertEqual({row["from"]["round"]["candidate_id"] for row in carried}, {self.candidate_id})
+            self.assertEqual(again["quality"]["sets"], first["quality"]["sets"])
+            self.assertEqual(len(again["quality"]["honesty"]["replies"]), len(first["quality"]["honesty"]["replies"]))
+            self.assertNotIn("carried", self.quality(fresh=True)["quality"], "--fresh scores every text")
+            self.assertNotIn("carried", self.quality(certify=True)["quality"], "what ships is measured whole")
+            self.assertNotIn("carried", self.quality(stage="full")["quality"])
+            for options in ({"reuse": True}, {"resume": True}):
+                with self.assertRaisesRegex(ValueError, "--fresh measures everything"):
+                    self.quality(fresh=True, **options)
+
+    def test_scores_are_carried_only_while_the_engine_and_its_environment_are_the_same(self):
+        around = {"crit": "a", "libraries": "b"}
+        with self.scoring(around=around):
+            self.quality()
+        for name, how in {"engine": {"digest": "another", "around": around},
+                          "environment": {"around": {**around, "libraries": "c"}}}.items():
+            with self.subTest(change=name), self.scoring(**how):
+                self.assertNotIn("carried", self.quality()["quality"])
+        with self.subTest(change="crit-eval's code"), self.scoring(around=around), \
+                patch("crit_eval.run.carry.code_sha256", lambda: "edited"):
+            self.assertNotIn("carried", self.quality()["quality"])
+        with self.subTest(change="how engines are reopened"), self.scoring(around=around), \
+                patch.object(evaluation.Served, "one_process", False):
+            self.assertNotIn("carried", self.quality()["quality"])
+        with self.subTest(change="none"), self.scoring(around=around):
+            self.assertIn("carried", self.quality()["quality"])
+
+    def test_a_kept_journal_that_changed_gives_no_score(self):
+        from crit.measurements import MeasurementStore, measurement_key
+        root = self.root / "kept"
+        root.mkdir()
+        (root / "a.journal.jsonl").write_text("{}\n")
+        measurements, said = MeasurementStore(root / "measurements"), []
+        key = measurement_key("eval-scores", {"engine_sha256": "e"}, None, "m", {}, {}, {})
+        measurements.record(key, result={"path": "a.journal.jsonl", "sha256": file_sha(root / "a.journal.jsonl")})
+        self.assertEqual(evaluation.kept_scores(measurements, key, said.append), root / "a.journal.jsonl")
+        self.assertEqual(said, [])
+        (root / "a.journal.jsonl").write_text("{}\n\n")
+        self.assertIsNone(evaluation.kept_scores(measurements, key, said.append))
+        (root / "a.journal.jsonl").unlink()
+        self.assertIsNone(evaluation.kept_scores(measurements, key, said.append))
+        self.assertIsNone(evaluation.kept_scores(measurements, {**key, "environment": {"crit": "b"}}, said.append))
+        self.assertIn("gone or changed", said[0])
+        self.assertIn("differs in environment.crit", said[2])
+
+    def test_an_eval_whose_environment_changed_while_it_measured_is_not_kept(self):
+        from crit.measurements import FOLDER, MeasurementStore
+        found = iter([{"crit": "a"}, {"crit": "b"}])
+        with self.scoring(), patch("crit.environment.environment", lambda *args: next(found)):
+            self.quality()
+        kept = MeasurementStore(self.store.root / FOLDER)
+        self.assertEqual([*kept.entries("eval"), *kept.entries("eval-scores")], [])
+
+    def test_an_engine_its_package_does_not_settle_has_no_key_for_its_scores(self):
+        prepared = {"model": {"sha256": "m"}}
+        def key(configuration):
+            return evaluation.scores_key(self.folder, configuration, None, prepared, {}, 4096, True)
+        def refused(package):
+            raise ValueError("no plugin package")
+        with patch("crit.engine.routes.package_digest", refused):
+            self.assertEqual(key({}), (None, "no plugin package"))
+        with patch("crit.engine.routes.package_digest", lambda package: "engine"):
+            found, why = key({})
+            self.assertIsNone(found)
+            self.assertIn("no decisions record", why)
+            with patch("crit.run.external.spec_of", lambda configuration: {"command": []}):
+                self.assertIn("external", key({})[1])
 
     def test_eval_fetches_no_package_beside_the_scores_its_data_holds(self):
         # Both quality modes judge against the same scores, and no run reads the allowance a package may carry: a
@@ -439,8 +533,13 @@ class BaselineTests(RunFixture, unittest.TestCase):
         folder = self.directory / "candidates" / candidate
         found = evaluation.baseline_package
         self.assertIsNone(found(self.store, self.run_id, candidate))   # not packaged
+        with self.assertRaisesRegex(ValueError, "no completed Eval result and no package"):
+            evaluation.baseline_result(self.store, self.run_id, candidate)
         (folder / "package").mkdir()
         (folder / "package/manifest.json").write_text("{}", encoding="utf-8")
+        # A candidate sealed without an Eval has no result to compare with, and its package is measured all the same.
+        self.assertIsNone(evaluation.baseline_result(self.store, self.run_id, candidate))
+        self.assertEqual(found(self.store, self.run_id, candidate).resolve(), (folder / "package").resolve())
         (folder / "eval").mkdir()
         (folder / "eval/attempt-0001.json").write_text("{}", encoding="utf-8")
         for value in (candidate, f"candidates/{candidate}/eval/attempt-0001.json", folder / "eval/attempt-0001.json"):
@@ -457,7 +556,7 @@ class BaselineTests(RunFixture, unittest.TestCase):
         (data / PREPARED).write_text("{}", encoding="utf-8")
         prepared = {"model": {"sha256": "m" * 64}}
         one, other = ({"attempt": "attempt-0002", "decode": value} for value in (400.0, 410.0))
-        keys = [evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": baseline}, ["speed"])
+        keys = [evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": baseline}, ["speed"], {})
                 for baseline in (one, dict(one), other, None)]
         self.assertEqual(keys[0], keys[1], "the same result, the same key")
         self.assertNotEqual(keys[0], keys[2], "another baseline, another Eval")
@@ -466,8 +565,14 @@ class BaselineTests(RunFixture, unittest.TestCase):
         package = self.root / "base-package"
         package.mkdir()
         (package / "manifest.json").write_text("{}", encoding="utf-8")
-        with_package = evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": one, "baseline_package": package}, ["speed"])
+        with_package = evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": one, "baseline_package": package},
+                                           ["speed"], {})
         self.assertNotEqual(keys[0], with_package)
+        another = evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": one}, ["speed"], {"crit": "edited"})
+        self.assertNotEqual(keys[0], another, "crit's code is part of the measurement")
+        with patch("crit_eval.run.carry.code_sha256", lambda: "edited"):
+            edited = evaluation.eval_key("p" * 64, None, prepared, data, {"baseline": one}, ["speed"], {})
+        self.assertNotEqual(keys[0], edited, "and so is crit-eval's, within one version")
 
 
 if __name__ == "__main__":

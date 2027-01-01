@@ -122,6 +122,7 @@ is weights in x bits times activations in y bits.
 | FP8 in blocks (`fp8:block`) | fp8-block-rows' declared rows | its `gemm-native-blocks` | its `gemm-staged` | its `gemm-staged` |
 | MXFP8, W8A8 (`mxfp8_activations: mxfp8`) | the tile on the quantized rows | the tile up to 64 rows, then fp8-block-rows' `gemm-native` | `gemm-native`, one configuration | the prompt tile |
 | NVFP4, W4A4 | mma-rows' FP4 MMA (sm_120), else the tile | int-block-experts' `gemm-native` | the same, one configuration | mma-rows' FP4 prompt tile (sm_120), else the prompt tile |
+| NVFP4, FP8 with pairs (`nvfp4_pair`, `fp8_pair`) | mma-rows' code tile (sm_120) | needs `prompt_gemm: tile` | needs `prompt_gemm: tile` | mma-rows' code prompt tile |
 | NVFP4 or MXFP8 weight only (W4A16, W8A16) | the tile | the tile up to 64 rows, then decoded to BF16 for fixed-tile-gemm | decoded, fixed-tile-gemm | the prompt tile |
 | AWQ, GPTQ (INT4, W4A16) | the tile | the prompt tile | the prompt tile | the prompt tile |
 
@@ -149,6 +150,14 @@ longer prompt.
 A stored NVFP4 matrix multiplies NVFP4 activations (`activations: nvfp4`, W4A4) or 16-bit ones (`bf16`, W4A16, weight
 only), an FP8 one E4M3 rows (`fp8_activations: fp8`, W8A8) or 16-bit ones (`bf16`, W8A16). Quantizing the activations to
 4 bits moves every product by several percent, which a preserve-mode engine may not afford.
+
+**Pairs** (`activations: nvfp4_pair`, `fp8_activations: fp8_pair`) lie between: each row is the sum of two quantized
+rows, the second the first's error, both on the fast tensor cores
+([mma-rows](../../../../kernels/techniques/projections/mma-rows/README.md#rows-as-pairs-of-quantized-rows)). They need
+`prompt_gemm: tile`, `gemv: fp4`, `decode_activations: prompt` and the sm_120 family, and give prompts and decode the
+same bits. A matrix the tiles do not take (K not a multiple of 128 for NVFP4, 64 for FP8) multiplies 16-bit rows. The
+facts and a plan's `prompt_activations` call them `pair`. In a 27B hybrid, exact prompts of 32,768 tokens took 9.7 s
+with pairs and 15.1 s with 16-bit rows, at a mean KL of 0.0216 and 0.0201 against the reference.
 
 A call's `prompt` says which rows it multiplies, never its length: decode rows (decode steps, verify windows) or a
 prompt chunk. A decode call takes as many rows as the matrix's kernel does (`call_rows(matrix)`, the fact

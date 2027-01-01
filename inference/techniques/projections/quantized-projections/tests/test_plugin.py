@@ -196,6 +196,13 @@ class QuantizedProjectionsTests(PluginTestCase):
         with self.assertRaisesRegex(ValueError, "decode_formats names fp8=bf16"):
             module.resolve(context, {**options, "decode_activations": "prompt", "decode_formats": "fp8=bf16",
                                      "prompt_gemm": "tile"}, None)
+        with self.assertRaisesRegex(ValueError, "pairs of quantized rows: the fp8_activations option"):
+            module.resolve(context, {**options, "decode_activations": "prompt", "fp8_activations": "fp8_pair",
+                                     "prompt_gemm": "tile"}, None)
+        kernels.use_activations({"fp8": "pair"})
+        module.resolve(context, {**options, "decode_activations": "prompt", "fp8_activations": "fp8_pair",
+                                 "prompt_gemm": "tile"}, None)
+        kernels.use_activations("stored")
         # A 16-bit head re-encoded to NVFP4 is weight only: its prompt rows multiply 16-bit activations.
         with self.assertRaisesRegex(ValueError, "nvfp4 matrices' prompt rows .* weight only"):
             module.resolve(context, {**options, "decode_activations": "prompt", "head": "nvfp4",

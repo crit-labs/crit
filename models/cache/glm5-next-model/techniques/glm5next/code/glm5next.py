@@ -214,10 +214,10 @@ class LatentIndexed(IndexedAttention):
         self._selection()
 
     # -- the rows -----------------------------------------------------------------------------------------------------
-    def _each(self, equation, x, weights, ctx):
+    def _each(self, equation, x, weights):
         """The per-head products of rows x ([tokens][heads][n]) with a matrix a head, in FP32 (blocks.alone)."""
         torch = self.m.torch
-        return alone(self.m, ctx, lambda rows: torch.einsum(equation, rows, weights), x.float())
+        return alone(lambda rows: torch.einsum(equation, rows, weights), x.float())
 
     def _rows(self, h, ctx):
         """(queries [tokens][heads][rank] absorbed into the latent space, the latent [tokens][1][rank], the queries'
@@ -225,19 +225,19 @@ class LatentIndexed(IndexedAttention):
         m, t = self.m, h.shape[0]
         resid = m._norm(ctx.mm(h, self.q_a), self.q_a_norm)
         q = ctx.mm(resid, self.q_b).reshape(t, self.heads, self.plain)
-        queries = self._each("thd,hdr->thr", q, self.keys_up, ctx).to(h.dtype).contiguous()
+        queries = self._each("thd,hdr->thr", q, self.keys_up).to(h.dtype).contiguous()
         latent = m._norm(ctx.mm(h, self.kv_a), self.kv_norm).reshape(t, 1, self.rank).contiguous()
         return queries, latent, resid
 
     def _index_rows(self, h, resid, ctx):
         """(index queries [tokens][heads][dim], the pool's rows [tokens][2 dim]: each token's index key, then its gate
         scores, head weights FP32 [tokens][heads] times 1 / sqrt(heads))."""
-        torch, m, t = self.m.torch, self.m, h.shape[0]
+        torch, t = self.m.torch, h.shape[0]
         q = ctx.mm(resid, self.index_q).reshape(t, self.index_heads, self.index_dim)
         raw = ctx.mm(h, self.index_k)
         k = torch.nn.functional.layer_norm(raw.float(), (self.index_dim,), self.k_norm[0], self.k_norm[1],
                                            1e-6).to(h.dtype)
-        gate = alone(m, ctx, lambda x: torch.nn.functional.linear(x, self.pool_gate), h.to(torch.bfloat16))
+        gate = alone(lambda x: torch.nn.functional.linear(x, self.pool_gate), h.to(torch.bfloat16))
         w = ctx.mm(h, self.index_w).float() * self.head_factor
         return q.contiguous(), torch.cat([k, gate.to(h.dtype)], dim=-1).contiguous(), w.contiguous()
 
@@ -271,7 +271,7 @@ class LatentIndexed(IndexedAttention):
     def exactness(self):
         """The lower of its per-head products' level (blocks.alone) and its selection's (IndexedAttention)."""
         from crit_plugins.exactness import PHASES, rank
-        own, picks = alone_levels(self.m), super().exactness()
+        own, picks = alone_levels(), super().exactness()
         return {phase: (own[phase] if picks[phase] is None else min(own[phase], picks[phase], key=rank))
                 for phase in PHASES}
 
@@ -295,7 +295,7 @@ class LatentIndexed(IndexedAttention):
         if getattr(ctx, "parents", None) is not None:
             extra["parents"] = ctx.parents
         mixed = m.attention.forward(self.layer, queries, m.pools[self.pool], ctx.batch, scale=self.scale, **extra)
-        out = self._each("thr,hvr->thv", mixed, self.values_up, ctx).to(h.dtype)
+        out = self._each("thr,hvr->thv", mixed, self.values_up).to(h.dtype)
         return ctx.mm(out.reshape(t, self.heads * self.values), self.o)
 
 

@@ -97,6 +97,102 @@ Measured with `crit-eval` (`crit-eval-v0.10.6`). Decode is sampled at the model'
 ---
 
 <details>
+<summary><img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/icons/thinkingmachines.png" width="16" height="16" alt="Thinking Machines" /> <strong>[Inkling architecture] Looped MoE, fits VRAM</strong></summary>
+
+<br />
+
+**Goal:** Build an engine for a mixture-of-experts model that runs its middle layers several times.
+**Limit:** A budget of three candidates; quality mode `speed` with exactness `relaxed`.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="16%">
+      <strong>
+
+4h 31m</strong>
+
+Run time
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+260.1 tok/s</strong>
+
+Sampled decode
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+8,207 tok/s</strong>
+
+Prefill
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+135 ms</strong>
+
+TTFT
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
++30.5%</strong>
+
+Perplexity vs reference
+    </td>
+    <td align="center" width="16%">
+      <strong>
+
+0.11</strong>
+
+Mean KL divergence
+    </td>
+  </tr>
+</table>
+</div>
+
+<br />
+
+The engine runs Inkling-2-Mini on one RTX 5090 with 200,000 tokens of context. The model has 24 layers and passes three
+times through the middle twelve, so a token goes through 48. It runs on crit's `inkling2-loop-model` and library plugins, with
+four block drafts a round (2.7 tokens a round sampled), the output head held in NVFP4 and four kernels on tables swept
+for this model's shapes.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/case-inkling-loop.svg" width="720" alt="Inkling-2-Mini: sampled decode and prefill of each Eval-measured candidate: decode 242.1 and 260.1 tok/s, prefill 7,479 and 8,207" />
+</p>
+
+| Candidate | Sampled decode | Prefill | TTFT | Four clients | Eval |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 3 | 242.1 | 7,479 | 146 ms | 354 | small |
+| 6 | 260.1 | 8,207 | 135 ms | 369 | certified, all gates pass |
+
+Candidate 2, the first that passed its checks, had no Eval; 1, 4 and 5 are drafts that failed a build or a check.
+Side by side on held-out prompts, over 12 rounds, candidate 6 decodes 1.3% faster than candidate 3, so the speed cases
+overstate the last step.
+
+Measured with `crit-eval` (`crit-eval-v0.10.6`). Decode is sampled at temperature 1.0, the geometric mean over five of
+Eval's six speed cases: agent-long's conversation is too long under this model's chat template. So the speeds are not
+comparable with a result over every case.
+
+- **By case:** code 276 tok/s, tool calls 271, long summaries 270, chat 244, math 242; a chat prompt reaches its first token in
+  67 ms, and a follow-up turn served from the prompt cache in 64 ms
+- **Long context:** 281 tok/s decode at 32K and 170 tok/s at 200,000 tokens; a full 200,000-token prompt reaches its first
+  token in 43 s; held-out prompts in other languages and code decode at 236 tok/s
+- **Concurrency:** 226 tok/s with one client, 316 with two, 369 with four
+- **Quality:** the worst path (replies after 1,024-token prompts) uses 76% of the drift budget. The model is sensitive to
+  rounding: the checkpoint run in plain 16-bit uses 134% on one set of texts.
+- **Not measured:** tool-call validity, since Eval does not parse this chat template's format, and the run's price. Open track.
+- **What is left:** decode runs at 38% of its limit and prefill at 3%. The experts carry no scales for 4-bit activations, so
+  prompts multiply 16-bit ones; the faster arithmetic read 11,008 tok/s and used 115% of the drift budget.
+
+</details>
+
+---
+
+<details>
 <summary><img src="https://raw.githubusercontent.com/crit-labs/crit/main/docs/assets/icons/nvidia.svg" width="16" height="16" alt="NVIDIA" /> <strong>[Dory architecture] Looped hybrid, fits VRAM</strong></summary>
 
 <br />

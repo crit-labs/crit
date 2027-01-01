@@ -2,7 +2,8 @@
 technique: an NVFP4, FP8, MXFP8, BF16 or INT4 matrix [N][K] times BF16 rows [M][K], the activations used as they are
 (weight only: W4A16, W8A16) or quantized as a prompt's are (FP8 per row: W8A8; NVFP4 per 16-value block: W4A4), FP32
 sums. On mma.m16n8k16 every value enters exactly (BF16 operands, FP32 accumulate); acts fp8_mma and nvfp4_mma multiply
-the quantized rows as codes on the FP8 and the block-scaled FP4 MMA. Each weight is read once a launch. The order of
+the quantized rows as codes on the FP8 and the block-scaled FP4 MMA, acts nvfp4_pair and fp8_pair a row as the sum of
+two quantized ones there. Each weight is read once a launch. The order of
 every output's sum is the matrix's alone (order_splits, the same on every device and in every tuning): a row gets the
 same bits alone, in a decode call of up to 16 rows, in a prompt's tile of any length, on any GPU. The build's tuning
 picks how a tile runs (speed only; kernel.json's structures decode-tile, fp8-tile and fp4-tile).
@@ -29,8 +30,11 @@ from ._crit_formats import ops_for
 from ._ops import ops
 
 WEIGHTS = {"nvfp4": 0, "fp8": 1, "mxfp8": 2, "bf16": 3, "int4_zp": 4}
-ACTS = {"bf16": 0, "fp8_rows": 1, "nvfp4": 2, "nvfp4_mma": 3, "fp8_mma": 4}
-FP8_STEP, FP4_STEP = 256, 128   # K a step of the FP8 and of the FP4 MMA covers (their splits are of these steps)
+ACTS = {"bf16": 0, "fp8_rows": 1, "nvfp4": 2, "nvfp4_mma": 3, "fp8_mma": 4, "nvfp4_pair": 5, "fp8_pair": 6}
+PAIRS = {"nvfp4": "nvfp4_pair", "fp8": "fp8_pair"}   # weights -> the acts that take each row as two quantized ones
+# K a step of the FP8 MMA, of the FP4 MMA and of FP8 pairs covers (their splits are of these steps)
+FP8_STEP, FP4_STEP, PAIR_STEP = 256, 128, 64
+CODE_STEPS = {"nvfp4_mma": FP4_STEP, "nvfp4_pair": FP4_STEP, "fp8_pair": PAIR_STEP}   # the code tiles' acts
 MAX_ROWS = 64     # activation rows a call takes
 STEP = 32         # K is a multiple of it
 VALUES = {name: int(ops.step_values(code)) for name, code in WEIGHTS.items()}   # K a step of the BF16 MMA takes
@@ -39,9 +43,9 @@ QUANTIZED = ("fp8_rows", "fp8_mma")   # the acts mm_rows takes already quantized
 EPILOGUES = ("silu_gates", "stream_sum")   # the functions mm_rows finishes its products with (epilogue)
 STREAM_PARTS = (2, 4)       # the streams stream_sum takes, each of a multiple of 8 values
 
-__all__ = ["ACTS", "EPILOGUES", "FP4_STEP", "FP8_STEP", "MAX_ROWS", "PROMPT_TOKENS", "QUANTIZED", "STEP",
-           "STREAM_PARTS", "VALUES", "WEIGHTS", "eligible", "fp4_mma", "fp8_mma", "interleave_glu", "mm_prompt",
-           "mm_rows", "order_splits", "owns_rows", "partial_elements", "plan", "prompt_ctas", "quantize_fp8_rows",
+__all__ = ["ACTS", "CODE_STEPS", "EPILOGUES", "FP4_STEP", "FP8_STEP", "MAX_ROWS", "PAIRS", "PAIR_STEP", "PROMPT_TOKENS",
+           "QUANTIZED", "STEP", "STREAM_PARTS", "VALUES", "WEIGHTS", "eligible", "fp4_mma", "fp8_mma", "interleave_glu",
+           "mm_prompt", "mm_rows", "order_splits", "owns_rows", "pair_mma", "partial_elements", "plan", "prompt_ctas", "quantize_fp8_rows",
            "quantize_nvfp4", "quantize_nvfp4_rows", "row_tiles", "scratch_bytes"]
 
 
@@ -71,7 +75,11 @@ def order_splits(rows: int, columns: int, weights: str, acts: str = "bf16") -> i
         raise ValueError(f"the FP8 MMA takes FP8 weights, not {weights}")
     if acts == "nvfp4_mma" and (weights != "nvfp4" or columns % FP4_STEP):
         raise ValueError(f"the FP4 MMA takes NVFP4 weights with K a multiple of {FP4_STEP}, not {weights} x {columns}")
-    step, least = {"fp8_mma": (FP8_STEP, 2), "nvfp4_mma": (FP4_STEP, 2)}.get(acts, (VALUES[weights], 1))
+    if acts in PAIRS.values() and (PAIRS.get(weights) != acts or columns % CODE_STEPS[acts]):
+        raise ValueError(f"{acts} takes {'NVFP4' if acts == 'nvfp4_pair' else 'FP8'} weights with K a multiple of "
+                         f"{CODE_STEPS[acts]}, not {weights} x {columns}")
+    step = {"fp8_mma": FP8_STEP, **CODE_STEPS}.get(acts)
+    step, least = (step, 2) if step else (VALUES[weights], 1)
     steps, groups, splits = math.ceil(columns / step), math.ceil(rows / 16), 1
     for more in range(2, min(ORDER_WARPS, steps // least) + 1):
         if math.ceil(groups / (ORDER_WARPS // more)) <= ORDER_CTAS:
@@ -86,7 +94,8 @@ def partial_elements(tokens: int, rows: int, splits: int, acts: str = "bf16") ->
     CTA."""
     if tokens <= 16 or splits < 2 or acts == "fp8_mma":
         return 0
-    return splits * math.ceil(rows / 512) * 512 * math.ceil(tokens / 128) * 128
+    codes = tokens * (2 if acts in PAIRS.values() else 1)   # a pair's tile sums both of its code rows
+    return splits * math.ceil(rows / 512) * 512 * math.ceil(codes / 128) * 128
 
 
 # An engine keeps the copies of quantized-projections and gguf-projections it was built with, and they run on the
@@ -121,6 +130,15 @@ def fp8_mma(device=None) -> bool:
     return device.type == "cuda" and bool(ops.fp8_mma(torch.empty(0, device=device)))
 
 
+def pair_mma(weights: str, device=None) -> bool:
+    """Whether the acts PAIRS[weights] run on `device` with this build (NVFP4 where fp4_mma(); FP8 on the sm_120
+    family too)."""
+    device = torch.device(device or "cuda")
+    if weights not in PAIRS or device.type != "cuda":
+        return False
+    return fp4_mma(device) if weights == "nvfp4" else bool(ops.fp8_pair(torch.empty(0, device=device)))
+
+
 def mm_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str, scales=None, row_scale=None,
             acts: str = "bf16", input_scale: float = 1.0, blocked: bool = False, groups: int = 0, warps: int = 0,
             splits: int = 1, scratch=None, partial=None, counters=None, zeros=None, group: int = 0, glu: bool = False,
@@ -131,7 +149,10 @@ def mm_rows(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str, s
     input_scale, the block scale e4m3(min(amax * fp32(1 / 6) * input_scale, 448)), multiplied as BF16 values; out =
     sum * row_scale * fp32(1 / input_scale)), fp8_mma (fp8_rows' activations multiplied as codes on the FP8 MMA, where
     fp8_mma()), nvfp4_mma (nvfp4's multiplied as codes with their block scales on the FP4 MMA, NVFP4 weights with
-    blocked scales, K a multiple of FP4_STEP, where fp4_mma()); each instruction has an order of its own. splits:
+    blocked scales, K a multiple of FP4_STEP, where fp4_mma()), nvfp4_pair and fp8_pair (each row as the sum of two
+    quantized rows under the row's own scale, the second the first's error quantized again, both multiplied as codes:
+    BF16's precision, almost, at the FP4 and FP8 MMA's rates; where pair_mma(weights); no input_scale); each instruction
+    has an order of its own. splits:
     order_splits() with the acts. int4_zp weights: scales FP16 and zeros uint8 [N][K / group]. glu: w holds an MLP's
     gate and up rows interleaved by eights (interleave_glu), N a multiple of 16, and out [M][N / 2] is silu(gate) * up
     of the two projections as they would be stored (each rounded to out's dtype), one rounding after the product.
@@ -182,7 +203,8 @@ def mm_prompt(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, weights: str,
     decoded alone or batched, so a prompt's tokens score as they are served. Each decoded weight serves PROMPT_TOKENS
     rows a CTA (a GEMM's reuse); quantized activations take scratch_bytes(M, K, acts) of scratch. acts nvfp4_mma (NVFP4
     weights with blocked scales, K a multiple of FP4_STEP, where fp4_mma()): the FP4 prompt tile, every element with the
-    bits mm_rows gives it on the FP4 MMA. acts fp8_mma has no prompt tile (a GEMM on the FP8 MMA takes those prompts).
+    bits mm_rows gives it on the FP4 MMA; nvfp4_pair and fp8_pair likewise. acts
+    fp8_mma has no prompt tile (a GEMM on the FP8 MMA takes those prompts).
     glu: as mm_rows'. partial (FP32) and counters (int32 zeros, left zero), given together: with splits > 1, a tile's
     splits run in several CTAs (prompt_ctas) where the partial sums fit, each split's chain stored and added in split
     order, so the bits stay those of one CTA running them all; a short prompt or a narrow matrix then fills the GPU.

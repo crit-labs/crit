@@ -346,18 +346,17 @@ Every kernel is source: CUDA files (`.cu`, `.cuh`), Triton files (`.py`), or bot
   generated headers: `crit_tuning.h` holds the tile sizes and similar settings, `crit_formats.h` says which weight
   formats to compile, and `registration.h` registers the operations with PyTorch.
 
-The simplest way to get the generated files is to let a checkout of the repository build the kernel once, on a machine
-with the target GPU, PyTorch and the CUDA toolkit's `nvcc`. Put the checkout's `kernels`, `cli` and
-`inference/core/python` folders on `PYTHONPATH`, then:
+The simplest way to get the generated files is to let an installed crit build the kernel once, on a machine with the
+target GPU, PyTorch and the CUDA toolkit's `nvcc`:
 
-```python
-from crit_kernels.build import build
-folder, package, _ = build("mma-rows")   # archs=["120a"] compiles for that architecture, on a machine without a GPU
+```sh
+crit kernels build mma-rows               # --arch 120a compiles for that architecture, on a machine without a GPU
 ```
 
-`folder` then holds the package with its compiled library, the settings that it was built with (`tuning.json`), and the
-generated headers in `include/`. Compile the sources in your own build with that folder, the shared headers and the
-kernel's folder on the include path. The environment variable `CRIT_KERNEL_CACHE` names the folder that builds go to.
+It prints the `folder` that then holds the package with its compiled library, the settings that it was built with
+(`tuning.json`), and the generated headers in `include/`. Compile the sources in your own build with that folder, the
+shared headers and the kernel's folder on the include path. The environment variable `CRIT_KERNEL_CACHE` names the folder
+that builds go to.
 
 The settings are defaults that work for every shape. The best tile sizes depend on the GPU and the matrix, so time a few
 on yours: each page says which settings change only speed and which change the order of a sum."""
@@ -380,34 +379,40 @@ def index(techniques, root=ROOT):
     return "\n".join(lines + ["", BUILDING]) + "\n"
 
 
+def pinned(text, source, names, version, root):
+    """The Markdown TEXT of the repository's page SOURCE, moved out of the repository with the pages of `names`
+    ({path in the repository: path there}, SOURCE's among them): a link to one of them leads there, any other link into
+    the repository to its file at the release's tag. A checkout refuses a link to a file it does not have; an installed
+    crit and a source distribution lack files the pages link."""
+    root = Path(root)
+    complete = (root / ".github").is_dir()
+
+    def address(match):
+        target, _, anchor = match.group(2).partition("#")
+        if not target or re.match(r"[a-z][a-z0-9+.-]*:", target):   # a heading of the page, or a web address
+            return match.group(0)
+        path = PurePosixPath(os.path.normpath(os.path.join(os.path.dirname(source), target)).replace("\\", "/")).as_posix()
+        anchor = "#" + anchor if anchor else ""
+        if path in names:
+            there = os.path.relpath(names[path], os.path.dirname(names[source]) or ".").replace("\\", "/")
+            return match.group(1) + there + anchor + match.group(3)
+        if complete and not (root / path).exists():
+            raise ValueError(f"{source} links {target}, which is not there")
+        tree = "tree" if (root / path).is_dir() or not PurePosixPath(path).suffix else "blob"
+        return f"{match.group(1)}{REPOSITORY}/{tree}/v{version}/{path}{anchor}{match.group(3)}"
+    return _LINK.sub(address, text)
+
+
 def exported(version, root=ROOT):
     """{path: Markdown} of the export: index.md and KIND/ID.md per technique. A link to the index or to another
-    technique's page stays inside the export; any other link into the repository goes to its file at the release's tag.
-    A checkout refuses a link to a file it does not have; an installed crit carries the library without the rest."""
+    technique's page stays inside the export; any other link into the repository goes to its file at the release's tag
+    (pinned)."""
     root, techniques = Path(root), load(root)
     names = {INDEX: "index.md"} | {f"{t.folder}/{PAGE}": f"{t.ref}.md" for t in techniques}
     texts = {INDEX: index(techniques, root).replace("\n\n", f"\n\nThis copy holds the pages of crit {version} "
                                                     f"({REPOSITORY}, Apache License 2.0).\n\n", 1)}
     texts |= {f"{t.folder}/{PAGE}": page(t, root) for t in techniques}
-    complete = (root / "pyproject.toml").is_file()
-
-    def rewritten(source):
-        def address(match):
-            target, _, anchor = match.group(2).partition("#")
-            if not target or re.match(r"[a-z][a-z0-9+.-]*:", target):   # a heading of the page, or a web address
-                return match.group(0)
-            path = PurePosixPath(os.path.normpath(f"{os.path.dirname(source)}/{target}").replace("\\", "/")).as_posix()
-            anchor = "#" + anchor if anchor else ""
-            if path in names:
-                there = os.path.relpath(names[path], os.path.dirname(names[source]) or ".").replace("\\", "/")
-                return match.group(1) + there + anchor + match.group(3)
-            if complete and not (root / path).exists():
-                raise ValueError(f"{source} links {target}, which is not there")
-            tree = "tree" if (root / path).is_dir() or not PurePosixPath(path).suffix else "blob"
-            return f"{match.group(1)}{REPOSITORY}/{tree}/v{version}/{path}{anchor}{match.group(3)}"
-        return _LINK.sub(address, texts[source])
-
-    return {names[source]: rewritten(source) for source in texts}
+    return {names[source]: pinned(text, source, names, version, root) for source, text in texts.items()}
 
 
 def export(folder, version, root=ROOT):

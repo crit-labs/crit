@@ -8,7 +8,6 @@
 #include "crit_kcore/torch.cuh"
 
 #include "mma_rows.h"
-#include "fp4_mma.h"
 
 namespace mr = crit::kernels::mma_rows;
 
@@ -67,15 +66,19 @@ mr::Problem product(const char* what, int64_t most, const torch::Tensor& x, cons
               ": weights 0 NVFP4, 1 FP8, 2 MXFP8, 3 BF16, 4 INT4 with a zero point");
   const bool valid = acts == mr::kActBf16 || (acts == mr::kActNvfp4 && weights == mr::kNvfp4) ||
                      ((acts == mr::kActFp8Rows || acts == mr::kActFp8Mma) && weights == mr::kFp8) ||
-                     (acts == mr::kActNvfp4Mma && weights == mr::kNvfp4 && blocked);
+                     ((acts == mr::kActNvfp4Mma || acts == mr::kActNvfp4Pair) && weights == mr::kNvfp4 && blocked) ||
+                     (acts == mr::kActFp8Pair && weights == mr::kFp8);
   TORCH_CHECK(valid, what, ": activations 0 BF16 (any weights), 1 FP8 rows (FP8 weights), 2 NVFP4 (NVFP4 weights), "
-                     "3 NVFP4 on the FP4 MMA (NVFP4 weights with blocked scales), 4 FP8 rows on the FP8 MMA (FP8 weights)");
-  if (acts == mr::kActNvfp4Mma || acts == mr::kActFp8Mma) {
+                     "3 NVFP4 on the FP4 MMA (NVFP4 weights with blocked scales), 4 FP8 rows on the FP8 MMA (FP8 weights), "
+                     "5 pairs of NVFP4 rows (as 3), 6 pairs of FP8 rows (FP8 weights)");
+  if (mr::on_code_tile(static_cast<int>(acts)) || acts == mr::kActFp8Mma) {
     const c10::cuda::CUDAGuard guard(x.device());
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    TORCH_CHECK(acts != mr::kActNvfp4Mma || k % mr::kFp4Step == 0, what, ": the FP4 MMA takes K a multiple of ",
-                mr::kFp4Step, ", not ", k);
-    TORCH_CHECK(acts != mr::kActNvfp4Mma || mr::fp4_mma(), what, ": this device or build has no FP4 MMA");
+    const int step = mr::code_step(static_cast<int>(weights));
+    TORCH_CHECK(acts == mr::kActFp8Mma || k % step == 0, what, ": these activations take K a multiple of ", step,
+                ", not ", k);
+    TORCH_CHECK(acts != mr::kActFp8Pair || mr::fp8_pair(), what, ": this device or build has no FP8 pairs");
+    TORCH_CHECK((acts != mr::kActNvfp4Mma && acts != mr::kActNvfp4Pair) || mr::fp4_mma(), what, ": this device or build has no FP4 MMA");
     TORCH_CHECK(acts != mr::kActFp8Mma || mr::fp8_mma(), what, ": this device or build has no FP8 MMA");
   }
   TORCH_CHECK(splits >= 1 && splits <= mr::kMaxSplits, what, ": 1 to ", mr::kMaxSplits, " splits");
@@ -252,12 +255,13 @@ void mm_prompt(const torch::Tensor& x, const torch::Tensor& w, const std::option
                const std::optional<torch::Tensor>& zeros, int64_t group, int64_t glu,
                const std::optional<torch::Tensor>& partial, const std::optional<torch::Tensor>& counters,
                const std::optional<torch::Tensor>& act_scale) {
-  TORCH_CHECK(acts != mr::kActFp8Mma, "mm_prompt: activations 4 have no prompt tile (0 to 3)");
+  TORCH_CHECK(acts != mr::kActFp8Mma, "mm_prompt: activations 4 have no prompt tile (0 to 3, 5 and 6)");
   mr::Problem p = product("mm_prompt", kAnyRows, x, w, scales, row_scale, weights, acts, input_scale, blocked, splits,
                           scratch, zeros, group, act_scale, partial, counters);
-  if (acts == mr::kActNvfp4Mma) {
-    TORCH_CHECK(splits <= p.K / mr::kFp4Step, "mm_prompt: at most one split a step of K (", p.K / mr::kFp4Step, ")");
-    TORCH_CHECK(aligned(*scales, 16), "mm_prompt: the FP4 MMA's prompt rows copy the scale tiles whole: scales on 16 bytes");
+  if (mr::on_code_tile(p.acts)) {
+    const int steps = p.K / mr::code_step(p.weights);
+    TORCH_CHECK(splits <= steps, "mm_prompt: at most one split a step of K (", steps, ")");
+    TORCH_CHECK(p.weights != mr::kNvfp4 || aligned(*scales, 16), "mm_prompt: the FP4 MMA's prompt rows copy the scale tiles whole: scales on 16 bytes");
   }
   TORCH_CHECK(glu == 0 || (glu == 1 && p.N % 16 == 0),
               "mm_prompt: glu 1 takes interleaved gate and up rows, N a multiple of 16");
@@ -356,6 +360,12 @@ bool fp8_mma(const torch::Tensor& like) {
   TORCH_CHECK(like.is_cuda(), "fp8_mma: a CUDA tensor names the device");
   const c10::cuda::CUDAGuard guard(like.device());
   return mr::fp8_mma();
+}
+
+bool fp8_pair(const torch::Tensor& like) {
+  TORCH_CHECK(like.is_cuda(), "fp8_pair: a CUDA tensor names the device");
+  const c10::cuda::CUDAGuard guard(like.device());
+  return mr::fp8_pair();
 }
 
 int64_t scratch_bytes(int64_t rows, int64_t k, int64_t acts) {

@@ -305,7 +305,7 @@ tests/test_primitives.py fails one that misses a tier and names it.
 A plugin may offer device forms beyond its slot's, each named by the fact it provides (Core's: `DEVICE_EXTENSIONS` in
 [crit_plugins/device.py](../inference/core/python/crit_plugins/device.py); a layer part's: its base plugin's
 `defines.facts`). A plugin that provides the fact must have the methods, or the loader refuses it. The methods of a
-pool's facts (`POOL_EXTENSIONS`: `rounds:kv_cache`, `prompts:kv_cache`, `kv:scales`, `kv:keys`, `kv:sliding`; a defined
+pool's facts (`POOL_EXTENSIONS`: `rounds:kv_cache`, `prompts:kv_cache`, `kv:scales`, `kv:keys`, `kv:stride`, `kv:sliding`; a defined
 fact's `pool`: `rounds:recurrence`, `prompts:recurrence`) live on the pool the device form returns, the others on the
 plugin.
 
@@ -321,9 +321,11 @@ plugin.
 | `experts:bundles` | `layout(format, hidden, inter)`, `pack(gate_up, down, format, layer=None)`, `forward_bundles(layer, x, ids, weights, store, slots, format)` | Experts as bundles in a slot store: `layout` is the one definition of a bundle, which store builders and the CPU expert tier call; with `layer`, a bundle declares that layer's activations as a load does |
 | `experts:routes` | `route_outputs(layer, x, ids, store, slots, format)`, `combine(y, ids, weights, slots=None)` | A layer's routes as rows, so another tier's rows join a token's sum in route order |
 | `experts:store` | `open_store(layout, layers, experts, device, path=None, identity=None)`, the store's `put(layer, expert, bundle, compressed=None)` | Bundles of the experts plugin's slot layout in host memory or files, which a device expert cache fills its slots from; a store file is bound to the checkpoint's identity; with the expert_source plugin's `csf_scales` option the store keeps the named scale components CSF-compressed (its own layout, a fill program the cache runs to rebuild the slot layout) |
+| `experts:ahead` | `route_ahead(layer, ids, rows=None)` | Experts kept off the device whose misses come over the link while the model computes what stands before their layer: a model whose layer routes on rows of before its mixer gives the routes as soon as it has them, then calls `forward` with the same ids, the bits of `forward` alone |
 | `embeddings:host` | `open(source, width, dtype, device, resident=False)`, `prefetch(ids)` | Lookup-table rows kept in host memory (`resident`) or files, staged to the device; lookup-table-rows' and memory-table-rows' `rows` and `place` options say how and where every table is held ([lookup tables](../inference/techniques/memory/lookup-table-rows/README.md#how-a-table-is-held-and-where-it-lives)) |
 | `kv:scales` | `set_scales(layer, key_scale, value_scale)` | An FP8 pool's static per-layer scales (a checkpoint's k_scale and v_scale) |
 | `kv:keys` | `rows_at(layer, slots, dtype=None)`, `slots_at(round_slots, positions, rows=None)` | Rows at chosen positions: a pool of keys only (an indexer's keys) or a per-block row cache, read and written inside a captured round, and inside a captured prompt chunk where the pool provides `prompts:kv_cache` (`slots_at(None, positions)`: of the sequence `stage_prompt` staged). `round_slots` has positions' shape or its leading dimensions (each position takes the slot at its leading index, a row's positions together), and `rows` names those slots as `round_slots[rows]`, so no caller repeats a slot. `rows_at` gathers a copy (FP32, or `dtype`: a pool storing it converts nothing); a kernel reads the rows where they lie, from `layer_pages(layer)` through the slots (crit's sparse-indexer takes them as `slots=`), which copies nothing |
+| `kv:stride` | `stored_rows(slots)` on a pool made with `pool(..., value_dim=0, stride=N)` | A pool of keys only that stores one row every N positions (an indexer's block keys): sequences, lengths, page tables and slots stay in positions, and `write`, `rows_at` and `layer_pages` take the rows `stored_rows` gives |
 | `kv:sliding` | `pool(..., sliding=W, span=, positions=)` | A pool of sliding-window layers: each sequence a ring of pages holding its last positions, whatever its length; the attention reads it with its window |
 | `attention:blocks`, `attention:tree`, `attention:lse`, `attention:sinks`, `attention:sliding`, `attention:latent`, `attention:distance-bias` | forward's keywords | Block-sparse attention, draft-tree masks, log-sum-exps, attention sinks, sliding windows, latent attention, a relative-position bias by distance (the attention row above) |
 | `attention:span` | `forward_span(layer, queries, keys, values, pool, batch, scale=None, sliding=0)` | Bidirectional attention inside a row: each token attends its sequence's KV before the row and every token of its own row, whose keys and values are the ones given and never enter the pool. For tokens computed together that all see each other: a canvas a diffusion model denoises, an image's tokens. A StepBatch of such rows says so (`span`). `captures_span(pool, heads, dtype)`: whether it runs inside a captured graph, on a SpanBatch (one span at fixed device addresses, crit_plugins.device) whose pages the pool's `stage_prompt` staged |
@@ -500,7 +502,6 @@ the lowest level kept in each phase, each plugin's own and `unstated`.
 | Plugin | Option | Nothing asked, or `repeatable` | `row-exact` | `exact`, `declared` |
 |---|---|---|---|---|
 | quantized-projections | `prompt_gemm` | the native GEMM | `pinned` | `tile` |
-| gguf-projections | `prompt` | `dequantize` | `exact` | `exact` (dense matrices on mma-rows' tiles, else one row a call) |
 | softmax-attention, partitioned-attention | `prompt_reader` | `prefill` (without the kernel `decode` where decode rows are asked `row-exact`) | `prefill` (with `reader` `auto` or `split` on the kernel, no FlashInfer), else `decode` | `decode` |
 | host-expert-arithmetic | `prompt_gemm` | `native` | `declared` | `declared` |
 | expert-offload | `prompt_arithmetic` | `tensor` when `repeatable` is asked, `declared` with nothing asked | `tensor` | `declared` |
@@ -526,7 +527,7 @@ its own. Where the engine asks a phase above `repeatable` (the model's `rows_alo
 
 | Block | Strict path (`rows_alone`) | Relaxed path |
 |---|---|---|
-| latent-attention | the absorbed per-head products of a prompt row a row at a time, as decoded: decode `row-exact`, prompt `exact` | the chunk's one product: prompt `repeatable` |
+| latent-attention, hyper-streams | the products of their own in calls of one row count (`blocks.alone`), so a row keeps its bits in any call: decode `row-exact`, prompt `exact` | the same |
 | relative-attention | the positional bias a token at a time where row-ops' BF16 product is not there: `row-exact`, `exact` | one product of all the rows: `repeatable` |
 | indexed-attention | without the sparse-indexer kernel, every token scored against every block the pool can hold (one shape for every row): `row-exact`, `exact` | the row's own blocks: `repeatable` (the kernel: `row-exact`, `exact` on both) |
 | pass-messages | prompt rows' gates through row-ops' fused low_rank_gates, as decode rows': `row-exact`, `exact` | the step's products for prompt rows: `row-exact`; without row-ops it states None |
@@ -750,8 +751,8 @@ and move device memory through it and nowhere else. The module's own description
   or turns it `off`).
 - **Step frames.** A plugin object with `begin_step(prompt_tokens)` and `end_step(prompts_open)` is told of every step
   Core runs, a score with `score=True` where it takes the argument. Native rounds run no Python and have no frames.
-- **What a warm start would build again belongs in a cache**, so that a warm start stays within its 30 s
-  ([the start](SERVING.md#the-start)). Tensors made from the checkpoint go to Core's store (`context.prepared`,
+- **What a warm start would build again belongs in a cache**, so that a warm start stays within its
+  budget ([the start](SERVING.md#the-start)). Tensors made from the checkpoint go to Core's store (`context.prepared`,
   `crit_plugins.prepared`): `find(plugin, key)` gives `({name: tensor}, facts)` as an earlier start kept them, or None,
   and `keep(plugin, key, tensors, facts)` keeps them, one safetensors file a key, written while the load goes on. The
   key names everything the bytes depend on: the stored tensors, the options, the code that makes them. A file
@@ -884,7 +885,7 @@ choice; a value in the configuration bounds it.
 | Lanes (`max_concurrency`) | `steps.lanes(bound)` | 4, within the model's bound and crit serve's `--max-concurrency`. The model sizes recurrent states, round rows and draft buffers for the answer |
 | Waiting places (`max_pending`) | `steps.pending(bound, lanes)` | 2, within the bound and the cap less the lanes, ordered by [priority](../inference/core/src/runtime/README.md#request-priority) |
 | The prompt spans | `steps.calibrated(plugin, chunk, key=, measure=, ...)` | Fitted to three timed prompt steps, recorded as the decision `spans`. A step's bound is `steps.seconds(bound)`, at most three quarters of the cancel grace |
-| The most prompt rows a step takes (`prefill_chunk`) | `steps.chunk(bound)`, then `calibrated(..., chosen=True)` | The longest chunk, up to 4,096, whose step at position 0 stays within 0.3 of the grace and whose temporaries fit. A configuration that names a chunk pins it |
+| The most prompt rows a step takes (`prefill_chunk`) | `steps.chunk(bound)`, then `calibrated(..., chosen=True)` | The longest chunk, up to 4,096, whose step at position 0 stays within 0.3 of the grace and whose temporaries fit. A model whose prompts run layer by layer passes `passes=(run, tokens)`, and Core times a pass at each length and takes the longest that pays for its memory. A configuration that names a chunk pins it |
 | The activation reserve | `steps.activations(need)` | Planned from the model's need until the warm requests have run, then the measured step arena |
 | The release threshold | `steps.release()` at a prompt's or a request's end | The configuration's `release_below_mib` (0: never), else what the next step needs free |
 
@@ -986,7 +987,9 @@ self.cache.retire(session.handle, tokens)        # retire(): the tokens whose ro
 
 - **Row pools** (`pools`) are cut anywhere: the kept sequence is forked at the shared prefix. **State pools** (`states`:
   recurrences, a sliding window's ring) resume only where they stood, at a kept sequence's end or at a position the
-  model marked (`marks`, 2 by default; `spread` spaces them out, `shared_least` adds one where conversations part).
+  model marked (`marks`, 2 by default; `spread` spaces them out, `shared_least` adds one where conversations part). A
+  prompt that resumed holds the kept one's marks before that place too. model-template's option `prompt_marks` (4) sets
+  how many a prompt keeps.
 - A later prompt rarely repeats a prompt to its last token, so a model with states gives the cache a `tail` (8 tokens,
   say) and passes `stop=cache.stop(session.handle)` to `step_item`: a chunk then ends that far before the prompt's end,
   and the model marks there. A prompt shorter than `tail_least` has no such stop.
@@ -1070,10 +1073,16 @@ n-gram ids) come from a `TokenRing` among its pools.
 
 | Policy | Picks |
 | --- | --- |
-| `FixedWidth` (the default) | Always the same width |
-| `StepWidth` | One width up after a round that kept every draft, one down after one that kept fewer |
-| `RateWidth` | The width with the most tokens per unit of round time, from each depth's acceptance and the measured round times |
+| `FixedWidth` (`fixed`) | Always the same width |
+| `StepWidth` (`step`) | One width up after a round that kept every draft, one down after one that kept fewer |
+| `RateWidth` (`rate`) | The width with the most tokens per unit of round time, from each depth's acceptance and the measured round times |
 | `LoadWidth` (`load`) | The same per stream, context length and load, corrected from each round's own device time, with a width for each row |
+
+A model plugin's `width_policy` is `auto` by default (`crit_plugins.rounds.draft_widths`): `LoadWidth` over width 0 and
+the widest where the experts are off the device (`experts:offload`), since every draft brings expert misses of its own
+and drafting can then cost more than it brings, and `FixedWidth` elsewhere. There the policy runs trials
+(`crit_plugins.rounds.TRIALS`): each row count runs both widths for 8 rounds of served text before the policy weighs them, by
+their served times instead of the calibrated ones, and the width it does not choose runs again from time to time.
 
 The width changes which drafts are verified. A greedy row emits the same tokens at any width, and so does a sampled one
 under [the race draw](../inference/techniques/sampling/token-sampling/README.md). Under the default draw a sampled row
@@ -1204,7 +1213,7 @@ Each slot's base plugin is what a technique is tested against and what a selecti
 
 | Slot | Base plugin | Techniques (the plugin each is compared with) |
 | --- | --- | --- |
-| `model` | | The finished model plugins of [models/cache](../models/cache/README.md) (`llama-qwen3-model`, `qwen3-5-model`, `qwen4-exp-model`, `deepseek-v3-model`, `gemma4-model`, `diffusion-gemma-model`, `inkling2-loop-model`, `nanbeige-model`, `ouro-model`, `iquest-loopcoder-model`, `glm5-4-model`, `dory-model`, `dory2-model`, `muse-glimmer-model`, `nemotron-h-model`, `nemochonk-model`, `glm5-next-model`): each a layout composed from blocks by the models core it extends, `model-template`, against transformers on a small checkpoint |
+| `model` | | The finished model plugins of [models/cache](../models/cache/README.md) (`llama-qwen3-model`, `qwen3-5-model`, `qwen4-exp-model`, `deepseek-v3-model`, `gemma4-model`, `diffusion-gemma-model`, `inkling2-loop-model`, `nanbeige-model`, `ouro-model`, `iquest-loopcoder-model`, `glm5-4-model`, `dory-model`, `dory2-model`, `muse-glimmer-model`, `nemotron-h-model`, `nemochonk-model`, `glm5-next-model`, `hy4-flash-model`): each a layout composed from blocks by the models core it extends, `model-template`, against transformers on a small checkpoint |
 | `placement` | `device-placement` (every tensor on the device, runs on the host) | |
 | `attention` | `softmax-attention` | `partitioned-attention` (against `softmax-attention`) |
 | `kv_cache` | | `attention-state` |

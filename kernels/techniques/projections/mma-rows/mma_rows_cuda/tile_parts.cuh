@@ -1,4 +1,4 @@
-// The device parts mma-rows' tiles share (row_tile.cuh's decode rows, prompt_tile.cuh's and fp4_prompt.cu's prompts):
+// The device parts mma-rows' tiles share (row_tile.cuh's decode rows, prompt_tile.cuh's and code_prompt.cuh's prompts):
 // the value decoders, a step's weights in registers (Row), the activations' B fragments, the MMA, programmatic
 // dependent launch, the activations' quantizers and a finished sum's scales. One definition, so the tiles feed every
 // MMA the same operands and finish every sum with the same instructions.
@@ -280,12 +280,12 @@ using crit::kcore::griddep_start;
 // row tile takes.
 __host__ __device__ __forceinline__ Problem rows_of(Problem p, int c, int rows) {
   const size_t row = (size_t)rows * c;
-  const bool codes = p.quantized && (p.acts == kActFp8Mma || p.acts == kActNvfp4Mma);
+  const bool codes = p.quantized && (p.acts == kActFp8Mma || on_code_tile(p.acts));
   p.M = p.M - (int)row < rows ? p.M - (int)row : rows;
   p.x = static_cast<const uint8_t*>(p.x) + row * p.ldx * (codes ? 1 : 2);
   p.out = static_cast<uint8_t*>(p.out) + row * p.ldo * (p.out_kind == kOutF32 ? 4 : 2);
   if (p.act_scale) p.act_scale += row;
-  if (p.act_blocks) p.act_blocks += crit::kcore::blocked_scale_offset((int)row, 0, 0);   // of a tile's 128 rows
+  if (p.act_blocks) p.act_blocks += crit::kcore::blocked_scale_offset((int)row * terms_of(p.acts), 0, 0);   // in 128 rows
   if (p.gates) p.gates += row * (p.N - p.rank);
   if (p.streams) p.streams = static_cast<const __nv_bfloat16*>(p.streams) + row * p.ld_token;
   return p;
@@ -337,15 +337,16 @@ __device__ __forceinline__ uint4 fp8_values(const uint2& codes) {
 }
 
 // M rows of K BF16 values (16-byte aligned, K a multiple of 8) by a CTA of whole warps: scale[row] the rows' scales,
-// inverse[row] their reciprocals, and put(row, i, codes) for each row's chunk i of 8 values. scale and inverse are
+// inverse[row] their reciprocals, and put(row, i, v, s, r) for each row's chunk i of 8 values v under scale s and its
+// reciprocal r, i -1 for a lane that has none (every lane of a warp calls put together). to_scale: a row's scale from its largest |value|. scale and inverse are
 // shared memory of M values at least, scale's zeros every thread sees. A warp takes 256 values of a row at a time and
 // keeps kHeld such runs in registers: a CTA of fp8_warps(M, K) warps or more reads the rows once, one of fewer once for
 // the scales and once for the codes. What put stores is visible to the CTA after a barrier, which the caller makes.
 constexpr int kHeld = 4;
 __host__ __device__ constexpr int fp8_warps(int M, int K) { return (M * ((K + 255) / 256) + kHeld - 1) / kHeld; }
-template <class Put>
-__device__ __forceinline__ void quantize_fp8(const __nv_bfloat16* x, int64_t ldx, int M, int K, float* scale,
-                                             float* inverse, Put&& put) {
+template <class Scale, class Put>
+__device__ __forceinline__ void quantize_rows(const __nv_bfloat16* x, int64_t ldx, int M, int K, float* scale,
+                                              float* inverse, Scale&& to_scale, Put&& put) {
   const int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, chunks = K >> 3;
   const Pieces runs((chunks + 31) >> 5);
   const int all = M * runs.each;
@@ -371,7 +372,7 @@ __device__ __forceinline__ void quantize_fp8(const __nv_bfloat16* x, int64_t ldx
   }
   __syncthreads();
   if (threadIdx.x < M) {
-    const float s = fp8_row_scale(__uint_as_float(reinterpret_cast<const uint32_t*>(scale)[threadIdx.x] << 16));
+    const float s = to_scale(__uint_as_float(reinterpret_cast<const uint32_t*>(scale)[threadIdx.x] << 16));
     scale[threadIdx.x] = s;
     inverse[threadIdx.x] = __frcp_rn(s);
   }
@@ -381,8 +382,16 @@ __device__ __forceinline__ void quantize_fp8(const __nv_bfloat16* x, int64_t ldx
     if (!held) load(first);
 #pragma unroll
     for (int h = 0; h < kHeld; ++h)
-      if (chunk[h] >= 0) put(row[h], chunk[h], fp8_codes(v[h], scale[row[h]], inverse[row[h]]));
+      put(row[h], chunk[h], v[h], scale[row[h]], inverse[row[h]]);
   }
+}
+// The same for rows in E4M3 (kActFp8Rows, kActFp8Mma): put(row, i, codes) for each row's chunk i of 8 values.
+template <class Put>
+__device__ __forceinline__ void quantize_fp8(const __nv_bfloat16* x, int64_t ldx, int M, int K, float* scale,
+                                             float* inverse, Put&& put) {
+  quantize_rows(x, ldx, M, K, scale, inverse, fp8_row_scale, [&](int row, int i, const uint4& v, float s, float r) {
+    if (i >= 0) put(row, i, fp8_codes(v, s, r));
+  });
 }
 
 // Every 16-value block of a column's BF16 rows, a thread a block and two a thread in flight: f(row, block, its first 8
@@ -439,6 +448,84 @@ __device__ __forceinline__ uint4 nvfp4_values(uint32_t codes, float scale) {
     o[i] = bf16x2(crit::kcore::e2m1_value((codes >> (8 * i)) & 15u) * scale,
                   crit::kcore::e2m1_value((codes >> (8 * i + 4)) & 15u) * scale);
   return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+// ---- rows as pairs (kActNvfp4Pair, kActFp8Pair): two code rows whose sum is the row (mma_rows.h) ----
+
+// What the second code row's sum counts for beside the first's.
+template <int WF>
+constexpr float kSecond = WF == kFp8 ? 0.0625f : 1.f;
+constexpr float kRcp2688 = 1.0f / (6.0f * 448.0f);   // 6 x 448: the largest value NVFP4 holds under a unit row scale
+
+template <int WF>
+__device__ __forceinline__ float pair_row_scale(float largest) {
+  if constexpr (WF == kFp8) return fp8_row_scale(largest);
+  const float s = largest * kRcp2688;
+  return s < 1e-30f ? 1e-30f : s;
+}
+
+// 8 values of a row in both code rows: FP8's codes, 8 bytes each (code[term][0 .. 1]); NVFP4's, 4 bytes each
+// (code[term][0]), and the two scales of the 16-value block the lane shares with its neighbour (lanes 2 j and 2 j + 1,
+// which run this together: every lane of the warp).
+template <int WF>
+struct PairCodes {
+  uint32_t code[2][2], scale[2];
+};
+template <int WF>
+__device__ __forceinline__ PairCodes<WF> pair_codes(const uint4& v, float s, float r) {
+  PairCodes<WF> out = {};
+  float left[8];   // the values, then what the first code row leaves of them
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    left[2 * i] = bf16_lo(word_of(v, i));
+    left[2 * i + 1] = bf16_hi(word_of(v, i));
+  }
+  if constexpr (WF == kFp8) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) left[i] = over(left[i], s, r);
+#pragma unroll
+    for (int term = 0; term < 2; ++term)
+#pragma unroll
+      for (int i = 0; i < 8; i += 2) {
+        const uint32_t two = crit::kcore::e4m3x2_encode_satfinite(left[i], left[i + 1]) & 0xFFFFu;
+        out.code[term][i >> 2] |= two << (8 * (i & 2));
+        if (term == 0) {
+          const float2 q = __half22float2(crit::kcore::e4m3x2_to_half2(two));
+          left[i] = (left[i] - q.x) * 16.f;
+          left[i + 1] = (left[i + 1] - q.y) * 16.f;
+        }
+      }
+  } else {
+    float most = __uint_as_float(larger(larger2(v)) << 16) * r;   // the block's largest, over the row's scale
+    float unit = s;                                                 // what `left` counts in
+#pragma unroll
+    for (int term = 0; term < 2; ++term) {
+      if (term) {
+        most = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) most = nanmax(most, fabsf(left[i]));
+      }
+      most = nanmax(most, __shfl_xor_sync(0xffffffffu, most, 1));
+      float b = most * kRcp6;
+      b = b > 448.f ? 448.f : b;
+      out.scale[term] = e4m3_bits(b);
+      b = e4m3(out.scale[term]);
+      const bool zero = !(b > 0.f);
+      const float d = zero ? 1.f : b * unit, inverse = __frcp_rn(d);
+#pragma unroll
+      for (int i = 0; i < 8; i += 2) {
+        const float n0 = over(left[i], d, inverse), n1 = over(left[i + 1], d, inverse);
+        const uint32_t two = zero ? 0u : crit::kcore::e2m1x2_encode(n0, n1);
+        out.code[term][0] |= two << (4 * i);
+        if (term == 0) {   // the error, over the row's scale
+          left[i] = zero ? 0.f : (n0 - crit::kcore::e2m1_value(two & 15u)) * b;
+          left[i + 1] = zero ? 0.f : (n1 - crit::kcore::e2m1_value(two >> 4 & 15u)) * b;
+        }
+      }
+      unit = 1.f;
+    }
+  }
+  return out;
 }
 
 // ---- a finished sum ----

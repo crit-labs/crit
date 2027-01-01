@@ -79,6 +79,14 @@ def _options(registry, chosen, mode, provenance, setting=None):
     return out
 
 
+def options(package, configuration):
+    """{plugin: {option: spec value}} of the package's engine before a load: what the configuration sets and what it
+    leaves at a default."""
+    from .engine import quality_mode_of, registry_of, selection
+    return _options(registry_of(package), selection(configuration), quality_mode_of(configuration),
+                    provenance_of(configuration))
+
+
 def option(package, configuration, name, slot="model"):
     """What the plugin filling `slot` takes for its option `name` before a load: the configuration's value, else the
     default of the package's own plugin (what it extends included); None where it has no such option."""

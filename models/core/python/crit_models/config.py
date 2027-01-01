@@ -334,10 +334,16 @@ def attention_geometry(config, source=CONFIG_NAME):
             SLIDING_ATTENTION: (kv_heads, head_dim, 2)}
 
 
+def _latent_width(config, source):
+    """The elements a token of latent attention caches a layer: the latent and one shared rope key."""
+    return _integer(config, "kv_lora_rank", source) + (_integer(config, "qk_rope_head_dim", source) or 0)
+
+
 def kv_elements_per_token(config, source=CONFIG_NAME):
     """K and V elements one token adds to the cache over every layer whose cache grows with the context, or None.
 
-    Multi-head latent attention (kv_lora_rank) caches the latent plus one shared rope key per layer. Full-attention
+    Multi-head latent attention (kv_lora_rank) caches the latent plus one shared rope key per layer that attends its
+    whole prefix (a sliding_attention layer keeps a window: fixed_state_bytes). Full-attention
     layers cache their own geometry (attention_geometry), one tensor where their keys equal their values. A layer a
     looped decoder runs several times (layer_passes) keeps a cache for each pass, except where its later passes keep
     a window of their last positions (fixed_state_bytes counts those).
@@ -348,13 +354,14 @@ def kv_elements_per_token(config, source=CONFIG_NAME):
     runs = _passes_of(config, source)
     for index, (later, _) in _windowed_passes(config, source).items():   # a window's keys do not grow (fixed_state_bytes)
         runs[index] -= later
+    types = _layer_types(config, source)
     if rank and layers:
-        return sum(runs) * (rank + (_integer(config, "qk_rope_head_dim", source) or 0))
+        grows = [kind != "sliding_attention" for kind in types] if types and len(types) == len(runs) else [1] * len(runs)
+        return sum(n for n, grow in zip(runs, grows) if grow) * _latent_width(config, source)
     shape = attention_shape(config, source)
     if not shape:
         return None
     full, _, head_dim, kv_heads = shape
-    types = _layer_types(config, source)
     if types and any(count > 1 for count in runs):
         full = sum(count for kind, count in zip(types, runs) if kind in ("full_attention", "attention"))
     elif any(count > 1 for count in runs):
@@ -410,7 +417,7 @@ def fixed_state_bytes(config, kv_bytes_per_element, source=CONFIG_NAME, sliding=
         rank = _integer(config, "kv_lora_rank", source)
         shape = None if rank else attention_geometry(config, source)
         if rank:
-            total += int(kept * (rank + (_integer(config, "qk_rope_head_dim", source) or 0)) * element)
+            total += int(kept * _latent_width(config, source) * element)
         elif shape:
             heads, width, tensors = shape[FULL_ATTENTION]
             total += int(kept * tensors * heads * width * element)
@@ -419,7 +426,8 @@ def fixed_state_bytes(config, kv_bytes_per_element, source=CONFIG_NAME, sliding=
         kv_heads = _integer(config, "num_key_value_heads", source) or _integer(config, "num_attention_heads", source)
         if kv_heads is None:
             _fail(source, "num_attention_heads", "missing; sliding_attention layers need a KV head count")
-        cache = sliding * 2 * kv_heads * head_dim * window * element   # exact for an integer or rational element
+        width = _latent_width(config, source) if _integer(config, "kv_lora_rank", source) else 2 * kv_heads * head_dim
+        cache = sliding * width * window * element   # exact for an integer or rational element
         try:
             total += int(cache)
         except (OverflowError, ValueError):   # an infinite product
@@ -623,6 +631,16 @@ class Architecture:
 
     def routed_layers(self):
         return routed_layers(self.section, source=self.source)
+
+    def expert_width(self):
+        """An expert's MLP width: the MoE's own key (MOE_WIDTH_KEYS), else intermediate_size where every layer routes
+        experts, so that it can speak of no other MLP; None where the config routes none or does not say."""
+        if self.moe is None:
+            return None
+        if self.moe.moe_intermediate_size:
+            return self.moe.moe_intermediate_size
+        layers = _layer_count(self.section, self.source) or 0
+        return _integer(self.section, "intermediate_size", self.source) if len(self.routed_layers()) == layers else None
 
     def layer_applications(self):
         return layer_applications(self.section, source=self.source)

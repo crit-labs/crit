@@ -156,6 +156,16 @@ class SelectionTests(unittest.TestCase):
         _, plugins = candidate.library_selection(Tiny.get("windows"), sliding, companion=True)
         self.assertEqual(plugins[-1], candidate.DEVICE_DEFAULTS["drafter"])
 
+    def test_a_slot_the_model_plugin_requires_is_filled_whatever_the_config_says(self):
+        # inkling2-loop-model runs its short convolutions through the recurrence slot; its config names no
+        # linear-attention layer
+        found = {**candidate.facts(Tiny.get("routed")), "model_plugin": "inkling2-loop-model"}
+        self.assertFalse(found["recurrent"])
+        selection, plugins = candidate.library_selection(Tiny.get("routed"), found)
+        self.assertEqual(selection["use"]["recurrence"], "sequential-recurrence")
+        self.assertEqual(selection["options"]["sequential-recurrence"], {"elastic": True})
+        self.assertIn("sequential-recurrence", plugins)
+
     def test_every_layer_kind_the_checkpoint_declares_gets_an_attention_plugin_that_serves_it(self):
         # partitioned-attention provides no attention:sliding: a sliding-window checkpoint takes softmax-attention,
         # whose manifest provides every fact its layers need, and the selection's model plugin loads beside it
@@ -223,6 +233,53 @@ class CutTests(unittest.TestCase):
             self.assertEqual(dense["layers"], [0])
             self.assertEqual(json.loads(Path(folder, "dense", "config.json").read_text())["num_hidden_layers"], 1)
             self.assertTrue(Path(folder, "dense", "tokenizer.json").is_file())
+
+
+    def test_a_cut_renumbers_the_sliding_layers_ids_and_the_applications_the_checkpoints_drafter_reads(self):
+        config = {"text_config": {"num_hidden_layers": 12, "hidden_size": 8, "num_attention_heads": 2,
+                                  "vocab_size": 16, "sliding_window_size": 4,
+                                  "local_layer_ids": [0, 1, 3, 4, 5, 6, 8, 9, 10],
+                                  "loop_config": {"core_start": 4, "core_end": 8, "num_passes": 3}},
+                  "draft": {"reads": [2, 9, 15, 20]}}   # layer 2; the loop's 2nd pass at 5, 3rd at 7; the final row
+        plugin = {"layout": {"draft": {"config": "draft", "keys": {"tap_layers": "reads"}}}}
+        self.assertEqual(cut.tap_key(plugin), ("draft", "reads"))
+        self.assertIsNone(cut.tap_key({"layout": {"draft": {"config": "draft"}}}))
+        layers = [0, 1, 2, 4, 5, 6, 8, 11]
+        found = cut.Cut(layers, 12, taps=cut.tap_key(plugin)).config(config)
+        self.assertEqual(found["text_config"]["local_layer_ids"], [0, 1, 3, 4, 5, 6])
+        self.assertEqual(found["draft"]["reads"], [2, 7, 11, 14])   # 7 went: the same pass at the nearest layer, 6
+        self.assertEqual(config["draft"]["reads"], [2, 9, 15, 20])
+
+    def test_a_cut_moves_the_tensors_the_layout_reads_as_a_layers_and_keeps_the_kept_loop_layers_rows(self):
+        from crit_core.model.safetensors import header, inspect_safetensors
+        config = {"num_hidden_layers": 6, "hidden_size": 2, "num_attention_heads": 1, "vocab_size": 16,
+                  "loop_config": {"core_start": 2, "core_end": 5, "num_passes": 2}}
+        rules = [[r"^mix\.queries\.(\d+)$", r"layers.\1.attention_input.query", 1],
+                 ["cross_queries$", "message_input.query"]]
+        names = {"mix.queries.0": (2,), "mix.queries.1": (2,), "mix.queries.3": (2,), "mix.queries.4": (2,),
+                 "mix.queries.2": (2,), "layers.4.w": (2,), "cross_queries": (6, 2), "other": (6, 2)}
+        plan_ = cut.Cut([0, 1, 2, 4, 5], 6)
+        moved, kept = cut.tensor_plan(names, config, plan_, rules, ("message_input.query",))
+        # queries.N is layer N + 1's: layer 3's goes, 4's and 5's take the names of the new layers 3 and 4
+        self.assertEqual(moved, {"mix.queries.0": "mix.queries.0", "mix.queries.1": "mix.queries.1",
+                                 "mix.queries.2": None, "mix.queries.3": "mix.queries.2",
+                                 "mix.queries.4": "mix.queries.3"})
+        self.assertEqual(kept, {"cross_queries": [(0, 2), (4, 6)]})   # loop layers 2 and 4 of 2 to 4, two rows each
+        with self.assertRaisesRegex(ValueError, "5 rows"):
+            cut.tensor_plan({"cross_queries": (5, 2)}, config, plan_, rules, ("message_input.query",))
+        self.assertIn("message_input.query", cut.loop_rows())
+        with tempfile.TemporaryDirectory() as folder:
+            source, made = Path(folder, "a.safetensors"), Path(folder, "b.safetensors")
+            rows = [("cross_queries", "F32", (6, 2), 48), ("other", "F32", (6, 2), 48)]
+            source.write_bytes(header(rows, {}) + bytes(range(96)))
+            cut._write_shard(inspect_safetensors(source), made, {"cross_queries": "cross_queries", "other": "other"},
+                             ranges=kept)
+            found = {tensor.name: tensor for tensor in inspect_safetensors(made).tensors}
+            data = made.read_bytes()
+            read = {name: data[t.data_begin:t.data_begin + t.nbytes] for name, t in found.items()}
+            self.assertEqual((found["cross_queries"].shape, found["other"].shape), ((4, 2), (6, 2)))
+            self.assertEqual(read["cross_queries"], bytes([*range(16), *range(32, 48)]))
+            self.assertEqual(read["other"], bytes(range(48, 96)))
 
 
 class BudgetTests(unittest.TestCase):
@@ -359,7 +416,14 @@ class PreflightTests(Runs, unittest.TestCase):
             locks.append((shared, label))
             yield
 
+        recorded_under = []
+
+        def record(store_, run_id, candidate_id, folder, log):   # crit plugins decisions, which loads the engine
+            recorded_under.append(list(locks))
+            return False
+
         with mock.patch.object(scenarios, "load", load), mock.patch.object(scenarios, "gpu", gpu), \
+                mock.patch("crit.run.recorded.record", record), \
                 mock.patch.object(scenarios, "prepare_data", lambda model, data: Path(data)), \
                 mock.patch.object(preflight_candidate, "library_selection", selected):
             found = preflight_run.preflight(store, run["run_id"], lock="/tmp/gpu.lock", log=lambda line: None)
@@ -367,6 +431,7 @@ class PreflightTests(Runs, unittest.TestCase):
         self.assertEqual(served, [("speed/natural/", ["cancel", "concurrency", "followup", "lower", "precheck",
                                                       "same", "short"], 16384, True, True)])
         self.assertEqual(locks, [("/tmp/gpu.lock", f"crit run preflight {run['run_id']} speed/natural")])
+        self.assertEqual(recorded_under, [locks])   # the package carries its timings, taken with the GPU held
         self.assertEqual((found["key"], found["failed"], found["failed_scenarios"]),
                          (records.key(model), 1, ["speed/natural/concurrency"]))
         value = json.loads((records.folder(root, found["key"]) / "preflight.json").read_text(encoding="utf-8"))
@@ -468,6 +533,69 @@ class FloorTests(unittest.TestCase):
         self.assertEqual(asked, [({}, True), ({BALLAST: "leave:5", PLUGIN_CACHE: ""}, True)])
         self.assertEqual(in_load.call_args.args[2:4], ("the Served", 8123))
         self.assertEqual({item["scenario"]: item["state"] for item in report.items}["p/load"], "failed")
+
+    def test_a_gate_only_a_whole_model_passes_is_skipped_on_a_cut_and_fails_the_whole_model(self):
+        from crit.preflight import scenarios
+        from crit.run import served
+        items = [{"name": "drafts_accepted", "state": "failed", "detail": "none of 1800 drafts"},
+                 {"name": "compiles_after_load", "state": "failed", "detail": "a compile"}]
+        for is_cut, want in ((True, "skipped"), (False, "failed")):
+            with self.subTest(cut=is_cut), tempfile.TemporaryDirectory() as folder:
+                logs = Path(folder) / "candidates" / "candidate" / "logs"
+                logs.mkdir(parents=True)
+                (logs / "serve-check-attempt-0001.json").write_text(json.dumps({"checks": items}), encoding="utf-8")
+                report, store = self.report(), mock.Mock()
+                store.directory.return_value = Path(folder)
+                with mock.patch.object(served, "serve", return_value={"attempt": {"outcome": "completed"}}):
+                    scenarios.load(report, store, "run", "candidate", "p/", {"short"}, scenarios.Sizes(context=4096),
+                                   cut=is_cut)
+                found = {item["scenario"]: item for item in report.items}
+                self.assertEqual(found["p/drafts_accepted"]["state"], want)
+                self.assertIn("none of 1800 drafts", found["p/drafts_accepted"]["detail"])
+                self.assertEqual(found["p/compiles_after_load"]["state"], "failed")
+
+    def settle(self, details, strict):
+        """settle_rounding over failed causal items {name: detail}, the strict engine answering `strict` ({test: state}).
+        Returns ({name: state}, the contexts and configurations it opened, the tests it asked)."""
+        import crit_smoke
+        from crit.preflight import scenarios
+        from crit.run import served
+        opened, tests = [], []
+
+        class Served:
+            def open(self, tokens=None, configuration=None):
+                opened.append((tokens, configuration))
+                return None, None, 8123
+
+        def serve(store, run_id, candidate_id, ready, stop, variables=None):
+            self.assertTrue(stop.is_set())
+            ready(Served(), 8123)
+
+        def run(client, only, **options):
+            tests.append((sorted(only), options["exactness"]))
+            return [{"name": name, "state": strict[name], "detail": "its rows"} for name in sorted(only)]
+        items = [{"name": "smoke_rows_valid", "state": "passed", "detail": ""}] + [
+            {"name": name, "state": "failed", "detail": detail} for name, detail in details.items()]
+        with mock.patch.object(served, "serve", serve), mock.patch.object(crit_smoke, "run", run):
+            found = scenarios.settle_rounding(None, "run", "candidate", items, log=lambda line: None)
+        return {item["name"]: item["state"] for item in found[1:]}, opened, tests
+
+    def test_a_cuts_prefix_that_matches_with_exact_prompt_rows_parted_by_rounding(self):
+        strict = {"exactness": "strict"}
+        gap = "510 rows, 28 top-1 disagreements; top-1 disagreements beyond the limit"
+        found, opened, tests = self.settle(
+            {"smoke_causal": gap, "smoke_causal_long": gap, "smoke_causal@8192": gap, "smoke_isolated": gap},
+            {"causal": "passed", "causal_long": "failed"})
+        self.assertEqual(found, {"smoke_causal": "skipped", "smoke_causal_long": "failed",   # one the exact rows fail too
+                                 "smoke_causal@8192": "skipped", "smoke_isolated": "failed"})
+        self.assertEqual(opened, [(None, strict), (8192, strict)])
+        self.assertEqual(tests, [(["causal", "causal_long"], "strict"), (["causal"], "strict")])
+
+    def test_a_cuts_prefix_that_parts_in_a_faults_shape_stays_failed_unasked(self):
+        from crit_smoke.compare import LEANS, PARTS_AT_END
+        for shape in (LEANS, PARTS_AT_END, "judged strictly: the engine asks exact prompt rows"):
+            self.assertEqual(self.settle({"smoke_causal": "510 rows; " + shape}, {}),
+                             ({"smoke_causal": "failed"}, [], []))
 
     def test_the_decode_rate_is_the_best_replys_and_fails_under_the_floor(self):
         from crit.preflight.scenarios import DECODE_TOKENS, Floors

@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "core" / "python"))
 
-from crit_plugins.device import topk_blocks  # noqa: E402
+from crit_plugins.device import every_block, topk_blocks  # noqa: E402
 
 try:
     import torch
@@ -91,6 +91,16 @@ class TopkBlocksTests(unittest.TestCase):
         # Below the budget every complete block is read, and the tail: plain causal attention.
         for position in (9, 10, 11):     # blocks 0 and 1 complete with tail 2, or (11) blocks 0..2 complete
             self.assertEqual(topk_blocks(scores[:1], k, torch.tensor([position]), bs)[0].tolist(), [0, 1, 2, -1])
+
+    def test_every_block_is_the_selection_of_queries_within_the_budget(self):
+        for size, k, first, tokens in ((1, 16, 0, 16), (1, 16, 5, 7), (4, 8, 0, 35), (4, 8, 30, 4)):
+            positions = torch.arange(first, first + tokens)
+            done = (first + tokens) // size
+            want = topk_blocks(torch.zeros(tokens, max(done, 1)), k, positions, size)
+            for device in self.devices():
+                found = every_block(positions.to(device), k, size).cpu()
+                self.assertTrue(torch.equal(found, want), (size, k, first, tokens, device))
+                self.assertEqual(found.dtype, want.dtype)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 for _folder in ("inference/core/python", "api", "cli"): sys.path.insert(0, str(ROOT / _folder))
-from crit_core.start import NESTED, WARM_BUDGET_SECONDS, Start, cache_folders, over_budget, summary  # noqa: E402
+from crit_core.start import HELD_BYTES, NESTED, READ_RATE, WARM_BUDGET_SECONDS, Start, budget_of, cache_folders  # noqa: E402
+from crit_core.start import over_budget, slowed, summary, warm_budget  # noqa: E402
 
 
 class Clock:
@@ -58,6 +59,7 @@ class StartTests(unittest.TestCase):
         self.assertEqual(report["built"], {"crit_kernels": 1, "triton": 2, "torch_extensions": 0, "load_checks": 0,
                                            "plugin_cache": 1})
         self.assertTrue(report["cold"])
+        self.assertTrue(slowed(report))
         self.assertIn("plugin_cache", NESTED)
 
     def test_a_start_that_keeps_its_check_answers_for_the_first_time_is_cold(self):
@@ -68,6 +70,7 @@ class StartTests(unittest.TestCase):
         report = start.report()
         self.assertEqual(report["built"]["load_checks"], 1)
         self.assertTrue(report["cold"])
+        self.assertFalse(slowed(report), "its plugins timed the engine every later start is")
         self.assertFalse(Start().report()["cold"], "a start that reads the kept answers again builds nothing")
 
     def test_entries_copied_from_the_packages_compiled_kernels_are_carried_not_built(self):
@@ -102,6 +105,28 @@ class StartTests(unittest.TestCase):
         self.assertFalse(over_budget({"seconds": 600, "cold": True}))   # a cold start builds: judged apart
         self.assertTrue(over_budget({"seconds": 12, "cold": False}, budget=10))
 
+    def test_a_start_that_reads_much_has_a_second_more_for_each_gib_past_what_the_budget_holds(self):
+        for held in (0, 1, HELD_BYTES):   # an engine whose files fit the plain budget keeps it
+            self.assertEqual(warm_budget(held), WARM_BUDGET_SECONDS)
+        self.assertEqual(warm_budget(HELD_BYTES + 47 * READ_RATE), WARM_BUDGET_SECONDS + 47)
+        report = {"seconds": 65.0, "cold": False, "budget_seconds": 77.0}
+        self.assertFalse(over_budget(report))
+        self.assertTrue(over_budget({**report, "seconds": 78.0}))
+        self.assertTrue(over_budget(report, budget=60))
+        self.assertEqual((budget_of(report), budget_of({}), budget_of(None)), (77.0, 30.0, 30.0))
+
+    def test_a_start_counts_the_bytes_read_from_files_since_it_began(self):
+        from crit_plugins.host.files import FileReads
+        path = self.root / "weights.bin"
+        path.write_bytes(bytes(9000))
+        files = FileReads(1, direct=False)
+        self.addCleanup(files.close)
+        files.read([(path, 0, bytearray(9000))])   # before the start
+        start = Start(self.root / "plugins")
+        files.read([(path, 100, bytearray(5000)), (path, 0, bytearray(1000))])
+        report = start.report()
+        self.assertEqual((report["file_bytes"], report["budget_seconds"]), (6000, WARM_BUDGET_SECONDS))
+
     def test_the_summary_names_the_longest_phases_plugins_and_what_was_built(self):
         line = summary({"seconds": 61.0, "phases": {"plugins": 40.0, "open": 14.0, "warm": 6.0, "resolve": .01},
                         "plugins": {"model-template": 30.0, "token-sampling": 8.0, "a": 1.0, "b": .5},
@@ -124,6 +149,8 @@ class ServeLineTests(unittest.TestCase):
         self.assertTrue(line.startswith("Ready in 58.5 s, process 3.0 s, model files 5.0 s; engine 50.0 s, warm; "
                                         "plugins 41.0 s, open 9.0 s; plugins: model-template 40.0 s"), line)
         self.assertIn(f"A warm start (nothing built) over {WARM_BUDGET_SECONDS:.0f} s", line)
+        large = started_line({**start, "core": {**core, "budget_seconds": 77.0}}, 58.5)   # 63 GiB to read
+        self.assertNotIn("A warm start", large)
         cold = started_line({**start, "core": {**core, "built": {"triton": 4}, "cold": True}}, 58.5)
         self.assertIn("cold, built 4 triton", cold)
         self.assertNotIn("A warm start", cold)

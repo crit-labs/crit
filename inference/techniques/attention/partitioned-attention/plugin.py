@@ -85,33 +85,27 @@ def _kernels(options):
     return load_kernel(KERNELS, folder=Path(__file__).parent)
 
 
-def _prompt_reader(options, kernels_loaded):
-    """The prompt_reader option as the device form takes it: auto follows the level the engine asks of its prompt
-    rows (device_attention.asked_prompt_reader)."""
-    return device_attention.asked_prompt_reader(options["prompt_reader"], options.get("reader", "split"),
-                                                options["flashinfer"], kernels_loaded, options.get("int8_qk", False))
-
-
 def memory(context, options):
     """What the device form allocates when it is made (device_attention.device_memory), exactly: FlashInfer's
     prompt workspaces where it serves, on a CUDA engine. The split-KV reader's partials are the engine's scratch."""
-    loaded = _kernels(options) is not None
-    found, host = device_attention.device_memory(device_attention.engine_device(context), options["kernels"],
+    loaded, device = _kernels(options) is not None, device_attention.engine_device(context)
+    found, host = device_attention.device_memory(device, options["kernels"],
                                                  loaded, options["workspace_mib"],
                                                  options["flashinfer"], options["flashinfer_mib"], "split",
-                                                 _prompt_reader(options, loaded))
+                                                 device_attention.plugin_prompt_reader(options, loaded, device))
     return {"device": found, "host": host}
 
 
 def create(context, options, parts):
-    kernels = _kernels(options)
+    kernels, device = _kernels(options), device_attention.engine_device(context)
     form = device_attention.DeviceAttention(kernels, options["kernels"], decode="split",
                                             partitions=options["partitions"], piece=options["piece"],
                                             sparse_partitions=options["sparse_partitions"],
-                                            device=device_attention.engine_device(context),
+                                            device=device,
                                             kernels_mib=options["workspace_mib"], flashinfer=options["flashinfer"],
                                             flashinfer_mib=options["flashinfer_mib"],
-                                            prompt_reader=_prompt_reader(options, kernels is not None),
+                                            prompt_reader=device_attention.plugin_prompt_reader(options, kernels is not None,
+                                                                                                 device),
                                             reader=options["reader"], scratch=getattr(context, "scratch", None),
                                             fusion=options.get("fusion", "auto"),
                                             prompt_precision=options["prompt_precision"])
