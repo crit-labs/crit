@@ -86,20 +86,21 @@ class CanvasTests(t.Layout):
         return found.logits[0].float()
 
     def passes(self, prompt, tokens, sampling=GREEDY):
-        """(reply, [(first output, pass, the ids it read, its logits)]) of a request, tapped at the model's pass."""
+        """(reply, [(first output, pass, the ids it read, its logits)]) of a request, tapped where a pass runs."""
         model, seen = self.engine.model, []
-        run = model._pass
+        passes, rule = model.canvas_passes, model.canvas
+        run = passes.run
 
-        def tapped(sequence, first, canvas, chosen):
-            ids = canvas.ids.clone()
-            h = run(sequence, first, canvas, chosen)
-            seen.append((canvas.position, canvas.passes, ids, torch.cat([rows for _, rows in model.canvas_logits(h)])))
+        def tapped(key):   # every pass, also one started before its step: what it reads is in the rule's buffers
+            (_, position, number), ids = rule.keys.tolist(), rule.ids.clone()
+            h = run(key)
+            seen.append((position, number, ids, torch.cat([rows for _, rows in model.canvas_logits(h)])))
             return h
-        model._pass = tapped
+        passes.run = tapped
         try:
             reply, facts = self.engine.generate(prompt, tokens, stop_tokens=[], sampling=sampling)
         finally:
-            del model._pass
+            del passes.run
         return reply, seen, facts
 
     def gap(self, found, expected):

@@ -3,12 +3,16 @@ import contextlib
 import copy
 import io
 import json
+import struct
 import unittest
+from unittest.mock import patch
 
 from support.runs import RunFixture
 from crit.run import plans
 from crit.run.cli import main
 from crit.run.records import GIB, digest, file_sha, now, read_json, write_json
+
+WEIGHT_ONLY = plans._weight_only   # the real one: the fixture answers for its model, which is none
 
 # Eval's budget for each quality mode, a run's unless it sets its own.
 PRESERVE_BUDGET = {"ppl_ratio_max": 1.05, "kld_mean_max": 0.05, "kld_p99_max": 0.5}
@@ -305,6 +309,26 @@ class PlanRecordTests(PlanFixture, unittest.TestCase):
         recorded = self.store.plan(self.run_id, answered)
         self.assertEqual(recorded["priorities"], {"p1": ["prefill"], "p2": ["ttft"], "p3": [], "estimated": [],
                                                   "sources": {}})
+
+    def test_a_measured_long_context_gain_counts_where_the_parents_eval_has_no_long_contexts(self):
+        parent = self.first()["candidate_id"]
+        self.evaluated(parent, status())
+        flat = {"decode": {"low": 90.0, "expected": 101.0, "high": 110.0},
+                "prefill": {"low": 900.0, "expected": 1010.0, "high": 1100.0}}
+        base = plan(parent)
+        base = {**base, "forecast": {**base["forecast"], **flat}}
+
+        def longer(change, source):
+            return {**base, "levers": base["levers"] + [lever("long", {"context_ttft": {"change": change,
+                                                                                         "source": source}})]}
+        path = self.directory / "work" / "long.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("100000 tokens: 5971 against 6885 tok/s\n", encoding="utf-8")
+        for value in (base, longer(0.13, "estimate")):   # no long-context lever, and one that only guesses
+            with self.assertRaisesRegex(ValueError, "no lever measured a gain on a long-context KPI"):
+                self.store.plan(self.run_id, copy.deepcopy(value))
+        recorded = self.store.plan(self.run_id, longer(0.13, "measured:work/long.txt"))
+        self.assertEqual(recorded["plan_id"], "plan-0002")
 
     def test_a_parent_without_eval_is_refused_once_the_run_has_one(self):
         first = self.first()["candidate_id"]
@@ -760,6 +784,20 @@ class PlanRecordTests(PlanFixture, unittest.TestCase):
         self.assertAlmostEqual(entry["limit"], computed["limit"])
         self.assertFalse(entry["won"])
 
+    def test_a_block_drafter_is_charged_its_passes(self):
+        parent = self.first()["candidate_id"]
+        # A drafter whose pass yields 15 drafts: a round of 15 is charged one 1 ms pass, 10 + 1 ms and not 10 + 15.
+        result = headroom()
+        result["headroom"] |= {"draft_width": 15, "drafts_per_pass": 15, "projection": {"draft_floor_ms": 1.0}}
+        self.evaluated(parent, limitless_decode(status(decode=100.0)), **result)
+        recorded = self.store.plan(self.run_id, plan(parent, strategy=self.mtp(tokens_per_round=2.0, draft_steps=15)))
+        computed = recorded["inputs"]["computed_limits"]["decode"]
+        self.assertAlmostEqual(computed["limit"], 2000 / 11)
+        self.assertEqual((computed["draft_steps"], computed["draft_passes"]), (15, 1))
+        entry = recorded["inputs"]["alternative_limits"]["decode"]
+        self.assertAlmostEqual(entry["limit"], computed["limit"])
+        self.assertFalse(entry["won"])
+
     def test_the_alternatives_ceiling_is_refused_where_crit_or_the_plan_cannot_give_it(self):
         parent = self.baseline()
         given = {**strategy(), "alternative": {**strategy()["alternative"],
@@ -875,7 +913,8 @@ class PlanRecordTests(PlanFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "account of context_decode, context_ttft"):
             self.store.stop(self.run_id, "search_exhausted", critique="critique", headroom=account)
         account["kpis"] += [{**account["kpis"][0], "kpi": kpi} for kpi in plans.CONTEXT]
-        result = self.store.stop(self.run_id, "search_exhausted", critique="critique", headroom=account)
+        result = self.store.stop(self.run_id, "search_exhausted", critique="critique", headroom=account,
+                                 untested=self.untested())
         self.assertEqual(result["state"]["stopping_reason"], "search_exhausted")
 
     def test_a_stop_plan_from_the_newest_ladder_candidate_without_an_eval_stands(self):
@@ -909,7 +948,8 @@ class PlanRecordTests(PlanFixture, unittest.TestCase):
             self.evaluated(child, status())   # on the ladder
         account = {"kpis": [{"kpi": kpi, "start": 1.0, "reached": 1.0, "limit": 2.0, "built": "fixture", "cause": "fixture"}
                             for kpi in ("decode", "prefill", "ttft")]}
-        self.assertEqual(self.store.stop(self.run_id, "search_exhausted", critique="critique", headroom=account)
+        self.assertEqual(self.store.stop(self.run_id, "search_exhausted", critique="critique", headroom=account,
+                                         untested=self.untested())
                          ["state"]["stopping_reason"], "search_exhausted")
 
 
@@ -1455,7 +1495,8 @@ class CandidateLadderTests(PlanFixture, unittest.TestCase):
         sixth = self.store.plan(self.run_id, self.critique(c5))
         with self.assertRaisesRegex(ValueError, "candidate budget \\(5 candidates on the candidate ladder\\) is used"):
             self.candidate(plan_id=sixth["plan_id"], parent_candidate_id=c5)
-        self.store.stop(self.run_id, "budget_exhausted", critique="critique", headroom=self.account)
+        self.store.stop(self.run_id, "budget_exhausted", critique="critique", headroom=self.account,
+                        untested=self.untested())
         self.store.seal(self.run_id, c2, "cancelled", {"message": "fixture"})
         self.store.seal(self.run_id, c5, "cancelled", {"message": "fixture"})
         self.store.resume(self.run_id, attempt_limit=64, external_cleanup_confirmed=True, candidates=1)
@@ -1550,7 +1591,8 @@ class CandidateLadderTests(PlanFixture, unittest.TestCase):
         step = self.store.next(self.run_id)
         self.assertEqual(step["step"], "stop")
         self.assertIn("No candidate is certified: rung unreachable", step["why"])
-        self.store.stop(self.run_id, "budget_exhausted", critique="critique", headroom=self.account)
+        self.store.stop(self.run_id, "budget_exhausted", critique="critique", headroom=self.account,
+                        untested=self.untested())
         step = self.store.next(self.run_id)
         self.assertEqual(step["step"], "hand_off")
         self.assertIn(f"No candidate is certified: rung unreachable: {refusal} (Eval refused {c2}'s small Eval",
@@ -1771,6 +1813,39 @@ class PromptActivationTests(PlanFixture, unittest.TestCase):
         self.assertEqual(recorded["inputs"]["activation_evidence"]["path"], rejection["evidence"])
         self.assertEqual(recorded["inputs"]["activation_evidence"]["over_budget_sets"], ["long-4096/prompt"])
 
+    def test_nvfp4_that_is_weight_only_everywhere_starts_at_its_own_16_bit_activations(self):
+        # A head re-encoded to NVFP4 from 16 bits has no stored activations to start at: bf16 is the relaxed default's
+        # own prompt arithmetic. Every other format, and a declaration for all of them, keeps the rule.
+        first = plan(levers=[], forecast=None)
+        with patch("crit.run.plans._weight_only", lambda run: True):
+            for declared in ("bf16", {"nvfp4": "bf16", "fp8": "bf16"}):
+                with self.assertRaisesRegex(ValueError, "at bf16: in speed"):
+                    self.store.plan(self.run_id, {**first, "prompt_activations": declared})
+            for declared in ("stored", {"nvfp4": "stored", "fp8": "stored"}):
+                with self.subTest(declared=declared):
+                    recorded = self.store.plan(self.run_id, {**first, "prompt_activations": declared})
+                    self.assertIn("stays in FP8", recorded["inputs"]["head_activations"])
+            recorded = self.store.plan(self.run_id, {**first, "prompt_activations": {"nvfp4": "bf16", "fp8": "stored"}})
+        self.assertNotIn("activation_evidence", recorded["inputs"])
+        self.assertNotIn("head_activations", recorded["inputs"])
+
+    def test_weight_only_reads_the_checkpoints_input_scales_outside_its_experts(self):
+        folder = self.root / "weight-only"
+        folder.mkdir()
+        (folder / "config.json").write_text(json.dumps({"num_hidden_layers": 1}), encoding="utf-8")
+        run = {"spec": {"model_path": str(folder)}}
+        expert, mixer = "model.layers.0.mlp.experts.0.up_proj", "model.layers.0.self_attn.o_proj"
+        for scaled, expected in (((expert,), True), ((expert, mixer), False), ((), True)):
+            header, at = {}, 0
+            for base in (expert, mixer):
+                for suffix in ("weight_scale_2", *(("input_scale",) if base in scaled else ())):
+                    header[f"{base}.{suffix}"] = {"dtype": "F32", "shape": [1], "data_offsets": [at, at + 4]}
+                    at += 4
+            data = json.dumps(header).encode()
+            (folder / "model.safetensors").write_bytes(struct.pack("<Q", len(data)) + data + bytes(at))
+            with self.subTest(scaled=scaled):
+                self.assertEqual(WEIGHT_ONLY(run), expected)
+
     def test_a_candidate_asks_its_engine_for_the_activations_its_plan_declared(self):
         # crit writes the plan's prompt_activations into the candidate's configuration: Core tells the plugins and
         # refuses an engine serving others wherever it loads, so a candidate and its plan cannot state two.
@@ -1867,6 +1942,7 @@ class PromptActivationPreserveTests(PromptActivationTests):
 
     test_candidate_1_starts_at_the_checkpoints_activation_format = None
     test_bf16_stands_on_a_measured_rejection_of_the_stored_format = None
+    test_nvfp4_that_is_weight_only_everywhere_starts_at_its_own_16_bit_activations = None
     test_a_candidate_serves_what_its_plan_declared = None
     test_a_parent_that_served_no_bf16_beside_its_declaration_is_stated_not_rejected = None
     test_activation_served_needs_a_difference_without_bf16 = None
@@ -2023,7 +2099,7 @@ class LongContextAndEvidenceTests(unittest.TestCase):
         from types import SimpleNamespace
         facts = {"kpis": {"decode": {"score": 100.0}, "prefill": {"score": 1000.0}, "ttft": {"score": 200.0},
                           "context_decode": {"score": 20.0}, "context_ttft": {"score": 5000.0}}}
-        return SimpleNamespace(decision="build", first=False, repairing=False, facts=facts,
+        return SimpleNamespace(decision="build", first=False, repairing=False, facts=facts, levers=[],
                                noise={"decode": 0.02, "prefill": 0.02, "context_decode": 0.02, "context_ttft": 0.02},
                                forecast={kpi: {"low": v, "expected": v, "high": v} for kpi, v in forecast.items()})
 

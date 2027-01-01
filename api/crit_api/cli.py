@@ -235,8 +235,8 @@ def main(argv=None):
 def started_line(start, seconds):
     """The line crit serve prints once the engine is ready: how long its start took from launch, and where the
     seconds went (crit_core.start.summary; crit_api.host.start_report's process, model files and Core's load), with a
-    word when a start that built nothing ran past the warm budget (crit_core.start.WARM_BUDGET_SECONDS)."""
-    from crit_core.start import WARM_BUDGET_SECONDS, over_budget, summary
+    word when a start that built nothing ran past its warm budget (crit_core.start.warm_budget)."""
+    from crit_core.start import budget_of, over_budget, summary
     if not start:
         return f"Ready in {seconds:.1f} s"
     core = start.get("core") or {}
@@ -246,7 +246,7 @@ def started_line(start, seconds):
             head.append(f"{name} {start[key]:.1f} s")
     line = ", ".join(head) + ("; engine " + summary(core) if core else "")
     if over_budget({**core, "seconds": seconds} if core else None):
-        line += (f". A warm start (nothing built) over {WARM_BUDGET_SECONDS:.0f} s: a load step that could be kept "
+        line += (f". A warm start (nothing built) over {budget_of(core):.0f} s: a load step that could be kept "
                  "is redone at every start")
     return line
 

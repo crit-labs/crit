@@ -138,18 +138,30 @@ def widen(store, fmt, H, I, part, chunk=16):
     return out
 
 
+def _stacked_formats(model):
+    """The formats of experts stored as stacks [experts][rows][columns] whose names Core reads no matrix from
+    (w13_weight beside w13_weight_scale): NVFP4's packed codes beside E4M3 scales, or BF16. Any other stack is named
+    by its dtype, a format these kernels' benches have no pass for."""
+    found, tensors = set(), model.expert_tensors()
+    for name, (dtype, shape) in tensors.items():
+        scale = tensors.get(name + "_scale", (None,))[0]
+        if len(shape) == 3 and not name.endswith("_scale"):
+            found.add("nvfp4" if (dtype, scale) == ("U8", "F8_E4M3") else "bf16" if dtype == "BF16" else dtype)
+    return found
+
+
 def expert_shapes(model):
     """The routed experts' shapes in the model: format (of the expert weights; bf16 where no matrix is named an
     expert's), a4 (nvfp4 experts with input scales: both W4A16 and W4A4), hidden, inter, experts, top. No shape for
     experts in a format these kernels have no pass for."""
     hidden = model.get("hidden_size")
-    inter = model.get("moe_intermediate_size", "expert_intermediate_size")
+    inter = model.expert_width()
     experts = model.get("num_experts", "n_routed_experts", "num_local_experts", "moe_num_experts")
     top = model.get("num_experts_per_tok", "moe_top_k", "top_k_experts", "top_k")
     if not (hidden and inter and experts and top) or hidden % 64 or inter % 64:
         return []
     stored = [m for m in model.source.matrices.values() if ".experts." in m.base or "_exps" in m.base]
-    formats = {m.format for m in stored}
+    formats = {m.format for m in stored} or _stacked_formats(model)
     if any(".experts." in s["name"] and s["group"] == GROUP for s in int4_shapes(model)) and \
             hidden % GROUP == 0 and inter % GROUP == 0:
         fmt = "int4_zp"

@@ -117,6 +117,14 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(times_in_turn([], span, 5), {})
         self.assertEqual(times_in_turn(["wide"], span, trials=1, warm=0.0, clock=lambda: now[0]), {"wide": 10.0})
 
+    def test_a_drafter_whose_experts_miss_is_timed_against_no_drafts(self):
+        from crit_plugins.rounds import draft_widths
+        self.assertEqual(draft_widths("auto", [], 7), ("fixed", [7]))
+        self.assertEqual(draft_widths("auto", ["1", "3"], 7), ("fixed", [1, 3, 7]))
+        self.assertEqual(draft_widths("auto", [], 7, misses=True), ("load", [0, 7]))
+        self.assertEqual(draft_widths("auto", ["3"], 7, misses=True), ("load", [0, 3, 7]))
+        self.assertEqual(draft_widths("fixed", [], 7, misses=True), ("fixed", [7]), "a stated policy stands")
+
     def test_policies_take_only_the_drivers_widths_and_name_themselves(self):
         from crit_plugins.rounds import FixedWidth, StepWidth, width_policy
         self.assertEqual(driver(1, None).width(1), 6, "fixed at the widest by default")
@@ -133,9 +141,9 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(rounds.width_facts(), {"draft_widths": list(WIDTHS), "width_policy": "step"})
 
 
-def loaded(rows, policy, frontier=10):
+def loaded(rows, policy, frontier=10, widths=WIDTHS):
     """A driver whose first `rows` rows decode (allowance left) at `frontier`, as the load policy reads them."""
-    rounds = driver(rows, policy)
+    rounds = driver(rows, policy, widths)
     rounds.allowance[:rows] = 100
     rounds.frontier[:rows] = frontier
     rounds.start["frontier"][:rows] = frontier
@@ -220,6 +228,63 @@ class LoadPolicyTests(unittest.TestCase):
         policy.correct(2, 5, 5, 99.0)   # a width the driver never captured: nothing learned
         self.assertTrue(torch.equal(policy.corrections(), factors))
         self.assertEqual(rounds.width_facts()["width_policy"], "load")
+
+    def serve(self, rounds, times, matched, count):
+        """`count` judged rounds of one row at the widths the policy asks for, each taking its width's time and
+        landing `matched` drafts: the widths they ran at."""
+        ran = []
+        for _ in range(count):
+            width = rounds.width_table.tolist()[0]
+            rounds.round_ms = torch.tensor([times[width]], dtype=torch.float64, device=DEVICE)
+            judge(rounds, width, [min(matched, width)])
+            ran.append(width)
+        return ran
+
+    def misjudged(self, **options):
+        """A policy whose calibration priced a drafting round at four plain ones (Qwen3.8-Flash-Next's, whose experts
+        are offloaded)."""
+        from crit_plugins.rounds import LoadWidth
+        policy = LoadWidth(**options)
+        rounds = loaded(1, policy, widths=(0, 3))
+        policy.set_costs([[9.3, 37.0]])
+        return policy, rounds
+
+    def test_a_trial_finds_the_drafts_a_wrong_calibration_priced_out(self):
+        from crit_plugins.rounds import TRIALS
+        times = {0: 17.0, 3: 33.0}   # what served rounds take
+        _, rounds = self.misjudged()
+        self.assertEqual(set(self.serve(rounds, times, 3, 300)), {0}, "without trials it never drafts to find out")
+        policy, rounds = self.misjudged(**TRIALS)
+        ran = self.serve(rounds, times, 3, 300)
+        self.assertEqual(ran[:16], [0] * 8 + [3] * 8)
+        self.assertGreater(ran.count(3), 260, "all but the trials of no drafts")
+        self.assertAlmostEqual(float(policy.costs[0, 1]), 33.0, places=6)
+
+    def test_a_width_that_loses_its_trials_is_tried_ever_more_rarely(self):
+        _, rounds = self.misjudged(trial=8, again=64, rarest=256)
+        ran = self.serve(rounds, {0: 17.0, 3: 70.0}, 1, 1200)
+        starts = [i for i, w in enumerate(ran) if w == 3 and ran[i - 1] == 0]
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
+        self.assertEqual(gaps, sorted(gaps))
+        self.assertGreaterEqual(gaps[-1], 256)
+        self.assertLess(ran.count(3), 80)
+        after = self.serve(rounds, {0: 17.0, 3: 20.0}, 3, 600)
+        self.assertGreater(after[-200:].count(3), 180, "a text where drafting pays wins its next trial")
+
+    def test_a_few_rejected_rounds_do_not_end_drafting_that_pays(self):
+        from crit_plugins.rounds import TRIALS
+        times = {0: 12.0, 3: 25.0}
+        _, rounds = self.misjudged(**TRIALS)
+        self.serve(rounds, times, 3, 100)
+        self.serve(rounds, times, 0, 3)
+        self.assertGreaterEqual(self.serve(rounds, times, 2, 60).count(3), 52, "at most one trial of no drafts")
+
+    def test_a_round_without_drafts_forgets_no_acceptance_under_trials(self):
+        policy, rounds = self.misjudged(trial=8)
+        self.serve(rounds, {0: 17.0, 3: 33.0}, 3, 20)
+        before = policy.rates().clone()
+        judge(rounds, 0, [0])
+        self.assertTrue(torch.equal(policy.rates(), before))
 
     def test_without_a_device_clock_no_round_is_timed(self):
         from crit_plugins.rounds import LoadWidth, RoundClock

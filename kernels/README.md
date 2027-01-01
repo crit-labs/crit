@@ -79,8 +79,13 @@ workers, and as each build finishes:
 - times it on the checkpoint's own shapes (and the stacked matrices engines load, such as q, k and v together) with a
   cold L2. `--matrices` with a candidate's serve --check report takes exactly the shapes its engine loaded, from
   quantized-projections' `matrices` fact;
-- writes `TUNING/<ID>.json` (the table per shape and row count) and a report against the default knobs. A knob that
-  changes the summation order keeps one value a shape for every row count.
+- writes `TUNING/<ID>.json` (the table per shape and row count) and a report against the default knobs. The table
+  changes speed alone: a knob that changes the summation order (`"order": true`) stays at its default in it.
+
+Where another summation order is faster, the sweep says so, names the knobs, and writes the table that takes it to
+`TUNING/orders/<ID>.json`, with one value a shape for every row count; the report's rows say what it saves
+(`reordered`). Another order is as precise, but the engine's results change with it: adopt that table (copied over
+`TUNING/<ID>.json`) as a change of its own, judged by quality like any other that changes results.
 
 | | |
 | --- | --- |

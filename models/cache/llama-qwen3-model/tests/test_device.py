@@ -180,8 +180,10 @@ class GgufDenseDecoderTests(t.GgufEngines, DecoderTests):
         found = self.engine.facts
         self.assertIn("Q8_0", found["gguf_formats"], found)
         self.assertIn("bf16", found["gguf_formats"], found)   # the F32 matrices, dense
-        # strict, named: the default setting is relaxed, whose prompt rows need not have the decode rows' bits
-        engine = load(self.package, self.model, {"plugins": self.selection(), "quality_mode": "preserve",
+        # strict, named: the default setting is relaxed, whose prompt rows need not have the decode rows' bits; and the
+        # plugin's own default prompt path, since the class's engines take the other one (GgufEngines)
+        plugins = self.selection(plugins={"gguf-projections": {"prompt": "exact"}})
+        engine = load(self.package, self.model, {"plugins": plugins, "quality_mode": "preserve",
                                                  "exactness": "strict"}, device=self.device)
         self.engines.append(engine)
         facts = engine.facts

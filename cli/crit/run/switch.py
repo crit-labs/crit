@@ -47,9 +47,15 @@ def _chat(address, model, prompt, max_tokens):
         if response.status != 200:
             raise ValueError(f"crit serve answered {response.status} for {model}: {data[:500]}")
         reply = json.loads(data)
-        return reply["choices"][0]["message"].get("content"), reply.get("model"), time.monotonic() - started
+        return _text(reply["choices"][0]["message"]), reply.get("model"), time.monotonic() - started
     finally:
         connection.close()
+
+
+def _text(message):
+    """A reply's whole text, its reasoning before its content: a model that reasons first may spend every token of a
+    short reply there, and two empty contents are equal whatever the engine wrote."""
+    return (message.get("reasoning_content") or "") + (message.get("content") or "")
 
 
 def switch_check(store, run_id, selected=None, other=None, prompt=PROMPT, max_tokens=MAX_TOKENS, project=None,

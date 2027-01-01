@@ -75,7 +75,7 @@ class KVStateCache:
         self.states.pop(sequence, None)
 
     def pool(self, layers, kv_heads, head_dim, tokens, device, dtype="bf16", *, page=None, value_dim=None, spare=0,
-             sliding=0, span=None, positions=None):
+             sliding=0, span=None, positions=None, stride=1):
         """The device form: a paged KV pool of every sequence (pages.KVPool), `page` tokens a page (the plugin's
         option unless given), value_dim the values' width (the keys' unless given; 0: a pool of keys only), its window
         rows up to the plugin's window, with step buffers at fixed addresses when the plugin's step_rows asks for them
@@ -86,7 +86,7 @@ class KVStateCache:
         With the plugin's `elastic` option (and no spare bytes) the pages are backed only where sequences hold them.
         sliding (kv:sliding): the layers' sliding window, each sequence a ring of pages (pages.KVPool), span the most
         positions a row writes in one step, positions the most a sequence reaches; the attention reads such a pool with
-        its window."""
+        its window. stride (kv:stride): a pool of keys only that stores one row every `stride` positions."""
         if value_dim != 0:   # keys and values (a pool of keys only, a block's index, holds no KV pages)
             from crit_plugins.kernels import kv_pages_refused
             refused = kv_pages_refused(8 * pages.ELEMENT[dtype], f"a pool of {dtype} KV pages") \
@@ -98,7 +98,7 @@ class KVStateCache:
                             value_dim=value_dim, step_rows=rows, step_tokens=self.step_tokens if rows else 0,
                             window=self.window, round_rows=self.round_rows, kernels=self.kernels, spare=spare,
                             fresh=self.fresh, sliding=sliding, span=span, positions=positions,
-                            elastic=self.elastic and not spare, host_bytes=self.host_bytes)
+                            elastic=self.elastic and not spare, host_bytes=self.host_bytes, stride=stride)
         self.pools.append(made)
         return made
 
@@ -114,8 +114,8 @@ class KVStateCache:
         if not self.pools:
             return {}
         def per_token(pool):
-            return sum(tensor[:, 0, 0].numel() * tensor.element_size()
-                       for tensor in (pool.k, pool.v, pool.k_scales, pool.v_scales) if tensor is not None)
+            return sum(tensor[:, 0, 0].numel() * tensor.element_size() for tensor in (
+                pool.k, pool.v, pool.k_scales, pool.v_scales) if tensor is not None) // pool.stride
         # A sliding pool holds a ring a sequence, whatever its length: bytes a sequence, not a token.
         found = {"kv_bytes_per_token": sum(per_token(pool) for pool in self.pools if not pool.sliding)}
         rings = [pool for pool in self.pools if pool.sliding]

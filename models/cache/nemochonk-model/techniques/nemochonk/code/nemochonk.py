@@ -43,12 +43,6 @@ from ..core.indexed_attention.indexed_attention import IndexedAttention
 from ..core.moe.moe import MoE
 
 
-def clamped_relu2(torch, x, scale, dtype):
-    """relu(scale tanh(x / scale))^2 in FP32, rounded to dtype once (mlp.py's clamped squared ReLU)."""
-    x = x.float()
-    return torch.relu(scale * torch.tanh(x / scale)).square().to(dtype)
-
-
 # -- the residual ------------------------------------------------------------------------------------------------------
 class _Read:
     """A read of the streams: factors sigmoid(read_logit) rounded to the streams' dtype ([streams] FP32), and the
@@ -79,6 +73,22 @@ class WideStreams:
 
     def names(self, prefix):
         return [prefix + "norm.weight", prefix + "wide_residual_readout.read_logit"]
+
+    ROLES = {"ffn.w1": "up", "ffn.w2": "down", "shared_experts.w1": "up",
+             "shared_experts.w2": "down", "routed_expert_down_proj": "latent_in", "routed_expert_up_proj": "latent_out"}
+    MIXER = {"linear_attention": {"wo": "linear_out", **dict.fromkeys(
+        ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta"), "gdp_in")}}
+
+    def role(self, base):
+        """The role the target's matrix `base` loads with, for the device plan; None where no block here names it."""
+        found = re.search(r"(?:^|\.)layers\.(\d+)\.(.+)$", base)
+        if found is None:
+            return None
+        layer, part = int(found.group(1)), found.group(2)
+        kind = self.m.kinds[layer] if layer < len(self.m.kinds) else None
+        if part.startswith("attention."):
+            return self.MIXER.get(kind, {}).get(part[len("attention."):])
+        return next((role for end, role in self.ROLES.items() if part.endswith(end)), None)
 
     def _factors(self, logit):
         torch = self.m.torch
@@ -123,18 +133,16 @@ class WideStreams:
         """The read's row of the streams [tokens][streams][hidden]: the mix rounded to the streams' dtype, normed."""
         m = self.m
         t = streams.shape[0]
-        mixed = m.norms.stream_sum(streams, read.factors[None, :].expand(t, self.count).contiguous(),
-                                   out_dtype=streams.dtype)
+        mixed = m.norms.stream_sum(streams, read.factors[None, :].expand(t, self.count), out_dtype=streams.dtype)
         return mixed if read.norm is None else m._norm(mixed, read.norm)
 
     def write(self, streams, update, write):
-        """stream_s * retention_s + update * write_s, in FP32, rounded to the streams' dtype once."""
-        factor, retention = write
-        found = streams.float() * retention[None, :, None] + update.float()[:, None, :] * factor[None, :, None]
-        return found.to(streams.dtype)
+        """stream_s * retention_s + update * write_s, in FP32, rounded to the streams' dtype once, in place."""
+        factor, retention = (f[None, :].expand(streams.shape[0], self.count) for f in write)
+        return self.m.norms.stream_add(streams, update, factor, keep=retention)
 
     def begin(self, layers, x, ctx):
-        """(streams, shortcut): every stream the embedding row; no shortcut row yet."""
+        """(streams, shortcut): every stream the embedding row; no shortcut yet (ShortcutMoE.ahead's)."""
         return x[:, None, :].repeat(1, self.count, 1), None
 
     def advance(self, layers, i, state, ctx):
@@ -157,7 +165,7 @@ class WideStreams:
             return streams, shortcut
         following = layers[i + 1].res.get("shortcut") if i + 1 < len(layers) else None
         if following is not None:   # the MoE after this mixer routes the streams as they are before it
-            shortcut = self.read(streams, following)
+            shortcut = layers[i + 1].ffn.ahead(self.read(streams, following), ctx)
         read, write = res["attention"]
         update = layer.mixer.forward(self.read(streams, read), ctx)
         return self.write(streams, update, write), shortcut
@@ -201,7 +209,7 @@ class WideStreams:
         """(out, feature): mtp_norm(x + attention + MoE), which the draft head reads and the next depth's input
         takes as its feature."""
         m = self.m
-        shortcut = m._norm(x, d["shortcut"])
+        shortcut = layer.ffn.ahead(m._norm(x, d["shortcut"]), ctx)
         h, x = m._norm(layer.mixer.forward(m._norm(x, d["pre"]), ctx), d["post"], residual=x)
         ctx.residual = shortcut
         try:
@@ -419,7 +427,7 @@ class SparseMQA(IndexedAttention):
     def _select(self, q, ctx, weights=None):
         """The picked positions of every token ([tokens][top + 1] int32): IndexedAttention's selection with the
         tokens' head weights."""
-        from crit_plugins.device import topk_blocks
+        from crit_plugins.device import every_block, topk_blocks
         m, torch, size = self.m, self.m.torch, self.block
         pool, plan, p = m.pools[self.index], self._plan(ctx), ctx.positions
         store = pool.layer_pages(self.layer)[0].view(-1, self.index_dim) if self.kernel is not None else None
@@ -441,8 +449,7 @@ class SparseMQA(IndexedAttention):
         for first, end, done, slots in plan.rows:
             positions = p[first:end]
             if slots is None:   # no more positions than the budget: every one
-                zeros = torch.zeros(end - first, max(done, 1), dtype=torch.float32, device=q.device)
-                found.append(topk_blocks(zeros, self.top, positions, size))
+                found.append(every_block(positions, self.top, size))
             elif self.kernel is not None:
                 ends = (positions + 1).to(torch.int32)
                 picked = self.kernel.select(q[first:end].contiguous(), store, weights[first:end].contiguous(), ends,
@@ -494,13 +501,17 @@ class ClampedMLP:
     def forward(self, h, ctx):
         if self.up is None:
             raise RuntimeError(f"nemochonk: sublayer {self.layer} has no dense FFN")
-        act = clamped_relu2(self.m.torch, ctx.mm(h, self.up), self.scale, h.dtype)
-        return ctx.mm(act, self.down)
+        return ctx.mm(self.m.norms.relu_square(ctx.mm(h, self.up), out_dtype=h.dtype, cap=self.scale), self.down)
 
 
 class ShortcutMoE(MoE):
-    """The latent shortcut MoE (module docstring): routes and routed experts from the shortcut row the residual hands
-    over (ctx.residual), the shared MLP from the sublayer's normed row; the update FP32."""
+    """The latent shortcut MoE (module docstring): routes and routed experts from the shortcut the residual hands over
+    (ctx.residual: what ahead() made of the shortcut row), the shared MLP from the sublayer's normed row; the update
+    FP32.
+
+    The shortcut row is there before the mixer in front of the sublayer runs, so a decode step routes it then (ahead)
+    where the experts plugin takes a layer's routes early (experts:ahead): experts it has to bring to the device come
+    over the link while the mixer and the shared MLP compute."""
 
     at_layer = True
 
@@ -511,6 +522,7 @@ class ShortcutMoE(MoE):
         self.latent_out = m.matrices.load([prefix + "routed_expert_up_proj"], "latent_out")
         self.expert_norm = _tensor(m, prefix + "routed_expert_norm.weight").float()
         self.shared_mlp = ClampedMLP(m, layer, prefix, spec, at="shared_experts.")
+        self.routes_ahead = "experts:ahead" in m.parts.facts("experts")
 
     def _load_experts(self, device):
         """Every routed expert's up and down matrices (relu^2: no gate) into the experts slot, as stored."""
@@ -524,18 +536,32 @@ class ShortcutMoE(MoE):
             else:
                 m.experts.load(self.slot, e, up, down, fmt)
 
+    def ahead(self, shortcut, ctx):
+        """The shortcut as the residual hands it to forward(): the row, and in a decode step where the experts plugin
+        takes routes early (row, ids, weights), the routes handed to it here. A prompt's state is rows alone, which a
+        span run layer by layer keeps between its chunks."""
+        if ctx.prompt or not self.routes_ahead:
+            return shortcut
+        ids, weights = self._route(shortcut, ctx)
+        self.m.experts.route_ahead(self.slot, ids, rows=ctx.batch.rows_t if ctx.batch.round else None)
+        return shortcut, ids, weights
+
+    def _route(self, shortcut, ctx):
+        return self.routes(ctx.mm(shortcut, self.router, out_dtype=self.m.torch.float32), shortcut.dtype)
+
     def forward(self, h, ctx):
         torch, m = self.m.torch, self.m
-        shortcut = ctx.residual
-        if shortcut is None:
+        if ctx.residual is None:
             raise RuntimeError("nemochonk: the shortcut MoE reads the shortcut row its residual hands over")
-        logits = ctx.mm(shortcut, self.router, out_dtype=torch.float32)
-        ids, weights = self.routes(logits, h.dtype)
+        routed_ahead = isinstance(ctx.residual, tuple)
+        shortcut, ids, weights = ctx.residual if routed_ahead else (ctx.residual, None, None)
+        shared = ctx.beside(self.shared_mlp.forward, h, ctx)
+        if not routed_ahead:
+            ids, weights = self._route(shortcut, ctx)
         latent = ctx.mm(shortcut, self.latent_in)
         routed = self.routed(latent, ids, weights, ctx)
         routed = m.norms.rms_norm(routed.to(h.dtype), self.expert_norm, m.eps)
         routed = ctx.mm(routed, self.latent_out)
-        shared = self.shared_mlp.forward(h, ctx)
         return m.norms.gated_add(routed, shared, out_dtype=torch.float32)
 
 

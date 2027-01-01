@@ -92,9 +92,8 @@ class GroupedExperts:
             "nvfp4" if speed else "bf16")
         self.arithmetic, self.own_cores, self.chosen = options["arithmetic"], frozenset(), {}
         self.prompt_chosen = {}   # layer -> the arithmetic its prompt rows ran where it may differ (prompt_arithmetic)
-        # prompt rows' arithmetic where it differs (the calls a model marks prompt: decode rows keep `arithmetic`);
-        # auto in speed lets an NVFP4 layer without input scales take fp4-row for prompt rows where the engine asks
-        # its prompt rows no more than row-exact (their bits then their own, not the decoded route's)
+        # prompt rows' arithmetic where it differs (the calls a model marks prompt: decode rows keep `arithmetic`),
+        # named or not at all: auto gives them the decode rows' (4-bit activations no calibration fitted drift a model)
         self.prompt_arithmetic = options.get("prompt_arithmetic", "auto")
         if self.prompt_arithmetic == self.arithmetic and self.arithmetic != "auto":
             self.prompt_arithmetic = "same"
@@ -128,8 +127,7 @@ class GroupedExperts:
             from crit_plugins.kernels import load_kernel
             self.kernel = load_kernel(KERNEL, folder=HERE)
             self.half_routes = prompt_items.has_half(self.kernel)
-        if "auto" in (self.arithmetic, self.prompt_arithmetic) and speed and self.kernel is not None:
-            # fp4-row and fp4-row2 run on the FP4 MMAs
+        if self.arithmetic == "auto" and speed and self.kernel is not None:
             self.own_cores = frozenset(a for a in TENSOR_CORES if getattr(
                 self.kernel, a.split("-")[0] + "_available", lambda device: False)(self.device))
         for name, asked in (("arithmetic", self.arithmetic), ("prompt_arithmetic", self.prompt_arithmetic)):
@@ -595,9 +593,8 @@ class GroupedExperts:
         """The arithmetic a call over a layer of `format` runs: prompt_arithmetic for prompt rows where it names one,
         else arithmetic where it names one; auto, the format's own tensor cores where own_cores has them (speed mode on
         a GPU that has them: fp4 for W4A4 NVFP4 experts, fp8 for FP8 ones, hidden and inter multiples of 128, as those
-        take), and for an NVFP4 layer without input scales fp4-row on prompt rows where _prompts_may_split allows it (decode
-        rows, bound by their weights' bytes, keep tensor: FP4 operands save them nothing), else tensor. A row-scaled FP4
-        arithmetic computes nvfp4 bundles of hidden and inter multiples of 128, other layers tensor."""
+        take), else tensor. A row-scaled FP4 arithmetic computes nvfp4 bundles of hidden and inter multiples of 128,
+        other layers tensor."""
         fits = hidden % 128 == 0 and inter % 128 == 0
         asked = self.prompt_arithmetic if prompt and self.prompt_arithmetic not in ("same", "auto") else self.arithmetic
         if asked in ROW_SCALED:
@@ -605,12 +602,7 @@ class GroupedExperts:
         if asked != "auto":
             return asked
         own = "fp4" if format == "nvfp4" and a4 else "fp8" if format in TENSOR_CORES["fp8"][0] else None
-        if own in self.own_cores and fits:
-            return own
-        if (prompt and self.prompt_arithmetic == "auto" and format == "nvfp4" and fits and "fp4-row" in self.own_cores
-                and self._prompts_may_split()):
-            return "fp4-row"
-        return "tensor"
+        return own if own in self.own_cores and fits else "tensor"
 
     def route_outputs(self, layer, x, ids, store, slots, format, prompt=False):
         """Each route's unweighted output row, [tokens * top][hidden] FP32 (a workspace: valid until the next call of
@@ -637,7 +629,7 @@ class GroupedExperts:
                              "input scales (fp4-row takes each route's own scale)")
         if self.arithmetic == "auto" and not prompt:
             self.chosen[layer] = arithmetic
-        elif prompt and (self.prompt_arithmetic not in ("same", "auto") or self.arithmetic == "auto"):
+        elif prompt and self._prompts_apart():
             self.prompt_chosen[layer] = arithmetic
         step = self._step(top, hidden, inter, experts, a4, arithmetic, format)
         if tokens > step:   # a long prompt chunk in parts: every route keeps its bits whatever part it falls in
@@ -804,8 +796,7 @@ class GroupedExperts:
         for layer, arithmetic in self.chosen.items():   # what arithmetic auto ran each layer in
             layers.setdefault(str(layer), {})["arithmetic"] = arithmetic
         for layer, arithmetic in self.prompt_chosen.items():   # ... and its prompt rows, where they may differ
-            if arithmetic != self.chosen.get(layer, arithmetic) or self._prompts_apart():
-                layers.setdefault(str(layer), {})["prompt_arithmetic"] = arithmetic
+            layers.setdefault(str(layer), {})["prompt_arithmetic"] = arithmetic
         return {"experts": {"arithmetic": self.arithmetic, "activations": self.activations, "layers": layers,
                             **({"prompt_arithmetic": self.prompt_arithmetic} if self._prompts_apart() else {}),
                             # what FP4 prompt calls' items ran (prompt_items), by hidden x inter @ tokens, and why
@@ -830,20 +821,9 @@ class GroupedExperts:
         fp8 = any(entry["format"] in TENSOR_CORES["fp8"][0] for entry in self.layers.values())
         return any(has and a in self.own_cores and self._half(a, True) for a, has in (("fp4", nvfp4), ("fp8", fp8)))
 
-    def _prompts_may_split(self):
-        """Whether auto may give prompt rows another arithmetic than decode rows': in quality mode speed where the
-        engine asks its prompt rows no more than row-exact (the engine's policy, active around each call)."""
-        from crit_plugins.kernels import asks
-        return self.speed and asks("prompt") in (None, "row-exact", "repeatable")
-
     def _prompts_apart(self):
-        """Whether prompt rows run another arithmetic than decode rows: prompt_arithmetic names one, or auto gives
-        fp4-row to an NVFP4 layer without input scales (_prompts_may_split)."""
-        if self.prompt_arithmetic not in ("same", "auto"):
-            return True
-        return (self.prompt_arithmetic == "auto" and self._prompts_may_split() and "fp4-row" in self.own_cores and
-                (any(not w4a4 for w4a4 in self.declared.values()) or
-                 any(v in ROW_SCALED for v in self.prompt_chosen.values())))
+        """Whether prompt rows run another arithmetic than decode rows: prompt_arithmetic names one."""
+        return self.prompt_arithmetic not in ("same", "auto")
 
     def exactness(self):
         """The level its rows keep (crit_plugins.exactness; Core compares it with the level the configuration asks).

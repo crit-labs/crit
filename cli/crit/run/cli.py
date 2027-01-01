@@ -74,6 +74,9 @@ def parser():
     subs.choices["plan"].add_argument("--draft", action="store_true",
                                       help="Instead: write the next plan's skeleton to --record (a new file) and print "
                                            "the facts crit computes for it from the parent's Eval")
+    subs.choices["stop"].add_argument("--draft", action="store_true",
+                                      help="Instead: write the stop record's skeleton to --record (a new file) and print "
+                                           "the engine's defaults nothing in the run tested and what limits its speed")
     subs.choices["plan"].description = ("Record the next candidate's plan after the parent's Eval and before any code: "
                                         "needed flags, strategy, levers, forecast and gates; crit freezes the parent's "
                                         "newest Eval and computes the priorities")
@@ -159,7 +162,8 @@ def parser():
     sub.add_argument("--only", action="append", choices=["speed", "quality", "speculative_match", "context", "heldout", "history", "followup", "generality"],
                      help="Run only these Eval parts (repeatable); default all")
     sub.add_argument("--baseline", metavar="RESULT", help="Earlier Eval result to show KPI changes against: a "
-                     "candidate's id (its newest completed Eval), a result's path in the run folder "
+                     "candidate's id (its newest completed Eval; one without an Eval is measured by the generality gate "
+                     "alone), a result's path in the run folder "
                      "(candidates/ID/eval/ATTEMPT.json) or any other path. A candidate of this run is also "
                      "the engine a certified Eval's generality gate measures beside this one, by turns; without one "
                      "the gate is unmeasured")
@@ -173,9 +177,14 @@ def parser():
                           "to stage 2 on candidates 3 and 4, a lower stage only below that")
     sub.add_argument("--reuse", action="store_true",
                      help="Take the Eval kept in the workspace's measurements/ under this Eval's exact key (the "
-                          "package's bytes, the GPU, the checkpoint, crit Eval's protocol and version, the parts, "
-                          "stage, context and quality terms) instead of measuring: the result is labelled reused, "
-                          "with where it was measured; refused, naming what differs, where any of the key changed")
+                          "package's bytes, the GPU, the checkpoint, crit Eval's protocol, version and code, crit's code, "
+                          "the libraries, driver and settings, the parts, stage, context and quality terms) "
+                          "instead of measuring: the result is labelled reused, with where it was measured; "
+                          "refused, naming what differs, where any of the key changed")
+    sub.add_argument("--fresh", action="store_true",
+                     help="Score every fixed text. Without it an Eval that does not certify carries the scores an "
+                          "earlier Eval of the same engine gave them, where neither the engine nor anything it runs on "
+                          "changed; the result names each one it carried, and everything else is always measured")
     sub.add_argument("--certify", action="store_true",
                      help="The candidate that will ship: stage 3 whatever the budget, then one request at the run's "
                           "kv_tokens, which the resources check needs. On the candidate ladder the full Eval of "
@@ -468,7 +477,7 @@ def act(command, args):
                               stage=args.stage if args.stage in (None, "full") else int(args.stage),
                               certify=args.certify,
                               budget_seconds=args.budget_minutes * 60 if args.budget_minutes else None,
-                              resume=args.resume, reuse=args.reuse,
+                              resume=args.resume, reuse=args.reuse, fresh=args.fresh,
                               baseline_package=baseline_package(store, args.id, args.baseline) if args.baseline else None)
             for line in summary(store, args.id, result):
                 print(line, file=sys.stderr)
@@ -510,6 +519,8 @@ def act(command, args):
                                                    ("approved_by", args.approved_by)) if value is not None}
             result = store.resume(args.id, args.minutes, args.attempt_limit, args.external_agent_stopped, args.candidates,
                                   amend or None)
+        elif args.action == "stop" and args.draft:
+            result = store.stop_draft(args.id, args.record)
         elif args.action == "stop":
             result = store.stop(args.id, **payload)
         elif args.action == "feedback":

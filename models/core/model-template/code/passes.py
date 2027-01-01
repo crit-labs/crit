@@ -20,6 +20,11 @@ in which the last layer ends consumes the span. A cancel settles between those s
 also what keeps a single chunk's step inside the cancel grace when the chunk's experts alone take longer to bring
 to the device than the grace allows: its layers spread over the steps they need.
 
+The passes of several requests go through the layers together (run()): the one furthest behind runs first, so at each
+layer every pass's chunks follow one another and the experts of that layer cross the link once for all of them. A pass
+that starts beside one under way catches up before the two go on, where the layers they then share are more than those
+the first waits for; else it waits until the first has ended.
+
 States keeps the chunks' residual states between layers in device memory the device's givers make room for
 (crit_plugins.memory: a paged range, so an elastic expert cache gives the bytes and takes them back after the pass)
 and outside torch's allocator, whose blocks a prompt step's memory is measured by. Where the device has no elastic
@@ -159,8 +164,8 @@ class Chunk:
 class Pass:
     """A span of a sequence's prompt, its chunks run layer by layer.
 
-        made = Pass(model, sequence, tokens, first, counts)   # tokens: the sequence's ids from position 0
-        done = made.run(deadline, finish)                    # some chunks through some layers; True once all are
+        made = Pass(model, sequence, tokens, first, counts, finish)   # tokens: the sequence's ids from position 0
+        run([made], deadline)                                # some chunks through some layers; made.done once all are
 
     counts: the chunks' token counts from position `first` on; the pass holds as many of them, from the first, as the
     model's pass budget and the device's memory keep states for (`tokens`: what it holds). finish(chunk, h, feature)
@@ -168,9 +173,9 @@ class Pass:
     residual's forward returns them. A pass that is dropped before its end (a cancel) has advanced its sequence's
     pools past the position it started at: close() it and close the sequence."""
 
-    def __init__(self, model, sequence, tokens, first, counts):
+    def __init__(self, model, sequence, tokens, first, counts, finish):
         m = self.m = model
-        self.sequence, self.first = sequence, int(first)
+        self.sequence, self.first, self.finish = sequence, int(first), finish
         self.states = States(m, counts, m.pass_bytes)
         self.chunks, at = [], self.first
         for count in list(counts)[:self.states.fit]:
@@ -207,49 +212,72 @@ class Pass:
         ctx.shared = chunk.shared
         return ctx
 
-    def run(self, deadline, finish):
-        """Chunks through layers from where the pass stands, until every chunk ran through every layer (True) or the
-        next chunk would end past `deadline` (time.perf_counter(); None: no limit), a chunk through a layer at
-        least. A layer's state pools accept each chunk as it ran: the next chunk continues them."""
-        m, torch = self.m, self.m.torch
-        layers, states = m.decoder, self.states
-        cuda = m.device.type == "cuda"
-        self.steps += 1
-        ran, entered = 0, time.perf_counter()
-        while self.layer < len(layers):
-            last = self.layer + 1 == len(layers)
-            while self.chunk < len(self.chunks):
-                started = time.perf_counter()
-                if deadline is not None and ran and started + self.unit_seconds > deadline:
-                    self.step_seconds = max(self.step_seconds, started - entered)
-                    return False
-                chunk = self.chunks[self.chunk]
-                ctx = self._context(chunk)
-                state = (states.get(chunk.index) if self.layer
-                         else ctx.run(residual.begin, m, layers, m.embedded(chunk.ids), ctx))
-                state = ctx.run(residual.advance, m, layers, self.layer, state, ctx)
-                for pool in m.layer_states[self.layer]:
-                    pool.accept(self.sequence, chunk.count)
-                if last:
-                    h, feature = ctx.run(residual.end, m, layers, state, ctx)
-                    states.drop(chunk.index)
-                    finish(chunk, h, feature)
-                    del h, feature
-                else:
-                    states.put(chunk.index, state)
-                del state, ctx
-                if cuda and deadline is not None:   # the unit's device work is done: its time is the step's
-                    torch.cuda.current_stream(m.device).synchronize()
-                took = time.perf_counter() - started
-                if took > self.unit_seconds:
-                    self.unit_seconds, self.slowest = took, (round(took, 4), self.layer, self.chunk)
-                self.chunk += 1
-                self.units += 1
-                ran += 1
+    def unit(self, timed):
+        """The next chunk through the layer the pass stands at. timed: wait for its device work, so its time is the
+        step's. A layer's state pools accept each chunk as it ran: the next chunk continues them."""
+        m, states, layers = self.m, self.states, self.m.decoder
+        started = time.perf_counter()
+        chunk = self.chunks[self.chunk]
+        ctx = self._context(chunk)
+        state = (states.get(chunk.index) if self.layer
+                 else ctx.run(residual.begin, m, layers, m.embedded(chunk.ids), ctx))
+        state = ctx.run(residual.advance, m, layers, self.layer, state, ctx)
+        for pool in m.layer_states[self.layer]:
+            pool.accept(self.sequence, chunk.count)
+        if self.layer + 1 == len(layers):
+            h, feature = ctx.run(residual.end, m, layers, state, ctx)
+            states.drop(chunk.index)
+            self.finish(chunk, h, feature)
+            del h, feature
+        else:
+            states.put(chunk.index, state)
+        del state, ctx
+        if timed and m.device.type == "cuda":
+            m.torch.cuda.current_stream(m.device).synchronize()
+        took = time.perf_counter() - started
+        if took > self.unit_seconds:
+            self.unit_seconds, self.slowest = took, (round(took, 4), self.layer, self.chunk)
+        self.units += 1
+        self.chunk += 1
+        if self.chunk == len(self.chunks):
             self.layer, self.chunk = self.layer + 1, 0
-        states.close()
-        self.step_seconds = max(self.step_seconds, time.perf_counter() - entered)
-        return True
+        if self.done:
+            states.close()
 
     def close(self):
         self.states.close()
+
+
+def following(passes, layers):
+    """The pass of `passes` (none done) that runs a chunk next: the one furthest ahead, or the one behind it while the
+    layers the two then run together are not fewer than those it waits for, and so on down to the last. Passes at one layer
+    run it one after another."""
+    ordered = sorted(passes, key=lambda made: made.layer, reverse=True)
+    found = ordered[0]
+    for made in ordered[1:]:
+        if found.layer - made.layer > layers - found.layer:
+            break
+        found = made
+    return found
+
+
+def run(passes, deadline):
+    """Chunks through layers from where the passes stand, until every one ran through every layer or the next chunk
+    would end past `deadline` (on the performance counter; None: no limit), a chunk through a layer at least. At each
+    layer the passes' chunks follow one another, so its experts are brought to the device once for all of them
+    (following())."""
+    entered, worked = time.perf_counter(), []
+    longest = max((made.unit_seconds for made in passes), default=0.0)
+    while True:
+        going = [made for made in passes if not made.done]
+        if not going or (deadline is not None and worked and time.perf_counter() + longest > deadline):
+            break
+        made = following(going, len(going[0].m.decoder))
+        made.unit(timed=deadline is not None)
+        longest = max(longest, made.unit_seconds)
+        if made not in worked:
+            worked.append(made)
+    took = time.perf_counter() - entered
+    for made in worked:
+        made.steps += 1
+        made.step_seconds = max(made.step_seconds, took)

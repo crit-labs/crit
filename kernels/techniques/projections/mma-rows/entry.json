@@ -8,6 +8,7 @@
     "provides": [
       "Decode rows of six weight formats",
       "FP8 and FP4 products on codes as stored",
+      "Rows as pairs of quantized rows: almost 16-bit activations on the fast units",
       "Prompt rows with the decode rows' bits",
       "The activations' quantizers"
     ],
@@ -46,6 +47,11 @@
       "title": "Microscaling Data Formats for Deep Learning",
       "url": "https://arxiv.org/abs/2310.10537",
       "for": "MXFP8"
+    },
+    {
+      "title": "ARCQuant: Boosting NVFP4 Quantization with Augmented Residual Channels for LLMs",
+      "url": "https://arxiv.org/abs/2601.07475",
+      "for": "a residual quantized again and multiplied beside the first"
     },
     {
       "title": "CUTLASS",

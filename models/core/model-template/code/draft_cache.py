@@ -144,6 +144,11 @@ class FeatureCache:
         self.v = [torch.zeros(shape, dtype=bf16, device=device) for shape in shapes]
         self.slots = torch.arange(rows, device=device)
 
+    def session_bytes(self, tokens):
+        """The device bytes a session's cache rows take until it holds a round slot (keep), for a prompt of `tokens`
+        tokens: a full layer's grow with the prompt, made whole in the step of its first chunk."""
+        return cache_bytes(self.rings, 1, tokens, self.kv_heads, self.head_dim)
+
     next_token = False   # whether cache_rows reads the token after each position
 
     def cache_rows(self, taps, positions, prompt=False, tokens=None):

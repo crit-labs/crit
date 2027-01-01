@@ -249,6 +249,7 @@ class DflyTests(t.Engines):
         info = engine.model.info()
         self.assertEqual(info["drafter_kind"], "companion DFly drafter (hy_v4_dfly)")
         self.assertEqual(info["draft_width"], SLOTS)
+        self.assertEqual(info["drafts_per_pass"], SLOTS)   # a block a pass
         for position in (29, 32, 47):
             with self.subTest(position=position):
                 found, want = self.assertDrafts(engine, position)

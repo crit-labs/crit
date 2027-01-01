@@ -117,7 +117,7 @@ class KVPool:
 
     def __init__(self, layers, kv_heads, head_dim, tokens, device, dtype="bf16", *, page=16, value_dim=None,
                  step_rows=0, step_tokens=0, window=16, round_rows=8, kernels=None, spare=0, fresh=None, sliding=0,
-                 span=None, positions=None, elastic=False, host_bytes=0):
+                 span=None, positions=None, elastic=False, host_bytes=0, stride=1):
         """spare: bytes after the pages, in the same allocation, that no page uses: a borrower's own (lendable()).
         elastic: the pages in one elastic range of the device's memory (crit_plugins.memory) of which only the pages
         sequences hold are backed, BACK pages of every layer at a time: a pool sized for the longest context takes
@@ -129,12 +129,20 @@ class KVPool:
         prompt chunk's keys and values in, in the compute dtype, as write() was given them (fresh_rows). sliding: the
         layers' sliding window (0: none), which makes each sequence a ring of pages (the module's description); span:
         the most positions a row writes in one step (default: max(window, 64)); positions: the most positions a
-        sequence reaches, the page tables' width (default: the pool's tokens; required with sliding)."""
+        sequence reaches, the page tables' width (default: the pool's tokens; required with sliding). stride
+        (kv:stride): the positions a stored row stands for, a divisor of the page: a pool of keys only that keeps one
+        row for each block of `stride` positions (an indexer's block keys). Sequences, lengths, page tables and the
+        slots reserve() and slots_at() give are of positions as in every pool; a page holds page / stride rows, and
+        write(), rows_at() and layer_pages() take the rows stored_rows() makes of the slots."""
         import torch
         if dtype not in DTYPES:
             raise ValueError(f"a KV pool stores {', '.join(DTYPES)}, not {dtype!r}")
         if kv_heads < 1 or head_dim < 1 or tokens < 1 or page < 1 or spare < 0 or window < 1:
             raise ValueError("a KV pool has heads, a head dimension, tokens, a page size and a window of a token or more")
+        self.stride = int(stride)
+        if self.stride < 1 or page % self.stride or (self.stride > 1 and (value_dim != 0 or sliding)):
+            raise ValueError(f"a pool of one row every {stride} positions keeps keys only (value_dim 0) over pages of a "
+                             f"multiple of them ({page}), and no sliding window")
         self.torch = torch
         self.layers = {layer: i for i, layer in enumerate(layers)}
         # value_dim 0: a pool of keys only (an indexer's keys, a per-block row cache).
@@ -164,11 +172,12 @@ class KVPool:
         # Each tensor holds the sequences' pages and the dump page after them (index `pages`), which lies past every
         # region lendable() gives.
         n, stored = len(self.layers), self.pages + 1
-        self.dump, self.stored_slots = self.pages, stored * page    # the dump page; the slots each layer stores
-        shapes = [((n, stored, page, kv_heads, self.k_width), self.storage),
-                  ((n, stored, page, kv_heads, self.v_width), self.storage)]
+        self.page_rows = rows = page // self.stride                 # the rows a page stores
+        self.dump, self.stored_slots = self.pages, stored * rows    # the dump page; the rows each layer stores
+        shapes = [((n, stored, rows, kv_heads, self.k_width), self.storage),
+                  ((n, stored, rows, kv_heads, self.v_width), self.storage)]
         if dtype in ROW_SCALED:
-            shapes += [((n, stored, page, kv_heads), torch.float32)] * 2
+            shapes += [((n, stored, rows, kv_heads), torch.float32)] * 2
         offsets, end, tensors = [], 0, []
         for shape, kind in shapes:
             offsets.append(end)
@@ -364,11 +373,12 @@ class KVPool:
         """The storage format of the rows tier_stores() holds: a copy restores only into a pool of the same one."""
         scales = ",".join(f"{k!r}:{v!r}" for k, v in self.scale_values)
         return (f"kv:{self.dtype}:{self.page}:{len(self.k)}:{self.kv_heads}:{self.head_dim}:{self.value_dim}:"
-                f"{self.sliding or 0}:{scales}")
+                f"{self.sliding or 0}:{scales}" + (f":{self.stride}" if self.stride > 1 else ""))
 
     def tier_rows(self, start, stop):
-        """The positions of this pool that hold prefix positions [start, stop): the same ones."""
-        return int(start), int(stop)
+        """The rows of this pool that hold prefix positions [start, stop): the same ones, or with a stride the blocks
+        that end in them (a block's row is written at its last position)."""
+        return int(start) // self.stride, int(stop) // self.stride
 
     def tier_stores(self):
         """Every stored tensor as the tiers copy rows of it: uint8 [layers][slots][a row's bytes] views of the keys,
@@ -379,20 +389,20 @@ class KVPool:
         return [s.view(torch.uint8).view(n, self.stored_slots, -1) for s in stores if s.numel()]
 
     def tier_slots(self, sequence, start, stop):
-        """The slots of `sequence`'s positions [start, stop) in tier_stores(), as a host int64 tensor. Not a sliding
-        pool's (a ring holds no prefix)."""
+        """The slots of `sequence`'s rows [start, stop) (tier_rows') in tier_stores(), as a host int64 tensor. Not a
+        sliding pool's (a ring holds no prefix)."""
         if self.sliding:
             raise ValueError("a sliding pool's ring holds no prefix to copy")
         torch = self.torch
         table = self._table(sequence)
-        if stop > len(table) * self.page:
-            raise ValueError(f"sequence {sequence!r} holds {len(table) * self.page} positions, not {stop}")
-        positions = torch.arange(int(start), int(stop), dtype=torch.int64)
-        return torch.tensor(table, dtype=torch.int64)[positions // self.page] * self.page + positions % self.page
+        if stop > len(table) * self.page_rows:
+            raise ValueError(f"sequence {sequence!r} holds {len(table) * self.page_rows} rows, not {stop}")
+        rows = torch.arange(int(start), int(stop), dtype=torch.int64)
+        return torch.tensor(table, dtype=torch.int64)[rows // self.page_rows] * self.page_rows + rows % self.page_rows
 
     def tier_take(self, sequence, length):
-        """An open, empty `sequence` takes pages for `length` positions, whose rows the tiers then copy in: its valid
-        length is `length` from now."""
+        """An open, empty `sequence` takes pages for a prefix of `length` positions, whose rows the tiers then copy in:
+        its valid length is `length` from now."""
         table = self._table(sequence)
         if table or self.lengths[sequence]:
             raise ValueError(f"sequence {sequence!r} is not empty")
@@ -427,11 +437,16 @@ class KVPool:
     def layer_pages(self, layer):
         """A layer's pages as they are stored, for a kernel that reads them in place: (keys [pages][page][kv_heads]
         [head_dim], values [pages][page][kv_heads][value_dim]); an fp8:row or int8 pool adds their scales ([pages][page]
-        [kv_heads] each)."""
+        [kv_heads] each). With a stride a page holds its page_rows rows."""
         i = self.layers[layer]
         if self.dtype in ROW_SCALED:
             return self.k[i], self.v[i], self.k_scales[i], self.v_scales[i]
         return self.k[i], self.v[i]
+
+    def stored_rows(self, slots):
+        """The stored rows of position slots (integers of any shape, reserve()'s or slots_at()'s; below 0 stays below
+        0): the slots themselves, or with a stride the row of the block each lies in. Device work only."""
+        return slots if self.stride == 1 else self.torch.div(slots, self.stride, rounding_mode="floor")
 
     # -- a step ----------------------------------------------------------------------------------------------------------
     def reserve(self, batch):
@@ -566,7 +581,7 @@ class KVPool:
     def write(self, layer, slots, keys, values):
         """Store a layer's keys [tokens][kv_heads][head_dim] and values at their slots (values None in a pool of keys
         only, value_dim 0). A slot below 0 is skipped: nothing a sequence reads changes (the kernel writes nowhere,
-        torch writes the dump page)."""
+        torch writes the dump page). With a stride the slots are stored_rows()."""
         i = self.layers[layer]
         if self.fresh_k is not None and self._staging and keys.shape[0] <= self.fresh_tokens:
             tokens = keys.shape[0]
@@ -582,7 +597,7 @@ class KVPool:
                                self.v[i] if self.value_dim else None, self.dtype, self.k_scales[i] if row else None,
                                self.v_scales[i] if row and self.value_dim else None, multipliers=self.scale_values[i])
             return
-        slots = self.torch.where(slots >= 0, slots, self.dump * self.page)
+        slots = self.torch.where(slots >= 0, slots, self.dump * self.page_rows)
         for rows, store, scales, dim, which in parts:
             target = self._rows(store, i, dim)
             if self.dtype == "fp8":
@@ -602,6 +617,8 @@ class KVPool:
         """The sequence's first `count` positions of a layer: keys [count][kv_heads][head_dim] and values, in the
         compute dtype (dequantized from an fp8, fp8:row or int8 pool). start: a position to begin at, in [0, count):
         the positions start .. count - 1 alone (all a sliding pool's ring still holds of a long sequence)."""
+        if self.stride > 1:
+            raise ValueError(f"the pool keeps one row every {self.stride} positions: read them through rows_at")
         table = self._table(sequence)
         held = self._covered(sequence)
         if count > held * self.page:
@@ -629,7 +646,7 @@ class KVPool:
         """The keys and values at `slots` (any shape of int64 slots) of a layer, dequantized to FP32, or to `dtype`
         (the FP32 values rounded to it; a pool storing that dtype gives its rows with no conversion): [..., kv_heads,
         dim] each (values [..., kv_heads, 0] in a pool of keys only). Device work only, so a captured round reads
-        rows through it (kv:keys)."""
+        rows through it (kv:keys). With a stride the slots are stored_rows()."""
         i = self.layers[layer]
         flat = slots.reshape(-1)
         k = self._values(self._rows(self.k, i, self.k_width).index_select(0, flat), self.head_dim)
@@ -867,6 +884,8 @@ class KVPool:
 
     def _compact(self, rows, emitted, path):
         """The accepted tree path's KV (node path[j] at start + path[j]) to positions start + j, j < n_emitted."""
+        if self.stride > 1:
+            raise ValueError(f"the pool keeps one row every {self.stride} positions: a draft tree's nodes have none")
         torch = self.torch
         width = path.shape[1]
         columns = torch.arange(width, device=self.device)

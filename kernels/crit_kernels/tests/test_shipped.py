@@ -76,6 +76,12 @@ def test_every_shipped_table_passes_check_tuning_against_its_kernel():
                 for e in t["table"]:
                     assert sorted(e["key"]) == sorted(spec["key"]), (found, sid, e)
                     assert 0 <= e["sweep"] < len(table["sweeps"])
+                # a summation order is the shape's, never the row count's: a prompt's rows keep their bits as it grows
+                for name in [n for n, knob in spec.get("knobs", {}).items() if knob.get("order")]:
+                    held = {}
+                    for e in t["table"]:
+                        held.setdefault(json.dumps(e["key"], sort_keys=True), set()).add(t["configs"][e["config"]][name])
+                    assert all(len(values) == 1 for values in held.values()), (found, sid, name, held)
     assert seen >= 0
 
 

@@ -201,6 +201,44 @@ class LoopTests(unittest.TestCase):
         steps.observe(0.9)
         self.assertEqual((first.observed, first.over_bound), (1, 1))
 
+    def test_a_gpu_step_is_judged_by_its_own_work_not_by_what_waited_before_it(self):
+        # Qwen3.8-27B's 14,336-token prompt: 13 steps returned with their work queued and the last waited 0.55 s for
+        # all of it, 4 times its own 0.135 s. By the host's clock that taught the guard to cut every later prompt's
+        # deep chunks to 416 rows.
+        gpu = {"now": 0.0, "done": 0.0}
+
+        class Event:
+            def __init__(self):
+                self.at = gpu["now"]
+
+            def query(self):
+                return self.at <= gpu["done"]
+
+            def elapsed_time(self, other):
+                return 1e3 * (other.at - self.at)
+        steps = Steps(device="cuda:0")
+        steps._event = Event
+        spans = steps.budget(1024, prior={"c": 0.082, "a": 3e-5, "b": 3.2e-9}, adaptive=False, limit=1.5)
+        before = [spans.rows(p) for p in range(0, 200_000, 8192)]
+        for k in range(14):
+            steps.begin_step(1024)
+            spans.ran(1024, k * 1024)
+            gpu["now"] += 0.135                                # the step's work, queued behind the others'
+            if k == 13:
+                gpu["done"] = gpu["now"]
+            steps.observe(0.552 if k == 13 else 0.001)
+            self.assertEqual(spans.observed, 14 if k == 13 else 0)
+        self.assertLess(max(spans.seen.values()), 1.5)
+        self.assertAlmostEqual(spans.slowest, 0.135)
+        self.assertEqual([spans.rows(p) for p in range(0, 200_000, 8192)], before)
+        steps.begin_step(1024, score=True)                     # a score is no prompt step
+        self.assertIsNone(steps._begun)
+        hosts = Steps(device="cpu")                            # no GPU: the host's clock, at once
+        first = hosts.budget(256, prior={"c": 0.1, "a": 1e-4, "b": 0.0})
+        hosts.begin_step(256)
+        first.ran(256, 0)
+        hosts.observe(0.9)
+        self.assertEqual((first.observed, first.slowest), (1, 0.9))
 
 
 class StepPlanTests(unittest.TestCase):
@@ -232,6 +270,47 @@ class StepPlanTests(unittest.TestCase):
         self.assertEqual(chosen_chunk(costs, 4096, memory=32 << 30, room=1 << 30), 2048)
         self.assertEqual(chosen_chunk(costs, 300), 300)
         self.assertLess(STALL, SECONDS)
+
+    def test_a_pass_takes_the_longer_chunk_its_timed_passes_and_the_memory_are_worth(self):
+        from crit_plugins import policy
+        from crit_plugins.steps import chosen_pass, passed_chunks
+        costs, ran = {"c": 1.0, "a": 1e-4, "b": 0.0, "m": 100_000.0}, []
+
+        def passes(seconds, unit=0.02):
+            def run(chunk, tokens):
+                ran.append((chunk, tokens))
+                return seconds[chunk], unit
+            return run
+
+        def taken(*args, **kw):
+            return chosen_pass(costs, passed_chunks(costs, *args, **kw))
+        times = {512: 3.0, 1024: 2.2, 2048: 1.6, 4096: 1.57}
+        self.assertEqual(taken(passes(times), 4096, 4096), 2048)                # 4,096 rows compute it 5 % faster only
+        self.assertEqual(ran, [(c, 4096) for c in CHUNKS])                      # but every length is timed
+        self.assertEqual(taken(passes({**times, 1024: 2.9}), 4096, 4096), 2048)   # past one that gave nothing
+        # beside the experts' second on the link a gain of half the computing is 5 % of the pass, and it counts
+        self.assertEqual(taken(passes({512: 1.2, 1024: 1.14, 2048: 1.1, 4096: 1.1}), 4096, 4096), 2048)
+        ran.clear()                                                             # a chunk past the memory is not run
+        self.assertEqual(taken(passes(times), 4096, 4096, memory=8 << 30), 2048)
+        self.assertEqual(taken(passes(times), 4096, 4096, memory=4 << 30), 1024)
+        self.assertNotIn((4096, 4096), ran)
+        self.assertEqual(taken(passes(times, STALL * 2), 4096, 4096), 512)   # a cancel's wait
+        self.assertEqual(taken(passes(times), 4096, 1024), 1024)             # the model's most
+
+        # the calibration records them, and the step arena holds the chunk taken, not the longer one it timed
+        class Memory:
+            most = {"decode": 5}
+
+        def measure():
+            Memory.most["prompt"] = 2048 * 50_000
+            return {"timings": [[512, 0, 1.2], [2048, 0, 1.3], [2048, 8192, 1.4]],
+                    "peaks": [[512, 512 * 50_000], [2048, 2048 * 50_000]]}
+        steps = Steps(memory=Memory())
+        slow = {**times, 2048: 2.15, 4096: 2.15}
+        with policy.Policy(load=2).active():
+            budget = steps.calibrated("a-model", 4096, key={"shape": 1}, measure=measure, chosen=True,
+                                      passes=(passes(slow), 4096))
+        self.assertEqual((budget.chunk, Memory.most), (1024, {"decode": 5, "prompt": 1024 * 50_000}))
 
     def test_a_chunk_is_the_configurations_or_cores(self):
         self.assertEqual([Steps().chunk(b) for b in (768, CORE, None)], [768, CHUNKS[-1], CHUNKS[-1]])

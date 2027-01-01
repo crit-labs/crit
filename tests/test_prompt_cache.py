@@ -212,6 +212,7 @@ class Rows(Pool):
 
     def tier_take(self, sequence, length):
         assert not self.slots[sequence], "the tiers take rows for an empty sequence only"
+        length = max(length - self.shift, 0)   # the prefix's positions: a draft layer holds one row fewer
         self.grow(sequence, length)
         self.calls.append(("take", sequence, length))
 
@@ -679,7 +680,10 @@ class CudaTierTests(unittest.TestCase):
             def __init__(self, pool):
                 self.pool = pool
                 self.open, self.close, self.fork = pool.open, pool.close, pool.fork
-                self.tier_stores, self.tier_slots, self.tier_take = pool.tier_stores, pool.tier_slots, pool.tier_take
+                self.tier_stores, self.tier_slots = pool.tier_stores, pool.tier_slots
+
+            def tier_take(self, sequence, length):
+                self.pool.tier_take(sequence, max(length - 1, 0))
 
             def keep(self, sequence, length):
                 self.pool.keep(sequence, min(max(length - 1, 0), self.pool.length(sequence)))
@@ -1203,6 +1207,19 @@ class LedgerTests(unittest.TestCase):
         long.open(1, prompt)
         long.open(2, [9] + prompt + [11])
         self.assertEqual((long.stop(1), long.stop(2)), (None, 10))
+        # What counts is what a prompt computes, not its length: a turn of a few tokens after the place it resumed from
+        # has no stop, until such turns add up to tail_least.
+        kv, state = Pool(), Pool()
+        turns = PromptCache([kv], states=[state], marks=2, tail=2, tail_least=6)
+        turns.open(1, prompt)
+        self.assertEqual(turns.stop(1), 8)
+        for position in (8, 10):
+            kv.grow(1, position), state.grow(1, position)
+            turns.mark(1, position)
+        turns.retire(1, prompt, stands=False)
+        self.assertEqual((turns.open(2, prompt[:9] + [0, 0]), turns.stop(2)), (8, None))
+        turns.retire(2, None)
+        self.assertEqual((turns.open(3, prompt[:9] + [0] * 5), turns.stop(3)), (8, 12))
         anywhere = PromptCache([Pool()], tail=2)
         anywhere.open(1, prompt)
         self.assertIsNone(anywhere.stop(1))
@@ -1247,6 +1264,27 @@ class LedgerTests(unittest.TestCase):
         self.chunks(plain, plain.pools + plain.states, 1, prompt, 50)
         self.assertEqual(sorted(plain.kept[1].marks), [750, 800, 850, 900, 950, 1000])
         self.assertEqual(plain.open(2, changed), 0)
+
+    def test_a_resumed_prompt_holds_the_kept_ones_marks_before_it_though_that_one_leaves(self):
+        # A long document asked about three times where the pools hold it once: the model evicts the kept prompt as soon
+        # as the next one shares its pages. Holding only the place it resumed from, the third question met no mark
+        # before the second's and prefilled the document again.
+        kv, states = Pool(), Pool()
+        cache = PromptCache([kv], states=[states], marks=6, spread=100)
+        document = list(range(1000, 2000))
+        self.chunks(cache, [kv, states], 1, document + [1] * 40, 50)
+        marks = [450, 650, 750, 850, 950]
+        self.assertEqual([p for p in sorted(cache.kept[1].marks) if p <= 1000], marks)
+        self.assertEqual(cache.open(2, document + [1] * 40 + [2] * 40), 1039 + 1)
+        self.assertTrue(cache.evict())
+        self.assertEqual([p for p in sorted(cache.live[2]) if p <= 1000], marks)
+        for pool in (kv, states):
+            pool.grow(2, 1080)
+        cache.retire(2, document + [1] * 40 + [2] * 40)
+        self.assertEqual(cache.open(3, document + [3] * 40), 950)
+        cache.retire(3, None)
+        cache.clear()
+        self.assertEqual((kv.lengths, states.lengths), ({}, {}))      # every copy went with its last holder
 
     def test_spread_is_one_rule_while_a_prompt_is_marked_and_once_it_is_kept(self):
         cache = PromptCache([Pool()], states=[Pool()], marks=4, spread=64)

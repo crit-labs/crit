@@ -524,7 +524,7 @@ def asks(phase):
 def use_activations(value):
     """The prompt activations the engine is asked to serve (configuration "prompt_activations": what its build plan
     declared, which crit run writes into the candidate): one of crit_core.serving.PROMPT_ACTIVATIONS (bf16, fp16_acc,
-    fp8, stored) for every quantized format, or one per stored format ({"nvfp4": "stored", "fp8": "fp8"}; a format's
+    fp8, stored, pair) for every quantized format, or one per stored format ({"nvfp4": "stored", "fp8": "fp8"}; a format's
     {activation: share} mix asks nothing of it). None: the engine is asked nothing and the plugins' options decide.
     Core's loader refuses an engine whose facts serve other activations than asked. Returns the value."""
     current().activations = None if value is None else (value if isinstance(value, str) else dict(value))

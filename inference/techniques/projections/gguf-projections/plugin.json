@@ -10,6 +10,7 @@
     "rounds:projections",
     "packed:projections",
     "captures:projections",
+    "prompts:projections",
     "projections:weights",
     "projections:call-rows"
   ],
@@ -23,13 +24,12 @@
   "options": {
     "prompt": {
       "type": "choice",
-      "default": "auto",
+      "default": "exact",
       "choices": [
-        "auto",
-        "dequantize",
-        "exact"
+        "exact",
+        "dequantize"
       ],
-      "description": "prompt rows' path: auto (the default), the faster path that keeps the level the engine's configuration asks of its prompt rows (exactness, docs/PLUGINS.md#exactness): dequantize where it asks repeatable or nothing, exact where it asks row-exact, exact or declared; dequantize, the matrix decoded to BF16 a call and cuBLAS's BF16 GEMM (FP32 sums; faster today, not the decode rows' bits); exact, gguf-rows' gemm in the decode rows' order (each prompt row's output the bits it has decoded), and for dense matrices mma-rows' prompt tile with its decode tile's bits (one row a call where it does not build)"
+      "description": "prompt rows' path: exact (the default), gguf-rows' gemm in the decode rows' order (each prompt row's output the bits it has decoded, in a chunk of any length), and for dense matrices mma-rows' prompt tile with its decode tile's bits (torch in calls of one row count where it does not build); dequantize, the matrix decoded to BF16 a call and cuBLAS's BF16 GEMM (FP32 sums whose bits follow the chunk's length, over activations in 16 bits; a little faster from about 2,000 rows a chunk, slower below about 500)"
     }
   },
   "kernels": [
@@ -39,7 +39,7 @@
     },
     {
       "name": "mma-rows",
-      "fallback": "with prompt exact, a dense matrix's decode and prompt rows one row a call through torch (each prompt row the bits of its decode row; slower)"
+      "fallback": "with prompt exact, a dense matrix's decode and prompt rows through torch in calls of one row count (each prompt row the bits of its decode row)"
     }
   ],
   "sources": {

@@ -89,16 +89,17 @@
         "bf16",
         "fp8",
         "fp8:row",
+        "int8",
         "nvfp4"
       ],
-      "description": "KV page precision: auto takes fp8 with the checkpoint's static k_scale / v_scale where it stores them, else by the quality mode the engine's configuration states (docs/PLUGINS.md#precision): fp8:row in speed (half the bytes every attention read moves), bf16 in preserve and where no mode is stated; bf16 is refused in speed with exactness relaxed (KV pages 8 bits at most there: docs/PLUGINS.md#precision). nvfp4 (quality mode speed only, never auto's): 9/32 of BF16's bytes, 4-bit codes with an E4M3 scale per 16 values and an FP32 scale per position and KV head, read through crit's CUDA tile (attention-state's nvfp4 pages); heads of a multiple of 16. Opt-in for long context: about 1.45x the context and 41% less KV memory than fp8:row; decode at par with fp8:row (the 27B hybrid at 60K: 155.6 against 154.3 tok/s); prompts slower from 30K up (the 27B's TTFT +17% at 30K, +27% at 60K, +35% at 100K; a dense 33B's +14% at 15K, +23% at 30K); drift within the speed gate, the dense model's long-prompt p99 near its limit (4.1 against 4.0) on an RTX 5090",
+      "description": "KV page precision: auto takes fp8 with the checkpoint's static k_scale / v_scale where it stores them, else by the quality mode the engine's configuration states (docs/PLUGINS.md#precision): fp8:row in speed (half the bytes every attention read moves), bf16 in preserve and where no mode is stated; bf16 is refused in speed with exactness relaxed (KV pages 8 bits at most there: docs/PLUGINS.md#precision). int8 (never auto's): fp8:row's bytes, INT8 codes with an FP32 scale per position and KV head, about a quarter of fp8:row's rounding error for keys and values without outliers: for a model whose drift comes from its KV pages. nvfp4 (quality mode speed only, never auto's): 9/32 of BF16's bytes, 4-bit codes with an E4M3 scale per 16 values and an FP32 scale per position and KV head, read through crit's CUDA tile (attention-state's nvfp4 pages); heads of a multiple of 16. Opt-in for long context: about 1.45x the context and 41% less KV memory than fp8:row; decode at par with fp8:row (the 27B hybrid at 60K: 155.6 against 154.3 tok/s); prompts slower from 30K up (the 27B's TTFT +17% at 30K, +27% at 60K, +35% at 100K; a dense 33B's +14% at 15K, +23% at 30K); drift within the speed gate, the dense model's long-prompt p99 near its limit (4.1 against 4.0) on an RTX 5090",
       "approximates": {
         "exact": [
           "auto",
           "bf16",
           "fp8"
         ],
-        "what": "fp8:row quantizes keys and values to FP8 with a scale per position and KV head at runtime, where the checkpoint stores no static KV scales, nvfp4 to E2M1 codes with block and row scales: every attention read changes"
+        "what": "fp8:row quantizes keys and values to FP8 with a scale per position and KV head at runtime, where the checkpoint stores no static KV scales, int8 to INT8 with such a scale, nvfp4 to E2M1 codes with block and row scales: every attention read changes"
       }
     },
     "prefill_chunk": {
@@ -106,7 +107,7 @@
       "default": -1,
       "min": -1,
       "max": 16384,
-      "description": "the longest prompt span: prompt tokens a step takes of one request (Core's prefill_chunk and work quantum). -1 (the default): Core chooses it for the device and model from the spans' calibration (Steps.calibrated, crit_plugins.steps.chosen_chunk): the longest of 512, 1,024, 2,048 and 4,096 tokens whose step stays within 0.3 s and whose temporaries fit a share of the device's memory, recorded with the spans decision; 512 where experts are kept off the device or on a host device, and where layers read a sliding window at most the longest whose rows past 512 add 256 MiB to their rings (a ring holds a chunk for every sequence). A step's fixed part is paid once a chunk, so a longer one prefills faster"
+      "description": "the longest prompt span: prompt tokens a step takes of one request (Core's prefill_chunk and work quantum). -1 (the default): Core chooses it for the device and model from the spans' calibration (Steps.calibrated, crit_plugins.steps.chosen_chunk): the longest of 512, 1,024, 2,048 and 4,096 tokens whose step stays within 0.3 s and whose temporaries fit a share of the device's memory, recorded with the spans decision; where prompts run layer by layer (experts kept off the device) from a timed pass of 8,192 tokens at each length instead (crit_plugins.steps.chosen_pass): the longest that computes it a tenth faster than the one before; 512 on a host device, and where layers read a sliding window at most the longest whose rows past 512 add 256 MiB to their rings (a ring holds a chunk for every sequence). A step's fixed part is paid once a chunk, so a longer one prefills faster"
     },
     "span_seconds": {
       "type": "float",
@@ -152,6 +153,13 @@
       "min": 0,
       "max": 64,
       "description": "ended requests' sequences kept in Core's prompt cache (0: none): a prompt that begins as one of them did prefills only the rest"
+    },
+    "prompt_marks": {
+      "type": "int",
+      "default": 4,
+      "min": 1,
+      "max": 32,
+      "description": "a model with recurrent states: the places of a prompt whose states the prompt cache keeps, where a later prompt can resume (other models resume anywhere). Past 2 they lie further apart with their distance from the prompt's end, and the place where two prompts part gets one of its own, so another question about the same document prefills little more than the question; the state pool then has room for them, a sequence's states each (state_sequences in the facts), or fewer places where the load has no memory for them. 2: the prompt's end and 8 tokens before it"
     },
     "prompt_cache_host_share": {
       "type": "float",
@@ -205,14 +213,15 @@
     },
     "width_policy": {
       "type": "choice",
-      "default": "fixed",
+      "default": "auto",
       "choices": [
+        "auto",
         "fixed",
         "step",
         "rate",
         "load"
       ],
-      "description": "crit_plugins.rounds width policy"
+      "description": "how each round picks its draft width (crit_plugins.rounds): fixed, always the widest; step, rate and load as docs/PLUGINS.md says; auto, load with width 0 among the widths where the experts are off the device (every draft brings expert misses of its own, so the rounds' times decide whether drafting pays), fixed elsewhere"
     },
     "ragged_verify": {
       "type": "bool",

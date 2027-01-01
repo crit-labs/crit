@@ -20,10 +20,8 @@ class LatentAttention:
     slot attends the cached rows with latent=R and returns each head's mix of latents, and V_h maps it to the head's
     values; no key or value per head is ever stored. The layers keep no KV in the model's pools: one pool of keys
     only, a row [R + P] a position (`pools`). The per-head maps U_h and V_h are plain matrices (the checkpoint's
-    kv_b_proj), held on a GPU in BF16 where it stores them so (the products sum in FP32), multiplied a token at a
-    time for one-token rows, so a decode row's bits are its own; a prompt chunk's rows too where the engine asks
-    more than relaxed (the model's rows_alone: a prompt row then has the bits of the same token decoded), else the
-    chunk in one product (its sums may follow the chunk). Rotary pairs are interleaved where the config says so
+    kv_b_proj), held on a GPU in BF16 where it stores them so (the products sum in FP32), multiplied so that a row
+    has the bits it has alone (blocks.alone), decoded or in a prompt chunk of any length. Rotary pairs are interleaved where the config says so
     (rope_interleave; the spec's `interleave` renames the key), and the scale is (N + P) ** -0.5, times the squared
     YaRN magnitude scale where the config's rope parameters give mscale_all_dim. Config: kv_lora_rank,
     qk_rope_head_dim, qk_nope_head_dim, v_head_dim, q_lora_rank (none: one q_proj).
@@ -116,17 +114,13 @@ class LatentAttention:
         return self.m.norms.rope(x, positions, self.rope.freqs, style=self.style, scale=self.rope.scale)
 
     def exactness(self):
-        """The level of its per-head products (crit_plugins.exactness): decode rows a token at a time (row-exact);
-        prompt rows the same where the model's rows_alone (exact: the bits of the same token decoded), else one
-        product a chunk (repeatable)."""
-        return alone_levels(self.m)
+        """The level of its per-head products (blocks.alone): a prompt row has the bits of the same token decoded."""
+        return alone_levels()
 
-    def _each(self, equation, x, weights, ctx):
-        """The per-head products of rows x ([tokens][heads][n]) with a matrix a head: one-token rows a token at
-        a time, so each such row has the bits it has alone; a prompt chunk the same where the model's rows_alone,
-        else in one call."""
-        return alone(self.m, ctx, lambda rows: self.m.torch.einsum(equation, rows, weights),
-                     x.to(weights.dtype))
+    def _each(self, equation, x, weights):
+        """The per-head products of rows x ([tokens][heads][n]) with a matrix a head, each row with the bits it has
+        alone (blocks.alone)."""
+        return alone(lambda rows: self.m.torch.einsum(equation, rows, weights), x.to(weights.dtype))
 
     def rows(self, h, ctx):
         """The rows the layer caches, [tokens][1][R + P]: each token's normed latent, then its rotated key."""
@@ -150,7 +144,7 @@ class LatentAttention:
         """The queries over the cached rows, [tokens][heads][R + P], of the low-rank rows."""
         tokens, q = low.shape[0], ctx.mm(low, self.q)
         q = q.reshape(tokens, self.heads, self.plain + self.rotary)
-        absorbed = self._each("thd,hdr->thr", q[..., :self.plain], self.keys_up, ctx).to(low.dtype)
+        absorbed = self._each("thd,hdr->thr", q[..., :self.plain], self.keys_up).to(low.dtype)
         return self.m.torch.cat([absorbed, self._rotated(q[..., self.plain:], ctx)], dim=-1).contiguous()
 
     def read(self, layer, queries, pool, ctx, window=0, **extra):
@@ -163,7 +157,7 @@ class LatentAttention:
 
     def output(self, mixed, h, ctx):
         """The layer's rows of its heads' mixes of latents."""
-        out = self._each("thr,hvr->thv", mixed, self.values_up, ctx).to(h.dtype)
+        out = self._each("thr,hvr->thv", mixed, self.values_up).to(h.dtype)
         if self.gate is not None:
             gate = ctx.mm(h, self.gate).reshape(h.shape[0], self.heads, self.values)
             out = self.m.norms.sigmoid_mul(out, gate, out_dtype=h.dtype)

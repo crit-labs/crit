@@ -39,3 +39,21 @@ def test_the_experts_shapes_follow_how_the_checkpoint_stores_them(tmp_path, stor
     shapes = bench.expert_shapes(Model(folder))
     assert {(bench.NAMES[s["format"]], s["a4"]) for s in shapes} == want
     assert {(s["hidden"], s["experts"], s["top"]) for s in shapes} <= {(128, 8, 2)}
+
+
+@pytest.mark.parametrize("stack, want", [
+    ({"w13_weight": ("U8", (8, 256, 64)), "w13_weight_scale": ("F8_E4M3", (8, 256, 8))}, {("nvfp4", 0)}),
+    ({"w13_weight": ("BF16", (8, 256, 128))}, {("bf16", 0)}),
+    ({"w13_weight": ("F8_E4M3", (8, 256, 128)), "w13_weight_scale": ("U8", (8, 256, 4))}, set())],
+    ids=["nvfp4", "plain", "exponents (no pass)"])
+def test_stacked_experts_give_their_shapes_where_the_config_states_only_the_mlp_width(tmp_path, stack, want):
+    spec = importlib.util.spec_from_file_location("grouped_experts_bench", Path(__file__).parents[1] / "bench.py")
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    config = {k: v for k, v in CONFIG.items() if k != "moe_intermediate_size"}
+    folder = layouts.describe(tmp_path, {"config.json": {**config, "intermediate_size": 128}})
+    layouts.shard(folder / "model.safetensors",
+                  {f"model.layers.0.mlp.experts.{name}": entry for name, entry in stack.items()})
+    shapes = bench.expert_shapes(Model(folder))
+    assert {(bench.NAMES[s["format"]], s["a4"]) for s in shapes} == want
+    assert {s["inter"] for s in shapes} <= {128}

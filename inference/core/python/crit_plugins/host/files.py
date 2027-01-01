@@ -241,6 +241,15 @@ class _Handle:
         self.buffer = None
 
 
+_read = {"bytes": 0}
+_read_lock = threading.Lock()
+
+
+def read_bytes():
+    """The bytes every reader of this process has read from files so far (what a load read is the difference)."""
+    return _read["bytes"]
+
+
 class FileReads:
     """Positioned reads of any files from `depth` threads (the caller's among them), direct where the file system
     allows it and `direct` asks. Each thread keeps the last OPEN files it read open."""
@@ -315,6 +324,8 @@ class FileReads:
         with self._lock:
             self._counted["reads"] += len(done)
             self._counted["bytes"] += sum(done)
+        with _read_lock:
+            _read["bytes"] += sum(done)
         return sum(done)
 
     def stats(self):

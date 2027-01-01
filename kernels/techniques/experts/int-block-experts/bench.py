@@ -53,7 +53,7 @@ def _nvfp4(x):
 
 def expert_shapes(model):
     hidden = model.get("hidden_size")
-    inter = model.get("moe_intermediate_size", "expert_intermediate_size")
+    inter = model.expert_width()
     if not hidden or not inter:
         return []
     out = [{"N": 2 * int(inter), "K": int(hidden)}, {"N": int(hidden), "K": int(inter)}]

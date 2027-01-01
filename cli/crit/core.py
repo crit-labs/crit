@@ -1,12 +1,13 @@
 """crit core: build Core's native runtime, the crit_core_steps library every engine runs on (crit_core.native), where
 Core's loader finds it without CRIT_CORE_STEP_LIBRARY (crit_core.native.step_library): in a crit checkout its
-build/core-steps/<sys.platform>; for a crit installed from its wheel, which carries no C++, Core's source at the installed release's
-tag (crit X.Y.Z is published from vX.Y.Z), fetched once into Core's cache and built there. The build also precompiles
+build/core-steps/<sys.platform>; for a crit installed from its wheel, Core's cache, from the C++ source the wheel carries
+(crit/library/core): nothing is fetched. The build also precompiles
 the torch headers kernels' bindings include (crit_kernels.build.precompile_bindings), the part of a kernel build that
 is the same on any GPU, and builds Core's other native pieces, the same for every engine on the machine (runtime):
 its host libraries and its CUDA extensions for this machine's device. An engine's first start then compiles only what
 its GPU and checkpoint need."""
 import argparse
+import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,36 +26,30 @@ def library(folder):
 
 
 def source():
-    """(Core's source folder, the build folder): this checkout's, else the installed release's in Core's cache,
-    fetched with git at the release's tag when it is not there yet."""
+    """(Core's source folder, the build folder): this checkout's, else the source the installed wheel carries and a
+    folder of Core's cache."""
     if (ROOT / "inference" / "core" / "CMakeLists.txt").is_file():
         from crit_core.native import STEP_BUILD
         return ROOT / "inference" / "core", ROOT / STEP_BUILD
-    from crit_core.native import step_cache
-    from . import __version__
-    from .cli import REPOSITORY
-    cache = step_cache()
-    checkout = cache / "source"
-    if not (checkout / "inference" / "core" / "CMakeLists.txt").is_file():
-        git = shutil.which("git")
-        if git is None:
-            raise ValueError("crit core build fetches Core's source with git, which is not on PATH")
-        cache.mkdir(parents=True, exist_ok=True)
-        print(f"crit core: fetching Core's source, {REPOSITORY} at v{__version__}", file=sys.stderr, flush=True)
-        if subprocess.run([git, "clone", "--quiet", "--depth", "1", "--branch", f"v{__version__}", "--",
-                           REPOSITORY, str(checkout)]).returncode:
-            raise ValueError(f"could not fetch {REPOSITORY} at v{__version__}")
-    return checkout / "inference" / "core", cache / "build"
+    from crit_core.native import core_source, step_cache
+    core = core_source()
+    if core is None:
+        raise ValueError("Core's source is missing (crit/library/core): this crit install is broken; reinstall crit")
+    return core, step_cache() / "build"
 
 
 def build(build_type="Release", jobs=None):
-    """Configure and build the crit_core_steps target (source()); returns the library's path. ValueError without
-    CMake or git, or when the build fails (CMake's output is on the terminal)."""
+    """Configure and build the crit_core_steps target (source()), then Core's other native pieces (runtime()); returns
+    the library's path and what was left out. ValueError without CMake, or when the build fails (CMake's output
+    is on the terminal)."""
     cmake = shutil.which("cmake")
     if cmake is None:
         raise ValueError("crit core build needs CMake 3.28 or newer and a C++20 compiler on PATH")
     core, folder = source()
-    steps = [[cmake, "-S", str(core), "-B", str(folder), f"-DCMAKE_BUILD_TYPE={build_type}"],
+    # An installed crit's: --fresh, as the cache's folder may be configured for the source of another environment's crit,
+    # and no tests, which a wheel does not carry.
+    installed = [] if core == ROOT / "inference" / "core" else ["--fresh", "-DBUILD_TESTING=OFF"]
+    steps = [[cmake, *installed, "-S", str(core), "-B", str(folder), f"-DCMAKE_BUILD_TYPE={build_type}"],
              [cmake, "--build", str(folder), "--config", build_type, "--target", "crit_core_steps",
               "--parallel", *([str(jobs)] if jobs else [])]]
     for step in steps:
@@ -64,8 +59,7 @@ def build(build_type="Release", jobs=None):
     if built is None:
         raise ValueError(f"Core's build finished without a crit_core_steps library in {folder}")
     bindings()
-    runtime()
-    return built
+    return built, runtime()[1]
 
 
 def bindings():
@@ -91,8 +85,8 @@ def runtime():
     crit_plugins.host.handoff_module). They are
     Core's, the same for every engine here, so a first start finds them built where it compiled them beside its
     kernels (about 40 s of CPU, nearly all of it torch's headers). A machine without a compiler, a CUDA toolkit or a
-    device builds what it can, and says what it left and why; a load builds the rest where it needs it. Returns the
-    names built."""
+    device builds what it can; a load builds the rest where it needs it. Returns the names built, and what was left
+    out with why, which the command says last (incomplete)."""
     found, left = [], []
     try:
         from crit_plugins.native import core_libraries
@@ -102,7 +96,8 @@ def runtime():
         left.append(f"Core's host libraries ({type(error).__name__}: {error})")
     try:
         from crit_plugins.extensions import core_extensions
-        found += [name for name, built in core_extensions().items() if built]
+        for name, why in core_extensions().items():
+            (found if why is None else left).append(name if why is None else f"{name} ({why})")
         from crit_plugins.host import handoff_module
         handoff_module()
         found.append("crit_host_handoff")
@@ -111,10 +106,16 @@ def runtime():
     if found:
         print(f"crit core: built Core's native pieces for this machine ({', '.join(found)})", file=sys.stderr,
               flush=True)
-    if left:
-        print("crit core: not built here, a load builds them where it can: " + "; ".join(left)[:4000],
-              file=sys.stderr, flush=True)
-    return found
+    return found, left
+
+
+def incomplete(left):
+    """What a build that left pieces out says at its end."""
+    said = "crit core: built crit_core_steps without " + "; ".join(left)[:4000] + ".\n"
+    if importlib.util.find_spec("torch") is None:
+        return said + ("INCOMPLETE: PyTorch is not installed, and no engine runs without it. Install the build for this machine "
+                       "(https://pytorch.org/get-started/locally/), then run crit core build again.")
+    return said + "An engine's load builds them where it can; or fix the causes above and run crit core build again."
 
 
 def parser():
@@ -142,11 +143,13 @@ def main(argv=None):
         print(found)
         return 0
     try:
-        built = build(args.build_type, args.jobs)
+        built, left = build(args.build_type, args.jobs)
     except ValueError as exc:
         print("error: " + str(exc), file=sys.stderr)
         return 1
-    print(built)
+    print(built, flush=True)
+    if left:
+        print(incomplete(left), file=sys.stderr, flush=True)
     return 0
 
 

@@ -63,18 +63,20 @@
       "default": "nvfp4",
       "choices": [
         "nvfp4",
-        "bf16"
+        "bf16",
+        "nvfp4_pair"
       ],
-      "description": "on the device, what a stored NVFP4 matrix multiplies: NVFP4 activations (W4A4: prompt rows on the GEMM prompt_gemm names, decode rows as decode_activations says) or 16-bit ones (weight only: GEMVs for decode rows, the matrix decoded for the prompt GEMMs)"
+      "description": "on the device, what a stored NVFP4 matrix multiplies: NVFP4 activations (W4A4: prompt rows on the GEMM prompt_gemm names, decode rows as decode_activations says) 16-bit ones (bf16, weight only: GEMVs for decode rows, the matrix decoded for the prompt GEMMs), or each row as the sum of two NVFP4 ones, the second the first's error quantized again (nvfp4_pair: nearly 16-bit precision at half the FP4 MMA's rate, the same bits in prompts and decode; prompt_gemm tile and gemv fp4, on the sm_120 family; a matrix whose width or device the tiles do not take multiplies 16-bit ones)"
     },
     "fp8_activations": {
       "type": "choice",
       "default": "fp8",
       "choices": [
         "fp8",
-        "bf16"
+        "bf16",
+        "fp8_pair"
       ],
-      "description": "FP8 matrices' prompt rows: fp8 (W8A8: each activation row in E4M3 by its own scale, the GEMM prompt_gemm names), or bf16 (W8A16: the E4M3 weights widened exactly to BF16 times the 16-bit activations, FP32 sums, the row scale after; on the tile up to tile_rows, past it the matrix a chunk of rows at a time for a BF16 GEMM): an exact variant a preserve-mode engine may take where activation quantization costs too much quality. Decode rows with decode_activations prompt follow it. The facts give every format's arithmetic (prompt_arithmetic)"
+      "description": "FP8 matrices' prompt rows: fp8 (W8A8: each activation row in E4M3 by its own scale, the GEMM prompt_gemm names), fp8_pair (each row as the sum of two E4M3 ones, as activations' nvfp4_pair and under the same options), or bf16 (W8A16: the E4M3 weights widened exactly to BF16 times the 16-bit activations, FP32 sums, the row scale after; on the tile up to tile_rows, past it the matrix a chunk of rows at a time for a BF16 GEMM): an exact variant a preserve-mode engine may take where activation quantization costs too much quality. Decode rows with decode_activations prompt follow it. The facts give every format's arithmetic (prompt_arithmetic)"
     },
     "decode_activations": {
       "type": "choice",

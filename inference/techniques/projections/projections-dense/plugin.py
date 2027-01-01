@@ -6,7 +6,8 @@ gemm, one GEMM of the chunk's rows (the fast path: its sums follow the row count
 a decode row is (each prompt row the bits of the same row decoded, exact, at a decode row's cost); auto, the default,
 rows where the engine's configuration asks exact prompt rows or more (crit_plugins.kernels.asks) and gemm otherwise.
 Its matmul does no host work and allocates only through torch, so captured decode rounds run it
-(rounds:projections)."""
+(rounds:projections), and so do captured prompt chunks (prompts:projections) on the gemm path. On the rows path a chunk
+is a launch a row and matrix, too many to capture: its prompts run eager."""
 import math
 
 from crit_plugins.arithmetic import Arithmetic, Path, compute, levels, one_row_a_call, row_invariance
@@ -81,6 +82,11 @@ class DenseProjections:
             from crit_plugins.device import decode_call
             decode_call(x.shape[0], DECODE_ROWS, "projections-dense")
         return compute(self.paths["prompt" if prompt else "decode"], x.to(torch.bfloat16), matrix, out_dtype)
+
+    def round_problems(self, prompt=False):
+        """Why a captured prompt chunk cannot run its products (crit_plugins.captures): the rows path's launches."""
+        return ["prompt rows takes a launch a row, too many for a captured chunk"] if prompt and self.prompt == "rows" \
+            else []
 
     def weights(self, matrix):
         """What a product of the matrix reads (projections:weights): the matrix."""

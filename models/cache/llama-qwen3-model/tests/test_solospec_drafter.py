@@ -74,6 +74,8 @@ class EngineTests(t.Engines):
         engine = self.drafting()
         model, head = engine.model, engine.model.feature_head
         self.assertEqual(model.info()["drafter_kind"], "SoloSpec LoRA draft pass")
+        self.assertEqual(model.info()["drafts_per_pass"], model.width)   # one pass of the target drafts the block
+        self.assertGreater(model.info()["draft_bytes_per_step"], model.draft_block.weight_bytes(None, 0))
         self.assertEqual(head.mask, MASK)
         self.assertEqual(sorted(head.batch.lora), sorted(id(layer.mixer.o) for layer in model.decoder))
         for i, layer in enumerate(model.decoder):

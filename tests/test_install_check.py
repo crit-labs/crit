@@ -1,5 +1,7 @@
 """crit from a checkout runs on that checkout's Core: a crit-core installed from elsewhere is refused with the install
 that fixes it, and Core's loader finds the crit_core_steps library `crit core build` builds in the checkout."""
+import contextlib
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -105,7 +107,7 @@ class CoreBuildBindingsTests(unittest.TestCase):
                 patch.object(core.shutil, "which", return_value="cmake"), \
                 patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
                 patch.object(core, "library", return_value=Path(folder) / "lib"), \
-                patch.object(core, "runtime"), patch.object(core, "bindings") as made:
+                patch.object(core, "runtime", return_value=([], [])), patch.object(core, "bindings") as made:
             core.build()
         made.assert_called_once_with()
 
@@ -118,23 +120,44 @@ class CoreBuildRuntimeTests(unittest.TestCase):
         from crit import core
         from crit_plugins import extensions, host, native
         with patch.object(native, "core_libraries", return_value={"crit_host": None, "crit_alloc": "no compiler"}), \
-                patch.object(extensions, "core_extensions", return_value={"crit_round_clock": True,
-                                                                          "crit_round_steps": False}), \
+                patch.object(extensions, "core_extensions", return_value={"crit_round_clock": None,
+                                                                          "crit_round_steps": "no toolkit"}), \
                 patch.object(host, "handoff_module") as handoff, patch("sys.stderr") as err:
-            self.assertEqual(core.runtime(), ["crit_host", "crit_round_clock", "crit_host_handoff"])
+            self.assertEqual(core.runtime(), (["crit_host", "crit_round_clock", "crit_host_handoff"],
+                                              ["crit_alloc (no compiler)", "crit_round_steps (no toolkit)"]))
         handoff.assert_called_once_with()
         self.assertIn("crit_round_clock", "".join(c.args[0] for c in err.write.call_args_list))
         with patch.object(native, "core_libraries", side_effect=RuntimeError("no compiler")), \
                 patch.object(extensions, "core_extensions", side_effect=RuntimeError("no torch")):
-            self.assertEqual(core.runtime(), [])
+            found, left = core.runtime()
+        self.assertEqual((found, len(left)), ([], 2))
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(core, "source", return_value=(Path(folder), Path(folder))), \
                 patch.object(core.shutil, "which", return_value="cmake"), \
                 patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
                 patch.object(core, "library", return_value=Path(folder) / "lib"), \
-                patch.object(core, "bindings"), patch.object(core, "runtime") as made:
-            core.build()
+                patch.object(core, "bindings"), \
+                patch.object(core, "runtime", return_value=([], ["crit_alloc (no compiler)"])) as made:
+            self.assertEqual(core.build(), (Path(folder) / "lib", ["crit_alloc (no compiler)"]))
         made.assert_called_once_with()
+
+    def test_a_build_that_leaves_pieces_out_says_so_last(self):
+        from crit import core
+        for torch, said in ((None, "PyTorch is not installed"), (object(), "An engine's load builds them")):
+            out = io.StringIO()   # both streams, as a terminal shows them
+            with self.subTest(torch=torch), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                    patch.object(core, "build", return_value=(Path("lib"), ["crit_round_clock (no CUDA device)"])), \
+                    patch.object(core.importlib.util, "find_spec", return_value=torch):
+                self.assertEqual(core.main(["build"]), 0)
+            path, *rest = out.getvalue().splitlines()
+            self.assertEqual(path, "lib")
+            self.assertEqual("INCOMPLETE" in out.getvalue(), torch is None)
+            self.assertIn("crit_round_clock (no CUDA device)", rest[0])
+            self.assertIn(said, rest[-1])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err, \
+                patch.object(core, "build", return_value=(Path("lib"), [])):
+            self.assertEqual(core.main(["build"]), 0)
+        self.assertEqual(err.getvalue(), "")
 
 
 class StepSourceTests(unittest.TestCase):

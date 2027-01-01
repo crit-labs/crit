@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 # crit Core's Python package on its own: crit and crit Eval (https://github.com/crit-labs/crit-eval) both depend on it.
 [project]
 name = "crit-core"
-version = "0.36.0"
+version = "0.37.0"
 description = "crit Core's Python side: model inspection, tokenizers and chat templates, machine locks, native engines, plugins"
 license = "Apache-2.0"
 # A copy of the root LICENSE (CI compares them): license files must sit inside the project directory.
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["tokenizers>=0.22,<0.24", "jinja2>=3.1.4,<4"]
+# numpy: host tensors are read through it (torch does not require it, and warns at every start without it).
+dependencies = ["tokenizers>=0.22,<0.24", "jinja2>=3.1.4,<4", "numpy>=2,<3"]
 
 [project.urls]
 Repository = "https://github.com/crit-labs/crit"

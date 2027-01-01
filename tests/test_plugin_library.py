@@ -1,7 +1,8 @@
 """crit's library of plugins, its Inference folder: every technique that fills a slot is one plugin of its id and passes
 its own tests against its reference, each slot's plain plugin sits in its category beside them, every entry is a
 plugin, lends one its code or is an engine service, and crit plugins add copies plugins into an engine where their tests
-pass again (offline, CPU)."""
+pass again. Offline; the plugins' own tests run their device part where the machine has a CUDA GPU (none beside an
+engine that holds its memory; CUDA_VISIBLE_DEVICES= keeps them on the CPU)."""
 import ast
 import contextlib
 import io

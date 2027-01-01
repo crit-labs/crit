@@ -646,6 +646,7 @@ class DFlashDrafter:
         self.name = {"dflash2": "published DFlash 2 drafter", "dspine": "published DSpine drafter"}.get(
             fmt, "published DFlash drafter")   # the facts' drafter_kind
         self.spare = cfg["block"]   # cache positions a block pass writes from the pending token on
+        self.drafts_per_pass = cfg["block"] - 1
         self.drafter_taps = tuple(self.companion.drafter.taps)
         if len(set(self.drafter_taps)) != len(self.drafter_taps):
             raise ValueError(f"model-template: the DFlash drafter's taps {list(self.drafter_taps)} repeat a layer")

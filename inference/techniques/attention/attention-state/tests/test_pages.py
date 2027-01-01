@@ -204,6 +204,55 @@ class KVPoolTests(PluginTestCase):
         with self.assertRaises(ValueError):
             self.pool("nvfp4", dim=40)   # rows of a multiple of 16 values
 
+    def test_a_row_every_few_positions_follows_its_sequence_as_every_row_does(self):
+        # kv:stride: the slots are positions', the stored rows the blocks'. Written at a block's last position, a
+        # block's row is found through a fork, a copy before a write, a roll back inside a block and the tiers' copy.
+        torch = __import__("torch")
+        device = self.device()
+        kv = self.assemble(options={"page": 16})["kv_cache"]
+        def made():
+            pool = kv.pool([0, 3], 1, 8, 256, device, "bf16", value_dim=0, stride=4)
+            self.assertEqual((pool.page, pool.page_rows, tuple(pool.k.shape[2:])), (16, 4, (4, 1, 8)))
+            return pool
+        pool = made()
+        def write(pool, sequence, first, count, value):
+            batch = StepBatch.build([(sequence, first, count, PREFILL)], device)
+            rows = pool.stored_rows(pool.reserve(batch))
+            ends = [t for t in range(count) if (first + t) % 4 == 3]
+            keys = torch.tensor([[[value + (first + t) // 4] * 8] for t in ends], dtype=torch.bfloat16, device=device)
+            pool.write(3, rows[torch.tensor(ends, device=device)], keys, None)
+            pool.keep(sequence, first + count)
+        def read(pool, sequence, blocks):
+            at = torch.tensor([pool.table(sequence)[(4 * b + 3) // 16] * 16 + (4 * b + 3) % 16 for b in range(blocks)],
+                              device=device)
+            return pool.rows_at(3, pool.stored_rows(at))[0][:, 0, 0].tolist()
+        pool.open("a")
+        write(pool, "a", 0, 42, 100)
+        self.assertEqual(read(pool, "a", 10), [100 + b for b in range(10)])
+        pool.fork("a", "b")
+        pool.keep("b", 34)                       # inside block 8, whose page both hold
+        write(pool, "b", 34, 9, 50)
+        self.assertEqual(read(pool, "b", 10), [100 + b for b in range(8)] + [58, 59])
+        self.assertEqual(read(pool, "a", 10), [100 + b for b in range(10)])
+        self.assertEqual([pool.tier_rows(0, 42), pool.tier_rows(32, 42)], [(0, 10), (8, 10)])
+        index = pool.tier_slots("b", 0, 10).to(device)
+        kept = [store.index_select(1, index) for store in pool.tier_stores()]
+        again = made()
+        again.open("c")
+        again.tier_take("c", 43)
+        self.assertEqual((again.length("c"), len(again.table("c"))), (43, 3))
+        for store, rows in zip(again.tier_stores(), kept):
+            store.index_copy_(1, again.tier_slots("c", 0, 10).to(device), rows)
+        write(again, "c", 43, 1, 20)             # its block 10, begun before the copy
+        self.assertEqual(read(again, "c", 11), read(pool, "b", 10) + [30])
+        self.assertEqual(again.export_identity(), pool.export_identity())
+        self.assertEqual(pool.stored_rows(torch.tensor([-1, 3, 4])).tolist(), [-1, 0, 1])
+        with self.assertRaisesRegex(ValueError, "rows_at"):
+            pool.gather(3, "a", 4)
+        for refused in (dict(stride=4), dict(value_dim=0, stride=3), dict(value_dim=0, stride=4, sliding=8, positions=64)):
+            with self.assertRaisesRegex(ValueError, "keys only"):
+                kv.pool([0], 1, 8, 64, device, "bf16", **refused)
+
     def test_a_full_pool_is_refused(self):
         pool, device = self.pool(tokens=32)
         pool.open("a")

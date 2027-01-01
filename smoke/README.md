@@ -150,17 +150,17 @@ another with all its routes). A real bug still fails in every setting:
 `strict` keeps the limit, and so does a comparison judged strictly (`--strict`, or an engine that asks the bits of
 its decode rows).
 
-`causal` prices the same rounding in `relaxed`. Repeatable prompt rows may round a prompt apart from its prefixes (the
+`causal` and `causal_long` price the same rounding in `relaxed`. Repeatable prompt rows may round a prompt apart from its prefixes (the
 whole prompt chunked past `exact_rows`, its prefixes scanned): on a Qwen4-35B-A3B NVFP4 engine (RTX 5090) the 583-token
 prose moved its prefixes' rows by 0.25 to 0.82 nats on average, up to 166 of 512 rows over 1 nat. Such a gap passes
-when it has neither fault's shape and keeps the top-1 limit:
+when it is neither fault and keeps the top-1 limit:
 
 - it does not lean: the text's own tokens are as likely on either path (a signed mean within 3 standard errors or
   within a quarter of the mean |difference|; that engine measured -0.06 to +0.06 nats). A position offset or a stale
   cache makes the text more or less likely on one path;
-- it does not sit at the prefix's end: the last 4 rows hold no more of the large deltas than all the rows before them
-  (with none large, the rows before them fail too). A mask that shows a row later tokens moves the rows that could see
-  past the prefix's end;
+- no row sees a later token: the whole prompt scored again with other tokens after the prefix leaves the prefix's rows
+  as they were. Both prompts have one length, so rounding moves nothing, and a mask that shows a row later tokens moves
+  the rows that could see past the prefix's end;
 - top-1 disagreements stay within the share: the same engine with the delta rule's prefill on tensor cores (FP16
   operands) chose another top-1 on 15 of 254 rows, over it, and failed; in FP32 it kept 10 and passed.
 

@@ -141,6 +141,13 @@ DEVICE_EXTENSIONS = {
                 "a row writes in one step; positions: the most a sequence reaches), so the pool's `sliding`, `ring` "
                 "and `table_pages`",
     },
+    # A pool of keys only that stores one row for each block of positions: an indexer's block keys.
+    "kv:stride": {
+        "stored_rows": "stored_rows(slots) -> rows: on a pool made with pool(..., value_dim=0, stride=N), one row every "
+                       "N positions, the stored rows of position slots (integers, any shape; below 0 stays below 0), "
+                       "which its write(), rows_at() and layer_pages() take; sequences, lengths, page tables, reserve() "
+                       "and slots_at() stay in positions; device work only",
+    },
     # Rows at chosen positions, on the pool: a pool of keys only (pool(..., value_dim=0): an indexer's keys) and a
     # per-block row cache (a pool whose positions are block numbers: pooled block keys written once per block).
     "kv:keys": {
@@ -300,6 +307,16 @@ def topk_blocks(scores, k, positions=None, block_size=None):
     return ids
 
 
+def every_block(positions, k, block_size):
+    """topk_blocks' selection where no query has more than k complete blocks, whatever the scores: ids [tokens][k + 1]
+    int32, each query's blocks up to the one holding its position (positions [tokens] int64), -1 past it. Written
+    down, not chosen: a ranking of a full prompt chunk's equal scores took nine buffers of 32 MiB."""
+    import torch
+    ids = torch.arange(k + 1, dtype=torch.int32, device=positions.device)
+    last = (positions // block_size).to(torch.int32)
+    return torch.where(ids[None, :] <= last[:, None], ids, -1)
+
+
 def csf_decode(fixed, exceptions=None):
     """E4M3 scale bytes [rows][groups] (uint8) from ModelOpt's CSF encoding (crit_core.model.schemes.csf_scale_shape):
     fixed uint8 [rows / 16][16 * (1 + groups / 2)], per slab of 16 rows one base byte per row, then each row's 4-bit
@@ -346,7 +363,7 @@ STEP_FRAMES = {
 # Core's facts whose methods live on the object a slot's device form returns (its pool); a defined fact says so as
 # its "pool" (crit_plugins.contracts).
 POOL_EXTENSIONS = {"rounds:kv_cache": "kv_cache", "prompts:kv_cache": "kv_cache", "kv:scales": "kv_cache",
-                   "kv:keys": "kv_cache"}
+                   "kv:keys": "kv_cache", "kv:stride": "kv_cache"}
 
 
 def device_key(device):

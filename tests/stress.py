@@ -179,7 +179,7 @@ def build_run(store, model, mode, sources, kv_tokens=KV_TOKENS):
     from crit.preflight.candidate import build_run as build, library_selection
     selection, plugins = library_selection(model, tables_off_device=True)
     return build(store, model, mode, sources, selection, plugins, {"kv_tokens": kv_tokens},
-                 criteria="crit's pre-build stress test")
+                 criteria="crit's pre-build stress test", decisions=False)   # the GPU lock is not held here
 
 
 def ballast_bytes(model, share):

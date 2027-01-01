@@ -18,6 +18,7 @@ first, the experts excepted where the experts plugin places them itself (experts
 import contextlib
 import math
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,9 +35,9 @@ from crit_plugins.ranking import top_ranked
 from . import residual
 from .blocks import Context, canvas_blocks, input_blocks
 from .checkpoint import Matrices, open_checkpoint, stop_tokens
-from .passes import Pass
+from .passes import Pass, run as run_passes
 from .shape import PAGE, Shape
-from crit_plugins.steps import CHUNK, CHUNK_TIMED, CONTRACT, GRACE, QUANTUM, StepBudget, repeated
+from crit_plugins.steps import CHUNK, CHUNK_TIMED, CONTRACT, GRACE, PASS_TOKENS, QUANTUM, StepBudget, clocked, repeated
 from . import shortlist as shortlists
 
 BLOCK_SLOTS = ("projections", "norms", "attention", "recurrence", "router", "experts")   # what a step's blocks call
@@ -45,7 +46,8 @@ CONTINUATION = 8192   # replayed tokens a round slot holds
 STOPS = 8             # stop ids a row in a round slot holds
 TOP = 20              # the alternatives a token's log-probabilities carry at most (max_top_logprobs)
 PROMPT_TAIL = 8       # a prompt chunk ends this many tokens before the prompt's end, where the prompt cache marks
-PROMPT_CUT = 256      # the shortest prompt cut there: a shorter one is prefilled whole in about the cut's time
+PROMPT_CUT = 256      # the fewest tokens a prompt computes that is cut there: fewer are computed again in about a step's time
+SHARED_LEAST = 256    # a place two prompts part gets a mark where it lies this many tokens past the place resumed from
 SCORE_SLICE = 128     # rows of logits a score holds at once at most (FP32 [rows][vocabulary])
 # The bytes a score's slice holds at once at most (score_slice): its FP32 logits and their log-probabilities, the
 # two copies a slice measured at its peak, 8 bytes a logit; 128 rows of a 131,072-token vocabulary.
@@ -147,7 +149,7 @@ class _MtpRows:
         return self.pool.tier_slots(sequence, start, stop)
 
     def tier_take(self, sequence, length):
-        self.pool.tier_take(sequence, length)
+        self.pool.tier_take(sequence, max(length - 1, 0))
 
     def tier_reuse(self):
         return self.pool.tier_reuse()
@@ -568,21 +570,8 @@ class ComposedModel(Shape):
         self.page = int(getattr(parts["kv_cache"], "page", None) or PAGE)
         kv_bytes = self.kv_device_bytes(getattr(parts["kv_cache"], "position_bytes", None))
         self.page_bytes = max(1, int(kv_bytes or 0) // -(-self.kv_tokens // self.page))   # a KV page, every pool
-        state_bytes = 0
-        if linear:
-            heads, keys, values, conv, kernel, key_heads = self.state_shape()
-            n, cap = self.sequences + 1, self.width + 1
-            # a pool whose key rows decay apart (the recurrence plugin's decay_keys) stashes a decay a key row
-            decays = keys if getattr(self.recurrence, "decay_keys", False) else 1
-            state_bytes = len(linear) * n * (heads * keys * values + conv * (kernel - 1) + 2 * conv * cap
-                                             + 2 * cap * (key_heads * keys + heads * decays + heads * values)) * 4
-            state_bytes = int(state_bytes * 1.05) + (32 << 20)
         declared = self.declared
-        for d in declared:
-            if d["kind"] == "window":   # a convolution's window of each sequence and round row, FP32 (keys: KV)
-                span = (d["kernel"] - 1) * d.get("dilation", 1) + 2 * (self.width + 1)
-                rows = len(d["layers"]) * (self.sequences + 1)
-                state_bytes += int(rows * d["channels"] * span * 4 * 1.05) + (8 << 20)
+        state_bytes = self._state_bytes(linear)
         self.activations = self.step_plan.activations(int(options["activations_mib"]) << 20)
         away = set(offloaded)   # once: a checkpoint of routed experts names hundreds of thousands of tensors
         tensors = {name: ck.nbytes(name) for name in kept if name not in away}
@@ -635,12 +624,7 @@ class ComposedModel(Shape):
         # experts stored otherwise are re-encoded to it (draft-only: the target verifies every draft).
         self.expert_format = None
         if self.routed:
-            first = f"{self.layer_prefix(min(self.routed))}{self.experts_at}"
-            self.expert_format = ("bf16" if first + "gate_up_proj" in ck
-                                  else self.matrices.format(first + "gate_up_proj")
-                                  if self.matrices.has(first + "gate_up_proj")   # stacks stored as matrices
-                                  else self.matrices.format(first + ("0.gate_proj" if self.matrices.has(first + "0.gate_proj")
-                                                                     else "0.up_proj")))   # ungated: up alone
+            self.expert_format = self._stored_format(f"{self.layer_prefix(min(self.routed))}{self.experts_at}")
         # The target layers' experts re-encoded as they load (option experts_encode): the slot is begun with the format
         # they are held in, every expert block re-encodes to it (expert_want), and the plan counts them at its bytes.
         self.experts_encode = self._experts_encode(tensors, experts_prefixes)
@@ -653,19 +637,24 @@ class ComposedModel(Shape):
                     k: self.matrices.expert_formats(f"{self.layer_prefix(i)}{self.experts_at}" if i < self.layers
                                                     else self._draft_experts() + ".")
                     for i, k in self.expert_ids.items()}
+            elif "experts:mixed" in parts.facts("experts"):   # layers stored in several formats: each as stored
+                held = {k: self._held_format(i) for i, k in self.expert_ids.items()}
+                if len(set(held.values())) > 1:
+                    fmt, stored["formats"] = "mixed", held
             # what the slot is begun with; a GGUF's layers each keep their own formats
-            self.expert_format = None if fmt == "gguf" else fmt
+            if fmt != "mixed":   # (a mixed one's draft layer is re-encoded to its first layer's)
+                self.expert_format = None if fmt == "gguf" else fmt
             # decode_rows and top: the most rows one decode round runs through a layer, the slots a layer whose misses
             # go over the link may take a round. A captured round's victims are listed once, so every plan of the
             # round counts: the draft layer runs each request's catch-up (width + 1 columns) and then its chain's
             # width - 1 steps (MtpHead), the decoder's layers a verify of width + 1 columns.
             rows = self.width + 1 + max(0, self.width - 1)
-            self.experts.begin(self.expert_slots, moe.experts, fmt, self.expert_hidden, moe.moe_intermediate_size,
+            self.experts.begin(self.expert_slots, moe.experts, fmt, self.expert_hidden, config.expert_width(),
                                device_bytes=kv_bytes + state_bytes + self.activations,
                                decode_rows=self.concurrency * rows, top=moe.experts_per_token,
                                host_bytes=self._host_tables(tensors), **stored)
         free = self._free()   # after the load's own temporaries go back to the device
-        placed = self.placed = self._place_groups(tensors, free)
+        placed = self.placed = self._place_with_marks(tensors, free, linear)
         if any(place != "device" for name, place in placed.items() if not name.startswith("tables.")):
             raise ValueError("model-template keeps every weight, the KV and the states on the device (routed experts "
                              "off it through an experts plugin that places them: expert-offload)")
@@ -745,6 +734,8 @@ class ComposedModel(Shape):
             self.feature_head = self.draft_block.head(taps, self.concurrency, self.width, self.draft_tokens,
                                                       lambda c: c.get(head_name + ".weight", "cpu")[:self.vocabulary])
             self.draft_bytes = self.draft_block.weight_bytes(ck, self.vocabulary)
+            if getattr(self.draft_block, "target_pass", False):   # the target itself drafts: its pass reads the trunk
+                self.draft_bytes += self._trunk_bytes(tied, embed_name)
 
         if reads is not None:   # every weight is loaded: nothing is read beside what is made and measured from here
             reads.finish()
@@ -760,6 +751,8 @@ class ComposedModel(Shape):
             extra = dict(sliding=window, span=self.chunk + self.width + 1, positions=self.kv_tokens) if window else {}
             if spec["value_dim"] is not None:
                 extra["value_dim"] = spec["value_dim"]
+            if spec["stride"] > 1:
+                extra["stride"] = spec["stride"]
             made = made_pools[spec["key"]] = kv.pool(spec["layers"], spec["kv_heads"], spec["head_dim"],
                                                      spec["tokens"], self.device, spec["dtype"], page=self.page, **extra)
             if spec["kind"] == "kv" and self.kv_scales:
@@ -768,7 +761,8 @@ class ComposedModel(Shape):
         if linear:
             heads, keys, values, conv, kernel, key_heads = self.state_shape()
             # (rows: the rounds' slots, which a commit that keeps a state per slot sizes itself by)
-            made_pools["states"] = self.recurrence.pool(linear, heads, keys, values, self.device, self.sequences,
+            made_pools["states"] = self.recurrence.pool(linear, heads, keys, values, self.device,
+                                                        self.state_sequences,
                                                         widest=self.width, conv=(conv, kernel),
                                                         key_heads=key_heads, rows=self.concurrency)
             if hasattr(self.recurrence, "spans"):   # a span past its exact_rows rounds by the prompt's chunking
@@ -779,7 +773,7 @@ class ComposedModel(Shape):
                     raise ValueError(f"model-template: the selection leaves recurrence empty, which keeps the "
                                      f"convolution window {d['key']}")
                 made_pools[d["key"]] = self.recurrence.pool(
-                    d["layers"], 1, 1, 1, self.device, self.sequences, widest=self.width,
+                    d["layers"], 1, 1, 1, self.device, self.state_sequences, widest=self.width,
                     conv=(d["channels"], d["kernel"], d.get("dilation", 1)), rows=self.concurrency)
         # The pools by what follows them: the draft layer's (a row behind the target's: written from the token after),
         # the state pools (a sequence's recurrent state and convolution windows), and the rest, KV and keys a position.
@@ -824,14 +818,8 @@ class ComposedModel(Shape):
             [getattr(layer.mixer, "pool", None)] + [getattr(block, "pool", None) for block in layer.before]
             + list(getattr(layer.mixer, "windows", ())))
             if key in self.state_keys] for layer in self.decoder]
-        if self.chunk_chosen and self.offload:   # the step arena is taken from the experts' cache
-            self.chunk = min(self.chunk, self.step_plan.chunk(least=True))
         self.passes, self.passes_reason = self._passes(options)
         self.pass_bytes = int(options["pass_mib"]) << 20
-        # The most prompt tokens a pass holds (Core's prefill_pass_tokens): those whose states its budget keeps, a
-        # prefill chunk at least.
-        self.pass_tokens = max(self.chunk, min(self.context, self.pass_bytes // residual.carry(self, 2))
-                               // QUANTUM * QUANTUM)
         # A step of a pass ends within the span budget and half the cancel grace: a cancel then also gives back
         # what the pass holds (its states, the pages it reserved), which costs the driver time by the gigabyte.
         self.pass_seconds = min(self.step_plan.seconds(options["span_seconds"]), GRACE / 2)
@@ -839,6 +827,10 @@ class ComposedModel(Shape):
 
         # -- spans: every prompt step within the cancel grace and the device's room ----------------------------------------
         self.spans = self._spans(options)
+        # The most prompt tokens a pass holds (Core's prefill_pass_tokens): those whose states its budget keeps, a
+        # prefill chunk at least.
+        self.pass_tokens = max(self.chunk, min(self.context, self.pass_bytes // residual.carry(self, 2))
+                               // QUANTUM * QUANTUM)
         self.ck.close()
         self.ck = None   # the file handles go: every tensor is where its plan put it
 
@@ -849,8 +841,10 @@ class ComposedModel(Shape):
         if self.kept:
             pools = list(self.kv_pools) + [_MtpRows(pool) for pool in self.draft_pools]
             tiers = self._tiers(context, options)
-            self.cache = PromptCache(pools, states=list(self.state_pools), entries=self.kept, marks=2, marking=1,
-                                     tail=PROMPT_TAIL, tail_least=PROMPT_CUT, tiers=tiers)
+            self.cache = PromptCache(pools, states=list(self.state_pools), entries=self.kept,
+                                     marks=self.prompt_marks, marking=1, tail=PROMPT_TAIL, tail_least=PROMPT_CUT,
+                                     spread=PROMPT_TAIL if self.prompt_marks > 2 else 0,
+                                     shared_least=SHARED_LEAST if self.prompt_marks > 2 else 0, tiers=tiers)
             self.tiers_reason = self.tiers_reason or self.cache.tiers_off
         elif _tiers_asked(options):
             self.tiers_reason = "the prompt cache is off (prompt_cache 0): the tiers copy what it keeps"
@@ -871,7 +865,7 @@ class ComposedModel(Shape):
         self.rounds, self.slots, self.draft_head, self.ring = None, [], None, None
         self.trees = False
         if options["rounds"]:
-            from crit_plugins.rounds import Rounds, TokenRing, width_policy
+            from crit_plugins.rounds import TRIALS, Rounds, TokenRing, draft_widths, width_policy
             pools = list(self.made_pools.values())
             if self.window_tokens > 1:   # each round slot's last ids, which a verify's windows start from
                 self.ring = TokenRing(self.concurrency, self.window_tokens - 1, self.device)
@@ -885,9 +879,12 @@ class ComposedModel(Shape):
                     self.tree_rows = self.torch.zeros(2, self.concurrency * (self.width + 1), dtype=self.torch.int64,
                                                       device=self.device)
                 self.draft_head = self.feature_head or MtpHead(self, self.concurrency, self.width, trees=self.trees)
-                widths = sorted({int(w) for w in str(options["widths"]).split(",") if w.strip()} | {self.width})
+                policy, widths = draft_widths(options["width_policy"],
+                                              [w for w in str(options["widths"]).split(",") if w.strip()], self.width,
+                                              misses=self.offload)
                 drafting = dict(drafter=self.drafter, head=self.draft_head, widths=widths,
-                                width_policy=width_policy(options["width_policy"]))
+                                width_policy=width_policy(policy, **(TRIALS if policy == "load" and self.offload
+                                                                     else {})))
             self.rounds = Rounds(self, self.sampler, rows=self.concurrency, widest=self.width, device=self.device,
                                  pools=pools, parts=parts, uses=uses, stops=STOPS, logprobs=TOP,
                                  vocabulary=self.vocabulary, sampled=True, continuation=CONTINUATION,
@@ -1194,6 +1191,36 @@ class ComposedModel(Shape):
             return layer, str(info.shard), info.data_begin
         yield from ck.spans(sorted((n for n in names if not n.startswith(experts) and n not in apart), key=place))
 
+    def _state_bytes(self, linear):
+        """The state pools' bytes: the recurrent states of the layers `linear` and the declared convolution windows."""
+        state_bytes = 0
+        if linear:
+            heads, keys, values, conv, kernel, key_heads = self.state_shape()
+            n, cap = self.state_sequences + 1, self.width + 1
+            # a pool whose key rows decay apart (the recurrence plugin's decay_keys) stashes a decay a key row
+            decays = keys if getattr(self.recurrence, "decay_keys", False) else 1
+            state_bytes = len(linear) * n * (heads * keys * values + conv * (kernel - 1) + 2 * conv * cap
+                                             + 2 * cap * (key_heads * keys + heads * decays + heads * values)) * 4
+            state_bytes = int(state_bytes * 1.05) + (32 << 20)
+        for d in self.declared:
+            if d["kind"] == "window":   # a convolution's window of each sequence and round row, FP32 (keys: KV)
+                span = (d["kernel"] - 1) * d.get("dilation", 1) + 2 * (self.width + 1)
+                rows = len(d["layers"]) * (self.state_sequences + 1)
+                state_bytes += int(rows * d["channels"] * span * 4 * 1.05) + (8 << 20)
+        return state_bytes
+
+    def _place_with_marks(self, tensors, free, linear):
+        """_place_groups, with fewer of the prompt cache's marks (option prompt_marks) where the states they take do not
+        fit beside the rest: a request then recomputes more of a prompt it shares, and the engine still loads."""
+        while True:
+            try:
+                return self._place_groups(dict(tensors), free)
+            except MemoryError:
+                if self.state_sequences <= self.sequences:
+                    raise
+                self.keep_marks(self.prompt_marks - 1)
+                tensors["states"] = self._state_bytes(linear)
+
     def _place_groups(self, tensors, free):
         """Where each planned group lives: the placement plugin's plan, with every lookup table (a `tables.` group)
         where the embeddings plugin's `place` option puts them when it names a place (device, host or files): a table
@@ -1275,6 +1302,27 @@ class ComposedModel(Shape):
         fmt = "gguf:" + self.ck.headers[names[0]].dtype
         return self.lookup_table(plan, names, width, self.torch.bfloat16, format=fmt)
 
+    def _stored_format(self, at):
+        """The format the checkpoint stores the routed experts under `at` in."""
+        if at + "gate_up_proj" in self.ck:
+            return "bf16"
+        if self.matrices.has(at + "gate_up_proj"):   # stacks stored as matrices
+            return self.matrices.format(at + "gate_up_proj")
+        return self.matrices.format(at + ("0.gate_proj" if self.matrices.has(at + "0.gate_proj")
+                                          else "0.up_proj"))   # ungated: up alone
+
+    def _held_format(self, layer):
+        """The format the experts slot holds the experts of `layer` in: as stored, or re-encoded as their block loads
+        them (expert_want)."""
+        from crit_plugins.encodings import SOURCES
+        at = f"{self.layer_prefix(layer)}{self.experts_at}" if layer < self.layers else self._draft_experts() + "."
+        found, want = self._stored_format(at), self.expert_want(layer)
+        if want is None or self.matrices.has(at + "gate_up_proj"):   # stacks with scales of their own keep them
+            return found
+        if at + "gate_up_proj" in self.ck:
+            return want if want in self.EXPERT_ENCODINGS.values() else found
+        return want if found in SOURCES else found
+
     def expert_want(self, layer):
         """The format the experts of `layer` are re-encoded to as they load, None where they load as stored: the slot's
         format for the draft layer's experts stored otherwise (draft-only), and for every layer's where the target
@@ -1315,10 +1363,12 @@ class ComposedModel(Shape):
         stored) instead of its stored bytes, and the head's own device copy where the head is the embedding table
         (tied): loaded through the slot, it is a matrix of its own beside the table, on the device or off it. A slot
         without held_bytes holds every matrix as stored. The plan does not know a trunk matrix's role before its block
-        loads it, so each is priced as held_bytes prices a role it does not know; the routed experts are the experts
-        slot's and a draft layer's matrices a drafter's (stored bytes)."""
+        loads it, so each is priced as held_bytes prices a role it does not know, unless the layer loop names it
+        (its role(base), a model technique's: a matrix trunk_keep keeps in 16 bits is then planned so); the routed
+        experts are the experts slot's and a draft layer's matrices a drafter's (stored bytes)."""
         held = getattr(self.parts["projections"], "held_bytes", None)
         ck, draft = self.ck, (self.draft_prefix,) if self.mtp else ()
+        role = getattr(getattr(self, "residual", None), "role", None) or (lambda base: None)
 
         def sixteen(base):   # a matrix stored in 16 bits under its .weight name, as the slot's load takes it (BF16)
             return self.matrices.has(base) and self.matrices.format(base) == "bf16" and base + ".weight" in ck                 and len(ck.shape(base + ".weight")) == 2
@@ -1331,7 +1381,7 @@ class ComposedModel(Shape):
             for name in list(tensors):
                 base = name[:-len(".weight")] if name.endswith(".weight") else None
                 if base is not None and base != head_name and not base.startswith(experts + draft) and sixteen(base):
-                    tensors[name] = bytes_of(base, None)
+                    tensors[name] = bytes_of(base, role(base))
         if not sixteen(head_name):   # a quantized head is held as stored: a tied one its stored tensors once more
             if tied:
                 tensors["head"] = sum(ck.nbytes(n) for n in ck.names() if n.startswith(head_name + "."))
@@ -1387,6 +1437,17 @@ class ComposedModel(Shape):
             head //= 2
         listed = min(self.shortlist_asked.get("draft_vocab") or self.vocabulary, self.vocabulary)
         return int(total + head * listed / self.vocabulary)
+
+    def _trunk_bytes(self, tied, embed_name):
+        """The bytes a pass of the target reads, as stored: its decoder layers (their routed experts at the share a
+        token routes to) and its head."""
+        moe = self.config.moe
+        share = (moe.experts_per_token / moe.experts) if moe else 1.0
+        total = self.ck.nbytes(self.head_base + ".weight" if not tied else embed_name)
+        for prefix in {self.layer_prefix(i) for i in range(self.layers)}:
+            total += sum(self.ck.nbytes(n) * (share if moe and n.startswith(prefix + self.experts_at) else 1.0)
+                         for n in self.ck.names() if n.startswith(prefix))
+        return int(total)
 
     def _head_slices(self, count, encode, base):
         """The head as `count` row slices re-encoded to `encode` (draft-only matrices)."""
@@ -1453,28 +1514,31 @@ class ComposedModel(Shape):
                     self._mtp_prompt([(s, s.mtp_done, 1, 0)], s.resume[None])
                     s.mtp_done = s.done
                 s.resume = None
-            s.passing = Pass(self, s.handle, s.prompt, s.done, counts)
+            s.passing = Pass(self, s.handle, s.prompt, s.done, counts, partial(self._chunk_done, s))
             self.passed["open"] += 1
         return True
 
-    def _pass_step(self, row, deadline):
-        """A step of the row's pass: chunks through layers until `deadline`. Until the pass ends the step consumes
-        nothing and reports the span (Core's prefill passes); the step that ends it consumes the span, and where
-        the span ends the prompt, emits its first token."""
-        s, made = row.session, row.session.passing
-        mtp = self.pools.get("mtp")
+    def _chunk_done(self, s, chunk, h, feature):
+        """A chunk of session s's pass ran through its last layer: h, its head rows, and its draft feature."""
+        if self.pools.get("mtp") is not None:   # the draft layer's keys of its positions, from the target's feature there
+            count = min(chunk.first + chunk.count, len(s.prompt) - 1) - chunk.first
+            if count > 0:
+                self._mtp_prompt([(s, chunk.first, count, 0)], feature)
+        if chunk.index + 1 == len(s.passing.chunks):
+            s.passing.ended = (h[-1:].clone(), feature[-1].clone())
 
-        def finish(chunk, h, feature):
-            if mtp is not None:   # the draft layer's keys of the chunk's positions, from the target's feature there
-                count = min(chunk.first + chunk.count, len(s.prompt) - 1) - chunk.first
-                if count > 0:
-                    self._mtp_prompt([(s, chunk.first, count, 0)], feature)
-            if chunk.index + 1 == len(made.chunks):
-                made.ended = (h[-1:].clone(), feature[-1].clone())
+    def _pass_step(self, rows, deadline):
+        """A step of the rows' passes: chunks through layers until `deadline`, all of them together (passes.run)."""
+        run_passes([row.session.passing for row in rows], deadline)
+        return [self._pass_result(row) for row in rows]
+
+    def _pass_result(self, row):
+        """What a step gives a row whose pass it worked on, or had wait for another's. Until the pass ends the row
+        consumes nothing and reports the span (Core's prefill passes); the step that ends it consumes the span, and
+        where the span ends the prompt, emits its first token."""
+        s, made = row.session, row.session.passing
         reused, s.reused = s.reused, 0
         s.produced, s.graphed, s.settled = [], False, False
-        if not made.done:
-            made.run(deadline, finish)
         # Core counts a pass's tokens past a step's grant only once a step reported the pass.
         if not made.done or (made.tokens > row.prefill_tokens and not made.reported):
             made.reported = True
@@ -1483,7 +1547,7 @@ class ComposedModel(Shape):
         s.passing = None
         s.phase, s.rows, s.settled = PREFILL, made.tokens, True
         head, feature = made.ended
-        if self.cache is not None and mtp is not None:
+        if self.cache is not None and self.pools.get("mtp") is not None:
             s.tail = feature
         self._passed(made)
         ends = s.done + made.tokens == len(s.prompt)
@@ -1536,8 +1600,12 @@ class ComposedModel(Shape):
             room = max(0, free_device_bytes() - int(memory.headroom))
         deepest = max(0, (self.kv_tokens - self.width - 1 - self.chunk) // QUANTUM * QUANTUM)
         # Where the configuration leaves prefill_chunk to Core, Core chooses it from the same three steps
-        # (steps.chosen_chunk), and everything made from here on (the captured buckets, Core's settings) follows it.
+        # (steps.chosen_chunk), where prompts run layer by layer from timed passes (steps.passed_chunks), and
+        # everything made from here on (the captured buckets, Core's settings) follows it.
         choice = dict(chosen=True, memory=torch.cuda.get_device_properties(self.device).total_memory) if chosen else {}
+        if chosen and self.passes:
+            tokens = min(PASS_TOKENS, (self.kv_tokens - self.width - 1) // CHUNK * CHUNK)
+            choice["passes"] = (self._measure_pass, max(CHUNK, tokens))
         # Core's prompt-step budget, calibrated by Core from the three steps the model times (Steps.calibrated): Core
         # times every prompt step and the spans follow what such steps take as the engine serves, unless a chunk's
         # boundaries change its rows' bits (prompt rows below row-exact), where they stay the calibration's.
@@ -1594,6 +1662,8 @@ class ComposedModel(Shape):
                         values = torch.zeros(count, pool.kv_heads, pool.value_dim, dtype=torch.bfloat16,
                                              device=self.device) if pool.value_dim else None
                         slots = pool.reserve(batch)
+                        if getattr(pool, "stride", 1) > 1:   # a row a block of positions (kv:stride)
+                            slots = pool.stored_rows(slots)
                         for layer in pool.layers:
                             pool.write(layer, slots, zeros, values)
                         pool.keep(sequence, first + count)
@@ -1631,6 +1701,41 @@ class ComposedModel(Shape):
         self.step_plan.release(self.device)
         return {"timings": timings, "peaks": [[r, b] for r, b in sorted(peaks.items())]}
 
+    def _measure_pass(self, chunk, tokens):
+        """(seconds, the longest a chunk took through a layer): a pass of `tokens` prompt tokens in chunks of `chunk`, on
+        a sequence of its own and as Core's measured step (_measure_spans), the faster of two."""
+        torch = self.torch
+        memory = getattr(getattr(self.parts, "context", None), "memory", None) or memory_of(self.device)
+        ids = torch.randint(3, self.vocabulary, (tokens,), generator=torch.Generator().manual_seed(0)).tolist()
+        counts = [min(chunk, tokens - first) for first in range(0, tokens, chunk)]
+        taken = []
+
+        def run():
+            sequence = ("model-template pass", chunk)
+            self._open(sequence)
+            passes = []
+
+            def work():
+                try:
+                    passes.append(Pass(self, sequence, ids, 0, counts, lambda *_: None))
+                    run_passes(passes, float("inf"))
+                finally:   # as a step's: the experts' ends however the pass did
+                    self.experts.end_step(False)
+                torch.cuda.synchronize(self.device)
+            try:
+                torch.cuda.synchronize(self.device)
+                seconds = clocked(work)
+                # (a pass holds the chunks whose states the device had room for: its seconds are for `tokens`)
+                taken.append((seconds * tokens / passes[0].tokens, passes[0].unit_seconds))
+            finally:
+                for made in passes:
+                    made.close()
+                self._close(sequence)
+        for _ in range(2):
+            memory.measure(run, "prompt")
+        self.step_plan.release(self.device)
+        return tuple(float(f"{value:.4g}") for value in min(taken))
+
     # -- Core's settings -------------------------------------------------------------------------------------------------
     def info(self):
         found = {"implementation": f"model-template {self.layout.get('name', '')} decoder (crit device plugins)",
@@ -1655,9 +1760,11 @@ class ComposedModel(Shape):
             found["images"] = False
         found["step_bytes"] = self.step_bytes()   # Core's step arena: the most one step takes
         if self.passes:   # Core's prefill passes: a pass runs a chunk through a layer a step at least
-            # (its chunks are spans, QUANTUM rows at least, or the prefill chunk where that is shorter)
+            # (its chunks are spans, QUANTUM rows at least, or the prefill chunk where that is shorter), and may wait for
+            # the other lanes' passes to go through the layers with it (passes.run)
             found.update(prefill_pass_tokens=self.pass_tokens,
-                         prefill_pass_steps=self.layers * (self.pass_tokens // min(QUANTUM, self.chunk) + 2))
+                         prefill_pass_steps=(self.concurrency + 1) * self.layers
+                         * (self.pass_tokens // min(QUANTUM, self.chunk) + 2))
         # A sparse attention selects its blocks once a row's blocks pass the budget: Core serves a prompt past it at
         # load (two whole chunks past, so a chunk of rows that all select runs), and its kernels compile there.
         budgets = [layer.mixer.top * layer.mixer.block for layer in self.decoder if getattr(layer.mixer, "sparse", False)]
@@ -1668,6 +1775,8 @@ class ComposedModel(Shape):
             # concurrency ceilings among them, at it; without it those ceilings are left unpriced)
             found["draft_width"] = self.width
             found["draft_bytes_per_step"] = self.draft_bytes
+            # the drafts one draft step yields: a block drafter's whole block (crit-eval charges a round its steps)
+            found["drafts_per_pass"] = int(getattr(self.draft_block, "drafts_per_pass", 1))
             found["drafter_kind"] = "checkpoint MTP layer" if self.mtp else self.draft_block.name
             if self.draft_companion is not None:   # a companion drafter's folder (companion.py)
                 found["draft_folder"] = str(self.draft_companion.folder)
@@ -1677,7 +1786,8 @@ class ComposedModel(Shape):
 
     def facts(self):
         return {"kv_pages": self.kv_dtype, "kv_pool_tokens": self.kv_tokens,
-                "state_sequences": self.sequences if self.states is not None else 0, "spans": self.spans.facts(),
+                "state_sequences": self.state_sequences if self.states is not None else 0,
+                "prompt_marks": self.prompt_marks if self.cache is not None else 0, "spans": self.spans.facts(),
                 "passes": {"on": self.passes, "reason": self.passes_reason,
                            **({"tokens": self.pass_tokens, "state_bytes_per_token": residual.carry(self, 2)}
                               if self.passes else {})},
@@ -1996,8 +2106,11 @@ class ComposedModel(Shape):
         """The most device bytes a step at a position no warm request reaches takes, for Core's step arena (info's
         step_bytes): a full prompt chunk at the deepest position served, at the bytes the calibration's
         measured steps took (the spans decision records them, so a load that replays it states the same). Core's
-        warm requests measure the rest, a score's slices of logits among them."""
-        return int(self.spans.bytes(self.chunk))
+        warm requests measure the rest, a score's slices of logits among them. A drafter technique that keeps a
+        prompt's cache rows in the session (draft_cache.FeatureCache) makes them in the prompt's first step, which no
+        warm request's length shows: the longest prompt's come with the chunk."""
+        held = getattr(self.feature_head, "session_bytes", None)
+        return int(self.spans.bytes(self.chunk)) + (int(held(self.draft_tokens)) if held is not None else 0)
 
     def _logits_at(self, h, logit_rows):
         torch = self.torch
@@ -2141,7 +2254,7 @@ class ComposedModel(Shape):
         """Where a prompt chunk of session s ends: its span (or `stop`), or before it a place the prompt cache marks."""
         stop = self.spans.stop(s.done) if stop is None else stop
         if self.cache is not None:
-            marked = self.cache.stop(s.handle)
+            marked = self.cache.stop(s.handle, s.done)
             if marked is not None and marked > s.done:
                 stop = min(stop, marked)
         return stop
@@ -2170,8 +2283,9 @@ class ComposedModel(Shape):
         if rest:
             for i, result in zip(rest, self._plain([rows[i] for i in rest])):
                 results[i] = result
-        for i in passing:   # after the step's other rows: a pass takes what is left of the step's time
-            results[i] = self._pass_step(rows[i], started + self.pass_seconds)
+        if passing:   # after the step's other rows: the passes take what is left of the step's time
+            for i, result in zip(passing, self._pass_step([rows[i] for i in passing], started + self.pass_seconds)):
+                results[i] = result
         return results
 
     def _plain(self, rows):
@@ -2523,10 +2637,11 @@ class ComposedModel(Shape):
                 limit = min(wanted.stop, split) if start < split else start + 1
                 counts = self._pass_counts(start, limit) if start < split else []
                 if counts:   # the spans from here layer by layer (passes.py), each chunk scored as its layers end
-                    made = Pass(self, sequence, ids, start, counts)
+                    made = Pass(self, sequence, ids, start, counts,
+                                lambda chunk, h, feature: rows(chunk.first, chunk.first + chunk.count, h))
                     self.passed["open"] += 1
                     try:
-                        made.run(None, lambda chunk, h, feature: rows(chunk.first, chunk.first + chunk.count, h))
+                        run_passes([made], None)
                     finally:
                         made.close()
                         self._passed(made, ended=made.done, stepped=False)

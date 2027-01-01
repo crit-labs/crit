@@ -544,10 +544,12 @@ STEP_SOURCE_EXPORT = "crit_core_steps_source"
 
 def core_source():
     """Core's source folder (inference/core) of the C++ this Core's library is built from: the crit checkout's this
-    Core runs from, else the release's that `crit core build` fetched (step_cache's source), else None (a wheel's Core
-    before any build: its library's stamp is not checked)."""
-    root = Path(__file__).resolve().parents[4]
-    for core in (root / "inference" / "core", step_cache() / "source" / "inference" / "core"):
+    Core runs from, else the one the installed crit carries (its wheel's crit/library/core), else None (a Core without
+    crit: its library's stamp is not checked)."""
+    from importlib.util import find_spec
+    crit = find_spec("crit")   # found, not imported: Core imports nothing of crit
+    installed = [Path(folder) / "library" / "core" for folder in (crit.submodule_search_locations or ())] if crit else []
+    for core in (Path(__file__).resolve().parents[4] / "inference" / "core", *installed):
         if (core / "include" / "crit" / "core.h").is_file():
             return core
     return None

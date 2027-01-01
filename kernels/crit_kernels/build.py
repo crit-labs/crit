@@ -196,6 +196,29 @@ def default_tuning(manifest):
     return {"schema": TUNING_SCHEMA, "kernel": manifest["id"], "structures": structures}
 
 
+def changed_orders(manifest, tuning):
+    """{structure: {order knob: {"default": value, "tuned": [values]}}}: the knobs that set a summation order ("order":
+    true) which the tuning's own entries take off their defaults. Such an entry gives other bits than the untuned build,
+    as precise ones: the engine's results change with it. Entries taken from the kernel's shipped table (the tuning's
+    "shipped") are the untuned build's own and do not count."""
+    found = {}
+    for sid, given in (tuning.get("structures") or {}).items():
+        spec = manifest.get("structures", {}).get(sid) or {}
+        order = {name: knob["default"] for name, knob in (spec.get("knobs") or {}).items() if knob.get("order")}
+        carried = [json.dumps(key, sort_keys=True) for key in (tuning.get("shipped") or {}).get(sid, ())]
+        configs = given.get("configs") or []
+        for entry in given.get("table") or []:
+            if json.dumps(entry.get("key"), sort_keys=True) in carried:
+                continue
+            for name, default in order.items():
+                value = configs[entry["config"]].get(name, default)
+                if value != default:
+                    values = found.setdefault(sid, {}).setdefault(name, {"default": default, "tuned": []})["tuned"]
+                    if value not in values:
+                        values.append(value)
+    return found
+
+
 def _complete(configs, base):
     """A structure's configurations as check_tuning reads them: each over `base` (its defaults), the defaults first
     (inserted where the tuning's first configuration is another), and the shift that puts on the table's indices."""

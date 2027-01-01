@@ -26,7 +26,9 @@ int kind_of(const torch::Tensor& t, const char* what) {
 }
 
 // blocks: uint8 [N][row_bytes], contiguous, or [experts][N][row_bytes] with contiguous rows and any stride between
-// experts (a stack read in place where each expert lies in a slot of its own, beside other bytes), on a CUDA device.
+// experts, on a CUDA device: a stack read in place where each expert lies in a slot of its own, beside other bytes. A
+// stride shorter than an expert names the experts by where they lie (slots of several sizes in one memory: expert e's
+// matrix starts e strides in), and only those the caller names are read.
 gr::Matrix matrix(const torch::Tensor& blocks, int64_t type, int64_t k) {
     TORCH_CHECK(gg::supported(static_cast<int>(type)), "GGUF type ", type, " is not one of Q4_0 (2), Q4_1 (3), "
                 "Q5_0 (6), Q5_1 (7), Q8_0 (8), Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14), IQ2_XXS (16), IQ2_XS (17), "
@@ -35,9 +37,8 @@ gr::Matrix matrix(const torch::Tensor& blocks, int64_t type, int64_t k) {
     TORCH_CHECK(blocks.is_cuda() && blocks.scalar_type() == torch::kUInt8 && (blocks.dim() == 2 || blocks.dim() == 3),
                 "blocks are uint8 [N][row bytes] or [experts][N][row bytes] on a CUDA device");
     const bool rows = blocks.stride(-1) == 1 && blocks.stride(-2) == blocks.size(-1);
-    TORCH_CHECK(blocks.dim() == 2 ? blocks.is_contiguous() : rows && blocks.stride(0) >= blocks.size(1) * blocks.size(2),
-                "blocks are contiguous [N][row bytes], or [experts][N][row bytes] with contiguous rows and experts "
-                "that do not overlap");
+    TORCH_CHECK(blocks.dim() == 2 ? blocks.is_contiguous() : rows && blocks.stride(0) > 0,
+                "blocks are contiguous [N][row bytes], or [experts][N][row bytes] with contiguous rows");
     const int values = gg::block_values(static_cast<int>(type));
     TORCH_CHECK(k > 0 && k % values == 0, "K is a multiple of the format's ", values, " values a block");
     gr::Matrix w;

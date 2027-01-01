@@ -78,7 +78,7 @@
         "fp4-row2",
         "fp8"
       ],
-      "description": "the arithmetic of prompt rows (the calls a model marks prompt, experts:phases), where it differs from `arithmetic`, which decode rows keep: auto (the default): in quality mode speed an NVFP4 layer without input scales takes fp4-row for prompt rows where the engine asks its prompt rows no more than row-exact, as `arithmetic` elsewhere; same; or one of arithmetic's choices but declared. fp4-row on a prompt: W4A4 at each route's own scale, about 1.6x the BF16 path's prompt rate on the FP4 tensor cores, while decode rows (bound by their weights' bytes, where FP4 operands save nothing) keep theirs; a prompt row's bits are then its own (row-exact), not the decoded route's"
+      "description": "the arithmetic of prompt rows (the calls a model marks prompt, experts:phases), where it differs from `arithmetic`, which decode rows keep: auto (the default) and same: none, `arithmetic` for both; or one of arithmetic's choices but declared. fp4-row on a prompt: W4A4 at each route's own scale, about 1.6x the BF16 path's prompt rate on the FP4 tensor cores, while decode rows (bound by their weights' bytes, where FP4 operands save nothing) keep theirs; a prompt row's bits are then its own (row-exact), not the decoded route's. For an NVFP4 layer without input scales it is a lever to try and judge by quality: the checkpoint was not calibrated for 4-bit activations"
     },
     "prompt_items": {
       "type": "choice",

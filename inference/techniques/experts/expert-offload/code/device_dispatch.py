@@ -60,15 +60,17 @@ class KernelRoutes:
     SCRATCH_ROUTES = 1 << 16   # the routes a call's rows take from the scratch; a larger call has its own buffers
 
     def __init__(self, kernel, layout, kernel_layout, format, hidden, inter, a4=None, scratch=None,
-                 activation="silu", caps=None):
+                 activation="silu", caps=None, layouts=None):
         self.kernel, self.format = kernel, format
         # W4A4 at the bundles' input scales: the tier's nvfp4 bundles carry them; a4=False runs weight-only W4A16 rows
         # (tensor arithmetic only: the declared order is W4A4)
         self.a4 = format == "nvfp4" if a4 is None else bool(a4)
         # activation: the blocks' gate (silu: SwiGLU; gelu_tanh, and softcapped_silu or clamped_silu with its caps, in
         # the tensor arithmetic only)
-        self.layout = (kernel_layout(layout) if activation == "silu" else kernel_layout(layout, activation) if caps is None
-                       else kernel_layout(layout, activation, caps))
+        gate = () if activation == "silu" else (activation,) if caps is None else (activation, caps)
+        # layouts: {layer: its bundles' layout} of experts stored in several formats (formats.Mixed), layout else
+        self.layouts = {layer: kernel_layout(own, *gate) for layer, own in (layouts or {}).items()}
+        self.layout = next(iter(self.layouts.values())) if self.layouts else kernel_layout(layout, *gate)
         self.hidden, self.inter = hidden, inter
         self.workspaces = {}
         self.scratch = scratch
@@ -121,13 +123,22 @@ class KernelRoutes:
             self.scratch.take(self._packed[tokens * top]["end"])
         return ws
 
+    def layout_of(self, layer, width):
+        """The kernel layout of a layer's bundles over a store of rows `width` bytes long: a bundle lies from the start
+        of its row on, the length of a row the stride between two (the slots of several sizes: rows of the narrowest)."""
+        if not self.layouts:
+            return self.layout
+        found = self.layouts[int(layer)]
+        return found if found[1] == width else [found[0], int(width), *found[2:]]
+
     def route_outputs(self, layer, x, ids, store, slots, arithmetic="declared", items=None):
         import torch
         tokens, top = ids.shape
         ws = self.prepare(tokens, top, slots.numel(), x.device, arithmetic, items)
         xb = x if x.dtype == torch.bfloat16 and x.is_contiguous() else x.to(torch.bfloat16).contiguous()
         s = (slots if slots.dtype == torch.int32 else slots.int()).contiguous()
-        return self.kernel.route_outputs(xb, ids.contiguous(), store, s, self.layout, ws, self.a4, arithmetic)
+        return self.kernel.route_outputs(xb, ids.contiguous(), store, s, self.layout_of(layer, store.shape[1]), ws,
+                                         self.a4, arithmetic)
 
     def combine(self, y, ids, weights):
         import torch

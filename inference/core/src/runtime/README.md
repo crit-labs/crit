@@ -108,8 +108,12 @@ prefill takes without consuming a prompt token. A step of a pass reports the
 span in `Progress::pass_tokens` and consumes nothing; the step that ends the
 pass reports the span's tokens as consumed, past that step's own grant by the
 pass the row held. Core schedules, cancels and retires such a request as any
-other between its steps, and a row that passes more steps than declared, or
-consumes nothing without reporting a pass, breaks the progress contract. What
+other between its steps. In [mixed batches](#mixed-token-work-batches) a row
+that holds a pass is in every step and takes only the token work the others
+leave: its span was granted when the pass began, so the prefills beside it begin
+their passes meanwhile and the model can work on several together. A row that
+passes more steps than declared, or consumes nothing without reporting a pass,
+breaks the progress contract. What
 a pass is made of (layers, weights, where they live) is the model's alone.
 
 **Decode passes.** A model that computes several output tokens together over

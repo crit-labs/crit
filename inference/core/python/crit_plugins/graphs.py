@@ -89,6 +89,7 @@ class Capturing:
         from .program import rehearsing
         device, backend, pool = self.device, self.backend, self.pool(label)
         self.raised.pop(label, None)
+        backend.room(device)
         with backend.capturing(device) as taken:
             if self.at_once:
                 held = backend.kept(device, pool)
@@ -177,6 +178,10 @@ class CudaCapture:
     def free(self, device):
         return memory_of(device).free()
 
+    def room(self, device):
+        """Makes the room a load keeps for its captures (crit_plugins.memory: load_room)."""
+        memory_of(device).load_room()
+
     @contextmanager
     def capturing(self, device):
         """The capture stream as the current one, forked after the caller's and joined to it at the end, the device
@@ -251,6 +256,9 @@ class EagerCapture:
 
     def free(self, device):
         return self.free_bytes
+
+    def room(self, device):
+        pass
 
     @contextmanager
     def capturing(self, device):

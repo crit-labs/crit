@@ -31,6 +31,11 @@ class FactsTests(PluginTestCase):
         kv.pool(["draft"], KV_HEADS, HEAD_DIM, 30, self.device(), "bf16", page=8, value_dim=4)
         self.assertEqual(kv.facts()["kv_bytes_per_token"], 2 * 32 + (32 + 16))
 
+    def test_a_row_every_few_positions_counts_its_share_of_one(self):
+        kv = self.assembly(page=16)["kv_cache"]
+        kv.pool(LAYERS, 1, HEAD_DIM, 64, self.device(), "bf16", value_dim=0, stride=4)
+        self.assertEqual(kv.facts()["kv_bytes_per_token"], 2 * HEAD_DIM * 2 // 4)
+
     def test_the_count_is_the_pages_bytes_over_their_tokens(self):
         for dtype in ("bf16", "fp8", "int8"):
             with self.subTest(dtype=dtype):

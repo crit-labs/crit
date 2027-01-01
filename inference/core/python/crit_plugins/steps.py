@@ -9,7 +9,9 @@ chunks its prompts asks the engine's budget for a chunk's rows instead of sizing
     rows = budget.rows(position)        # the rows a prompt chunk that starts at `position` may take
     budget.ran(rows, position)          # in step(): this step ran such a chunk (each prompt chunk of the step)
 
-Core's step engine times every step that ran prompt rows and tells the budgets (Steps.observe). The model's
+Core's step engine times every step that ran prompt rows and tells the budgets (Steps.observe): on a GPU by two events
+on its stream around the step's work, since a step returns with its work queued and the host's clock would put what a
+prompt's earlier chunks still had to do in the step that waits for them. The model's
 calibration at load (`prior`: {c, a, b}, three timed steps on zeroed KV) gives the form
 
     seconds = c + a * rows + b * rows * (position + rows)
@@ -38,6 +40,9 @@ that growth carried on to depths not run yet), and shortened until it fits. A re
 an engine whose chunk boundaries change its rows' bits takes the shorter span too, and the facts count it
 (`guarded`).
 """
+import time
+from collections import deque
+
 # The step contract a model plugin states in its info ("step_contract"): 3, Core decides the engine's lanes, its
 # waiting places, the prompt spans' bound, the activation reserve planned before Core measures its step arena and
 # when cached device memory goes back (Steps; docs/PLUGINS.md#step-settings); the model plugin declares what it can
@@ -53,7 +58,7 @@ ACTIVATIONS = 768 << 20   # the device bytes planned for a step's activations be
 QUANTUM = 32           # spans are multiples of this many rows: few distinct shapes, the attention reader's tiles, the
                        # recurrence kernels' chunks (a prompt cut there keeps its rows' bits)
 GRACE = 1.0            # the cancel grace in seconds, which crit serve's cancellation uses: a prompt step ends inside it
-CHUNK = 512            # the prefill chunk where a longer one is not for Core to choose (Steps.chunk's `least`)
+CHUNK = 512            # the shortest prefill chunk Core chooses
 CHUNKS = (512, 1024, 2048, 4096)   # the prefill chunks Core chooses among (chosen_chunk)
 CHUNK_HELD = 256 << 20   # the most device bytes the rows of a chunk past CHUNK take in pools that hold a chunk for every
                        # sequence (sliding windows' rings), whether or not a prompt runs
@@ -62,6 +67,9 @@ STALL = 0.3 * GRACE    # the most seconds the calibration may give a chosen chun
                        # a reply decoding beside a long prompt, waits for
 CHUNK_SHARE = 1 / 24   # the most of the device's memory a chosen chunk's step takes, and
 CHUNK_ROOM = 1 / 4     # of what is free once the model and its pools are made (captured chunks hold as much again)
+PASS_TOKENS = 8192     # the prompt a layer-by-layer pass is timed on, chunk by chunk (passed_chunks)
+PASS_GAIN = 1.1        # a pass takes a longer chunk that computes it at least this much faster and
+PASS_SHARE = 1 / 48    # whose temporaries add at most this share of the device's memory: the experts' cache gives them
 SECONDS = 0.75 * GRACE   # the default bound of a prompt step: a quarter of the grace for what the fit does not see
 BUCKET = 8192          # the depth a ratio holds for: positions [k * BUCKET, (k + 1) * BUCKET)
 FOLLOW = 0.5           # a faster step's share of its depth's ratio: half the latest step, half what was learned
@@ -204,13 +212,18 @@ class StepBudget:
         if int(rows) > 0:
             self._step.append((int(rows), int(position), self.units if units is None else max(1, int(units))))
 
-    def observe(self, seconds):
-        """Core: the step in flight took `seconds`. Where the budget adapts, the ratio of its deepest chunk's depth
+    def taken(self):
+        """The chunks the step in flight ran, for the observe() that tells what it took."""
+        chunks, self._step = self._step, []
+        return chunks
+
+    def observe(self, seconds, chunks=None):
+        """Core: the step in flight (or the one that ran `chunks`, taken() then) took `seconds`. Where the budget adapts, the ratio of its deepest chunk's depth
         moves toward what the step took over what the form predicted for its chunks, and the spans are sized again;
         a step past the bound is counted either way. A step of short chunks alone (a prompt's last tokens, under half
         its depth's span) teaches no ratio, to the spans or to the guard: what it takes beside its rows (an allocation,
         a path's first run) is many times its form and says nothing of a whole chunk's."""
-        chunks, self._step = self._step, []
+        chunks = self.taken() if chunks is None else chunks
         if not chunks:
             return
         self.observed += 1
@@ -323,6 +336,47 @@ def chosen_chunk(costs, most, memory=None, room=None):
     return max(fits, default=chunks[0])
 
 
+def clocked(run):
+    """The seconds run() took by the host's clock: a model times the work it waits for at its end here (a pass)."""
+    started = time.perf_counter()
+    run()
+    return time.perf_counter() - started
+
+
+def passed_chunks(costs, run, tokens, most, memory=None):
+    """[[chunk, seconds, unit seconds], ...]: a pass of `tokens` prompt tokens timed at CHUNK rows a chunk and at each
+    longer one of CHUNKS the device has room for (chosen_pass takes one). A pass runs a span layer by layer where a prompt brings the
+    layers' experts to the device, once for all its chunks, so no step's costs (fit) tell what a longer chunk saves:
+    run(chunk, tokens) runs the pass and gives its seconds and the longest a chunk took through a layer, which is what a
+    cancel waits for. A longer chunk's temporaries (costs' bytes) take at most CHUNK_SHARE of the device's `memory` bytes
+    and PASS_SHARE beyond the chunk before it: the step arena holds them for good, and the experts' cache is the smaller
+    for it."""
+    held = bytes_of(costs)
+    taken = lambda chunk: held["fixed"] + held["row"] * chunk   # noqa: E731
+    chunks = [c for c in CHUNKS if c <= min(most, tokens)] or [int(min(most, tokens))]
+    found = [[chunks[0], *run(chunks[0], tokens)]]
+    for chunk in chunks[1:]:
+        before = found[-1][0]
+        if memory is not None and (taken(chunk) > CHUNK_SHARE * memory
+                                   or taken(chunk) - taken(before) > PASS_SHARE * memory):
+            break
+        found.append([chunk, *run(chunk, tokens)])
+    return found
+
+
+def chosen_pass(costs, passes):
+    """The prefill chunk of a model whose prompts run layer by layer, from its timed passes (passed_chunks): the longest
+    that computes the pass PASS_GAIN times as fast as the one taken before it, a layer of it within STALL. What a pass
+    computes is its seconds less a step's fixed ones (costs' c: bringing the layers' experts to the device, which every
+    chunk length pays once a pass and a long prompt's many chunks share), so a gain does not hide behind them."""
+    computed = lambda seconds: max(seconds - costs["c"], 0.05 * seconds)   # noqa: E731
+    taken, best = passes[0][0], computed(passes[0][1])
+    for chunk, seconds, unit in passes[1:]:
+        if unit <= STALL and computed(seconds) * PASS_GAIN <= best:
+            taken, best = chunk, computed(seconds)
+    return taken
+
+
 class Steps:
     """An engine's step plan (LoadContext.steps): what Core decides of the engine's steps, which its model plugin
     follows (CONTRACT; docs/PLUGINS.md#step-settings), and its prompt-step budgets, which the model's factory makes and
@@ -335,8 +389,11 @@ class Steps:
     activations() is what it plans for activations before Core measures the step arena; release() hands back
     torch's cached memory where free memory is below what the next step needs (threshold())."""
 
-    def __init__(self, max_concurrent_requests=None, release_below=None, memory=None):
+    def __init__(self, max_concurrent_requests=None, release_below=None, memory=None, device=None):
         self.budgets = []
+        self.device = device     # the engine's: a GPU's steps are timed there (begin_step), others by the host's clock
+        self._begun = None       # the event before the step in flight's work
+        self._timing = deque()   # the steps whose work may still run: (begun, ended, [(budget, its chunks)])
         self.most = {}   # the model plugin's manifest's `steps`: {"lanes": n, "pending": n}, the most it takes
         self.cap = None if max_concurrent_requests is None else int(max_concurrent_requests)
         # The configuration's release_below_mib in bytes (0: never release), None: Core's threshold (threshold()).
@@ -373,8 +430,8 @@ class Steps:
     def chunk(self, bound=None, least=False, held=0):
         """The longest prefill chunk the model sizes its pools for: the configuration's bound where it names one, else
         (None or CORE) the longest Core may choose, which calibrated(chosen=True) then settles for the device and model.
-        least: a longer chunk is not worth its memory here (experts kept off the device: the step arena is taken from
-        their cache), so CHUNK. held: the bytes the model's pools hold for each row of a chunk whether or not a prompt runs
+        least: CHUNK (a package's model plugin from before passes were timed asks it where experts are off the
+        device). held: the bytes the model's pools hold for each row of a chunk whether or not a prompt runs
         (a sliding window's ring holds a chunk for every sequence): the longest whose rows past CHUNK hold at most
         CHUNK_HELD."""
         if bound is not None and int(bound) != CORE:
@@ -411,7 +468,7 @@ class Steps:
         return None
 
     def calibrated(self, plugin, chunk, *, key, measure, seconds=None, room=None, deepest=0, units=1,
-                   adaptive=True, chosen=False, memory=None):
+                   adaptive=True, chosen=False, memory=None, passes=None):
         """The prompt-step budget of a model plugin's chunks, calibrated by Core: measure() runs its three timed
         prompt steps ({"timings": [[rows, position, seconds], ...], "peaks": [[rows, bytes], ...]}, a short and a full
         chunk at position 0 and a full chunk at `deepest`), settled as the plugin's decision "spans" (recorded like
@@ -419,17 +476,35 @@ class Steps:
         its bound seconds(seconds), its rows a row's measured bytes within `room`. chosen: `chunk` is the most the
         model takes and Core chooses the prefill chunk from the costs (chosen_chunk, the device's `memory` bytes), in
         the same decision: the choice's "chunk", so a recorded one is replayed whatever is free then. The model
-        follows the budget's chunk."""
+        follows the budget's chunk. passes: (run, tokens) of a model whose prompts run layer by layer: the
+        chunk is chosen from timed passes instead (passed_chunks, chosen_pass); the measurement's "passes" keeps them."""
         from . import decisions
+        fitted = lambda found: fit({(r, p): s for r, p, s in found["timings"]},   # noqa: E731
+                                   {r: b for r, b in found["peaks"]})
+
+        def measured():
+            found = measure()
+            if chosen and passes is not None:
+                found = {**found, "passes": passed_chunks(fitted(found), *passes, chunk, memory)}
+            return found
 
         def decide(found):
-            costs = fit({(r, p): s for r, p, s in found["timings"]}, {r: b for r, b in found["peaks"]})
-            return {**costs, "chunk": chosen_chunk(costs, chunk, memory, room)} if chosen else costs
+            costs = fitted(found)
+            if not chosen:
+                return costs
+            return {**costs, "chunk": chosen_pass(costs, found["passes"]) if "passes" in found
+                    else chosen_chunk(costs, chunk, memory, room)}
+        most = dict(getattr(self.memory, "most", None) or {})
         if chosen:   # a pinned chunk's record holds no choice of one
             key = {**key, "chosen": True}
-        costs = decisions.settle(plugin, "spans", key=key, measure=measure, decide=decide)
+        costs = decisions.settle(plugin, "spans", key=key, measure=measured, decide=decide)
         if chosen:
             chunk = int(costs["chunk"])
+            if most or getattr(self.memory, "most", None):   # the steps of chunks not taken do not size the arena
+                held = bytes_of(costs)
+                self.memory.most.clear()
+                self.memory.most.update(most)
+                self.memory.most["prompt"] = max(most.get("prompt", 0), int(held["fixed"] + held["row"] * chunk))
         return self.budget(chunk, prior=costs, seconds=self.seconds(seconds), room=room, deepest=deepest,
                            units=units, adaptive=adaptive, **bytes_of(costs))
 
@@ -443,9 +518,40 @@ class Steps:
         self.budgets.append(made)
         return made
 
+    def begin_step(self, prompt_tokens, score=False):
+        """Core, before every step (a step frame): a prompt step's work on a GPU starts here."""
+        self._begun = None
+        if self._timing:
+            self._settle()
+        if prompt_tokens and not score and self.budgets and str(self.device).startswith("cuda"):
+            self._begun = self._event()
+
     def observe(self, seconds):
-        for budget in self.budgets:
-            budget.observe(seconds)
+        """Core: the step that just returned took `seconds` by the host's clock, which tells the budgets what a step
+        took where no GPU timed it; else they hear the seconds between its two events once its work is done, at a later
+        step where the prompt's chunks queue."""
+        begun, self._begun = self._begun, None
+        ran = [(budget, chunks) for budget in self.budgets if (chunks := budget.taken())]
+        if begun is None:
+            for budget, chunks in ran:
+                budget.observe(seconds, chunks)
+        elif ran:
+            self._timing.append((begun, self._event(), ran))
+            self._settle()
+
+    def _event(self):
+        """An event recorded on the engine's current stream."""
+        import torch
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(torch.cuda.current_stream(self.device))
+        return event
+
+    def _settle(self):
+        """Tells the budgets of the timed steps whose work is done, in their order."""
+        while self._timing and self._timing[0][1].query():
+            begun, ended, ran = self._timing.popleft()
+            for budget, chunks in ran:
+                budget.observe(begun.elapsed_time(ended) / 1e3, chunks)
 
     def largest(self):
         """The most rows a prompt step of the engine runs: its budgets' longest chunk (0 without a budget). Core's

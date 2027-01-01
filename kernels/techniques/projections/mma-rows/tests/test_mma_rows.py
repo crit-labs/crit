@@ -26,13 +26,15 @@ INPUT_SCALE = 300.0
 FORMATS = [("nvfp4", "bf16", False), ("nvfp4", "bf16", True), ("nvfp4", "nvfp4", True), ("fp8", "bf16", False),
            ("fp8", "fp8_rows", False), ("mxfp8", "bf16", False), ("bf16", "bf16", False)]
 CODES = [kind for kind, there in ((("fp8", "fp8_mma", False), mr.fp8_mma(dev)),
-                                  (("nvfp4", "nvfp4_mma", True), mr.fp4_mma(dev))) if there]
+                                  (("nvfp4", "nvfp4_mma", True), mr.fp4_mma(dev)),
+                                  (("nvfp4", "nvfp4_pair", True), mr.pair_mma("nvfp4", dev)),
+                                  (("fp8", "fp8_pair", False), mr.pair_mma("fp8", dev))) if there]
 KINDS = FORMATS + CODES
 QUANTIZING = [kind for kind in KINDS if kind[1] != "bf16"]
 # Every way a tuning runs a call (TILE, HOIST, READS, COLS), one build; index 0 is the defaults, whose values are rules.
 # LINES: activations read a cache line a quad, which 16-bit rows have; the last, LONG: the prompt tile for every call of
 # more than 16 rows, which W8A8 rows on the FP8 MMA do not have.
-STRUCTURES = {"fp8_mma": "fp8-tile", "nvfp4_mma": "fp4-tile"}
+STRUCTURES = {"fp8_mma": "fp8-tile", **dict.fromkeys(mr.CODE_STEPS, "fp4-tile")}
 KNOBS = [{"TILE": 16, "HOIST": 1, "READS": 1, "COLS": 1}, {"TILE": 128, "HOIST": 2, "READS": 1, "COLS": 2},
          {"TILE": 64, "HOIST": 2, "READS": 2, "COLS": 1}, {"TILE": 32, "HOIST": 1, "READS": 2, "COLS": 2}, {"HOIST": 4}]
 LINES = [{"TILE": 32, "HOIST": 2, "READS": 3, "COLS": 1}, {"TILE": 16, "HOIST": 1, "READS": 3, "COLS": 2}]
@@ -151,7 +153,7 @@ def same(got, want):
 
 
 def steps_of(weights, acts, k):
-    return math.ceil(k / {"fp8_mma": mr.FP8_STEP, "nvfp4_mma": mr.FP4_STEP}.get(acts, mr.VALUES[weights]))
+    return math.ceil(k / {"fp8_mma": mr.FP8_STEP, **mr.CODE_STEPS}.get(acts, mr.VALUES[weights]))
 
 
 # The quantizers as torch writes a prompt's (a division by a Python constant is a product with its FP32 reciprocal).
@@ -186,8 +188,32 @@ def nvfp4_values(x, input_scale):
     return values.view(t, k).to(torch.bfloat16)
 
 
+def pair_rows(x, acts):
+    """A pair's two quantized rows, as FP64 values (mma_rows.h): a row under its own scale, and its error again."""
+    x = x.float()
+    if acts == "fp8_pair":
+        first, scale = fp8_rows(x)
+        left = (x / scale[:, None] - first.float()) * 16.0
+        rows = first.double(), left.to(torch.float8_e4m3fn).double() / 16.0
+        return [row * scale.double()[:, None] for row in rows]
+    scale = (x.abs().amax(dim=-1) * torch.tensor(1 / 2688, dtype=torch.float32)).clamp(min=1e-30)
+    left, unit, rows = x.view(x.shape[0], -1, 16), scale[:, None, None], []   # left: in units of `unit`
+    for _ in range(2):
+        largest = left.abs().amax(dim=-1, keepdim=True) * (1 / unit)
+        block = (largest * torch.tensor(1 / 6, dtype=torch.float32)).clamp(max=448.0).to(torch.float8_e4m3fn).float()
+        ratio = torch.where(block > 0, left / (block * unit).clamp(min=1e-38), torch.zeros_like(left))
+        magnitude = ratio.abs().clamp(max=6.0)
+        code = torch.bucketize(magnitude, BOUNDS.to(x.device)) + torch.isin(magnitude, TIES.to(x.device)).long()
+        value = E2M1[:8].float().to(x.device)[code] * ratio.sign()
+        rows.append((value * block).double().view(x.shape) * scale.double()[:, None])
+        left, unit = (ratio - value) * block, torch.ones_like(unit)
+    return rows
+
+
 def multiplied(x, acts):
     """The values a call multiplies, in FP64."""
+    if acts in mr.PAIRS.values():
+        return sum(pair_rows(x, acts))
     if acts in mr.QUANTIZED:
         q, scale = fp8_rows(x)
         return q.double() * scale.double()[:, None]
@@ -207,8 +233,8 @@ def quantized_rows(x, acts):
 def test_every_kind_multiplies_the_stored_values(kind, shape):
     weights, acts, blocked = kind
     n, k = shape
-    if acts == "nvfp4_mma" and k % mr.FP4_STEP:
-        pytest.skip("K a multiple of 128")
+    if k % mr.CODE_STEPS.get(acts, 1):
+        pytest.skip(f"K a multiple of {mr.CODE_STEPS[acts]}")
     stored, values = matrix(weights, n, k, blocked)
     steps = steps_of(weights, acts, k)
     for rows in (1, 7, 16, 64):
@@ -272,6 +298,14 @@ def test_a_sum_is_its_splits_chains_added_in_order(kind):
         x, more = activations(9, k), {}
         if acts in mr.QUANTIZED:
             x, more = quantized_rows(x, acts)[0], {"act_scale": torch.ones(9, device=dev)}
+        elif acts in mr.PAIRS.values():
+            # One row scale for a row and its parts, a power of two, and rows whose first quantized row is all of them:
+            # the second is zero, and the output the first one's sum.
+            top = 7.0 if acts == "fp8_pair" else 5.25
+            x = x.clamp(-top, top)
+            x[:, ::mr.CODE_STEPS[acts]] = top
+            x = pair_rows(x, acts)[0].to(torch.bfloat16)
+            assert not pair_rows(x, acts)[1].any()
         steps = steps_of(weights, acts, k)
         step, splits = k // steps, min(splits, steps)
 
@@ -301,7 +335,7 @@ def test_an_older_plugin_s_call_gives_the_same_bits():
     for weights, acts, blocked in (kind for kind in KINDS if kind[1] != "fp8_mma"):
         n, k = 1000, 2048
         stored, _ = matrix(weights, n, k, blocked)
-        instruction = "nvfp4_mma" if acts == "nvfp4_mma" else "bf16"
+        instruction = acts if acts in mr.CODE_STEPS else "bf16"
         groups, warps, splits = mr.plan(n, k, weights, dev, acts=instruction)
         assert splits == mr.order_splits(n, k, weights, instruction)
         w, scales, row_scale = stored
@@ -524,7 +558,9 @@ def test_the_sums_order_is_the_matrixs_alone():
             ("int4_zp", "bf16", 4096, 11008, 8)):
         assert mr.order_splits(n, k, weights, acts) == splits, (weights, acts, n, k)
         assert splits <= steps_of(weights, acts, k)
-    for refused in ((100, 200, "nvfp4", "bf16"), (64, 96, "nvfp4", "nvfp4_mma"), (64, 256, "nvfp4", "fp8_mma"),
+    for refused in ((64, 96, "nvfp4", "nvfp4_pair"), (64, 96, "fp8", "fp8_pair"), (64, 256, "fp8", "nvfp4_pair"),
+                    (64, 256, "nvfp4", "fp8_pair"), (100, 200, "nvfp4", "bf16"), (64, 96, "nvfp4", "nvfp4_mma"),
+                    (64, 256, "nvfp4", "fp8_mma"),
                     (64, 256, "fp8", "nvfp4_mma"), (64, 256, "int8", "bf16")):
         with pytest.raises(ValueError):
             mr.order_splits(*refused)

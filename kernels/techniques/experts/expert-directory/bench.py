@@ -72,7 +72,7 @@ class Fill:
 
     def shapes(self, model):
         hidden = model.get("hidden_size")
-        intermediate = model.get("moe_intermediate_size", "expert_intermediate_size")
+        intermediate = model.expert_width()
         if not hidden or not intermediate:
             return []
         return [{"bundle": bundle_bytes(int(hidden), int(intermediate))}]

@@ -125,7 +125,7 @@
       ]
     },
     "mm-split": {
-      "what": "mm with K split over SPLIT programs a tile (each K range in BLOCK_K steps), the FP32 partials added in split order by a second pass and rounded once: more programs for narrow matrices at a few rows; NOT row invariant (the split, and so a row's sums, may follow the row count); deterministic",
+      "what": "mm with K split over SPLIT programs a tile (each K range in BLOCK_K steps), the FP32 partials added in split order by a second pass and rounded once: more programs for narrow matrices at a few rows; one split a matrix shape whatever the row count, so a row keeps its bits as the call grows; deterministic",
       "call": "mm_split",
       "rows": [
         1,
@@ -174,7 +174,8 @@
             128
           ],
           "default": 64,
-          "what": "the K loop's step"
+          "order": true,
+          "what": "the K loop's step (the splits end on a multiple of it)"
         },
         "WARPS": {
           "values": [
@@ -205,6 +206,7 @@
             4
           ],
           "default": 0,
+          "order": true,
           "what": "programs K is split over (0: as many, up to 4 and at least 1,024 values of K each, as bring the 128 x 128 tiles of 1,024 rows to 170 multiprocessors, and at least one for each 8,192 values of K, the same split at every row count)"
         }
       },
@@ -366,7 +368,7 @@
       "bench": "bench.py:CudaMm"
     },
     "cuda-mm-split": {
-      "what": "cuda-mm with K split over SPLIT CTAs a tile (each K range in BK steps), the FP32 partials added in split order by a second pass and rounded once: more CTAs for narrow matrices at a few rows; NOT row invariant (the split may follow the row count); deterministic",
+      "what": "cuda-mm with K split over SPLIT CTAs a tile (each K range in BK steps), the FP32 partials added in split order by a second pass and rounded once: more CTAs for narrow matrices at a few rows; one split a matrix shape whatever the row count, so a row keeps its bits as the call grows; deterministic",
       "call": "mm_cuda_split",
       "rows": [
         1,
@@ -466,6 +468,7 @@
             4
           ],
           "default": 0,
+          "order": true,
           "what": "CTAs K is split over a tile (0: as many, up to 4 and at least 1,024 values of K each, as bring the 128 x 128 tiles of 1,024 rows to 170 multiprocessors, and at least one for each 8,192 values of K, the same split at every row count)"
         }
       },

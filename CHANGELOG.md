@@ -9,6 +9,268 @@ with versions following [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.37.0] - 2027-01-01
+
+### Overview
+
+crit 0.37.0 reads long prompts faster. On an RTX 5090 a 199,000-token prompt of Qwen3.8-27B has its first token after 147 to
+149 s instead of 192 to 195 in an engine with exact prompt rows, and after 121 to 125 with the new pairs of quantized rows.
+In quality mode speed, attention over the stored FP8 pages takes it from 86 to 88 s down to 50 to 53. Another question about
+the same long document starts after 0.45 s instead of 40, now also in models with recurrent states.
+
+Models larger than the GPU run faster. Core picks the prompt chunk of an engine whose experts are in host memory by timing
+it, several requests' prompts share each copy of the experts, and such an engine drafts only where that pays. NemoChonk-Nano
+reads a 28,000-token prompt at about 5,600 tok/s instead of 2,800, and Hy4.1-flash decodes at 25.4 tok/s instead of 19.2 with
+its drafter. Checkpoints that store their experts in several formats load.
+
+Builds repeat less and say more. An Eval that does not certify carries the fixed texts' scores of an unchanged engine, a
+finished build has to say which of its defaults it never tested, and a kernel sweep's table changes speed alone. The
+preflight takes GGUF files. The README's case studies are the rebuilt engines, but for NemoChonk-Nano's, which
+keeps its first build.
+
+After the update, build Core's step library again (`crit core build`, which needs neither git nor a network now). `crit run
+... stop` refuses a finished build without its `untested` reasons (`stop --draft` writes the skeleton). NVFP4 experts without
+input scales read prompts on 16-bit activations, slower and closer to the reference, and a GGUF engine's expert store is
+built again at its next start. crit 0.37.0 ships with crit-eval 0.10.7.
+
+### Added
+
+- expert-offload takes a checkpoint whose layers' experts are stored in several formats (`experts:mixed`: `begin(...,
+  "mixed", ..., formats={layer: format})`), and MXFP8 experts as stored (`experts:mxfp8`). Each layer keeps its own
+  format, on the device and in the cache.
+- A build says what it leaves open before it finishes. crit lists every default of the engine that no ablation and no
+  evaluated candidate of the run tested, the faster summation orders a kernel sweep wrote apart, and what limits the speed
+  by the newest Eval. `crit run ... stop --draft` writes the stop record's skeleton with them, `stop` refuses a finished
+  build that does not say why each plugin's were left (`untested`), and `show` keeps both lists (`state.left_open`).
+- `crit run ... recon` names the NVFP4 matrices a checkpoint stores without input scales, so not calibrated for 4-bit
+  activations, before anything is built (`gathered.activation_calibration`).
+- model-template's option `kv` takes `int8`: KV pages of INT8 codes with an FP32 scale per position and KV head, which
+  the attention kernels already read. They are as large as `fp8:row`'s and round normally distributed rows about a
+  quarter as much. `auto` does not choose them.
+- The norms slot's `relu_square` takes a `cap` (relu(cap tanh(x / cap))^2) and its `stream_add` a `keep`, a factor on
+  each stream before the row is added, each in one launch.
+- expert-offload takes a layer's routes before its rows are ready (`experts:ahead`, `route_ahead(layer, ids)`): a model
+  that routes on an earlier row has the layer's missing experts copied beside the work between the two. The slots and
+  the bits are those of the layer routed at its rows.
+- The prompts of an engine on gguf-projections or projections-dense run as captured graphs where its other plugins do
+  (`prompts:projections`).
+- Where a prompt's prefix parts from the whole prompt on the cut model, the preflight asks again with exact prompt rows
+  and reports the item skipped where those match: rounding, which a cut model's near-tied choices amplify. The whole
+  model's serving check judges it as before.
+- Eval's in-process adapter ends reasoning at a budget (`thinking_tokens`), as `crit serve` does, and names the reply
+  without it: retrieval judges a model that always thinks on its answer there too.
+- The preflight (`crit run ... preflight`) takes a GGUF: its first blocks up to one of every kind, with the metadata
+  cut to match. A checkpoint with several n-gram layers keeps the first one instead of every layer up to the last.
+- `crit_core.model.gguf.header` writes a GGUF's header, metadata and tensor table.
+- An Eval that does not certify carries the fixed texts' scores of an earlier Eval of the same engine instead of scoring
+  them again ([carried scores](docs/RUN_RECORDS.md#reusable-measurements)). Any change of the engine, of crit, of
+  crit-eval or of what they run on scores every text; certified Evals always do. `--fresh` turns it off. Needs the
+  crit-eval that carries them.
+- Pairs: `activations: nvfp4_pair` and `fp8_activations: fp8_pair` of quantized-projections multiply each activation row as
+  the sum of two quantized rows, the second the first's error, on the FP4 and FP8 tensor cores (mma-rows, the sm_120
+  family). Prompts and decode keep the same bits. On an RTX 5090 an exact-prompt engine of Qwen3.8-27B has the first token
+  of a 32,768-token prompt after 9.7 s instead of 15.1, and of a 199,000-token one after 121 to 125 s instead of 143. Over
+  40 texts the mean KL against the reference is 0.0216 instead of 0.0201 (p99 0.202, 0.185). Decode steps take about 2 %
+  longer, drafted ones up to 5 %. Off by default. The engine facts and a plan's `prompt_activations` call it `pair`.
+- `prompt_precision: fp8x1-fp8`: `fp8-fp8` with each query as one FP8 term instead of two, a third fewer products, for
+  quality mode speed. On an RTX 5090 a 199,000-token prompt of Qwen3.8-27B has its first token after 39 to 40 s instead
+  of 48 to 50 on a card that is not yet hot; a whole engine package with it took 45.6 s for a 200,000-token prompt on a
+  hot one (82 C, one run), the package before it 52.7. Over the same 40 chat texts the mean KL against the checkpoint's
+  exact scores is 0.129 instead of 0.123. Off by default.
+- The prompt cache reuses a long document for another question about it in models with recurrent states (Qwen3.8, Qwen4).
+  Such states resume only where a copy was kept, and that was the prompt's end and 8 tokens before it, so a question of
+  another wording prefilled the whole document again. model-template's option `prompt_marks` (4) keeps more places,
+  further apart with their distance from the end, and one where two prompts part; the state pool grows by the states they
+  take, and a load without memory for them keeps fewer. A prompt that resumes from a kept one also holds that
+  one's places before it. On an RTX 5090, Qwen3.8-27B answers another question about a 190,000-token document after 0.45 s
+  instead of 40. `prompt_marks: 2` is as before.
+- row-ops has three more calls, each one launch: `tap_join`, `gated_step` and `capped_add`. Block drafters and relative
+  attention (Inkling 2) run on them where they took several operations a step.
+
+### Changed
+
+- A chat turn of a few tokens no longer pays a second prompt step for the prompt cache's place 8 tokens before its end.
+  The cut is made where the turn computes 256 tokens or more after the place it resumed from; it was made for every prompt
+  of 256 tokens or more, however much of it was cached. On a hybrid model whose prompts run eager (Qwen4-35B-A3B, RTX 5090)
+  turns of 40 tokens start in 38 ms instead of 54 over 600 cached tokens, and in 46 instead of 62 over 3,000; turns of 300
+  and more are as before.
+- Core chooses the prefill chunk of an engine whose experts are kept off the device too, where it was always 512 tokens:
+  it times a pass of 8,192 prompt tokens at each length the step arena has room for and takes the longest that computes it
+  at least a tenth faster than the last one taken (`crit_plugins.steps.chosen_pass`). NemoChonk on an RTX 5090 takes 4,096
+  tokens and reads a 28,000-token prompt at about 5,600 tok/s where 512 read it at 2,800; its longer steps take 0.7 GB of
+  device memory, and it decodes about 3 % slower. `prefill_chunk: 512` keeps the old size.
+- NVFP4 experts the checkpoint stores without input scales read prompts on 16-bit activations in quality mode speed,
+  not on 4-bit ones at each route's own scale: nothing calibrated them for those, and both weight-only models judged
+  with them went past the speed budget (NemoChonk-Nano 113 %, Inkling-2-Mini 115 %). `prompt_arithmetic: fp4-row` of
+  grouped-experts and expert-offload asks for them, about 1.6 times the prompt rate. An engine that names nothing
+  reads such prompts slower and closer to the reference.
+- `crit kernels sweep` leaves every knob that changes a summation order at its default, so its table changes speed
+  alone. Where another order is faster it says which knobs and how much they save, and writes the table that takes them
+  to `orders/<ID>.json`, to be tried as a change of its own. Such a knob changed Inkling-2-Mini's results unnoticed.
+- sparse-indexer: the Triton select's second launch reads the picks of the slices a token fills, not of its store's
+  whole room, and a slice of k scores or fewer takes them all without a digit pass. The same picks; a select of 2,048
+  among a 200,000-position room takes 50 us instead of 102 to 124 for a text of up to 30,000 positions.
+- NemoChonk-Nano's decode steps are shorter: the experts of a layer are routed before the mixer it follows, and the
+  clamped MLP's activation and the streams' writes take one launch each. On an RTX 5090 with the experts in host memory
+  the preview checkpoint decodes 109 tok/s without a drafter instead of 97 (13 % in paired rounds).
+- recurrent-scans' `pool-delta-pipe` stages a long row's tokens in windows of 8, each while the one before it runs, instead
+  of loading every token past the first 8 a lane at a time. No bit changes. On an RTX 5090 a prompt row of 1,024 tokens
+  through one layer of 16 key and 48 value heads of 128 takes 0.69 ms instead of 0.94, one of 64 tokens 55 us instead of
+  70; decode rows take the same. Measured on the kernel alone, not in a whole engine.
+- Exact prompt rows (`prompt_reader: decode`, the `strict` setting's) are read faster in long contexts by the CUDA
+  attention tile (`reader: auto` or `cuda`): past 8,192 positions a chain of programs walks each tile's splits, so the
+  GPU stays full, and 256-wide heads over 8-bit pages keep their running outputs in registers. No bit changes. On an RTX
+  5090 one layer of Qwen3.8-27B reads 512 tokens at 198,464 positions in 20.9 ms instead of 32.0, and a 199,000-token
+  prompt of an exact-prompt engine of it has its first token after 147 to 149 s instead of 192 to 195.
+- `prompt_precision: fp8-fp8` serves 256-wide heads as well (Qwen3.8's), and its kernel is faster at every width: it
+  takes the block-scaled FP8 tensor cores where the GPU has them and splits a deep chunk's positions over the whole GPU.
+  On an RTX 5090 one layer of Qwen3.8-27B reads a 1,024-token chunk at 199,000 positions in 17.4 ms instead of the 16-bit
+  reader's 41.5, and 24 query and 8 KV heads of 128 read 2,048 tokens at 196,608 positions in 16.7 ms instead of 25.1. A
+  199,000-token prompt of Qwen3.8-27B has its first token after 50 to 53 s with it instead of 86 to 88. Over 40 chat texts
+  scored against the checkpoint's exact arithmetic the loss does not change measurably (-0.01 nats a token, 95 % -0.17 to
+  +0.15). The option stays off by default.
+- crit's wheel carries Core's C++ source (`crit/library/core`), and `crit core build` of an installed crit builds that.
+  It cloned the release's tag from GitHub before, without checking which commit it got. It needs neither git nor a
+  network now.
+- [Building a kernel's source](docs/TECHNIQUES.md#building-a-kernels-source) builds with an installed crit
+  (`crit kernels build`) instead of a checkout on `PYTHONPATH`.
+- Block-sparse attention in a model with recurrent layers (Qwen4) keeps its indexer's keys a row a block instead of a
+  row a position: a block's raw keys wait in a window beside the recurrent states until the block is complete
+  (`kv:stride`, a pool of one row every so many positions, in attention-state).
+  Qwen4-35B-A3B keeps 11,040 bytes a token of context instead of 12,960 (17 % more context in the same memory) and
+  decodes within 1 % of before. No token changes. A KV page (`page`) is a multiple of the block there.
+- The prompts of several requests go through the layers together where a prompt brings its experts to the GPU: each
+  layer's cross the link once for all of them instead of once a request, and Core keeps every prompt that is under way
+  in each step. Four 300-token prompts sent to Hy4.1-flash together have their first tokens after 5.1 to 5.8 s instead of
+  9.7 to 10.5, and the four requests give 27.7 tok/s in all instead of 22.6, prompts included. No token changes.
+- An engine that drafts while its experts are off the GPU now times its rounds and drafts only where that pays (model-template's
+  `width_policy`: `auto`, the new default: `load` over width 0 and the widest there, `fixed` elsewhere as before).
+  Hy4.1-flash, whose every draft fetches experts of its own, decodes at 25.4 tok/s instead of 19.2. It weighs both
+  ways by served rounds, each tried for 8 rounds and again from time to time (`crit_plugins.rounds.TRIALS`): the times
+  calibrated at load priced a drafting round of Qwen3.8-Flash-Next at four plain ones, where served text costs two, and
+  the engine never drafted.
+- A warm start's budget grows with what the start has to read: 30 seconds, and one more for each GiB of files past the
+  first 16. Engines whose experts fill host memory failed `crit run serve --check` for the reading alone (Hy4.1-flash
+  reads 63 GiB). The start's report says both (`load.start.budget_seconds`, `file_bytes`).
+- An expert cache in an elastic range is backed in pieces of up to 32 MiB, and every range is opened to the GPU a run at
+  a time: backing 20 GiB takes half a second instead of 5.4 (`memory.elastic(..., pieces=)`).
+- expert-offload keeps a GGUF's experts at their own layer's size, in host memory, in the store file and, where misses
+  go over the link, in slots of up to a few sizes on the GPU; each took the largest layer's room before. Hy4.1-flash
+  Q3_K_S holds 7,113 experts in the 20.4 GiB that held 5,828 and decodes at 27.8 tok/s instead of 25.9, from a store of
+  61 GB instead of 79. A store file from before is built again at the next start; one named by `store_path` is refused.
+- gguf-projections reads prompts with the decode rows' arithmetic in every exactness setting (`prompt` is `exact` by
+  default, and `auto` is gone). In the relaxed setting a prompt read in short pieces or from the cache scored apart from
+  the same prompt read whole, and `serve --check` failed on it. Short prompts read faster, chunks of 4,096 tokens about 5 %
+  slower; `prompt` `dequantize` keeps the old path.
+- Latent attention, hyper-connected streams and GLM-5-next's and Hy4.1-flash's own products give a prompt row the bits
+  of the same token decoded in every exactness setting, in a chunk of any length: they run in calls of one row count
+  (`crit_plugins.arithmetic.in_slabs`). Strict engines took them a row at a time: three layers of Hy4.1-flash read
+  4,096 tokens in 0.68 s instead of 2.34.
+- A recurrent layer's convolution reads a step's rows together instead of one after another, with the same bits.
+- Docs: the table of speed levers has the KV page type `int8`, `prompt_precision`, pairs and `prompt_marks`, and the lists
+  of model plugins have hy4-flash-model.
+- README: the Qwen3.8-Flash-Next case study is the rebuilt engine (`expert-cache-keep6-mtp3`), and what each of the engines
+  before it measured.
+- README: the showcase engine serves the rebuilt NemoChonk engine (119.4 tok/s). Its case study keeps the first build's
+  figures (85.5), since the rebuild also fixed crit for this model.
+- README: the Muse Glimmer case study is the rebuilt engine, with its side-by-side run against the earlier one. The Qwen4
+  case study shows the engine built from scratch beside the dated story of the one added to the earlier Muse Glimmer engine,
+  the llama.cpp comparison uses the new one, and the showcase table lists seven routes. docs/CASE_STUDIES.md gains
+  Inkling-2-Mini.
+
+### Fixed
+
+- The general corpus for residency profiles can be fetched again. Its code came from a dataset the Hugging Face rows API no
+  longer serves (404); it is functions in Python, JavaScript and Go to tune on, and Java and distant Python rows to check
+  on, from `code-search-net/code_search_net`.
+- `crit run plan` charges a block drafter's round its passes. A drafter that fills 15 drafts in one pass was charged 15,
+  so an engine could measure above its decode limit (325 tok/s against 284). Engines say how many drafts a pass yields
+  (`drafts_per_pass`, beside `draft_bytes_per_step`), which the library's block drafters do, and crit Eval charges by it
+  too. A drafter whose pass runs the target's own layers (SoloSpec) counts their bytes as well.
+- `crit run ... eval --baseline CANDIDATE` takes a packaged candidate without an Eval (one sealed on its checks): the
+  generality gate measures its package beside this one and needs no result of it. It was refused, so the first certified
+  Eval of a run whose baseline had none could not measure generality.
+- An engine whose projections answer prompt rows in FP16 (`fp16_acc` on weight-only NVFP4) loads over FP8 KV pages. The
+  attention's launches write in their rows' type, and an output buffer in the queries' type stopped them ("cuda launches
+  write out in q's dtype"). Queries of the other 16-bit type are read in the pages' and answered in their own.
+- `crit run ... plan` takes `prompt_activations` `{"nvfp4": "bf16"}` in speed where the checkpoint stores no NVFP4 input
+  scales outside its experts: an output head held in NVFP4 from 16 bits is weight only, and 16-bit activations are its
+  own. The rule refused what the relaxed default serves. Where a relaxed plan asks `stored` there, its record says the
+  head stays in FP8 (`inputs.head_activations`).
+- A kernel sweep's library comparison times every row count. It failed with an illegal memory access after the first one:
+  a captured library call kept a cuBLAS workspace that ending the row before it had freed.
+- `crit kernels sweep` no longer picks fixed-tile-gemm's number of K splits (`SPLIT`, and mm-split's `BLOCK_K`) by speed.
+  They change the order a row is summed in, so a table that changed them with the row count gave a prompt row other bits
+  than the same token decoded. The shipped table had one such shape (N 128, K 2816); it is swept again, one order for
+  every row count, and a test holds every shipped table to that.
+- `crit run ... plan` takes a candidate planned for long contexts from a parent whose Eval has none (a small one). The
+  forecast covers only what that Eval measured, so a gain measured at 100,000 tokens could not count and the plan was
+  refused; now the lever's `measured:PATH` change counts.
+- crit smoke tells rounding from a leaking mask by a test instead of by where a prefix's rows part. It scores the whole
+  prompt again with other tokens after the prefix, which moves the prefix's rows only where one sees them. One large
+  rounding difference on a prefix's last rows failed `causal_long` for a right engine with 4-bit prompt rows.
+  `causal_long` now passes rounding in exactness relaxed as `causal` does.
+- A checkpoint with NVFP4 experts in some layers and MXFP8 in others loads with expert-offload, the default: the load, and
+  so the preflight, stopped at "the experts were begun as nvfp4, not bf16". A checkpoint of MXFP8 experts alone stopped
+  there too.
+- Experts kept whole on the device by expert-offload take each layer's own bytes: a GGUF's narrower layers were padded to
+  the slot's size.
+- `crit run ... switch-check` compares a reply's reasoning too: a model that reasons first spent the check's 64 tokens
+  there, and three empty contents passed as the same reply.
+- An indexed attention's prompt chunk within its budget writes its blocks down (`crit_plugins.device.every_block`)
+  instead of ranking equal scores in PyTorch: a 2,048-token chunk of NemoChonk took 748 MiB of step memory instead of
+  430, more than the arena sized from the load's largest requests (`step_memory` failed).
+- model-template: the device plan prices a matrix `trunk_keep` keeps in 16 bits at 16 bits where the model's layer loop
+  names its role (NemoChonk's mixers, MLPs and latent projections). It was planned as FP8, and an engine that kept
+  NemoChonk's mixers was refused at load for memory beyond its plan.
+- The checkpoint view finds a hybrid decoder beside a vision tower: its layers count by the highest index stored. They
+  were counted by the layers in a row that hold one kind's norm, so a NemoChonk's quality reference looked for the
+  model in its vision encoder and stopped.
+- `crit plugins offload --trace` replays a NemoChonk's recorded routes: its draft layer, which the config states under
+  `mtp_config`, was not counted, and the trace was refused.
+- `eval --reuse` is refused where crit's or crit-eval's code, a library, the driver, a setting, an environment variable
+  or a file of the model changed since the kept Eval. Its key named only crit-eval's version, the package, the GPU, the
+  checkpoint and the options, so an Eval kept from before such a change was taken for this one's.
+- Core times a prompt step on the GPU, by its own work. By the host's clock a prompt's last step also took what the
+  steps before it still had queued, so the guard against the GPU watchdog cut later prompts' chunks: Qwen3.8-27B read the
+  end of a 199,000-token prompt in chunks of 416 tokens instead of 1,024. Its first token comes after 86 to 88 s instead of
+  107 to 118, with the same tokens.
+- An engine's start that only runs its load checks keeps what its plugins timed. It counted as one that built something,
+  so the first start at a second context size threw its timings away and the next one there could choose otherwise.
+- The preflight's package carries its plugins' timings, as a build's does, so its loads decide alike.
+- `decisions_alike` names every decision that parted; of one settled at several context sizes it named the last alone.
+- crit-core requires numpy, so `pip install crit` brings it. PyTorch does not, and without it every command that loads
+  PyTorch warned "Failed to initialize NumPy", and reading host tensors failed.
+- `crit core build` ends with what it left out and why, and without PyTorch with what to do. It named some of the pieces
+  in the middle of its output and left out the CUDA extensions that did not build.
+- The wheel carries `settings.example.toml`, which the setup guide says to copy, beside the guides
+  (`crit/library/guides`), and `crit mcp` serves it as `crit://settings.example.toml`.
+- Links in an installed crit's guides work: to another guide, or to the file on GitHub at the release's tag. Those to
+  technique pages, licenses, tests and code led to files that are not installed.
+- An engine that offloads experts keeps 2 GiB of the GPU free for its captures and first steps while it loads: the expert
+  cache gives slots back for them and takes the memory again once the engine serves. Windows holds 1.6 GiB more of a
+  32 GiB card once an engine has taken most of it, and Hy4.1-flash with its drafter ran out of memory as it loaded.
+- Requests that run together no longer change each other's last bits on a model with hyper-connected streams (GLM-5-next,
+  Hy4.1-flash): the streams' norm took torch's sum, whose order over a long row differs for a row alone. It is the
+  norms slot's now, in one launch instead of four operations.
+- The preflight sees the attention sinks a GGUF stores, under the names the model plugin's layout gives its parts.
+- Latent attention layers that attend a sliding window are counted as a window: a checkpoint's KV cache a token
+  (`kv_elements_per_token`) counted them as layers that grow with the context, and the window was sized as plain heads'.
+- The preflight's cut of a looped decoder (Inkling 2) loads: it renumbers the config's lists of sliding layers and of the
+  layer applications a checkpoint's own drafter reads, moves tensors the layout reads as a layer's with that layer, and
+  keeps the kept layers' rows of tensors that hold rows a looped layer. It also fills every slot the model plugin
+  requires, and makes a kept cut again where this crit would write another.
+- Experts whose width the config states only as `intermediate_size`, where every layer routes, load and are swept: the
+  width was taken from the experts' own key alone. `crit kernels sweep` also reads the shapes of experts stored as stacks.
+- The step arena counts the cache rows a drafter keeps of a long prompt, which a load's short warm requests do not show.
+- `crit kernels gates --controls` no longer fails at random: the planted control for repeated calls also failed a second
+  gate in 12 of 300 runs, where its sums cancelled to near zero. It adds positive terms now (0 of 300).
+- The preflight reports `drafts_accepted` skipped where a cut model keeps none of its drafts: it keeps them by chance. The
+  whole model's `crit run serve --check` still fails there.
+- An engine on the CPU keeps the decode rows its configuration asks for on a machine where crit's attention kernel also
+  builds: softmax-attention and partitioned-attention took the kernel's prompt reader, which only a GPU runs, and the
+  engine was refused.
+
 ## [0.36.0] - 2026-12-29
 
 ### Overview

@@ -289,6 +289,7 @@ class DflyDrafter:
         self.m = model
         companion = self.companion = model.draft_companion
         self.cfg = settings(companion.text)
+        self.drafts_per_pass = self.cfg["slots"]   # its block's rows, a draft each
 
     def taps(self, applications):
         return ()   # the target's final-normed row alone

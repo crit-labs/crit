@@ -165,7 +165,7 @@ class WalkTests(PlanFixture, unittest.TestCase):
 
     def stop(self, reason):
         self.store.stop(self.run_id, reason, critique="fixture", cleanup=self.random.choice(("external", "settled")),
-                        headroom=ACCOUNT if reason in HEADROOM_REASONS else None)
+                        headroom=ACCOUNT if reason in HEADROOM_REASONS else None, untested=self.untested())
 
     def take_hand_off(self, found):
         (self.directory / "summary.md").write_text("fixture", encoding="utf-8")

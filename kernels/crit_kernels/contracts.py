@@ -270,9 +270,10 @@ _ATTENTION = Close(8e-3, 2e-2)   # BF16 probabilities times BF16 values, FP32 su
 # FP64 attention of their 16-bit inputs: 3 to 5 times the largest error the host form gave over random rows and over
 # keys with a shared channel bias of 8 (d 128 and 256, 1,500 positions): int8 Q K^T 0.011 (0.022 of the largest
 # output), with FP8 P V 0.014 (0.043), MXFP4 Q K^T with FP8 P V 0.11 (0.25); FP8 Q K^T
-# (the stored keys, two-term queries) with FP8 P V within int8-qk-fp8-pv's
+# (the stored keys, two-term or one-term queries) with FP8 P V within int8-qk-fp8-pv's
 _LOW_PROMPT = (("int8-qk", Close(1e-2, 1e-2, 5e-2)), ("int8-qk-fp8-pv", Close(1e-2, 2e-2, 1e-1)),
-               ("fp4-qk-fp8-pv", Close(3e-2, 5e-2, 5e-1)), ("fp8-qk-fp8-pv", Close(1e-2, 2e-2, 1e-1)))
+               ("fp4-qk-fp8-pv", Close(3e-2, 5e-2, 5e-1)), ("fp8-qk-fp8-pv", Close(1e-2, 2e-2, 1e-1)),
+               ("fp8x1-qk-fp8-pv", Close(1e-2, 2e-2, 1e-1)))
 _PROJECTION = Sums()
 # FP32 arithmetic (2e-5), one rounding to the output's 16-bit type (2^-8 of a value, 1% of it of the row's largest);
 # FP32 outputs keep the arithmetic's alone
@@ -343,6 +344,12 @@ CONTRACTS = {c.id: c for c in (
                                           "span_attention"), _ATTENTION, "the span's keys and values as stored (BF16)"),
     Contract("dynamic-conv", _from_file("models/techniques/drafters/dflash-drafter/code/reference.py", "dynamic_conv"),
              Close(2e-5, 2e-5), "FP32 products, the taps added in tap order"),
+    Contract("tap-join", _from_file("models/techniques/mixers/relative-attention/code/reference.py", "tap_join"),
+             _NORMS, "", _NORM_VARIANTS),
+    Contract("gated-step", _from_file("models/techniques/drafters/block-drafter/code/reference.py", "gated_step"),
+             Close(1e-4, 2.0 ** -8 + 1e-4), "the output row, one 16-bit rounding", (("state", Close(1e-4, 1e-4)),)),
+    Contract("capped-add", _from_file("models/techniques/drafters/block-drafter/code/reference.py", "capped_add"),
+             Close(1e-5, 1e-5)),
     Contract("expert-residency", None, Bits("device_cache.LayerDirectory's plans (expert-offload)"),
              "the slot tables, copies and counters plan for plan, the slots' bundles byte for byte, checked against "
              "the host twin in expert-offload's tests"),

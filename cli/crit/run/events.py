@@ -17,7 +17,8 @@ from .records import digest, file_sha, header, now, read_json, record, safe_path
 
 # A run before its first event: its first segment waits for the agent.
 START = {"current_segment_id": "segment-0001", "phase": "awaiting_agent", "stopping_reason": None,
-         "cleanup": "external", "message": "", "critique": None, "opportunities": [], "selected_candidate_id": None,
+         "cleanup": "external", "message": "", "critique": None, "opportunities": [], "left_open": None,
+         "selected_candidate_id": None,
          "rung_unreachable": None}
 FIRST_SEGMENT = f"segments/{START['current_segment_id']}.json"   # opened by the run's own event
 
@@ -29,7 +30,8 @@ def _resumed(event, detail):
 
 def _stopped(event, detail):
     return {"phase": "stopped", "stopping_reason": detail.get("reason"), "critique": detail.get("critique"),
-            "opportunities": detail.get("opportunities") or [], "cleanup": detail.get("cleanup") or "external",
+            "opportunities": detail.get("opportunities") or [], "left_open": detail.get("left_open"),
+            "cleanup": detail.get("cleanup") or "external",
             "message": detail.get("message") or ""}
 
 

@@ -10,9 +10,9 @@
     {"name": "web-zh", "dataset": "HuggingFaceFW/fineweb-2", "config": "cmn_Hani", "split": "train", "field": "text", "offset": 0, "rows": 100, "license": "odc-by"},
     {"name": "web-ja", "dataset": "HuggingFaceFW/fineweb-2", "config": "jpn_Jpan", "split": "train", "field": "text", "offset": 0, "rows": 100, "license": "odc-by"},
     {"name": "web-ru", "dataset": "HuggingFaceFW/fineweb-2", "config": "rus_Cyrl", "split": "train", "field": "text", "offset": 0, "rows": 100, "license": "odc-by"},
-    {"name": "code-python", "dataset": "codeparrot/github-code-clean", "config": "Python-all", "split": "train", "field": "code", "offset": 0, "rows": 100, "license": "per file, as the dataset records it"},
-    {"name": "code-javascript", "dataset": "codeparrot/github-code-clean", "config": "JavaScript-all", "split": "train", "field": "code", "offset": 0, "rows": 100, "license": "per file, as the dataset records it"},
-    {"name": "code-cpp", "dataset": "codeparrot/github-code-clean", "config": "C++-all", "split": "train", "field": "code", "offset": 0, "rows": 100, "license": "per file, as the dataset records it"}
+    {"name": "code-python", "dataset": "code-search-net/code_search_net", "config": "python", "split": "train", "field": "whole_func_string", "offset": 0, "rows": 100, "license": "per repository, as the dataset names it"},
+    {"name": "code-javascript", "dataset": "code-search-net/code_search_net", "config": "javascript", "split": "train", "field": "whole_func_string", "offset": 0, "rows": 100, "license": "per repository, as the dataset names it"},
+    {"name": "code-go", "dataset": "code-search-net/code_search_net", "config": "go", "split": "train", "field": "whole_func_string", "offset": 0, "rows": 100, "license": "per repository, as the dataset names it"}
   ],
   "held_out": [
     {"name": "web-de-test", "dataset": "HuggingFaceFW/fineweb-2", "config": "deu_Latn", "split": "test", "field": "text", "offset": 0, "rows": 50, "license": "odc-by"},
@@ -20,7 +20,7 @@
     {"name": "web-ar", "dataset": "HuggingFaceFW/fineweb-2", "config": "arb_Arab", "split": "test", "field": "text", "offset": 0, "rows": 50, "license": "odc-by"},
     {"name": "web-hi", "dataset": "HuggingFaceFW/fineweb-2", "config": "hin_Deva", "split": "test", "field": "text", "offset": 0, "rows": 50, "license": "odc-by"},
     {"name": "web-en-far", "dataset": "HuggingFaceFW/fineweb-edu", "config": "default", "split": "train", "field": "text", "offset": 500000, "rows": 50, "license": "odc-by"},
-    {"name": "code-java", "dataset": "codeparrot/github-code-clean", "config": "Java-all", "split": "train", "field": "code", "offset": 0, "rows": 50, "license": "per file, as the dataset records it"},
-    {"name": "code-python-far", "dataset": "codeparrot/github-code-clean", "config": "Python-all", "split": "train", "field": "code", "offset": 100000, "rows": 50, "license": "per file, as the dataset records it"}
+    {"name": "code-java", "dataset": "code-search-net/code_search_net", "config": "java", "split": "train", "field": "whole_func_string", "offset": 0, "rows": 50, "license": "per repository, as the dataset names it"},
+    {"name": "code-python-far", "dataset": "code-search-net/code_search_net", "config": "python", "split": "train", "field": "whole_func_string", "offset": 100000, "rows": 50, "license": "per repository, as the dataset names it"}
   ]
 }

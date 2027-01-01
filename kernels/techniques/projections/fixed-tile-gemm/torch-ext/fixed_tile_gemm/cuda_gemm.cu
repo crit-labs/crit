@@ -15,7 +15,7 @@
 // tests/test_fixed_tile_gemm.py checks configurations and row counts against each other).
 // cuda-mm-split: the same tiles with K split over SPLIT CTAs a tile (FP32 partials, added in split order by a second
 // pass and rounded once): more CTAs for narrow matrices at a few rows; SPLIT 0's split is the matrix's own at
-// every row count, so row invariant too; a tuned SPLIT may follow the row count.
+// every row count, and a table holds one SPLIT a shape (an "order" knob), so row invariant too.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

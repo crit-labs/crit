@@ -202,7 +202,7 @@ def _topk_triton(s, ends, k, out, knobs, positions=None, own_block=0):
     own_ptr = positions if positions is not None else s
     width = _slice(t, n, k, int(knobs["SLICE"]), s.device)
     if width >= n:
-        _kernels.topk_kernel[(t, 1)](s, s, ends, out, s, own_ptr, n, k, n, s.stride(0), out.stride(0), own_block,
+        _kernels.topk_kernel[(t, 1)](s, s, ends, out, s, own_ptr, n, k, n, n, s.stride(0), out.stride(0), own_block,
                                      BLOCK=block, KB=kb, POS=False, ENDS=True, SOUT=False, num_warps=warps, **own,
                                      **_dependent(s.device))
         return out
@@ -212,12 +212,12 @@ def _topk_triton(s, ends, k, out, knobs, positions=None, own_block=0):
     parts = -(-n // width)
     pos = torch.empty(t, parts * k, dtype=torch.int32, device=s.device)
     best = torch.empty(t, parts * k, dtype=torch.float32, device=s.device)
-    _kernels.topk_kernel[(t, parts)](s, s, ends, pos, best, s, n, k, width, s.stride(0), pos.stride(0), 0,
+    _kernels.topk_kernel[(t, parts)](s, s, ends, pos, best, s, n, k, width, width, s.stride(0), pos.stride(0), 0,
                                      BLOCK=block, KB=kb, POS=False, ENDS=True, SOUT=True, num_warps=warps,
                                      **_dependent(s.device))
-    _kernels.topk_kernel[(t, 1)](best, pos, ends, out, best, own_ptr, parts * k, k, parts * k, best.stride(0),
-                                 out.stride(0), own_block, BLOCK=block, KB=kb, POS=True, ENDS=False, SOUT=False,
-                                 num_warps=warps, **own, **_dependent(s.device))
+    _kernels.topk_kernel[(t, 1)](best, pos, ends, out, best, own_ptr, parts * k, k, parts * k, width,
+                                 best.stride(0), out.stride(0), own_block, BLOCK=block, KB=kb, POS=True, ENDS=True,
+                                 SOUT=False, num_warps=warps, **own, **_dependent(s.device))
     return out
 
 

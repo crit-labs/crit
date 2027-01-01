@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crit"
-version = "0.36.0"
+version = "0.37.0"
 description = "crit: inference runtime, reusable techniques, kernel discovery, evaluation and an OpenAI-compatible serving API"
 readme = "README.md"
 license = "Apache-2.0"
@@ -23,13 +23,13 @@ classifiers = ["Development Status :: 4 - Beta", "Environment :: GPU :: NVIDIA C
 # crit Core's Python package (inference/core/python), crit Models' (models/core/python) and crit Eval
 # (https://github.com/crit-labs/crit-eval) install on their own. mcp: the official MCP Python SDK, whose MCPServer
 # (FastMCP until mcp 2) serves crit mcp.
-dependencies = ["tokenizers>=0.22,<0.24", "jinja2>=3.1.4,<4", "mcp>=2.3,<3", "crit-core==0.36.0",
-                "crit-models==0.36.0", "crit-eval==0.10.6"]
+dependencies = ["tokenizers>=0.22,<0.24", "jinja2>=3.1.4,<4", "mcp>=2.3,<3", "crit-core==0.37.0",
+                "crit-models==0.37.0", "crit-eval==0.10.7"]
 
 [project.optional-dependencies]
 # crit-eval reference: score the quality texts on the checkpoint itself.
 # transformers: crit's supported range, which the host suite's transformers fixtures pass on (5.20.0, 5.20.2, 5.22.2).
-reference = ["crit-eval[reference]==0.10.6", "transformers>=5.20,<6"]
+reference = ["crit-eval[reference]==0.10.7", "transformers>=5.20,<6"]
 
 [project.urls]
 Homepage = "https://crit-hub.dev"
@@ -50,8 +50,12 @@ crit = "crit.cli:main"
 # below ships.
 packages = ["crit", "crit.engine", "crit.preflight", "crit.process", "crit.pull", "crit.run", "crit.runs", "crit_api", "crit_kernels", "crit_mcp",
             "crit_smoke", "crit.library.inference.techniques", "crit.library.models", "crit.library.kernels",
-            "crit.library.guides"]
+            "crit.library.core", "crit.library.guides"]
 include-package-data = false
+
+[tool.setuptools.cmdclass]
+# The guides' links to files that do not ship lead to the release's tag.
+build_py = "crit.wheel.BuildPy"
 
 [tool.setuptools.package-dir]
 crit = "cli/crit"
@@ -62,6 +66,7 @@ crit_smoke = "smoke/crit_smoke"
 "crit.library.inference.techniques" = "inference/techniques"
 "crit.library.models" = "models"
 "crit.library.kernels" = "kernels"
+"crit.library.core" = "inference/core"
 "crit.library.guides" = "."
 
 [tool.setuptools.package-data]
@@ -75,12 +80,15 @@ crit = ["systems.toml"]
 "crit.library.models" = ["**/*"]
 # crit's kernel templates, source the user's machine builds (crit_kernels.build.library): every family folder.
 "crit.library.kernels" = ["**/*"]
+# Core's C++ source, which crit core build builds on the user's machine: what CMakeLists.txt reads, no Python.
+"crit.library.core" = ["CMakeLists.txt", "cmake/*", "include/**/*", "src/**/*", "python/crit_core/step_settings.json"]
 # The guides crit mcp offers as crit:// resources (crit_mcp.server.GUIDES), so an installed crit's agent reads the
-# workflow it runs: AGENTS.md first.
+# workflow it runs: AGENTS.md first; and the settings file they tell to copy.
 "crit.library.guides" = ["AGENTS.md", "docs/IMPROVING_ENGINES.md", "docs/TECHNIQUES.md", "docs/BUILDING_ENGINES.md",
                          "docs/RUN_RECORDS.md", "docs/PLUGINS.md", "docs/ROUTES.md", "docs/SERVING.md",
                          "docs/CONTRIBUTION_CRITERIA.md", "docs/CONTRIBUTING.md", "docs/SYSTEMS.md",
-                         "cli/README.md", "inference/README.md", "kernels/README.md", "smoke/README.md", "mcp/README.md"]
+                         "cli/README.md", "inference/README.md", "kernels/README.md", "smoke/README.md", "mcp/README.md",
+                         "settings.example.toml"]
 
 [tool.setuptools.exclude-package-data]
 # Compiled leftovers of a checkout never ship.

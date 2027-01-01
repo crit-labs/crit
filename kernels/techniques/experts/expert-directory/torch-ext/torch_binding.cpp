@@ -8,9 +8,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
           "Tensor! counters, Tensor! seen, Tensor! route_counts, Tensor quota, int admit_quota, int layer, "
           "int experts, Tensor ids, int top, Tensor rows, Tensor! row_counters, Tensor ring, Tensor! out, "
           "Tensor! jobs, Tensor! job_count, Tensor! slot_last, Tensor victims, Tensor! recent, Tensor! pending, "
-          "Tensor! range, bool link) -> ()");
+          "Tensor! range, bool link, Tensor place, Tensor kinds, int kind) -> ()");
   ops.def("fill(Tensor source, Tensor! store, Tensor jobs, Tensor job_count, int blocks, int vector, "
-          "Tensor job_first, int bytes) -> ()");
+          "Tensor job_first, int bytes, Tensor spans, int experts) -> ()");
   ops.def("fill_program(Tensor source, Tensor! store, Tensor jobs, Tensor job_count, Tensor program, int shared, "
           "int blocks) -> ()");
   ops.def("post(int ready, int done, int status, int payload, int capacity, Tensor jobs, Tensor job_count, "

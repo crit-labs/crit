@@ -17,6 +17,10 @@ second touch sent it there, which needs cpu_tier). Without a CPU tier the cache 
 expert beside its ring and its swaps, so a plan always finds a victim (an eager plan raises if one did not). A row a
 round holds (it emits nothing) has its ids set to -1 by the model before plan(), so it neither reads nor admits.
 
+Where the store packs layers' bundles at sizes of their own (a GGUF's layers) and every miss goes over the link, the
+slots are of a few sizes too (slot_sizes.py), and a slot table names an expert by where its slot lies: store is then the
+memory in rows of the slots' unit (slot_sizes), an expert from the start of its row on.
+
 A step plans every routed layer with plan() or every one with prompt(), on one stream. Prompt chunks: a chunk of at least
 `stage_routes` routes (by default as many as the layer has experts) routes nearly every expert of a layer, so the host
 stages every expert its residency snapshot (read once per prompt step) says is not resident, by the copy engine on a
@@ -44,16 +48,20 @@ Rounds (crit_plugins.rounds): start_round(view) at a round's start keeps the pol
 count_round(view) adds each row's reads and hits into the round's counters. plan() outside a capture calls start_round
 itself when it sees a new round. What the cache keeps (the clock, recent or ranked) is device_residency.py's.
 """
+import bisect
 from collections import deque
 
 from crit_plugins.beside import Beside, Reading
 from crit_plugins.host.mapped import copy_rows
 
 from . import device_directory as dd
-from . import residency_profile
+from . import residency_profile, slot_sizes
 from .device_residency import POLICIES
 
 
+# About the granules an elastic cache's range is made of: backing 20 GiB in the driver's 2 MiB granules takes 5 s, in
+# these a tenth, and the cache gives memory back a piece at a time (32 MiB of a range of 60 GB)
+PIECES = 1024
 # A prompt chunk of stage_routes routes or more has every non-resident expert of its layer staged: a long chunk
 # routes nearly all of them. One of fewer than ROUTED_CHECK times that many routes may still leave some unrouted
 # (a few hundred tokens of ordinary text keep to the experts their topic uses), so its routes are looked at first:
@@ -146,6 +154,7 @@ class ExpertCache:
             raise ValueError("a CPU tier reads bundles in place in the slot layout; a store in another layout (CSF "
                              "scales) needs a plain store for it")
         self._region = self._source_region(source)
+        self.flat = self._region is not None and self._region[0].dim() == 1
         self._raw, self.raw_chunk = None, max(1, int(raw_chunk))   # prompt staging of a program store, by chunks
         B = self.bundle_bytes
         # -- slot memory: own slots (the ring among them), a scratch slot; lent page tails --------------------------
@@ -156,12 +165,23 @@ class ExpertCache:
         # every slot's address stays. The scratch slot and the ring sit at the range's start, so the backed prefix
         # always holds them.
         self.elastic = None
+        # layers of several bundle sizes, every miss a copy the clock places: slots of a few sizes (slot_sizes.py)
+        self.geometry = None
+        if self.flat and policy == "clock" and not cpu_tier and lend is None:
+            self.geometry = self._sized(layout, int(slots), int(max_slots), ring_slots, kernel)
         if lend is None and int(max_slots) > int(slots):
             from crit_plugins.memory import of
             total = int(max_slots) + 1
-            self.elastic = of(self.device).elastic(owner, "slots", total * B)
+            nbytes = total * B
+            if self.geometry is not None:
+                total, nbytes = len(self.geometry.kinds), self.geometry.bytes
+            self.elastic = of(self.device).elastic(owner, "slots", nbytes, pieces=PIECES)
             self.memory = self.elastic.tensor
             base, own = 0, list(range(1, total)) + [0]   # the scratch slot is the last of own: slot 0
+        elif self.geometry is not None:
+            total = len(self.geometry.kinds)
+            self.memory = torch.empty(self.geometry.bytes, dtype=torch.uint8, device=self.device)
+            base, own = 0, list(range(1, total)) + [0]
         elif lend is None:
             total = int(slots) + 1
             self.memory = torch.empty(total * B, dtype=torch.uint8, device=self.device)
@@ -186,7 +206,12 @@ class ExpertCache:
             own = own[:int(slots) + 1]
         if total < 2:
             raise ValueError("a cache needs at least one slot of its own")
-        self.store = self.memory[base:base + total * B].view(total, B)
+        if self.geometry is None:
+            self.store = self.memory[base:base + total * B].view(total, B)
+        else:   # rows of a unit: a table names an expert by the row its slot starts at
+            unit = self.geometry.unit
+            usable = self.memory.numel() // unit
+            self.store = self.memory[:usable * unit].view(usable, unit)
         self.total = total
         self.scratch, self.own = own[-1], own[:-1]
         if not self.own:
@@ -195,7 +220,8 @@ class ExpertCache:
         # own slots a plan may need beside the ring: a layer's experts without a CPU tier, the link layers' reserve
         keep = (self.link_slots if cpu_tier else self.experts + swaps)
         self.plan_slots = keep   # which a shrink leaves too: without a CPU tier a miss with no slot is a lost route
-        room = int(slots) if self.elastic is not None else len(self.own)   # an elastic cache: the slots backed first
+        # an elastic cache: the slots backed first (of the widest size, where they are of several)
+        room = int(slots) if self.elastic is not None or self.geometry is not None else len(self.own)
         if ring_slots is None:
             ring_slots = ring_for(room, self.experts, keep, self.elastic is not None)
             if not ring_slots:   # a cache asked to serve prompts that could stage none fails at its first prompt
@@ -221,7 +247,7 @@ class ExpertCache:
             raise ValueError(f"without a CPU tier every miss takes a slot: the cache's {room} own slots less "
                              f"its ring of {ring_slots} and {swaps} swaps leave fewer than the {self.experts} experts "
                              "of a layer")
-        if self.elastic is not None:   # the ring at the front, in the prefix that stays backed
+        if self.elastic is not None or self.geometry is not None:   # the ring at the front, in the prefix that stays
             self.ring_slots = self.own[:ring_slots] if ring_slots else []
         else:
             self.ring_slots = self.own[len(self.own) - ring_slots:] if ring_slots else []
@@ -231,9 +257,8 @@ class ExpertCache:
             tables = quota_tables if isinstance(quota_tables, dict) else {1: quota_tables}
         self.directory = dd.DeviceDirectory(self.layers, self.experts, total, self.device, second_touch=second_touch,
                                             count_routes=rule.counts_routes, admit_quota=admit_quota, quota=tables,
-                                            kernel=kernel, sizes={
-                                                layer: size for layer, size in (layout.get("sizes") or {}).items()
-                                                if size < self.bundle_bytes})
+                                            kernel=kernel, spans=source.spans if self.flat else None,
+                                            geometry=self.geometry)
         # a store the device cannot read in place may serve the plans' copies inside the stream all the same
         self.exchange = (source.exchange(self.device, self.directory.kernel)
                          if self._region is None and self.program is None else None)
@@ -245,8 +270,8 @@ class ExpertCache:
             if int(slots) <= len(self.ring_slots):
                 raise ValueError(f"an elastic cache of {int(slots)} slots holds no slot beside its ring of "
                                  f"{len(self.ring_slots)}")
-            self.backed = 1 + int(slots)
-            self.elastic.grow(self.backed * B)
+            self.backed = self._fitting((1 + int(slots)) * B)
+            self.elastic.grow(self._end(self.backed))
             available &= set(range(self.backed))
         if ring == "fixed":
             available -= set(self.ring_slots)
@@ -256,6 +281,7 @@ class ExpertCache:
         self.stage_routes = int(stage_routes) if stage_routes else self.experts
         self.staging = Beside(self.device)          # a prompt's layers staged ahead of the one that computes
         self.copy_stream = self.staging.stream
+        self.ahead = Beside(self.device)            # a decode layer's misses copied before its rows are there
         self._counters = Reading(self.device, len(dd.COUNTERS) + 4)
         self._row_counters = torch.zeros(max(1, int(rows)), 2, dtype=torch.int64, device=self.device)
         # prompt state
@@ -294,7 +320,43 @@ class ExpertCache:
         keys = self.layers * self.experts
         if device is None and self.device.type == "cpu":
             device = host
+        if host.numel() != keys * source.bundle_bytes:   # each layer's bundles at their own size
+            return host, device
         return host.view(keys, -1), (device.view(keys, -1) if device is not None else None)
+
+    def _sized(self, layout, slots, max_slots, ring_slots, kernel):
+        """The cache's slots in several sizes (slot_sizes.Slots), or None: one size serves as well, or the directory's
+        kernel, which plans and fills them in a capture, is not here."""
+        if self.device.type == "cuda" and (not kernel or dd._kernel(self.device) is None):
+            return None
+        sizes = {int(layer): int(size) for layer, size in (layout.get("sizes") or {}).items()
+                 if size <= self.bundle_bytes}
+        ring = ring_for(slots, self.experts, self.experts, True) if ring_slots is None else int(ring_slots)
+        most = max_slots if max_slots > slots else 0
+        return slot_sizes.plan(sizes, self.experts, self.bundle_bytes, slots, most, ring, self.experts,
+                               unit=int(layout.get("unit") or slot_sizes.UNIT))
+
+    def _end(self, slots):
+        """The bytes the first `slots` slots take, the scratch slot among them."""
+        return self.geometry.ends[slots - 1] if self.geometry is not None else slots * self.bundle_bytes
+
+    def _fitting(self, nbytes):
+        """The slots, the scratch slot among them, that lie wholly in the cache's first `nbytes` bytes."""
+        if self.geometry is not None:
+            return bisect.bisect_right(self.geometry.ends, int(nbytes))
+        return min(self.total, int(nbytes) // self.bundle_bytes)
+
+    def _slot(self, slot):
+        """One slot's bytes on the device."""
+        if self.geometry is None:
+            return self.store[slot]
+        at, size = self.geometry.bundle(slot)
+        return self.memory[at:at + size]
+
+    def _bundle(self, key):
+        """One bundle in the mapped store's host memory."""
+        host = self._region[0]
+        return self.directory.bundle_of(host, key) if self.flat else host[key]
 
     def _mapped(self):
         return self._region is not None and self._region[1] is not None
@@ -302,6 +364,19 @@ class ExpertCache:
     def backed_slots(self):
         """Own slots backed now (an elastic cache), else every own slot; the prompt ring's are among them."""
         return self.backed - 1 if self.elastic is not None else len(self.own)
+
+    def slot_bytes(self):
+        """What an own slot takes of the device, on average over those backed now."""
+        slots = self.backed_slots()
+        return self.bundle_bytes if self.geometry is None else self._end(slots + 1) / (slots + 1)
+
+    def give(self, nbytes):
+        """An elastic cache gives back `nbytes` or more, as far as shrink() goes. Returns the slots left."""
+        return self.shrink(max(0, self._fitting(max(0, self._end(self.backed) - int(nbytes))) - 1))
+
+    def take(self, nbytes):
+        """An elastic cache grows by the slots that fit in `nbytes` more. Returns the slots backed."""
+        return self.grow(self._fitting(self._end(self.backed) + max(0, int(nbytes))) - 1)
 
     def grow(self, slots):
         """An elastic cache backs `slots` own slots (more than now): the new ones come empty and available. Between
@@ -311,7 +386,7 @@ class ExpertCache:
         want = min(self.total, 1 + int(slots))
         if want <= self.backed:
             return self.backed_slots()
-        got = self.elastic.grow(want * self.bundle_bytes) // self.bundle_bytes
+        got = self._fitting(self.elastic.grow(self._end(want)))
         new = [s for s in range(self.backed, min(want, got))]
         self.backed = self.backed + len(new)
         if new:
@@ -327,8 +402,9 @@ class ExpertCache:
         is lost), so a cache asked for more than it can give gives what it can. Between steps."""
         if self.elastic is None:
             return len(self.own)
-        want = max(1 + len(self.ring_slots) + max(1, self.plan_slots), 1 + int(slots),
-                   max(self.pinned, default=0) + 2)
+        least = (self.geometry.least if self.geometry is not None
+                 else 1 + len(self.ring_slots) + max(1, self.plan_slots))
+        want = max(least, 1 + int(slots), max(self.pinned, default=0) + 2)
         if want >= self.backed:
             return self.backed_slots()
         self.torch.cuda.synchronize(self.device)
@@ -337,7 +413,7 @@ class ExpertCache:
         self.directory.set_unavailable(list(range(want, self.backed)))
         self._snapshot = None      # a prompt step's residency names slots that are gone or hold another expert now
         granule = self.elastic.gran
-        keep = -(-want * self.bundle_bytes // granule) * granule   # whole granules: a slot past `want` may stay backed
+        keep = -(-self._end(want) // granule) * granule   # whole granules: a slot past `want` may stay backed
         self.elastic.shrink(keep)
         self.backed = want
         return self.backed_slots()
@@ -380,14 +456,16 @@ class ExpertCache:
                 + (getattr(self.source, "why_not", None) or "it serves none inside the device's stream")]
 
     # -- decode --------------------------------------------------------------------------------------------------
-    def plan(self, layer, ids, rows=None, decided=None):
+    def plan(self, layer, ids, rows=None, decided=None, ahead=False):
         """The slot table of one routed layer ([experts] int32 on the device) for ids ([tokens][top], the router's):
         hits pinned, misses admitted by the policy and copied in before anything later on the stream reads the store.
         rows: the batch's row of each token ([tokens] int64, RoundBatch.rows_t), to count each row's reads and hits
         for count_round(). decided(slots), when given, runs between the plan and its copies (a dispatch posting the
-        CPU tier's routes before the link is busy). Capture-safe with a mapped store, after one call at the shape
-        outside capture."""
+        CPU tier's routes before the link is busy). ahead: the copies go on a stream beside the current one (from a
+        mapped store by the directory's kernel; in line otherwise), and land() comes before the layer reads the store.
+        Capture-safe with a mapped store, after one call at the shape outside capture."""
         torch = self.torch
+        self.land()   # copies ahead nobody read (a step that failed): they take their slots before this plan does
         capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         if not capturing:
             if self._prompt_open and self.ring_mode == "borrow" and not self.holding:
@@ -416,7 +494,7 @@ class ExpertCache:
         if decided is not None:
             decided(table)
         if link:   # its misses copied in now, before the layer reads them: the CPU tier does not compute them
-            self._fill(layer, min(ids.numel(), self.experts), capturing, prior)
+            self._fill(layer, min(ids.numel(), self.experts), capturing, prior, ahead=ahead)
             if not capturing and int(self.directory.state[2]) & 2:
                 raise RuntimeError(f"a plan of link layer {layer} found no victim for a miss: the cache lost a route "
                                    f"(its reserve of {self.link_slots} slots a round is smaller than what it routed)")
@@ -424,7 +502,7 @@ class ExpertCache:
         if recent is not None:
             self.residency.fill(recent[3], capturing)   # beside the round: the CPU tier computes these misses now
             return table
-        self._fill(layer, min(ids.numel(), self.experts), capturing, prior)
+        self._fill(layer, min(ids.numel(), self.experts), capturing, prior, ahead=ahead)
         if not capturing and not self.cpu_tier and int(self.directory.state[2]) & 2:
             raise RuntimeError("a plan found no victim for a miss and no CPU tier computes it: the cache lost a route")
         return table
@@ -466,10 +544,20 @@ class ExpertCache:
                 out.append((layer, kept))
         return out
 
-    def _fill(self, layer, limit, capturing, prior=None, ring=False):
+    def land(self):
+        """The copies of a plan made ahead land before anything later on the current stream."""
+        self.ahead.join()
+
+    def _fill(self, layer, limit, capturing, prior=None, ring=False, ahead=False):
         """The copies of the layer's plan. prior: the slots' keys before the plan (a store that retains evicted
-        bundles gets them back first); ring: the copies go to a prompt's ring slots, which nothing keeps."""
+        bundles gets them back first); ring: the copies go to a prompt's ring slots, which nothing keeps; ahead: on the
+        stream beside the current one, where the directory's kernel copies them from a mapped store (it allocates
+        nothing, so a captured round's memory is one stream's)."""
         if self._mapped():
+            if ahead and self.directory.kernel is not None:
+                with self.ahead.fork():
+                    self._fill(layer, limit, capturing)
+                return
             self.directory.fill(layer, self.store, self._region[1], self.scratch, limit, self.fill_blocks,
                                 self.fill_vector, self.program)
             return
@@ -516,6 +604,7 @@ class ExpertCache:
         hits.add_(self._row_counters[:rows, 1])
         self._row_counters.zero_()
         self.residency.join()   # a side stream's copies rejoin inside the round
+        self.land()
 
     def start_round(self, view):
         """A decode or verify round starts (crit_plugins.rounds calls it inside the captured round; plan() outside a
@@ -671,6 +760,9 @@ class ExpertCache:
     def _upload(self, table, stream):
         """A host-made slot table on the device, through a pinned buffer no copy still reads."""
         torch = self.torch
+        if self.geometry is not None:   # by where each slot lies, as a plan's table
+            places = self.geometry.places
+            table = [places[slot] if slot >= 0 else slot for slot in table]
         if self.device.type != "cuda":
             return torch.tensor(table, dtype=torch.int32, device=self.device)
         i = self._table_next
@@ -766,8 +858,6 @@ class ExpertCache:
         ring = [self._ring_now[p] for p in segment.positions]
         keys = [layer * self.experts + e for e in missing]
         segment.ring_of = dict(zip(missing, ring))
-        host = self._region[0]
-        own = self.directory.sizes.get(layer, self.bundle_bytes)
         with self.staging.on():
             if self.program is not None:
                 self._stage_by_program(keys, ring)
@@ -777,15 +867,29 @@ class ExpertCache:
                     j = i + 1
                     while j < len(keys) and keys[j] == keys[j - 1] + 1 and ring[j] == ring[j - 1] + 1:
                         j += 1
-                    rows, bundles = self.store[ring[i]:ring[i] + j - i], host[keys[i]:keys[i] + j - i]
-                    if own < self.bundle_bytes and self.copy_stream is not None:   # each bundle without its padding
-                        copy_rows(rows, bundles, own)
-                    else:
-                        rows.copy_(bundles, non_blocking=True)
+                    self._copy_run(layer, keys[i] - layer * self.experts, ring[i], j - i)
                     i = j
             segment.staged = self._event(self.copy_stream)
         self.staged_copies += len(keys)
         return segment
+
+    def _copy_run(self, layer, expert, slot, count):
+        """`count` experts of a layer from `expert` on into as many ring slots from `slot` on, in one copy."""
+        B, first = self.bundle_bytes, layer * self.experts + expert
+        if self.geometry is None:
+            rows = self.store[slot:slot + count]
+        else:   # the ring's slots are of the widest kind, one after another
+            at = self.geometry.bundle(slot)[0]
+            rows = self.memory[at:at + count * B].view(count, B)
+        if not self.flat:
+            rows.copy_(self._region[0][first:first + count], non_blocking=True)
+            return
+        at, own = self.source.span(first)
+        bundles = self._region[0][at:at + count * own].view(count, own)
+        if self.copy_stream is not None:
+            copy_rows(rows, bundles, own)
+        else:
+            rows[:, :own].copy_(bundles)
 
     def _stage_by_program(self, keys, ring):
         """A store in another layout (CSF scales), on the copy stream: chunks of its bundles copied by the copy engine
@@ -906,19 +1010,27 @@ class ExpertCache:
         key_slot, slot_key = self.directory.snapshot()
         slots = [s for s in range(self.total) if slot_key[s] not in (dd.RESERVED, dd.UNAVAILABLE)
                  and s not in self.pinned]
-        pairs, seen = [], set()
+        kinds = self.geometry.kinds if self.geometry is not None else [0] * self.total
+        free = {kind: deque() for kind in set(kinds)}
+        for s in slots:
+            free[kinds[s]].append(s)
+        pairs, seen, last = [], set(), {}
         for k in keys:
             if len(pairs) == len(slots):
                 break
             k = int(k)
             if not 0 <= k < self.layers * self.experts or key_slot[k] >= 0 or k in seen:
                 continue
+            kind = self.directory._kind(k // self.experts)
+            if not free[kind]:   # every slot of the layer's size is taken
+                continue
             seen.add(k)
-            pairs.append((k, slots[len(pairs)]))
+            last[kind] = free[kind].popleft()
+            pairs.append((k, last[kind]))
         # recent residency: a preloaded expert leaves before any routed one, the profile's coldest first
         self.directory.assign(pairs, last=[-1 - i for i in range(len(pairs))])
-        if pairs:
-            self.directory.set_hand(pairs[-1][1] + 1)
+        for kind, slot in last.items():
+            self.directory.set_hand(slot + 1, kind)
         self._copy_bundles(pairs)
         if self.device.type == "cuda":
             self.torch.cuda.current_stream(self.device).synchronize()
@@ -1003,10 +1115,10 @@ class ExpertCache:
             if cuda:
                 stream.synchronize()   # the staging buffer is read before it goes
             return
-        host = self._region[0]
         with (torch.cuda.stream(stream) if cuda else _Nothing()):
             for key, slot in pairs:
-                self.store[slot].copy_(host[key], non_blocking=True)
+                bundle = self._bundle(key)
+                self._slot(slot)[:bundle.numel()].copy_(bundle, non_blocking=True)
 
     def _copy_by_program(self, pairs, stream):
         """(key, slot) bundles of a store in another layout, rebuilt by the program on the device: from the mapped

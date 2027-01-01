@@ -69,8 +69,8 @@ class FusedNorms(rows.Rows):
             x = x.join()
         return self._stream_add_norm(streams, x, weights, weight, eps, offset, out_dtype, out, **quantize)
 
-    def _routed_add(self, streams, x, weights=None):
-        return self._stream_add(streams, joined(x), weights)
+    def _routed_add(self, streams, x, weights=None, keep=None):
+        return self._stream_add(streams, joined(x), weights, keep)
 
     def facts(self):
         """Which code serves the device form (the engine's facts carry it, beside the kernel's record: tuned, built or

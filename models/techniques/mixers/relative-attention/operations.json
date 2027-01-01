@@ -41,6 +41,16 @@
       },
       "verify": "on the target against the FP64 reference: within FP32 arithmetic plus one rounding of a 16-bit output (2^-8 of a value and 1% of a step of the largest)",
       "invariance": "a row's bits independent of the rows beside it and of the row count"
+    },
+    {
+      "id": "tap-join",
+      "what": "a causal convolution whose taps each token computes (a static tap a channel plus one value a head) over its rows a tap's lag back, joined to the token's own row and scaled",
+      "reference": {
+        "path": "models/techniques/mixers/relative-attention/code/reference.py",
+        "symbol": "tap_join"
+      },
+      "verify": "on the target against the FP64 reference: within FP32 arithmetic plus one rounding of a 16-bit output (2^-8 of a value and 1% of a step of the largest)",
+      "invariance": "a row's bits independent of the rows beside it and of the row count"
     }
   ]
 }

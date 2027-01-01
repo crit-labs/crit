@@ -8,7 +8,8 @@ layer and through the drafter seam, crit smoke, crit run serve --check (with --d
 crit-eval's gate pre-check, and each prompt arithmetic's cost with the CPU tier computing decode misses. A device
 memory pressure is made by a VRAM ballast (crit_plugins.memory's CRIT_VRAM_BALLAST: leave:BYTES free), so
 expert-offload places experts off the device. Gates that judge quality against the full model's text are left out on
-a cut (CUT_MODEL_GATES: a cut model's text is nonsense); self-consistency gates stay. Every size a scenario uses is the
+a cut (CUT_MODEL_GATES: a cut model's text is nonsense); self-consistency gates stay, and the ones that hold a prefix
+against its prompt are asked again with exact prompt rows where a cut fails them (settle_rounding). Every size a scenario uses is the
 caller's (Sizes): the preflight takes them from the run, the stress test from its fixtures."""
 import contextlib
 from dataclasses import dataclass
@@ -27,7 +28,12 @@ LADDER_SLACK = 0.9         # a rung's prefill rate against the rung's before it:
 CUT_MODEL_GATES = {
     "smoke_fluent": "judges perplexity against a working model's text; a cut model's text is nonsense",
     "smoke_recall": "asks the model to read a repeated passage at under 1 nat a token, which only a working model does",
-    "tool_call": "parses the arguments of the model's own tool call, which a cut model does not close within its tokens"}
+    "tool_call": "parses the arguments of the model's own tool call, which a cut model does not close within its tokens",
+    "drafts_accepted": "wants a draft the model keeps; a cut model keeps its drafts by chance, and an engine that "
+                       "drafts where it pays soon stops proposing any"}
+# Gates that hold a prompt's prefix against the whole prompt, within what rounding by the prompt's length moves. A cut
+# model's choices are near ties, which the same rounding flips far more often than the whole model's.
+CUT_ROUNDING_GATES = ("smoke_causal", "smoke_causal_long")
 FILLER = ("The river bends around the old mill, and the path follows it past the orchard and the stone wall. ")
 FILLER_TOKENS = 22         # FILLER's prompt tokens a copy for a 150k-vocabulary BPE tokenizer, where none is measured
 
@@ -548,6 +554,56 @@ class HostWatch:
         return report.add(name, "failed" if least < floor_gib * 2 ** 30 else "passed", 0.0, detail)
 
 
+def settle_rounding(store, run_id, candidate_id, items, variables=None, log=log):
+    """The CUT_ROUNDING_GATES a cut model failed (items: serve --check's), judged again with rounding taken out: the
+    same engine, opened at the same context in the strict exactness setting, gives a prompt row the same bits at every
+    length, so a prefix that matches there without a tolerance parted by rounding alone. Such an item is reported
+    skipped, with both results: the whole model's own check (crit run serve --check) still judges the rounding. An item
+    stays failed where its rows part in a fault's shape (crit_smoke.compare.fault_shape), where the engine asks bits of
+    its prompt rows already, or where the strict engine fails too or does not open."""
+    from crit_smoke import Client, run
+    from crit_smoke.compare import LEANS, PARTS_AT_END
+    from ..run.served import serve
+    asked = {}   # {context (None: the run's): the items to ask again there}
+    for item in items:
+        name, _, tokens = item["name"].partition("@")
+        if name in CUT_ROUNDING_GATES and item.get("state") == "failed" \
+                and not any(said in item.get("detail", "") for said in (LEANS, PARTS_AT_END, "judged strictly")):
+            asked.setdefault(int(tokens) if tokens else None, []).append(item)
+    if not asked:
+        return items
+    found = {}
+
+    def ready(served, port):
+        for tokens, failed in asked.items():
+            _, _, port = served.open(tokens, configuration={"exactness": "strict"})
+            only = {item["name"].split("@")[0].removeprefix("smoke_") for item in failed}
+            for item in run(Client(f"http://127.0.0.1:{port}", timeout=120), only, exactness="strict",
+                            log=lambda line: None):
+                found[f"smoke_{item['name']}" + (f"@{tokens}" if tokens else "")] = item
+    stop = threading.Event()
+    stop.set()   # the engine is served for ready() alone
+    log("a prefix parted from its prompt on the cut model: asking again with exact prompt rows")
+    try:
+        serve(store, run_id, candidate_id, ready=ready, stop=stop, variables=variables)
+    except Exception as error:  # noqa: BLE001 - what did not run settles nothing: its items stay failed, and say so
+        log(f"asking again with exact prompt rows failed: {type(error).__name__}: {error}")
+    settled = []
+    for item in items:
+        if any(item is failed for group in asked.values() for failed in group):
+            exact = found.get(item["name"], {"state": "failed", "detail": "the strict engine did not answer"})
+            if exact["state"] == "passed":
+                item = {**item, "state": "skipped",
+                        "detail": "rounding by the prompt's length, which a cut model's near-tied choices amplify: with "
+                                  f"exact prompt rows {exact['detail']}, without a tolerance; the whole model's serving "
+                                  "check judges its size (" + item["detail"][:400] + ")"}
+            else:
+                item = {**item, "detail": item["detail"] + f"; with exact prompt rows: {exact['state']}, "
+                                                           + exact["detail"][:300]}
+        settled.append(item)
+    return settled
+
+
 # -- one load ------------------------------------------------------------------------------------------------------------
 def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, plugin_tests=False, cut=True,
          leave=None, plugin_cache=None, refusal=None, budget=None, smoke=None, companion=None, published=None,
@@ -598,6 +654,8 @@ def load(report, store, run_id, candidate_id, prefix, extras, sizes, data=None, 
     folder = store.directory(run_id) / "candidates" / candidate_id / "logs"
     reports = sorted(folder.glob("serve-check-*.json"), key=lambda p: p.stat().st_mtime)
     items = json.loads(reports[-1].read_text(encoding="utf-8")).get("checks", []) if reports else []
+    if cut:
+        items = settle_rounding(store, run_id, candidate_id, items, variables, report.log)
     own = []   # crit run serve --check's own pre-check items: the spread's last run
     for item in items:
         state = item.get("state", "unknown")

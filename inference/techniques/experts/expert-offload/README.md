@@ -56,14 +56,17 @@ tensor cores where the kernel has them on this GPU, as grouped-experts' `arithme
 `decode_arithmetic` says which):
 
 - `fp4` for W4A4 NVFP4 experts and `fp8` for FP8 ones;
-- `fp4-row` on the prompt rows of NVFP4 experts without input scales, where the engine asks them no more than
-  `row-exact`, speed's level;
+- `tensor` on 16-bit activations for NVFP4 experts without input scales: their checkpoint was not calibrated for
+  4-bit ones;
 - FP4 prompt calls in the items grouped-experts' `prompt_items: auto` would choose (the facts' `prompt_items`);
 - FP4 and FP8 prompt rows with their routes in BF16 until they are summed, where the engine asks them `row-exact` or
   less.
 
 With `prompt_arithmetic: tensor` prompt chunks run on tensor cores also beside a CPU tier, which `auto` chooses where
-the engine asks `repeatable` or `row-exact` prompt rows.
+the engine asks `repeatable` or `row-exact` prompt rows. `fp4-row` is `tensor` with the prompt rows of experts without
+input scales on the FP4 tensor cores, each route at a scale of its own (`row-exact`): about 1.6 times the prompt rate,
+and activations no calibration fitted. It took both weight-only models it was judged on past the speed budget, so try it
+as a change of its own and judge its quality.
 
 ### Short prompt chunks
 
@@ -151,6 +154,12 @@ tests hold the device to it plan for plan.
 | `recent` with `victims: expected` | The victims are the experts least likely to be routed again: each layer measures how often an expert at each place of its history order is routed in the next round |
 | `ranked` | Every `swap_period` rounds the decayed route counts of all layers are ranked, and the top experts not resident are swapped in |
 | clock | Without a CPU tier: every miss is copied before its layer reads it, into the next slot the clock finds unused |
+
+A model that knows a decode layer's routes before the work in front of the layer (one that routes on rows of before the
+layer's mixer) hands them over at once: `route_ahead(layer, ids, rows=...)`, then `forward` with the same ids
+(`experts:ahead`). The layer is planned at that call and its misses cross the link on a stream beside the mixer, where
+`forward` alone would wait for them. The plans are the same in the same order, and so are the bits. It does nothing
+where no copy is waited for: experts on the device, or misses the CPU tier computes.
 
 A placement depends on the route history alone, never on how fast a copy ran, so the same requests give the same bits.
 
@@ -243,6 +252,21 @@ elastic cache's size and what prompt chunks took, who holds the device's memory 
 weights, pools and workspaces in torch's allocator, what is free), and `diagnosis`, one line: the hit rate over the
 slots, where the misses went, those shares, and the next lever when the hit rate is low.
 
+### Layers stored in several formats (format `mixed`)
+
+A checkpoint may keep some layers' experts wider than the rest (NVFP4 in most layers, MXFP8 in the last few).
+`begin(..., "mixed", ..., formats={layer: format})` takes each layer's format, `load()` each expert in its layer's, and
+every layer's rows run as they would in an engine whose every layer is stored so (`formats.Mixed` in
+[code/formats.py](code/formats.py)). `facts()` lists the layers of each format (`formats`).
+
+- On the device each layer's experts take their own bytes.
+- Off it every miss goes over the link: the CPU tier computes one format. A wider bundle takes whole rows of the
+  narrowest's, and the cache's slots are of a few sizes as a GGUF's are, where the wider layers are enough for slots of
+  their own. Where they are few beside a small cache, every slot is the widest layer's, and the cache then holds fewer
+  experts than its bytes would.
+- Experts narrower than a multiple of 128 are not widened with zeros for the FP4 tensor cores here, as those of a
+  checkpoint in NVFP4 alone are on the device.
+
 ### Experts a GGUF checkpoint stores (format `gguf`)
 
 A GGUF file quantizes each layer's expert stacks in a block format of its own, so `begin(..., "gguf", ...,
@@ -251,8 +275,14 @@ them: its gate and up rows, then at the next 64-byte boundary its down rows
 ([code/gguf_experts.py](code/gguf_experts.py)). Bundles are cached, staged and streamed over the link as any other.
 
 - **The slot** is the smallest layer bundle past which the wider layers hold at most a sixteenth of the experts' bytes.
-  A narrower layer's bundle is padded to it on the device; in host memory the padding's pages are one shared filler's,
-  so the ram tier holds the experts' own bytes, and a miss or a staged layer brings those alone over the link. A wider layer's is stored in pieces of a slot and kept whole on the device,
+  In host memory and in the store file a narrower layer's bundles take their own bytes, and a miss or a staged layer
+  brings those alone over the link. Where every miss goes over the link the device's slots are of a few sizes too
+  ([code/slot_sizes.py](code/slot_sizes.py), `reasons.slot_sizes`): each layer's experts take slots of the smallest
+  kind that holds them, as many kinds as leave each one the slots a decode plan may ask for (a layer's experts) when
+  the cache has given half its memory back. Beside the CPU tier, on the disk tier and in slots lent by a KV pool every
+  slot is the largest. Hy4.1-flash Q3_K_S (eight sizes, 2.3 to 3.8 MB) on an RTX 5090: 7,113 experts in the 20.4 GiB
+  that held 5,828, 83 % of decode reads hit where 76 % did, 27.8 tok/s where it was 25.9, and 61 GB of store
+  where the file took 79. A wider layer's is stored in pieces of a slot and kept whole on the device,
   outside the cache (`reasons.outsized`).
 - **The arithmetic** is crit's kernel gguf-rows', read where the rows lie in the cache's slots: decode rows on its
   gathered gemv, a prompt chunk's routes grouped by slot on its matmul, which has the same bits, so a prompt row has its
@@ -272,7 +302,7 @@ something it cannot do gets a part here, never a cache, a store or a CPU tier be
 | --- | --- | --- |
 | Where bundles are kept | `Store` in [expert_store.py](code/expert_store.py) | `BundleStore` in host memory, `FileStore` ([file_store.py](code/file_store.py)) on disk; `exchange()` serves a store the device cannot read in place |
 | What the cache keeps | `Residency` in [device_residency.py](code/device_residency.py), by name in `POLICIES` | `clock`, `recent`, `ranked`, each with its host twin |
-| How experts are stored | `formats.stored()` in [formats.py](code/formats.py) | a checkpoint's tensors, a GGUF's rows |
+| How experts are stored | `formats.stored()` in [formats.py](code/formats.py) | a checkpoint's tensors, in one format or a format a layer, a GGUF's rows |
 | Who computes a miss | `DeviceDispatch` in [device_dispatch.py](code/device_dispatch.py) | the native CPU tier, the GGUF one in torch |
 
 [pricing.py](code/pricing.py) measures what a miss costs, [decide.py](code/decide.py) chooses from it and
@@ -349,7 +379,7 @@ from Core's census of the device (the engine's `"memory"` telemetry has all of i
 | `swaps` | 512 | The most misses a round copies in (ranked: the most experts one boundary swaps in) |
 | `swap_period`, `side_swaps` | 3, on | Ranked policy: the rounds between swap boundaries, and a boundary's copies on a side stream beside the round |
 | `fill_blocks` | 32 | Thread blocks of the copies' fill kernel: too few and a round waits for its copies |
-| `prompt_arithmetic` | `auto` | `tensor`: prompt chunks on tensor cores; `declared`: the decode rows' order. `auto` is `tensor` where the engine asks `repeatable` or `row-exact` prompt rows, else `declared` ([exactness](../../../../docs/PLUGINS.md#exactness)) |
+| `prompt_arithmetic` | `auto` | `tensor`: prompt chunks on tensor cores; `fp4-row`: `tensor`, with 4-bit activations for the prompt rows of experts without input scales; `declared`: the decode rows' order. `auto` is `tensor` where the engine asks `repeatable` or `row-exact` prompt rows, else `declared` ([exactness](../../../../docs/PLUGINS.md#exactness)) |
 | `reserve_mib` | 3072 | Device memory left free at `open()`, until the warm requests ran |
 | `elastic` | on | The cache grows and shrinks with the device's free memory; off, it keeps its size from `open()` |
 | `store_dir`, `store_path` | empty | Where the bundle store file is kept, or an existing complete store. With neither, the store goes to the host's plugin cache where there is one, else it is built in host memory at every load |
@@ -359,6 +389,18 @@ from Core's census of the device (the engine's `"memory"` telemetry has all of i
 | `record_routes`, `trace_path` | 0, empty | Record the decode routes for `--trace` and the bench |
 | `workers`, `pin` | -1, on | The CPU tier's threads |
 | `max_tokens`, `round_rows` | 64, 64 | The most tokens a decode call posts the CPU at once, and the rows of a captured round the cache counts reads and hits for |
+
+### A drafter beside the cache
+
+Every verified draft brings expert misses of its own, and the drafter's weights take memory the cache would hold
+experts in. So the model template's rounds choose between their widest draft and none by their own times
+([draft widths](../../../../docs/PLUGINS.md#captured-rounds), `width_policy: auto`), each tried on served text: the times
+calibrated at load are of held rows, which take the same token every time, so without drafts their experts are all in
+the cache. Hy4.1-flash (Q3_K_S, 61 GB of experts
+over an RTX 5090's link, three 600-token prompts of 160 sampled tokens each, twice) decoded at 19.2 tok/s with seven
+drafts in every round, 25.4 where the rounds choose, and 27.8 without its drafter, whose 1,400 slots held experts
+instead. Where the telemetry's `drafts.rounds_by_width` has nearly every round at width 0, build the engine without the
+drafter.
 
 ### How `misses: auto` decides
 

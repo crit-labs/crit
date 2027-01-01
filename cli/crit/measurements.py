@@ -4,12 +4,18 @@ measured, so a measurement whose key is unchanged is not taken again.
 A measurement's key is the content it depends on, and nothing else: its kind; its subject (a package's manifest
 digest or a route digest for Eval, serve --check and A/B; a plugin's closure, the SHA-256 of every file of its
 part, for a plugin test); the GPU (name and compute capability); the checkpoint (its manifest's or Eval's model
-identity); the protocol (crit Eval's protocol and version for an Eval, crit's version for the rest); and the options
+identity); the protocol (crit Eval's protocol, version and code for an Eval, crit's version for the rest); for an Eval
+the environment it ran in (crit.environment: crit's code, the libraries, the driver, the switches); and the options
 that change what is measured (the parts, stage, context, quality terms and headroom of an Eval). Its digest names
 it. A measurement is reused only where every field of its key is the same: a lookup with any field changed finds
 nothing, and says which fields differ from the nearest kept one, so a refusal reads as a reason. A reused
 measurement is labelled where it lands (`reused`: the key digest, where it was measured and why it applies), and
-nothing about how Eval measures changes: an Eval is reused whole, never part by part.
+nothing about how Eval measures changes.
+
+An Eval is reused whole, when asked for. Without asking, a round that does not certify takes one part of an earlier one:
+the fixed texts' scores (`eval-scores`), which follow from the engine's arithmetic alone. What is kept is the journal of
+the round that scored them, its subject the engine without the package's name (crit.engine.routes.package_digest), and
+crit-eval carries them (crit_eval.run.carry). Everything timed is measured in every round.
 
 A store is a folder (a workspace's measurements/, an engine's measurements/):
 
@@ -19,19 +25,20 @@ from pathlib import Path
 
 from crit.records import digest, now, read_json, write_json
 
-KINDS = ("eval", "serve-check", "plugin-test", "ab")
-KEY_FIELDS = ("kind", "subject", "gpu", "checkpoint", "protocol", "options")
+KINDS = ("eval", "eval-scores", "serve-check", "plugin-test", "ab")
+KEY_FIELDS = ("kind", "subject", "gpu", "checkpoint", "protocol", "environment", "options")
+NAMED = ("environment", "options")   # the fields a refusal names by what differs in them
 FOLDER = "measurements"
 
 
-def measurement_key(kind, subject, gpu, checkpoint, protocol, options=None):
-    """A measurement's key (module docstring), checked."""
+def measurement_key(kind, subject, gpu, checkpoint, protocol, options=None, environment=None):
+    """A measurement's key (module docstring), checked. environment: crit.environment's, for a kind keyed by it."""
     if kind not in KINDS:
         raise ValueError(f"A measurement is one of {', '.join(KINDS)}, not {kind!r}")
     if not isinstance(subject, dict) or not subject:
         raise ValueError("A measurement's subject names what it measured: a package, route or plugin digest")
     return {"kind": kind, "subject": subject, "gpu": _gpu(gpu), "checkpoint": checkpoint, "protocol": protocol,
-            "options": options or {}}
+            "options": options or {}, **({"environment": environment} if environment is not None else {})}
 
 
 def _gpu(gpu):
@@ -41,10 +48,11 @@ def _gpu(gpu):
 
 
 def differences(key, other):
-    """The key fields in which two keys differ (subject, gpu, options and so on: options by option name)."""
-    found = [field for field in KEY_FIELDS if field != "options" and key.get(field) != other.get(field)]
-    options, theirs = key.get("options") or {}, other.get("options") or {}
-    found += [f"options.{name}" for name in sorted(set(options) | set(theirs)) if options.get(name) != theirs.get(name)]
+    """The key fields in which two keys differ (subject, gpu and so on; the environment and the options by name)."""
+    found = [field for field in KEY_FIELDS if field not in NAMED and key.get(field) != other.get(field)]
+    for field in NAMED:
+        mine, theirs = key.get(field) or {}, other.get(field) or {}
+        found += [f"{field}.{name}" for name in sorted(set(mine) | set(theirs)) if mine.get(name) != theirs.get(name)]
     return found
 
 

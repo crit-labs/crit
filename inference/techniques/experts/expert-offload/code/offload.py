@@ -103,6 +103,7 @@ class ExpertOffload:
         self.loaded = 0
         self._prompt_open = False
         self._last_layer = None
+        self._ahead = None       # the decode layer routed before its rows: (layer, ids, slot table, slots withdrawn)
         self.device = None
 
     # -- the host form: the reference block over the expert_source's matrices ----------------------------------------
@@ -159,7 +160,8 @@ class ExpertOffload:
         """Before the loads: the routed experts' geometry (layers counts every layer whose experts load(), a draft
         layer's included), the device bytes the model will still allocate (its KV, state and prompt pools), and the
         checkpoint's identity for a store file. Format "gguf" (a GGUF checkpoint's experts as stored) takes each
-        layer's formats, {layer: (gate_up type, down type)}. decode_rows and top: the most rows one decode round runs
+        layer's formats, {layer: (gate_up type, down type)}; format "mixed" (a checkpoint whose layers' experts are
+        stored in several formats) each layer's format, {layer: name}. decode_rows and top: the most rows one decode round runs
         through a layer, every plan of the round counted (a captured round lists its victims once, at its start), and
         the routes a row takes: they bound the slots a link layer's misses take a round (link_reserve()). host_bytes:
         the host memory the model will still take beside the experts (lookup tables it places off the device, in host
@@ -208,7 +210,7 @@ class ExpertOffload:
                 self.reasons["padded"] = (f"experts {inter} wide are stored {wide} wide, with zeros: the FP4 tensor "
                                           "cores take whole blocks of 128")
         if self.tier == "device":
-            widths = {layer: max(size, sizes[layer]) for layer in range(int(layers))}
+            widths = {layer: sizes[layer] for layer in range(int(layers))}   # each layer's own, no slot's
             if self.placement is not None and free is not None:
                 self.placement.plan({"expert_stores": int(experts) * sum(widths.values())}, {"device": free, "host": 0})
             for layer, width in widths.items():
@@ -253,6 +255,12 @@ class ExpertOffload:
         self._load_kernel()
         return wide if getattr(self.kernel, "fp4_available", lambda device=None: False)(self.device) else inter
 
+    def _store_bytes(self, layout):
+        """The bytes of a store file of this engine's experts on its tier."""
+        if self.tier == "disk":
+            return self.store_layers * self.shape[1] * FileStore.pitch_of(int(layout["bundle_bytes"]))
+        return expert_store.host_bytes(layout, self.store_layers, self.shape[1])
+
     def _store_path(self, identity):
         given = self._option("store_path")
         if given:
@@ -261,10 +269,8 @@ class ExpertOffload:
                                                                                getattr(self.source, "csf", None))
             want = (FileStore if disk else expert_store.BundleStore).index(layout, self.store_layers, self.shape[1],
                                                                            self._identity(identity))
-            store_files.check_named(Path(given).expanduser(), want, self.store_layers * self.shape[1]
-                                    * int(want.get("pitch", layout["bundle_bytes"])), self.reasons["tier"])
+            store_files.check_named(Path(given).expanduser(), want, self._store_bytes(layout), self.reasons["tier"])
             return str(Path(given).expanduser())
-        experts = self.shape[1]
         parts = self._content(identity) + (["disk tier"] if self.tier == "disk" else [])   # a layout of its own
 
         def key(parts):
@@ -279,9 +285,7 @@ class ExpertOffload:
         if cache is None:
             return None
         path = Path(cache) / "expert-offload" / f"experts-{key(parts + [store_files.code_digest(self.context)])}.bin"
-        size = int(self.bundle_layout["bundle_bytes"])
-        nbytes = self.store_layers * experts * (FileStore.pitch_of(size) if self.tier == "disk" else size)
-        kept, self.reasons["store"] = store_files.keep_at(path, nbytes)
+        kept, self.reasons["store"] = store_files.keep_at(path, self._store_bytes(self.bundle_layout))
         return str(path) if kept else None
 
     def _content(self, identity):
@@ -329,8 +333,9 @@ class ExpertOffload:
         """One expert's stored tensors, as the experts slot's load() takes them: its bundle into the tier's store."""
         if self.shape is None:
             raise ValueError("call begin(layers, experts, format, hidden, inter) before the first load()")
-        if format != self.shape[2]:
-            raise ValueError(f"the experts were begun as {self.shape[2]}, not {format}")
+        if format != self._format(layer):
+            raise ValueError(f"the experts{f' of layer {layer}' if self.shape[2] == 'mixed' else ''} were begun as "
+                             f"{self._format(layer)}, not {format}")
         if self.cache is not None:
             raise ValueError("experts load before open()")
         if format == "nvfp4":   # a layer's experts carry their input scales (W4A4) or none does (W4A16)
@@ -379,8 +384,8 @@ class ExpertOffload:
         layers, experts, format, hidden, inter = self.shape
         self._load_kernel()
         self._declared_by_store()
-        a4 = set(self.a4_layers.values())
-        self.a4 = True in a4 if format == "nvfp4" else False
+        a4 = set(self.a4_layers.values())   # of the nvfp4 layers
+        self.a4 = True in a4
         if self.tier == "device":
             self.misses = "device"
             self.part = self._part(format, hidden, inter)
@@ -534,10 +539,16 @@ class ExpertOffload:
             ring_slots=self.settings.get("ring_slots"),   # 0 in a settings file: a decode-only cache (tests)
             link_layers=self.link_layers, link_slots=reserve,
             victims=self._option("victims") if self.policy == "recent" else "recent")
+        self.slots = self.cache.backed_slots()
+        if self.cache.geometry is not None:
+            kinds = self.cache.geometry.sizes
+            self.reasons["slot_sizes"] = (
+                f"slots of {len(kinds)} sizes ({', '.join(f'{b:,}' for b in kinds)} bytes) for layers whose experts are "
+                f"stored in several: {self.slots:,} slots at the start where slots of one size would be {slots:,}")
         if self._elastic():
             # A giver: the device keeps its headroom and a prompt step's room (crit_plugins.memory's step frames).
             self.memory.give(f"expert-offload:{id(self)}", self._release, self._regrow, rank=COPIES,
-                             hungry=lambda: self.cache.backed_slots() < self.shape[0] * self.shape[1])
+                             hungry=lambda: self.cache.backed_slots() < len(self.cache.own))
         if self.core:
             self.cache.pin(self.core)
         profile = self._profile_path(self._option("profile"))
@@ -604,13 +615,13 @@ class ExpertOffload:
         """A store reopened whole needs no load(): each nvfp4 layer's activations (W4A4 where its bundles carry their
         input scales, else W4A16) are read from its first expert's bundle, as a load() of it would declare them."""
         layers, experts, format, hidden, inter = self.shape
-        if format != "nvfp4" or not self.complete:
+        if not self.complete:
             return
         for layer in range(layers):
-            if layer not in self.a4_layers:
+            if self._format(layer) == "nvfp4" and layer not in self.a4_layers:
                 first = self.store.peek(layer, 0)    # from the file: the store is not sealed by it
                 gate_up, down = cpu_bundles.globals_of(first if first is not None else self.store.bundle(layer, 0),
-                                                   self.bundle_layout)
+                                                   self.stored.layout_of(self.bundle_layout, layer))
                 self.a4_layers[layer] = gate_up > 0 and down > 0
 
     def _profile_path(self, name):
@@ -675,9 +686,9 @@ class ExpertOffload:
     def _release(self, nbytes):
         """The ledger's call (the device memory's need()): give back `nbytes` or more, the coldest experts first.
         Backing goes back by whole granules, so a granule more is asked of the slots."""
-        size, elastic = int(self.bundle_layout["bundle_bytes"]), self.cache.elastic
+        elastic = self.cache.elastic
         before, held = self.cache.backed_slots(), elastic.mapped
-        after = self.cache.shrink(max(0, before - -(-(int(nbytes) + elastic.gran) // size)))
+        after = self.cache.give(int(nbytes) + elastic.gran)
         self.slots, self.shrinks = after, self.shrinks + (after < before)
         return held - elastic.mapped
 
@@ -686,10 +697,9 @@ class ExpertOffload:
         stays free for what the load still makes; then the device keeps its headroom and a step's room): grow into
         `room` free bytes, never past them (backing comes by
         whole granules, so a granule less is asked for the slots)."""
-        size, elastic = int(self.bundle_layout["bundle_bytes"]), self.cache.elastic
+        elastic = self.cache.elastic
         before, held = self.cache.backed_slots(), elastic.mapped
-        slots = (int(room) - elastic.gran) // size
-        self.slots = self.cache.grow(before + slots) if slots > 0 else before
+        self.slots = self.cache.take(int(room) - elastic.gran)
         if self.slots > before and "fill" not in self.reasons:   # the first growth: Core's serve() after the load
             self.reasons["fill"] = (f"{before:,} -> {self.slots:,} slots once the load was over "
                                     f"({room / 2**30:.2f} GiB were free past what the device keeps: the headroom "
@@ -721,8 +731,18 @@ class ExpertOffload:
 
     def _part(self, format, hidden, inter, declared=False):
         part = self.stored.rows(self)
-        part.decode_arithmetic = "declared" if declared else self._tensor()
+        part.decode_arithmetic = "declared" if declared else " and ".join(
+            sorted({self._tensor(layer) for layer in self._apart()}))
         return part
+
+    def _format(self, layer=None):
+        """The format a layer's experts are stored in (None: the engine's)."""
+        return self.stored.format_of(layer) if self.stored is not None else self.shape[2]
+
+    def _apart(self):
+        """The layers whose rows' arithmetic may differ: every one of experts stored in several formats, else [None]
+        (the engine's)."""
+        return range(self.shape[0]) if self.shape[2] == "mixed" else [None]
 
     def scratch(self):
         """Scratch for the rows of a call: the engine's (Core's), which the prompt chunk sizes a server meets grow to
@@ -765,9 +785,6 @@ class ExpertOffload:
             self.reasons["misses"] = f"the native CPU tier does not build: {str(error).splitlines()[0]}"
             return False
         layers, experts = self.shape[0], self.shape[1]
-        host, _ = self.store.region()
-        flat = host.view(-1)
-        size = int(self.bundle_layout["bundle_bytes"])
         left = self.store.left   # held on the device alone: never a miss, and not in host memory
         # The layers kept whole on the device (W4A16 beside W4A4) are never the tier's: it computes W4A4 experts, and
         # those layers' bundles carry no input scales.
@@ -777,8 +794,7 @@ class ExpertOffload:
                 for expert in range(experts):
                     if layer * experts + expert in left:
                         continue
-                    at = (layer * experts + expert) * size
-                    tier.add(layer * experts + expert, flat[at:at + size])
+                    tier.add(layer * experts + expert, self.store.bundle(layer, expert))
         except Exception as error:   # an expert the tier does not take: the misses go over the link, with the reason
             tier.close()
             if self._option("misses") == "cpu":
@@ -829,6 +845,39 @@ class ExpertOffload:
         return found
 
     # -- the routed layer -------------------------------------------------------------------------------------------
+    def route_ahead(self, layer, ids, rows=None):
+        """The routes of a decode layer whose rows the model computes later (experts:ahead): a model that knows a
+        layer's routes before the work in front of the layer calls this as soon as it has them, and forward() with the
+        same ids afterwards, no other routed layer in between. The layer is planned now and the experts the cache misses
+        come over the link beside that work, where forward() alone would wait for them. The same plan in the same order,
+        so the same slots and bits. Nothing where no copy is waited for: experts on the device, or misses the CPU tier
+        computes (it needs the rows)."""
+        self._ahead = None
+        if self.part is None:
+            self.open()
+        layer = int(layer)
+        if self.tier == "device" or layer in self.resident or (self.dispatch is not None
+                                                               and layer not in self.link_layers):
+            return
+        slots = self._planned(layer, self._kept(ids), rows, ahead=True)
+        self._ahead = (layer, ids, slots, self.cache.directory.withdrawn)
+
+    def _kept(self, routes):
+        """Each token's routes (or their weights) the keep_routes option leaves: the router's first ones."""
+        keep = int(self.options.get("keep_routes") or 0)
+        return routes[:, :keep].contiguous() if keep and routes.dim() == 2 and routes.shape[1] > keep else routes
+
+    def _planned(self, layer, ids, rows, ahead=False):
+        """A decode layer's slot table where every miss comes over the link."""
+        if self._prompt_open:
+            self.end_step(False)   # a prompt step no frame closed: this decode call ends it
+        if layer in self.link_layers and self._eager_after_others():
+            # A step decodes eagerly, the decoder's layers before the draft layer in one round: their hits and the
+            # CPU tier's copies can take every victim the round listed. A captured round plans the draft layer first
+            # (the drafter before the verify); eagerly its plan starts a round of its own, with the whole list.
+            self.cache.start_round(None)
+        return self.cache.plan(layer, ids, rows=rows, ahead=ahead)
+
     def forward(self, layer, x, ids, weights, rows=None, *, prompt):
         """out [tokens][hidden] FP32: the routed SwiGLU block of each token over its routes. prompt (required, the
         rows' phase, experts:phases): True, a prompt chunk of any length (stages the layer's misses, admits nothing);
@@ -836,12 +885,17 @@ class ExpertOffload:
         if self.part is None:
             self.open()
         layer = int(layer)
-        keep = int(self.options.get("keep_routes") or 0)
-        if keep and ids.dim() == 2 and ids.shape[1] > keep:
-            # An approximation of the model, asked for: each token's routes past the router's first `keep` are left
-            # out (not renormalized), in every tier and for decode rows and prompt chunks alike, so a row's result
-            # stays a function of its own routes and never of what the cache holds.
-            ids, weights = ids[:, :keep].contiguous(), weights[:, :keep].contiguous()
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None and (prompt or ahead[0] != layer or ahead[1].data_ptr() != ids.data_ptr()
+                                  or ahead[1].shape != ids.shape
+                                  or ahead[3] != self.cache.directory.withdrawn):
+            # Planned anew: a step ended before the layer it routed ahead, or the work since took slots of the cache
+            # (an elastic cache gives the device's memory back where a first call needs it).
+            ahead = None
+        # keep_routes is an approximation of the model, asked for: each token's routes past the router's first ones are
+        # left out (not renormalized), in every tier and for decode rows and prompt chunks alike, so a row's result
+        # stays a function of its own routes and never of what the cache holds.
+        ids, weights = self._kept(ids), self._kept(weights)
         if self.tier == "device":
             return self._rows(layer, x, ids, weights, self.stores[layer], None, self._tensor(layer, prompt), prompt)
         if layer in self.resident:
@@ -858,7 +912,7 @@ class ExpertOffload:
             link = layer in self.link_layers
             arithmetic = self._tensor(layer, True) if link else self._prompt_arithmetic(layer)
             self.part.prepare(ids.shape[0], ids.shape[1], self.shape[1], x.device, arithmetic,
-                              **self._items(ids.shape[0], ids.shape[1], self.shape[1], arithmetic))
+                              **self._items(layer, ids.shape[0], ids.shape[1], self.shape[1], arithmetic))
             if self._short_on_cpu() and not link:
                 # A short chunk where the CPU tier computes misses in the rows' own order: its missed routes go
                 # where they cost less by what open() measured, the CPU tier or the link.
@@ -869,19 +923,15 @@ class ExpertOffload:
                     return self.dispatch.forward(layer, x, ids, weights, self.cache.store, slots, prompt=True)
             store, slots = self.cache.prompt(layer, ids)
             return self._rows(layer, x, ids, weights, store, slots, arithmetic, prompt=True)
-        if self._prompt_open:
-            self.end_step(False)   # a prompt step no frame closed: this decode call ends it
-        if layer in self.link_layers and self._eager_after_others():
-            # A step decodes eagerly, the decoder's layers before the draft layer in one round: their hits and the
-            # CPU tier's copies can take every victim the round listed. A captured round plans the draft layer first
-            # (the drafter before the verify); eagerly its plan starts a round of its own, with the whole list.
-            self.cache.start_round(None)
         if self.dispatch is not None and layer not in self.link_layers:
+            if self._prompt_open:
+                self.end_step(False)   # as _planned's
             self.part.a4 = True
             decided = (lambda table: self.dispatch.post(layer, x, ids, table))
             slots = self.cache.plan(layer, ids, rows=rows, decided=decided)
             return self.dispatch.forward(layer, x, ids, weights, self.cache.store, slots, prompt=False)
-        slots = self.cache.plan(layer, ids, rows=rows)
+        slots = self._planned(layer, ids, rows) if ahead is None else ahead[2]
+        self.cache.land()
         return self._rows(layer, x, ids, weights, self.cache.store, slots, self._tensor(layer))
 
     def _eager_after_others(self):
@@ -898,8 +948,8 @@ class ExpertOffload:
                 and self._prompt_arithmetic() == "declared")
 
     def _asked_arithmetic(self):
-        """The prompt_arithmetic option, declared or tensor. auto is the faster one that keeps the level the engine
-        asks of its prompt rows (crit_plugins.kernels.asks, the configuration's exactness): tensor where it asks
+        """The prompt_arithmetic option, declared or tensor (fp4-row too: _row_prompts). auto is the faster one that
+        keeps the level the engine asks of its prompt rows (crit_plugins.kernels.asks, the configuration's exactness): tensor where it asks
         repeatable or row-exact (the kernel's tensor cores: a row's bits its own at every row count, not the decode
         rows'), declared where it asks exact or declared (the CPU's integer order, the decode rows' bits) and where it
         asks nothing, as before the option had auto."""
@@ -908,7 +958,7 @@ class ExpertOffload:
             return "declared"   # its prompt rows are its decode rows' order: the CPU tier's
         if chosen == "auto":
             chosen = "tensor" if self.asked in ("repeatable", "row-exact") else "declared"
-        return chosen
+        return "tensor" if chosen == "fp4-row" else chosen
 
     def _prompt_arithmetic(self, layer=None):
         """A prompt chunk's rows: the CPU's order only where the CPU computes decode misses and the option keeps it,
@@ -916,17 +966,15 @@ class ExpertOffload:
         chosen = self._asked_arithmetic() if self.misses == "cpu" else "tensor"
         return self._tensor(layer, True) if chosen == "tensor" else chosen
 
-    def _row_prompts(self):
-        """Whether prompt rows of NVFP4 experts without input scales run fp4-row (W4A4 at each route's own scale on the
-        FP4 tensor cores), as grouped-experts' prompt_arithmetic auto lets them: quality mode speed, an engine that asks
-        its prompt rows no more than row-exact (their bits then their own, not the decoded route's), crit's kernel with
-        FP4 tensor cores here, hidden and inter multiples of 128. Decode rows, bound by their weights' bytes, keep
-        tensor."""
-        if not self.speed or self.kernel is None or self.shape is None or self.asked not in (None, "row-exact",
-                                                                                             "repeatable"):
+    def _row_prompts(self, layer=None):
+        """Whether prompt rows of (the layer's) NVFP4 experts without input scales run fp4-row (W4A4 at each route's own scale on the
+        FP4 tensor cores): where prompt_arithmetic names it, crit's kernel has those cores here and hidden and inter are
+        multiples of 128. Their bits are then their own, not the decoded route's. Decode rows, bound by their weights'
+        bytes, keep tensor."""
+        if self._option("prompt_arithmetic") != "fp4-row" or self.kernel is None or self.shape is None:
             return False
-        _, _, format, hidden, inter = self.shape
-        return (format == "nvfp4" and hidden % 128 == 0 and inter % 128 == 0
+        _, _, _, hidden, inter = self.shape
+        return (self._format(layer) == "nvfp4" and hidden % 128 == 0 and inter % 128 == 0
                 and getattr(self.kernel, "fp4_available", lambda device=None: False)(self.device))
 
     def _tensor(self, layer=None, prompt=False):
@@ -935,13 +983,14 @@ class ExpertOffload:
         takes them, as grouped-experts' arithmetic auto chooses: fp4 for W4A4 NVFP4 experts (their bundles carry
         input scales), fp8 for FP8 ones, hidden and inter multiples of 128. Decode and prompt rows of a layer take
         the same one, so a prompt row keeps the bits of the same route decoded; but a prompt row of an NVFP4 layer
-        without input scales takes fp4-row where _row_prompts allows it (its bits then its own)."""
+        without input scales takes fp4-row where the option names it (_row_prompts; its bits then its own)."""
+        a4 = self.a4_layers.get(layer, self.a4) if layer is not None else self.a4
+        if prompt and not a4 and self._row_prompts(layer):
+            return "fp4-row"
         if not self.speed or self.kernel is None or self.shape is None:
             return "tensor"
-        _, _, format, hidden, inter = self.shape
-        a4 = self.a4_layers.get(layer, self.a4) if layer is not None else self.a4
-        if prompt and not a4 and self._row_prompts():
-            return "fp4-row"
+        _, _, _, hidden, inter = self.shape
+        format = self._format(layer)
         own = "fp4" if format == "nvfp4" and a4 else "fp8" if format in ("fp8:channel", "fp8:block") else None
         here = own is not None and getattr(self.kernel, own + "_available", lambda device=None: False)(self.device)
         return own if here and hidden % 128 == 0 and inter % 128 == 0 else "tensor"
@@ -959,18 +1008,19 @@ class ExpertOffload:
         if self.misses == "cpu":
             return kept(DECLARED, DECLARED if self._prompt_arithmetic() == "declared" else ALONE)
         apart = self._row_prompts() and (not self.a4 or False in self.a4_layers.values())   # fp4-row prompt rows
-        apart = apart or self._half(self._tensor(None, True))   # or their routes rounded to BF16
+        apart = apart or any(self._half(self._tensor(layer, True)) for layer in self._apart())   # or their routes
+        # rounded to BF16
         return kept(ALONE, ALONE._replace(order="the prompt rows'") if apart else ALONE)
 
-    def _items(self, tokens, top, slots, arithmetic):
-        """{"items": (width, tile, half)} of a prompt call of FP4 or FP8 rows, as grouped-experts runs it: the items its
+    def _items(self, layer, tokens, top, slots, arithmetic):
+        """{"items": (width, tile, half)} of a layer's prompt call of FP4 or FP8 rows, as grouped-experts runs it: the items its
         code/prompt_items.py chooses, the route rows in BF16 where the engine's prompt rows may be row-exact. {} for
         the kernel's own."""
         choice = self.code["prompt_items"]
         _, _, format, hidden, inter = self.shape
         if self.stored.one_order or not self.speed:
             return {}
-        wide = choice.takes_wide(self.kernel, self.bundle_layout, hidden, inter, arithmetic)
+        wide = choice.takes_wide(self.kernel, self.stored.layout_of(self.bundle_layout, layer), hidden, inter, arithmetic)
         chosen, why = choice.choose("auto", tokens, top, slots, hidden, inter, arithmetic, wide, self.device)
         half = self._half(arithmetic)
         if chosen is None:
@@ -987,14 +1037,16 @@ class ExpertOffload:
         if slots is None:
             slots = self._identity_slots(store.shape[0])
         self._a4(layer)
-        items = self._items(ids.shape[0], ids.shape[1], slots.numel(), arithmetic) if prompt else {}
+        items = self._items(layer, ids.shape[0], ids.shape[1], slots.numel(), arithmetic) if prompt else {}
         y = self.part.route_outputs(layer, x, ids, store, slots, arithmetic, **items)
         return self.part.combine(y, ids, weights)
 
     def _a4(self, layer):
         """The device part reads `layer` as its experts are stored: W4A4 where its nvfp4 bundles carry input scales."""
-        if self.shape[2] == "nvfp4":
+        if self._format(layer) == "nvfp4":
             self.part.a4 = self.a4_layers.get(layer, self.a4)
+        elif self.shape[2] == "mixed":
+            self.part.a4 = False
 
     def _identity_slots(self, n):
         import torch
@@ -1054,6 +1106,9 @@ class ExpertOffload:
                "bundle_bytes": int(self.bundle_layout["bundle_bytes"]), "reasons": dict(self.reasons),
                "prompt_arithmetic": self._prompt_arithmetic() if self.misses is not None else None,
                "decode_arithmetic": getattr(self.part, "decode_arithmetic", None)}
+        if format == "mixed":   # {format: the layers stored in it}
+            out["formats"] = {name: [layer for layer in range(layers) if self._format(layer) == name]
+                              for name in sorted(self.stored.kinds)}
         if self.items_chosen:
             out["prompt_items"] = {str(t): v for t, v in sorted(self.items_chosen.items())}
         if int(self.options.get("keep_routes") or 0):
@@ -1111,15 +1166,15 @@ class ExpertOffload:
         report = self.memory.report() if self.cache is not None and self.memory is not None else None
         if report is None:
             return None
-        size, reserved = int(self.bundle_layout["bundle_bytes"]), report["torch"]["reserved"]
+        reserved = report["torch"]["reserved"]
         if self._elastic():   # the slots are an elastic range, beside torch's allocator
             cache, model = self.cache.elastic.mapped, reserved
         else:                 # the slots are a torch allocation (the cache's own, or a KV pool's spare bytes)
-            cache = (self.cache.backed_slots() + 1) * size
+            cache = int((self.cache.backed_slots() + 1) * self.cache.slot_bytes())
             model = max(0, reserved - cache)
         holders = sorted((report.get("plugins") or {}).items(), key=lambda item: -item[1])[:3]
         return {"total": report["total"], "cache": int(cache), "model": int(model), "free": report["free"],
-                "bundle": size, "holders": [[plugin, int(held)] for plugin, held in holders],
+                "bundle": int(self.cache.slot_bytes()), "holders": [[plugin, int(held)] for plugin, held in holders],
                 "tensors": (report.get("tensors") or [])[:3]}
 
     def close(self):

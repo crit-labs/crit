@@ -31,6 +31,29 @@ class DenseProjectionsTests(PluginTestCase):
             lambda rows=rows, dtype=dtype: p.matmul(x[:rows], m, dtype, prompt=rows > 8)
             for rows in (64, 16, 3, 1) for dtype in (None, torch.float32)])
 
+    def test_a_chunk_padded_into_a_captured_bucket_has_the_unpadded_chunks_rows(self):
+        # prompts:projections through crit_plugins.prompt_graphs: the gemm path's rows follow the bucket's length (the
+        # same values, rounded apart); the rows path says why it is not captured
+        if self.device() != "cuda":
+            self.skipTest("CUDA graphs")
+        import torch
+        from crit_plugins.prompt_graphs import PromptGraphs
+        p = self.assemble()["projections"]
+        self.assertEqual(p.round_problems(prompt=True), [])
+        rows = self.assemble(options={"prompt": "rows"})["projections"]
+        self.assertIn("a launch a row", rows.round_problems(prompt=True)[0])
+        self.assertEqual(rows.round_problems(), [])
+        g = torch.Generator().manual_seed(4)
+        table = torch.randn(97, 256, generator=g).cuda().bfloat16()
+        matrix = p.load({"weight": torch.randn(32, 256, generator=g).cuda()}, "bf16")
+        prompts = PromptGraphs(lambda batch: p.matmul(table.index_select(0, batch.tokens_t), matrix, prompt=True),
+                               device="cuda", buckets=(16, 128))
+        self.assertEqual(prompts.prepare(), [16, 128])
+        tokens = [(7 * t) % 97 for t in range(128)]
+        for count in (3, 16, 40, 128):
+            got = prompts.run(0, 0, tokens[:count])[:count]
+            torch.testing.assert_close(got, p.matmul(table[tokens[:count]], matrix, prompt=True), atol=0.3, rtol=1e-2)
+
     def test_it_says_it_re_encodes_no_draft_matrix_and_refuses_one(self):
         # Its facts name no projections:draft-<encoding>, so a model plugin's draft-precision auto keeps a drafter's
         # matrices as stored here; asked one anyway (an option set), load() refuses it.

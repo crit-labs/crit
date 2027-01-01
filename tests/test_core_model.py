@@ -298,9 +298,14 @@ class ConfigRuleParityTests(unittest.TestCase):
             config = random_config(rng)
             expected = eval_rules(self.root, config)
             actual = core_rules(config)
+            section = expected["section"]
+            windowed = section.get("kv_lora_rank") and "sliding_attention" in (section.get("layer_types") or ())
             for key, value in expected.items():
                 with self.subTest(case=case, rule=key):
-                    if isinstance(value, type):
+                    if windowed and not isinstance(value, type) and key.startswith(("kv", "fixed")):
+                        # that Eval let a windowed latent layer's cache grow and sized its window as plain heads'
+                        self.assertLessEqual(actual["kv"] or 0, expected["kv"] or 0, config)
+                    elif isinstance(value, type):
                         self.assertIs(actual[key], mc.ConfigError, (config, value))
                     else:
                         self.assertEqual(actual[key], value, config)
@@ -346,6 +351,11 @@ class ConfigRuleParityTests(unittest.TestCase):
         self.assertEqual(mc.fixed_state_bytes(EVAL_FIXED, 1), 3 * recurrent + 2 * 1 * 8 * 128)
         self.assertEqual(mc.kv_elements_per_token({"num_hidden_layers": 4, "kv_lora_rank": 512, "qk_rope_head_dim": 64}),
                          4 * (512 + 64))
+        # latent layers that attend a sliding window keep the window's latents and grow no further
+        latent = {"num_hidden_layers": 4, "kv_lora_rank": 512, "qk_rope_head_dim": 64, "num_attention_heads": 8,
+                  "head_dim": 32, "sliding_window": 128, "layer_types": ["sparse_attention"] + ["sliding_attention"] * 3}
+        self.assertEqual(mc.kv_elements_per_token(latent), 512 + 64)
+        self.assertEqual(mc.fixed_state_bytes(latent, 2), 3 * 128 * (512 + 64) * 2)
         self.assertEqual(mc.attention_shape(mc.text_section(EVAL_HYBRID)), (1, 2, 8, 1))
         self.assertEqual(mc.position_limit(DEEPSEEK), (163840, "yarn rope scaling: 4096 original positions x factor 40"))
         self.assertEqual(mc.position_limit(YARN_PARAMETERS)[0], 131072)

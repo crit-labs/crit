@@ -399,13 +399,24 @@ class EngineTests(t.Engines):
                 self.assertEqual(Path(info["draft_folder"]).resolve(), self.drafters[fmt][1].resolve())
                 taps = sorted(i + 1 for i in FORMATS[fmt]["dflash_config"]["target_layer_ids"])
                 self.assertEqual(model.taps, tuple(taps))
-                kept = []
-                prompt = model.feature_head.prompt
+                kept = []   # the prompt's feature rows, of its eager chunks and of its captured ones
+                prompt, chunks = model.feature_head.prompt, model.prompts
                 model.feature_head.prompt = lambda rows, hidden: (kept.append(hidden.float().cpu()),
                                                                   prompt(rows, hidden))[1]
+                if chunks is not None:
+                    run = chunks.run
+
+                    def tapped(sequence, first, inputs, *args, **options):
+                        found = run(sequence, first, inputs, *args, **options)
+                        if found is not None and model.chunk_rows:   # else the head's prompt() reads them above
+                            kept.append(found[0][:len(inputs)].float().cpu())
+                        return found
+                    chunks.run = tapped
                 ids = self.prompts(1, PROMPT)[0]
                 engine.generate(ids, 1, stop_tokens=[], sampling=GREEDY)
                 model.feature_head.prompt = prompt
+                if chunks is not None:
+                    del chunks.run
                 with torch.no_grad():
                     states = self.reference(torch.tensor([ids], device=self.device), output_hidden_states=True)
                 feature = torch.cat(kept)

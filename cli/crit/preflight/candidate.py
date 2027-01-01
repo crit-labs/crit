@@ -67,6 +67,10 @@ def facts(model, plugin=None):
     drafts = any(name.startswith(prefix) for name in names) if prefix else False
     if source.draft_blocks:   # a GGUF's, among the model's blocks: read where the layout names the parts of one
         drafts = "draft" in ((layout.get("gguf") or {}).get(source.weights.architecture) or {})
+    parts = ((layout.get("gguf") or {}).get(getattr(source.weights, "architecture", None)) or {}).get("parts") or {}
+    if parts:   # a GGUF's parts as the layout names them: the ones its blocks store
+        held = {name.split(".", 2)[2] for name in names if name.startswith("blk.")}
+        names = [*names, *(read for part, read in parts.items() if part in held)]
     stored = sorted(fact for fact in architecture_facts(model) if fact.startswith("stored:"))
     return {"model_plugin": (plugin or {}).get("id"), "routed": bool(config.moe is not None and config.routed_layers()),
             "recurrent": "linear_attention" in kinds,
@@ -129,6 +133,11 @@ def library_selection(model, found=None, tables_off_device=False, companion=Fals
         slots += ["router", "experts", "expert_source"]
     if found["draft_layer"]:
         slots.append("drafter")
+    # What the model plugin itself requires beyond them: a looped decoder's short convolutions take the recurrence
+    # slot with no linear-attention layer in the config.
+    from ..plugins import library
+    slots += [slot for slot in library()[found["model_plugin"]].get("requires", ())
+              if slot in DEVICE_DEFAULTS and slot not in slots]
     use = {"model": found["model_plugin"], **{slot: DEVICE_DEFAULTS[slot] for slot in slots}}
     for slot, needs in needed_facts(found).items():
         if needs and slot in use:
@@ -147,7 +156,7 @@ def library_selection(model, found=None, tables_off_device=False, companion=Fals
         # what crit plugins offload gives every engine whose experts may exceed the device (AGENTS.md): the KV pools
         # hold what their open sequences use and the expert cache the rest
         options["attention-state"] = {"elastic": True}
-        if found["recurrent"]:
+        if "recurrence" in use:
             options[use["recurrence"]] = {"elastic": True}
     plugins = list(dict.fromkeys(use.values()))
     if found["draft_layer"]:
@@ -157,12 +166,15 @@ def library_selection(model, found=None, tables_off_device=False, companion=Fals
     return {"use": use, "options": options}, plugins
 
 
-def build_run(store, model, mode, sources, selection, plugins, request=None, criteria="crit run preflight"):
+def build_run(store, model, mode, sources, selection, plugins, request=None, criteria="crit run preflight",
+              decisions=True, log=None):
     """A run of `model` in quality mode `mode` with one candidate packaged from the library's plugins `plugins` under
     `selection` (crit run create, recon, capture, resolve, plan, candidate and package, as an engine build does them).
-    request: the run request's other values (kv_tokens, device, headrooms). Returns (run_id, candidate_id)."""
+    request: the run request's other values (kv_tokens, device, headrooms). decisions: whether the package carries what
+    its plugins time at load, as a build's does (crit.run.recorded, which loads the engine on the device). Returns
+    (run_id, candidate_id)."""
     from ..plugins import add
-    from ..run import recon
+    from ..run import recon, recorded
     from ..run.capture import capture
     view = store.create({"model_path": str(model), "correctness_criteria": criteria, "quality_mode": mode,
                          "candidate_budget": 64,
@@ -202,6 +214,7 @@ def build_run(store, model, mode, sources, selection, plugins, request=None, cri
         "label": "library defaults", "rationale": criteria, "strategy": "library defaults",
         "configuration": configuration, "plan_id": plan_id, "lever_fates": {}, "store_decisions": {}})
     (sources / "configuration.json").unlink()   # crit writes the candidate's completed configuration into the package
-    store.package(run_id, candidate["candidate_id"], sources,
-                  {"build": {"toolchain": {"identity": criteria}, "dependencies": [], "command": ["none"]}})
+    recorded.package(store, run_id, candidate["candidate_id"], sources,
+                     {"build": {"toolchain": {"identity": criteria}, "dependencies": [], "command": ["none"]}},
+                     log=log, decisions=decisions)
     return run_id, candidate["candidate_id"]

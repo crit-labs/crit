@@ -246,6 +246,8 @@ class ProductTests(unittest.TestCase):
         self.assertEqual(folders.pop("crit.library.models"), ROOT / "models")
         # crit's kernel templates, kernels/ as package data of crit.library.kernels (crit_kernels.build.library).
         self.assertEqual(folders.pop("crit.library.kernels"), ROOT / "kernels")
+        # Core's C++ source, which crit core build builds, as package data of crit.library.core (crit_core.native.core_source).
+        self.assertEqual(folders.pop("crit.library.core"), ROOT / "inference" / "core")
         # crit mcp's guides, from the checkout's root as crit.library.guides' package data: exactly its GUIDES.
         self.assertEqual(folders.pop("crit.library.guides"), ROOT)
         # Read from server.py's source, as this test runs without crit_core, which importing the server needs.
@@ -259,7 +261,7 @@ class ProductTests(unittest.TestCase):
         found = {".".join((name, *init.parent.relative_to(folder).parts))
                  for name, folder in folders.items() for init in folder.rglob("__init__.py")}
         self.assertEqual(sorted(setuptools["packages"]),
-                         sorted(found | {"crit.library.inference.techniques", "crit.library.models", "crit.library.kernels", "crit.library.guides"}))
+                         sorted(found | {"crit.library.inference.techniques", "crit.library.models", "crit.library.kernels", "crit.library.core", "crit.library.guides"}))
         self.assertEqual({p.name for p in (ROOT / "cli").iterdir() if p.is_dir()}, {"crit"})
         self.assertEqual({p.name for p in (ROOT / "api").iterdir() if p.is_dir()}, {"crit_api"})
         self.assertEqual({p.name for p in (ROOT / "mcp").iterdir() if p.is_dir()}, {"crit_mcp"})

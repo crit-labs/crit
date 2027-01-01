@@ -185,3 +185,29 @@ def test_pipelined_rows_give_the_default_bits(shape):
         for pipelined in (lambda step: True, lambda step: step == 1, lambda step: step == 0):
             found = pool_run(kn, shape, lambda step, i=i: i, pipelined)
             assert all(torch.equal(a, b) for a, b in zip(found[0] + list(found[1:]), base[0] + list(base[1:]))), (i, PIPE[i - 1] if i else "defaults")
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("shape", [(16, 48, 128, 128), (2, 4, 128, 96), (1, 2, 64, 100), (1, 3, 200, 70)])
+def test_pipelined_long_rows_give_the_default_bits(shape):
+    """Rows of a prompt's lengths, in one call: each of their windows of tokens is staged while the one before it runs."""
+    kh, vh, dk, dv = shape
+    counts = [8, 9, 1, 16, 17, 64, 300]
+    q, k, v, g, b = pool_inputs(sum(counts), kh, vh, dk, dv, seed=dk + dv)
+    meta = torch.tensor([[sum(counts[:i]), n, i, rs.FINAL, i] for i, n in enumerate(counts)], dtype=torch.int32, device=dev)
+
+    def run(module, pipelined):
+        n = len(counts)
+        states = torch.randn(1, n, vh, dk, dv, generator=torch.Generator().manual_seed(1)).mul_(0.1).to(dev)
+        stash = torch.zeros(1, n, 2 * module.pool_half_floats(kh, vh, dk, dv, 1), device=dev)
+        control = torch.zeros(1, n, 2 * module.pool_blocks(vh, dv), dtype=torch.int32, device=dev)
+        scratch, out = torch.zeros(n, vh, dk, dv, device=dev), torch.zeros(sum(counts), vh, dv, device=dev)
+        module.pool_delta(out, states, stash, control, scratch, q, k, v, g, b, meta=meta, rows=n, kind=module.FINAL, layer=0,
+                          capacity=1, scale=dk ** -0.5, pipelined=pipelined)
+        return out, scratch
+
+    base = run(rs, False)
+    for i in range(len(PIPE) + 1):
+        kbuild.select(kn, "pool-delta-pipe", i)
+        assert all(torch.equal(a, b) for a, b in zip(run(kn, True), base)), (i, PIPE[i - 1] if i else "defaults")
+    kbuild.select(kn, "pool-delta-pipe", -1)

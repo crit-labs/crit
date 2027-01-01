@@ -118,7 +118,7 @@ def _dependent(device):
 __all__ = ["KINDS", "PIECE", "MAX_COLUMNS", "MAX_WIDTH", "EPILOGUES", "Derive", "attend", "derive", "cuda_block",
            "cuda_chunk", "cuda_parts", "cuda_ramp", "cuda_splits", "flash_block", "flash_chunk", "flash_parts",
            "flash_tile", "head_chunk", "low_prompt", "owner", "partitions", "piece_size", "prefill", "prefill_blocks",
-           "prefill_blocks_bytes", "prefill_low", "prefill_rows", "release", "shares_blocks", "sigmoid_gate", "tile_for", "workspace_floats", "write"]
+           "low_floats", "prefill_blocks_bytes", "prefill_low", "prefill_rows", "release", "shares_blocks", "sigmoid_gate", "tile_for", "workspace_floats", "write"]
 
 KINDS = {"bf16": 0, "fp16": 0, "fp8": 1, "fp8:row": 2, "int8": 3, "nvfp4": 4, "nvfp4:decoded": 5}
 # "nvfp4:decoded" (5): nvfp4 rows decoded to the queries' 16-bit type (e2m1 x e4m3, exact) beside their FP32 scales per
@@ -181,13 +181,14 @@ _partials = Workspace(torch.float32, 4096)           # a window launch's partial
 _rings = Workspace(torch.float32, 4096)              # a fused launch's split states, or a serial one's running outputs
 _syncs = Workspace(torch.int32, 1024, zeros=True)    # its sync words, zero between launches
 _states = Workspace(torch.float32)                   # the state a prompt chunk in passes carries from pass to pass
+_low_states = Workspace(torch.float32)               # the ranges' states of a low-precision prompt chunk
 _unread = Workspace(torch.float32, zeros=True)       # what the pointers a launch does not read point to
 
 
 def release(key):
     """Drop an owner's workspaces and its ragged prompt plans (its captured graphs must be gone: they replay into
     them), so an engine's close leaves nothing of it on the device."""
-    for held in (_partials, _rings, _syncs, _states, _unread):
+    for held in (_partials, _rings, _syncs, _states, _low_states, _unread):
         held.release(key)
     for at in [at for at in _ragged_plans if at[0] == key]:
         del _ragged_plans[at]
@@ -937,10 +938,14 @@ FUSED_WORKSPACE = 64 << 20        # bytes a fused launch's ring of states may ta
 FUSED_PARTIALS = 128 << 20        # workspace bytes (workspace_floats) a fused launch may take as a window launch
 FUSED_DEPTH = 2                   # groups of slots a fused tile's ring holds (deeper rings measured slower: their
                                   # programs run ahead of the folds, which then trail the last split)
-FUSED_SERIAL = 125                # a fused launch whose tiles reach this percent of the programs the GPU holds at once
-                                  # runs one program a tile (cuda-fused's knob SERIAL, 0: this; never a bit): below it
-                                  # the ring form's programs a split fill the GPU better (measured, RTX 5090: README)
-_CUDA_WINDOW, _CUDA_FUSED, _CUDA_PREFILL, _CUDA_SERIAL = 0, 1, 2, 3
+FUSED_SERIAL = (125, 100)         # a fused launch whose tiles reach this percent of the programs the GPU holds at once
+                                  # walks each tile's splits in turn (cuda-fused's knob SERIAL, 0: this; never a bit),
+                                  # by one program a tile or by a chain of them, which spreads the last tiles over the
+                                  # GPU; below it the ring form's programs a split fill the GPU better (measured, RTX
+                                  # 5090: README)
+SERIAL_SEGMENT = 8192             # positions a program of a chain walks before the next one takes its tile's state
+                                  # (scheduling only, never a bit); tables of no more positions: a program a tile
+_CUDA_WINDOW, _CUDA_FUSED, _CUDA_PREFILL, _CUDA_SERIAL, _CUDA_CHAIN = 0, 1, 2, 3, 4
 
 
 class _Params(ctypes.Structure):
@@ -999,7 +1004,7 @@ def _cuda_plan(lib, structure, hq, hkv, page, rows, fresh=False, length=-1):
     positions its page tables hold: a tuning's length ranges, kernel.json "lengths"), the rules resolved for its
     variant, whether it reads fresh rows and the GPU's shared memory. structure _CUDA_SERIAL (a fused launch's serial
     form): with the FP32 floats of running outputs a tile keeps in the launch's workspace as a sixth value (0: in
-    registers)."""
+    registers) and the warps a row group as a seventh."""
     out = (ctypes.c_int * _PLAN_FIELDS)()
     err = lib.crit_cw_plan(structure, hq, hkv, int(page), int(rows), int(bool(fresh)), int(length), out)
     if err == 1:
@@ -1007,7 +1012,7 @@ def _cuda_plan(lib, structure, hq, hkv, page, rows, fresh=False, length=-1):
                            "another structure)")
     if err == 2:
         raise ValueError(f"a cuda tile of blocks of {out[3]} does not fit the GPU's shared memory")
-    return tuple(out[:5]) + ((out[8],) if structure == _CUDA_SERIAL else ())
+    return tuple(out[:5]) + ((out[8], out[6]) if structure == _CUDA_SERIAL else ())
 
 
 _held_programs = {}
@@ -1308,19 +1313,21 @@ def _fused_workspace(device, chains, rows, dvp, parts):
     return group, depth, buffer[:ring], buffer[ring:ring + run], sync
 
 
-def _cuda_serial(lib, device, d, dv, hq, hkv, page, k_kind, columns, rows, fresh, length):
+def _cuda_serial(lib, device, d, dv, hq, hkv, page, k_kind, columns, rows, fresh, length, chained):
     """A fused cuda launch's serial form where it runs that way, as _cuda_plan gives it, else None: the launch's tiles
     (its rows' columns times the query heads a KV head, in the plan's tiles, times the value split and the KV heads)
     reach cuda-fused's SERIAL percent (0: FUSED_SERIAL; 1: every launch) of the programs the device holds at once
-    (_cuda_resident). Each tile is then one program that walks its row's splits in turn; below that the launch's
-    programs take a split each, so that short launches over long rows still fill the GPU. The same bits either way."""
+    (_cuda_resident). A tile's splits are then walked in turn, by one program or, `chained` (the tables hold more
+    positions than SERIAL_SEGMENT), by a chain of them, a segment of splits each; below that the launch's programs take
+    a split each, so that short launches over long rows still fill the GPU. The same bits either way."""
     out = (ctypes.c_int * _PLAN_FIELDS)()
     if lib.crit_cw_plan(_CUDA_SERIAL, hq, hkv, int(page), int(columns), int(bool(fresh)), int(length), out):
         return None   # a sweep build of another structure, or a tile the GPU does not hold
-    plan = tuple(out[:5]) + (out[8],)
+    plan = tuple(out[:5]) + (out[8], out[6])
     held = _cuda_resident(lib, _CUDA_SERIAL, plan[0], device)
     tiles = -(-columns * (hq // hkv) // (16 * plan[1])) * plan[4] * rows * hkv
-    share = int(_knobs("cuda-fused", _flash_key(d, dv, hq, hkv, page, k_kind), columns)["SERIAL"]) or FUSED_SERIAL
+    share = int(_knobs("cuda-fused", _flash_key(d, dv, hq, hkv, page, k_kind), columns)["SERIAL"])
+    share = share or FUSED_SERIAL[chained]
     return plan if held > 0 and (share <= 1 or tiles * 100 >= held * share) else None
 
 
@@ -1360,12 +1367,12 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
         raise ValueError(f"a cuda split ({chunk} positions) is a multiple of the block ({block})")
     lib = _cuda_lib(device, T=t_kind, KIND=k_kind, D=d, DV=dv, W=int(num_warps or 0), S=int(num_stages or 0),
                     VS=int(vsplit or 0) if fused else 0)
-    serial = None
+    serial, chained = None, tables.shape[1] * page > SERIAL_SEGMENT
     if fused and parents is None:
-        # One program a tile, walking its splits in turn, where the launch's tiles fill the GPU that way (the same
-        # bits: a speed choice, by the programs the device holds at once).
+        # Each tile's splits in turn, by one program or a chain of them, where the launch's tiles fill the GPU that way
+        # (the same bits: a speed choice, by the programs the device holds at once).
         serial = _cuda_serial(lib, device, d, dv, hq, hkv, page, k_kind, columns, R, fresh is not None,
-                              tables.shape[1] * page)
+                              tables.shape[1] * page, chained)
     if serial is None and fused and offsets is None and workspace is None and _fused_as_window(
             R * columns, hq, cuda_splits(tables.shape[1] * page, chunk,
                                          tuple(ramp) if ramp is not None else cuda_ramp(d, dv, hq, hkv, page, kind)),
@@ -1375,7 +1382,7 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
         fused = False
         lib = _cuda_lib(device, T=t_kind, KIND=k_kind, D=d, DV=dv, W=int(num_warps or 0), S=int(num_stages or 0),
                         VS=0)
-    structure = _CUDA_SERIAL if serial else _CUDA_FUSED if fused else _CUDA_WINDOW
+    structure = (_CUDA_CHAIN if chained else _CUDA_SERIAL) if serial else _CUDA_FUSED if fused else _CUDA_WINDOW
     entry, warps, _, built_block, split = serial[:5] if serial else _cuda_plan(
         lib, structure, hq, hkv, page, columns, fresh is not None, tables.shape[1] * page)
     if built_block != block:
@@ -1389,11 +1396,20 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
     _cuda_rows_ok(q, out)
     P = _cuda_params(q, key_pages, value_pages, key_scales, value_scales, out, lse, scale, multipliers, hq, hkv, page)
     if serial:
-        # The tiles' running outputs where a thread's registers do not hold them (FP32, a tile's rows x value columns)
-        floats = tiles * split * R * hkv * serial[5]
+        # The tiles' running outputs where a thread's registers do not hold them (FP32, a tile's rows x value columns),
+        # and what a chain's segments hand on: those the registers hold, the maxima and the sums.
+        chains, segments = tiles * split * R * hkv, 1
+        run = chains * serial[5]
+        floats = run
+        if chained:
+            P.group = -(-SERIAL_SEGMENT // chunk)
+            segments = -(-parts // P.group)
+            floats += chains * ((0 if serial[5] else 16 * warps * (dv // split)) + 128 * warps * serial[6])
+            P.sync = _syncs.take(device, 2 + chains).data_ptr()
         if floats:
             fits = workspace is not None and workspace.dtype == torch.float32 and workspace.numel() >= floats
-            P.run = (workspace if fits else _rings.take(device, floats)).data_ptr()
+            held = workspace if fits else _rings.take(device, floats)
+            P.run, P.po = held.data_ptr(), held[run:].data_ptr()
         P.tiles = tiles
     elif fused:
         dvp = dv // split
@@ -1442,7 +1458,7 @@ def _attend_cuda(q, key_pages, value_pages, kind, k_kind, tables, rows, starts, 
         P.stride_fk, P.stride_fv, P.stride_fr = fk.stride(0), fv.stride(0), fstride
     P.n_parts, P.chunk, P.cols, P.flags, P.block = parts, chunk, columns, flags, block
     P.ramp, P.ramp_k = ramp
-    _cuda_launch(lib, structure, entry, P, device, (tiles, 1 if serial else parts, R * hkv))
+    _cuda_launch(lib, structure, entry, P, device, (tiles, segments if serial else parts, R * hkv))
     if not fused:
         # The staged merge: deep batches where its programs fit the GPU at once, shallow ones where they do not.
         P.merge = 1 if columns * hq * R <= ORDER_MULTIPROCESSORS else 2
@@ -1906,21 +1922,28 @@ def prefill_rows(q, key_pages, value_pages, kind, tables, starts, counts, positi
 
 
 # -- low-precision prompt chunks (structure "low-prefill") ------------------------------------------------------------
-LOW_QK = {"int8": 8, "fp4": 4, "fp8": 9}   # the tuning key's numbers
+LOW_QK = {"int8": 8, "fp4": 4, "fp8": 9, "fp8x1": 10}   # the tuning key's numbers
 LOW_PV = {"fp8": 8, "16": 16}
 LOW_GROUPS = (32, 64, 128)   # positions a group: the FP8 products' k-step needs 32 at least
-LOW_FP8_KINDS = ("fp8", "fp8:row")   # the page kinds whose codes qk "fp8" multiplies as they are stored
+LOW_CODES = {"fp8": 2, "fp8x1": 1}   # the qk that multiply the pages' codes as stored: the E4M3 terms a query takes
+LOW_FP8_KINDS = ("fp8", "fp8:row")   # their page kinds
 
 
-def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
+def low_group(qk, head_dim):
+    """The positions a group of a low-precision chunk: 64; 32 for qk "fp8" past 128-wide heads (a warp's share of them)."""
+    return 32 if qk == "fp8" and head_dim > 128 else 64
+
+
+def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=None):
     """None where prefill_low serves prompt chunks of these heads, query dtype, page kind and arithmetic on `device`,
     else why not, a sentence. The feature checks: a CUDA GPU of compute capability 8.0 or newer (INT8 tensor cores);
     pv "fp8" where the GPU multiplies FP8 (8.9 on); qk "fp4" where it multiplies block-scaled FP4 (10.0 on: elsewhere
     Triton's dot_scaled emulates it in BF16, slower than the 8-bit form beside it). Heads of one width, a power of two
-    from 32 to 256, 16-bit queries. qk "fp8" (the CUDA tile of cuda_low.cu) multiplies the codes FP8 pages store: those
-    page kinds, pv "fp8", groups of 64, 64- or 128-wide heads and BF16 queries."""
+    from 32 to 256, 16-bit queries. qk "fp8" and "fp8x1" (the CUDA tile of cuda_low.cu) multiply the codes
+    FP8 pages store: those page kinds, pv "fp8", low_group()'s groups, 64-, 128- or 256-wide heads and BF16 queries."""
     if qk not in LOW_QK or pv not in LOW_PV:
         return f"qk is {' or '.join(LOW_QK)} and pv {' or '.join(LOW_PV)}, not {qk!r} and {pv!r}"
+    group = low_group(qk, head_dim) if group is None else group
     if group not in LOW_GROUPS:
         return f"group is one of {LOW_GROUPS}, not {group}"
     if kind not in KINDS:
@@ -1929,11 +1952,12 @@ def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
         return "low-precision prompt chunks read keys and values of one width, a power of two from 32 to 256"
     if dtype not in (torch.bfloat16, torch.float16):
         return "low-precision prompt chunks take 16-bit queries"
-    if qk == "fp8":
-        if kind not in LOW_FP8_KINDS or pv != "fp8" or group != 64:
-            return f"qk fp8 multiplies the codes of {' and '.join(LOW_FP8_KINDS)} pages, with pv fp8 and groups of 64"
-        if head_dim not in (64, 128) or dtype != torch.bfloat16:
-            return "qk fp8 takes 64- or 128-wide heads and BF16 queries"
+    if qk in LOW_CODES:
+        if kind not in LOW_FP8_KINDS or pv != "fp8" or group != low_group(qk, head_dim):
+            return (f"qk {qk} multiplies the codes of {' and '.join(LOW_FP8_KINDS)} pages, with pv fp8 and groups of "
+                    f"{low_group(qk, head_dim)} at this width")
+        if head_dim not in CUDA_WIDTHS or dtype != torch.bfloat16:
+            return f"qk {qk} takes 64-, 128- or 256-wide heads and BF16 queries"
     device = torch.device(device)
     if device.type != "cuda" or not torch.cuda.is_available():
         return "low-precision prompt chunks run on CUDA GPUs (elsewhere: attention-state's torch form)"
@@ -1942,26 +1966,30 @@ def low_prompt(head_dim, value_dim, dtype, kind, qk, pv, device, group=64):
         return "INT8 tensor cores need compute capability 8.0 or newer"
     if pv == "fp8" and not _hardware_fp8(device):
         return "FP8 P V needs FP8 tensor cores (compute capability 8.9 or newer): pv 16"
-    if qk == "fp8" and not _hardware_fp8(device):
+    if qk in LOW_CODES and not _hardware_fp8(device):
         return "FP8 Q K^T needs FP8 tensor cores (compute capability 8.9 or newer): qk int8"
     if qk == "fp4" and capability[0] < 10:
         return "FP4 queries and keys need block-scaled FP4 tensor cores (compute capability 10.0 or newer): qk int8"
     return None
 
 
-def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="int8", pv="fp8", group=64,
+def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="int8", pv="fp8", group=None,
                 key_scales=None, value_scales=None, multipliers=(1.0, 1.0), scale=None, out=None, lse=None,
-                fresh=None, sinks=None):
+                fresh=None, sinks=None, workspace=None):
     """A prompt chunk of one sequence as prefill() takes it (q [T][heads][dim] at positions position.., an int or a
     one-element int64 device tensor; table [pages] int32; fresh (keys, values) or (keys, values, first); sinks; out
-    and lse), in low precision (the module's "Low-precision prompt chunks"): qk "int8", "fp4" or "fp8" (the stored FP8
-    codes as they are, structure "cuda-low-prefill"; no fresh rows), pv "fp8" or "16", `group` positions a group (32, 64 or 128: the arithmetic's own, not a knob). No sliding window, distance bias or
-    derived keys (prefill serves those). ValueError where low_prompt() refuses the call."""
+    and lse), in low precision (the module's "Low-precision prompt chunks"): qk "int8", "fp4", "fp8" or "fp8x1" (the
+    stored FP8 codes as they are, a query as two E4M3 terms or as one, structure "cuda-low-prefill"; no fresh rows), pv
+    "fp8" or "16", `group` positions a group (32, 64 or 128: the arithmetic's own, not a knob; low_group()'s without
+    one). No sliding window, distance bias or derived keys (prefill serves those). workspace: an FP32 tensor for the
+    ranges' states of a qk "fp8" or "fp8x1" chunk past LOW_RANGE positions (low_floats a token; a chunk it does not hold
+    whole runs in several launches), else the module's. ValueError where low_prompt() refuses the call."""
     k_kind = _check_kind(kind, key_scales)
     _check_sinks(sinks, q)
     T, hq, d = q.shape
     hkv = key_pages.shape[-2]
     dv = _width(value_pages.shape[-1], k_kind)
+    group = low_group(qk, d) if group is None else group
     why = low_prompt(d, dv, q.dtype, kind, qk, pv, q.device, group)
     if why:
         raise ValueError(f"prefill_low: {why}")
@@ -1969,11 +1997,11 @@ def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="i
         raise ValueError("query heads are a multiple of the KV heads")
     device = q.device
     out = torch.empty_like(q) if out is None else out
-    if qk == "fp8":
+    if qk in LOW_CODES:
         if fresh is not None:
-            raise ValueError("prefill_low: qk fp8 reads every position from the pages (no fresh rows)")
+            raise ValueError(f"prefill_low: qk {qk} reads every position from the pages (no fresh rows)")
         return _prefill_low_cuda(q, key_pages, value_pages, k_kind, table, position, page, key_scales, value_scales,
-                                 multipliers, scale, out, lse, sinks)
+                                 multipliers, scale, out, lse, sinks, workspace, qk)
     kp, vp = _codes(key_pages, kind, device), _codes(value_pages, kind, device)
     ks = key_scales if key_scales is not None else _dummy(device)
     vs = value_scales if value_scales is not None else ks
@@ -2012,9 +2040,10 @@ def prefill_low(q, key_pages, value_pages, kind, table, position, page, *, qk="i
 
 class _LowParams(ctypes.Structure):
     """cuda_low.cu's LowParams, field for field."""
-    _fields_ = ([(n, ctypes.c_void_p) for n in ("q", "kp", "vp", "ks", "vs", "table", "first", "out", "lse", "sinks")]
+    _fields_ = ([(n, ctypes.c_void_p) for n in ("q", "kp", "vp", "ks", "vs", "table", "first", "out", "lse", "sinks",
+                                              "part_out", "part_state")]
                 + [(n, ctypes.c_longlong) for n in ("stride_qt", "stride_qh", "stride_ot", "stride_oh", "first0")]
-                + [(n, ctypes.c_int) for n in ("cols", "hq", "hkv", "page")]
+                + [(n, ctypes.c_int) for n in ("cols", "hq", "hkv", "page", "ranges", "terms")]
                 + [(n, ctypes.c_float) for n in ("scale", "k_mult", "v_mult", "pad")])
 
 
@@ -2027,15 +2056,26 @@ def _low_lib(device, k_kind, d):
         lib.crit_cl_launch.argtypes = [ctypes.POINTER(_LowParams), ctypes.c_void_p]
         lib.crit_cl_launch.restype = ctypes.c_int
         lib.crit_cl_error.argtypes, lib.crit_cl_error.restype = [ctypes.c_int], ctypes.c_char_p
-        if lib.crit_cl_params_size() != ctypes.sizeof(_LowParams):
-            raise RuntimeError("cuda_low.cu's LowParams and the package's _LowParams differ")
+        if lib.crit_cl_params_size() != ctypes.sizeof(_LowParams) or lib.crit_cl_range() != LOW_RANGE:
+            raise RuntimeError("cuda_low.cu's LowParams or RANGE and the package's _LowParams or LOW_RANGE differ")
         _cuda_libs[key] = lib
     return lib
 
 
+LOW_RANGE = 32768   # positions a program of cuda_low.cu's tile reads (its RANGE: the arithmetic's own, not a knob)
+
+
+def low_floats(heads, value_dim, positions):
+    """The FP32 floats a token of a qk "fp8" or "fp8x1" chunk takes in prefill_low's workspace over a table of `positions`
+    positions: each range's output (BF16), maximum and sum; 0 where one range holds them."""
+    ranges = -(-int(positions) // LOW_RANGE)
+    return ranges * heads * (value_dim // 2 + 2) if ranges > 1 else 0
+
+
 def _prefill_low_cuda(q, key_pages, value_pages, k_kind, table, position, page, ks, vs, multipliers, scale, out, lse,
-                      sinks):
-    """prefill_low(..., qk="fp8", pv="fp8"): the chunk through cuda_low.cu's tile, each tile's positions in one range."""
+                      sinks, workspace=None, qk="fp8"):
+    """prefill_low(..., qk="fp8" or "fp8x1", pv="fp8"): the chunk through cuda_low.cu's tile, each tile's positions in
+    ranges of LOW_RANGE (as many as the table holds where the position is read on the device), their states in the workspace."""
     T, hq, d = q.shape
     device = q.device
     _cuda_rows_ok(q, out)
@@ -2046,25 +2086,39 @@ def _prefill_low_cuda(q, key_pages, value_pages, k_kind, table, position, page, 
     P.q, P.kp, P.vp, P.table, P.out = (t.data_ptr() for t in (q, key_pages, value_pages, table, out))
     if ks is not None:
         P.ks, P.vs = ks.data_ptr(), vs.data_ptr()
-    if torch.is_tensor(position):
+    on_device = torch.is_tensor(position)
+    if on_device:
         position = _as(position, torch.int64)
-        P.first = position.data_ptr()
-    else:
-        P.first0 = int(position)
-    if lse is not None:
-        P.lse = lse.data_ptr()
     if sinks is not None:
         P.sinks = sinks.data_ptr()
     P.stride_qt, P.stride_qh, P.stride_ot, P.stride_oh = q.stride(0), q.stride(1), out.stride(0), out.stride(1)
-    P.cols, P.hq, P.hkv, P.page = T, hq, key_pages.shape[-2], int(page)
+    P.hq, P.hkv, P.page, P.terms = hq, key_pages.shape[-2], int(page), LOW_CODES[qk]
     P.scale = float(scale if scale is not None else d ** -0.5) * attention_softmax.LOG2E
     P.k_mult, P.v_mult = float(multipliers[0]), float(multipliers[1])
+    positions = table.numel() * int(page) if on_device else int(position) + T
+    floats, most = low_floats(hq, d, positions), T
+    P.ranges = max(1, -(-positions // LOW_RANGE)) if floats else 1
+    if floats:
+        given = workspace is not None and workspace.dtype == torch.float32 and workspace.numel() >= floats
+        most = min(T, workspace.numel() // floats) if given else T
+        states = workspace if given else _low_states.take(device, floats * most)
+        P.part_state = states.data_ptr()
+        P.part_out = P.part_state + 8 * P.ranges * most * hq
     lib = _low_lib(device, k_kind, d)
     stream = torch.cuda.current_stream(device).cuda_stream
-    with torch.cuda.device(device):
-        err = lib.crit_cl_launch(ctypes.byref(P), ctypes.c_void_p(stream))
-    if err:
-        raise RuntimeError(f"paged-kv-attention cuda-low-prefill launch: {lib.crit_cl_error(err).decode()}")
+    for t in range(0, T, most):   # (a row's bits do not follow its launch)
+        P.cols = min(most, T - t)
+        P.q, P.out = q[t:].data_ptr(), out[t:].data_ptr()
+        if lse is not None:
+            P.lse = lse[t:].data_ptr()
+        if on_device:
+            P.first, P.first0 = position.data_ptr(), t
+        else:
+            P.first0 = int(position) + t
+        with torch.cuda.device(device):
+            err = lib.crit_cl_launch(ctypes.byref(P), ctypes.c_void_p(stream))
+        if err:
+            raise RuntimeError(f"paged-kv-attention cuda-low-prefill launch: {lib.crit_cl_error(err).decode()}")
     return out
 
 

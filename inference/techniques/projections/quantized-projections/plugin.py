@@ -401,7 +401,7 @@ class DeviceMatrices:
           prompt_rows, whether a prompt row keeps them at every length, chunk and bucket; prompt_exact, whether it has
           those of the row decoded.
         - prompt_activations, by quantized format, as crit-eval prices prefill by them: stored (the format's own, W4A4
-          or W8A8) or what the option names; nvfp4_by_role where NVFP4 matrices' roles differ. chosen: what an option
+          or W8A8), pair (each row as the sum of two of the format's own) or what the option names; nvfp4_by_role where NVFP4 matrices' roles differ. chosen: what an option
           left to choose became, and by what. prompt_arithmetic: what the prompt rows are multiplied as.
         - prompt_kernels, by role (else format): the kernels of the prompt rows. The native GEMMs (fp8-block-rows
           gemm-native, int-block-experts gemm-native) with prompt_gemm native, one pinned configuration a matrix shape
@@ -425,8 +425,8 @@ class DeviceMatrices:
         arithmetic = {f: self.arithmetic(f) for f in sorted(self.loaded - {"draft"})}
         # a format's prompt activations as a configuration asks them: stored (the format's own), or 16-bit ones, by
         # the name of a weight-only NVFP4 matrix's prompt arithmetic
-        prompt = {f: "stored" if how["activations"] == f else {"fp16": "fp16_acc"}.get(how["activations"],
-                                                                                    how["activations"])
+        names = {"fp16": "fp16_acc", **dict.fromkeys(device_matrices.PAIRS.values(), "pair")}
+        prompt = {f: "stored" if how["activations"] == f else names.get(how["activations"], how["activations"])
                   for f, how in arithmetic.items() if f != "bf16"}
         decode = {f: self.decode_arithmetic(f) for f in prompt}
         named = lambda arithmetic: "stored" if arithmetic == "nvfp4" else arithmetic
@@ -721,8 +721,11 @@ def tile_activation_problems(options, stored, encoded=()):
     for format in sorted(own.keys() & (set(stored) | set(encoded))):
         if activation(format) != "stored":
             continue
+        multiplied = "16-bit activations"
         if format == "nvfp4" and format not in stored:
             why = "re-encoded at load (head or trunk nvfp4), its matrices carry no activation scale: weight only"
+        elif options[own[format]] == device_matrices.PAIRS.get(format, ""):
+            why, multiplied = f"the {own[format]} option says so", "pairs of quantized rows"
         elif options[own[format]] == "bf16":
             why = f"the {own[format]} option keeps them weight only"
         elif named.get(format, decode) == "bf16":
@@ -732,8 +735,8 @@ def tile_activation_problems(options, stored, encoded=()):
             continue
         problems.append(f"the configuration asks the {format} matrices' prompt rows to multiply {format} "
                         f"activations (prompt_activations stored), and with {by} they multiply what their decode "
-                        f"rows do, 16-bit activations: {why}. Set decode_activations (or decode_formats) to prompt, "
-                        f"ask bf16 of {format} in the plan, or set prompt_gemm to a GEMM that keeps the level asked")
+                        f"rows do, {multiplied}: {why}. Set decode_activations (or decode_formats) to prompt, "
+                        f"ask what they multiply of {format} in the plan (bf16, pair), or set prompt_gemm to a GEMM that keeps the level asked")
     return problems
 
 

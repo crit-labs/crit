@@ -333,7 +333,7 @@ class Fp4PromptTile(Fp4Tile):
     quantized activations (the tests check every row against the FP4 decode tile bit for bit). The yardstick is
     Fp4Tile's: cuBLASLt's NVFP4 GEMM on the same weight bytes."""
     structure = "fp4-prompt-tile"
-    # PK is prompt_fp4_config's `knob` argument (fp4_prompt.cu -> prompt_fp4_grid -> prompt_parts.h), no template
+    # PK is launch_config's `knob` argument (code_prompt.cuh -> prompt_parts.h), no template
     # argument: the configurations that differ in it alone compile to the same code.
     runtime = ("PK",)
 

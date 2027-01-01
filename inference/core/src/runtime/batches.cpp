@@ -178,21 +178,36 @@ bool Engine::Impl::step_mixed() {
         const auto extra=std::uint32_t(std::min<std::uint64_t>(remaining,desired-item.budget.token_work)/quantum*quantum);
         item.budget.token_work+=extra; remaining-=extra;
     };
+    // A prefill whose pass the model holds rides every step: its tokens had their grant when the pass began, so it
+    // takes none of this step's, and the prefills beside it begin theirs. Its grant is a quantum, uncounted, widened by
+    // the work the others leave: the step that ends its pass may go past it by as much as any prefill's step.
+    const auto riding=[&](const Lane& lane){return !lane.prefilled && lane.pass.tokens;};
+    const auto ride=[&] {
+        for(std::size_t n=0;n<lanes.size();++n) {
+            const auto i=(prefill_cursor+n)%lanes.size();
+            if(!eligible(lanes[i]) || !riding(lanes[i])) continue;
+            items.push_back(work(lanes[i]));
+            items.back().budget.token_work=declaration.prefill_work_quantum;
+            expand(items.back());
+        }
+    };
     if(profile.batch_policy==BatchPolicy::fair) {
         // Minimum grants before widening; rotate spare capacity fairly.
         for(std::size_t n=0;n<lanes.size() && remaining;++n) {
             const auto i=(prefill_cursor+n)%lanes.size();
-            if(eligible(lanes[i])) add(i);
+            if(eligible(lanes[i]) && !riding(lanes[i])) add(i);
         }
         if(!items.empty()) prefill_cursor=(items.front().key.lane+1)%lanes.size();
         for(auto& item:items) expand(item);
+        ride();
     } else {
         // One oldest prefill receives a minimum grant before decoders once
         // aged. This still makes progress with a one-token group budget.
         auto urgent=lanes.size();
         for(std::size_t n=0;n<lanes.size();++n) {
             const auto i=(prefill_cursor+n)%lanes.size(); const auto& lane=lanes[i];
-            if(eligible(lane) && !lane.prefilled && lane.prefill_wait_steps>=profile.prefill_starvation_steps &&
+            if(eligible(lane) && !lane.prefilled && !riding(lane) &&
+               lane.prefill_wait_steps>=profile.prefill_starvation_steps &&
                (urgent==lanes.size() || lane.prefill_wait_steps>lanes[urgent].prefill_wait_steps)) urgent=i;
         }
         // When one prefill consumes the whole budget, aged prefills must not
@@ -211,13 +226,14 @@ bool Engine::Impl::step_mixed() {
         for(std::size_t j=decode_start;j<items.size();++j) expand(items[j]);
         for(std::size_t n=0;n<lanes.size() && remaining;++n) {
             const auto i=(prefill_cursor+n)%lanes.size();
-            if(i!=urgent && eligible(lanes[i]) && !lanes[i].prefilled) add(i);
+            if(i!=urgent && eligible(lanes[i]) && !lanes[i].prefilled && !riding(lanes[i])) add(i);
         }
         bool moved_cursor=false;
         for(auto& item:items) if(!item.budget.prefill_complete) {
             if(!moved_cursor) { prefill_cursor=(item.key.lane+1)%lanes.size(); moved_cursor=true; }
             expand(item);
         }
+        ride();
         for(auto& lane:lanes) if(eligible(lane) && !lane.prefilled &&
             lane.prefill_wait_steps<std::numeric_limits<std::uint32_t>::max()) ++lane.prefill_wait_steps;
     }

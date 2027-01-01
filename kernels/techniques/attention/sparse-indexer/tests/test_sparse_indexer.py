@@ -262,6 +262,23 @@ def test_the_cuda_select_picks_what_the_triton_programs_pick(n, k, t):
 
 
 @pytest.mark.kernels_ci
+def test_the_triton_programs_read_the_slices_a_token_fills():
+    """Slices of more scores than the CUDA select holds: the second launch reads the picks of the slices a token
+    fills and no others, and a slice of k scores or fewer takes them all. The reference's picks for ends around k, a
+    slice and several, with ties, NaNs and -inf, whatever lies past an end."""
+    n, k = 70000, 2048
+    g = torch.Generator().manual_seed(3)
+    s = torch.randn(3, n, generator=g)
+    s[:, torch.randint(0, n, (n // 3,), generator=g)] = 0.0
+    s[:, torch.randint(0, n, (n // 50,), generator=g)] = float("nan")
+    s[:, torch.randint(0, n, (n // 40,), generator=g)] = float("-inf")
+    s = s.to(dev)
+    for filled in ((0, 1, k - 1), (k, k + 1, 4 * k), (4 * k + 1, 5 * k, n)):
+        ends = torch.tensor(filled, dtype=torch.int32, device=dev)
+        assert torch.equal(si.topk(s, ends, k).long(), ref.sparse_index(s, ends, k)), filled
+
+
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("k", [512, 7])
 def test_each_token_selects_in_the_slices_its_keys_fill(k):
     """The CUDA select's launches read on the device how many slices of 4,096 a token fills: one launch gives the list

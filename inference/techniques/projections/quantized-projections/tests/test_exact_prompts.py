@@ -2,6 +2,7 @@
 the decode rows' activations and plan, so a prompt row's output has the bits of the same row decoded alone (a scored
 token's log-probability is the served one's: preserve mode's exact honesty), in any chunk, into every output type, at
 real widths; the facts say prompt_exact; a selection that cannot keep it says so or is refused."""
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -151,6 +152,43 @@ class ExactPromptTests(PluginTestCase):
         other = plugin.load(self.stored("fp8:channel", 1024, 2048), "fp8:channel")
         self.assertEqual((other.path, other.gemm), ("mma", "tile"))
         self.assertEqual(plugin.facts()["row_invariance"]["prompt_exact"], True)
+
+    def test_rows_as_pairs_keep_their_decode_bits_in_prompts_and_are_near_the_16_bit_product(self):
+        """activations nvfp4_pair, fp8_activations fp8_pair: each row the sum of two quantized rows on mma-rows' code
+        tiles in both phases; a width they do not take multiplies 16-bit rows, and other GEMMs are refused."""
+        torch = self.torch
+        mma = self.nvfp4.mma("cuda")
+        if not mma.pair_mma("nvfp4", torch.device("cuda")):
+            self.skipTest("pairs run on the sm_120 family")
+        options = {"activations": "nvfp4_pair", "fp8_activations": "fp8_pair", "prompt_gemm": "tile", "gemv": "fp4"}
+        plugin = self.assemble(options=options, context=OnCuda())["projections"]
+        exact = self.assemble(options={"activations": "bf16", "fp8_activations": "bf16", **TILE},
+                              context=OnCuda())["projections"]
+        for (format, near), (n, k) in itertools.product((("nvfp4", 2e-2), ("fp8:channel", 2e-3)), SHAPES):
+            with self.subTest(format=format, shape=(n, k)):
+                stored = self.stored(format, n, k)
+                m, wide = (p.load(dict(stored), format) for p in (plugin, exact))
+                self.assertEqual((m.path, m.gemm, m.prompt_kernel),
+                                 ("mma_fp4_pair" if format == "nvfp4" else "mma_fp8_pair", "tile",
+                                  "mma-rows fp4-prompt-tile"))
+                x = torch.randn(1100, k, generator=self.g).cuda().to(torch.bfloat16)
+                call = lambda p, m, rows, out=torch.float32: p.matmul(rows.clone(), m, out, prompt=long_call(rows, p))
+                found = call(plugin, m, x)
+                for step in (1, 16, 64):
+                    self.assertTrue(torch.equal(found[:192], torch.cat([call(plugin, m, x[r:r + step])
+                                                                        for r in range(0, 192, step)])), step)
+                self.assertTrue(torch.equal(found[1000:], call(plugin, m, x[1000:])))
+                want = call(exact, wide, x)
+                self.assertLess(float((found - want).norm() / want.norm()), near)
+                del m, wide
+        facts = plugin.facts()
+        self.assertEqual(facts["prompt_activations"], {"fp8": "pair", "nvfp4": "pair"})
+        self.assertEqual(facts["row_invariance"]["prompt_exact"], True)
+        narrow = plugin.load(self.stored("fp8:channel", 1024, 2080), "fp8:channel")
+        self.assertEqual((narrow.activations, narrow.gemm), ("bf16", "tile"))
+        with self.assertRaisesRegex(ValueError, "prompt_gemm tile and gemv fp4"):
+            self.assemble(options={**options, "prompt_gemm": "pinned"}, context=OnCuda())["projections"].load(
+                self.stored("fp8:channel", 1024, 2048), "fp8:channel")
 
     def test_an_engine_that_asks_exact_prompt_rows_gets_the_prompt_tile_by_auto(self):
         """prompt_gemm auto under the configuration's exactness: exact prompt rows run the prompt tile with the

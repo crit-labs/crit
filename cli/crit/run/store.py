@@ -27,7 +27,7 @@ from .records import (
     request_spec, safe_path, text, timestamp, validate_attempt_reservation, validate_attempt_result,
     validate_spec, verify_inventory, write_json,
 )
-from . import cost, events, hub, ladder, plans, recon, replay
+from . import cost, events, hub, ladder, plans, recon, replay, untested as left_open
 from .onto import describe_onto, onto_terms, store_base
 from .state import RunState, complete, next_step
 
@@ -564,11 +564,7 @@ class RunStore:
         at = RunState(self.directory(run_id))
         with lease(at.root):
             value = plans.draft(at.root, at.run, at.bounds)
-        path = Path(path)
-        if path.exists():
-            raise ValueError(f"{path} exists: plan --draft writes a new skeleton, so name another file")
-        path.write_text(json.dumps(value["plan"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        return {"written": str(path), **value}
+        return self._drafted(path, "plan", value)
 
     @store_operation
     def next(self, run_id):
@@ -831,8 +827,25 @@ class RunStore:
             events.append(at.root, "candidate_selected", candidate_id)
         return self.get(run_id)
 
+    def stop_draft(self, run_id, path):
+        """crit run ... stop --draft: write the stop record's skeleton to `path` (refusing to overwrite a file) and
+        return it with the defaults nothing tested and what limits the speed (untested.draft)."""
+        at = RunState(self.directory(run_id))
+        with lease(at.root):
+            value = left_open.draft(at.root, at.standing["selected_candidate_id"])
+        return self._drafted(path, "stop", value)
+
+    @staticmethod
+    def _drafted(path, kind, value):
+        path = Path(path)
+        if path.exists():
+            raise ValueError(f"{path} exists: {kind} --draft writes a new skeleton, so name another file")
+        path.write_text(json.dumps(value[kind], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return {"written": str(path), **value}
+
     @store_operation
-    def stop(self, run_id, reason, critique=None, opportunities=None, cleanup="external", message="", headroom=None):
+    def stop(self, run_id, reason, critique=None, opportunities=None, cleanup="external", message="", headroom=None,
+             untested=None):
         if reason not in STOP_REASONS or cleanup not in {"external", "settled", "unresolved"}:
             raise ValueError("Invalid stopping reason or cleanup state")
         headroom = headroom_record(headroom, reason)
@@ -848,9 +861,15 @@ class RunStore:
                 if missing:
                     raise ValueError(f"{reason} requires an account of {', '.join(missing)}: the newest Eval "
                                      f"({newest.relative_to(root).as_posix()}) measured the long-context curve")
+            # What the build leaves open, as crit finds it: a finished build answers for its untested defaults.
+            left = left_open.defaults(root, at.standing["selected_candidate_id"]) if critique else None
+            if reason in left_open.FINISHED:
+                untested = left_open.check(left, untested)
             events.append(root, "run_stopped", detail={"reason": reason, "cleanup": cleanup, "critique": critique,
                                                        "opportunities": opportunities or [], "headroom": headroom,
-                                                       "message": message})
+                                                       "message": message, "left_open": {
+                                                           **left, "untested": untested or {},
+                                                           "limits": left_open.limits(root)} if left else None})
             # What the run's engines kept to load sooner (served.Served's cache: an expert store of tens of gigabytes)
             # goes with the run's last segment; a resumed run's first load builds it again.
             shutil.rmtree(root / ".plugin-cache", ignore_errors=True)

@@ -59,12 +59,12 @@ checkpoint ships (crit-eval's
 | `ablate` | `--candidate ID [--variant NAME ...] [--set ...] [--repetitions 3] [--rounds 1] [--data EVAL_DATA [--quality]] [--no-smoke] [--smoke-test TEST ...] [--seconds N]`; builds the packaged, not yet sealed candidate again with each variant of its plugins, benches and smoke-tests each, and keeps `logs/ablation-ATTEMPT.json` ([ablation](#ablation)) |
 | `kernels` | `--candidate ID [--nvcc PATH] [--seconds N]`; an [external engine](#external-engines) only: traces the kernels each resident case launches per phase with crit-eval's CUPTI tracer (`logs/kernels-ATTEMPT.json`); a plugin package is traced in process with `crit eval kernels --package` |
 | `profile` | `--candidate ID [--case ID] [--tokens 32] [--families JSON] [--nvcc PATH] [--hipcc PATH] [--seconds N]`; where a served engine's time goes per token, by kernel family ([profile](#profile)) |
-| `eval` | `--candidate ID --data EVAL_DATA_DIR [--only PART] [--baseline RESULT\|CANDIDATE] [--label TEXT] [--seconds N] [--stage 1\|2\|3\|full] [--certify] [--budget-minutes N] [--reuse] [--resume [ATTEMPT]]`; serves the packaged candidate through `crit serve` under a benchmark attempt and runs Eval over the chat API with the run's quality terms and `kv_tokens`, as far as its rung on the [candidate ladder](#the-candidate-ladder) allows; retains `candidates/ID/eval/ATTEMPT.json` beside its journal ([Eval evidence](#eval-evidence)), writes the plan's [outcome](#outcome) and prints the priorities the result gives. `--resume` goes on from an attempt that stopped (default the newest with a journal); `--reuse` takes an Eval the workspace keeps for exactly this measurement ([reusable measurements](#reusable-measurements)); `--baseline` takes a result's path or a candidate's id; a candidate of this run is also the engine a certified Eval's [generality gate](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#held-out-prompts-and-generality) measures beside this one, and without one the gate says it was not measured |
+| `eval` | `--candidate ID --data EVAL_DATA_DIR [--only PART] [--baseline RESULT\|CANDIDATE] [--label TEXT] [--seconds N] [--stage 1\|2\|3\|full] [--certify] [--budget-minutes N] [--reuse\|--fresh] [--resume [ATTEMPT]]`; serves the packaged candidate through `crit serve` under a benchmark attempt and runs Eval over the chat API with the run's quality terms and `kv_tokens`, as far as its rung on the [candidate ladder](#the-candidate-ladder) allows; retains `candidates/ID/eval/ATTEMPT.json` beside its journal ([Eval evidence](#eval-evidence)), writes the plan's [outcome](#outcome) and prints the priorities the result gives. `--resume` goes on from an attempt that stopped (default the newest with a journal); `--reuse` takes an Eval the workspace keeps for exactly this measurement; without `--certify` the fixed texts' scores of an earlier Eval of the same engine are carried, and `--fresh` scores them again ([reusable measurements](#reusable-measurements)); `--baseline` takes a result's path or a candidate's id (one without an Eval is measured by the generality gate alone); a candidate of this run is also the engine a certified Eval's [generality gate](https://github.com/crit-labs/crit-eval/blob/main/docs/MEASUREMENTS.md#held-out-prompts-and-generality) measures beside this one, and without one the gate says it was not measured |
 | `seal` | `--candidate ID --lifecycle STATE [--failure TEXT]`; closes the candidate |
 | `select` | `--candidate ID`; selects a sealed eligible candidate |
 | `record-routes` | `--candidate ID --corpus FILE [--out PATH] [--routes N] [--max-tokens N] [--seconds N]`; serves an unsealed candidate with its routing plugin recording routes, answers every prompt of a general corpus (a JSON list of texts, `{"text"}` or `{"messages"}`, unrelated to Eval) once and keeps the trace, default `work/routes/CANDIDATE.json` |
 | `switch-check` | `[--candidate ID] [--other ID] [--prompt TEXT] [--max-tokens N]`; after sealing, serves the candidate (default the selected one), switches to another sealed one (default the newest) and back, a greedy reply each, and fails where the candidate's two replies differ; written to `work/switch-check.json` |
-| `stop` | `--record stop.json` |
+| `stop` | `--record stop.json`; `--draft` writes the record's skeleton there instead, a new file, and prints the defaults nothing in the run tested and what limits the speed ([stop](#stop)) |
 | `resume` | `--candidates N [--minutes N] [--attempt-limit N] [--external-agent-stopped]`; new segment for N more candidates on the ladder (`--minutes`: its safety window). `--quality-budget JSON`, `--exactness strict\|relaxed`, `--speculative-match reported\|required`, `--approved-by NAME` amend quality terms from this segment on, recorded as the segment's `amendment` |
 | `cost` | `--transcript PATH [--transcript PATH ...] [--agent NAME] [--prices JSON] [--until TIMESTAMP]`; accounts the run's build cost from the agent's transcripts and writes `cost.json` ([cost](#cost)) |
 | `replay` | `--at CANDIDATE` or `--before PLAN`, `--out DIR [--count N] [--agent CMD]`; copies the run as it stood at that point, for an agent to say what it would do next with today's crit and crit-eval ([replays](#replays)) |
@@ -429,7 +429,8 @@ fails refuses the plan with what to fix:
    (`crit run ... ablate --data EVAL_DATA --set PLUGIN.OPTION=VALUE`, cited as `measured:PATH`) rather than raise an
    estimate.
 7. The forecast covers every KPI the parent's Eval measured, `0 < low ≤ expected ≤ high`, and improves decode,
-   prefill, `context_decode` or `context_ttft` beyond its noise.
+   prefill, `context_decode` or `context_ttft` beyond its noise. Where the parent's Eval has no long contexts (a small
+   one), a lever's `measured:PATH` change on `context_decode` or `context_ttft` beyond the noise counts instead.
 8. A forecast that gains more on p2 than on p1, or lets a p1 KPI fall, carries `forecast_justification`.
 9. `strategy.current` and `strategy.alternative` are present; `limits` claims stay within their bounds (above).
 10. Every speed lever names its `provider`, and an `own` one its `yardstick`.
@@ -439,7 +440,9 @@ fails refuses the plan with what to fix:
     forecast, what each lever delivered and the lesson. The parent's largest p1 lever, pruned or deferred, is planned
     again or rejected on a measurement of another kernel structure or a vendor library at the same arithmetic.
 13. `speed` runs declare `prompt_activations`; no quantized format starts at `bf16` without a rejection of the stored
-    format (`activation:stored`); the parent served what its plan declared, or, serving no format at `bf16`, the
+    format (`activation:stored`), except `nvfp4` where the checkpoint stores no input scales outside its experts (an
+    output head held in NVFP4 from 16 bits is weight only, and `bf16` is its own arithmetic; asked `stored`, it stays in
+    FP8, which `inputs.head_activations` says); the parent served what its plan declared, or, serving no format at `bf16`, the
     plan states what it served and why (`activation:served`, answer `cause`; a format with no kernel for its
     stored activations, say).
 14. A `limit` gap rests on the parent's `round` account: its terms and idle time add up to the measured round within
@@ -699,19 +702,34 @@ the lock off, settle it first.
 ### Reusable measurements
 
 A workspace keeps its runs' measurements by what they measured, in `measurements/<kind>/<key sha256>.json`
-(`crit.measurements`): every completed Eval (`eval`), every `serve --check` report (`serve-check`) and each plugin's
-test outcome from it (`plugin-test`). A measurement's key is its kind and:
+(`crit.measurements`): every completed Eval (`eval`), the journal of one that scored the fixed texts (`eval-scores`),
+every `serve --check` report (`serve-check`) and each plugin's test outcome from it (`plugin-test`). A measurement's key
+is its kind and:
 
-- its subject: the package's manifest digest, or for a plugin test the SHA-256 of every file of `plugins/<id>`;
+- its subject: the package's manifest digest; for the fixed texts' scores the engine's own digest (its configuration and
+  files, whichever candidate packages them); for a plugin test the SHA-256 of every file of `plugins/<id>`;
 - the GPU: name and compute capability;
 - the checkpoint: Eval's model identity, or the digest of the run's model manifest;
-- the protocol: crit Eval's protocol and version, or crit's version;
+- the protocol: crit Eval's protocol, version and code, or crit's version;
+- for `eval` and `eval-scores` the environment ([environment.py](../cli/crit/environment.py)): crit's code by content,
+  Python and every installed library, the GPUs and their driver, the machine, nvcc, the environment variables crit and
+  the device's libraries read, `settings.toml`, and the model folder's files (and a named drafter's) by size and time;
 - every option that changes what is measured (parts, stage, context, quality terms, headroom, baseline, data, ...).
 
 `eval --reuse` takes the Eval kept under the exact key instead of measuring: an attempt that copies the kept result
 whole, with `reused` naming where it was measured, which the ladder and `check --from-eval` read as any completed Eval.
-Any changed field refuses it, naming the fields in which the nearest kept Eval differs. An Eval is reused whole, never
-part by part, since its parts feed each other. Without `--reuse`, an Eval whose key is kept says so in its log.
+Any changed field refuses it, naming the fields in which the nearest kept Eval differs. Without `--reuse`, an Eval
+whose key is kept says so in its log. Nothing is kept of an Eval during which the environment changed.
+
+**Carried scores.** An Eval that does not certify scores no fixed text again that an earlier completed Eval of the same
+engine scored under the same `eval-scores` key: crit-eval
+[carries](https://github.com/crit-labs/crit-eval/blob/main/docs/README.md#carried-scores) the scores out of that Eval's
+journal, once the engine served now scores the first of them the same, bit for bit. They are the one part that follows
+from the engine's arithmetic alone; the speeds, memory, request history, long context and honesty check are measured
+every time. The result lists each carried text with the attempt that scored it (`quality.carried`), and its summary
+starts with a `CARRIED:` line. There is no finer rule: a change of any file, option or part of the environment scores
+every text again, since nothing says beforehand which of them move no bit. `--certify`, `--stage full`, `--fresh`, an
+external engine and a package without a decisions record score every text; the log names why.
 
 ### Stop
 
@@ -732,6 +750,15 @@ was built for the KPI, `cause` the physical cause of any remaining distance. Eva
 `search_exhausted` and `budget_exhausted` require decode, prefill and ttft, and
 `context_decode` and `context_ttft` when the run's newest Eval measured the long-context curve. The
 account is recorded in the `run_stopped` event.
+
+A finished build (`satisfied`, `search_exhausted`, `budget_exhausted`) also says what it leaves open. crit finds the
+options of its engine (the selected candidate, else the newest packaged one) left at a manifest's default that nothing in
+the run tested: no [ablation](#ablation) served them at another value, and no candidate with a completed Eval set one.
+`untested` maps each plugin with such options to why they were left (`kernel-orders` for the faster summation orders a
+kernel sweep wrote apart and no candidate took); the stop is refused while one is missing. An option at `auto` or -1 is the
+plugin's own choice at load and is listed apart, as `at_load`. What limits the speed is the newest Eval's: each KPI's
+score, limit and fraction, and Eval's gaps, largest first. Both are recorded with the stop and shown by `crit run ...
+show` (`state.left_open`). `stop --draft --record stop.json` writes the skeleton with every row there.
 
 Stopping early is a plan: `search_exhausted` while the segment still has budgeted candidates requires that the segment's
 newest unsuperseded plan is a stop plan whose `inputs` froze the newest completed Eval attempt of the newest candidate
@@ -851,8 +878,8 @@ Paths are canonical forward-slash paths relative to the owning run (or source/pa
 symlink/reparse escapes are rejected. File hashes use exact bytes. Canonical JSON hashes use sorted keys, compact
 separators, UTF-8 with `ensure_ascii=False` and `allow_nan=False`.
 
-Benchmarks may repeat before sealing. Sealed `built` means runnable without a benchmark claim; `completed` requires
-measurements; other lifecycles are `build_failed`, `check_failed`, `benchmark_failed`, `cancelled`, `timed_out`,
+Benchmarks may repeat before sealing. Sealed `built` means runnable without a benchmark claim, and such a candidate can
+never be selected: seal one with a passed Eval `completed`, which requires measurements; other lifecycles are `build_failed`, `check_failed`, `benchmark_failed`, `cancelled`, `timed_out`,
 `interrupted`. A seal binds the full inventory; any source, flag, configuration, dependency or representation change, or
 later evaluation, needs a new candidate. If sealing is interrupted after writing the
 outcome, repeat `seal` with the same lifecycle and failure; a different outcome or damaged sealed artifact is rejected.
@@ -883,9 +910,12 @@ asks, it runs `serve --check` on that candidate with these scenarios inside, whe
 | `drafting_companion` | the run names a companion drafter (request `drafters`, `recon --drafter`) | hidden-state-drafters' greedy reply against the reply without it |
 | a second load, `MODE/pressure` | routed experts the whole model keeps partly off the device at the run's context | a VRAM ballast leaves the cut its own room at the run's context and the whole model's share of its experts (crit-eval's placement on the run's device); the prompt ladder runs there |
 
-Gates that judge a cut model's text against a whole model's (smoke's `fluent` and `recall`, a tool call's arguments) are
-reported skipped; self-consistency gates stay. A scenario the time budget (`--budget-minutes`, default 15) has no room
-for is left out, and the report says why.
+Gates that judge a cut model's text against a whole model's (smoke's `fluent` and `recall`, a tool call's arguments, a
+kept draft in `drafts_accepted`) are reported skipped; self-consistency gates stay. Where a prompt's prefix parts from the whole prompt on the cut model
+(smoke's `causal` and `causal_long`), the preflight opens the same engine again in the strict exactness setting: if the
+prefix matches there without a tolerance, the difference is rounding, which a cut model's near-tied choices amplify, and
+the item is reported skipped with both results. The full model's own `crit run serve --check` still judges it. A
+scenario the time budget (`--budget-minutes`, default 15) has no room for is left out, and the report says why.
 
 The report, `preflight/KEY/preflight.json` and `preflight.md`, is keyed by crit's engine code and the checkpoint's
 revision. `show` and `next` give its counts and failed scenarios. A failed scenario is toolkit feedback: what the build

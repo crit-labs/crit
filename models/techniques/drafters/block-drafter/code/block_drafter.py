@@ -152,8 +152,8 @@ class BlockHead(FeatureCache):
                                   w.pop("self_attn.v_proj.weight")])
             w["gate_up"] = torch.cat([w.pop("mlp.gate_proj.weight"), w.pop("mlp.up_proj.weight")])
         self.h = {n: get(f"recurrent_head.{n}", torch.float32 if n != "token_embedding.weight" else bf16) for n in HEAD}
-        self.alpha = torch.softmax(get("tap_weights", torch.float32), dim=-1)       # [layers + 1][taps + 1]
-        self.layer_alpha = self.alpha[:-1].to(bf16).contiguous()                     # the layers' rows
+        self.alpha = torch.softmax(get("tap_weights", torch.float32), dim=-1).to(bf16)   # [layers + 1][taps + 1]
+        self.layer_alpha = self.alpha[:-1].contiguous()                              # the layers' rows
         self.mask = get("mask_embedding", torch.float32)
         self.norm = get("norm.weight", torch.float32)
         rnn = self.h.pop("recurrent_proj.weight")
@@ -189,7 +189,8 @@ class BlockHead(FeatureCache):
                               rings(cfg, tokens), tokens)
         self.base = torch.zeros(rows, self.block - 1, self.vocabulary, dtype=torch.float32, device=dev)
         self.context = torch.zeros(rows, self.block - 1, 3 * self.rank, dtype=torch.float32, device=dev)
-        self.state = torch.zeros(rows, self.rank, dtype=torch.float32, device=dev)
+        # The recurrent state before each draft, the first's zeros: a step reads one and writes the next
+        self.states = torch.zeros(rows, self.block, self.rank, dtype=torch.float32, device=dev)
         self.offsets = torch.arange(self.block, device=dev)
         self.cap = float(model.softcap or 0.0)
         self.query_rows = max(16, 1 << (self.heads // self.kv_heads * self.block - 1).bit_length())
@@ -201,24 +202,19 @@ class BlockHead(FeatureCache):
         round's draft rows in decode calls)."""
         return draft_cache.matmul(self.m, x, matrix, prompt)
 
-    def _rms(self, x, weight=None):
-        x = x.float()
-        y = x * self.torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
-        return y if weight is None else y * weight
+    def _rms(self, x, weight=None, out_dtype=None):
+        """x's rows normed (times weight), FP32 or out_dtype: one call of the norms slot."""
+        return self.m.norms.rms_norm(x, weight, self.eps, out_dtype=out_dtype or self.torch.float32)
 
-    def _rope(self, x, positions):
-        """x [..][n][heads][dim] at positions [..][n] (the halves rotated)."""
-        torch = self.torch
-        angle = positions.float()[..., None] * self.inv_freq
-        cos, sin = angle.cos()[..., None, :], angle.sin()[..., None, :]
-        half = self.head_dim // 2
-        x1, x2 = x[..., :half], x[..., half:]
-        return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+    def _turned(self, x, weight, positions):
+        """x [n][heads][dim] normed per head and turned to positions [n] (the halves rotated), BF16: one call."""
+        return self.m.norms.rms_norm_rope(x, weight, self.eps, positions, self.inv_freq, style="half",
+                                          out_dtype=self.torch.bfloat16)
 
     def _mix(self, taps, row, weight):
-        """taps [n][taps + 1][hidden] -> [n][hidden] FP32: a layer's (row) weighted, normed view of them."""
-        t = taps.view(taps.shape[0], -1, self.hidden).float()
-        return self._rms((t * self.alpha[row][None, :, None]).sum(1), weight)
+        """taps [n][taps + 1][hidden] -> [n][hidden] BF16: a layer's (row) weighted, normed view of them."""
+        return self._rms(self.torch.matmul(self.alpha[row][None], taps.reshape(taps.shape[0], -1, self.hidden))[:, 0],
+                         weight, self.torch.bfloat16)
 
     def _mixes(self, taps):
         """taps [n][width] -> [n][layers][hidden] BF16: every layer's weighted sum of the taps in one product (no FP32
@@ -231,10 +227,10 @@ class BlockHead(FeatureCache):
         found = []
         mixed = self._mixes(taps)
         for i, w in enumerate(self.w):
-            c = self._rms(mixed[:, i], w["tap_norm.weight"]).to(self.torch.bfloat16)
+            c = self._rms(mixed[:, i], w["tap_norm.weight"], self.torch.bfloat16)
             kv = self._mm(c, w["ctx"], prompt).view(-1, 2, self.kv_heads, self.head_dim)
-            k = self._rope(self._rms(kv[:, 0], w["self_attn.context_k_norm.weight"]), positions)
-            found.append((k.to(self.torch.bfloat16), kv[:, 1].to(self.torch.bfloat16)))
+            found.append((self._turned(kv[:, 0], w["self_attn.context_k_norm.weight"], positions),
+                          kv[:, 1].to(self.torch.bfloat16)))
         return found
 
     def _attend(self, i, q, frontier, rows):
@@ -250,10 +246,9 @@ class BlockHead(FeatureCache):
         first, last = span(self.rings[i], first, last)
         if self.ops is not None:   # row-ops' span_attention: a power of two of queries, at least 16, a KV head
             wide = self.query_rows
-            padded = q.new_zeros(rows, self.kv_heads, wide, self.head_dim, dtype=torch.bfloat16)
-            padded[:, :, :g * self.block] = q
-            out = self.ops.span_attention(padded, self.k[i][:rows], self.v[i][:rows], first,
-                                          last)[:, :, :g * self.block]
+            if wide > g * self.block:
+                q = torch.nn.functional.pad(q, (0, 0, 0, wide - g * self.block))
+            out = self.ops.span_attention(q, self.k[i][:rows], self.v[i][:rows], first, last)[:, :, :g * self.block]
         else:
             at = torch.arange(self.k[i].shape[2], device=q.device)[None, :]
             mask = ((at >= first[:, None]) & (at <= last[:, None]))[:, None, None, :]
@@ -264,7 +259,7 @@ class BlockHead(FeatureCache):
 
     def _block(self, anchors, frontier, rows):
         """The block pass: [rows][block - 1][hidden] FP32 hidden rows of the drafts."""
-        torch, bf16 = self.torch, self.torch.bfloat16
+        bf16 = self.torch.bfloat16
         x = self.mask.expand(rows, self.block, self.hidden).clone()
         x[:, 0] = self._rms(self.m.embed.lookup(anchors), self.embed_norm)
         x = x.reshape(rows * self.block, self.hidden)
@@ -272,20 +267,18 @@ class BlockHead(FeatureCache):
         slots = self.slots[:rows, None].expand(rows, self.block).reshape(-1)
         qd, kd = self.heads * self.head_dim, self.kv_heads * self.head_dim
         for i, w in enumerate(self.w):
-            h = self._rms(x, w["input_layernorm.weight"]).to(bf16)
+            h = self._rms(x, w["input_layernorm.weight"], bf16)
             qkv = self._mm(h, w["qkv"])
-            q = self._rope(self._rms(qkv[:, :qd].view(-1, self.heads, self.head_dim), w["self_attn.q_norm.weight"]),
-                           positions)
-            k = self._rope(self._rms(qkv[:, qd:qd + kd].view(-1, self.kv_heads, self.head_dim),
-                                     w["self_attn.k_norm.weight"]), positions)
-            self.put(i, slots, positions, k.to(bf16),   # the block's own rows, rewritten at the catch-up
+            q = self._turned(qkv[:, :qd].view(-1, self.heads, self.head_dim), w["self_attn.q_norm.weight"], positions)
+            k = self._turned(qkv[:, qd:qd + kd].view(-1, self.kv_heads, self.head_dim), w["self_attn.k_norm.weight"],
+                             positions)
+            self.put(i, slots, positions, k,   # the block's own rows, rewritten at the catch-up
                       qkv[:, qd + kd:].view(-1, self.kv_heads, self.head_dim).to(bf16))
             a = self._attend(i, q.view(rows, self.block, self.heads, self.head_dim), frontier, rows)
             x = x + self._mm(a, w["self_attn.o_proj.weight"])
-            h = self._rms(x, w["post_attention_layernorm.weight"]).to(bf16)
-            gu = self._mm(h, w["gate_up"])
-            half = gu.shape[-1] // 2
-            x = x + self._mm(torch.nn.functional.silu(gu[:, :half]) * gu[:, half:], w["mlp.down_proj.weight"])
+            h = self._rms(x, w["post_attention_layernorm.weight"], bf16)
+            gated = self.m.norms.silu_mul(self._mm(h, w["gate_up"]), layout="halves", out_dtype=bf16)
+            x = x + self._mm(gated, w["mlp.down_proj.weight"])
         return self._rms(x, self.norm).view(rows, self.block, self.hidden)[:, 1:]
 
     # -- the draft head (draft:head-device) ------------------------------------------------------------------------------
@@ -300,21 +293,31 @@ class BlockHead(FeatureCache):
             f = self._mix(taps, self.layers, self.h["tap_norm.weight"])                # [rows][hidden]
             flat = hidden.reshape(-1, self.hidden).to(torch.bfloat16)
             self.base[:rows] = self.m.raw_logits(flat).view(rows, self.block - 1, -1)
-            joined = torch.cat([flat, f[:, None].expand(rows, self.block - 1, self.hidden).reshape(-1, self.hidden)
-                               .to(torch.bfloat16)], dim=-1)
+            joined = torch.cat([flat, f[:, None].expand(rows, self.block - 1, self.hidden).reshape(-1, self.hidden)],
+                               dim=-1)
             self.context[:rows] = (self._mm(joined, self.rnn_rows) + self.h["recurrent_proj.bias"]).view(
                 rows, self.block - 1, -1)
-            self.state[:rows] = 0.0
-        prev = self.h["token_embedding.weight"][tokens[:rows]].float()
-        raw = self.context[:rows, depth] + torch.cat([self.state[:rows], prev], dim=-1) @ self.rnn_state.T
-        r = self.rank
+        latent = self._step(self.context[:rows, depth], self.states[:rows, depth], tokens[:rows],
+                            self.states[:rows, depth + 1])
+        return self._capped(self.base[:rows, depth], self._mm(latent, self.fold))
+
+    def _step(self, context, state, tokens, after):
+        """One step of the recurrent head over the tokens before the drafts [rows]: the state after it written to
+        `after`; the row its own logits read, BF16 [rows][head_rank]."""
+        torch, r, table = self.torch, self.rank, self.h["token_embedding.weight"]
+        if self.ops is not None:
+            return self.ops.gated_step(context, state, table, tokens, self.rnn_state, state_out=after)[1]
+        raw = context + torch.cat([state, table[tokens].float()], dim=-1) @ self.rnn_state.T
         g = torch.sigmoid(raw[:, :r])
-        self.state[:rows] = g * self.state[:rows] + (1.0 - g) * torch.tanh(raw[:, r:2 * r])
-        latent = torch.tanh(raw[:, 2 * r:]).to(torch.bfloat16)
-        logits = self.base[:rows, depth] + self._mm(latent, self.fold) + self.fold_b
-        if self.cap:
-            logits = torch.tanh(logits / self.cap) * self.cap
-        return logits
+        after.copy_(g * state + (1.0 - g) * torch.tanh(raw[:, r:2 * r]))
+        return torch.tanh(raw[:, 2 * r:]).to(torch.bfloat16)
+
+    def _capped(self, base, own):
+        """The drafts' logits: the target head's of their hidden rows, the recurrent head's own and its bias, capped."""
+        if self.ops is not None:
+            return self.ops.capped_add(base, own, self.fold_b, self.cap)
+        logits = base + own + self.fold_b
+        return self.torch.tanh(logits / self.cap) * self.cap if self.cap else logits
 
     def commit_round(self, view):
         """Nothing beyond the next catch-up: it rewrites the positions the block pass wrote that were committed."""
@@ -336,6 +339,7 @@ class BlockDrafter:
                              f"and the {model.residual.name} residual keeps no single row (residual.py: row)")
         self.m, self.prefix, self.cfg = model, prefix, config_of(model, spec)
         self.spare = int(self.cfg["block_size"])   # cache positions a block pass writes from the pending token on
+        self.drafts_per_pass = int(self.cfg["block_size"]) - 1
 
     def taps(self, applications):
         return taps_of(self.cfg, applications)

@@ -39,6 +39,7 @@ int64_t step_values(int64_t weights);
 // Whether this build multiplies activations 3 (NVFP4 on the FP4 MMA) and 4 (FP8 rows on the FP8 MMA) on like's device.
 bool fp4_mma(const torch::Tensor& like);
 bool fp8_mma(const torch::Tensor& like);
+bool fp8_pair(const torch::Tensor& like);
 // Scratch bytes `rows` rows of K take with these activations.
 int64_t scratch_bytes(int64_t rows, int64_t k, int64_t acts);
 // out [M][N] for any number of rows M >= 1, each element with mm_rows' bits for the same matrix, activations and

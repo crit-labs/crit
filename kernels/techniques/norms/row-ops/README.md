@@ -9,7 +9,8 @@ product with a key (hashed n-gram rows), softmax attention of learned queries ov
 residual that attends over depth), gated joins of a row and a message row with their low-rank gates inside, attention of
 a few queries over a span of a row's cached positions without a causal mask, and a grouped causal convolution over a
 row's block of positions whose taps are a base kernel plus values the row computes (a block drafter's dynamic
-convolution).
+convolution), the computed taps of a causal convolution joined to the token's row, a gated recurrent step over a table's
+row and a softly capped sum (a block drafter's recurrent head).
 
 **Who calls it.** A model technique asks the model for it (`model.kernel("row-ops")`, declared by the models core's
 plugin.json) and falls back to its own torch form where it does not load (no CUDA or Triton, crit's kernels package
@@ -28,7 +29,7 @@ in crit.
 
 | | |
 | --- | --- |
-| Functions | `head_clip`, `small_product`, `sink_gate`, `scaled_add`, `ngram_hash`, `root_gate`, `summary_mix`, `pair_norm`, `gated_join`, `low_rank_gates`, `span_attention`, `dynamic_conv`; signatures and semantics in the package docstring |
+| Functions | `head_clip`, `small_product`, `sink_gate`, `scaled_add`, `ngram_hash`, `root_gate`, `summary_mix`, `pair_norm`, `gated_join`, `low_rank_gates`, `span_attention`, `dynamic_conv`, `tap_join`, `gated_step`, `capped_add`; signatures and semantics in the package docstring |
 | Dtypes | FP32, BF16 or FP16 inputs as each function states; FP32 inside; the roundings each operation names |
 | GPUs | NVIDIA GPUs Triton compiles for (sm_80 and newer) |
 | Determinism | same bits on a repeat; a row's bits independent of the rows beside it and of the row count; CUDA graph replay equal to eager calls (`tests/test_row_ops.py`) |
@@ -55,6 +56,9 @@ row count; the elementwise structures may pick their speed knobs by row count.
 | low-rank-gates | `low_rank_gates` | H, R | BR (8), BK (256, order), BH (64), WARPS (4, order) |
 | span-attention | `span_attention` | G, D | CHUNK (512, order), BN (64, order), WARPS (4, order) |
 | dynamic-conv | `dynamic_conv` | H | BLOCK (1024), WARPS (4) |
+| tap-join | `tap_join` | C | BLOCK (1024), WARPS (4) |
+| gated-step | `gated_step` | R | BR (8), BK (128, order), WARPS (4, order) |
+| capped-add | `capped_add` | | BLOCK (1024), WARPS (4) |
 
 `crit kernels sweep row-ops --model MODEL` tunes them for a model on this GPU: the benches (`bench.py`) find the
 model's widths in its config's standard keys (hidden width, heads, head width) and in the shapes of its tensors (the
@@ -65,10 +69,11 @@ technique falls back to.
 ## Numerics
 
 Against the FP64 references (`crit_kernels.contracts`): FP32 arithmetic plus one rounding of a 16-bit output for the
-clips, small products, sink gates and scaled adds; the technique's own rows bit for bit for the n-gram hash (integer
+clips, small products, sink gates, scaled adds and tap joins; the technique's own rows bit for bit for the n-gram hash (integer
 arithmetic); 1e-3 and FP32 arithmetic plus one 16-bit rounding for the root gate (its dot product's FP32 sum through the
 square root), whose bits are also those of its technique's torch form (casts, product, row_sum's pairwise adds written
 out in the kernel, torch's root) and fused-norms' sigmoid_mul; 2e-5 for the summary mix (FP32 out); 1e-4 for a gated
 join with its gates given, 2e-2 of the largest value through low-rank gates (a BF16 rounding of a gate row may fall the
 other way); the attention tolerance for span attention (BF16 probabilities times BF16 values, FP32 sums); 2e-5 for the
-dynamic convolution (FP32 products, a value's few taps added in tap order whatever the knobs).
+dynamic convolution (FP32 products, a value's few taps added in tap order whatever the knobs); 1e-4 for a gated step's
+state and one 16-bit rounding for its output row; 1e-5 for the capped sum.

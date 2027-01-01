@@ -65,6 +65,7 @@ def _speed(kernel_id, folder, manifest, chosen, timer, log, ceilings=None):
         for shape in shapes:
             for rows in rows_list:
                 entry = {"shape": {f: shape.get(f) for f in spec.get("key", [])}, "rows": rows, "library": library}
+                mine = theirs = None   # the last row's graphs end before this row's captures (sweep._yardstick)
                 try:
                     state = bench.inputs(shape, rows, "cuda")
                     def call_mine(state=state):

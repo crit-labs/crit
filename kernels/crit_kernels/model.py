@@ -110,6 +110,21 @@ class Model:
                  "N": sum(m["N"] for m in group), "K": K, "format": fmt, "stacked": [m["name"] for m in group]}
                 for (parent, K, fmt), group in groups.items() if len(group) > 1]
 
+    def expert_tensors(self):
+        """{name: (dtype, shape)} of the tensors stored as routed experts' (one an expert, or a stack of them)."""
+        return {name: entry for name, entry in self.tensors.items() if ".experts." in name or "_exps" in name}
+
+    def expert_width(self):
+        """An expert's MLP width: the MoE's own key, else intermediate_size where the stored experts have it (alone,
+        or twice for gate and up in one): a config whose every layer routes may state no other. None where neither
+        says."""
+        width = self.get("moe_intermediate_size", "expert_intermediate_size")
+        if width:
+            return width
+        width = self.get("intermediate_size")
+        stored = any({width, 2 * width} & set(shape) for _, shape in self.expert_tensors().values()) if width else False
+        return width if stored else None
+
     def get(self, *names, default=None):
         """The first of names in the text model's config."""
         for name in names:

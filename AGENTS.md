@@ -47,8 +47,8 @@ Set up the machine as [Setup](docs/BUILDING_ENGINES.md#setup) says: Python, PyTo
 then Core's runtime. In short, with PyTorch installed, install from the repo root with `python -m pip install -e inference/core/python -e models/core/python -e .` (the checkout's Core and its CLI; crit
 refuses to run from a checkout whose Core comes from elsewhere), build Core's runtime once with `crit core build`
 (CMake and a C++20 compiler), then run `crit ...`. A wheel install (`python -m pip install .`, or `pip install crit`
-without a checkout) builds engines too, after the same `crit core build`, which fetches Core's source at the installed
-release's tag: records go in the folder `--project` names (default the current one, holding `settings.toml` and
+without a checkout) builds engines too, after the same `crit core build`, which builds the Core source the
+wheel carries: records go in the folder `--project` names (default the current one, holding `settings.toml` and
 `runs/`), and the brief names the guides at the installed release's tag. A harness that speaks MCP runs the same commands as tools through `crit mcp`
 ([MCP](mcp/README.md)).
 
@@ -202,7 +202,8 @@ its launch command in `configuration.engine`, and `crit run` records, checks, me
   for its GPU; `crit kernels sweep ID --model MODEL` tunes each one's knobs (warps, tiles, splits, stages) on the
   model's shapes against the operation's reference. Sweep the kernels the selection's plugins load into the candidate's source,
   the largest share of a kernel trace first (`crit kernels rank --trace` on `crit eval kernels`' report; a kernel
-  that launched nothing in it pays no sweep) (`--out tuning`; `--matrices` with the candidate's serve --check report tunes exactly the shapes it loaded) and name that folder in the configuration (`"kernel_tuning": "tuning"`), so the package carries it;
+  that launched nothing in it pays no sweep) (`--out tuning`; `--matrices` with the candidate's serve --check report tunes exactly the shapes it loaded) and name that folder in the configuration (`"kernel_tuning": "tuning"`), so the package carries it.
+  That table changes speed alone. `tuning/orders/ID.json`, written where another summation order is faster, changes results: try it as a change of its own and judge its quality;
   `CRIT_KERNEL_TUNING` is for a quick try, and no package or launcher carries it. Pick each operation's kernel in [three levels](kernels/README.md#levels):
   (1) crit's kernel wherever one covers the operation, swept for the model; (2) only where crit has none, a
   [library's](kernels/README.md#libraries); (3) where neither fits, a kernel the engine writes. A crit kernel that trails its
@@ -450,7 +451,10 @@ Review the engine against the physical limits; a working engine or a speedup alo
 qualified candidate ([states](docs/RUN_RECORDS.md#states)) and say whether it beats the baseline; apply the agreed
 criteria without relaxing them. Publish reason, critique, opportunities and cleanup with `crit run ... stop`: its
 `headroom` gives each goal's start, reached and limit, what you built and the physical cause of the remaining
-distance. Effort, time and candidate count are not causes.
+distance. Effort, time and candidate count are not causes. Start from `stop --draft`: it lists every default of the
+engine that nothing in the run tested, and what limits the speed by the newest Eval. Do this before the last candidate is
+sealed: ablate the defaults that could matter (`ablate --set`), and give the rest a reason in `untested`. `summary.md`
+repeats both lists.
 
 Write `summary.md` at the run root and tell the user: target and workload; baseline versus recommended candidate;
 gains and tradeoffs; checks and limitations; techniques and kernels; Eval results and missing coverage; remaining

@@ -242,25 +242,30 @@ class Store:
         """Its memory and files go."""
 
 
-def padding(layout, layers, experts):
-    """[(first, end)] in a store of `layout`'s slots: each bundle's bytes past its layer's own (the layout's `sizes`,
-    {layer: bytes}, where layers' bundles are smaller than the slot; empty without them)."""
+def packing(layout, layers, experts):
+    """[(first byte, bundle bytes)] of each layer in a store of `layout`: a layer's bundles lie one after another, each of
+    the layer's own bytes (the layout's `sizes`, {layer: bytes}, where layers' bundles are smaller than the slot; a
+    slot's without them, and for a bundle stored in pieces of a slot each)."""
     slot = int(layout["bundle_bytes"])
     sizes = {int(layer): int(size) for layer, size in (layout.get("sizes") or {}).items()}
-    return [(key * slot + size, (key + 1) * slot) for layer, size in sorted(sizes.items())
-            if size < slot and layer < layers for key in range(layer * experts, (layer + 1) * experts)]
+    found, at = [], 0
+    for layer in range(int(layers)):
+        found.append((at, min(slot, sizes.get(layer, slot))))
+        at += int(experts) * found[-1][1]
+    return found
 
 
 def host_bytes(layout, layers, experts):
-    """The host memory a BundleStore of `layout` takes: every bundle's slot but its padding."""
-    return int(layers) * int(experts) * int(layout["bundle_bytes"]) - sum(
-        end - first for first, end in padding(layout, int(layers), int(experts)))
+    """The bytes of a BundleStore of `layout`, in host memory and in its file."""
+    first, size = packing(layout, layers, experts)[-1]
+    return first + int(experts) * size
 
 
 class BundleStore(Store):
     """Bundles of every (layer, expert) key in host memory a device reads (crit_plugins.device DEVICE_EXTENSIONS
-    "experts:store"): key = layer * experts + expert, bundle_bytes each, in key order, as the experts plugin's layout()
-    and pack() define them. Its bytes are anonymous host memory of its own, built by put(), its pages kept in host
+    "experts:store"): key = layer * experts + expert, in key order, as the experts plugin's layout() and pack() define
+    them, bundle_bytes each, or the layer's own bytes where the layout gives them (`sizes`: a GGUF's layers in formats
+    of their own; spans: each layer's first byte and bundle bytes). Its bytes are anonymous host memory of its own, built by put(), its pages kept in host
     memory from the moment they are written (Core's mapped.lock). With `path` the seal writes the built store to a
     file, once and past the OS's page cache (Core's write_memory), and a complete file with the same layout is not
     built again: the seal reads it into the store's memory, by direct reads at a queue depth (Core's host reads).
@@ -275,11 +280,9 @@ class BundleStore(Store):
     pass through the page cache on its way out: a store that fills host memory, written through it bundle by
     bundle, left the host its swap to make room in.
 
-    Where the layout gives layers' own bundle sizes (`sizes`: a GGUF's layers in formats of their own), a bundle's bytes
-    past its layer's size take no host memory: their whole pages are the same filler's from the start.
-
-    region() -> (host uint8 tensor [keys * bundle_bytes], CUDA uint8 tensor over its device address); address(layer,
-    expert) -> a bundle's device address; read(keys, into) copies bundles into a host or device tensor [n][bundle_bytes].
+    region() -> (host uint8 tensor over every bundle, CUDA uint8 tensor over its device address); address(layer,
+    expert) -> a bundle's device address; read(keys, into) copies bundles into a host or device tensor [n][bundle_bytes],
+    zeros past a smaller layer's own.
 
     leave(keys), before the seal, names bundles the host is not to hold: a device cache keeps them for good (its
     pinned core), so each expert is in one place. A store on a file maps their pages onto a filler (Core's
@@ -302,9 +305,8 @@ class BundleStore(Store):
             raise ValueError("bundles of a multiple of 16 bytes, layers and experts")
         self.layers, self.experts = int(layers), int(experts)
         self.keys = self.layers * self.experts
-        self.size = self.keys * self.bundle_bytes
-        self._padding = padding(self.layout, self.layers, self.experts)
-        self._own = {first // self.bundle_bytes: first % self.bundle_bytes for first, _ in self._padding}
+        self.spans = packing(self.layout, self.layers, self.experts)
+        self.size = host_bytes(self.layout, self.layers, self.experts)
         self.compressed = tuple(self.layout["compressed"]) if "program" in self.layout else ()
         self.device = device
         self.path = Path(path) if path else None
@@ -329,16 +331,16 @@ class BundleStore(Store):
         self._map()
 
     def _map(self):
-        """The store's memory, its padding on the filler before a page of it is written."""
         self._mapping = self._memory.map_anonymous(self.size)
-        self._memory.leave_out(self._mapping, self._padding)
         self._memory.lock(self._mapping)
 
     @staticmethod
     def index(layout, layers, experts, identity):
-        """What a complete file's index says."""
+        """What a complete file's index says (packed: a layer's bundles at their own size; a file from before that held
+        each in a slot's bytes, and is built again)."""
+        packed = any(size < int(layout["bundle_bytes"]) for _, size in packing(layout, layers, experts))
         return {"kind": BUNDLES, "layers": int(layers), "experts": int(experts), **_jsonable(layout),
-                "identity": _jsonable(identity)}
+                **({"packed": True} if packed else {}), "identity": _jsonable(identity)}
 
     def _matches(self):
         index = Path(str(self.path) + ".json")
@@ -353,6 +355,11 @@ class BundleStore(Store):
             raise ValueError(f"expert {expert} of layer {layer} is outside the store")
         return layer * self.experts + expert
 
+    def span(self, key):
+        """(first byte, bytes) of one bundle in the store."""
+        first, size = self.spans[key // self.experts]
+        return first + key % self.experts * size, size
+
     def put(self, layer, expert, bundle, compressed=None):
         """One expert's bundle in the slot layout (a uint8 tensor on any device, or bytes), kept as store_bundle()
         makes it (compressed: the checkpoint's CSF scales of the store's compressed components, for a store that keeps
@@ -364,8 +371,8 @@ class BundleStore(Store):
         data = bundle.detach().contiguous().cpu().numpy().tobytes() if hasattr(bundle, "numpy") else bytes(bundle)
         if len(data) != self.bundle_bytes:
             raise ValueError(f"a bundle is {self.bundle_bytes} bytes, not {len(data)}")
-        key = self.key(layer, expert)
-        ctypes.memmove(self._mapping.address + key * self.bundle_bytes, data, self._own.get(key, len(data)))
+        at, size = self.span(self.key(layer, expert))
+        ctypes.memmove(self._mapping.address + at, data, size)
 
     def leave(self, keys):
         """Bundles the host is not to hold (a cache's pinned core, layers kept whole on the device). Before the
@@ -382,8 +389,10 @@ class BundleStore(Store):
     def _leave_out(self):
         """The left bundles' pages out of the mapping, before it is registered."""
         if self.left:
-            B = self.bundle_bytes
-            self.left_bytes = self._memory.leave_out(self._mapping, [(key * B, (key + 1) * B) for key in self.left])
+            self.left_bytes = self._memory.leave_out(self._mapping, self._left_ranges())
+
+    def _left_ranges(self):
+        return [(at, at + size) for at, size in map(self.span, self.left)]
 
     def _reader(self):
         """The store file's reads (Core's host: positioned reads at a queue depth, past the OS's page cache where
@@ -397,8 +406,9 @@ class BundleStore(Store):
     def _from_file(self, key):
         """One bundle read from the store file (a host tensor of its own)."""
         import torch
-        out = torch.empty(self.bundle_bytes, dtype=torch.uint8)
-        self._reader().read([(key * self.bundle_bytes, memoryview(out.numpy()))])
+        at, size = self.span(key)
+        out = torch.empty(size, dtype=torch.uint8)
+        self._reader().read([(at, memoryview(out.numpy()))])
         return out
 
     def peek(self, layer, expert):
@@ -409,12 +419,10 @@ class BundleStore(Store):
         return self._from_file(self.key(layer, expert))
 
     def _read_file(self, reads=None, report=True):
-        """A complete store file into the store's memory, the left bundles' and the padding's whole pages apart (the
-        filler's): direct
+        """A complete store file into the store's memory, the left bundles' whole pages apart (the filler's): direct
         reads of READ_PIECE bytes at a queue depth, each landing where it goes. reads: Core's reads to use (the
         store's own by default); report: whether the owner's working() is told how far it is."""
-        B = self.bundle_bytes
-        left = self._memory.whole_pages([(key * B, (key + 1) * B) for key in self.left] + self._padding, self.size)
+        left = self._memory.whole_pages(self._left_ranges(), self.size)
         pieces, at = [], 0
         for first, end in left + [(self.size, self.size)]:
             while at < first:   # up to the next left range (or the end), a piece at a time
@@ -497,30 +505,32 @@ class BundleStore(Store):
         """The device address of one bundle (the host address without CUDA)."""
         self._seal()
         base = self._registered or self._mapping.address
-        return base + self.key(layer, expert) * self.bundle_bytes
+        return base + self.span(self.key(layer, expert))[0]
 
     def bundle(self, layer, expert):
-        """One bundle's bytes as a host tensor view (a left bundle: its bytes read from the file)."""
+        """One bundle's own bytes as a host tensor view (a left bundle: its bytes read from the file)."""
         self._seal()
         key = self.key(layer, expert)
         if key in self.left:
             return self._from_file(key)
-        at = key * self.bundle_bytes
-        return self._host[at:at + self.bundle_bytes]
+        at, size = self.span(key)
+        return self._host[at:at + size]
 
     def read(self, keys, into, keep=False):
-        """Bundles of `keys` into `into` ([n][bundle_bytes] uint8, host or device), in order."""
+        """Bundles of `keys` into `into` ([n][bundle_bytes] uint8, host or device), in order; zeros past a bundle's own
+        bytes."""
         self._seal()
-        host = self._host.view(self.keys, self.bundle_bytes)
-        keys = [int(key) for key in keys]
-        left = [i for i, key in enumerate(keys) if key in self.left]
+        spans = [self.span(int(key)) for key in keys]
+        left = [i for i, key in enumerate(keys) if int(key) in self.left]
         if left and not into.is_cuda:   # from the file, all at once, into the caller's rows
-            self._reader().read([(keys[i] * self.bundle_bytes, memoryview(into[i].numpy())) for i in left])
-        for i, key in enumerate(keys):
-            if key not in self.left:
-                into[i].copy_(host[key], non_blocking=into.is_cuda)
+            self._reader().read([(spans[i][0], memoryview(into[i, :spans[i][1]].numpy())) for i in left])
+        for i, (key, (at, size)) in enumerate(zip(keys, spans)):
+            if size < into.shape[1]:
+                into[i, size:] = 0
+            if int(key) not in self.left:
+                into[i, :size].copy_(self._host[at:at + size], non_blocking=into.is_cuda)
             elif into.is_cuda:
-                into[i].copy_(self._from_file(key))
+                into[i, :size].copy_(self._from_file(int(key)))
 
     def close(self):
         if self._ahead is not None:

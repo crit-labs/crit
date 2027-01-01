@@ -28,5 +28,27 @@ class ExactnessTests(unittest.TestCase):
                 self.assertEqual(block.exactness(), {"decode": decode, "prompt": prompt})
 
 
+class LogScaleTests(unittest.TestCase):
+    def test_a_forwards_layers_compute_the_positions_factor_once(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch")
+        from types import SimpleNamespace
+        from crit.models import mounted
+        module = mounted("relative_attention")
+
+        def block(alpha):
+            made = module.RelativeAttention.__new__(module.RelativeAttention)
+            made.m, made.alpha, made.floor = SimpleNamespace(torch=torch), alpha, 4.0
+            return made
+
+        ctx = SimpleNamespace(positions=torch.tensor([0, 3, 7]), shared={})
+        first = block(0.1)._log_scale(ctx)
+        self.assertIs(block(0.1)._log_scale(ctx), first)
+        torch.testing.assert_close(first, 1 + 0.1 * torch.log(torch.tensor([1.0, 1.0, 2.0])))
+        self.assertIsNot(block(0.2)._log_scale(ctx), first)   # another scale is another factor
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import sys
 import unittest
 from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
 from crit_plugins.testing import PluginTestCase
 
@@ -41,6 +42,35 @@ class LayoutTests(PluginTestCase):
         self.assertEqual({k: v["default"] for k, v in manifest["options"].items()}, compose.DEFAULTS)
         self.assertEqual(manifest["fills"], [])   # a core: model plugins extend it, no engine selects it
 
+    def test_a_load_without_memory_for_every_prompt_mark_keeps_fewer(self):
+        model = template("model")
+
+        class Load(model.ComposedModel):
+            def __init__(self, marks, concurrency=1):
+                self.kept, self.sequences, self.tried = 1, concurrency + 1, []
+                self.keep_marks(marks)
+
+            def _state_bytes(self, linear):
+                return self.state_sequences * 10
+
+            def _place_groups(self, tensors, free):
+                self.tried.append(tensors["states"])
+                if sum(tensors.values()) > free:
+                    raise MemoryError("no room")
+                return dict.fromkeys(tensors, "device")
+
+        def placed(marks, free, **kwargs):
+            load = Load(marks, **kwargs)
+            load._place_with_marks({"weights": 100, "states": load._state_bytes([0])}, free, [0])
+            return load.prompt_marks, load.state_sequences
+        self.assertEqual(placed(6, 210), (6, 11))
+        self.assertEqual(placed(6, 195), (4, 9))
+        self.assertEqual(placed(6, 120), (2, 2))          # as without the option
+        with self.assertRaises(MemoryError):
+            placed(6, 119)
+        with self.assertRaises(MemoryError):              # the requests' own sequences are never given up
+            placed(4, 210, concurrency=15)
+
     def test_the_draft_layers_precision_on_auto_follows_the_quality_mode(self):
         from crit_plugins import kernels
         shape, compose = template("shape"), template("compose")
@@ -70,6 +100,7 @@ class LayoutTests(PluginTestCase):
             shape.kv_pages("bf16", scales=False)
         self.assertEqual(shape.kv_pages("auto", scales=False), "fp8:row")
         self.assertEqual(shape.kv_pages("auto", scales=True), "fp8")
+        self.assertEqual(shape.kv_pages("int8", scales=False), "int8")
         kernels.use_exactness("strict")
         self.assertEqual(shape.kv_pages("bf16", scales=False), "bf16")
         self.assertEqual(shape.precision({**compose.DEFAULTS, "mtp_kv": "bf16"})["mtp_kv"], "bf16")
@@ -348,6 +379,9 @@ class DraftCacheTests(PluginTestCase):
         for first in range(0, 30, 8):   # the prompt's chunks, its feature rows the positions
             count = min(8, 30 - first)
             cache.prompt([(session, first, count, 0)], hidden[first:first + count])
+        # what a session's rows take, all made at its first chunk: the bytes the model's step_bytes adds to a chunk's
+        self.assertEqual(sum(t.numel() * t.element_size() for rows in session.draft_rows for t in rows),
+                         cache.session_bytes(len(session.prompt)))
         cache.seed_session(1, session)
         self.assertIsNone(session.draft_rows)
 
@@ -471,6 +505,57 @@ class SpanKeyTests(PluginTestCase):
                                 plugin=use.get)
         self.assertEqual(model.configured_options(parts), {"a-recurrence": {"exact_rows": 4096}})
         self.assertEqual(model.configured_options(SimpleNamespace(context=None, slots=list, plugin=use.get)), {})
+
+
+class PassTests(PluginTestCase):
+    """The order several requests' passes run in (passes.py): together through the layers. That they change no token is
+    the engines' to show (crit_models.testing's test_prompts_run_layer_by_layer_...)."""
+
+    class Made:
+        """A pass of `chunks` chunks that stands at `layer` of 10, and logs what it runs."""
+
+        def __init__(self, log, name, chunks=1, layer=0):
+            self.log, self.name, self.chunks, self.layer, self.at = log, name, chunks, layer, 0
+            self.m = SimpleNamespace(decoder=[None] * 10)
+            self.steps, self.unit_seconds, self.step_seconds = 0, 0.0, 0.0
+
+        @property
+        def done(self):
+            return self.layer >= 10
+
+        def unit(self, timed):
+            self.log.append((self.name, self.layer))
+            self.at += 1
+            if self.at == self.chunks:
+                self.layer, self.at = self.layer + 1, 0
+
+    def ran(self, **passes):
+        log = []
+        made = [self.Made(log, name, **where) for name, where in passes.items()]
+        template("passes").run(made, None)
+        self.assertTrue(all(one.done and one.steps == 1 for one in made))
+        return log
+
+    def test_passes_run_each_layer_one_after_another(self):
+        log = self.ran(a={}, b={"chunks": 2}, c={})
+        self.assertEqual([layer for _, layer in log], sorted(layer for _, layer in log))
+        self.assertEqual(sorted(name for name, layer in log if layer == 4), ["a", "b", "b", "c"])
+
+    def test_a_pass_that_starts_late_catches_up_where_that_shares_more_layers_than_the_wait(self):
+        log = self.ran(ahead={"layer": 4}, late={})
+        self.assertEqual(log[:4], [("late", layer) for layer in range(4)])
+        self.assertEqual([layer for _, layer in log[4:]], [layer for layer in range(4, 10) for _ in "ab"])
+
+    def test_a_pass_nearly_done_ends_first(self):
+        log = self.ran(ahead={"layer": 6}, late={}, later={})
+        self.assertEqual(log[:4], [("ahead", layer) for layer in range(6, 10)])
+        self.assertEqual([layer for _, layer in log[4:]], [layer for layer in range(10) for _ in "ab"])
+
+    def test_a_step_ends_at_its_deadline_and_runs_one_chunk_at_least(self):
+        log = []
+        made = [self.Made(log, "a"), self.Made(log, "b")]
+        template("passes").run(made, 0.0)
+        self.assertEqual((len(log), sum(one.steps for one in made)), (1, 1))
 
 
 class PromptTierTests(PluginTestCase):
@@ -845,6 +930,17 @@ class CheckpointTests(PluginTestCase):
             self.assertEqual(ck.stored_names["l0.experts.gate_up_proj.weight"], "l0.experts.w13_weight")
             matrices = checkpoint.Matrices(ck, None, {}, "cpu")
             self.assertEqual([matrices.format(f"l{i}.experts.gate_up_proj") for i in (0, 1)], ["nvfp4", "mxfp8"])
+            # what the model begins the experts slot with: each layer's own format, one the target is re-encoded to in all
+            # but the stacks that keep their scales, and a draft layer's 16-bit ones re-encoded to the first layer's
+            model = template("model").ComposedModel
+            held = SimpleNamespace(ck=ck, matrices=matrices, layers=2, experts_at="experts.", experts_encode=None,
+                                   expert_format="nvfp4", layer_prefix=lambda i: f"l{i}.",
+                                   EXPERT_ENCODINGS=model.EXPERT_ENCODINGS)
+            for name in ("_stored_format", "expert_want"):
+                setattr(held, name, functools.partial(getattr(model, name), held))
+            self.assertEqual([model._held_format(held, i) for i in (0, 1)], ["nvfp4", "mxfp8"])
+            held.experts_encode = "nvfp4"
+            self.assertEqual([model._held_format(held, i) for i in (0, 1)], ["nvfp4", "mxfp8"])
             for e in range(experts):
                 fmt, gate_up, down = matrices.stacked_expert("l0.experts.gate_up_proj", "l0.experts.down_proj", e,
                                                              interleaved=True)
@@ -863,7 +959,7 @@ class CheckpointTests(PluginTestCase):
                                             torch.cat([mx[e, 0::2], mx[e, 1::2]]).view(torch.uint8)))
                 self.assertTrue(torch.equal(gate_up["scale"], torch.cat([mx_scale[e, 0::2], mx_scale[e, 1::2]])))
             ck.close()
-            del matrices, gate_up, down
+            del held, matrices, gate_up, down
             import gc
             gc.collect()
 
@@ -1023,6 +1119,12 @@ class DevicePlanTests(PluginTestCase):
                                    "model.layers.0.mlp.experts.0.down_proj.weight": 999,   # the experts slot's
                                    "head": 96 * 32})                                    # the tied head's rows
         self.assertEqual(asked, [(64, 32, None), (96, 32, "head")])
+        # A layer loop that names its matrices' roles has them priced so.
+        asked.clear()
+        engine.residual = SimpleNamespace(role=lambda base: "up" if base.endswith("q_proj") else None)
+        engine._held_bytes({name: 999 for name in shapes if "embed" not in name}, "model.embed_tokens", True,
+                           ("model.layers.0.mlp.experts",))
+        self.assertEqual(asked, [(64, 32, "up"), (96, 32, "head")])
         # A slot without held_bytes holds every matrix as stored; the tied head is still a copy of its own.
         engine.parts = {"projections": SimpleNamespace()}
         tensors = {"model.layers.0.self_attn.q_proj.weight": 999}

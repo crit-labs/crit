@@ -183,7 +183,8 @@ still in the L2, which no step does: it showed 7 to 13% for the load above that 
 - A **structure** is one way of computing an operation (a CUDA-core GEMV, a tensor-core tile, a split-K reader). Its
   `knobs` are the constants that only change speed (warps, rows a warp owns, tiles, stages, splits, loads in flight,
   Triton's `BLOCK_*`, `num_warps`, `num_stages`). Mark a knob `"order": true` when it changes the summation order: a
-  shape then keeps one value of it for every row count, so a row's bits never depend on the rows beside it. A knob a
+  shape then keeps one value of it for every row count, so a row's bits never depend on the rows beside it, and
+  a sweep's table leaves it at its default (the faster order goes to a table apart, `orders/ID.json`). A knob a
   per-matrix plan reads (one choice a matrix, whatever the row count) is marked the same way.
 - `exactness`: what the bits of a row may depend on, the structure's promise
   ([the levels](README.md#exactness), `crit_kernels/exactness.py`). `declared`: the kernel's declared order, the bits

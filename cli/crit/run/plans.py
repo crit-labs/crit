@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import events, ladder
-from .records import (digest, file_sha, header, ident, keys, load_run, now, number,
+from .records import (digest, exactness_setting, file_sha, header, ident, keys, load_run, now, number,
                       quality_mode, quality_terms, read_json, record, safe_path, text)
 
 KPIS = ("decode", "prefill", "ttft", "context_decode", "context_ttft")
@@ -216,6 +216,15 @@ def _companion(root, row, name):
     return drafters[0] if len(drafters) == 1 else None
 
 
+def _drafts_per_pass(result):
+    """The drafts one draft step of the parent's drafter yields as Eval read it: 1 where neither says more."""
+    for part in ("headroom", "engine"):
+        found = (result.get(part) or {}).get("drafts_per_pass")
+        if _positive(found):
+            return max(1, int(found))
+    return 1
+
+
 def _width(result):
     """The parent engine's draft width as Eval read it, or None (a plain engine, or a drafter that reports none)."""
     width = (result.get("headroom") or {}).get("draft_width")
@@ -224,11 +233,11 @@ def _width(result):
 
 def alternative_limit(result, model, kpi, tokens_per_round, draft_steps, companion=None):
     """The alternative strategy's ceiling for decode or context_decode on the parent's Eval cases (points): the
-    plan's tokens per round over a round floor crit computes, the pass floor plus draft_steps draft steps at Eval's
-    draft floor (_draft_floor), geometric mean. Without a draft floor it takes a companion drafter's (_companion: the
-    one recon recorded): ceil(draft_steps / drafts_per_pass) drafter passes at its pass_bytes over the bandwidth, a
-    block drafter's one pass yielding its whole block. None when the attempt and the model files lack the pass floor's
-    facts, or the draft step's."""
+    plan's tokens per round over a round floor crit computes, the pass floor plus the passes the parent's drafter takes
+    for draft_steps drafts (_drafts_per_pass) at Eval's draft floor (_draft_floor), geometric mean. Without a draft
+    floor it takes a companion drafter's (_companion: the one recon recorded): ceil(draft_steps / drafts_per_pass)
+    drafter passes at its pass_bytes over the bandwidth, a block drafter's one pass yielding its whole block. None when the
+    attempt and the model files lack the pass floor's facts, or the draft step's."""
     room = result.get("headroom") or {}
     bandwidth = _positive(room.get("bandwidth_gbs"))
     per_pass, source = _bytes_per_pass(room, model)
@@ -236,9 +245,10 @@ def alternative_limit(result, model, kpi, tokens_per_round, draft_steps, compani
         return None
     kv = _positive(room.get("kv_bytes_per_token")) or 0
     step_ms, draft_source = _draft_floor(result, model) if draft_steps else (None, None)
+    passes = math.ceil(draft_steps / _drafts_per_pass(result))
     if draft_steps and step_ms is None and companion:
         passes = math.ceil(draft_steps / companion["drafts_per_pass"])
-        step_ms = passes * companion["pass_bytes"] / (bandwidth * 1e9) * 1000 / draft_steps
+        step_ms = companion["pass_bytes"] / (bandwidth * 1e9) * 1000
         draft_source = f"recon companion drafter {companion['path']} ({passes} pass x pass_bytes)"
     if draft_steps and step_ms is None:
         return None
@@ -248,7 +258,7 @@ def alternative_limit(result, model, kpi, tokens_per_round, draft_steps, compani
         return None
 
     def floor(tokens):
-        return (per_pass + kv * tokens) / (bandwidth * 1e9) * 1000 + draft_steps * step_ms
+        return (per_pass + kv * tokens) / (bandwidth * 1e9) * 1000 + passes * step_ms
     return {"limit": _geomean([tokens_per_round * 1000 / floor(tokens) for tokens in held]),
             "round_floor_ms": _geomean([floor(tokens) for tokens in held]),
             "inputs": {"bytes_per_pass": source, "bandwidth_gbs": "headroom.bandwidth_gbs",
@@ -359,9 +369,9 @@ def computed_limits(result, model):
     """The decode limits crit computes from an Eval attempt's facts: per measured decode case (and long-context point)
     the measured tokens per round (1 where none is measured) over its pass floor, the bytes one pass reads (the
     pass's weights and state plus the KV of the tokens held) over the device's memory bandwidth, and their geometric
-    mean. Deterministic: measured acceptance, never full acceptance. Each round is charged the engine's draft width at
-    Eval's draft floor (Eval's round floor); where the width or the draft floor is unknown the pass floor alone stands,
-    labelled an upper bound. {} when the attempt lacks the bandwidth or the bytes per pass."""
+    mean. Deterministic: measured acceptance, never full acceptance. Each round is charged the drafter's passes for the
+    engine's draft width (_drafts_per_pass) at Eval's draft floor (Eval's round floor); where the width or the draft
+    floor is unknown the pass floor alone stands, labelled an upper bound. {} when the attempt lacks the bandwidth or the bytes per pass."""
     from crit_eval.limits.headroom import decode_suite
     room = result.get("headroom") or {}
     bandwidth = _positive(room.get("bandwidth_gbs"))
@@ -374,13 +384,17 @@ def computed_limits(result, model):
     width = _width(result)
     step_ms, draft_source = _draft_floor(result, model) if width else (None, None)
     if width and step_ms is not None:
-        label = {"bound": ROUND_FLOOR, "draft_steps": width, "draft_floor_ms": step_ms}
+        drafts = _drafts_per_pass(result)
+        passes = math.ceil(width / drafts)
+        label = {"bound": ROUND_FLOOR, "draft_steps": width, "draft_floor_ms": step_ms,
+                 **({"draft_passes": passes} if drafts > 1 else {})}
         paths = {**paths, "draft_width": "headroom.draft_width", "draft_floor_ms": draft_source}
     else:
         label = {"bound": UPPER_BOUND}
 
-    draft_ms = width * step_ms if label.get("bound") == ROUND_FLOOR else 0.0
-    draft_formula = " + draft_width x draft_floor_ms" if draft_ms else ""
+    draft_ms = passes * step_ms if label.get("bound") == ROUND_FLOOR else 0.0
+    draft_formula = (f" + {'draft_passes' if 'draft_passes' in label else 'draft_width'} x draft_floor_ms" if draft_ms
+                     else "")
 
     def rate(tokens_per_round, held):
         floor_ms = (per_pass + kv * held) / (bandwidth * 1e9) * 1000 + draft_ms
@@ -718,8 +732,8 @@ def _fields(data):
     if "prompt_activations" in data:
         from crit_core.serving import prompt_activations
         if not prompt_activations(data["prompt_activations"]):
-            raise ValueError("prompt_activations is what the planned engine declares to Eval: one of bf16, fp16_acc, fp8 "
-                             "or stored for every quantized format, or per stored format (fp8, nvfp4) one of them or "
+            raise ValueError("prompt_activations is what the planned engine declares to Eval: one of bf16, fp16_acc, fp8, "
+                             "stored or pair for every quantized format, or per stored format (fp8, nvfp4) one of them or "
                              "{activation: share}")
     if "kv_bytes_per_token" in data:
         value = data["kv_bytes_per_token"]
@@ -966,7 +980,8 @@ def _alternative(run, root, facts, result, data, sources):
                      "round_floor_ms": computed["round_floor_ms"], "inputs": computed["inputs"],
                      "formula": "geometric mean over the parent's decode cases (long-context points) of tokens_per_round "
                                 "x 1000 / round_floor_ms, round_floor_ms = the pass floor with the tokens held plus "
-                                "draft_steps x draft_floor_ms", "bound": ROUND_FLOOR} if computed else {}), **drafted}
+                                "the drafter's passes for draft_steps drafts x draft_floor_ms",
+                     "bound": ROUND_FLOOR} if computed else {}), **drafted}
         current_limit = (current["score"] / current["fraction"]) if current["fraction"] else None
         entry |= {"current_limit": current_limit, "current_source": sources.get(kpi),
                   "won": current_limit is None or limit > current_limit}
@@ -1360,7 +1375,8 @@ def _check_levers(plan):
 
 def _check_forecast(plan):
     """The forecast covers every KPI the parent's Eval measured and improves decode, prefill or a long-context KPI
-    beyond its noise (a fix for long-context requests counts)."""
+    beyond its noise (a fix for long-context requests counts, by its lever's measurement where the parent's Eval has no
+    long contexts)."""
     forecast, facts = plan.forecast, plan.facts
     measured = tuple(HEADLINE + (CONTEXT if facts is not None and "context_decode" in facts["kpis"] else ()))
     if forecast is None:
@@ -1377,9 +1393,15 @@ def _check_forecast(plan):
         families = ("decode", "prefill") + CONTEXT
         scored = [kpi for kpi in families if kpi in forecast and (facts["kpis"].get(kpi) or {}).get("score")]
         gains = {kpi: _gain(kpi, forecast[kpi]["expected"], facts["kpis"][kpi]["score"]) for kpi in scored}
-        if scored and not any(gain > (plan.noise.get(kpi) or 0) for kpi, gain in gains.items()):
+        # A small or medium Eval may leave the long contexts unmeasured, so no forecast can hold their gain: there a
+        # lever's own measurement stands for it.
+        unscored = [row for lever in plan.levers for kpi, row in lever["changes"].items()
+                    if kpi in CONTEXT and kpi not in measured and row["source"].startswith(MEASURED_SOURCE)
+                    and row["change"] > (plan.noise.get(kpi) or DEFAULT_NOISE)]
+        if scored and not unscored and not any(gain > (plan.noise.get(kpi) or 0) for kpi, gain in gains.items()):
             raise ValueError("The forecast improves neither decode, prefill, context_decode nor context_ttft beyond "
-                             "its noise over the parent's Eval: a candidate is planned for at least one of them")
+                             "its noise over the parent's Eval, and no lever measured a gain on a long-context KPI that "
+                             "Eval left unmeasured: a candidate is planned for at least one of them")
 
 
 def _check_forecast_priorities(plan):
@@ -1649,6 +1671,17 @@ def _bf16_formats(declared):
     return found
 
 
+def _weight_only(run):
+    """Whether the checkpoint stores no NVFP4 matrix with an input scale outside its routed experts (whose arithmetic is
+    the experts slot's, not prompt_activations'): every NVFP4 matrix the projections hold is then weight only,
+    re-encoded from 16 bits at load or stored so, and has no stored activations its prompt rows could start at."""
+    from crit_core.model import open_model
+
+    from .recon import activation_calibration
+    calibrated = activation_calibration(open_model(run["spec"]["model_path"]))["calibrated"]
+    return not any("experts" not in pattern and "_exps" not in pattern for pattern in calibrated)
+
+
 def activations_served(planned, served):
     """Whether an engine that declares prompt activations `served` (its facts' prompt_activations, per stored
     format) serves what a plan declared (`planned`, its prompt_activations: one activation for every quantized
@@ -1664,7 +1697,8 @@ def _check_activations(plan):
     preserve, with a budget that admits the stored format's activations without evidence per group (the mode trades
     drift for speed), so a candidate reads prompts at the stored format (or fp8 / fp16_acc) from the first one on;
     BF16 stands only beside a gaps entry activation:stored whose evidence is a crit-eval result that measured the
-    stored format outside the quality noise (_quality_rejection). The parent must have served what its plan
+    stored format outside the quality noise (_quality_rejection), or for NVFP4 where every such matrix is weight only
+    (_weight_only: a head re-encoded at load), whose own activations are 16-bit ones. The parent must have served what its plan
     declared, or, where it served no format at BF16, the plan states what it served (a gaps entry activation:served):
     the rule keeps out a BF16 prompt path declared as the stored format's, and FP8 or the stored format need no
     rejection to stand."""
@@ -1677,6 +1711,14 @@ def _check_activations(plan):
                          "{\"nvfp4\": \"stored\", \"fp8\": \"fp8\"}")
     rejected = next((row for row in plan.data["gaps"] if row["gap"] == STORED_GAP), None)
     exact = _bf16_formats(declared)
+    asked = declared if isinstance(declared, str) else declared.get("nvfp4")
+    if (asked == "stored" or "nvfp4" in exact) and _weight_only(plan.run):
+        if asked == "stored" and exactness_setting(plan.run["spec"]["correctness"]) == "relaxed":
+            plan.inputs["head_activations"] = (
+                "nvfp4 is asked its stored activations, and no matrix of this checkpoint outside its experts has any: "
+                "an output head stored in 16 bits stays in FP8. {\"nvfp4\": \"bf16\"} (or fp8, fp16_acc) beside the other "
+                "formats holds it in NVFP4, the default of speed with exactness relaxed")
+        exact = [name for name in exact if name != "nvfp4"]
     if exact:
         label = f"prompt_activations puts {', '.join(exact)} at bf16"
         if rejected is None:

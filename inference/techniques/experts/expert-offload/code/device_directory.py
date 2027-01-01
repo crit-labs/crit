@@ -20,12 +20,15 @@ reserve slots, down to the CPU tier's next victim; a miss without one is lost (f
 Tensors (int32 unless said): key_slot [keys + 1] (slot, -1 none, -2 its copy under way; the last entry a dummy),
 slot_key [slots + 1] (key, -1 empty, -2 reserved by a swap or a copy under way, -3 unavailable), slot_ref uint8
 [slots + 1], slot_pin [slots + 1] (stamp of the last plan using the slot), slot_last [slots + 1] (the round the slot's
-expert was last routed in, NEVER for none: recent residency), state [4] (clock hand, plan stamp, failure bits: 1 a
-route outside the experts, 2 a miss without a
-victim), counters int64 [8] (COUNTERS), seen uint8 [keys + 1], route_counts int64 [keys + 1] (or empty), quota tables
+expert was last routed in, NEVER for none: recent residency), state (clock hand, plan stamp, failure bits: 1 a route
+outside the experts, 2 a miss without a victim; then the clock hands of the other kinds of slot), counters int64 [8] (COUNTERS), seen uint8 [keys + 1], route_counts int64 [keys + 1] (or empty), quota tables
 int32 [q] by miss count, one per token bucket (a plan of t tokens reads the table of the largest bucket <= t; below
 every bucket, or with none, admit_quota), per layer the slot table [experts], copies [experts + 1][2] (key, slot; the last a dummy)
 and copy count [1].
+
+Slots of several kinds (slot_sizes.py: layers' bundles of several sizes): a layer's misses take the clock's victims among
+the slots of its own kind, each kind with a hand of its own, and the slot tables and the copies name where a slot lies
+(place: `store` rows from its first byte on) in place of its number.
 """
 EMPTY, RESERVED, UNAVAILABLE = -1, -2, -3
 NOT_ROUTED, CPU = -1, -2
@@ -85,21 +88,30 @@ class Program:
 
 class DeviceDirectory:
     def __init__(self, layers, experts, slots, device, second_touch=False, count_routes=False, admit_quota=-1,
-                 quota=None, kernel=True, sizes=None):
+                 quota=None, kernel=True, spans=None, geometry=None):
+        """spans: [(first byte, bundle bytes)] of each layer in a flat source of the fills, None for a source of rows of
+        one size. geometry: the slots' (slot_sizes.Slots) where they are of several kinds."""
         import torch
         if layers < 1 or experts < 1 or slots < 1:
             raise ValueError("a directory has layers, experts and slots")
         self.torch, self.device = torch, torch.device(device)
         self.layers, self.experts, self.slots = layers, experts, slots
+        self.withdrawn = 0        # how often slots were taken from the plans: a table planned before names lost slots
         self.keys = layers * experts
-        self.sizes = {int(layer): int(size) for layer, size in (sizes or {}).items()}   # a layer's own bundle bytes
+        self.spans = spans
+        self._spans = torch.tensor(spans or [], dtype=torch.int64, device=self.device).view(-1, 2)
+        self.geometry = geometry
         i32 = dict(dtype=torch.int32, device=self.device)
         self.key_slot = torch.full((self.keys + 1,), EMPTY, **i32)
         self.slot_key = torch.full((slots + 1,), EMPTY, **i32)
         self.slot_ref = torch.zeros(slots + 1, dtype=torch.uint8, device=self.device)
         self.slot_pin = torch.full((slots + 1,), -1, **i32)
         self.slot_last = torch.full((slots + 1,), NEVER, **i32)
-        self.state = torch.zeros(4, **i32)
+        kinds = len(geometry.sizes) if geometry is not None else 1
+        self.state = torch.zeros(max(4, 2 + kinds), **i32)
+        self._place = torch.tensor(geometry.places + [0] if geometry is not None else [], **i32)
+        self._kinds = torch.tensor(geometry.kinds + [255] if geometry is not None else [], dtype=torch.uint8,
+                                   device=self.device)
         self.counters = torch.zeros(len(COUNTERS), dtype=torch.int64, device=self.device)
         self.seen = torch.zeros(self.keys + 1, dtype=torch.uint8, device=self.device)
         self.second_touch = bool(second_touch)
@@ -120,6 +132,19 @@ class DeviceDirectory:
         self._empty_i32 = torch.zeros(0, **i32)
         self._work = {}
         self.kernel = _kernel(self.device) if kernel and self.device.type == "cuda" else None
+
+    def _kind(self, layer):
+        return self.geometry.layer_kind.get(int(layer), 0) if self.geometry is not None else 0
+
+    def _hand(self, kind):
+        """The entry of state that holds the clock hand of one kind of slot."""
+        return slice(2 + kind, 3 + kind) if kind else slice(0, 1)
+
+    def _at(self, slots):
+        """Where each slot lies (what the tables and copies name it by); a number below 0 stays."""
+        if self.geometry is None:
+            return slots
+        return self.torch.where(slots >= 0, self._place[slots.long().clamp(min=0)].to(slots.dtype), slots)
 
     # -- the plans ---------------------------------------------------------------------------------------------------
     def plan(self, layer, ids, top, rows=None, row_counters=None, ring=None, recent=None, link=False):
@@ -149,7 +174,7 @@ class DeviceDirectory:
                              self._empty_i32 if ring is None else ring,
                              self.tables[layer], self.copies[layer], self.copy_count[layer:layer + 1],
                              self.slot_last if recent is not None else none, victims, state, pending, span,
-                             bool(link))
+                             bool(link), self._place, self._kinds, self._kind(layer))
             return
         if ring is not None:
             self._prompt_torch(layer, flat.long(), ring)
@@ -158,7 +183,7 @@ class DeviceDirectory:
         elif recent is not None:
             self._recent_torch(layer, flat.long(), int(top), rows, row_counters, *recent)
         else:
-            self._plan_torch(layer, flat.long(), int(top), rows, row_counters, quota)
+            self._plan_torch(layer, flat.long(), int(top), rows, row_counters, quota, self._kind(layer))
 
     def quota_for(self, tokens):
         """The quota table of a plan of `tokens` tokens (empty: admit_quota)."""
@@ -182,7 +207,7 @@ class DeviceDirectory:
         first.scatter_reduce_(0, torch.where(valid, flat, E), torch.arange(n, device=self.device), reduce="amin")
         return first[:E], valid
 
-    def _plan_torch(self, layer, flat, top, rows, row_counters, table):
+    def _plan_torch(self, layer, flat, top, rows, row_counters, table, kind=0):
         torch = self.torch
         E, S, K, n = self.experts, self.slots, self.keys, flat.numel()
         first, valid = self._first(flat)
@@ -216,7 +241,7 @@ class DeviceDirectory:
         rank = torch.empty_like(order)
         rank[order] = torch.cumsum(admitted_sorted.long(), 0) - 1
         count = admitted_sorted.sum()
-        victims, found = self._victims(count, stamp)
+        victims, found = self._victims(count, stamp, kind)
         ok = admitted & (rank < found)
         victim = torch.where(ok, victims[rank.clamp(0, E)], -1)
         vs = torch.where(ok, victim, S)
@@ -231,9 +256,9 @@ class DeviceDirectory:
         self.slot_ref[S:].fill_(0)
         self.slot_pin[S:].fill_(-1)
         table = torch.where(hit, slot_of, torch.where(ok, victim, torch.where(miss, CPU, NOT_ROUTED)))
-        self.tables[layer].copy_(table)
+        self.tables[layer].copy_(self._at(table))
         jobs = self.copies[layer]
-        jobs.index_copy_(0, torch.where(ok, rank, E), torch.stack([keys, victim], 1).int())
+        jobs.index_copy_(0, torch.where(ok, rank, E), torch.stack([keys, self._at(victim)], 1).int())
         self.copy_count[layer:layer + 1].copy_(found.view(1))
         self.state[2:3].bitwise_or_(((count > found).int() * 2).view(1))
         self.counters[0:4].add_(torch.stack([routed.sum(), hit.sum(), found, misses - found]))
@@ -338,15 +363,19 @@ class DeviceDirectory:
         if rows is not None and row_counters is not None:
             self._row_counts(flat, valid, hit, top, rows, row_counters)
 
-    def _victims(self, count, stamp):
+    def _victims(self, count, stamp, kind=0):
         """The clock's victims for `count` admitted misses: victims [experts + 1] (slot by rank, the last a dummy) and
         how many exist; the reference bits and the hand advance as a scan one slot at a time would leave them."""
         torch = self.torch
         E, S = self.experts, self.slots
-        hand = self.state[0].long()
+        at = self._hand(kind)
+        hand = self.state[at].squeeze(0).long()
         o = (hand + self._ar_s) % S
         key = self.slot_key[:S]
-        blocked = ((self.slot_pin[:S] == stamp) | (key == RESERVED) | (key == UNAVAILABLE))[o]
+        blocked = (self.slot_pin[:S] == stamp) | (key == RESERVED) | (key == UNAVAILABLE)
+        if self.geometry is not None:
+            blocked = blocked | (self._kinds[:S] != kind)
+        blocked = blocked[o]
         referenced = self.slot_ref[:S].bool()[o]
         free = ~blocked & ~referenced
         second = ~blocked & referenced
@@ -367,7 +396,7 @@ class DeviceDirectory:
         last = torch.where(R > 0, last_second, last_free)
         step = torch.where(count <= F, p1 + 1, torch.where(count <= F + R, p2 + 1, last + 1))
         step = torch.where((count == 0) | (F + R == 0), torch.zeros_like(step), step)
-        self.state[0:1].copy_(((hand + step) % S).int().view(1))
+        self.state[at].copy_(((hand + step) % S).int().view(1))
         return victims, found
 
     def _row_counts(self, flat, valid, hit, top, rows, row_counters):
@@ -403,8 +432,8 @@ class DeviceDirectory:
         ok = miss & (rank < ring.numel())
         dest = ring.long()[rank.clamp(0, ring.numel() - 1)]
         table = torch.where(hit, slot_of, torch.where(ok, dest, torch.where(miss, CPU, NOT_ROUTED)))
-        self.tables[layer].copy_(table)
-        self.copies[layer].index_copy_(0, torch.where(ok, rank, E), torch.stack([keys, dest], 1).int())
+        self.tables[layer].copy_(self._at(table))
+        self.copies[layer].index_copy_(0, torch.where(ok, rank, E), torch.stack([keys, self._at(dest)], 1).int())
         copied = ok.sum()
         self.copy_count[layer:layer + 1].copy_(copied.view(1))
         self.state[2:3].bitwise_or_(((miss.sum() > copied).int() * 2).view(1))
@@ -412,25 +441,25 @@ class DeviceDirectory:
 
     # -- fills -------------------------------------------------------------------------------------------------------
     def fill(self, layer, store, source, scratch, limit, blocks=0, vector=16, program=None):
-        """The copies of layer's last plan: bundles of `source` (a device-readable uint8 tensor [keys][bundle_bytes]:
-        a mapped host store) into `store` ([slots][bundle_bytes] on the device). limit: the most copies the plan can
+        """The copies of layer's last plan: bundles of `source` (a device-readable uint8 tensor: a mapped host store,
+        [keys][bundle_bytes], or flat with each layer's own bundle bytes, spans) into `store` ([slots][bundle_bytes] on
+        the device, or rows from where a slot lies on). limit: the most copies the plan can
         have (its distinct routes, at most the experts). program: a Program (store bundles in another layout, CSF
         scales: expert_store.csf_layout) to rebuild each slot by."""
         self.fill_counted(self.copies[layer], self.copy_count[layer:layer + 1], store, source, scratch, limit, blocks,
-                          vector, program, own=self.sizes.get(layer, 0))
+                          vector, program, layer=layer)
 
     def fill_counted(self, jobs, count, store, source, scratch, limit, blocks=0, vector=16, program=None, first=None,
-                     own=0):
+                     layer=None):
         """fill() over given copies: jobs [n + 1][2] (key, slot) int32 and their count [1] int32, on the device; with
-        first ([1] int32, the kernel only) the copies are jobs[first : first + count]. own: the first bytes of a bundle
-        that are its own, the rest padding the kernel leaves (0: every byte)."""
+        first ([1] int32, the kernel only) the copies are jobs[first : first + count]. layer: the layer of every copy,
+        where they are one plan's."""
         if program is not None:
             program.fill(self, store, source, jobs, count, scratch, limit, blocks)
             return
         torch = self.torch
         if self.kernel is not None:
-            self.kernel.fill(source, store, jobs, count, int(blocks), int(vector),
-                             self._empty_i32 if first is None else first, own)
+            self._fill_kernel(source, store, jobs, count, blocks, vector, first)
             return
         if first is not None:
             raise ValueError("a range of a job list is filled by the directory's kernel")
@@ -439,11 +468,38 @@ class DeviceDirectory:
             live = torch.arange(m, device=self.device) < count
             keys = torch.where(live, jobs[:m, 0].long(), 0)
             slots = torch.where(live, jobs[:m, 1].long(), scratch)
+            if source.dim() == 1:   # a layer's bundles at their own size: its rows of the source, its keys from 0 on
+                if layer is None or self.geometry is not None:
+                    raise RuntimeError("bundles of several sizes are filled inside a capture by the directory's kernel, "
+                                       "which does not build here")
+                at, size = self.spans[layer]
+                source = source[at:at + self.experts * size].view(self.experts, size)
+                keys = torch.where(live, keys - layer * self.experts, 0)
+                store = store[:, :size]
             store.index_copy_(0, slots, source.index_select(0, keys))
             return
         g = int(count.reshape(-1)[0].item())
-        for key, slot in jobs[:g].tolist():
-            store[slot].copy_(source[key])
+        self._copy_each(jobs[:g].tolist(), store, source)
+
+    def _fill_kernel(self, source, store, jobs, count, blocks, vector, first=None):
+        first = self._empty_i32 if first is None else first
+        if source.dim() == 1:
+            self.kernel.fill(source, store, jobs, count, int(blocks), int(vector), first, 0, self._spans, self.experts)
+        else:
+            self.kernel.fill(source, store, jobs, count, int(blocks), int(vector), first)
+
+    def _copy_each(self, pairs, store, source):
+        """(key, place) copies one by one, in torch."""
+        flat, pitch = store.view(-1), store.shape[1]
+        for key, place in pairs:
+            bundle = source[key] if source.dim() > 1 else self.bundle_of(source, key)
+            flat[place * pitch:place * pitch + bundle.numel()].copy_(bundle)
+
+    def bundle_of(self, source, key):
+        """One bundle of a flat source that packs each layer's at their own size."""
+        at, size = self.spans[key // self.experts]
+        at += key % self.experts * size
+        return source[at:at + size]
 
     def fill_jobs(self, pairs, store, source, scratch, program=None, blocks=0, vector=16):
         """Copies of (key, slot) pairs outside a plan (preload, swaps) through the same fill: the CUDA op with a
@@ -454,10 +510,9 @@ class DeviceDirectory:
         if program is not None:
             program.fill(self, store, source, jobs, count, scratch, len(pairs), blocks)
         elif self.kernel is not None:
-            self.kernel.fill(source, store, jobs, count, int(blocks), int(vector), self._empty_i32)
+            self._fill_kernel(source, store, jobs, count, blocks, vector)
         else:
-            for key, slot in pairs:
-                store[slot].copy_(source[key])
+            self._copy_each(pairs, store, source)
 
     # -- host-driven changes (between steps, never captured) ---------------------------------------------------------
     def _list(self, values):
@@ -467,6 +522,7 @@ class DeviceDirectory:
         """Slots the cache cannot use now: their keys are dropped and no plan takes them."""
         if not slots:
             return
+        self.withdrawn += 1
         s = self._list(slots)
         old = self.slot_key[s].long()
         self.key_slot.index_fill_(0, self.torch.where(old >= 0, old, self.keys), EMPTY)
@@ -524,5 +580,5 @@ class DeviceDirectory:
         self.slot_key.index_fill_(0, s, RESERVED)
         self.slot_ref.index_fill_(0, s, 0)
 
-    def set_hand(self, hand):
-        self.state[0:1].fill_(int(hand) % self.slots)
+    def set_hand(self, hand, kind=0):
+        self.state[self._hand(kind)].fill_(int(hand) % self.slots)

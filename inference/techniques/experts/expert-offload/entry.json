@@ -28,7 +28,8 @@
     "adapt": [
       "tier, misses and policy to pin a decision; reserve_mib is what a load's graphs and first prompts take (the run's VRAM headroom is the device's, Core's)",
       "swaps and fill_blocks from a recorded trace: crit plugins offload --trace replays residency in seconds, bench.py times the plugin alone on the real experts in minutes",
-      "prompt_arithmetic tensor for a speed engine whose prefill the declared order bounds"
+      "prompt_arithmetic tensor for a speed engine whose prefill the declared order bounds",
+      "prompt_arithmetic fp4-row for the prompts of NVFP4 experts without input scales, judged by quality"
     ]
   },
   "symptoms": [
@@ -155,6 +156,10 @@
     {
       "path": "inference/techniques/experts/expert-offload/code/store_files.py",
       "purpose": "Where a store file is kept between loads and what names it"
+    },
+    {
+      "path": "inference/techniques/experts/expert-offload/code/slot_sizes.py",
+      "purpose": "Slots of a few sizes in one cache, where the layers' bundles are of several"
     },
     {
       "path": "inference/techniques/experts/expert-offload/code/pricing.py",

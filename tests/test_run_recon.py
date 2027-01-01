@@ -494,6 +494,26 @@ class FingerprintTests(unittest.TestCase):
         _, again, _ = recon.gather(self.model("a-copy"))
         self.assertEqual(again["fingerprint"]["sha256"], print_["sha256"], "the fingerprint is the checkpoint's shape, not its path")
 
+    def test_the_nvfp4_matrices_without_input_scales_are_named_before_the_build(self):
+        folder = self.model("weights-only")
+        self.assertEqual(recon.gather(folder)[1]["activation_calibration"], {"calibrated": {}, "weight_only": {}})
+        self.assertEqual(recon._calibration({"calibrated": {"a": 1}, "weight_only": {}}), "")
+        tensors = {"model.embed_tokens.weight": ("BF16", (420, 8)), "lm_head.weight": ("BF16", (420, 8))}
+        for layer, scaled in ((0, True), (1, False), (2, False)):
+            block = "mlp" if scaled else "block"
+            base = f"model.layers.{layer}.{block}.experts.0.up_proj"
+            tensors.update({f"{base}.weight": ("U8", (16, 8)), f"{base}.weight_scale": ("F8_E4M3", (16, 1)),
+                            f"{base}.weight_scale_2": ("F32", (1,))})
+            if scaled:
+                tensors[f"{base}.input_scale"] = ("F32", (1,))
+        header_only_safetensors(folder / "model.safetensors", tensors)
+        found = recon.gather(folder)[1]["activation_calibration"]
+        self.assertEqual(found, {"calibrated": {"model.layers.*.mlp.experts.*.up_proj": 1},
+                                 "weight_only": {"model.layers.*.block.experts.*.up_proj": 2}})
+        said = recon._calibration(found)
+        self.assertIn("- `model.layers.*.block.experts.*.up_proj`: 2\n", said)
+        self.assertIn("prompt_arithmetic: fp4-row", said)
+
     def test_compare_names_what_changes_for_the_engine(self):
         a = self.model("a")
         same = recon.compare_models(a, self.model("finetune"))["comparison"]

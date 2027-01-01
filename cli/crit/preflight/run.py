@@ -77,15 +77,22 @@ def placement_of(root, run):
     return recon.placement(run)
 
 
-def _current_cut(model, folder):
-    """Whether `folder` holds a finished cut of `model` that keeps the layers this crit's cut keeps (cut.default_layers):
-    a cut an older crit made (one that read fewer of the config's layer kinds, say) is made again."""
-    from .cut import checkpoint, default_layers
+def _current_cut(model, folder, drafts, tables, taps):
+    """Whether `folder` holds a finished cut of `model` as this crit makes it: the layers it keeps (cut.default_layers)
+    and the config it writes for them (a cut an older crit made, one that renumbered fewer of the config's lists, say,
+    is made again). drafts, tables, taps: cut.cut's draft_prefixes, tables and taps."""
+    from .cut import CONFIG_NAME, FORM, Cut, _view, checkpoint, default_layers
+    source = checkpoint(model)
+    config = source.json(CONFIG_NAME)
+    layers = default_layers(config, tables)
     try:
-        kept = json.loads((folder / "layer_cut.json").read_text(encoding="utf-8"))["layers"]
+        made = json.loads((folder / "layer_cut.json").read_text(encoding="utf-8"))
+        if made["layers"] != layers or made.get("form") != FORM:
+            return False
+        return CONFIG_NAME in source.derived or Cut(layers, _view(config).layers, drafts, tables, taps).config(
+            config) == json.loads((folder / CONFIG_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError, KeyError):
         return False
-    return kept == default_layers(checkpoint(model).json("config.json"))
 
 
 def cut_basis(model, run):
@@ -145,7 +152,7 @@ def _built(cache, project, model, run, mode, selection, plugins, log):
     log(f"crit run preflight: creating the cut's {mode} run and packaging the library's plugins at their defaults")
     run_id, candidate_id = candidate.build_run(store, model, mode, cache / "sources" / mode, selection, plugins,
                                                {**_request(run), "quality_mode": mode},
-                                               criteria=f"crit run preflight of {run['run_id']}")
+                                               criteria=f"crit run preflight of {run['run_id']}", log=log)
     found[mode] = {"run": run_id, "candidate": candidate_id}
     index.write_text(json.dumps(found, indent=2), encoding="utf-8")
     return store, run_id, candidate_id
@@ -157,7 +164,7 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
     from ..run import replay
     from ..run.records import load_run
     from ..settings import load as load_settings
-    from .cut import DRAFT, checkpoint, cut
+    from .cut import DRAFT, checkpoint, cut, table_keys, tap_key
     root = store.directory(run_id)
     replay.refuse(root)
     run = load_run(root)
@@ -180,13 +187,14 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
         found = candidate.facts(model, plugin)
         extra["facts"] = found
         cut_folder = cache / "cut"
-        if not _current_cut(model, cut_folder):
+        how = ((found["draft_prefix"],) if found["draft_prefix"] else DRAFT, table_keys(plugin), tap_key(plugin))
+        if not _current_cut(model, cut_folder, *how):
             began = time.perf_counter()
             import shutil
             for stale in (cut_folder, cache / "eval-data"):   # the data's reference scores are the old cut's
                 if stale.exists():
                     shutil.rmtree(stale)
-            summary = cut(model, cut_folder, None, True, (found["draft_prefix"],) if found["draft_prefix"] else DRAFT)
+            summary = cut(model, cut_folder, None, True, *how, ((plugin or {}).get("layout") or {}).get("names"))
             report.add("cut", "info", time.perf_counter() - began,
                        f"decoder layers {summary['layers']} of the checkpoint, {summary['tensors']} tensors, "
                        f"{summary['bytes'] / GIB:.1f} GiB ({summary['bytes_written'] / GIB:.1f} GiB written, "
@@ -240,11 +248,11 @@ def preflight(store, run_id, budget_minutes=plan.BUDGET_MINUTES, lock=None, plug
                            f"cut beside {load.share:.0%} of its {basis[0]['expert_bytes'] / GIB:.1f} GiB of routed "
                            "experts, the whole model's share on the device at the run's context")
             built = build_folder(cache, selection, plugins, extra["crit_key"])
-            store_, cut_run, candidate_id = _built(built, store.project, cut_folder, run, load.mode, selection, plugins,
-                                                   log)
             log(f"crit run preflight: load {load.name}, ETA about {eta / 60:.1f} min "
                 f"({max(0.0, budget.left()) / 60:.1f} min left of {budget_minutes} min)")
             with scenarios.gpu(lock, f"crit run preflight {run_id} {load.name}", log=log):
+                store_, cut_run, candidate_id = _built(built, store.project, cut_folder, run, load.mode, selection,
+                                                       plugins, log)   # its plugins' timings are taken on the device
                 scenarios.load(report, store_, cut_run, candidate_id, prefix, load.extras, load.sizes,
                                data if load.precheck else None, plugin_tests, cut=True, leave=leave,
                                plugin_cache=str(built / "plugin-cache"), budget=budget, smoke=load.smoke,

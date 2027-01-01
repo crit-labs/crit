@@ -33,7 +33,11 @@ with:
 
 A knob with "order": true changes the kernel's summation order. A row's bits must not depend on the rows beside it
 (the operations' invariance contract), so one shape keeps one value of every order knob for all its row counts; the
-others (speed only) may differ per row count. Configurations whose result is wrong, or whose row 0 differs from row 0
+others (speed only) may differ per row count. Another order is as precise and gives other bits, so an engine built with
+it answers otherwise than the one that was judged: the table keeps every order knob at its default, and where another
+order is faster the table that takes it is written apart (out/orders/<kernel>.json, its "orders" naming the knobs), each
+report row it speeds up saying by how much ("reordered"). Taking that table is a change of its own, judged by quality.
+Configurations whose result is wrong, or whose row 0 differs from row 0
 computed alone (for a structure whose kernel.json "exactness" is row-exact or higher: crit_kernels.exactness), are
 dropped. A configuration the bench says runs none of the model's shapes (valid_for) is not built at all (the defaults
 always are), a kernel with CUDA sources beside its Triton modules groups a structure's configurations into builds by
@@ -140,6 +144,9 @@ def second_stage(manifest, later, picks, benches, chunk, group_ofs=None):
             if indices:
                 items.append((s, group, indices))
     return items
+
+
+ORDERS = "orders"   # the folder, inside a sweep's, of the tables that change a summation order
 
 
 def _bench_class(folder, ref):
@@ -429,7 +436,8 @@ def sweep(kernel_id, *, model=None, shapes=None, structures=None, out=None, jobs
     capability covers (crit_kernels.shipped), their entries and report rows taken from it (False: sweep every shape).
     precompile: compile a Triton structure's configurations in the build pool (_precompile) before they are timed
     (False: at their first launch, in the timing process). Returns the tuning dict (also written to
-    out/<kernel_id>.json with a report beside it)."""
+    out/<kernel_id>.json with a report beside it), every order knob at its default; where another summation order is
+    faster, the table that takes it goes to out/orders/<kernel_id>.json."""
     import torch
     from .model import Model
     folder, manifest = kbuild.find(kernel_id, root)
@@ -602,9 +610,38 @@ def sweep(kernel_id, *, model=None, shapes=None, structures=None, out=None, jobs
         f"{len(failed)} configurations failed to build")
     tuning, report = choose(manifest, swept, shape_sets, results, dropped, benches)
     _add_yardsticks(manifest, report, library)
+    other, faster = choose(manifest, swept, shape_sets, results, dropped, benches, orders=True)
+    orders = kbuild.changed_orders(manifest, other)
+    if orders:
+        _add_yardsticks(manifest, faster, library)
+        _reordered(report, faster, orders)
+        if covered:
+            other, faster = _with_shipped(manifest, chosen, other, faster, table, covered)
+        _finish(kernel_id, root, torch, dict(other, orders=orders), faster, Path(out) / ORDERS if out else None)
+        named = "; ".join(f"{s} {', '.join(knobs)}" for s, knobs in orders.items())
+        log(f"{kernel_id}: another summation order is faster ({named}), and changes results: "
+            + (f"the table that takes it is {Path(out) / ORDERS / (kernel_id + '.json')}, " if out else "")
+            + "to be judged by quality as a change of its own")
+    elif out:   # an earlier sweep's: it does not go with this one's table
+        for name in (f"{kernel_id}.json", f"{kernel_id}.report.json"):
+            (Path(out) / ORDERS / name).unlink(missing_ok=True)
     if covered:
         tuning, report = _with_shipped(manifest, chosen, tuning, report, table, covered)
     return _finish(kernel_id, root, torch, tuning, report, out)
+
+
+def _reordered(report, faster, orders):
+    """Each report row another summation order speeds up gains "reordered": that order's configuration, its time and the
+    time it saves, as a share."""
+    for s in orders:
+        def where(entry):
+            return json.dumps([entry["shape"], entry["rows"], entry.get("length")], sort_keys=True)
+        other = {where(entry): entry for entry in faster["structures"].get(s) or []}
+        for entry in report["structures"].get(s) or []:
+            found = other.get(where(entry))
+            if found is not None and found["tuned_us"] < entry["tuned_us"]:
+                entry["reordered"] = {"config": found["config"], "tuned_us": found["tuned_us"],
+                                      "saves": round(1 - found["tuned_us"] / entry["tuned_us"], 3)}
 
 
 def _covered(kernel_id, manifest, chosen, shape_sets, root, log, capability=None):
@@ -712,11 +749,13 @@ class _Device:
                        dropped, self.where, self.timer, self.torch, measured)
 
     def finish(self, results, dropped, library):
-        """The picks re-timed (each pick this process holds the build of), then the yardsticks."""
+        """The picks re-timed (each pick this process holds the build of, another summation order's too), then the
+        yardsticks."""
         if self.timer is None:   # a process that replaced one and measured nothing itself
             self.timer = Timer(self.torch, self.warmup, self.repeat)
-        tuning, report = choose(self.manifest, self.swept, self.shape_sets, results, dropped, self.benches)
-        _confirm(tuning, self.manifest, self.swept, self.shape_sets, results, dropped, self.where, self.benches,
+        tuning, _ = choose(self.manifest, self.swept, self.shape_sets, results, dropped, self.benches)
+        other, _ = choose(self.manifest, self.swept, self.shape_sets, results, dropped, self.benches, orders=True)
+        _confirm([tuning, other], self.manifest, self.swept, self.shape_sets, results, dropped, self.where, self.benches,
                  self.timer)
         tuning, report = choose(self.manifest, self.swept, self.shape_sets, results, dropped, self.benches)
         library.update(_yardsticks(self.manifest, self.swept, self.shape_sets, self.benches, self.timer, report,
@@ -1010,13 +1049,38 @@ def _measure_build(kernel_id, root, manifest, item, benches, shape_sets, results
     kbuild.select(module, s, -1)
 
 
+def _yardstick(bench, s, shape, rows, timer, pick=None):
+    """One row of _yardsticks; pick: (module, index) of the picked configuration's build, None without one. The two
+    graphs die on return, before the next row captures its own: torch frees every cuBLAS workspace of the capture
+    stream when a graph captured on it is destroyed, a later graph's included, whose replay then wrote unmapped
+    memory."""
+    import torch
+    state = bench.inputs(shape, rows, "cuda")
+    call = bench.yardstick(state)
+    if call is None:
+        return "not installed here"
+    replay = timer.graph_of(call)
+    lib, best = timer(replay), None
+    if pick is not None:
+        module, index = pick
+        kbuild.select(module, s, index)
+        # the pick captured too where it can be (as the library is), else as the sweep timed it
+        mine = timer.graph_of(lambda: bench.run(module, state))
+        for _ in range(YARDSTICK_ROUNDS):
+            t = timer(mine)
+            best = t if best is None else min(best, t)
+            lib = min(lib, timer(replay))
+        torch.cuda.synchronize()
+        kbuild.select(module, s, -1)
+    return lib, "eager" if replay is call else "graph", best
+
+
 def _yardsticks(manifest, swept, shape_sets, benches, timer, report=None, where=None, results=None):
     """Time each structure's yardstick library on every shape and tuned row count: (structure, key, rows) -> (us,
     "graph" or "eager", the pick's us timed beside it or None), or a reason it was not timed. Where the report names
     the configuration the table picked (and the sweep still holds its build), the library and the pick are timed in
     turn, YARDSTICK_ROUNDS rounds, the lower median of each kept (the pick's only for vs_library: the table keeps
     the sweep's times, every configuration's taken the same way)."""
-    import torch
     picks = {}
     for s2, rows_report in ((report or {}).get("structures") or {}).items():
         spec = manifest["structures"][s2]
@@ -1034,28 +1098,7 @@ def _yardsticks(manifest, swept, shape_sets, benches, timer, report=None, where=
                 if not spec.get("yardstick") or not hasattr(bench, "yardstick"):
                     continue
                 try:
-                    state = bench.inputs(shape, rows, "cuda")
-                    call = bench.yardstick(state)
-                    if call is None:
-                        found[k] = "not installed here"
-                        continue
-                    replay = timer.graph_of(call)
-                    how = "eager" if replay is call else "graph"
-                    lib = timer(replay)
-                    cj = picks.get(k)
-                    pick = None
-                    if cj is not None and where is not None and (s, cj) in where:
-                        module, index = where[(s, cj)]
-                        kbuild.select(module, s, index)
-                        # the pick captured too where it can be (as the library is), else as the sweep timed it
-                        mine = timer.graph_of(lambda: bench.run(module, state))
-                        for _ in range(YARDSTICK_ROUNDS):
-                            t = timer(mine)
-                            pick = t if pick is None else min(pick, t)
-                            lib = min(lib, timer(replay))
-                        torch.cuda.synchronize()
-                        kbuild.select(module, s, -1)
-                    found[k] = (lib, how, pick)
+                    found[k] = _yardstick(bench, s, shape, rows, timer, (where or {}).get((s, picks.get(k))))
                 except Exception as error:  # noqa: BLE001 - a library that cannot take the shape is a fact to report
                     found[k] = f"{type(error).__name__}: {str(error).splitlines()[0][:200] if str(error) else ''}"
     return found
@@ -1085,13 +1128,13 @@ def _add_yardsticks(manifest, report, library):
                 entry["library_note"] = value
 
 
-def _confirm(tuning, manifest, swept, shape_sets, results, dropped, where, benches, timer):
-    """Re-time each structure's defaults and the configurations its table picked, on every shape and tuned row count,
+def _confirm(tunings, manifest, swept, shape_sets, results, dropped, where, benches, timer):
+    """Re-time each structure's defaults and the configurations the tables picked, on every shape and tuned row count,
     keeping the lower median."""
     for s in swept:
         spec = manifest["structures"][s]
         fields = _fields(spec)
-        picked = {json.dumps(c, sort_keys=True) for c in tuning["structures"][s]["configs"]}
+        picked = {json.dumps(c, sort_keys=True) for tuning in tunings for c in tuning["structures"][s]["configs"]}
         for cj in sorted(picked):
             if (s, cj) in dropped or (s, cj) not in where:
                 continue
@@ -1148,10 +1191,12 @@ def _measure(s, cj, module, manifest, benches, shape_sets, results, dropped, tim
                 break
 
 
-def choose(manifest, chosen, shape_sets, results, dropped, benches):
-    """The tuning table: per structure and shape, one value of every order knob (the lowest sum over the tuned row
-    counts, and the declared lengths, of time relative to that count's best), and per row count (and length) the
-    fastest configuration with it. Row ranges run from one tuned count to the next, length ranges likewise."""
+def choose(manifest, chosen, shape_sets, results, dropped, benches, orders=False):
+    """The tuning table: per structure and shape, one value of every order knob, and per row count (and length) the
+    fastest configuration with it. The order knobs keep their defaults, so the engine's results stay the untuned build's
+    (a shape no configuration in the default order runs keeps the defaults, without an entry); orders: they take the
+    values of the lowest sum over the tuned row counts, and the declared lengths, of time relative to that count's best.
+    Row ranges run from one tuned count to the next, length ranges likewise."""
     tuning = {"schema": kbuild.TUNING_SCHEMA, "kernel": manifest["id"], "structures": {}}
     report = {"kernel": manifest["id"], "structures": {}, "dropped": {f"{s} {c}": r for (s, c), r in dropped.items()}}
     for s in chosen:
@@ -1179,6 +1224,11 @@ def choose(manifest, chosen, shape_sets, results, dropped, benches):
             for c in complete:
                 g = tuple(json.loads(c)[n] for n in order)
                 groups.setdefault(g, []).append(c)
+            if not orders:
+                kept = tuple(json.loads(default)[n] for n in order)
+                groups = {g: members for g, members in groups.items() if g == kept}
+                if not groups:
+                    continue
             # Each row count weighs the same unless the structure gives tune_weights (and each length the same): the
             # order-knob group whose picks lose least against each point's best.
             best_at = {(p, r): min(results[(s, p, r, c)] for c in complete) for p, r in points}

@@ -25,10 +25,10 @@ others may have any strides, so a query beside its gate in one projection's outp
 | `gated_rms_norm(x, z, weight, eps, offset=0.0, activation="silu", first=False)` | `rms_norm(x) * activation(z)`, silu or sigmoid (a gated linear-attention output); `first`: `rms_norm(x * silu(z))` |
 | `silu_mul(x, up=None, layout="halves")`, `gelu_mul(..., approximate="none")` | `act(gate) * up`: two tensors, or one row holding both, `[gate \| up]` halves or interleaved |
 | `sigmoid_mul(x, gate)` | `x * sigmoid(gate)` (an attention output gate) |
-| `relu_square(x)` | `relu(x) ** 2` (an ungated MLP's activation) |
+| `relu_square(x, cap=0.0)` | `relu(x) ** 2` (an ungated MLP's activation); with a cap, x softly capped first: `cap * tanh(x / cap)` |
 | `l2_norm(x, eps=1e-6)` | `x / sqrt(sum(x^2) + eps)` per row |
 | `stream_sum(x, gate=None, activation="none", scale=1.0)` | for x `[tokens][streams][dim]`, `scale * sum_s activation(gate[t][s]) * x[t][s]` in stream order, the gate one per value or one per stream (`[tokens][streams]`), or none (`scale` 1 / streams: their mean): several residual streams mixed into one row |
-| `stream_add(streams, x, weights=None)` | `streams[t][s] += weights[t][s] * x[t]` for every stream, in place in the streams' dtype: one row added into every residual stream |
+| `stream_add(streams, x, weights=None, keep=None)` | `streams[t][s] += weights[t][s] * x[t]` for every stream, in place in the streams' dtype: one row added into every residual stream; `keep` (`[tokens][streams]`) multiplies the streams first, for streams that forget as they take a row in |
 | `softplus_decay(x, bias, rate, gate=None)` | `-rate * softplus(x + bias)` per value of x `[tokens][n]` (a slice of a projection's output, read where it lies), with a gate also `sigmoid(gate)`: a gated delta or state-space layer's log-decay (`rate` its `exp(A_log)`) and beta, FP32 out by default; one launch where torch takes six (a cast, a sigmoid, an add, a softplus, a negation, a multiply) |
 
 Where a layer runs two of these back to back, a fused form (`norms:fused`) does both in one launch, each output with

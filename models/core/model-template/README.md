@@ -81,10 +81,11 @@ text in that request's chunking: the prompt in its spans, then each continuation
 **The level of the model's own arithmetic.** The model plugin states it as every plugin that computes the rows'
 numbers does (`exactness()`, [Exactness](../../../docs/PLUGINS.md#the-models-own-blocks)): the lowest level a block of
 the target's layers states, None for a phase where only element-wise glue is its own. Where the engine asks a phase
-above `repeatable` (`rows_alone`), latent-attention's absorbed products, relative-attention's bias, indexed-attention's
+above `repeatable` (`rows_alone`), relative-attention's bias, indexed-attention's
 torch scores, pass-messages' gates and the transformers fallback take their strict paths, each prompt row computed
 as the same row decoded (prompt `exact`); in `relaxed` their faster paths, stated `repeatable` (pass-messages'
-`row-exact`). The blocks whose arithmetic is all the slots' are named in `blocks.GLUE`, and `tests/test_plugin.py`
+`row-exact`). latent-attention's absorbed products and hyper-streams' connections are `exact` in every setting
+(`blocks.alone`: calls of one row count). The blocks whose arithmetic is all the slots' are named in `blocks.GLUE`, and `tests/test_plugin.py`
 (`ExactnessTests`) holds every library block to stating its levels or being named there.
 
 **Prompt spans within the cancel grace.** Core cancels a request between steps, and crit serve retires the engine whose
@@ -102,7 +103,12 @@ full context takes longer. So a prompt chunk ends at its span, which Core's prom
   the grace), within the device's room. Where a step's fixed part alone passes it, the span is the one that prefills
   fastest and the facts' `spans.over_budget` says so.
 - **`prefill_chunk: -1`** (the default) lets Core pick the chunk from the same fit: a step's fixed part is paid once a
-  chunk, so a larger chunk prefills faster until the step is too long for a cancel or too large for the device.
+  chunk, so a larger chunk prefills faster until the step is too long for a cancel or too large for the device. Where
+  prompts run layer by layer, because their experts come from host memory, a step's fit cannot tell what a longer chunk
+  saves: the layers' experts cross the link once a pass, whatever the chunk. There Core times a pass of 8,192 tokens at
+  each length the step arena has room for and takes the longest that computes it at least a tenth faster than the last
+  one taken, the seconds of bringing the experts left out. It adds about 25 s to a first load, and the package's record
+  spares the next.
 - **Below `row-exact`** a chunk's boundaries change its rows' bits, so the spans stay the calibration's (`adaptive`
   false).
 
@@ -136,6 +142,10 @@ chunk through layer 1, and so on, so each layer's experts cross the link once fo
   passes](../../../inference/core/src/runtime/README.md#model-progress)): a step runs chunks through layers until
   `span_seconds` or half the cancel grace is up, and the step in which the last layer ends consumes the span. A cancel
   settles between a pass's steps as between any others.
+- **Several requests' passes go through the layers together**: at each layer their chunks follow one another, so its
+  experts cross the link once for all of them. A pass that starts beside one under way catches up first, unless the
+  other is so far along that the layers they would share are fewer than those it would wait for; then it starts once the
+  other has ended.
 - **A pass changes no token.** A chunk through a layer is the same call with the same inputs in either order. What a
   layer leaves the next is each chunk's residual state, kept between layers in device memory the device's givers make
   room for (`pass_mib` bounds it).
@@ -181,6 +191,13 @@ engine loaded, about 1.5 s more load time for 8 GB; 0 turns it off), and `prompt
 `prompt_cache_disk_gib`) adds a disk tier that outlives a restart. The facts' `prompt_tiers` say whether the tiers are
 on and, where not, why: a sliding window's ring among the KV pools, a load without an engine fingerprint, a device other
 than CUDA, or a share too small to hold one block ([prompt cache](../../../docs/PLUGINS.md#the-prompt-cache)).
+
+Recurrent states resume only where a copy of them was kept. Option `prompt_marks` (4) is how many places of a prompt keep
+one: its end, 8 tokens before it, and the others further apart with their distance from the end. Where two prompts part,
+the second leaves a copy too. Another question about a long document so prefills from the last place before the
+question. Each copy takes a sequence's states in the state pool (`state_sequences` in the facts); an elastic pool
+(the recurrence's option `elastic`) holds memory only for those in use. A load they do not fit in keeps fewer, down to 2
+(`prompt_marks` in the facts).
 
 **Requests and lanes.** The model declares `max_concurrency`, the lanes Core's step plan gives it (`steps.lanes`: at
 most option `concurrency`, within crit serve's `--max-concurrency`; its waiting places likewise, option `pending`), and
@@ -397,7 +414,8 @@ pools. An engine that asks a phase above `repeatable` calls the module a row at 
 ## Not covered
 
 - **Experts:** MXFP8 experts load as their BF16 values, twice their bytes, where the experts plugin does not take them
-  as stored (`experts:mxfp8`: grouped-experts does, expert-offload does not). Experts stored in other names than
+  as stored (`experts:mxfp8`: grouped-experts and expert-offload do). Layers whose experts are stored in several formats
+  need an experts plugin that holds each in its own (grouped-experts, or expert-offload's `experts:mixed`). Experts stored in other names than
   `experts.N.{gate,up,down}_proj` or the fused `gate_up_proj` / `down_proj`.
 - **Images:** inkling2-loop-model serves text alone, and the images of a model that decodes canvases are not read. A
   canvas model's replies take no constraint and no drafter.

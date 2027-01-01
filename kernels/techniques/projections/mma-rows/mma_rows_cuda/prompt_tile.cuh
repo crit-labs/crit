@@ -24,7 +24,6 @@
 // compile side by side, and prompt_tile.cu dispatches a call to them.
 #pragma once
 #include "mma_rows.h"
-#include "fp4_mma.h"
 #include "tile_parts.cuh"
 #include "prompt_parts.h"
 #include "crit_tuning.h"

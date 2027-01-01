@@ -49,6 +49,23 @@ def test_a_fill_of_bundles_smaller_than_their_slot_copies_their_own_bytes(vector
     assert not store[:, 1040:].any() and not store[1:5].any()
 
 
+@pytest.mark.parametrize("vector", [4, 8, 16])
+def test_a_fill_from_layers_packed_at_their_own_size_lands_where_its_copies_say(vector):
+    # Two layers of 3 experts, bundles of 1040 and 4096 bytes one after another; the copies name rows of 64 bytes.
+    spans = [(0, 1040), (3 * 1040, 4096)]
+    source = torch.randint(1, 256, (3 * (1040 + 4096),), dtype=torch.uint8, device=dev)
+    store = torch.zeros(200, 64, dtype=torch.uint8, device=dev)
+    jobs, count = jobs_of([(1, 2), (5, 30), (2, 100)])
+    ed.fill(source, store, jobs, count, 3, vector, torch.empty(0, **i32), 0,
+            torch.tensor(spans, dtype=torch.int64, device=dev), 3)
+    want = torch.zeros(200 * 64, dtype=torch.uint8, device=dev)
+    for key, row in ((1, 2), (5, 30), (2, 100)):
+        first, size = spans[key // 3]
+        first += key % 3 * size
+        want[row * 64:row * 64 + size] = source[first:first + size]
+    assert torch.equal(store.view(-1), want)
+
+
 def test_a_fill_of_a_range_copies_that_range_only():
     source, store = store_of(9, 256), torch.zeros(6, 256, dtype=torch.uint8, device=dev)
     jobs, _ = jobs_of([(1, 0), (2, 1), (3, 2), (4, 3)])
@@ -94,6 +111,29 @@ def test_a_fresh_directorys_plan_admits_the_routes_in_order():
     assert all(table[e] == -1 for e in range(experts) if e not in (2, 5))
     n = int(count.item())
     assert n == 2 and [tuple(j) for j in jobs[:n].tolist()] == [(5, table[5]), (2, table[2])]
+
+
+def test_a_plan_takes_slots_of_its_layers_kind_and_names_where_they_lie():
+    slots, experts, keys = 6, 4, 8
+    key_slot, slot_key = torch.full((keys + 1,), -1, **i32), torch.full((slots + 1,), -1, **i32)
+    slot_ref = torch.zeros(slots + 1, dtype=torch.uint8, device=dev)
+    slot_pin = torch.full((slots + 1,), -1, **i32)
+    state, counters = torch.zeros(4, **i32), torch.zeros(8, dtype=torch.int64, device=dev)
+    place = torch.tensor([0, 10, 14, 24, 28, 38, 0], **i32)
+    kinds = torch.tensor([0, 1, 0, 1, 0, 1, 255], dtype=torch.uint8, device=dev)
+    e32, e64, e8 = torch.empty(0, **i32), torch.empty(0, dtype=torch.int64, device=dev), slot_ref[:0]
+    out, jobs, count = torch.zeros(experts, **i32), torch.zeros(experts + 1, 2, **i32), torch.zeros(1, **i32)
+
+    def plan(layer, ids, ring=e32):
+        ed.plan(key_slot, slot_key, slot_ref, slot_pin, state, counters, e8, e64, e32, -1, layer, experts,
+                torch.tensor(ids, dtype=torch.int64, device=dev), 1, e64, e64, ring, out, jobs, count, e32, e32, e32,
+                e32, e32, False, place, kinds, layer)
+        return out.tolist(), [tuple(j) for j in jobs[:int(count)].tolist()]
+    assert plan(1, [2, 0]) == ([24, -1, 10, -1], [(6, 10), (4, 24)])
+    assert plan(0, [3]) == ([-1, -1, -1, 0], [(3, 0)])
+    assert slot_key.tolist() == [3, 6, -1, 4, -1, -1, -1] and state.tolist()[0::3] == [1, 4]   # a hand for each kind
+    assert plan(1, [0, 1, 2, 3])[0][3] == -2 and int(state[2]) == 2   # three slots of the kind, four experts
+    assert plan(0, [3, 1], torch.tensor([4], **i32)) == ([-1, 28, -1, 0], [(1, 28)])   # a prompt's ring slot
 
 
 def test_a_fill_of_no_copies_writes_nothing():

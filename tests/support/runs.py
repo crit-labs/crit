@@ -13,7 +13,7 @@ import tempfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-for _folder in ("inference/core/python", "api", "../crit-eval", "kernels", "cli"): sys.path.insert(0, str(ROOT / _folder))
+for _folder in ("inference/core/python", "api", "../crit-eval", "kernels", "smoke", "cli"): sys.path.insert(0, str(ROOT / _folder))
 from crit.run.records import GIB, digest, file_sha, now, read_json  # noqa: E402
 from crit.run.store import RunStore  # noqa: E402
 from .engines import TOY, selection  # noqa: E402
@@ -61,6 +61,10 @@ class RunFixture:
         refusal = patch("crit.run.ladder.eval_refusal", lambda model_path: None)
         refusal.start()
         self.addCleanup(refusal.stop)
+        # Nor one whose NVFP4 matrices a plan can read: they have input scales unless a test says otherwise.
+        stored = patch("crit.run.plans._weight_only", lambda run: False)
+        stored.start()
+        self.addCleanup(stored.stop)
 
     def create_run(self, root):
         """The fixture's model and a new run in a store, all under root."""
@@ -198,6 +202,12 @@ class RunFixture:
         (source / "engine.fixture").write_text("complete synthetic source", encoding="utf-8")
         with_plugins(source)
         return self.store.candidate(self.run_id, source, self.proposal(**updates))
+
+    def untested(self):
+        """The answers a finished build's stop owes for its engine's untested defaults (crit.run.untested)."""
+        from crit.run import untested
+        selected = self.store.get(self.run_id)["state"]["selected_candidate_id"]
+        return {name: "fixture" for name in untested.owed(untested.defaults(self.store.directory(self.run_id), selected))}
 
     def package(self, candidate):
         package = self.root / "package-input"

@@ -43,6 +43,10 @@ splits depends on the matrix only, which makes a row's bits independent of the r
 **Rows for prompts.** The same chains, with each decoded weight reused for 64 activation rows staged in shared memory.
 Every row has the bits it has in decode.
 
+**Almost 16-bit rows on the fast units.** A row can be split into two low-precision rows: the row quantized, and the
+error of that quantized again. Both multiply the same weights and their sums are added at the end. The product runs at
+half the 4-bit or 8-bit unit's rate, which is still two to four times the 16-bit unit's.
+
 **Work after the product**, such as a gate or a sum of streams, is done in step 4 instead of in a kernel of its own. An
 MLP's gate and up matrices, with rows interleaved by eights, give `act(gate) * up` in one launch.
 
@@ -59,7 +63,7 @@ Preserve:
 - the counter buffer left at zero between calls.
 
 Reference: [row_tile.cuh](mma_rows_cuda/row_tile.cuh) (decode, for all formats),
-[prompt_tile.cuh](mma_rows_cuda/prompt_tile.cuh), [fp4_prompt.cu](mma_rows_cuda/fp4_prompt.cu),
+[prompt_tile.cuh](mma_rows_cuda/prompt_tile.cuh), [code_prompt.cuh](mma_rows_cuda/code_prompt.cuh),
 [tile_parts.cuh](mma_rows_cuda/tile_parts.cuh) (decoders and quantizers), and the tests:
 [test_mma_rows.py](tests/test_mma_rows.py), [test_prompt_tile.py](tests/test_prompt_tile.py),
 [test_epilogues.py](tests/test_epilogues.py). How to build the sources:
@@ -91,6 +95,8 @@ tables](README.md#measured) have more shapes and the variants that were no faste
   NVFP4.
 - [FP8 Formats for Deep Learning](https://arxiv.org/abs/2209.05433): the 8-bit formats.
 - [Microscaling Data Formats for Deep Learning](https://arxiv.org/abs/2310.10537): MXFP8.
+- [ARCQuant: Boosting NVFP4 Quantization with Augmented Residual Channels for LLMs](https://arxiv.org/abs/2601.07475):
+  a residual quantized again and multiplied beside the first, as extra channels.
 - [CUTLASS](https://github.com/NVIDIA/cutlass): warp-specialized matrix products, a model for the FP4 prompt kernel.
 - [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/):
   results that do not depend on the batch.

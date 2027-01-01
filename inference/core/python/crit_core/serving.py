@@ -120,8 +120,8 @@ THINKING_BUDGET_CAPABILITY = "chat-thinking-budget-v1"
 # opening marker out: reasoning opened again is closed within that many tokens.
 REOPEN_STEP = 16
 # What a resident engine reports for Eval (crit serve's /v1/models engine_facts): whether it speculates and can decode
-# plainly, its draft width, the bytes one model pass and one draft step read, the activation format of its
-# quantized matrices' prompt GEMMs (crit-eval's prefill ceilings by activation format), and prompt_cache false when it
+# plainly, its draft width, the bytes one model pass and one draft step read, the drafts a draft step yields (drafts_per_pass: 1
+# where it says none, a block drafter's whole block), the activation format of its quantized matrices' prompt GEMMs (crit-eval's prefill ceilings by activation format), and prompt_cache false when it
 # keeps no prompt cache (crit-eval then sends it no follow-up turns). plugins: the plugin filling each slot of an
 # engine built from plugins (crit_plugins.Assembly.facts), so a client sees which ones the loaded engine runs.
 # decode_via_prompt: a score may decode its continuation through the model's prompt arithmetic (crit smoke tells a
@@ -129,8 +129,8 @@ REOPEN_STEP = 16
 # prefill chunked as that decode runs (crit smoke compares the two). plain_steps: the paths (rounds, prompts, canvases) the
 # model runs through step() instead of a captured graph, each with the driver's reasons (a fallback, as a kernel's).
 ENGINE_FACTS = ("speculative", "plain", "draft_width", "bytes_per_pass", "host_bytes_per_pass", "draft_bytes_per_step",
-                "draft_ms", "kv_bytes_per_token", "prompt_activations", "prompt_cache", "plugins", "kernels", "matrices",
-                "exactness", "approximations", "decode_via_prompt", "prefill_continuation", "spec_prices",
+                "drafts_per_pass", "draft_ms", "kv_bytes_per_token", "prompt_activations", "prompt_cache", "plugins",
+                "kernels", "matrices", "exactness", "approximations", "decode_via_prompt", "prefill_continuation", "spec_prices",
                 "plain_steps")
 # What a generation's timing may report beside its phases, for crit serve's telemetry and an Eval adapter's results:
 # the drafting facts (drafts accepted and made per round, device time in verify passes and draft steps), which plain
@@ -142,8 +142,9 @@ PREDICTION_FACTS = ("prediction_drafted", "prediction_accepted")
 # and, of a model that writes canvases, the passes each canvas took.
 PASS_FACTS = ("passes",)
 REQUEST_FACTS = DRAFT_FACTS + EXPERT_FACTS + PREDICTION_FACTS + PASS_FACTS
-# The activation formats crit-eval prices a quantized matrix group's prompt GEMMs at (its ceiling.ACTIVATIONS).
-PROMPT_ACTIVATIONS = ("bf16", "fp16_acc", "fp8", "stored")
+# The activation formats crit-eval prices a quantized matrix group's prompt GEMMs at (its ceiling.ACTIVATIONS); pair:
+# each row as the sum of two in the stored format.
+PROMPT_ACTIVATIONS = ("bf16", "fp16_acc", "fp8", "stored", "pair")
 TOP_LOGPROBS = 20  # the most alternatives per token a request asks for (OpenAI's top_logprobs range)
 MIN_LOGPROB = -9999.0  # what a zero probability reads as, as OpenAI reports it (JSON has no infinity)
 TEMPLATE_KWARGS_CAPABILITY = "chat-template-kwargs-v1"

@@ -1,5 +1,5 @@
 """crit_kernels.build's Core header folders: a crit installed from its wheel, whose kernels folder has no inference/
-beside it, builds a kernel that includes Core's headers from the source `crit core build` fetched, and one that
+beside it, builds a kernel that includes Core's headers from the source the wheel carries, and one that
 includes the host's headers from the installed crit_plugins.host."""
 from pathlib import Path
 import sys
@@ -19,15 +19,15 @@ class IncludeTests(unittest.TestCase):
         self.assertEqual(build.host_include({"host_include": True}),
                          ROOT / "inference" / "core" / "python" / "crit_plugins" / "host")
 
-    def test_an_installed_crit_builds_with_the_fetched_core_source_and_the_installed_host_headers(self):
+    def test_an_installed_crit_builds_with_the_wheel_s_core_source_and_the_installed_host_headers(self):
         with tempfile.TemporaryDirectory() as folder:
             installed = Path(folder) / "crit" / "library" / "kernels"   # a wheel's kernels: no inference/ beside them
             installed.mkdir(parents=True)
-            fetched = Path(folder) / "core-cache" / "source" / "inference" / "core"
+            carried = Path(folder) / "crit" / "library" / "core"
             with mock.patch.object(build, "library", return_value=installed), \
-                    mock.patch("crit_core.native.core_source", return_value=fetched), \
+                    mock.patch("crit_core.native.core_source", return_value=carried), \
                     mock.patch.dict("os.environ", {"CRIT_CORE_INCLUDE": "", "CRIT_HOST_INCLUDE": ""}):
-                self.assertEqual(build.core_sdk_include({"core_include": True}), fetched / "include")
+                self.assertEqual(build.core_sdk_include({"core_include": True}), carried / "include")
                 from crit_plugins.host import INCLUDE
                 self.assertEqual(build.host_include({"host_include": True}), Path(INCLUDE))
                 self.assertIsNone(build.core_sdk_include({}))

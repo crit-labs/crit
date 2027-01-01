@@ -469,6 +469,10 @@ class Layout(Engines):
         spans = facts["spans"]
         stated = spans.get("fixed_bytes", 0) + spans["row_bytes"] * model.chunk
         self.assertGreater(stated, 0)
+        # and the cache rows a drafter technique keeps of the longest prompt, made in its first step
+        head = getattr(model, "feature_head", None)
+        if hasattr(head, "session_bytes"):
+            stated += head.session_bytes(model.draft_tokens)
         self.assertAlmostEqual(model.info()["step_bytes"], stated, delta=model.chunk + 1)
 
     def test_decode_runs_in_rounds(self):
@@ -487,10 +491,15 @@ class GgufEngines:
     arch = None
     dense = ()   # Hugging Face name endings of matrices the file keeps F32 (write_gguf's dense)
     # Prompt rows through gguf-projections' dequantize path (the matrix decoded to BF16, then cuBLAS's GEMM), which
-    # the classes' score limits against the reference's values measure: strict's exact prompt rows multiply the decode
-    # rows' activations, each row quantized to int8 per 32 values, which moves their scores further (gemma 4's 0.27
-    # nats a position on average against dequantize's 0.21). gguf-projections' own tests hold the exact prompt rows.
+    # the classes' score limits against the reference's values measure: the default, exact prompt rows multiply the
+    # decode rows' activations, each row quantized to int8 per 32 values, which moves their scores further (gemma 4's
+    # 0.27 nats a position on average against dequantize's 0.21). gguf-projections' own tests hold the exact prompt rows.
     exactness = {"decode": "row-exact", "prompt": "repeatable"}
+
+    @classmethod
+    def selection(cls, use=None, plugins=None, **options):
+        plugins = {"gguf-projections": {"prompt": "dequantize"}, **(plugins or {})}
+        return super().selection(use, plugins, **options)
 
     @classmethod
     def checkpoint(cls, root):

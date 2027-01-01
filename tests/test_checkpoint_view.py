@@ -85,6 +85,11 @@ class ViewTests(unittest.TestCase):
         # many layers as the config states, not the shortest
         self.assertEqual(CheckpointView({"num_hidden_layers": 2}, names).decoder_prefix("norm.weight"),
                          "language_model.backbone.")
+        # a hybrid decoder at the root whose layers of another kind hold no anchor (layer 1) or store nothing under the
+        # prefix (layer 2): its highest layer index counts, so a vision tower whose every layer holds it does not win
+        hybrid = ["layers.0.norm.weight", "layers.1.ffn.w1.weight", "layers.3.norm.weight",
+                  *(f"vision_encoder.layers.{i}.norm.weight" for i in range(3))]
+        self.assertEqual(CheckpointView({"num_hidden_layers": 4}, hybrid).decoder_prefix("norm.weight"), "")
         # a head tied to the embeddings: none stored
         tied = CheckpointView({"num_hidden_layers": 1}, ["model.layers.0.input_layernorm.weight"])
         self.assertEqual((tied.decoder_prefix(), tied.head_key()), ("model.", None))
@@ -136,6 +141,9 @@ class TransformersOracleTests(unittest.TestCase):
         view = self.assertViewOf(LlamaForCausalLM(config))
         self.assertEqual((view.text_key, view.activation, view.routed_layers, view.draft_layers),
                          (None, "silu", (), 0))
+        # a family that states its draft layers in a section of the config (config_keys.json's section.key)
+        self.assertEqual(CheckpointView({**json.loads(config.to_json_string()), "mtp_config": {"n_layers": 1}}).draft_layers,
+                         1)
 
     def test_routed_experts(self):
         from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
@@ -145,6 +153,13 @@ class TransformersOracleTests(unittest.TestCase):
         view = self.assertViewOf(Qwen3MoeForCausalLM(config))
         self.assertEqual(view.routed_layers, (0, 2))
         self.assertEqual((view.experts_per_token, view.expert_width, view.expert_hidden), (2, 16, 32))
+
+    def test_experts_whose_width_the_config_states_as_every_mlps(self):
+        config = {"num_hidden_layers": 4, "hidden_size": 32, "intermediate_size": 48, "n_routed_experts": 8,
+                  "num_experts_per_tok": 2}
+        self.assertEqual(CheckpointView(config).expert_width, 48)   # every layer routes: it is the experts'
+        self.assertIsNone(CheckpointView({**config, "first_k_dense_replace": 1}).expert_width)   # a dense layer's
+        self.assertIsNone(CheckpointView({"num_hidden_layers": 4, "intermediate_size": 48}).expert_width)
 
     def test_a_hybrid_of_linear_attention_and_full_attention(self):
         from transformers import Qwen3NextConfig, Qwen3NextForCausalLM

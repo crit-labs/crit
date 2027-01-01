@@ -98,7 +98,7 @@ def sigmoid_mul(x, gate, out_dtype=None, out=None, quantize=None, **more):
 
 
 @_records("norms")
-def relu_square(x, out_dtype=None, out=None, quantize=None, **more):
+def relu_square(x, out_dtype=None, out=None, quantize=None, cap=0.0, **more):
     return _given(locals(), [_like(x, out_dtype)])
 
 
@@ -108,7 +108,7 @@ def stream_sum(x, gate=None, activation="none", scale=1.0, out_dtype=None, out=N
 
 
 @_records("norms")
-def stream_add(streams, x, weights=None, **more):
+def stream_add(streams, x, weights=None, keep=None, **more):
     return _given(locals(), [], streams)
 
 

@@ -188,8 +188,7 @@ class RelativeAttention:
         y = self._joined(self.windows[0], both, self.taps["kv"], ctx)
         k = _clipped(torch, y[:, :width].view(t, self.kv_heads, self.head_dim), self.qk,
                      out_dtype=both.dtype, ops=self.ops).to(both.dtype)
-        v = m.norms.rms_norm(y[:, width:].contiguous().view(t, self.kv_heads, self.head_dim), None, m.eps,
-                             out_dtype=both.dtype)
+        v = m.norms.rms_norm(y[:, width:].view(t, self.kv_heads, self.head_dim), None, m.eps, out_dtype=both.dtype)
         return k, v
 
     def _projected(self, n, x_in, ctx, rows=None):
@@ -207,20 +206,24 @@ class RelativeAttention:
         kind_key = self.windows[0 if n == "k" else 1]
         if self.dynamic:
             static = self.taps[n][0]
-            own = own.float().view(t, self.kv_heads, 1, self.kernel)
-            copies = rows.float().repeat(1, self.kernel)                                  # [t][kernel * channels]
-            back = m.recurrence.convolve(self.layer, copies.contiguous(), self.pick, None, m.pools[kind_key],
-                                         ctx.batch, activation=None).float()
-            back = back.view(t, self.kernel, self.kv_heads, self.head_dim)               # back[:, lag]: lag rows back
-            taps = static.view(self.kernel, self.kv_heads, self.head_dim) + own.permute(0, 3, 1, 2)
-            y = (row_sum((back * taps).permute(0, 2, 3, 1)).reshape(t, channels) + rows.float()) \
-                / math.sqrt(2 * self.kernel + 1)
+            stored = self.ops is not None and m.conv_rows_as_stored
+            copies = (rows if stored else rows.float()).repeat(1, self.kernel)            # [t][kernel * channels]
+            back = m.recurrence.convolve(self.layer, copies, self.pick, None, m.pools[kind_key], ctx.batch,
+                                         activation=None)                                 # copy lag: lag rows back
+            scale = 1.0 / math.sqrt(2 * self.kernel + 1)
+            if self.ops is not None:   # the taps' products, their sum and the join in one launch
+                y = self.ops.tap_join(back, own, static, rows, scale)
+            else:
+                back = back.float().view(t, self.kernel, self.kv_heads, self.head_dim)
+                taps = static.view(self.kernel, self.kv_heads, self.head_dim) + \
+                    own.float().view(t, self.kv_heads, 1, self.kernel).permute(0, 3, 1, 2)
+                y = (row_sum((back * taps).permute(0, 2, 3, 1)).reshape(t, channels) + rows.float()) * scale
         else:
             y = self._joined(kind_key, rows, self.taps[n], ctx)
-        y = y.to(rows.dtype).view(t, self.kv_heads, self.head_dim)
+        y = y.to(rows.dtype).reshape(t, self.kv_heads, self.head_dim)
         if n == "k":
             return _clipped(torch, y, self.qk, out_dtype=rows.dtype, ops=self.ops).to(rows.dtype)
-        return m.norms.rms_norm(y.contiguous(), None, m.eps, out_dtype=rows.dtype)
+        return m.norms.rms_norm(y, None, m.eps, out_dtype=rows.dtype)
 
     def post_convolution(self, name, y, ctx):
         """The residual's convolution `name` (after the attention, after the FFN) of rows y, in y's dtype."""
@@ -247,6 +250,16 @@ class RelativeAttention:
             return kept(ALONE, ALONE)
         return kept(CALL, CALL)
 
+    def _log_scale(self, ctx):
+        """The step's tokens' factor [tokens] of the clipped rows, 1 + alpha * log(max((position + 1) / floor, 1)): the
+        positions' alone, so every layer of a forward that scales alike reads the one its first computes."""
+        key = ("log-scale", self.alpha, self.floor)
+        if key not in ctx.shared:
+            torch = self.m.torch
+            tau = 1.0 + self.alpha * torch.log(((ctx.positions.float() + 1.0) / self.floor).clamp(min=1.0))
+            ctx.shared[key] = tau.contiguous()
+        return ctx.shared[key]
+
     def forward(self, h, ctx):
         m, torch = self.m, self.m.torch
         q_in, k_in, v_in = h if isinstance(h, tuple) else (h, h, h)
@@ -257,10 +270,7 @@ class RelativeAttention:
         if one:   # the query rows, then the keys' and values' rows
             rows, joined = rows[:, :self.query_width], rows[:, self.query_width:]
         qw = self.heads * self.head_dim
-        tau = None
-        if self.log_scaling:   # 1 + alpha * log(max((position + 1) / floor, 1)), on the clipped rows
-            tau = (1.0 + self.alpha * torch.log(((ctx.positions.float() + 1.0) / self.floor).clamp(min=1.0)))
-            tau = tau.contiguous()
+        tau = self._log_scale(ctx) if self.log_scaling else None
         q = _clipped(torch, rows[:, :qw].view(t, self.heads, self.head_dim), self.qk, self.q_scale, tau, dtype,
                      ops=self.ops)
         r = _clipped(torch, rows[:, 2 * qw + self.heads:].view(t, self.heads, self.d_rel), self.rel, self.r_scale,
@@ -273,7 +283,6 @@ class RelativeAttention:
             bias = bias.to(dtype).float().contiguous()
         else:
             bias = (r.to(dtype).float() @ self.proj).to(dtype).float().contiguous()      # [t][heads][extent]
-        sink = rows[:, 2 * qw:2 * qw + self.heads].float()
         if one or (k_in is v_in and self.kv is not None):   # one product of the keys' and values' rows
             if one:
                 both = joined
@@ -292,6 +301,7 @@ class RelativeAttention:
         if self.ops is not None and dtype == torch.bfloat16:
             gated = self.ops.sink_gate(a, lse, rows[:, 2 * qw:2 * qw + self.heads], rows[:, qw:2 * qw])
             return ctx.mm(gated, self.o)
+        sink = rows[:, 2 * qw:2 * qw + self.heads].float()
         a = a.float() * sigmoid(lse - sink)[..., None]                                    # the sink: no value
         gated = (a.reshape(t, qw) * sigmoid(rows[:, qw:2 * qw].float())).to(dtype)
         return ctx.mm(gated, self.o)

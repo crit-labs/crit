@@ -1310,7 +1310,7 @@ class PromptTiers:
             rows = {}
             for i, pool in enumerate(self.pools):
                 rows[i] = pool.tier_rows(0, length)[1]
-                pool.tier_take(sequence, rows[i])
+                pool.tier_take(sequence, length)
             payload = self._copy_in(sequence, blocks, stand, reads, stream, job, rows)
         except BaseException:
             for copy in every:

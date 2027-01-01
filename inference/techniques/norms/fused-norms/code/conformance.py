@@ -18,6 +18,8 @@ tests: torch-norms', fused-norms' and an engine's own.
 - fused_forms (norms:fused): each fused form gives every output the bits the plugin's separate calls give, at every
   row count, on views, with a weight per head or stream or none, into out= and in place, and captured.
 """
+import math
+
 from . import rows
 
 # FP32 arithmetic against FP64: |device - host| <= ATOL + RTOL * |host| with FP32 out.
@@ -176,6 +178,9 @@ def against_rows(case, norms, device, dtypes=None):
                rows.act_mul_rows(halves[0], halves[1], "sigmoid"), torch.float32, f"sigmoid_mul {dtype}")
         _close(case, norms.relu_square(x, out_dtype=torch.float32), rows.act_mul_rows(_lists(x), _lists(x), "relu"),
                torch.float32, f"relu_square {dtype}")
+        capped = [[3.0 * math.tanh(v / 3.0) for v in line] for line in _lists(x)]
+        _close(case, norms.relu_square(x, out_dtype=torch.float32, cap=3.0), rows.act_mul_rows(capped, capped, "relu"),
+               torch.float32, f"relu_square capped {dtype}")
         streams = g.normal(5, 4, 320, scale=2.0, dtype=dtype)               # 5 tokens of 4 residual streams
         grouped = g.normal(4, 320, scale=0.3) + 1.0
         _close(case, norms.rms_norm(streams, grouped, 1e-6, offset=1.0, out_dtype=torch.float32),
@@ -204,6 +209,12 @@ def against_rows(case, norms, device, dtypes=None):
             expected = rows.stream_add_rows(_lists(kept), _lists(row), None if weights is None else _lists(weights))
             case.assertIs(norms.stream_add(kept, row, weights), kept, "stream_add advances the streams in place")
             _close(case, kept, expected, torch.float32, f"stream_add weights {weights is not None} {dtype}")
+            kept, keep = streams.float().clone(), per_stream * 0.1 + 0.5
+            forgot = [[[v * k for v in line] for line, k in zip(token, factors)]
+                      for token, factors in zip(_lists(kept), _lists(keep))]
+            expected = rows.stream_add_rows(forgot, _lists(row), None if weights is None else _lists(weights))
+            _close(case, norms.stream_add(kept, row, weights, keep), expected, torch.float32,
+                   f"stream_add keep, weights {weights is not None} {dtype}")
         ba = g.normal(4, 2 * 48, scale=4.0, dtype=dtype)                  # [beta gates | decay inputs] of a projection
         bias, rate = g.normal(48), g.normal(48).exp()
         decay, beta = rows.softplus_decay_rows(_lists(ba[:, 48:]), _lists(bias), _lists(rate), _lists(ba[:, :48]))

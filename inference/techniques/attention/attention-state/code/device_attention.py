@@ -129,6 +129,13 @@ def asked_prompt_reader(prompt_reader, reader="split", flashinfer="off", kernels
     return "decode"
 
 
+def plugin_prompt_reader(options, kernels_loaded, device):
+    """asked_prompt_reader for a plugin's options, on the engine's `device`: crit's kernel reads pages on a GPU alone,
+    so an engine on the CPU reads them in torch also where the kernel builds."""
+    return asked_prompt_reader(options["prompt_reader"], options.get("reader", "split"), options["flashinfer"],
+                               kernels_loaded and str(device).startswith("cuda"), options.get("int8_qk", False))
+
+
 class Windows:
     """Window rows of one launch, as device tensors: each row's table row (`rows`, into `tables`), first token
     (`starts`), column count (`counts`, None: `columns` each) and column 0's position (`firsts`); `columns` the widest
@@ -243,7 +250,7 @@ class DeviceAttention:
         fusion: "auto", forward takes the output gate's epilogue where fuses() says so (attention:fused); "off", never
         (the model launches the norms' sigmoid_mul apart: the same bits, an ablation).
         prompt_precision: "16-bit" (the default: the prompt readers above) or a low-precision prompt chunk of
-        low_precision.FORMS ("int8", "int8-fp8", "fp4-fp8": paged-kv-attention's low-prefill; "fp8-fp8": its
+        low_precision.FORMS ("int8", "int8-fp8", "fp4-fp8": paged-kv-attention's low-prefill; "fp8-fp8" and "fp8x1-fp8": its
         cuda-low-prefill, the codes of FP8 pages multiplied as they are; quality mode speed only)
         for each pool and call it serves (_low_form: the kernel's feature check, no sliding window or distance bias),
         the 16-bit prompt reader for the others."""
@@ -339,7 +346,8 @@ class DeviceAttention:
         if self.prompt_precision != "16-bit":
             qk, pv = low_precision.FORMS[self.prompt_precision]
             how = ("cuda-low-prefill (the FP8 keys and values the pages store on FP8 tensor cores as they are, queries "
-                   "as two FP8 terms, P V summed a group)" if qk == "fp8" else
+                   f"as {'two FP8 terms' if qk == 'fp8' else 'one FP8 term'}, P V summed a group)"
+                   if qk in low_precision.PAGES_ONLY else
                    f"low-prefill ({qk} Q K^T over each {low_precision.GROUP}-position group's smoothed keys, {pv} P V, "
                    "the group holding a row's own position in 16 bits; SageAttention2's method)")
             found["prompt_precision"] = (
@@ -350,7 +358,7 @@ class DeviceAttention:
                 + ("" if self.kernels is not None else ": crit's kernel is not loaded, so every prompt chunk reads in "
                    "16 bits"))
             if self._lows:
-                structure = "cuda-low-prefill" if qk == "fp8" else "low-prefill"
+                structure = "cuda-low-prefill" if qk in low_precision.PAGES_ONLY else "low-prefill"
                 found["prompt_precision_pools"] = {f"{key[3]} d{key[0]}": (structure if isinstance(form, dict) else form)
                                                    for key, form in self._lows.items()}
         if self.flash == "auto":
@@ -600,6 +608,11 @@ class DeviceAttention:
             raise ValueError("block-sparse attention takes the blocks' size in positions (block_size)")
         paged = (queries.is_cuda and self.mode != "torch" and callable(getattr(pool, "layer_pages", None))
                  and getattr(pool, "dtype", None) in kv_pages.KERNEL_KINDS)
+        if paged and (rows := self._queries(queries, pool)).dtype != queries.dtype:
+            # The kernels write their output in the rows' 16-bit type (the pages'), so queries of the other one (a
+            # product that accumulates in FP16 over FP8 pages) are read in it, and the output is theirs again here.
+            found = self._forward(layer, rows, pool, batch, scale, blocks, block_size, parents, lse)
+            return (found[0].to(queries.dtype), found[1]) if lse else found.to(queries.dtype)
         # prompt_reader "decode": every row over the pool's page tables in one reduction (the split-KV reader, or its
         # torch fallback over the same tables where it does not serve).
         tabled = paged or (self.prompt_reader == "decode" and callable(getattr(pool, "rows_at", None)))
@@ -1329,8 +1342,9 @@ class DeviceAttention:
         form = self._lows.get(key)
         if form is None:
             qk, pv = low_precision.FORMS[self.prompt_precision]
-            why = serves(pool.head_dim, pool.value_dim, q.dtype, pool.dtype, qk, pv, q.device, low_precision.GROUP)
-            form = self._lows[key] = why or {"qk": qk, "pv": pv, "group": low_precision.GROUP}
+            group = low_precision.group_of(qk, pool.head_dim)
+            why = serves(pool.head_dim, pool.value_dim, q.dtype, pool.dtype, qk, pv, q.device, group)
+            form = self._lows[key] = why or {"qk": qk, "pv": pv, "group": group}
         return form if isinstance(form, dict) else None
 
     def _chunk(self, layer, q, pool, table, position, scale, out, lse, fresh, reader=None, bias=None):
@@ -1344,6 +1358,8 @@ class DeviceAttention:
                       scale=scale, out=out, lse=lse, fresh=fresh, sinks=self._sinks)
         low = self._low_form(pool, q, out, fresh) if bias is None else None
         if low is not None:
+            if low["qk"] in low_precision.PAGES_ONLY and self.partial_bytes:   # a deep chunk's ranges keep their states in the partials
+                common["workspace"] = self._partials()
             return self.kernels.prefill_low(q, pages[0], pages[1], pool.dtype, table, position, pool.page, **low,
                                             **common)
         return self.kernels.prefill(q, pages[0], pages[1], pool.dtype, table, position, pool.page,

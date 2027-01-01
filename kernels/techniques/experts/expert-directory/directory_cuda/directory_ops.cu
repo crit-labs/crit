@@ -25,6 +25,10 @@
 // up (their routes stamped its slots) goes on below it, down to the CPU tier's next victim. A miss without a victim
 // then is lost (failure bit 2).
 //
+// Slots of several kinds (kinds: a clock cache whose layers' bundles are of several sizes): a layer's misses take
+// victims of its own kind, each kind with a clock hand of its own (state [0], then [3] on), and the table and the
+// copies name where a slot lies (place) in place of its number.
+//
 // fill: the plan's copies (key -> slot), bundle words loaded from the store's device address (registered host memory
 // read over the link) and stored into the slots, by a fixed grid that exits once the copies are done. fill_program:
 // the same from a store in another layout (expert_store.csf_layout: CSF scales), rebuilt into the slot layout.
@@ -65,6 +69,11 @@ struct Directory {
   const int32_t* victims;       // recent: the round's victim slots, the least recently routed first
   int32_t* recent;              // recent: [0] the round, [1] the next victim, [2] the victims, [3] the pending copies
   int32_t* pending;             // recent: the round's copies (key, slot), mapped at the next round's start
+  const int32_t* place;         // where each slot lies, for the table and the copies, or null: its number
+  const uint8_t* kinds;         // the kind of each slot, or null: one kind
+  int kind, hand;               // the kind this layer's experts take; state's entry holding that kind's clock hand
+
+  __device__ __forceinline__ int32_t at(int32_t slot) const { return place ? place[slot] : slot; }
 };
 
 // Exclusive prefix of `flag` over the block, and the block's total.
@@ -140,7 +149,7 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
     if (!prompt && d.route_counts) d.route_counts[key] += 1;
     if (s >= 0) {
       hit[e] = 1;
-      out[e] = s;
+      out[e] = d.at(s);
       atomicAdd(&s_hits, 1);
       if (recent) {
         d.slot_last[s] = round;
@@ -162,9 +171,9 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
       if (miss) {
         const int r = m + at, e = list[k];
         if (r < ring_count) {
-          out[e] = ring[r];
+          out[e] = d.at(ring[r]);
           jobs[2 * r] = layer * E + e;
-          jobs[2 * r + 1] = ring[r];
+          jobs[2 * r + 1] = d.at(ring[r]);
         } else {
           out[e] = kCpu;
         }
@@ -312,7 +321,7 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
   if (tid >= 32) return;
   const int lane = tid, A = s_admitted, S = d.slots, stamp = s_stamp;
   const int W = S < 32 ? S : 32;
-  int hand = d.state[0], got = 0, since = 0;
+  int hand = d.state[d.hand], got = 0, since = 0;
   while (got < A && since < 2 * S) {
     const int width = W < 2 * S - since ? W : 2 * S - since;
     const bool active = lane < width;
@@ -320,7 +329,7 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
     bool blocked = true, referenced = false;
     if (active) {
       const int k = d.slot_key[c];
-      blocked = d.slot_pin[c] == stamp || k == kReserved || k == kUnavailable;
+      blocked = d.slot_pin[c] == stamp || k == kReserved || k == kUnavailable || (d.kinds && d.kinds[c] != d.kind);
       referenced = d.slot_ref[c] != 0;
     }
     const bool free = active && !blocked && !referenced;
@@ -351,9 +360,9 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
       d.key_slot[key] = c;
       d.slot_ref[c] = 1;
       d.slot_pin[c] = stamp;
-      out[e] = c;
+      out[e] = d.at(c);
       jobs[2 * (got + rank)] = key;
-      jobs[2 * (got + rank) + 1] = c;
+      jobs[2 * (got + rank) + 1] = d.at(c);
     }
     got += take;
     hand = (hand + advance) % S;
@@ -361,7 +370,7 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
   }
   for (int r = got + lane; r < A; r += 32) out[admit[r]] = kCpu;
   if (lane == 0) {
-    d.state[0] = hand;
+    d.state[d.hand] = hand;
     *job_count = got;
     const int fail = (s_bad ? 1 : 0) | (got < A ? 2 : 0);
     if (fail) d.state[2] |= fail;
@@ -375,12 +384,20 @@ plan_kernel(Directory d, int layer, const Index* ids, int n, int top, const int6
 template <typename Vec>
 __global__ void __launch_bounds__(kThreads)
 fill_kernel(const Vec* __restrict__ src, Vec* __restrict__ dst, const int32_t* jobs, const int32_t* job_first,
-            const int32_t* job_count, long long pitch, long long words) {
+            const int32_t* job_count, long long source_pitch, long long pitch, long long whole,
+            const long long* spans, int experts) {
   const int begin = job_first ? *job_first : 0, count = begin + *job_count;
   const long long stride = static_cast<long long>(gridDim.x) * kThreads;
   const long long start = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
   for (int j = begin; j < count; ++j) {
-    const Vec* s = src + static_cast<long long>(jobs[2 * j]) * pitch;
+    const int key = jobs[2 * j];
+    const Vec* s = src + static_cast<long long>(key) * source_pitch;
+    long long words = whole;
+    if (spans) {   // the layer's bundles lie from a byte of their own on, each of the layer's own bytes
+      const long long* span = spans + 2 * (key / experts);
+      s = src + (span[0] + static_cast<long long>(key % experts) * span[1]) / static_cast<long long>(sizeof(Vec));
+      words = span[1] / static_cast<long long>(sizeof(Vec));
+    }
     Vec* t = dst + static_cast<long long>(jobs[2 * j + 1]) * pitch;
     long long i = start;
     for (; i + 3 * stride < words; i += 4 * stride) {
@@ -571,7 +588,7 @@ void plan(const torch::Tensor& key_slot, const torch::Tensor& slot_key, const to
           const torch::Tensor& row_counters, const torch::Tensor& ring, const torch::Tensor& out,
           const torch::Tensor& jobs, const torch::Tensor& job_count, const torch::Tensor& slot_last,
           const torch::Tensor& victims, const torch::Tensor& recent, const torch::Tensor& pending,
-          const torch::Tensor& range, bool link) {
+          const torch::Tensor& range, bool link, const torch::Tensor& place, const torch::Tensor& kinds, int64_t kind) {
   check(key_slot, torch::kInt32, "key_slot");
   check(slot_key, torch::kInt32, "slot_key");
   check(slot_ref, torch::kUInt8, "slot_ref");
@@ -592,6 +609,14 @@ void plan(const torch::Tensor& key_slot, const torch::Tensor& slot_key, const to
   check(recent, torch::kInt32, "recent");
   check(pending, torch::kInt32, "pending");
   check(range, torch::kInt32, "range");
+  check(place, torch::kInt32, "place");
+  check(kinds, torch::kUInt8, "kinds");
+  TORCH_CHECK((place.numel() == 0 || place.numel() == slot_key.numel()) &&
+              (kinds.numel() == 0 || kinds.numel() == slot_key.numel()), "a place and a kind per slot");
+  TORCH_CHECK(slot_last.numel() == 0 || (place.numel() == 0 && kinds.numel() == 0),
+              "slots of several kinds take the clock's plans, not a recent residency's");
+  const int64_t hand = kind ? 2 + kind : 0;   // [1] and [2] are the stamp and the failure bits
+  TORCH_CHECK(kind >= 0 && kind < 255 && hand < state.numel(), "state holds a clock hand for each kind of slot");
   TORCH_CHECK(slot_last.numel() == 0 || (slot_last.numel() == slot_key.numel() && recent.numel() >= 6 &&
               pending.numel() >= 2 * victims.numel() && range.numel() >= 2),
               "recent residency: a round stamp per slot, the round's state [6], pending copies per victim and a range");
@@ -606,7 +631,8 @@ void plan(const torch::Tensor& key_slot, const torch::Tensor& slot_key, const to
               optional<long long>(route_counts), optional<int32_t>(quota), static_cast<int>(quota.numel()),
               static_cast<int>(admit_quota), static_cast<int>(slot_key.numel() - 1), static_cast<int>(experts),
               optional<int32_t>(slot_last), optional<const int32_t>(victims), optional<int32_t>(recent),
-              optional<int32_t>(pending)};
+              optional<int32_t>(pending), optional<const int32_t>(place), optional<const uint8_t>(kinds),
+              static_cast<int>(kind), static_cast<int>(hand)};
   auto* range_out = optional<int32_t>(range);
   const int n = static_cast<int>(ids.numel());
   const size_t shared = static_cast<size_t>(experts) * 9;
@@ -635,7 +661,7 @@ void plan(const torch::Tensor& key_slot, const torch::Tensor& slot_key, const to
 
 void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::Tensor& jobs,
           const torch::Tensor& job_count, int64_t blocks, int64_t vector, const torch::Tensor& job_first,
-          int64_t bytes) {
+          int64_t bytes, const torch::Tensor& spans, int64_t experts) {
   TORCH_CHECK(source.is_cuda() && store.is_cuda() && source.scalar_type() == torch::kUInt8 &&
               store.scalar_type() == torch::kUInt8 && source.is_contiguous() && store.is_contiguous(),
               "source and store are contiguous uint8 CUDA tensors");
@@ -645,6 +671,9 @@ void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::
   TORCH_CHECK(vector == 4 || vector == 8 || vector == 16, "vector is 4, 8 or 16 bytes");
   TORCH_CHECK(bytes >= 0 && bytes <= bundle && bytes % 16 == 0, "a bundle's own bytes are a multiple of 16 in its slot");
   const long long own = bytes ? bytes : bundle;
+  check(spans, torch::kInt64, "spans");
+  TORCH_CHECK(spans.numel() == 0 || (spans.dim() == 2 && spans.size(1) == 2 && experts >= 1 && !bytes),
+              "spans are each layer's first byte and bundle bytes [layers][2], with the experts of a layer");
   check(jobs, torch::kInt32, "jobs");
   check(job_count, torch::kInt32, "job_count");
   check(job_first, torch::kInt32, "job_first");
@@ -659,18 +688,20 @@ void fill(const torch::Tensor& source, const torch::Tensor& store, const torch::
   const int32_t* j = jobs.data_ptr<int32_t>();
   const int32_t* c = job_count.data_ptr<int32_t>();
   const int32_t* f = optional<const int32_t>(job_first);   // the first job (a range of a longer list), or none: 0
+  const auto* layers = optional<const long long>(spans);
+  const int e = static_cast<int>(experts);
   if (vector == 16)
     fill_kernel<uint4><<<grid, kThreads, 0, stream>>>(reinterpret_cast<const uint4*>(source.data_ptr()),
                                                       reinterpret_cast<uint4*>(store.data_ptr()), j, f, c, bundle / 16,
-                                                      own / 16);
+                                                      bundle / 16, own / 16, layers, e);
   else if (vector == 8)
     fill_kernel<uint2><<<grid, kThreads, 0, stream>>>(reinterpret_cast<const uint2*>(source.data_ptr()),
                                                       reinterpret_cast<uint2*>(store.data_ptr()), j, f, c, bundle / 8,
-                                                      own / 8);
+                                                      bundle / 8, own / 8, layers, e);
   else
     fill_kernel<uint32_t><<<grid, kThreads, 0, stream>>>(reinterpret_cast<const uint32_t*>(source.data_ptr()),
                                                          reinterpret_cast<uint32_t*>(store.data_ptr()), j, f, c,
-                                                         bundle / 4, own / 4);
+                                                         bundle / 4, bundle / 4, own / 4, layers, e);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

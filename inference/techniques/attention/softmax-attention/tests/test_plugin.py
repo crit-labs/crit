@@ -1,4 +1,5 @@
 import math
+import sys
 
 from crit_plugins.testing import cases_for
 from crit_plugins.testing import PluginTestCase
@@ -100,6 +101,16 @@ class SoftmaxAttentionTests(PluginTestCase):
                 made("repeatable", int8_qk=True)
             kernels.use_exactness({"decode": "repeatable", "prompt": "repeatable"})
             self.assertEqual(self.assemble(USE)["attention"].device_form.prompt_reader, "prefill")
+
+    def test_an_engine_on_the_cpu_reads_its_prompts_as_torch_does_where_the_kernel_builds(self):
+        from crit_plugins import kernels
+        self.addCleanup(kernels.use_exactness, None)
+        reader = sys.modules[type(self.assemble(USE)["attention"].device_form).__module__].plugin_prompt_reader
+        options = {"prompt_reader": "auto", "flashinfer": "off"}
+        kernels.use_exactness({"decode": "row-exact", "prompt": "repeatable"})
+        self.assertEqual(reader(options, True, "cuda:0"), "prefill")
+        for loaded, device in ((True, "cpu"), (False, "cpu"), (False, "cuda:0")):
+            self.assertEqual(reader(options, loaded, device), "decode", (loaded, device))
 
     def test_sparse_partitions_reach_the_device_form(self):
         """A decode row's block-sparse partitions (sparse_partitions, partitioned-attention's option too): 0 keeps

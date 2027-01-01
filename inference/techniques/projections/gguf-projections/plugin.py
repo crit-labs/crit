@@ -5,10 +5,9 @@ A model plugin reads a matrix's stored bytes with crit_core.model.gguf_blocks.Gg
 "gguf:<TYPE>" (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, Q1_0, Q2_0) with tensors {"weight": uint8 [N][row bytes]}, or a stack of
 experts [E][N][row bytes] (matmul_experts); a GGUF file's dense tensors (F32, F16, BF16) load as "bf16". Decode rows
 (prompt=False, at most DECODE_ROWS a call) run gguf-rows' gemv: int8 activations per 32 values against the stored
-blocks, each row's bits its own. Prompt rows (prompt=True) take the `prompt` option: dequantize (the matrix decoded to
-BF16 a call, cuBLAS's GEMM; fastest today) or exact (gguf-rows' gemm: every prompt row with the bits it has as a
-decode row); auto, the default, is dequantize where the engine's configuration asks repeatable prompt rows or
-nothing and exact where it asks more (its exactness, crit_plugins.kernels.asks). Where the kernel cannot be built
+blocks, each row's bits its own. Prompt rows (prompt=True) take the `prompt` option: exact, the default (gguf-rows'
+gemm: every prompt row with the bits it has as a decode row, in a chunk of any length), or dequantize (the matrix
+decoded to BF16 a call, cuBLAS's GEMM: rows whose bits follow the chunk's length). Where the kernel cannot be built
 here, the stored values decoded on the host at load (Core's exact decoders) run as a BF16 matrix through torch, one
 row a call for decode rows, and the facts say so.
 
@@ -16,18 +15,18 @@ Dense matrices (bf16, and the fallback's decoded ones) take the same two paths: 
 one row a call through torch and prompt rows cuBLAS's GEMM (repeatable); with prompt exact, every row with the bits
 it has as a decode row, on crit's kernel mma-rows where it builds and takes the matrix (decode rows its decode tile,
 prompt rows its prompt tile with the decode tile's bits: the BF16 pair quantized-projections' prompt_gemm tile runs
-for a checkpoint's stored BF16 matrices, both at the K splits mma-rows gives the matrix), else one row a call through
-torch for prompt rows too (the decode rows' call, so their bits; slower, and the facts' dense_paths say so)."""
+for a checkpoint's stored BF16 matrices, both at the K splits mma-rows gives the matrix), else both phases through
+torch in calls of one row count (crit_plugins.arithmetic's in_slabs; the facts' dense_paths say so)."""
 from functools import partial
 from pathlib import Path as FilePath
 
 from .gguf.host import GgufWeight, check_rows, dense_rows, encode_q8_0, project_rows
 
-from crit_plugins.arithmetic import Arithmetic, Path, compute, levels, one_row_a_call, row_invariance
+from crit_plugins.arithmetic import Arithmetic, Path, compute, levels, one_row_a_call, row_invariance, slabs_a_call
 from crit_plugins.device import DECODE_ROWS   # the slot's decode rows (Core's contract), one definition
 from crit_plugins.exactness import lowest
 
-PROMPTS = ("auto", "dequantize", "exact")
+PROMPTS = ("exact", "dequantize")
 
 
 def _mm(x16, w):
@@ -88,14 +87,10 @@ class GgufProjections:
         import torch
         # the context's device, else CUDA where the host has it and the CPU (the fallback) where it does not
         self.device = getattr(context, "device", None) or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.prompt = options.get("prompt", "auto")
+        self.prompt = options.get("prompt", "exact")
         if self.prompt not in PROMPTS:
             raise ValueError(f"gguf-projections: prompt is one of {', '.join(PROMPTS)}, not {self.prompt!r}")
-        from crit_plugins.kernels import asks, load_kernel
-        if self.prompt == "auto":
-            # The fastest prompt path that keeps the level the engine asks of its prompt rows: cuBLAS's GEMM over the
-            # decoded matrix follows the row count (repeatable); gguf-rows' gemm has the decode rows' bits.
-            self.prompt = "dequantize" if asks("prompt") in (None, "repeatable") else "exact"
+        from crit_plugins.kernels import load_kernel
         import torch
         # gguf-rows on a CUDA device; on the CPU the fallback (the host-decoded values through torch)
         cuda = torch.device(self.device).type == "cuda"
@@ -171,7 +166,7 @@ class GgufProjections:
         """(decode, prompt): the paths of a matrix's rows. On gguf-rows, its gemv, and with prompt exact its gemm in the
         same declared order, else one GEMM over the decoded values. Dense: with prompt exact mma-rows' decode and prompt
         tiles at one split of K where the kernel is here and takes the shape (K a multiple of its step; an expert stack
-        is not tiled), else one row a call; with dequantize one row a call and one GEMM."""
+        is not tiled), else calls of one row count; with dequantize one row a call and one GEMM."""
         from crit_plugins.kernels import order
         exact = self.prompt == "exact"
         if matrix.kernel is not None:
@@ -181,7 +176,6 @@ class GgufProjections:
             return stored("gemv"), stored("gemm") if exact else \
                 Path("dequantize", Arithmetic("bf16", weights="bf16"), partial(_dequantized, self.kernel))
         gemm = Path("torch", Arithmetic("bf16"), _torch)
-        row = one_row_a_call(gemm, "rows")
         if exact and self.tile is not None and matrix.dense.dim() == 2 and \
                 self.tile.eligible(matrix.rows, matrix.columns):
             matrix.splits = self.tile.order_splits(matrix.rows, matrix.columns, "bf16")
@@ -189,7 +183,10 @@ class GgufProjections:
                               partial(_tiled, product), rows)
                          for structure, product, rows in (("decode-tile", self.tile.mm_rows, self.tile.MAX_ROWS),
                                                           ("prompt-tile", self.tile.mm_prompt, None)))
-        return row, row if exact else gemm
+        if not exact:
+            return one_row_a_call(gemm, "rows"), gemm
+        row = slabs_a_call(gemm, "rows")
+        return row, row
 
     def matmul(self, x, matrix, out_dtype=None, *, prompt):
         """y = x W^T in BF16 (or out_dtype). prompt (required, the rows' phase): False, decode rows, at most
@@ -204,8 +201,8 @@ class GgufProjections:
 
     def call_rows(self, matrix):
         """The most rows a decode call of the matrix takes, each row's bits those of the row alone (projections:call-rows):
-        the tile's where mma-rows multiplies it, else DECODE_ROWS (gguf-rows' gemv, or one row at a time)."""
-        return max(DECODE_ROWS, matrix.paths["decode"][-1].rows)
+        the tile's where mma-rows multiplies it, else DECODE_ROWS (gguf-rows' gemv, or torch)."""
+        return max(DECODE_ROWS, matrix.paths["decode"][-1].rows or 0)
 
     def weights(self, matrix):
         """What a decode product of the matrix reads (projections:weights): its stored blocks, or its dense values."""
